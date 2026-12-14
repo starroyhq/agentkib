@@ -1,11 +1,12 @@
-import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import {
   checkedAcpPrompt,
   checkedQueuedAcpPrompt,
+  queuedAcpUploadFingerprint,
   hostAttachmentRoots,
   queuedAcpPrompt,
   readHostAttachment,
@@ -76,9 +77,7 @@ function verifyQueuedUploads(
   const parts = checkedAcpPrompt(input, queuedAcpPrompt);
   const ids = parts.flatMap((part) => (part.type === "text" ? [] : [part.id]));
   const text = parts[0]?.type === "text" ? parts[0].text : "";
-  const fingerprint = createHash("sha256")
-    .update(JSON.stringify({ ids, text, agent: "acp" }))
-    .digest("hex");
+  const fingerprint = queuedAcpUploadFingerprint(ids, text);
   const matches: string[] = [];
   for (const root of new Set(hostAttachmentRoots(dataDir, environment))) {
     let requests;
@@ -146,7 +145,19 @@ const keys = (b: Binding) => [
   b.itemId,
 ];
 
-export function withdrawQueuedUploads(database: DatabaseSync, b: Binding) {
+export function withdrawQueuedUploads(
+  database: DatabaseSync,
+  dataDir: string,
+  environment: NodeJS.ProcessEnv,
+  b: Binding,
+  input: unknown,
+) {
+  // Removing the queue row would remove the independent reference list.
+  try {
+    verifyQueuedUploads(dataDir, environment, b, checkedQueuedAcpPrompt(input));
+  } catch {
+    return REMOTE_ERROR_CODES.attachmentChangedDetail;
+  }
   const changed = database
     .prepare(`UPDATE managed_commands
     SET evidence=json_set(evidence,'$.queuedSubmission',json_object('id',?,'requestId',?,'status','cancelled'))

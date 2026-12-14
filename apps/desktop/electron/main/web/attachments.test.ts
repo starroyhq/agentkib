@@ -91,14 +91,17 @@ describe("private attachment input storage", () => {
                 status: "pending",
                 originRequestId: "pending-request",
                 originDeviceId: "phone",
-                input: [file, second].map(({ id, name, mime, size, version }) => ({
-                  type: "acpQueuedAttachmentV1",
-                  id,
-                  name,
-                  mime,
-                  size,
-                  version,
-                })),
+                input: [
+                  { type: "text", text: "Pending" },
+                  ...[file, second].map(({ id, name, mime, size, version }) => ({
+                    type: "acpQueuedAttachmentV1",
+                    id,
+                    name,
+                    mime,
+                    size,
+                    version,
+                  })),
+                ],
               },
             ],
           }),
@@ -128,10 +131,11 @@ describe("private attachment input storage", () => {
       );
       return;
     }
+    const originalRequest = await readFile(requestsPath, "utf8");
     let damagedDocument: string | undefined;
     if (damage === "missing") await unlink(requestsPath);
     else {
-      const document = JSON.parse(await readFile(requestsPath, "utf8"));
+      const document = JSON.parse(originalRequest);
       if (damage === "empty") document.requests = [];
       else
         document.requests[0].ids =
@@ -178,6 +182,13 @@ describe("private attachment input storage", () => {
       resumed.close();
     }
     if (phase === "queued") {
+      if (damage === "empty-ids")
+        await expect(guarded.remove("phone", "task", file.id, file.version)).rejects.toThrow(
+          "attachment_in_use",
+        );
+      // Restore the original pin and simulate the confirmed withdrawal, not a disappeared queue row.
+      await writeFile(requestsPath, originalRequest);
+      await guarded.settleUndispatched("phone", "task", "pending-request");
       await guarded.remove("phone", "task", file.id, file.version);
       await expect(readFile(join(dir, file.id))).rejects.toMatchObject({ code: "ENOENT" });
     } else {
@@ -250,7 +261,7 @@ describe("private attachment input storage", () => {
       const db = new DatabaseSync(join(runtime, "codex-managed", "executions.sqlite"));
       try {
         db.exec(`CREATE TABLE claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL);
-        CREATE TABLE managed_commands(request_id TEXT PRIMARY KEY,session_id TEXT,device_id TEXT,phase TEXT,evidence TEXT)`);
+        CREATE TABLE managed_commands(request_id TEXT PRIMARY KEY,session_id TEXT,device_id TEXT,phase TEXT,evidence TEXT,result TEXT)`);
         db.prepare("INSERT INTO claude_host_states VALUES (?,?)").run(
           "serial-session-queue:task:proof",
           JSON.stringify({
@@ -264,32 +275,40 @@ describe("private attachment input storage", () => {
                 input:
                   association === "unlocated"
                     ? [{ type: "acpQueuedAttachmentV1", id: null }]
-                    : [file, second].map(({ id, name, mime, size, version }) => ({
-                        type: "acpQueuedAttachmentV1",
-                        id,
-                        name,
-                        mime,
-                        size,
-                        version,
-                      })),
+                    : [
+                        ...(phase === "in-flight" ? [{ type: "text", text: "Next" }] : []),
+                        ...[file, second].map(({ id, name, mime, size, version }) => ({
+                          type: "acpQueuedAttachmentV1",
+                          id,
+                          name,
+                          mime,
+                          size,
+                          version,
+                        })),
+                      ],
               },
             ],
           }),
         );
         if (phase !== "unconfirmed")
-          db.prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?)").run(
+          db.prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?,?)").run(
             requestId,
             owner.sessionId,
             owner.deviceId,
             "resolved",
             JSON.stringify({
               executionMode: "devin-print",
+              operation: "queue-add",
               queuedSubmission: {
                 id: "queue-id",
                 requestId: "attempt",
                 turnId: "native-turn",
                 status: phase === "completed" ? "completed" : "dispatched",
               },
+            }),
+            JSON.stringify({
+              accepted: true,
+              queuedSubmission: { id: "queue-id", clientUserMessageId: requestId },
             }),
           );
       } finally {
@@ -423,6 +442,305 @@ describe("private attachment input storage", () => {
           await guarded.remove(owner.deviceId, owner.sessionId, file.id, file.version);
           await guarded.remove(owner.deviceId, owner.sessionId, second.id, second.version);
         }
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  async function queueDeletionFixture(
+    phase: "pending" | "unknown" | "succeeded",
+    agent: "devin-print" | "antigravity-acp-managed",
+  ) {
+    const files = await Promise.all(
+      ["A", "B", "C"].map((name) =>
+        store.upload(bytes(name), owner, name + ".txt", "text/plain", () => {}),
+      ),
+    );
+    const unrelated = await store.upload(
+      bytes("unrelated"),
+      { deviceId: "other-device", sessionId: "other-session" },
+      "draft.txt",
+      "text/plain",
+      () => {},
+    );
+    const requestId = "original-request";
+    const refs = files.slice(0, 2).map(({ id, name, mime, size, version }) => ({
+      type: "acpQueuedAttachmentV1",
+      id,
+      name,
+      mime,
+      size,
+      version,
+    }));
+    await store.inputForAgent(
+      owner.deviceId,
+      owner.sessionId,
+      refs.map(({ id }) => id),
+      "Next",
+      "acp",
+      requestId,
+    );
+    const runtime = join(dir, "backend");
+    const ledgerDir = join(runtime, "codex-managed");
+    await mkdir(ledgerDir, { recursive: true });
+    const ledgerPath = join(ledgerDir, "executions.sqlite");
+    const queueKey = "serial-session-queue:task:proof";
+    const db = new DatabaseSync(ledgerPath);
+    db.exec(`CREATE TABLE claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL);
+      CREATE TABLE managed_commands(request_id TEXT PRIMARY KEY, session_id TEXT, device_id TEXT,
+        phase TEXT, result TEXT, evidence TEXT)`);
+    db.prepare("INSERT INTO managed_commands VALUES (?,?,?,?,?,?)").run(
+      requestId,
+      owner.sessionId,
+      owner.deviceId,
+      "resolved",
+      JSON.stringify({
+        accepted: true,
+        queuedSubmission: { id: "queue-id", clientUserMessageId: requestId, requestId: "attempt" },
+      }),
+      JSON.stringify({
+        operation: "queue-add",
+        executionMode: agent,
+        workspaceId: "workspace",
+        ...(phase === "succeeded" && {
+          queuedSubmission: {
+            status: "completed",
+            id: "queue-id",
+            requestId: "attempt",
+            turnId: "turn",
+          },
+        }),
+      }),
+    );
+    db.close();
+    const text = { type: "text", text: "Next" };
+    function writeQueue(input: unknown, requiresAttachments: unknown = true) {
+      const ledger = new DatabaseSync(ledgerPath);
+      try {
+        ledger.prepare("INSERT OR REPLACE INTO claude_host_states VALUES (?,?)").run(
+          queueKey,
+          JSON.stringify({
+            work: [
+              {
+                id: "queue-id",
+                requestId: "attempt",
+                kind: "queue",
+                status: phase,
+                originRequestId: requestId,
+                originDeviceId: owner.deviceId,
+                requiresAttachments,
+                input,
+              },
+            ],
+          }),
+        );
+      } finally {
+        ledger.close();
+      }
+    }
+    writeQueue([text, ...refs]);
+    const requestPath = join(dir, "requests.json");
+    const originalRequest = await readFile(requestPath, "utf8");
+    const openStore = () => new AttachmentStore(dir, () => readQueuedUploadCustody(runtime));
+    return {
+      guarded: openStore(),
+      openStore,
+      files,
+      unrelated,
+      refs,
+      text,
+      requestPath,
+      originalRequest,
+      ledgerPath,
+      writeQueue,
+    };
+  }
+
+  const missingReferences = (["pending", "unknown"] as const).flatMap((phase) =>
+    (["empty", "wrong", "partial", "missing", "intact"] as const).flatMap((binding) =>
+      (["sweep", "manual", "session"] as const).flatMap((operation) =>
+        (["devin-print", "antigravity-acp-managed"] as const).flatMap((agent) =>
+          (["text-only", "empty-string", "invalid-reference"] as const).map((input) => ({
+            phase,
+            binding,
+            operation,
+            agent,
+            input,
+          })),
+        ),
+      ),
+    ),
+  );
+  it.each(missingReferences)(
+    "requires a delete proof with missing queue references ($phase / $binding / $operation / $agent / $input)",
+    async ({ phase, binding, operation, agent, input }) => {
+      const f = await queueDeletionFixture(phase, agent);
+      const [a, b, c] = f.files;
+      f.writeQueue(
+        {
+          "text-only": [f.text],
+          "empty-string": "",
+          "invalid-reference": [f.text, { ...f.refs[0], id: null }],
+        }[input],
+      );
+      const requests = JSON.parse(f.originalRequest);
+      if (binding === "missing") await unlink(f.requestPath);
+      else {
+        requests.requests[0].ids = {
+          empty: [],
+          wrong: [c.id, b.id],
+          partial: [b.id],
+          intact: [a.id, b.id],
+        }[binding];
+        await writeFile(f.requestPath, JSON.stringify(requests));
+      }
+      const clock = vi.spyOn(Date, "now").mockReturnValue(a.createdAt + 72 * 3_600_000);
+      try {
+        if (operation === "sweep") await f.guarded.list("other-device", "other-session");
+        if (operation === "manual")
+          await expect(
+            f.guarded.remove(owner.deviceId, owner.sessionId, a.id, a.version),
+          ).rejects.toThrow("attachment_in_use");
+        if (operation === "session")
+          expect(await (await f.guarded.captureSessionRemoval(owner.sessionId))()).toBe(0);
+        expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
+        expect(await readFile(join(dir, b.id), "utf8")).toBe("B");
+        expect(await readFile(join(dir, f.unrelated.id), "utf8")).toBe("unrelated");
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each(["devin-print", "antigravity-acp-managed"] as const)(
+    "checks the original fingerprint even when both ledgers now list the same subset (%s)",
+    async (agent) => {
+      const f = await queueDeletionFixture("pending", agent);
+      const [a, b] = f.files;
+      f.writeQueue([f.text, f.refs[1]]);
+      const request = JSON.parse(f.originalRequest);
+      request.requests[0].ids = [b.id];
+      await writeFile(f.requestPath, JSON.stringify(request));
+      const clock = vi.spyOn(Date, "now").mockReturnValue(a.createdAt + 72 * 3_600_000);
+      try {
+        await f.guarded.list("other-device", "other-session");
+        expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
+        expect(await readFile(join(dir, b.id), "utf8")).toBe("B");
+        f.writeQueue([f.text, ...f.refs]);
+        await writeFile(f.requestPath, f.originalRequest);
+        await f.guarded.list("other-device", "other-session");
+        await expect(readFile(join(dir, f.unrelated.id))).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    ["invalid input", { text: "Next" }, false],
+    ["invalid marker", "", null],
+  ])(
+    "keeps the originals when the queue has %s and the request file is missing",
+    async (_label, input, marker) => {
+      const f = await queueDeletionFixture("unknown", "devin-print");
+      f.writeQueue(input, marker);
+      await unlink(f.requestPath);
+      const [a, b] = f.files;
+      const clock = vi.spyOn(Date, "now").mockReturnValue(a.createdAt + 72 * 3_600_000);
+      try {
+        await f.openStore().list("other-device", "other-session");
+        expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
+        expect(await readFile(join(dir, b.id), "utf8")).toBe("B");
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it("keeps the request proof if its originals cannot all be removed during session cleanup", async () => {
+    const f = await queueDeletionFixture("succeeded", "devin-print");
+    expect(
+      await f.guarded.settleQueued(owner.deviceId, owner.sessionId, "original-request", "turn"),
+    ).toBe(true);
+    const indexPath = join(dir, "index.json");
+    const [a, b] = f.files;
+    const index = JSON.parse(await readFile(indexPath, "utf8"));
+    await writeFile(
+      indexPath,
+      JSON.stringify(index.filter(({ id }: { id: string }) => id !== a.id)),
+    );
+    const cleanup = await f.guarded.captureSessionRemoval(owner.sessionId);
+    expect(await cleanup()).toBe(0);
+    expect(await f.guarded.requestState(owner.deviceId, owner.sessionId, "original-request")).toBe(
+      "settled",
+    );
+    expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
+    expect(await readFile(join(dir, b.id), "utf8")).toBe("B");
+  });
+
+  it("rejects terminal settlement when surviving text exposes the same truncated ID list", async () => {
+    const f = await queueDeletionFixture("succeeded", "devin-print");
+    const [a, b] = f.files;
+    const request = JSON.parse(f.originalRequest);
+    request.requests[0].ids = [b.id];
+    await writeFile(f.requestPath, JSON.stringify(request));
+    f.writeQueue([f.text, f.refs[1]]);
+    expect(
+      await f.guarded.settleQueued(owner.deviceId, owner.sessionId, "original-request", "turn"),
+    ).toBe(false);
+    expect(await f.guarded.requestState(owner.deviceId, owner.sessionId, "original-request")).toBe(
+      "pending",
+    );
+    expect(await f.guarded.list(owner.deviceId, owner.sessionId)).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: b.id, sent: false })]),
+    );
+    const clock = vi.spyOn(Date, "now").mockReturnValue(a.createdAt + 72 * 3_600_000);
+    try {
+      await f.guarded.list("other-device", "other-session");
+      expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("keeps the delete fence when a missing runtime ledger is recreated without its work", async () => {
+    const f = await queueDeletionFixture("unknown", "devin-print");
+    const [a] = f.files;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(a.createdAt + 72 * 3_600_000);
+    try {
+      await rename(f.ledgerPath, f.ledgerPath + ".saved");
+      await f.guarded.list("other-device", "other-session");
+      const blank = new DatabaseSync(f.ledgerPath);
+      blank.close();
+      expect(await f.openStore().list("other-device", "other-session")).toMatchObject([
+        { id: f.unrelated.id },
+      ]);
+      await unlink(f.ledgerPath);
+      await rename(f.ledgerPath + ".saved", f.ledgerPath);
+      expect(await f.guarded.list("other-device", "other-session")).toEqual([]);
+      expect(await readFile(join(dir, a.id), "utf8")).toBe("A");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each(["sweep", "manual", "session"] as const)(
+    "requires the indexed file version before %s deletion",
+    async (operation) => {
+      const item = await store.upload(bytes("A"), owner, "draft.txt", "text/plain", () => {});
+      const cleanup = await store.captureSessionRemoval(owner.sessionId);
+      const path = join(dir, item.id);
+      await writeFile(path, "B");
+      const clock = vi.spyOn(Date, "now").mockReturnValue(item.createdAt + 72 * 3_600_000);
+      try {
+        if (operation === "sweep") await store.list(owner.deviceId, owner.sessionId);
+        if (operation === "manual")
+          await expect(
+            store.remove(owner.deviceId, owner.sessionId, item.id, item.version),
+          ).rejects.toThrow("attachment_in_use");
+        if (operation === "session") expect(await cleanup()).toBe(0);
+        expect(await readFile(path, "utf8")).toBe("B");
       } finally {
         clock.mockRestore();
       }

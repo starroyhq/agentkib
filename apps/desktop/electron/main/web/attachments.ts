@@ -107,11 +107,12 @@ function terminalMessage(input: Record<string, unknown>[]): string {
 // Desktop and paired Web can open the same store under different paths in one
 // main process. Serialize the entire read/modify/publish operation, not just rename.
 const libraries = new Map<string, Promise<void>>();
-async function withLibrary<T>(directory: string, run: () => Promise<T>): Promise<T> {
+const missingLedgerPins = new Map<string, Set<string>>();
+async function withLibrary<T>(directory: string, run: (library: string) => Promise<T>): Promise<T> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const info = await stat(directory, { bigint: true });
   const root = await realpath(directory);
-  const key = info.ino ? `${info.dev}:${info.ino}` : root;
+  const key = info.ino ? `${info.dev}:${info.ino}:${info.birthtimeNs}` : root;
   const result = (libraries.get(key) ?? Promise.resolve()).then(async () => {
     // The in-process queue is only for fairness. A different host process
     // must take the same lease, including during pruning and deletion.
@@ -130,7 +131,7 @@ async function withLibrary<T>(directory: string, run: () => Promise<T>): Promise
       }
     }
     try {
-      return await run();
+      return await run(key);
     } finally {
       release();
     }
@@ -159,7 +160,7 @@ export class AttachmentStore {
     private readonly directory: string,
     private readonly readQueuedUploadCustody?: QueuedUploadCustodyReader,
   ) {}
-  private uploadCustody(requests: AttachmentRequest[], items: Attachment[]) {
+  private async uploadCustody(requests: AttachmentRequest[], items: Attachment[], library: string) {
     const pending = this.readQueuedUploadCustody ? this.readQueuedUploadCustody() : [];
     if (pending === null) return null;
     const unverified = new Set<string>();
@@ -167,9 +168,13 @@ export class AttachmentStore {
     // A missing ledger may be a new installation or a torn restore. Absence cannot release files.
     let retainAll = pending === undefined;
     const completed = new Map<string, string>();
+    const restored = new Set<string>();
+    const malformedPins = new Set<string>();
     const pins = new Map<string, AttachmentRequest | null>();
     for (const request of requests) {
       const key = requestKey(request);
+      if (pins.has(key) || !request.ids.length || new Set(request.ids).size !== request.ids.length)
+        malformedPins.add(key);
       pins.set(key, pins.has(key) ? null : request);
       if (!request.settled) for (const id of request.ids) protectedIds.add(id);
     }
@@ -187,36 +192,58 @@ export class AttachmentStore {
       const scope = scopeKey(owner);
       const completedTurn = owner.status === "completed" ? owner.turnId : undefined;
       const files = owner.files;
+      const fingerprintMatches = !owner.fingerprint || owner.fingerprint === pin?.fingerprint;
+      const absent = new Set<string>();
+      if (completedTurn && files && (pin?.settled || pin === undefined)) {
+        for (const { id } of files) {
+          if (indexed.has(id)) continue;
+          try {
+            await lstat(join(this.directory, id));
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") absent.add(id);
+          }
+        }
+      }
       if (
         completedTurn &&
         files?.length &&
         pin === undefined &&
-        files.every(({ id }) => !indexed.has(id))
+        !owner.fingerprint &&
+        files.every(({ id }) => absent.has(id))
       ) {
         // A completed, deleted conversation may be restored with the same session ID.
-        // Unindexed files are retained separately without holding new drafts in that session.
         continue;
       }
       const matches =
         files?.length &&
         pin &&
+        fingerprintMatches &&
         pin.ids.length === files.length &&
-        files.every(({ id, size, version }, position) => {
+        files.every(({ id, size, version, name, mime }, position) => {
           if (id !== pin.ids[position]) return false;
           const item = indexed.get(id);
-          return completedTurn && pin.settled && item === undefined
-            ? true
-            : !!item &&
-                scopeKey(item) === scope &&
-                item.size === size &&
-                item.version === version &&
-                (!pin.settled || item.sent);
+          return (
+            absent.has(id) ||
+            (!!item &&
+              scopeKey(item) === scope &&
+              item.size === size &&
+              item.version === version &&
+              item.name === name &&
+              item.mime === mime &&
+              (!pin.settled || item.sent))
+          );
         });
       if (!completedTurn || !matches || !pin?.settled) {
-        // Use the original IDs even if the mutable index moved them to another device or session.
-        if (files?.length) for (const { id } of files) protectedIds.add(id);
-        else retainAll = true;
+        // A recomputable mismatch means the apparent reference list may be incomplete.
+        if (!files?.length || (pin && owner.fingerprint && !fingerprintMatches)) retainAll = true;
+        else {
+          // Keep original IDs even if the index moved them. A single malformed pin does not
+          // have to hold every draft when the original set can still be located independently.
+          for (const { id } of files) protectedIds.add(id);
+          if (pin !== null) malformedPins.delete(key);
+        }
       }
+      if (matches && (!pin?.settled || completedTurn)) restored.add(key);
       if (completedTurn && matches) completed.set(key, completedTurn);
       else {
         unresolved.add(key);
@@ -226,11 +253,25 @@ export class AttachmentStore {
       }
     }
     for (const key of unresolved) completed.delete(key);
-    const protects = (item: UploadScope & { id: string }) =>
-      retainAll || protectedIds.has(item.id) || unverified.has(scopeKey(item));
-    return { unverified, protects, completed };
+    if (malformedPins.size) retainAll = true;
+    // A newly initialized SQLite file is not recovery evidence for an observed missing ledger.
+    // Keep this fence across AttachmentStore instances sharing the same physical library.
+    if (items.length || requests.length) {
+      if (pending === undefined && !missingLedgerPins.has(library))
+        missingLedgerPins.set(library, new Set(pins.keys()));
+      const missing = missingLedgerPins.get(library);
+      if (missing) {
+        if (!retainAll && missing.size && [...missing].every((key) => restored.has(key)))
+          missingLedgerPins.delete(library);
+        else retainAll = true;
+      }
+    }
+    if (retainAll) completed.clear();
+    const releases = (item: UploadScope & { id: string }) =>
+      !retainAll && !protectedIds.has(item.id) && !unverified.has(scopeKey(item));
+    return { unverified, releases, completed, indexed, retainAll };
   }
-  private serialize<T>(run: () => Promise<T>): Promise<T> {
+  private serialize<T>(run: (library: string) => Promise<T>): Promise<T> {
     const result = this.queue.then(() => withLibrary(this.directory, run));
     this.queue = result.catch(() => undefined);
     return result;
@@ -253,7 +294,14 @@ export class AttachmentStore {
       !Array.isArray(items) ||
       items.some(
         (item) =>
+          !item ||
+          typeof item.id !== "string" ||
           !uploadId.test(item.id) ||
+          typeof item.name !== "string" ||
+          typeof item.mime !== "string" ||
+          typeof item.sent !== "boolean" ||
+          !Number.isSafeInteger(item.createdAt) ||
+          item.createdAt < 0 ||
           typeof item.deviceId !== "string" ||
           !item.deviceId ||
           typeof item.sessionId !== "string" ||
@@ -347,23 +395,75 @@ export class AttachmentStore {
       }
     }
   }
-  private async prune(items: Attachment[]) {
+  private async prune(items: Attachment[], library: string) {
     const expired = items.filter((item) => !item.sent && Date.now() - item.createdAt >= 86_400_000);
     if (!expired.length) return items;
     const requests = await this.requests();
-    const custody = this.uploadCustody(requests, items);
-    if (!custody) return items;
-    const stale = expired.filter((item) => !custody.protects(item));
-    const next = items.filter((item) => !stale.includes(item));
-    if (stale.length) {
-      await this.save(next);
-      for (const item of stale) await this.removeFiles(item);
-    }
-    return next;
+    const custody = await this.uploadCustody(requests, items, library);
+    const removed = await this.deleteReleasedUploads(items, expired, custody, library);
+    return removed.size ? items.filter((item) => !removed.has(item)) : items;
   }
-  private async removeFiles(item: Attachment) {
-    if (item.terminalCopy) await removeTerminalAttachment(item.terminalCopy, item);
-    await rm(join(this.directory, item.id), { force: true });
+  /** All callers hold the same physical library lock as upload, pinning and settlement. */
+  private async deleteReleasedUploads(
+    items: Attachment[],
+    candidates: Attachment[],
+    custody: Awaited<ReturnType<AttachmentStore["uploadCustody"]>>,
+    library: string,
+    captured?: ReadonlyMap<string, { item: Attachment; info: BigIntStats }>,
+  ) {
+    const removed = new Set<Attachment>();
+    if (!custody) return removed;
+    const verified = new Map<Attachment, { path: string; info: BigIntStats }>();
+    for (const item of candidates) {
+      if (custody.indexed.get(item.id) !== item || !custody.releases(item)) continue;
+      try {
+        const { path, info } = await this.readStagedUpload(item);
+        if (captured) {
+          const before = captured.get(item.id);
+          if (
+            !before ||
+            before.item.deviceId !== item.deviceId ||
+            before.item.sessionId !== item.sessionId ||
+            before.item.createdAt !== item.createdAt ||
+            before.item.version !== item.version ||
+            !sameUploadFile(before.info, info)
+          )
+            continue;
+        }
+        verified.set(item, { path, info });
+      } catch (error) {
+        if (!(error instanceof AttachmentError) && !(error instanceof Error && "code" in error))
+          throw error;
+      }
+    }
+    if (!verified.size) return removed;
+    // Hashing can take time. Check all owners again before the index changes.
+    const current = await this.uploadCustody(await this.requests(), items, library);
+    for (const item of verified.keys()) if (!current?.releases(item)) verified.delete(item);
+    if (!verified.size) return removed;
+    // Save the index before unlink. An interrupted unlink leaves an unindexed, retained file.
+    await this.save(items.filter((item) => !verified.has(item)));
+    try {
+      for (const [item, { path, info }] of verified) {
+        try {
+          if (item.terminalCopy) await removeTerminalAttachment(item.terminalCopy, item);
+          if (!sameUploadFile(info, await lstat(path, { bigint: true }).catch(stagedReadFailure)))
+            continue;
+          await rm(path);
+          removed.add(item);
+        } catch (error) {
+          if (
+            !(error instanceof AttachmentError) &&
+            (error as NodeJS.ErrnoException).code !== "ENOENT"
+          )
+            throw error;
+        }
+      }
+    } finally {
+      if (removed.size !== verified.size)
+        await this.save(items.filter((item) => !removed.has(item)));
+    }
+    return removed;
   }
   static public(item: Attachment) {
     const { id, name, mime, size, version, sent, createdAt } = item;
@@ -376,12 +476,12 @@ export class AttachmentStore {
     mime: string,
     check: () => void,
   ) {
-    return this.serialize(async () => {
+    return this.serialize(async (library) => {
       if (!name || name.length > 255 || /[\x00-\x1f\\/]/.test(name) || [".", ".."].includes(name))
         throw new AttachmentError(400, REMOTE_ERROR_CODES.invalidAttachmentName);
       if (!/^[\w.+-]+\/[\w.+-]+$/.test(mime))
         throw new AttachmentError(400, REMOTE_ERROR_CODES.invalidAttachmentType);
-      const items = await this.prune(await this.load());
+      const items = await this.prune(await this.load(), library);
       const used = await this.storedBytes(items);
       const id = randomUUID();
       const path = join(this.directory, id);
@@ -426,14 +526,14 @@ export class AttachmentStore {
     });
   }
   list(deviceId: string, sessionId: string) {
-    return this.serialize(async () =>
-      (await this.prune(await this.load()))
+    return this.serialize(async (library) =>
+      (await this.prune(await this.load(), library))
         .filter((item) => item.deviceId === deviceId && item.sessionId === sessionId)
         .map(AttachmentStore.public),
     );
   }
   remove(deviceId: string, sessionId: string, id: string, version: string) {
-    return this.serialize(async () => {
+    return this.serialize(async (library) => {
       const items = await this.load();
       const item = items.find(
         (item) =>
@@ -444,11 +544,9 @@ export class AttachmentStore {
       );
       if (!item) throw new AttachmentError(404, REMOTE_ERROR_CODES.attachmentNotFound);
       const requests = await this.requests();
-      const custody = this.uploadCustody(requests, items);
-      if (!custody || custody.protects(item))
-        throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentInUse);
-      await this.save(items.filter((candidate) => candidate !== item));
-      await this.removeFiles(item);
+      const custody = await this.uploadCustody(requests, items, library);
+      const removed = await this.deleteReleasedUploads(items, [item], custody, library);
+      if (!removed.size) throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentInUse);
     });
   }
   /**
@@ -458,46 +556,55 @@ export class AttachmentStore {
   captureSessionRemoval(sessionId: string, signal?: AbortSignal) {
     return this.serialize(async () => {
       signal?.throwIfAborted();
-      const ids = new Set(
-        (await this.load()).filter((item) => item.sessionId === sessionId).map((item) => item.id),
-      );
-      const capturedKey = ({ deviceId, requestId, fingerprint }: AttachmentRequest) =>
-        JSON.stringify([deviceId, requestId, fingerprint]);
+      const captured = new Map<string, { item: Attachment; info: BigIntStats }>();
+      for (const item of await this.load()) {
+        if (item.sessionId !== sessionId) continue;
+        try {
+          const info = await lstat(join(this.directory, item.id), { bigint: true });
+          if (info.isFile()) captured.set(item.id, { item, info });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      signal?.throwIfAborted();
+      const capturedKey = ({ deviceId, requestId, fingerprint, ids }: AttachmentRequest) =>
+        JSON.stringify([deviceId, requestId, fingerprint, ids]);
       const keys = new Set(
         (await this.requests())
           .filter((request) => request.sessionId === sessionId)
           .map(capturedKey),
       );
       return () =>
-        this.serialize(async () => {
+        this.serialize(async (library) => {
           const items = await this.load();
           const requests = await this.requests();
-          const custody = this.uploadCustody(requests, items);
-          if (!custody) return 0;
-          const keptRequests = requests.filter(
-            (request) =>
-              !request.settled ||
-              request.sessionId !== sessionId ||
-              !keys.has(capturedKey(request)) ||
-              custody.unverified.has(scopeKey(request)) ||
-              request.ids.some((id) => custody.protects({ ...request, id })),
-          );
-          const retained = new Set(keptRequests.flatMap((request) => request.ids));
-          const removed = new Set(
-            items.filter(
-              (item) =>
-                item.sessionId === sessionId &&
-                ids.has(item.id) &&
-                !retained.has(item.id) &&
-                !custody.protects(item),
+          const custody = await this.uploadCustody(requests, items, library);
+          if (!custody || custody.retainAll) return 0;
+          const keptRequests = new Set(
+            requests.filter(
+              (request) =>
+                !request.settled ||
+                request.sessionId !== sessionId ||
+                !keys.has(capturedKey(request)) ||
+                custody.unverified.has(scopeKey(request)) ||
+                request.ids.some((id) => !custody.releases({ ...request, id })),
             ),
           );
-          // Save the request records first, so a retained request never loses its file.
-          if (keptRequests.length !== requests.length) await this.saveRequests(keptRequests);
-          if (removed.size) {
-            await this.save(items.filter((item) => !removed.has(item)));
-            for (const item of removed) await this.removeFiles(item);
-          }
+          const retained = new Set([...keptRequests].flatMap((request) => request.ids));
+          const removed = await this.deleteReleasedUploads(
+            items,
+            items.filter((item) => item.sessionId === sessionId && !retained.has(item.id)),
+            custody,
+            library,
+            captured,
+          );
+          if (!removed.size) return 0;
+          // Keep the original request proof unless this cleanup removed its entire group.
+          const removedIds = new Set([...removed].map(({ id }) => id));
+          const remaining = requests.filter(
+            (request) => keptRequests.has(request) || request.ids.some((id) => !removedIds.has(id)),
+          );
+          if (remaining.length !== requests.length) await this.saveRequests(remaining);
           return removed.size;
         });
     });
@@ -637,7 +744,7 @@ export class AttachmentStore {
     dispatched: boolean,
     queuedTurnId?: string,
   ) {
-    return this.serialize(async () => {
+    return this.serialize(async (library) => {
       const requests = await this.requests();
       const pin = requests.find(
         (request) =>
@@ -652,7 +759,8 @@ export class AttachmentStore {
         const items = await this.load();
         if (
           queuedTurnId !== undefined &&
-          this.uploadCustody(requests, items)?.completed.get(requestKey(pin)) !== queuedTurnId
+          (await this.uploadCustody(requests, items, library))?.completed.get(requestKey(pin)) !==
+            queuedTurnId
         )
           return false;
         const ids = new Set(pin.ids);
@@ -694,7 +802,8 @@ export class AttachmentStore {
   private async readStagedUpload({ id, size, version }: Attachment) {
     const path = join(this.directory, id);
     const info = await lstat(path, { bigint: true }).catch(stagedReadFailure);
-    if (!info.isFile() || info.size !== BigInt(size)) throw stagedFileChanged();
+    if (!info.isFile() || size > SESSION_ATTACHMENT_LIMITS.fileBytes || info.size !== BigInt(size))
+      throw stagedFileChanged();
     const canonicalPath = await realpath(path).catch(stagedReadFailure);
     if (dirname(canonicalPath) !== (await realpath(this.directory))) throw stagedFileChanged();
     const handle = await open(
@@ -740,7 +849,7 @@ export class AttachmentStore {
       queueKinds?: SessionAttachmentKinds;
     },
   ) {
-    return this.serialize(async () => {
+    return this.serialize(async (library) => {
       if (agent === "claude-terminal" && terminalCwd === undefined)
         throw new AttachmentError(409, REMOTE_ERROR_CODES.attachmentWorkspaceUnavailable);
       if (
@@ -751,11 +860,12 @@ export class AttachmentStore {
         new Set(ids).size !== ids.length
       )
         throw new AttachmentError(400, REMOTE_ERROR_CODES.invalidAttachments);
-      const items = await this.prune(await this.load());
+      const items = await this.prune(await this.load(), library);
       const requests = await this.requests();
       if (
-        this.uploadCustody(requests, items)?.unverified.has(scopeKey({ deviceId, sessionId })) !==
-        false
+        (await this.uploadCustody(requests, items, library))?.unverified.has(
+          scopeKey({ deviceId, sessionId }),
+        ) !== false
       )
         throw new AttachmentError(503, REMOTE_ERROR_CODES.attachmentRequestsInvalid);
       const fingerprint = createHash("sha256")

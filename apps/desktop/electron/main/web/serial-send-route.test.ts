@@ -135,9 +135,13 @@ function fixture(
       Buffer.from("draft"),
     );
     expect(uploaded.status).toBe(201);
-    const { id, size, version } = uploaded.body as { id: string; size: number; version: string };
+    const { id, name, mime, size, version } = uploaded.body as NonNullable<
+      QueuedUploadCustody["files"]
+    >[number];
     return {
       id,
+      name,
+      mime,
       size,
       version,
       remove: () =>
@@ -306,7 +310,7 @@ describe("serial send route", () => {
     async ({ operation, mode }) => {
       const f = fixture(true, { image: false, files: true }, mode);
       f.updateLive({ status: "running", sendEnabled: false });
-      const { id, size, version, remove } = await f.upload();
+      const { id, name, mime, size, version, remove } = await f.upload();
       const submit = (overrides: Record<string, unknown> = {}) =>
         (operation === "send" ? f.post : f.add)({
           allowQueue: true,
@@ -343,7 +347,7 @@ describe("serial send route", () => {
       expect((await remove()).status).toBe(409);
       f.setReceipt({ ...receipt, turnId: "actual-turn", completionObserved: true });
       expect((await remove()).status).toBe(409);
-      f.proveCompletedUpload([{ id, size, version }]);
+      f.proveCompletedUpload([{ id, name, mime, size, version }]);
       f.setReceipt({ ...receipt, turnId: "different-turn", completionObserved: true });
       expect((await remove()).status).toBe(409);
       f.setReceipt({ ...receipt, turnId: "actual-turn", completionObserved: true });
@@ -492,7 +496,7 @@ describe("serial send route", () => {
     async (state) => {
       const f = fixture(true, { image: false, files: true });
       f.updateLive({ status: "running", sendEnabled: false });
-      const { id, size, version } = await f.upload();
+      const { id, name, mime, size, version } = await f.upload();
       const original = await f.add({ attachmentIds: [id] });
       expect(original.status).toBe(200);
       f.setReceipt({
@@ -502,7 +506,7 @@ describe("serial send route", () => {
         turnId: state === "withdrawn" ? null : "actual-turn",
         completionObserved: true,
       });
-      if (state === "finished") f.proveCompletedUpload([{ id, size, version }]);
+      if (state === "finished") f.proveCompletedUpload([{ id, name, mime, size, version }]);
       const restarted = new WebAccessService(f.web.options);
       let resolve!: () => void;
       const settled = new Promise<void>((done) => {

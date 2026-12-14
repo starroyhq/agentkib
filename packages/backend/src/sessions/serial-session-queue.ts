@@ -908,11 +908,16 @@ export class SerialSessionQueue {
               ? mergeQueuedReportRouting(origin.routing, report.queueRouting)
               : origin.routing;
         }
-        if (request.operation === "queue-delete" && access.protectedUpload)
-          withdrawQueuedUploads(
+        if (request.operation === "queue-delete" && access.protectedUpload) {
+          const reason = withdrawQueuedUploads(
             database,
+            this.#store.dataDir,
+            this.environment,
             queuedUploadBinding(scope, executionModes[scope.agent], item),
+            item.input,
           );
+          if (reason) return refusal(reason);
+        }
         if (
           item.originRequestId &&
           (request.operation === "queue-delete" || !structured || origin !== undefined)

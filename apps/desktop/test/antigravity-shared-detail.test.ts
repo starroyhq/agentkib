@@ -1,4 +1,6 @@
 // @vitest-environment node
+import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { PassThrough } from "node:stream";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,7 +49,7 @@ async function resident(prior = 0) {
   let active: Parameters<Attachment["onTurnItems"]>[0] | undefined;
   let restored: Parameters<Attachment["onRestored"]>[0] | undefined;
   let request = 2n;
-  let scope = "binding";
+  let scope: string = randomUUID();
   let hub: SessionStreamHub | undefined;
   const owner = {
     connect: async (target: Parameters<AntigravitySharedProcess["connect"]>[0]) => {
@@ -257,7 +259,9 @@ it("does not reuse a native address or cursor after a verified binding replaceme
   expect(head.events).toHaveLength(1);
   expect(f.replay).toHaveBeenCalledTimes(1);
   f.replaceSource();
-  await expect(f.page(first.next_cursor)).rejects.toThrow("Invalid Antigravity event cursor");
+  await expect(f.page(first.next_cursor)).rejects.toMatchObject({
+    reason: "TRANSCRIPT_CURSOR_STALE",
+  });
   const fresh = await f.page();
   expect(fresh.events.at(-1)?.id).not.toBe(first.events.at(-1)?.id);
 });
@@ -287,4 +291,127 @@ it("separates unverified messages when a new connection reuses the native reques
   const next = await preview();
   expect(next).not.toContain(original[0]);
   expect(next).not.toContain(original[1]);
+});
+
+it.each(["capacity", "deadline"] as const)(
+  "rejects a shared cursor after its proof expires (%s)",
+  async (eviction) => {
+    const f = await resident(101);
+    const time = vi.spyOn(performance, "now").mockReturnValue(1);
+    try {
+      const { next_cursor } = await f.page();
+      f.replaceSource();
+      if (eviction === "capacity") {
+        for (let i = 0; i < 4; i++) await f.page();
+      } else time.mockReturnValue(120_001);
+      const calls = f.replay.mock.calls.length;
+      await expect(f.page(next_cursor)).rejects.toMatchObject({
+        reason: "TRANSCRIPT_CURSOR_STALE",
+      });
+      expect(f.replay).toHaveBeenCalledTimes(calls);
+    } finally {
+      time.mockRestore();
+    }
+  },
+);
+
+it.each([
+  ["u1", "a2"],
+  ["u2", "a1"],
+  ["u1", "a1"],
+  ["u2", "a2"],
+])("never claims an earlier connection's message IDs (%s, %s)", async (user, agent) => {
+  const f = await resident();
+  f.history.push(chunk("user", "Q1", "u1"), chunk("agent", "A1", "a1"));
+  await f.subscribe();
+  const original = f.live().map(({ id }) => id);
+  const reads = f.replay.mock.calls.length;
+  const messages = [
+    chunk("user", "Q2", user),
+    chunk("agent", "A", agent),
+    chunk("agent", "2", agent),
+  ];
+  await f.send("Q2");
+  messages.forEach(f.push);
+  await vi.advanceTimersByTimeAsync(300);
+  expect(f.replay).toHaveBeenCalledTimes(reads);
+  expect(f.live().map(({ content }) => content)).toEqual(["Q1", "A1", "Q2", "A2"]);
+  expect(
+    f
+      .live()
+      .slice(0, 2)
+      .map(({ id }) => id),
+  ).toEqual(original);
+  f.end();
+  f.history.push(...messages);
+  await vi.advanceTimersByTimeAsync(1200);
+  const events = (await f.page()).events;
+  expect(events.map(({ content }) => content)).toEqual(["Q1", "A1", "Q2", "A2"]);
+  expect(events.slice(0, 2).map(({ id }) => id)).toEqual(original);
+  expect(new Set(events.map(({ id }) => id)).size).toBe(4);
+  expect(await f.visible()).toEqual(["Q1", "A1", "Q2", "A2"]);
+});
+
+it.each([0, 4, 98, 99, 100, 101])(
+  "keeps a completed turn until history covers it after %i earlier rows",
+  async (prior) => {
+    const f = await resident(prior);
+    await f.subscribe();
+    await f.send("Q");
+    const prompt = chunk("user", "Q", "prompt");
+    const reply = chunk("agent", "A", "answer");
+    f.push(prompt);
+    f.push(reply);
+    f.end();
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await f.visible()).toEqual(["Q", "A"]);
+    f.history.push(prompt);
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await f.visible()).toEqual(["Q", "A"]);
+    f.history.push(reply);
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(await f.visible()).toEqual(["Q", "A"]);
+    expect((await f.read()).completeItems).toBe(prior <= 98);
+  },
+);
+
+it("joins only uninterrupted runs of native fragments in both live and shared replay", async () => {
+  const f = await resident();
+  await f.subscribe();
+  await f.send("Q");
+  const messages = [
+    chunk("user", "Q", "user"),
+    chunk("agent", "first", "a"),
+    chunk("agent", "second", "b"),
+    chunk("agent", "thi", "a"),
+    chunk("agent", "rd", "a"),
+  ];
+  messages.forEach(f.push);
+  const expected = ["Q", "first", "second", "third"];
+  expect(f.live().map((row) => row.content)).toEqual(expected);
+  f.end();
+  f.history.push(...messages);
+  await vi.advanceTimersByTimeAsync(1200);
+  expect((await f.page()).events.map((row) => row.content)).toEqual(expected);
+  expect(await f.visible()).toEqual(expected);
+});
+
+it("does not turn a shared cursor into a default-library offset after disconnect", async () => {
+  const f = await resident(101);
+  const { next_cursor } = await f.page();
+  const replay = vi.fn(async () => ({ session, updates: f.history }));
+  const local = new AntigravityPaging({
+    supportsNativeOffsets: true,
+    executable: () => "local",
+    resolve: async () => session,
+    replay,
+  });
+  await expect(local.readEvents(id, next_cursor, 100)).rejects.toMatchObject({
+    reason: "TRANSCRIPT_CURSOR_STALE",
+  });
+  await expect(f.page("antigravity-v1-1")).rejects.toMatchObject({
+    reason: "TRANSCRIPT_CURSOR_STALE",
+  });
+  expect(replay).not.toHaveBeenCalled();
+  expect((await local.readEvents(id, "antigravity-v1-1", 100)).events).toHaveLength(1);
 });

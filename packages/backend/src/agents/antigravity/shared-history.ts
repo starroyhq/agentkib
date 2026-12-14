@@ -85,8 +85,8 @@ export function sharedAntigravityHistory(
     events: paging.readEvents.bind(paging),
     async document(id: string, summary: Parameters<typeof finishDocument>[0], workspace: string) {
       const deadline = performance.now() + 15_000;
-      const { updates } = await replay(id, deadline, workspace);
-      const parsed = parseAntigravityReplay(updates, deadline);
+      const { session, updates } = await replay(id, deadline, workspace);
+      const parsed = parseAntigravityReplay(updates, deadline, session.messageScope);
       return finishDocument(
         { ...summary, title: parsed.title ?? summary.title },
         parsed.turns,

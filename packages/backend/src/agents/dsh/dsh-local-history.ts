@@ -266,7 +266,7 @@ function createHistoryProjection(nativeId: string, before: number | undefined, p
         records: candidates.slice(first),
         nextBefore: first > 0 || hasOlder ? (candidates[first]?.seq ?? null) : null,
       });
-      attachDshToolContext(page, candidates, first, generation);
+      attachDshToolContext(page, candidates, first, generation, hasOlder);
       return page;
     },
   };

@@ -78,6 +78,7 @@ const localContext = new WeakMap<
   {
     generation: string;
     earlier: DshBridgeHistoryRecord[];
+    fromStart: boolean;
   }
 >();
 export const DSH_CONTEXT_RECORDS = 99; // One of the 100 native positions is the shared anchor.
@@ -97,18 +98,27 @@ export function attachDshToolContext(
   candidates: DshBridgeHistoryRecord[],
   first: number,
   generation: string,
+  hasOlder: boolean,
 ) {
   const earlier = needsOverlap(page)
     ? structuredClone(candidates.slice(Math.max(0, first - DSH_CONTEXT_RECORDS), first))
     : [];
-  localContext.set(page, { generation, earlier });
+  localContext.set(page, { generation, earlier, fromStart: !hasOlder && earlier.length === first });
 }
+
+export type DshToolCoverage = {
+  earlier: readonly DshBridgeHistoryRecord[];
+  fromStart: boolean;
+  throughEnd: boolean;
+};
 
 /** At most one native page, overlapping the first record. Never join different snapshots. */
 export async function dshToolContext(
   page: DshBridgeHistoryPage,
+  throughEnd: boolean,
   read: (before: number) => Promise<DshBridgeHistoryPage | null>,
-) {
+): Promise<DshToolCoverage> {
+  const own = { earlier: [], fromStart: page.nextBefore === null, throughEnd };
   const first = page.records[0];
   if (
     !first ||
@@ -116,9 +126,9 @@ export async function dshToolContext(
     !Number.isSafeInteger(first.seq + 1) ||
     !needsOverlap(page)
   )
-    return [];
+    return own;
   const local = localContext.get(page);
-  if (local) return local.earlier;
+  if (local) return { earlier: local.earlier, fromStart: local.fromStart, throughEnd };
   const earlier = await read(first.seq + 1).catch(() => null);
   if (
     !earlier ||
@@ -136,15 +146,20 @@ export async function dshToolContext(
         Number.isSafeInteger(record.seq) && record.seq >= 0 && (!i || all[i - 1]!.seq < record.seq),
     )
   )
-    return [];
-  return earlier.records.slice(0, -1);
+    return own;
+  return {
+    earlier: earlier.records.slice(0, -1),
+    fromStart: earlier.nextBefore === null,
+    throughEnd,
+  };
 }
 
 /** A result changes a unique earlier call. It never supplies the call's position or clock. */
 export function dshHistoryRows(
   input: readonly DshBridgeHistoryRecord[],
-  earlier: readonly DshBridgeHistoryRecord[],
+  coverage?: DshToolCoverage,
 ) {
+  const earlier = coverage?.earlier ?? [];
   // A repeated copy at the same native sequence is one observation. Equal text at
   // distinct sequences is never a reason to collapse two calls or results.
   const records = input.every((r, i) => !i || r.seq > input[i - 1]!.seq)
@@ -156,7 +171,11 @@ export function dshHistoryRows(
             !i || record.seq !== all[i - 1]!.seq || !isDeepStrictEqual(record, all[i - 1]),
         );
   const pairs = new Map<string, { call?: ToolCall; result?: ToolResult; conflict?: boolean }>();
+  const starts = new Map<number, number>();
+  const ends = new Map<number, number>();
   for (const record of [...earlier, ...records]) {
+    if (record.kind === "turn-start") starts.set(record.turn, record.seq);
+    if (record.kind === "turn-end" && !ends.has(record.turn)) ends.set(record.turn, record.seq);
     if (record.kind !== "tool-call" && record.kind !== "tool-result") continue;
     const key = toolKey(record);
     if (!key) continue;
@@ -181,7 +200,11 @@ export function dshHistoryRows(
       Number.isSafeInteger(call.seq) &&
       Number.isSafeInteger(result.seq) &&
       call.seq >= 0 &&
-      call.seq < result.seq
+      call.seq < result.seq &&
+      // An adjacent page proves continuity, not uniqueness. A clipped end can hide
+      // another use of the same key unless the corresponding turn boundary is visible.
+      (!coverage || coverage.fromStart || (starts.get(call.turn) ?? Infinity) < call.seq) &&
+      (!coverage || coverage.throughEnd || (ends.get(call.turn) ?? -Infinity) > result.seq)
     )
       results.set(call, result);
   // A shared row ID is a pagination anchor. Extend only by a contiguous suffix of calls

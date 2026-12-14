@@ -455,6 +455,39 @@ it("leaves the middle page open when only the tool result is in a gap", async ()
   expect((await query(1, historyPaginationCursor(state))).events[0]?.content).toBe("between");
 });
 
+it.each(["external", "offline"] as const)(
+  "requires coverage of both ends of a %s turn before accepting a worker result",
+  async (source) => {
+    const body = JSON.stringify({ requestId: sid, operation: "queue-add" });
+    const output = (seq: number, content: string) => ({
+      seq,
+      time: ms(seq),
+      type: "tool/result",
+      data: { turn: 1, message: { toolCallId: "x", content } },
+    });
+    const send = (seq: number) => ({
+      seq,
+      time: ms(seq),
+      type: "tool/call",
+      data: { turn: 1, callId: "x", name: "worker_send" },
+    });
+    const first = { ...traces[2], seq: 1 };
+    const gap = Array.from({ length: 98 }, (_, i) => ({ ...traces[3], seq: i + 2 }));
+    const clipped = fixture([first, ...gap, send(100), output(101, body)], source);
+    const latest = await clipped.query(1);
+    expect(latest.next_cursor).toBe("dsh-v1:101");
+    expect(clipped.read).toHaveBeenCalledTimes(source === "offline" ? 1 : 2);
+    expect(latest.events).toMatchObject([
+      { id: "dsh:101", timestamp: undefined, tool_name: undefined, content: body },
+    ]);
+    const older = fixture([send(1), output(2, body), output(3, "other")], source);
+    const prior = await older.query(2, "dsh-v1:3");
+    expect(prior.events.map((r) => r.id)).toEqual(["dsh-tool:1", "dsh:2"]);
+    for (const row of [...latest.events, ...prior.events])
+      expect(workerDispatchProof({ ...row }, dshWorkerDispatchProof)).toBeUndefined();
+  },
+);
+
 it("keeps dispatch proof for old and new DSH calls and withholds it for conflicting sources", () => {
   const dispatch = { requestId: sid, operation: "queue-add" };
   const sender = { ...call(1), name: "worker_send" };

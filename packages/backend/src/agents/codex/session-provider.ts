@@ -1917,6 +1917,17 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
   }
 
+  async #applyRead(runner: ManagedRunner, thread: unknown, revision: number) {
+    const { state, session } = runner;
+    const current = () =>
+      this.#managedRunners.get(state.record.id) === runner && session.connected && !runner.retiring;
+    if (!current()) return;
+    await runner.bridge.flush();
+    if (!current() || !state.acceptsRead(revision)) return;
+    if (state.turnId === null) runner.persist(state, state.hydrate(thread, true, revision).events);
+    else if (state.restoreReconciledTurn()) runner.persist(state);
+  }
+
   managedReconcile(value: unknown, restrictNativePolicy = false) {
     return this.host.runOperation(() => this.#managedReconcile(value, restrictNativePolicy));
   }
@@ -2044,13 +2055,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           sessionId: current.id,
         });
 
-      await runner.bridge.flush();
-      if (runner.state.turnId === null) {
-        const hydrated = runner.state.hydrate(thread, true, readRevision);
-        runner.persist(runner.state, hydrated.events);
-      } else if (runner.state.restoreReconciledTurn()) {
-        runner.persist(runner.state);
-      }
+      await this.#applyRead(runner, thread, readRevision);
       const live = await runner.bridge.snapshot(this.host.runtimeBootId, true);
       const result = { sessionId: current.id, reconciled: live.reason === null, live };
       finishManagedCommand(this.host.dataDir, request.requestId, result);
@@ -3706,7 +3711,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     );
     const executable = this.#codexReader();
     if (!executable) throw new Error("codex-cli-unavailable");
-    const readRevision = this.#managedRunners.get(request.sessionId)?.state.revision;
+    const source = this.#managedRunners.get(request.sessionId);
+    const readRevision = source?.state.revision;
     const response = await this.#codex.request(executable, executionCwd, home, "thread/read", {
       threadId: nativeId,
       includeTurns: true,
@@ -3822,14 +3828,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       }
     }
     const context = await this.context(request.sessionId);
-    const runner = this.#managedRunners.get(request.sessionId);
-    if (record && runner?.session.connected && unresolvedCount === 0) {
-      await runner.bridge.flush();
-      if (runner.state.turnId === null) {
-        const hydrated = runner.state.hydrate(thread, true, readRevision);
-        runner.persist(runner.state, hydrated.events);
-      } else if (runner.state.restoreReconciledTurn()) runner.persist(runner.state);
-    }
+    if (record && source && readRevision !== undefined && !unresolvedCount)
+      await this.#applyRead(source, thread, readRevision);
     const ownership = await this.#managedLive(request.sessionId);
     return {
       sessionId: request.sessionId,

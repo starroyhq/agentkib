@@ -90,6 +90,7 @@ import { privateJson, privatePath } from "./dsh-private-files";
 import type { DshManagedRuntime } from "./dsh-managed-runtime";
 import type { DshLocalTurnCheckpoint } from "./dsh-local-history";
 import {
+  type DshToolCoverage,
   DshHistoryClocks,
   dshHistoryRows,
   dshToolContext,
@@ -682,7 +683,7 @@ class BridgeHttpError extends Error {
  */
 export function dshConversationEvents(
   records: readonly DshBridgeHistoryRecord[],
-  earlier: readonly DshBridgeHistoryRecord[] = [],
+  coverage?: DshToolCoverage,
   timestamp = (record: DshBridgeHistoryRecord) =>
     record.kind === "tool-result" ? null : iso(record.time),
 ): ConversationEvent[] {
@@ -697,7 +698,7 @@ export function dshConversationEvents(
     attachment_count: 0,
     truncated: false,
   });
-  for (const { record, result } of dshHistoryRows(records, earlier)) {
+  for (const { record, result } of dshHistoryRows(records, coverage)) {
     switch (record.kind) {
       case "turn-start":
         turn = record.turn;
@@ -1327,7 +1328,13 @@ export class DshBridge {
     const row = nativeId ? this.#catalog.get(nativeId) : undefined;
     if (!nativeId || !row) return [];
     const page = await this.options.localHistory?.(nativeId, row.cwd, undefined, limit);
-    return page ? dshConversationEvents(page.records) : [];
+    return page
+      ? dshConversationEvents(page.records, {
+          earlier: [],
+          fromStart: page.nextBefore === null,
+          throughEnd: true,
+        })
+      : [];
   }
 
   /** One page, newest first in paging order; each page is chronological. */
@@ -1385,7 +1392,7 @@ export class DshBridge {
         return { events: [], next_cursor: null, warnings };
       }
     }
-    const earlier = await dshToolContext(page, async (boundary) => {
+    const coverage = await dshToolContext(page, before === undefined, async (boundary) => {
       if (online) {
         if (!runtime || !this.#online().includes(runtime) || performance.now() >= deadline)
           return null;
@@ -1398,7 +1405,7 @@ export class DshBridge {
     const history: ConversationEventPage = {
       events: dshConversationEvents(
         page.records,
-        earlier,
+        coverage,
         this.#historyClocks.forPage(page, online && runtime ? runtime.activityScope : "local"),
       ),
       next_cursor:

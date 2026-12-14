@@ -2392,6 +2392,23 @@ describe("DeepSeek Harness bridge", () => {
     );
   });
 
+  it("does not claim a result from a partial turn with a duplicate call beyond the overlap", async () => {
+    const f = await fixture();
+    f.dsh.append("session-a", "tool/call", { turn: 1, callId: "x", name: "First" });
+    for (let i = 0; i < 98; i++)
+      f.dsh.append("session-a", "assistant/message", { turn: 1, message: { content: "gap" } });
+    f.dsh.append("session-a", "tool/call", { turn: 1, callId: "x", name: "Second" });
+    f.dsh.append("session-a", "tool/result", {
+      turn: 1,
+      message: { toolCallId: "x", content: "result" },
+    });
+    const page = await f.bridge.events("session-a", null, 1);
+    expect(page.next_cursor).toBe("dsh-v1:100");
+    expect(page.events).toMatchObject([
+      { id: "dsh:100", content: "result", timestamp: null, tool_name: null },
+    ]);
+  });
+
   it("restores answered DSH questionnaires across separate call and result pages", async () => {
     const f = await fixture();
     const label = "优".repeat(400);

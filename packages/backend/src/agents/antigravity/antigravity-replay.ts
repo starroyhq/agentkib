@@ -441,6 +441,10 @@ export function parseAntigravityReplay(
     tools = new Map<string, Tool>(),
     messages = new Map<string, [number, number]>(),
     compactions = new AcpCompactionState();
+  // A shared connection may reuse native IDs on later prompts. Merge only
+  // consecutive fragments, and give each repeated run its own stable row.
+  const occurrences = new Map<string, number>();
+  let previousChunk: string | undefined;
   let lastHadId = false;
   const check = () => {
     if (performance.now() >= deadline)
@@ -451,6 +455,8 @@ export function parseAntigravityReplay(
     const update = updates[index]!,
       kind = text(update.sessionUpdate, "Antigravity ACP replay update is missing sessionUpdate"),
       id = `antigravity-update-${index}`;
+    if (messageScope && kind !== "user_message_chunk" && kind !== "agent_message_chunk")
+      previousChunk = undefined;
     if (compactions.apply(update)) {
       check();
       continue;
@@ -465,10 +471,19 @@ export function parseAntigravityReplay(
       }
       if (messageId !== null || lastHadId) {
         const chunk = empty();
-        const address =
-          messageScope && messageId?.trim()
+        let address = id;
+        if (messageScope) {
+          const key = messageId?.trim()
             ? sharedMessageId(messageScope, eventKind, messageId)
-            : id;
+            : undefined;
+          if (key !== previousChunk) messages.clear();
+          previousChunk = key;
+          if (key && messageId !== null) {
+            const count = (occurrences.get(key) ?? 0) + Number(!messages.has(messageId));
+            occurrences.set(key, count);
+            address = count > 1 ? key + ":" + count : key;
+          }
+        }
         pushContent(chunk, address, eventKind, role, update.content);
         merge(parsed, messages, messageId, chunk);
       } else pushContent(parsed, id, eventKind, role, update.content);

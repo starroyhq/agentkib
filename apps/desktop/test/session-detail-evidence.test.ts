@@ -25,7 +25,7 @@ afterEach(() => {
   for (const hub of hubs.splice(0)) hub.close();
   vi.useRealTimers();
 });
-async function setup(initial: (typeof a & { ephemeral?: boolean })[] = [a, b]) {
+async function setup(initial: Record<string, unknown>[] = [a, b]) {
   const notify = vi.fn();
   const read = vi.fn(async () => ({
     live,
@@ -176,4 +176,147 @@ it("T11 fences an old opening read across eviction, an empty snapshot and new ev
   expect(snapshot().items).toEqual([]);
   hub.publish(sid, "snapshot", { items: [a], completeItems: true }, live);
   expect(snapshot().items).toMatchObject([a]);
+});
+
+const permutations = [
+  [a, b, collision],
+  [a, collision, b],
+  [b, a, collision],
+  [b, collision, a],
+  [collision, a, b],
+  [collision, b, a],
+];
+it.each(permutations.map((items, i) => ({ items, i })))(
+  "T9 resolves competing addresses before inserting any row, permutation $i",
+  async ({ items }) => {
+    const { snapshot } = await setup([...items, x]);
+    expect(
+      snapshot()
+        .items.slice()
+        .sort((u, v) => u.id.localeCompare(v.id)),
+    ).toMatchObject([a, b, x]);
+  },
+);
+it.each(["partial", "complete", "read"])(
+  "T9 rejects the competing address even if it arrives first (%s)",
+  async (via) => {
+    vi.useFakeTimers();
+    const { hub, read, snapshot } = await setup([a]);
+    const items = [collision, b, x];
+    read.mockResolvedValue({ live, items, completeItems: true, blockSourceScope: scope });
+    if (via === "read") await vi.advanceTimersByTimeAsync(250);
+    else
+      hub.publish(
+        sid,
+        "snapshot",
+        { items, completeItems: via === "complete", replaceItemIds: ["a"] },
+        live,
+      );
+    expect(snapshot().items).toMatchObject([a, b, x]);
+    expect((await hub.subscribe(sid)).events[0]?.payload.items).toMatchObject([a, b, x]);
+    // Initial subscription, one ordinary poll (read case), then a second subscriber.
+    expect(read).toHaveBeenCalledTimes(via === "read" ? 3 : 2);
+    hub.publish(sid, "snapshot", { items: [x, b], completeItems: true }, live);
+    expect(snapshot().items).toMatchObject([x, b]);
+  },
+);
+
+it("T9 fences an in-flight previous address after a confirmed block moves", async () => {
+  const { hub, snapshot, notify } = await setup();
+  const moved = { ...b, id: "moved" };
+  hub.publish(sid, "snapshot", { items: [a, moved], completeItems: true }, live);
+  snapshot();
+  hub.publish(sid, "item-upsert", collision, live);
+  expect(notify.mock.calls.some(([event]) => event.payload.content === collision.content)).toBe(
+    false,
+  );
+  expect(snapshot().items.map((item) => item.content)).toEqual([a.content, b.content]);
+});
+
+it.each(["partial", "upsert", "read"])(
+  "T9 explicit null cannot withdraw a confirmed row (%s)",
+  async (via) => {
+    vi.useFakeTimers();
+    const { hub, read, snapshot, notify } = await setup();
+    const weak = { ...b, block_identity: null, ephemeral: true, content: "unverified" };
+    if (via === "partial")
+      hub.publish(sid, "snapshot", { items: [weak], replaceItemIds: ["b"] }, live);
+    if (via === "upsert") hub.publish(sid, "item-upsert", weak, live);
+    if (via === "read") {
+      read.mockResolvedValue({
+        live,
+        items: [a, weak],
+        completeItems: true,
+        blockSourceScope: scope,
+      });
+      await vi.advanceTimersByTimeAsync(1200);
+    }
+    expect(
+      notify.mock.calls.some(([event]) =>
+        event.payload.items?.some((r: typeof a) => r.content === weak.content),
+      ),
+    ).toBe(false);
+    expect(snapshot().items).toMatchObject([a, b]);
+  },
+);
+
+it("T9 explicit null can withdraw the matching preview alone", async () => {
+  const { hub, snapshot } = await setup([a, { ...b, ephemeral: true }]);
+  hub.publish(sid, "snapshot", { items: [{ ...b, ephemeral: true, block_identity: null }] }, live);
+  expect(snapshot().items).toMatchObject([a]);
+});
+
+it.each([{}, { kind: "agent-message" }, { ...b, id: " " }, { ...b, kind: "unknown" }])(
+  "T11 invalid row in a page or publication cannot authorize removals (%j)",
+  async (broken) => {
+    const items = [a, broken];
+    const page = snapshotHistoryFromPage({ events: items, next_cursor: null }, "", sid);
+    expect(page.completeItems).toBe(false);
+    expect(page.items).toEqual([a]);
+    const { hub, snapshot, notify } = await setup();
+    hub.publish(sid, "snapshot", { items, completeItems: true, replaceItemIds: ["b"] }, live);
+    for (const [event] of notify.mock.calls)
+      expect(event.payload.removedItemIds ?? []).not.toContain("b");
+    expect(snapshot().items).toMatchObject([a, b]);
+  },
+);
+
+it("T9 leaves an unrelated preview alone on a late null from another turn", async () => {
+  const preview = { ...b, ephemeral: true };
+  const { hub, snapshot } = await setup([a, preview]);
+  const late = { ...preview, turn_id: "old", block_identity: null };
+  hub.publish(sid, "snapshot", { items: [late] }, live);
+  expect(snapshot().items).toMatchObject([a, preview]);
+  hub.publish(sid, "item-upsert", late, live);
+  expect(snapshot().items).toMatchObject([a, preview]);
+});
+
+it("T9 quarantines an unresolvable address without assigning it to its first claimant", async () => {
+  const { hub, snapshot } = await setup([b, collision, x]);
+  expect(snapshot().items).toMatchObject([x]);
+  hub.publish(sid, "snapshot", { items: [a, b, x], completeItems: true }, live);
+  expect(snapshot().items).toMatchObject([a, b, x]);
+});
+
+it("T9 drops previous address claims when the native source changes", async () => {
+  vi.useFakeTimers();
+  const { read, notify, hub } = await setup();
+  const next = "f".repeat(22);
+  const fresh = {
+    ...collision,
+    block_identity: { ...collision.block_identity, scope: next },
+    content: "new generation",
+  };
+  read.mockResolvedValue({ live, items: [fresh], completeItems: true, blockSourceScope: next });
+  await vi.advanceTimersByTimeAsync(250);
+  // Clients pin their history source until the replacement history is read.
+  // Verify both the host update and the newly subscribed reader.
+  expect(notify.mock.lastCall?.[0].payload).toMatchObject({
+    items: [fresh],
+    blockSourceScope: next,
+  });
+  const client = createConversationStore(sid);
+  const start = await hub.subscribe(sid);
+  for (const event of start.events) client.dispatch(event as SessionStreamEvent);
+  expect(client.getSnapshot().items).toMatchObject([fresh]);
 });

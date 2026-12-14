@@ -86,7 +86,7 @@ export class ManagedCodexState {
   #turnSummary?: TurnSummaryProjection;
   // A tool or error can follow the last reply in the same turn.
   #lastTurnReply?: JsonObject;
-  #completedReplyIds = new Set<string>();
+  #completedMessages = new Map<string, JsonObject>();
   readonly #usageGeneration = createContextUsageGeneration();
   #usageReport = 0;
   #usageUpdatedAt: string | undefined;
@@ -315,7 +315,7 @@ export class ManagedCodexState {
           this.#workerCommands = new Map();
           this.#workerProgress = 0;
           this.#lastTurnReply = undefined;
-          this.#completedReplyIds.clear();
+          this.#completedMessages.clear();
         }
         this.#turn = requiredString(turn.id, "invalid-turn");
         this.#turnsStarted += 1;
@@ -382,7 +382,7 @@ export class ManagedCodexState {
         this.#lastTurnEvent = null;
         const reply = this.#lastTurnReply;
         this.#lastTurnReply = undefined;
-        this.#completedReplyIds.clear();
+        this.#completedMessages.clear();
         const completion: AppliedCodexEvent = {
           ...this.#changed(runtimeChanged),
           ...(reply?.turn_id === id && isAgentReply(reply) ? { turnReply: reply.content } : {}),
@@ -421,7 +421,7 @@ export class ManagedCodexState {
           this.#turn === null ||
           params.turnId !== this.#turn ||
           typeof params.delta !== "string" ||
-          (typeof params.itemId === "string" && this.#completedReplyIds.has(params.itemId))
+          (typeof params.itemId === "string" && this.#completedMessages.has(params.itemId))
         )
           return { changed: false };
         if (params.delta) this.#workerProgress++;
@@ -439,7 +439,9 @@ export class ManagedCodexState {
           return hadRetry ? this.#changed(false, true) : { changed: false };
         this.#stream += params.delta;
         this.#streamBytes += deltaBytes;
-        return this.#changed(false, true);
+        const type = method === "item/plan/delta" ? "plan" : "agentMessage";
+        this.#itemClocks.time(this.#turn, { id: params.itemId, type }, true);
+        return this.#changed(true, true);
       }
       case "item/reasoning/summaryTextDelta":
       case "item/reasoning/textDelta":
@@ -511,6 +513,10 @@ export class ManagedCodexState {
         if (this.#turn === null || params.turnId !== this.#turn || !isObject(params.item))
           return { changed: false };
         const id = requiredString(params.item.id, "invalid-item");
+        // The ledger keeps the first completed body. Don't let a duplicate notification
+        // change its live projection, phase, position or contribution to the turn reply.
+        const prior = this.#completedMessages.get(id);
+        if (prior) return { changed: false, ...(method === "item/completed" && { event: prior }) };
         if (this.#items.size >= MAX_ITEMS && !this.#items.has(id))
           throw new Error("too-many-items");
         const progressed =
@@ -540,11 +546,8 @@ export class ManagedCodexState {
               this.#turnSummary.add(event);
             }
             this.#lastTurnEvent = event;
-            // Like the ledger, keep the first version and position of a completed item.
-            if (event.kind === "agent-message" && !this.#completedReplyIds.has(id)) {
-              this.#remember(this.#completedReplyIds, id);
-              if (isAgentReply(event)) this.#lastTurnReply = event;
-            }
+            this.#rememberMessage(event);
+            if (isAgentReply(event)) this.#lastTurnReply = event;
           }
           this.#runtimeRevision = this.#mutationRevision = ++this.#revision;
           return {
@@ -706,7 +709,7 @@ export class ManagedCodexState {
     if (this.nativeId && this.nativeId !== thread.id) throw new Error("thread-identity-mismatch");
     // This return is also persisted by the caller. Fence before projection so
     // a stale read cannot add a ledger row or replace the current turn metadata.
-    if (readRevision !== undefined && this.#runtimeRevision > readRevision)
+    if (readRevision !== undefined && !this.acceptsRead(readRevision))
       return { snapshot: this.snapshot("", false), events: [] };
     const events: JsonObject[] = [];
     let active: string | null = null;
@@ -728,7 +731,13 @@ export class ManagedCodexState {
           this.#toolContext(),
           this.#itemClocks.time(turn.id, item),
         );
-        if (event) events.push(event);
+        if (event) {
+          const prior =
+            turn.id === this.#turn && typeof item.id === "string"
+              ? this.#completedMessages.get(item.id)
+              : undefined;
+          events.push(prior ? { ...prior } : event);
+        }
       }
       const failure = turnErrorEvent(turn, null, this.#itemClocks);
       if (failure) events.push(failure);
@@ -754,7 +763,7 @@ export class ManagedCodexState {
     if (active !== this.#turn) {
       this.#workerProgress = 0;
       this.#workerCommands = undefined;
-      this.#completedReplyIds.clear();
+      this.#completedMessages.clear();
     }
     this.#turn = active;
     this.#lastTurn = active ?? (typeof latest?.id === "string" ? latest.id : this.#lastTurn);
@@ -797,9 +806,7 @@ export class ManagedCodexState {
       for (const event of activeEvents) this.#turnSummary.add(event);
     } else this.#turnSummary = undefined;
     this.#lastTurnEvent = activeEvents.at(-1) ?? null;
-    for (const event of activeEvents)
-      if (event.kind === "agent-message" && typeof event.id === "string")
-        this.#remember(this.#completedReplyIds, event.id);
+    for (const event of activeEvents) this.#rememberMessage(event);
     const observedReply = this.#lastTurnReply?.turn_id === active ? this.#lastTurnReply : undefined;
     // An older resume page can arrive after a newer item from the same running turn.
     if (!observedReply || readRevision === undefined || this.#mutationRevision <= readRevision)
@@ -936,6 +943,18 @@ export class ManagedCodexState {
     this.#usageState = "stale";
     if (!preserveBarrier || this.#usageBarrierTurn === undefined)
       this.#usageBarrierTurn = this.#lastTurn;
+  }
+
+  acceptsRead(revision: number): boolean {
+    return this.#runtimeRevision <= revision;
+  }
+
+  #rememberMessage(event: JsonObject): void {
+    const messages = this.#completedMessages;
+    if (event.kind !== "agent-message" && event.kind !== "user-message") return;
+    if (typeof event.id !== "string" || messages.has(event.id)) return;
+    if (messages.size >= MAX_ITEMS) messages.delete(messages.keys().next().value!);
+    messages.set(event.id, event);
   }
 
   #remember(set: Set<string>, key: string): void {

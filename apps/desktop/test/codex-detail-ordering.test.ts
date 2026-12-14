@@ -82,6 +82,20 @@ it("preserves a first live observation through completion, replay and hydrate wi
   page.turns[1]!.items[0]!.id = "A";
   expect(state.hydrate(page).events.map((e) => e.timestamp)).toEqual([at(12).toISOString(), null]);
 });
+it("accepts an identified delta as first live evidence before a missing item start", () => {
+  notify("turn/started", { turn: { id: "TA", status: "inProgress" } });
+  notify("item/agentMessage/delta", { turnId: "TA", itemId: "A", delta: "same " });
+  vi.setSystemTime(at(14));
+  const result = notify("item/completed", { turnId: "TA", item: item("A") });
+  expect(result.event?.timestamp).toBe(at(12).toISOString());
+});
+it("prevents a read started before the first identified delta from erasing the live turn", () => {
+  notify("turn/started", { turn: { id: "TA", status: "inProgress" } });
+  const revision = state.revision;
+  notify("item/agentMessage/delta", { turnId: "TA", itemId: "A", delta: "same " });
+  expect(state.hydrate(thread("B"), true, revision).events).toEqual([]);
+  expect(state.turnId).toBe("TA");
+});
 it.each(["turn/started", "item/completed", "turn/completed"])(
   "discards the obsolete projection before it can reach the ledger after %s",
   (method) => {

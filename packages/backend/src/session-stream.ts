@@ -293,7 +293,7 @@ export class SessionStreamHub {
         snapshot = { ...snapshot, live: { ...snapshot.live, ...opening.reconciliationLive } };
       const blocks = new SessionBlockProjection(MAX_REMOVED_IDENTITIES);
       const removedItemIds = new Set<string>();
-      snapshot = checkedSnapshot([], snapshot);
+      snapshot = checkedSnapshot(blocks, [], snapshot);
       const initialItems = blocks.project([], [...snapshot.items], removedItemIds);
       const retainedAll = this.#retainItems(initialItems);
       const completeItems = snapshot.completeItems && retainedAll;
@@ -665,8 +665,8 @@ export class SessionStreamHub {
     if (type === "snapshot" && Array.isArray(payload.items)) {
       source.historyRevision += 1;
       const { incoming, incomingIds, complete, replaceIds } = publishedBlocks(
+        source.blocks,
         source.snapshot.items,
-        payload.items.filter(isRecord),
         payload,
       );
       // The bounded snapshot may already have evicted a preview that a client still holds.
@@ -713,7 +713,7 @@ export class SessionStreamHub {
     }
     if (type === "item-upsert" && typeof payload.id === "string") {
       const block = conversationBlockKey(payload);
-      if (block && blockPosition(source.snapshot.items, payload.id, block) === null) return;
+      if (!source.blocks.accepts(source.snapshot.items, payload.id, payload, block)) return;
       if (payload.ephemeral === true && source.blocks.hasConfirmed(block)) return;
       source.historyRevision += 1;
       const previous = source.snapshot.items;
@@ -1042,7 +1042,8 @@ export class SessionStreamHub {
 
     let items = [...source.snapshot.items];
     const existingIndex = blockPosition(items, itemId, block);
-    if (existingIndex === null) return;
+    const owner = source.blocks.addressOwner(itemId);
+    if (existingIndex === null || (owner && block && owner !== block)) return;
     source.removedItemIds.delete(itemId);
     if (typeof payload.turnId === "string") source.removedTurnIds.delete(payload.turnId);
     const prior = existingIndex >= 0 ? items[existingIndex] : undefined;
@@ -1198,7 +1199,8 @@ export class SessionStreamHub {
     // Native snapshots own a whole transcript generation, including previews
     // without block IDs. A replacement cannot borrow an old live prefix.
     const previousItems = replacedSource ? [] : source.snapshot.items;
-    next = checkedSnapshot(previousItems, next);
+    if (replacedSource) source.blocks = new SessionBlockProjection(MAX_REMOVED_IDENTITIES);
+    next = checkedSnapshot(source.blocks, previousItems, next);
     bindNativeBlockRemovals(source, blockScope);
     const covered = new Set(next.authoritativeTurnIds ?? []);
     const previousRemovalCount = source.removedItemIds.size;

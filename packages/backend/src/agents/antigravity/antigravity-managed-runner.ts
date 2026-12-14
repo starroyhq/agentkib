@@ -1040,7 +1040,10 @@ export class AntigravityManagedRunner {
       )
         this.#settingsRevisionFloor = this.#revision;
       this.#publishSnapshot(outcome !== undefined);
-      if (outcome !== undefined) this.#sharedTurn = undefined;
+      if (outcome !== undefined) {
+        this.#sharedTurn?.finish();
+        this.#sharedTurn = undefined;
+      }
       const recovery =
         outcome !== undefined && this.#recoveringHistory && this.recoverHistory
           ? this.#recoverNativeHistory(this.recoverHistory)
@@ -1084,7 +1087,7 @@ export class AntigravityManagedRunner {
     if (!replay && ++this.#updateCount > MAX_UPDATES)
       throw new Error("too many Antigravity ACP updates");
     const turn = this.#reportableTurn;
-    if (!replay && this.#turnId) this.#sharedTurn?.observe(update);
+    const fragment = !replay && this.#turnId ? this.#sharedTurn?.observe(update) : undefined;
     if (!replay && turn?.prompt) {
       turn.prompt.observe(update);
       turn.nativeStart(turn.prompt.match());
@@ -1127,7 +1130,7 @@ export class AntigravityManagedRunner {
         throw new Error("invalid Antigravity message ID");
       const nativeId =
         typeof update.messageId === "string"
-          ? update.messageId
+          ? (fragment ?? update.messageId)
           : `live:${this.#turnId ?? this.#completedTurn ?? "unknown"}:assistant:${this.#legacyMessageIndex}`;
       const previous = this.#messageText.get(nativeId) ?? "";
       if (Buffer.byteLength(previous + text) > MAX_CONTENT_BYTES)
@@ -1176,7 +1179,7 @@ export class AntigravityManagedRunner {
           : "";
       const id =
         typeof update.messageId === "string"
-          ? update.messageId
+          ? (fragment ?? update.messageId)
           : `live:${this.#turnId ?? this.#completedTurn ?? "unknown"}:${this.#shared ? "echo" : "user"}`;
       const prior = this.#items.get(id);
       const previous = this.#shared && prior?.turn_id !== this.#turnId ? undefined : prior;

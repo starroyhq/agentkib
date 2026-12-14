@@ -201,3 +201,29 @@ it("does not invent a live observation for an untimed replay", () => {
     { id: "new", timestamp: iso(10) },
   ]);
 });
+
+it.each([false, true])(
+  "waits for explicit block evidence before binding a singleton to a preview (head preview=%s)",
+  (headPreview) => {
+    start(first, "msg_blocks");
+    delta(first, "tail", 2);
+    const tail = state.events(first)![0]!.id;
+    vi.setSystemTime(ms(12));
+    if (headPreview) delta(first, "head", 0);
+    const head = headPreview ? state.events(first)![0]!.id : "head";
+    vi.setSystemTime(ms(15));
+    confirm(first, "msg_blocks", "head", "head");
+    expect(state.events(first)).toMatchObject([
+      ...(headPreview ? [{ id: head, content: "head", timestamp: iso(12), ephemeral: true }] : []),
+      { id: tail, content: "tail", timestamp: iso(10), ephemeral: true },
+      { id: "head", content: "head", timestamp: iso(15) },
+    ]);
+    confirm(first, "msg_blocks", "head", "head", { apiBlockIndex: 0, timestamp: iso(3) });
+    confirm(first, "msg_blocks", "tail", "tail", { apiBlockIndex: 2, timestamp: iso(4) });
+    expect(state.events(first)).toMatchObject([
+      { id: head, content: "head", timestamp: iso(3) },
+      { id: tail, content: "tail", timestamp: iso(4) },
+    ]);
+    for (const row of state.events(first)!) expect(row).not.toHaveProperty("ephemeral");
+  },
+);

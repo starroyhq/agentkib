@@ -639,6 +639,117 @@ function fixture(
   };
 }
 
+describe("managed Codex history ordering", () => {
+  it.each(["completed", "inProgress"])(
+    "does not apply a cold inspect with a %s turn to a later runner",
+    async (status) => {
+      const f = fixture(true);
+      const sessionId = f.summary.id;
+      saveManagedRecord(f.root, {
+        id: sessionId,
+        workspace_id: "workspace",
+        workspace: f.workspace,
+        cwd: f.workspace,
+        home: f.home,
+        native_id: nativeId,
+        title: f.summary.title,
+        created_at: "2026-10-19T00:00:00Z",
+        policy_id: "workspace-write-on-request",
+        adopted: true,
+        released: false,
+        archived: false,
+        snapshot: { status: "idle", revision: 1 },
+      });
+      const requested = Promise.withResolvers<void>();
+      const response = Promise.withResolvers<unknown>();
+      const ended = Promise.withResolvers<void>();
+      f.web.observeLanes({ turnEnded: () => ended.resolve(), waiting: () => {} });
+      let held = false;
+      f.intercept((method, params) => {
+        if (!held && method === "thread/read" && params.includeTurns) {
+          held = true;
+          requested.resolve();
+          return response.promise;
+        }
+      });
+      const inspection = f.web.managedQuery({
+        operation: "inspect",
+        sessionId,
+        experimentalEnabled: true,
+      });
+      await requested.promise;
+      try {
+        expect(await f.send()).toMatchObject({ accepted: true });
+        const runner = f.servers.at(-1)!;
+        runner.emit("notification", {
+          method: "item/completed",
+          params: {
+            threadId: nativeId,
+            turnId: "new-turn",
+            item: { id: "fresh", type: "agentMessage", text: "current" },
+          },
+        });
+        runner.complete();
+        await ended.promise;
+        expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+      } finally {
+        response.resolve({
+          thread: {
+            id: nativeId,
+            cwd: f.workspace,
+            turns: [
+              {
+                id: "old-turn",
+                status,
+                items: [{ id: "stale", type: "agentMessage", text: "old" }],
+              },
+            ],
+          },
+        });
+        await inspection;
+      }
+      expect.soft(await f.live()).toMatchObject({ status: "idle", turnId: null });
+      expect
+        .soft(readManagedRecord(f.root, sessionId)?.snapshot)
+        .toMatchObject({ status: "idle", turnId: null });
+      expect(readManagedEvents(f.root, sessionId, null, 10).events.map((row) => row.id)).toEqual([
+        "fresh",
+      ]);
+    },
+  );
+
+  it.each([
+    ["conflicting", "second"],
+    ["missing phase", "first"],
+    ["truncated", "X".repeat(32_769)],
+  ])("retains ledger evidence on a %s completion replay", async (_label, text) => {
+    const live: Record<string, unknown>[] = [];
+    const f = fixture(true, undefined, {}, (_id, type, payload) => {
+      if (type === "item-upsert" && payload.id === "reply") live.push(payload);
+    });
+    const ended = Promise.withResolvers<void>();
+    f.web.observeLanes({ turnEnded: () => ended.resolve(), waiting: () => {} });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const runner = f.servers[0]!;
+    for (const replay of [{ text: "first", phase: "commentary" }, { text }]) {
+      runner.emit("notification", {
+        method: "item/completed",
+        params: {
+          threadId: nativeId,
+          turnId: "new-turn",
+          item: { id: "reply", type: "agentMessage", ...replay },
+        },
+      });
+    }
+    runner.complete();
+    await ended.promise;
+    const first = { id: "reply", content: "first", message_phase: "commentary", truncated: false };
+    expect(readManagedEvents(f.root, f.summary.id, null, 10).events).toMatchObject([first]);
+    expect(live.length).toBeGreaterThan(0);
+    for (const upsert of live) expect(upsert).toMatchObject(first);
+  });
+});
+
 describe("Codex Worker terminal evidence", () => {
   const end = Date.parse("2026-12-01T10:00:59Z");
 

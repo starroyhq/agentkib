@@ -440,10 +440,15 @@ export class ClaudeSubagentState {
   #put(row: Observation, item: ObservedItem, previous?: ObservedItem): void {
     item.clock = resolveEventClock(previous?.clock, item.clock, Date.now());
     item.event.timestamp = item.clock ? new Date(item.clock.atMs).toISOString() : null;
+    const insert = !previous || (previous.index === undefined && item.index !== undefined);
     if (previous) {
       this.#bytes -= Buffer.byteLength(JSON.stringify(previous));
-      row.items[row.items.indexOf(previous)] = item;
-    } else {
+      const position = row.items.indexOf(previous);
+      // A singleton may just have acquired evidence of its position within this message.
+      if (insert) row.items.splice(position, 1);
+      else row.items[position] = item;
+    }
+    if (insert) {
       // A native row may supply a tool between two already streamed text blocks.
       const { messageId, index } = item;
       const next =
@@ -534,23 +539,32 @@ export class ClaudeSubagentState {
     )
       return;
     const matches =
-      messageId && event.kind === "agent-message"
+      messageId && index !== undefined && event.kind === "agent-message"
         ? row.items.filter(
             (entry) =>
               entry.messageId === messageId &&
               entry.event.kind === event.kind &&
-              (index !== undefined ? entry.index === index : entry.event.ephemeral),
+              entry.index === index,
           )
         : [];
-    // A display address cannot identify two messages. A temporary address alone
-    // is never enough to transfer the preview's clock to a native message.
-    if (
-      matches.length > 1 ||
-      (addressed && matches.length && matches[0] !== addressed) ||
-      (addressed?.event.ephemeral && matches[0] !== addressed)
-    )
-      return;
-    const previous = addressed ?? matches[0];
+    if (matches.length > 1) return;
+    const block = matches[0];
+    if (addressed?.event.ephemeral && block !== addressed) return;
+    if (addressed && block && addressed !== block) {
+      // The same native row now supplies the exact block it lacked. Only that
+      // evidence can join it to a preview, even when there was only one candidate.
+      if (
+        addressed.messageId !== messageId ||
+        addressed.index !== undefined ||
+        addressed.event.content !== event.content ||
+        !block.event.ephemeral
+      )
+        return;
+      item.clock = resolveEventClock(addressed.clock, item.clock, Date.now());
+      this.#bytes -= Buffer.byteLength(JSON.stringify(addressed));
+      row.items.splice(row.items.indexOf(addressed), 1);
+    }
+    const previous = block ?? addressed;
     if (previous) {
       if (!previous.event.ephemeral && previous.event.content !== event.content) return;
       if (event.kind === "tool-summary") event.tool_status = previous.event.tool_status;

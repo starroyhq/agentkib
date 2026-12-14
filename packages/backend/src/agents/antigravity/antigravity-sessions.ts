@@ -126,6 +126,7 @@ export class AntigravitySessions {
   #clients = new Set<AntigravityAcp>();
   #closed = false;
   #paging = new AntigravityPaging({
+    supportsNativeOffsets: true,
     executable: () => JSON.stringify(this.#command()),
     resolve: (ref, deadline, workspace) => this.resolve(ref, deadline, workspace),
     replay: (ref, deadline, workspace, preserveCursorSource) =>

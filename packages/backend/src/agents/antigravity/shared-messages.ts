@@ -3,6 +3,7 @@ import {
   ACP_WORKER_REPORT_MESSAGE_ID_LIMIT,
   trackAcpWorkerReportPrompt,
 } from "../../acp-worker-report-prompt";
+import type { ConversationEvent } from "../../session-events";
 import type { ManagedBinding } from "../../sessions/managed-bindings";
 
 const digest = (values: readonly unknown[]) =>
@@ -28,6 +29,60 @@ export function sharedMessageId(scope: string, kind: string, nativeId: string) {
 
 type Row = Record<string, unknown>;
 
+interface HistoryProof {
+  occupied?: Set<string>;
+  prefix?: { size: number; digest: string };
+  skipped: number;
+  pending: { kind: unknown; address?: string; content: string }[];
+}
+// Keep only digests, never message bodies. Busy reads cannot acquire the ACP
+// writer again to check whether a new connection reused an earlier address.
+const proofs = new Map<string, HistoryProof>();
+function proof(scope: string) {
+  const state: HistoryProof = proofs.get(scope) ?? { pending: [], skipped: 0 };
+  proofs.delete(scope);
+  proofs.set(scope, state);
+  if (proofs.size > 64) {
+    const idle = [...proofs].find(([key, entry]) => key !== scope && !entry.pending.length);
+    proofs.delete(idle?.[0] ?? proofs.keys().next().value!);
+  }
+  return state;
+}
+const isMessage = (row: Row | ConversationEvent) =>
+  row.kind === "user-message" || row.kind === "agent-message";
+
+// Reaching the start of the file is not evidence that the latest prompt has
+// landed. Require continuity of the previously read prefix and the completed
+// tail. Text can veto a truncated replay, never identify a message by itself.
+export function sharedReplayCoversTail(scope: string, events: ConversationEvent[]) {
+  const state = proof(scope);
+  const messages = events.filter(isMessage);
+  const addresses = messages.map((item) => item.id);
+  const size = state.prefix?.size ?? 0;
+  const start = state.prefix ? size + state.skipped : messages.length - state.pending.length;
+  const covered =
+    !state.pending.length ||
+    ((state.prefix
+      ? digest(addresses.slice(0, size)) === state.prefix.digest
+      : state.pending.some((entry) => entry.address)) &&
+      state.pending.every((entry, index) => {
+        const row = messages[start + index];
+        return (
+          row !== undefined &&
+          row.kind === entry.kind &&
+          (!entry.address || row.id === entry.address || row.id.startsWith(entry.address + ":")) &&
+          digest([row.content]) === entry.content
+        );
+      }));
+  if (covered) {
+    state.pending = [];
+    state.skipped = 0;
+    state.prefix = { size: addresses.length, digest: digest(addresses) };
+    state.occupied = addresses.length <= 4096 ? new Set(addresses) : undefined;
+  }
+  return covered;
+}
+
 /** A bounded active turn. Never replay earlier previews into a new subscription. */
 export class SharedTurnMessages {
   readonly #items = new Map<string, Row>();
@@ -35,6 +90,8 @@ export class SharedTurnMessages {
   readonly #input = this.#local + ":user";
   readonly #prompt?: ReturnType<typeof trackAcpWorkerReportPrompt>;
   readonly #seenBefore = new Map<string, boolean>();
+  readonly #native = new Map<string, string>();
+  #last?: { kind: string; id: string; local: string };
 
   constructor(
     readonly turnId: string,
@@ -44,33 +101,49 @@ export class SharedTurnMessages {
   ) {
     this.#items.set(this.#input, { ...input, id: this.#input });
     if (scope && input.attachment_count === 0 && typeof input.content === "string")
-      this.#prompt = trackAcpWorkerReportPrompt(input.content, seen);
+      this.#prompt = trackAcpWorkerReportPrompt(input.content);
   }
 
   observe(update: Row) {
     this.#prompt?.observe(update);
-    const id = update.messageId;
+    const { messageId: id, sessionUpdate: kind } = update;
     if (
-      (update.sessionUpdate === "user_message_chunk" ||
-        update.sessionUpdate === "agent_message_chunk") &&
-      typeof id === "string" &&
-      id.length <= ACP_WORKER_REPORT_MESSAGE_ID_LIMIT &&
-      !this.#seenBefore.has(id)
-    )
-      this.#seenBefore.set(id, this.seen(id));
+      (kind !== "user_message_chunk" && kind !== "agent_message_chunk") ||
+      typeof id !== "string" ||
+      id.length > ACP_WORKER_REPORT_MESSAGE_ID_LIMIT
+    ) {
+      this.#last = undefined;
+      return;
+    }
+    if (this.#last?.kind === kind && this.#last.id === id) return this.#last.local;
+    // A new run must not inherit an earlier fragment's accumulated text or delta offset.
+    const reused = this.#seenBefore.has(id);
+    this.#seenBefore.set(id, reused || this.seen(id));
+    const local = reused ? "live:" + randomUUID() : id;
+    this.#last = { kind, id, local };
+    return local;
   }
 
   add(item: Row, messageId?: unknown) {
     const kind = String(item.kind);
     let id = String(item.id);
     if (kind !== "tool-summary") {
-      id =
+      const key =
         this.scope &&
         typeof messageId === "string" &&
         messageId.trim() &&
-        this.#seenBefore.get(messageId) === false
+        this.#seenBefore.has(messageId)
           ? sharedMessageId(this.scope, kind, messageId)
+          : undefined;
+      const state = this.scope ? proofs.get(this.scope) : undefined;
+      id =
+        key &&
+        !this.#seenBefore.get(String(messageId)) &&
+        state?.occupied &&
+        !state.occupied.has(key)
+          ? key
           : this.#local + ":" + digest([kind, id]);
+      if (key) this.#native.set(id, key);
     }
     // A native ID proves identity, not that a partial history already contains this reply.
     const row = { ...item, id, ephemeral: true };
@@ -81,6 +154,7 @@ export class SharedTurnMessages {
       for (const key of this.#items.keys()) {
         if (key === this.#input || key === echo) continue;
         this.#items.delete(key);
+        this.#native.delete(key);
         break;
       }
     }
@@ -89,7 +163,26 @@ export class SharedTurnMessages {
 
   #echo() {
     const echo = this.#prompt?.match();
-    return echo && this.scope && sharedMessageId(this.scope, "user-message", echo);
+    if (!echo || !this.scope) return;
+    const address = sharedMessageId(this.scope, "user-message", echo);
+    for (const [id, key] of this.#native) if (key === address) return id;
+  }
+
+  finish() {
+    if (!this.scope) return;
+    const state = proof(this.scope);
+    for (const item of this.snapshot().items.filter(isMessage)) {
+      const address = this.#native.get(String(item.id));
+      if (address && state.occupied) {
+        if (state.occupied.size >= 4096) state.occupied = undefined;
+        else state.occupied.add(address);
+      }
+      if (state.pending.length === 256) {
+        state.pending.shift();
+        state.skipped++;
+      }
+      state.pending.push({ kind: item.kind, address, content: digest([item.content]) });
+    }
   }
 
   snapshot() {

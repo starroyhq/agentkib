@@ -1,6 +1,7 @@
 import { conversationBlockSourceScope } from "@agentkib/runtime-protocol";
 import { projectWorkerDispatches } from "./orchestration/worker-dispatch-projection";
 import type { WorkerDispatchAdapter } from "./orchestration/worker-dispatch-proof";
+import { validHistoryItem } from "./session-block-projection";
 import { projectWorkerReports } from "./worker-report-ledger";
 
 export interface SnapshotHistory {
@@ -38,7 +39,7 @@ export function snapshotHistoryFromPage(
   const incomplete =
     Array.isArray(page.warnings) &&
     page.warnings.some((warning) => incompleteHistoryWarnings.has(warning));
-  const items = Array.isArray(page.events) ? page.events.filter(record) : [];
+  const items = Array.isArray(page.events) ? page.events.filter(validHistoryItem) : [];
   return {
     items,
     completeItems:

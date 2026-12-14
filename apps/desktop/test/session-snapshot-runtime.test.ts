@@ -75,7 +75,7 @@ async function fixture(managed = true, agent: "claude-code" | "codex" = "claude-
     if (params.operation === "live") return { sessionId: params.sessionId, status, revision: 1 };
     if (params.operation === "events")
       return {
-        events: [{ id: "message", content: version }],
+        events: [{ id: "message", kind: "agent-message", content: version }],
         warnings: [],
         next_cursor: "history-v1-private-cursor",
       };
@@ -134,7 +134,9 @@ describe("runtime Claude snapshot history reuse", () => {
     f.running();
     const second = await f.subscribe();
     expect(second.events[0].payload.live.status).toBe("running");
-    expect(second.events[0].payload.items).toEqual([{ id: "message", content: "initial" }]);
+    expect(second.events[0].payload.items).toEqual([
+      { id: "message", kind: "agent-message", content: "initial" },
+    ]);
     expect(second.events[0].payload).not.toHaveProperty("next_cursor");
     expect(f.provider.mock.calls.filter(([params]) => params.operation === "live")).toHaveLength(2);
     expect(f.provider.mock.calls.filter(([params]) => params.operation === "events")).toHaveLength(
@@ -142,7 +144,9 @@ describe("runtime Claude snapshot history reuse", () => {
     );
     f.change("appended");
     const third = await f.subscribe();
-    expect(third.events[0].payload.items).toEqual([{ id: "message", content: "appended" }]);
+    expect(third.events[0].payload.items).toEqual([
+      { id: "message", kind: "agent-message", content: "appended" },
+    ]);
     expect(f.provider.mock.calls.filter(([params]) => params.operation === "events")).toHaveLength(
       2,
     );
@@ -215,7 +219,9 @@ describe("runtime Claude snapshot history reuse", () => {
     await f.subscribe();
     await f.request(RUNTIME_METHODS.setSessionIndexEnabled, { enabled: false });
     const result = await f.subscribe();
-    expect(result.events[0].payload.items).toEqual([{ id: "message", content: "initial" }]);
+    expect(result.events[0].payload.items).toEqual([
+      { id: "message", kind: "agent-message", content: "initial" },
+    ]);
     expect(f.provider.mock.calls.filter(([params]) => params.operation === "events")).toHaveLength(
       2,
     );
@@ -229,7 +235,9 @@ describe("runtime indexed Codex snapshot history reuse", () => {
     f.running();
     const second = await f.subscribe();
     expect(second.events[0].payload.live.status).toBe("running");
-    expect(second.events[0].payload.items).toEqual([{ id: "message", content: "initial" }]);
+    expect(second.events[0].payload.items).toEqual([
+      { id: "message", kind: "agent-message", content: "initial" },
+    ]);
     expect(f.provider.mock.calls.filter(([params]) => params.operation === "live")).toHaveLength(2);
     expect(f.provider.mock.calls.filter(([params]) => params.operation === "events")).toHaveLength(
       1,
@@ -237,7 +245,9 @@ describe("runtime indexed Codex snapshot history reuse", () => {
     expect(f.versionRead).toHaveBeenCalledTimes(3);
     f.change("appended");
     const third = await f.subscribe();
-    expect(third.events[0].payload.items).toEqual([{ id: "message", content: "appended" }]);
+    expect(third.events[0].payload.items).toEqual([
+      { id: "message", kind: "agent-message", content: "appended" },
+    ]);
     expect(f.provider.mock.calls.filter(([params]) => params.operation === "events")).toHaveLength(
       2,
     );
@@ -263,14 +273,14 @@ describe("runtime indexed Codex snapshot history reuse", () => {
     f.versionRead.mockResolvedValueOnce(null);
     const withoutEarlier = await f.subscribe();
     expect(withoutEarlier.events[0].payload.items).toEqual([
-      { id: "message", content: "without earlier version" },
+      { id: "message", kind: "agent-message", content: "without earlier version" },
     ]);
 
     f.change("without later version");
     f.versionRead.mockResolvedValueOnce("without later version").mockResolvedValueOnce(null);
     const withoutLater = await f.subscribe();
     expect(withoutLater.events[0].payload.items).toEqual([
-      { id: "message", content: "without later version" },
+      { id: "message", kind: "agent-message", content: "without later version" },
     ]);
 
     await f.subscribe();

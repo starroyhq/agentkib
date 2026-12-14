@@ -28,6 +28,7 @@ import type { HostScopeReplica } from "./scope-replica";
 import type { SessionScopeShadow } from "./session-scope-shadow";
 import type { lanAddresses } from "./service";
 import type { createWebControlState } from "./web-control-state";
+import type { QueuedUploadCustodyReader } from "./attachments";
 
 export interface WebDevice {
   /** Code-authorized browsers follow the registered workspace catalog dynamically. */
@@ -259,7 +260,7 @@ export interface WebAccessOptions {
   conversationHub?: ConversationHub;
   desktopOrigin?: string;
   dataDir: string;
-  runtimeDataDir?: string;
+  readQueuedUploadCustody?: QueuedUploadCustodyReader;
   staticDir: string;
   traceRequest?: (event: LocalRuntimeTraceEvent) => void;
   scopeShadow?: SessionScopeShadow;

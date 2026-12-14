@@ -15,6 +15,7 @@ import {
 } from "@agentkib/backend/antigravity-acp-enabled";
 import { nativeApprovalRules } from "@agentkib/backend/approval-rule-providers";
 import { LocalRuntimeTrace } from "@agentkib/backend/local-runtime-trace";
+import { readQueuedUploadCustody } from "@agentkib/backend/queued-upload-custody";
 import { webAdminReply } from "./web/admin-errors";
 import { attachHostScopeReplica, catalogScopeReader } from "./web/scope-runtime";
 import { acceptanceSession } from "./web/acceptance";
@@ -230,7 +231,6 @@ if (updatesManagedByStore && process.argv.includes("--agentkib-store-runtime")) 
   app.on("second-instance", () => {
     showMainWindow();
   });
-
   app.whenReady().then(startApplication).catch(handleStartupFailure);
 }
 
@@ -478,7 +478,7 @@ async function startApplication(): Promise<void> {
     return computerNameRead.name;
   };
   const sharedWebOptions = {
-    runtimeDataDir: profile.dataDir,
+    readQueuedUploadCustody: () => readQueuedUploadCustody(profile.dataDir),
     traceRequest: webRequestTrace.record.bind(webRequestTrace),
     scopeShadow,
     scopeRuntime: () => runtimeHandshake,

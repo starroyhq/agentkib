@@ -26,6 +26,7 @@ import {
   MAX_ACP_PROMPT_BYTES,
 } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { SerialSessionQueue } from "../../../../packages/backend/src/sessions/serial-session-queue";
+import { readQueuedUploadCustody } from "../../../../packages/backend/src/sessions/queued-upload-custody";
 import { DevinManagedRunner } from "../../../../packages/backend/src/agents/devin/devin-managed-runner";
 import { DevinSessionProvider } from "../../../../packages/backend/src/agents/devin/session-provider";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
@@ -501,7 +502,7 @@ describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () 
       { draft: true },
     );
     expect(upload.status).toBe(201);
-    const store = new AttachmentStore(f.attachmentsDir, f.data);
+    const store = new AttachmentStore(f.attachmentsDir, () => readQueuedUploadCustody(f.data));
     for (const operation of ["queue-add", "send"] as const) {
       const requestId = randomUUID();
       const input = await store.inputForAgent(

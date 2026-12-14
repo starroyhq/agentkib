@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
 import { acquirePortableFileLease } from "@agentkib/backend/managed-session-lock";
+import { readQueuedUploadCustody } from "@agentkib/backend/queued-upload-custody";
 import { DatabaseSync } from "node:sqlite";
 import { AttachmentStore } from "./attachments";
 
@@ -65,7 +66,7 @@ describe("private attachment input storage", () => {
       "text/plain",
       () => {},
     );
-    const guarded = new AttachmentStore(dir, runtime);
+    const guarded = new AttachmentStore(dir, () => readQueuedUploadCustody(runtime));
     const cleanup = await guarded.captureSessionRemoval("task");
     const ledger = join(runtime, "codex-managed");
     await mkdir(ledger, { recursive: true });

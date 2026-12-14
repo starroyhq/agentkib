@@ -1,5 +1,5 @@
 import { acquirePortableFileLease } from "@agentkib/backend/managed-session-lock";
-import { readQueuedUploadCustody } from "@agentkib/backend/queued-upload-custody";
+import type { readQueuedUploadCustody } from "@agentkib/backend/queued-upload-custody";
 import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
@@ -138,6 +138,7 @@ async function withLibrary<T>(directory: string, run: () => Promise<T>): Promise
 }
 
 type UploadScope = Pick<Attachment, "deviceId" | "sessionId">;
+export type QueuedUploadCustodyReader = () => ReturnType<typeof readQueuedUploadCustody>;
 const scopeKey = ({ deviceId, sessionId }: UploadScope) => JSON.stringify([deviceId, sessionId]);
 const requestKey = (owner: UploadScope & { requestId: string }) =>
   JSON.stringify([owner.deviceId, owner.sessionId, owner.requestId]);
@@ -146,10 +147,10 @@ export class AttachmentStore {
   private queue: Promise<unknown> = Promise.resolve();
   constructor(
     private readonly directory: string,
-    private readonly runtimeDataDir?: string,
+    private readonly readQueuedUploadCustody?: QueuedUploadCustodyReader,
   ) {}
   private unverifiedOwners(requests: AttachmentRequest[]) {
-    const pending = this.runtimeDataDir ? readQueuedUploadCustody(this.runtimeDataDir) : [];
+    const pending = this.readQueuedUploadCustody ? this.readQueuedUploadCustody() : [];
     if (pending === null) return null;
     const pins = new Set(requests.filter(({ settled }) => !settled).map(requestKey));
     return new Set(pending.filter((owner) => !pins.has(requestKey(owner))).map(scopeKey));

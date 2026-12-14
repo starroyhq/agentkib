@@ -1820,6 +1820,28 @@ it.each([
       controlOutcome: "not-dispatched",
       reason: "control-outcome-unconfirmed",
     });
+    const beforeRestart = vi.fn();
+    await expect(
+      f.web.sessionProviders.restartWorker(
+        "antigravity",
+        {
+          sessionId,
+          workspaceId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: blocked.runtimeBootId,
+          expectedRevision: blocked.revision,
+          turnId: blocked.turnId,
+          experimentalEnabled: true,
+        },
+        beforeRestart,
+      ),
+    ).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "control-outcome-unconfirmed",
+    });
+    expect(beforeRestart).not.toHaveBeenCalled();
     expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
   }
 });

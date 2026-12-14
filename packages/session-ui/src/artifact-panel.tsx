@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentProps,
@@ -148,6 +149,9 @@ export function ArtifactPanel({
   const docked = placement ? placement !== "overlay" : wide;
   const isFilePanel = !alternate;
   const dockWidth = wide && !placement && (open || present) ? width : undefined;
+  // Changing defaultSize re-registers the panel and cancels an active grip.
+  // Remember resizes for the next mount, even when a file arrives during this one.
+  const initialWidth = useMemo(() => dockWidth?.current, [dockWidth]);
   const { panel, panelApi, moving } = useArtifactDockMotion(
     open,
     dockWidth,
@@ -243,7 +247,7 @@ export function ArtifactPanel({
         id="conversation-files"
         elementRef={panel}
         panelRef={panelApi}
-        defaultSize={reservesWidth ? (placement ? previewWidth : width.current) : 0}
+        defaultSize={reservesWidth ? (placement ? previewWidth : initialWidth) : 0}
         minSize={reservesWidth ? (placement ? previewWidth : fileDockMinWidth) : 0}
         maxSize={reservesWidth ? (placement ? previewWidth : `${fileDockMaxPercent}%`) : 0}
         groupResizeBehavior="preserve-pixel-size"

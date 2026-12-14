@@ -344,6 +344,7 @@ function renderEarlyGrip(width: number) {
   );
   vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
     function (this: HTMLElement) {
+      if (this.hasAttribute("data-separator")) return 640;
       return this.id === "conversation-files" ? 641 : 0;
     },
   );
@@ -352,6 +353,7 @@ function renderEarlyGrip(width: number) {
   const handle = dock.previousElementSibling!;
   vi.spyOn(dock, "getBoundingClientRect").mockReturnValue(new DOMRect(1001 - width, 0, width, 600));
   const x = 1000 - width;
+  vi.spyOn(handle, "getBoundingClientRect").mockReturnValue(new DOMRect(x, 0, 1, 600));
   const pointer = { pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: 10 };
   const move = (delta: number) => {
     fireEvent.pointerMove(handle, { ...pointer, clientX: x - delta });
@@ -359,6 +361,9 @@ function renderEarlyGrip(width: number) {
     return Number(dock.style.flexGrow) * 10;
   };
   return {
+    update,
+    dock,
+    handle,
     motion: slides[0],
     down: () => fireEvent.pointerDown(handle, pointer),
     up: () => fireEvent.pointerUp(handle, { ...pointer, buttons: 0 }),
@@ -386,4 +391,43 @@ it.each([264, 295])("starts dragging at %ipx before the column reaches its minim
   expect(move(-70)).toBeCloseTo(320);
   up();
   expect(move(100)).toBeCloseTo(320);
+});
+
+it("keeps the same grip when a file finishes loading after the first resize", () => {
+  type Resize = (
+    entries: Pick<ResizeObserverEntry, "target" | "contentRect" | "borderBoxSize">[],
+  ) => void;
+  const listeners = new Set<Resize>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private readonly notify: Resize) {}
+      observe(element: Element) {
+        if (element.id === "conversation-files") listeners.add(this.notify);
+      }
+      unobserve() {}
+      disconnect() {
+        listeners.delete(this.notify);
+      }
+    },
+  );
+  const { down, up, move, update, dock, handle } = renderEarlyGrip(264);
+  down();
+  expect(move(85)).toBeCloseTo(349);
+  expect(handle).toHaveAttribute("data-separator", "active");
+  const rect = new DOMRect(652, 0, 349, 600);
+  vi.mocked(dock.getBoundingClientRect).mockReturnValue(rect);
+  const entry = {
+    target: dock,
+    contentRect: rect,
+    borderBoxSize: [{ inlineSize: 349, blockSize: 600 }],
+  };
+  act(() => {
+    for (const notify of listeners) notify([entry]);
+  });
+  update(true, "File ready");
+  expect(screen.getByText("File ready")).toBeVisible();
+  expect(handle).toHaveAttribute("data-separator", "active");
+  expect(move(180)).toBeCloseTo(444);
+  up();
 });

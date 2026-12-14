@@ -5,7 +5,8 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { WorkerReportPart, WorkerReportView } from "@agentkib/runtime-protocol";
 import { openManagedLedger, withManagedLedgerReader } from "./managed-ledger";
-import type { ReportDelivery } from "./report-delivery";
+import type { ReportDelivery, ReportPart } from "./report-delivery";
+import { joinReports, reportIsUrgent } from "./orchestration/report-batch-text";
 
 type WorkerReportProof = {
   type: "native-message" | "request";
@@ -55,20 +56,71 @@ export function rememberWorkerReport(
   });
 }
 
-function insertReportView(database: DatabaseSync, sessionId: string, delivery: ReportDelivery) {
-  const parts = delivery.parts?.every(({ meta }) => meta) ? delivery.parts : undefined;
-  // The request proof is needed for transfer even when there is no structured report card.
-  const view: WorkerReportView = {
-    reportId: delivery.reportId,
-    parts: parts?.map(({ meta }) => meta!) ?? [],
-    ...(parts?.map(({ text }) => text).join("\n\n") !== delivery.text
-      ? { omittedDetails: true }
-      : {}),
+function reportView(
+  reportId: string,
+  text: string,
+  ordered: readonly ReportPart[] = [],
+): WorkerReportView {
+  if (!ordered.length || ordered.some(({ meta }) => !meta)) return { reportId, parts: [] };
+  const texts = ordered.map((part) => part.text);
+  const omitted = texts.join("\n\n") !== text;
+  // Reuse the original truncation policy. A different permutation of the
+  // complete parts must never be described as omitted details.
+  if (omitted && joinReports(texts, (i) => reportIsUrgent(ordered[i]!)) !== text)
+    return { reportId, parts: [] };
+  return {
+    reportId,
+    parts: ordered.map(({ meta }) => meta!),
+    ...(omitted && { omittedDetails: true }),
   };
+}
+
+function insertReportView(database: DatabaseSync, sessionId: string, delivery: ReportDelivery) {
+  const view = reportView(delivery.reportId, delivery.text, delivery.parts);
   return (
     database
       .prepare("INSERT OR IGNORE INTO worker_report_deliveries VALUES(?,?,?)")
       .run(sessionId, delivery.reportId, JSON.stringify(view)).changes === 1
+  );
+}
+
+function matchesReportView(report: ReportDelivery, raw: string): boolean {
+  const view: unknown = JSON.parse(raw);
+  const parts = report.parts;
+  if (
+    !parts?.length ||
+    !item(view) ||
+    view.reportId !== report.reportId ||
+    !Array.isArray(view.parts) ||
+    view.parts.length !== parts.length
+  )
+    return false;
+
+  let ordered: readonly ReportPart[] = parts;
+  if (
+    !isDeepStrictEqual(
+      view.parts,
+      parts.map(({ meta }) => meta),
+    )
+  ) {
+    // A verified first attempt may permute the body without moving scheduler
+    // segments. An exact event identity and matching metadata prove each part.
+    const pending = new Map(parts.map((part) => [part.meta?.eventId, part]));
+    if (pending.size !== parts.length) return false;
+    const reordered: ReportPart[] = [];
+    for (const meta of view.parts as WorkerReportPart[]) {
+      const part = meta?.eventId && pending.get(meta.eventId);
+      if (!part || !isDeepStrictEqual(part.meta, meta)) return false;
+      pending.delete(meta.eventId);
+      reordered.push(part);
+    }
+    ordered = reordered;
+  }
+
+  const expected = reportView(report.reportId, report.text, ordered);
+  return (
+    expected.parts.length === parts.length &&
+    (expected.omittedDetails === true) === (view.omittedDetails === true)
   );
 }
 
@@ -113,7 +165,11 @@ export function bindWorkerReportMessageInTransaction(
     );
     if (!reportIds.every((id) => count.get(sessionId, id))) return false;
     database
-      .prepare("INSERT OR IGNORE INTO worker_report_messages VALUES(?,?,?,?,?)")
+      .prepare(
+        `INSERT INTO worker_report_messages VALUES(?,?,?,?,?)
+         ON CONFLICT(session_id,proof_type,proof_id,fingerprint) DO UPDATE SET report_ids='[]'
+           WHERE excluded.proof_type='request' AND excluded.report_ids='[]'`,
+      )
       .run(sessionId, proof.type, proof.id, fingerprint(text), JSON.stringify(reportIds));
     return true;
   } catch {
@@ -281,27 +337,47 @@ export function transferWorkerReportViews(
   const copy = database.prepare(
     "INSERT OR IGNORE INTO worker_report_deliveries SELECT ?,report_id,view FROM worker_report_deliveries WHERE session_id=? AND report_id=?",
   );
-  const emptyView = database.prepare(
-    "INSERT OR IGNORE INTO worker_report_deliveries VALUES(?,?,?)",
-  );
   for (const id of ids) {
     copy.run(target, source, id);
-    emptyView.run(
+    insertReportView(
+      database,
       target,
-      id,
-      JSON.stringify({
-        reportId: id,
-        parts: id === report.reportId ? (report.parts ?? []).flatMap(({ meta }) => meta ?? []) : [],
-      }),
+      id === report.reportId
+        ? report
+        : {
+            reportId: id,
+            text: report.text,
+          },
     );
+  }
+  let verifiedIds = ids;
+  if (report.parts?.length) {
+    const row = database
+      .prepare("SELECT view FROM worker_report_deliveries WHERE session_id=? AND report_id=?")
+      .get(target, report.reportId);
+    if (
+      ids.length !== 1 ||
+      ids[0] !== report.reportId ||
+      typeof row?.view !== "string" ||
+      !verifiedReportView(report, row.view)
+    )
+      verifiedIds = [];
   }
   bindWorkerReportMessageInTransaction(
     database,
     target,
     { type: "request", id: requestId },
-    ids,
+    verifiedIds,
     report.text,
   );
+}
+
+function verifiedReportView(report: ReportDelivery, raw: string) {
+  try {
+    return matchesReportView(report, raw);
+  } catch {
+    return false;
+  }
 }
 
 /** A transfer may already own this (session, batch) key. When the body changes,
@@ -323,31 +399,9 @@ export function reportViewIds(
         const row = database
           .prepare("SELECT view FROM worker_report_deliveries WHERE session_id=? AND report_id=?")
           .get(sessionId, report.reportId);
-        if (typeof row?.view !== "string") return [];
-        const view: unknown = JSON.parse(row.view);
-        if (!item(view) || view.reportId !== report.reportId || !Array.isArray(view.parts))
-          return [];
-        const bound = ids ?? [report.reportId];
-        if (
-          !view.parts.length ||
-          isDeepStrictEqual(
-            view.parts,
-            parts.map(({ meta }) => meta),
-          )
-        )
-          return bound;
-        // A verified first attempt may have ordered the body without moving
-        // scheduler segments. Require both exact metadata and that same body.
-        const pending = new Map(parts.map((part) => [part.meta?.eventId, part]));
-        const texts: string[] = [];
-        if (pending.size !== parts.length) return [];
-        for (const meta of view.parts as WorkerReportPart[]) {
-          const part = meta?.eventId && pending.get(meta.eventId);
-          if (!part || !isDeepStrictEqual(part.meta, meta)) return [];
-          pending.delete(meta.eventId);
-          texts.push(part.text);
-        }
-        return !pending.size && texts.join("\n\n") === report.text ? bound : [];
+        return typeof row?.view === "string" && verifiedReportView(report, row.view)
+          ? (ids ?? [report.reportId])
+          : [];
       }) ?? []
     );
   } catch {
@@ -391,7 +445,7 @@ function reconcileStagedView(
          WHERE session_id=? AND proof_type='request' AND proof_id=? AND report_ids=?)`,
     )
     .get(...key, lead.sessionId, requestId, JSON.stringify([report.reportId]));
-  if (typeof staged?.view !== "string") return;
+  if (typeof staged?.view !== "string" || verifiedReportView(report, staged.view)) return;
   let original: WorkerReportPart[] = [];
   try {
     const view: unknown = JSON.parse(staged.view);
@@ -400,8 +454,6 @@ function reconcileStagedView(
   } catch {
     // A damaged projection can only fall back to native text.
   }
-  const remaining = report.parts.flatMap(({ meta }) => meta ?? []);
-  if (remaining.length === report.parts.length && isDeepStrictEqual(remaining, original)) return;
   // The same lead can regain the same batch in another generation. Any
   // other request or native binding makes this view historical and immutable.
   const referenced = database
@@ -433,18 +485,14 @@ function reconcileStagedView(
       isDeepStrictEqual(match, meta)
     );
   });
-  // A cleared transfer can already carry a first-attempt permutation. Match
-  // every event and the exact joined body before preserving that view.
-  if (verified && original.length === remaining.length) {
-    const texts = new Map(report.parts.map(({ meta, text }) => [meta!.eventId, text]));
-    if (original.map((part) => texts.get(part.eventId)).join("\n\n") === report.text) return;
-  }
-  const aligned = verified && report.parts.map(({ text }) => text).join("\n\n") === report.text;
-  // Keep the batch identity and all receipts and fingerprints. An empty view
-  // still identifies a report for queue authorization, but carries no card.
+  // Keep the batch identity, historical views and all receipts. A staged
+  // projection can be rebuilt only from verified remaining segments.
+  const view = verified
+    ? reportView(report.reportId, report.text, report.parts)
+    : { reportId: report.reportId, parts: [] };
   database
     .prepare("UPDATE worker_report_deliveries SET view=? WHERE session_id=? AND report_id=?")
-    .run(JSON.stringify({ reportId: report.reportId, parts: aligned ? remaining : [] }), ...key);
+    .run(JSON.stringify(view), ...key);
 }
 
 function collectView(
@@ -543,7 +591,9 @@ function projectItems(
             const hash = fingerprint(event.content);
             const matched = rows.find((row) => row.fingerprint === hash);
             if (!matched) continue;
-            const view = collectView(database, sessionId, JSON.parse(matched.report_ids));
+            const ids = JSON.parse(matched.report_ids) as string[];
+            if (!ids.length) return clean;
+            const view = collectView(database, sessionId, ids);
             if (view) return { ...clean, worker_reports: view };
           }
           return clean;

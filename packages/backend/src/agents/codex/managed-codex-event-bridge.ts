@@ -126,18 +126,47 @@ export class ManagedCodexEventBridge {
     }
   }
 
-  acceptStartedTurn(id: string, revision: number, startedAt?: unknown) {
+  observeStartedTurn(
+    turn: { id?: unknown; status?: unknown; startedAt?: unknown },
+    revision = this.state.revision,
+  ) {
+    const { id, status, startedAt } = turn;
+    if (typeof id !== "string" || status !== "inProgress") return;
+    const threadId = this.state.nativeId;
+    if (this.state.turnId === id) {
+      const source = this.#source;
+      if (
+        source?.id === id &&
+        source.threadId === threadId &&
+        source.owner === this.terminalOwner()
+      )
+        this.#recordStart(source, startedAt);
+      return;
+    }
+    if (
+      this.state.turnId !== null ||
+      this.state.status !== "idle" ||
+      this.state.lastTurnId === id ||
+      this.state.revision !== revision
+    )
+      return;
     this.state.acceptStartedTurn(id, revision);
-    if (this.state.nativeId) this.#start(this.state.nativeId, id, startedAt);
+    if (threadId) this.#start(threadId, id, startedAt);
   }
 
   #start(threadId: string, id: string, startedAt: unknown) {
     const source = this.#source;
     if (source && source.id === id && source.threadId === threadId) {
-      source.startedAt ??= startedAt;
+      if (source.owner === this.terminalOwner()) this.#recordStart(source, startedAt);
       return;
     }
     this.#source = { id, threadId, startedAt, owner: this.terminalOwner() };
+  }
+
+  #recordStart(source: TurnSource, startedAt: unknown) {
+    if (startedAt == null) return;
+    if (source.startedAt == null) source.startedAt = startedAt;
+    else if (source.startedAt !== startedAt) source.conflict = true;
   }
 
   /** Capture at intake, before a queued write can outlive the assignment. All

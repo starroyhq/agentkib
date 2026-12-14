@@ -642,9 +642,13 @@ function fixture(
 describe("Codex Worker terminal evidence", () => {
   const end = Date.parse("2026-12-01T10:00:59Z");
 
-  it.each(["thread/queue/start", "turn/start"])(
-    "retains the hosted %s reply start without a separate start notification",
-    async (rpc) => {
+  it.each(
+    (["thread/queue/start", "turn/start"] as const).flatMap((rpc) =>
+      (["none", "missing", "null", "late"] as const).map((notification) => ({ rpc, notification })),
+    ),
+  )(
+    "retains the hosted $rpc reply start with $notification start notification",
+    async ({ rpc, notification }) => {
       const f = fixture();
       f.setServerUserAgent(rpc === "turn/start" ? "agentkib/0.147.0" : "agentkib/0.167.0");
       if (rpc === "turn/start") f.withoutQueue();
@@ -677,7 +681,23 @@ describe("Codex Worker terminal evidence", () => {
         });
         expect(permit).toMatchObject({ accepted: true });
         const turn = { id: "host-turn-" + offset, status: "inProgress", startedAt: firstEnd + 1 };
-        f.intercept((method) => (method === rpc ? { turn } : undefined));
+        const notify = () =>
+          writer.emit("notification", {
+            method: "turn/started",
+            params: {
+              threadId: nativeId,
+              turn: {
+                id: turn.id,
+                status: turn.status,
+                ...(notification === "null" && { startedAt: null }),
+              },
+            },
+          });
+        f.intercept((method) => {
+          if (method !== rpc) return;
+          if (notification === "missing" || notification === "null") notify();
+          return { turn };
+        });
         expect(
           await provider.ownerWaitSchedule({
             ...request,
@@ -689,6 +709,7 @@ describe("Codex Worker terminal evidence", () => {
         ended.mockImplementation((...args: unknown[]) => {
           if (args[1] === turn.id) signal.resolve(args);
         });
+        if (notification === "late") notify();
         writer.complete({ id: turn.id, completedAt: firstEnd + offset });
         const args = await signal.promise;
         expect(args[8]).toEqual(
@@ -700,6 +721,57 @@ describe("Codex Worker terminal evidence", () => {
                 source: "native",
                 atMs: (firstEnd + 2) * 1000,
                 precisionMs: 1000,
+              },
+        );
+      }
+    },
+  );
+
+  it.each(["missing", "null", "late", "conflicting"] as const)(
+    "checks the direct reply start with %s start notification",
+    async (notification) => {
+      const f = fixture();
+      const start = Math.floor(Date.now() / 1000) - 2;
+      for (const delta of [-1, 1]) {
+        const id = "direct-turn-" + delta;
+        const notified = (server: (typeof f.servers)[number]) =>
+          server.emit("notification", {
+            method: "turn/started",
+            params: {
+              threadId: nativeId,
+              turn: {
+                id,
+                status: "inProgress",
+                ...(notification === "null" && { startedAt: null }),
+                ...(notification === "conflicting" && { startedAt: start - 2 }),
+              },
+            },
+          });
+        f.intercept((method, _, server) => {
+          if (method !== "turn/start") return;
+          if (notification !== "late") notified(server);
+          return { turn: { id, status: "inProgress", startedAt: start } };
+        });
+        const signal = Promise.withResolvers<unknown[]>();
+        f.web.observeLanes({
+          turnEnded: (...args) => {
+            if (args[1] === id) signal.resolve(args);
+          },
+          waiting: () => {},
+        });
+        expect(await f.send()).toMatchObject({ accepted: true });
+        const writer = f.servers.at(-1)!;
+        if (notification === "late") notified(writer);
+        writer.complete({ id, completedAt: start + delta });
+        expect((await signal.promise)[8]).toEqual(
+          delta < 0 || notification === "conflicting"
+            ? undefined
+            : {
+                turnId: id,
+                outcome: "completed",
+                source: "native",
+                precisionMs: 1000,
+                atMs: (start + delta) * 1000,
               },
         );
       }
@@ -5764,8 +5836,10 @@ describe("Codex Plan mode", () => {
           params: { threadId: nativeId, threadSettings: { model: "model-b" } },
         });
       } else if (change === "turn") {
+        const turn = { id: "next-native-turn", status: "inProgress" };
+        f.intercept((method) => (method === "turn/start" ? { turn } : undefined));
         expect(await control(f, "send")).toMatchObject({ accepted: true });
-        server.complete();
+        server.complete({ id: turn.id });
       } else {
         const record = readManagedRecord(f.root, f.summary.id)!;
         if (change === "owner") saveManagedRecord(f.root, { ...record, released: true });

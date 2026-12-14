@@ -226,8 +226,11 @@ describe("SessionDirectory", () => {
       agent: NamedSession["agent"] = "codex",
     ): NamedSession => ({ ...first, id, title: "Session " + id, agent, updated_at: at(seconds) });
     const order = () =>
-      Array.from(document.querySelectorAll<HTMLElement>("[data-session-menu-row]"), (entry) =>
-        entry.dataset.directoryAnchor?.slice("session:".length),
+      Array.from(
+        document.querySelectorAll<HTMLElement>(
+          '.session-directory-tree [data-directory-anchor^="session:"]',
+        ),
+        (entry) => entry.dataset.directoryAnchor?.slice("session:".length),
       );
     function patch(id: string, fields: Record<string, unknown>) {
       const decoded = conversationCatalogPatch({
@@ -241,6 +244,15 @@ describe("SessionDirectory", () => {
       continuation: { status: "running", executionLocation: "agentkib" },
       externalTurn: null,
     });
+
+    function expectCRunning() {
+      expect(
+        screen
+          .getByRole("button", { name: /^Session C/ })
+          .closest("[data-session-menu-row]")
+          ?.querySelector(".text-status-running"),
+      ).toBeInTheDocument();
+    }
 
     it.each(MANAGED_AGENTS)(
       "O-A1 promotes the unselected %s row only on an activity timestamp",
@@ -268,6 +280,7 @@ describe("SessionDirectory", () => {
         }
         patch("C", running(1));
         rerender(<SessionDirectory />);
+        expectCRunning();
         expect(order()).toEqual(["A", "B", "C"]);
         patch("C", { updatedAt: at(4) });
         rerender(<SessionDirectory />);
@@ -292,33 +305,31 @@ describe("SessionDirectory", () => {
       expect(order()).toEqual(["P", "C", "A", "B"]);
     });
 
-    it("O-A3 keeps a real drag stable through activity and puts new rows below pins", () => {
-      hub.sessions = [row("A", 3), row("B", 2), row("C", 1), { ...row("P", 0), pinned: true }];
-      hub.selected = undefined;
-      const { rerender } = render(<SessionDirectory />);
-      const snapshot = () =>
-        JSON.parse(localStorage.getItem("agentkib.session-directory-order")!).sessionOrder;
-      dragEntry(
-        screen.getByRole("button", { name: /^Session B/ }),
-        screen.getByRole("button", { name: /^Session A/ }),
-      );
-      expect(order()).toEqual(["P", "B", "A", "C"]);
-      const saved = snapshot();
-      expect(saved[first.workspace_id]).toContain("C");
-      patch("C", { ...running(1), updatedAt: at(4) });
-      rerender(<SessionDirectory />);
-      expect(order()).toEqual(["P", "B", "A", "C"]);
-      expect(
-        screen
-          .getByRole("button", { name: /^Session C/ })
-          .closest("[data-session-menu-row]")
-          ?.querySelector(".text-status-running"),
-      ).toBeInTheDocument();
-      hub.sessions = [...hub.sessions, row("D", 5)];
-      rerender(<SessionDirectory />);
-      expect(order()).toEqual(["P", "D", "B", "A", "C"]);
-      expect(snapshot()).toEqual(saved);
-    });
+    it.each([5, 0])(
+      "O-A3 keeps a real drag stable and puts an unranked row at t=%i below pins",
+      (time) => {
+        hub.sessions = [row("A", 3), row("B", 2), row("C", 1), { ...row("P", 0), pinned: true }];
+        hub.selected = undefined;
+        const { rerender } = render(<SessionDirectory />);
+        const snapshot = () =>
+          JSON.parse(localStorage.getItem("agentkib.session-directory-order")!).sessionOrder;
+        dragEntry(
+          screen.getByRole("button", { name: /^Session B/ }),
+          screen.getByRole("button", { name: /^Session A/ }),
+        );
+        expect(order()).toEqual(["P", "B", "A", "C"]);
+        const saved = snapshot();
+        expect(saved[first.workspace_id]).toContain("C");
+        patch("C", { ...running(1), updatedAt: at(4) });
+        rerender(<SessionDirectory />);
+        expect(order()).toEqual(["P", "B", "A", "C"]);
+        expectCRunning();
+        hub.sessions = [...hub.sessions, row("D", time)];
+        rerender(<SessionDirectory />);
+        expect(order()).toEqual(["P", "D", "B", "A", "C"]);
+        expect(snapshot()).toEqual(saved);
+      },
+    );
 
     it("O-A5 O-A6 keeps the lead and both lists stable on interleaved status frames", () => {
       const lead: NamedSession = {

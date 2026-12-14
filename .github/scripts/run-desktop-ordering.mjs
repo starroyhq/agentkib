@@ -1,5 +1,6 @@
 // Opt-in packaged acceptance. A synthetic native transcript changes between
 // launches, independently of the managed host's activity clock.
+// The package must include #1037 (no-op drag) and #1045 (reset by group).
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -51,26 +52,26 @@ function project(scratch, home, name, letters) {
 }
 
 async function openGroup(page, project, expected) {
-  const workspaceId = await page.evaluate(async (workspace) => {
+  const { workspaceId, rows } = await page.evaluate(async (workspace) => {
     const api = window.agentkibDesktop;
     const row = await api.workspace.add(workspace);
     await api.workspace.refreshSessions(row.id, true);
-    await api.home.refreshDiscovery(true);
-    return row.id;
+    // Join any in-flight discovery before taking a single snapshot.
+    await api.home.refreshDiscovery(true, true);
+    const { sessions } = (await window.desktopConversation.request("/catalog")).body;
+    return {
+      workspaceId: row.id,
+      rows: sessions
+        .filter((session) => session.workspace_id === row.id)
+        .sort((left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at))
+        .map(({ id, title }) => ({ id, title })),
+    };
   }, project.workspace);
-  const ids = await (
-    await page.waitForFunction(
-      async ({ workspaceId, name, expected }) => {
-        const { sessions } = (await window.desktopConversation.request("/catalog")).body;
-        const rows = sessions.filter((row) => row.workspace_id === workspaceId);
-        if (rows.length !== expected.length) return false;
-        rows.sort((left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at));
-        const entries = rows.map((row) => [row.title?.slice(name.length + 1), row.id]);
-        return entries.map(([label]) => label).join("") === expected && Object.fromEntries(entries);
-      },
-      { workspaceId, name: project.name, expected },
-    )
-  ).jsonValue();
+  assert.deepEqual(
+    rows.map(({ title }) => title),
+    [...expected].map((label) => project.name + " " + label),
+  );
+  const ids = Object.fromEntries(rows.map(({ id }, index) => [expected[index], id]));
   const tree = page.locator(".session-directory-tree");
   const folder = tree.locator(
     "[data-directory-anchor=" + JSON.stringify("workspace:" + workspaceId) + "]",
@@ -83,16 +84,36 @@ async function openGroup(page, project, expected) {
         "] [data-session-entry]",
     );
   const check = async (order, saved) => {
-    await page.waitForFunction(
-      ({ order, ids }) => {
-        const actual = Array.from(
-          document.querySelectorAll(".session-directory-tree [data-session-menu-row]"),
-          (el) => el.dataset.directoryAnchor.slice(8),
-        ).filter((id) => Object.values(ids).includes(id));
-        return (
-          actual.length === order.length && [...order].every((label, i) => actual[i] === ids[label])
-        );
-      },
+    await page.evaluate(
+      ({ order, ids }) =>
+        new Promise((resolve, reject) => {
+          const labels = new Map(
+            Object.entries(ids).map(([label, id]) => ["session:" + id, label]),
+          );
+          const signal = AbortSignal.timeout(15_000);
+          const update = () => {
+            const rows = document.querySelectorAll(
+              '.session-directory-tree [data-directory-anchor^="session:"]',
+            );
+            const actual = Array.from(rows, (row) => labels.get(row.dataset.directoryAnchor))
+              .filter((label) => label !== undefined)
+              .join("");
+            if (actual !== order && !signal.aborted) return;
+            observer.disconnect();
+            signal.removeEventListener("abort", update);
+            if (signal.aborted)
+              reject(new Error("Expected directory order " + order + ", got " + actual));
+            else resolve();
+          };
+          const observer = new MutationObserver(update);
+          observer.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributeFilter: ["data-directory-anchor"],
+          });
+          signal.addEventListener("abort", update, { once: true });
+          update();
+        }),
       { order, ids },
     );
     const preference = await page.evaluate(
@@ -142,9 +163,10 @@ async function openGroup(page, project, expected) {
     const end = await row(target).boundingBox();
     assert.ok(start && end);
     assert.equal(await origin.getAttribute("draggable"), "true");
+    // A system pointer move with no buttons pressed can interrupt a macOS
+    // drag before it starts. Cross the drag threshold immediately after down.
     await page.mouse.down();
     try {
-      await paint();
       await page.mouse.move(start.x + 26, start.y + start.height / 2, { steps: 5 });
       await paint();
       await page.mouse.move(end.x + 40, end.y + 5, { steps: 6 });
@@ -183,16 +205,15 @@ await withDesktopAcceptanceSequence({
         .find((p) => p.url().startsWith("app://bundle/index.html"));
       assert.ok(page, "Missing desktop window");
       page.setDefaultTimeout(15_000);
-      await page.waitForFunction(
-        async () =>
-          window.desktopConversation &&
-          (await window.agentkibDesktop.account.request({ operation: "status" })).phase ===
-            "signed-out",
-      );
-      await page
+      const workbench = page
         .locator(".activity-bar-item")
-        .and(page.getByRole("button", { name: /^(Workbench|工作台|ワークベンチ)$/ }))
-        .click();
+        .and(page.getByRole("button", { name: /^(Workbench|工作台|ワークベンチ)$/ }));
+      await workbench.waitFor();
+      const phase = await page.evaluate(
+        async () => (await window.agentkibDesktop.account.request({ operation: "status" })).phase,
+      );
+      assert.equal(phase, "signed-out");
+      await workbench.click();
       const main = await openGroup(page, prepared.first, stage === 0 ? "ABC" : "DCAB");
       const other = await openGroup(page, prepared.second, "XY");
       if (stage === 0) {

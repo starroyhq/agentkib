@@ -89,3 +89,44 @@ export async function leadToolResult(name, input, call) {
     ? refusedLeadTool("worker-probe-failed")
     : refusedLeadTool("control-outcome-unconfirmed", "unknown");
 }
+
+const LEAD_PAUSES = {
+  "auto-turn-limit":
+    "AgentKib paused this Project Agent's delegation: its automatic turns reached the limit. Type a message here to continue.",
+  "restart-confirmation-required":
+    "AgentKib paused this Project Agent's delegation after it restarted. Type a message here to continue.",
+  "report-undelivered":
+    "AgentKib paused this Project Agent's delegation: it could not confirm a report reached this session. Resume it in AgentKib.",
+  "authorization-changed":
+    "AgentKib paused this Project Agent's delegation: the device that set it up no longer has the access it needs. Resume it in AgentKib.",
+  "usage-limit":
+    "AgentKib is holding Project Agent reports while Claude Code waits after a rate limit.",
+};
+
+export function leadPauseNote(reason) {
+  if (!reason) return "AgentKib resumed this Project Agent's delegation.";
+  return (
+    LEAD_PAUSES[reason] ?? "AgentKib paused this Project Agent's delegation. Resume it in AgentKib."
+  );
+}
+
+export function applyLeadPause(state, lead) {
+  const previous = state.leadPaused;
+  state.leadPaused =
+    !lead || typeof lead !== "object"
+      ? undefined
+      : typeof lead.paused === "string"
+        ? lead.paused.slice(0, 64)
+        : null;
+  if (state.leadPaused !== previous) state.dirty = true;
+  return previous;
+}
+
+export function holdsLeadReport(reason, independent) {
+  return (
+    reason === undefined ||
+    reason === "authorization-changed" ||
+    reason === "usage-limit" ||
+    (reason === "user-paused" && independent !== true)
+  );
+}

@@ -215,7 +215,8 @@ export function ArtifactBrowser({
   const copy = artifactCopy(locale, surface);
   const titleId = useId();
   const [localOpen, setLocalOpen] = useState(false);
-  const open = (controlledOpen ?? localOpen) && Boolean(access?.device?.files);
+  const filesAllowed = Boolean(access?.device?.files);
+  const open = (controlledOpen ?? localOpen) && filesAllowed;
   const setOpen = useCallback(
     (value: boolean) => {
       setLocalOpen(value);
@@ -691,274 +692,268 @@ export function ArtifactBrowser({
   }
   return (
     <>
-      {showTrigger && access?.device?.files && (
+      {showTrigger && filesAllowed && (
         <Button variant="ghost" className="min-h-11" onClick={() => setOpen(true)}>
           <FolderOpen size={16} />
           {copy.title}
         </Button>
       )}
-      {(access?.device?.files || alternate) && (
-        <ArtifactPanel
-          open={open || !!alternate}
-          releaseOnClose={tab === "preview" || entry?.previewKind === "html"}
-          alternate={alternate?.content}
-          labelledBy={alternate?.labelledBy ?? titleId}
-          onClose={alternate?.onClose ?? (() => setOpen(false))}
-        >
-          <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5">
-            <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <SheetTitle id={titleId} className="min-w-0 flex-1 truncate text-[13px] font-semibold">
-              {copy.title}
-            </SheetTitle>
-            <SheetClose
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-8 shrink-0 rounded-md text-muted-foreground"
-                  aria-label={copy.close}
-                  title={copy.close}
-                />
-              }
-            >
-              <X className="size-4" aria-hidden="true" />
-            </SheetClose>
-          </header>
-          <Tabs
-            key={browserSerial}
-            value={tab}
-            onValueChange={(value) => setTab(value as typeof tab)}
-            className="min-h-0 flex-1 gap-0"
+      {/* Keep the closed panel mounted long enough to reset dock motion state.
+          A permission change still discards any retained file view immediately. */}
+      <ArtifactPanel
+        key={filesAllowed ? "files" : "activity"}
+        open={open || !!alternate}
+        releaseOnClose={tab === "preview" || entry?.previewKind === "html"}
+        alternate={alternate?.content}
+        labelledBy={alternate?.labelledBy ?? titleId}
+        onClose={alternate?.onClose ?? (() => setOpen(false))}
+      >
+        <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5">
+          <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <SheetTitle id={titleId} className="min-w-0 flex-1 truncate text-[13px] font-semibold">
+            {copy.title}
+          </SheetTitle>
+          <SheetClose
+            render={
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-8 shrink-0 rounded-md text-muted-foreground"
+                aria-label={copy.close}
+                title={copy.close}
+              />
+            }
           >
-            <div className="shrink-0 border-b border-border/60 px-3 pt-2">
-              <div className="flex min-w-0 items-center">
-                <label className="flex min-w-0 flex-1 items-center gap-3">
-                  <span className="shrink-0 text-[11px] text-muted-foreground">
-                    {copy.directory}
-                  </span>
+            <X className="size-4" aria-hidden="true" />
+          </SheetClose>
+        </header>
+        <Tabs
+          key={browserSerial}
+          value={tab}
+          onValueChange={(value) => setTab(value as typeof tab)}
+          className="min-h-0 flex-1 gap-0"
+        >
+          <div className="shrink-0 border-b border-border/60 px-3 pt-2">
+            <div className="flex min-w-0 items-center">
+              <label className="flex min-w-0 flex-1 items-center gap-3">
+                <span className="shrink-0 text-[11px] text-muted-foreground">{copy.directory}</span>
+                <Select
+                  items={roots.map((workspace) => ({
+                    value: workspace.id,
+                    label: workspace.name,
+                  }))}
+                  value={workspaceId || null}
+                  onValueChange={(value) => value !== null && setWorkspaceId(value)}
+                >
+                  <SelectTrigger
+                    aria-label={copy.directory}
+                    className="min-w-0 flex-1 rounded-md border-border/70 bg-background px-2 text-xs shadow-none focus-visible:ring-2"
+                  >
+                    <SelectValue className="min-w-0 truncate" placeholder={copy.directory} />
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    {roots.map((workspace) => (
+                      <SelectItem key={workspace.id} value={workspace.id}>
+                        {workspace.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </label>
+            </div>
+            {!roots.length && !loading && !error && (
+              <p className="pt-2 text-xs text-muted-foreground">{copy.authorize}</p>
+            )}
+            <TabsList
+              variant="line"
+              className={`mt-2 grid h-9 w-full gap-0 p-0 ${views.length === 4 ? "grid-cols-4" : "grid-cols-3"}`}
+              aria-label={copy.views}
+            >
+              {views.map((value) => (
+                <TabsTrigger
+                  key={value}
+                  value={value}
+                  title={copy[value]}
+                  className="h-9 min-w-0 px-1 text-xs after:bg-primary group-data-horizontal/tabs:after:inset-x-3 group-data-horizontal/tabs:after:bottom-0 group-data-horizontal/tabs:after:h-px group-data-[variant=line]/tabs-list:focus-visible:bg-accent"
+                >
+                  <span className="min-w-0 truncate">{copy[value]}</span>
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </div>
+          <TabsContent
+            value={tab}
+            className={
+              tab === "preview"
+                ? "flex min-h-0 flex-1 flex-col"
+                : "min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
+            }
+          >
+            {tab === "preview" && open && livePreview}
+            {tab === "diff" && (
+              <>
+                <div className="flex items-center gap-2">
                   <Select
-                    items={roots.map((workspace) => ({
-                      value: workspace.id,
-                      label: workspace.name,
-                    }))}
-                    value={workspaceId || null}
-                    onValueChange={(value) => value !== null && setWorkspaceId(value)}
+                    items={[
+                      { value: "worktree", label: copy.worktree },
+                      { value: "staged", label: copy.staged },
+                      { value: "commit", label: copy.commit },
+                    ]}
+                    value={kind}
+                    onValueChange={(value) => value !== null && setKind(value)}
                   >
                     <SelectTrigger
-                      aria-label={copy.directory}
-                      className="min-w-0 flex-1 rounded-md border-border/70 bg-background px-2 text-xs shadow-none focus-visible:ring-2"
+                      aria-label={copy.diffKind}
+                      className="h-11 w-full bg-background text-sm sm:h-9"
                     >
-                      <SelectValue className="min-w-0 truncate" placeholder={copy.directory} />
+                      <SelectValue />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
-                      {roots.map((workspace) => (
-                        <SelectItem key={workspace.id} value={workspace.id}>
-                          {workspace.name}
-                        </SelectItem>
-                      ))}
+                      <SelectItem value="worktree">{copy.worktree}</SelectItem>
+                      <SelectItem value="staged">{copy.staged}</SelectItem>
+                      <SelectItem value="commit">{copy.commit}</SelectItem>
                     </SelectContent>
                   </Select>
-                </label>
-              </div>
-              {!roots.length && !loading && !error && (
-                <p className="pt-2 text-xs text-muted-foreground">{copy.authorize}</p>
-              )}
-              <TabsList
-                variant="line"
-                className={`mt-2 grid h-9 w-full gap-0 p-0 ${views.length === 4 ? "grid-cols-4" : "grid-cols-3"}`}
-                aria-label={copy.views}
-              >
-                {views.map((value) => (
-                  <TabsTrigger
-                    key={value}
-                    value={value}
-                    title={copy[value]}
-                    className="h-9 min-w-0 px-1 text-xs after:bg-primary group-data-horizontal/tabs:after:inset-x-3 group-data-horizontal/tabs:after:bottom-0 group-data-horizontal/tabs:after:h-px group-data-[variant=line]/tabs-list:focus-visible:bg-accent"
-                  >
-                    <span className="min-w-0 truncate">{copy[value]}</span>
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-            </div>
-            <TabsContent
-              value={tab}
-              className={
-                tab === "preview"
-                  ? "flex min-h-0 flex-1 flex-col"
-                  : "min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
-              }
-            >
-              {tab === "preview" && open && livePreview}
-              {tab === "diff" && (
-                <>
-                  <div className="flex items-center gap-2">
-                    <Select
-                      items={[
-                        { value: "worktree", label: copy.worktree },
-                        { value: "staged", label: copy.staged },
-                        { value: "commit", label: copy.commit },
-                      ]}
-                      value={kind}
-                      onValueChange={(value) => value !== null && setKind(value)}
-                    >
-                      <SelectTrigger
-                        aria-label={copy.diffKind}
-                        className="h-11 w-full bg-background text-sm sm:h-9"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent alignItemWithTrigger={false}>
-                        <SelectItem value="worktree">{copy.worktree}</SelectItem>
-                        <SelectItem value="staged">{copy.staged}</SelectItem>
-                        <SelectItem value="commit">{copy.commit}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  {kind === "commit" && (
-                    <label className="block space-y-2 text-sm">
-                      {copy.commitSha}
-                      <Input
-                        className="block h-11 w-full rounded-lg border bg-background px-3 text-sm sm:h-9"
-                        value={oid}
-                        onChange={(e) => setOid(e.target.value)}
-                      />
-                      <Button
-                        className="min-h-11"
-                        disabled={loading || !oid}
-                        onClick={() => void load()}
-                      >
-                        {copy.view}
-                      </Button>
-                    </label>
-                  )}
-                  {diff && (
-                    <>
-                      {(diff.binary || diff.submodule || diff.encoding_lossy || diff.truncated) && (
-                        <p className="text-sm">{copy.partial}</p>
-                      )}
-                      <pre className="max-h-[60dvh] max-w-full overflow-auto rounded border p-3 text-xs">
-                        {diff.patch || copy.noChanges}
-                      </pre>
-                    </>
-                  )}
-                  {diff === null && <p className="text-sm">{copy.noDiff}</p>}
-                </>
-              )}
-              {error && tab !== "preview" && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <p role="alert" className="break-words text-sm text-destructive-text">
-                    {error.text}
-                  </p>
-                  {error.retry && (
-                    <Button
-                      variant="outline"
-                      size="content"
-                      disabled={loading}
-                      onClick={error.retry}
-                    >
-                      {copy.retry}
-                    </Button>
-                  )}
                 </div>
-              )}
-              {loading &&
-                tab !== "preview" &&
-                (entry
-                  ? !ticket
-                  : tab === "diff"
-                    ? !diff
-                    : tab === "files"
-                      ? !listing
-                      : !artifacts.length) && (
-                  <LoadingSkeleton
-                    label={copy.loading}
-                    layout={entry || tab === "diff" ? "code" : "list"}
-                  />
-                )}
-              {fileView && !entry && (
-                <div className="min-w-0 space-y-3">
-                  {tab === "files" && listing?.parentId && (
+                {kind === "commit" && (
+                  <label className="block space-y-2 text-sm">
+                    {copy.commitSha}
+                    <Input
+                      className="block h-11 w-full rounded-lg border bg-background px-3 text-sm sm:h-9"
+                      value={oid}
+                      onChange={(e) => setOid(e.target.value)}
+                    />
                     <Button
-                      className="h-11 gap-2 px-2 text-xs text-muted-foreground sm:h-9"
-                      variant="ghost"
-                      disabled={loading}
-                      onClick={() => void load(listing.parentId)}
+                      className="min-h-11"
+                      disabled={loading || !oid}
+                      onClick={() => void load()}
                     >
-                      <ArrowLeft className="size-3.5" aria-hidden="true" />
-                      {copy.parent}
+                      {copy.view}
                     </Button>
-                  )}
-                  <ul className="min-w-0 divide-y divide-border/60">
-                    {(tab === "files" ? (listing?.entries ?? []) : artifacts).map((item) => {
-                      const Icon =
-                        item.kind === "directory"
-                          ? Folder
-                          : item.previewKind === "image"
-                            ? Image
-                            : item.previewKind === "text"
-                              ? FileText
-                              : File;
-                      return (
-                        <li key={item.id} className="min-w-0">
-                          <Button
-                            variant="ghost"
-                            size="content"
-                            disabled={loading}
-                            className="group flex min-h-14 w-full min-w-0 items-center justify-start gap-3 rounded-lg px-2 py-2.5 text-left font-normal hover:bg-muted/60"
-                            aria-label={item.name}
-                            title={item.name}
-                            onClick={() => void preview(item)}
-                          >
-                            <Icon
-                              className="size-4 shrink-0 text-muted-foreground"
-                              aria-hidden="true"
-                            />
-                            <span className="min-w-0 flex-1 truncate text-sm">{item.name}</span>
-                            {item.kind === "file" && (
-                              <span
-                                className="shrink-0 text-[11px] tabular-nums text-muted-foreground"
-                                aria-hidden="true"
-                              >
-                                {formatFileSize(item.size, locale)}
-                              </span>
-                            )}
-                            <ChevronRight
-                              className="size-3.5 shrink-0 text-muted-foreground/50 group-hover:text-foreground"
-                              aria-hidden="true"
-                            />
-                          </Button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                  {!error &&
-                    !loading &&
-                    !(tab === "files" ? listing?.entries.length : artifacts.length) && (
-                      <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed px-4 py-8 text-center text-muted-foreground">
-                        <FolderOpen className="size-5" aria-hidden="true" />
-                        <p className="text-xs">{copy.empty}</p>
-                      </div>
+                  </label>
+                )}
+                {diff && (
+                  <>
+                    {(diff.binary || diff.submodule || diff.encoding_lossy || diff.truncated) && (
+                      <p className="text-sm">{copy.partial}</p>
                     )}
-                  {tab === "artifacts" && cursor && (
-                    <div className="space-y-2 border-t pt-3">
-                      <p className="text-xs leading-5 text-muted-foreground">{copy.earlierHint}</p>
-                      <Button
-                        className="min-h-11 w-full gap-2 rounded-lg text-xs sm:min-h-9"
-                        variant="ghost"
-                        disabled={loading}
-                        onClick={() => void load(undefined, cursor)}
-                      >
-                        {copy.earlier}
-                      </Button>
+                    <pre className="max-h-[60dvh] max-w-full overflow-auto rounded border p-3 text-xs">
+                      {diff.patch || copy.noChanges}
+                    </pre>
+                  </>
+                )}
+                {diff === null && <p className="text-sm">{copy.noDiff}</p>}
+              </>
+            )}
+            {error && tab !== "preview" && (
+              <div className="flex flex-wrap items-center gap-2">
+                <p role="alert" className="break-words text-sm text-destructive-text">
+                  {error.text}
+                </p>
+                {error.retry && (
+                  <Button variant="outline" size="content" disabled={loading} onClick={error.retry}>
+                    {copy.retry}
+                  </Button>
+                )}
+              </div>
+            )}
+            {loading &&
+              tab !== "preview" &&
+              (entry
+                ? !ticket
+                : tab === "diff"
+                  ? !diff
+                  : tab === "files"
+                    ? !listing
+                    : !artifacts.length) && (
+                <LoadingSkeleton
+                  label={copy.loading}
+                  layout={entry || tab === "diff" ? "code" : "list"}
+                />
+              )}
+            {fileView && !entry && (
+              <div className="min-w-0 space-y-3">
+                {tab === "files" && listing?.parentId && (
+                  <Button
+                    className="h-11 gap-2 px-2 text-xs text-muted-foreground sm:h-9"
+                    variant="ghost"
+                    disabled={loading}
+                    onClick={() => void load(listing.parentId)}
+                  >
+                    <ArrowLeft className="size-3.5" aria-hidden="true" />
+                    {copy.parent}
+                  </Button>
+                )}
+                <ul className="min-w-0 divide-y divide-border/60">
+                  {(tab === "files" ? (listing?.entries ?? []) : artifacts).map((item) => {
+                    const Icon =
+                      item.kind === "directory"
+                        ? Folder
+                        : item.previewKind === "image"
+                          ? Image
+                          : item.previewKind === "text"
+                            ? FileText
+                            : File;
+                    return (
+                      <li key={item.id} className="min-w-0">
+                        <Button
+                          variant="ghost"
+                          size="content"
+                          disabled={loading}
+                          className="group flex min-h-14 w-full min-w-0 items-center justify-start gap-3 rounded-lg px-2 py-2.5 text-left font-normal hover:bg-muted/60"
+                          aria-label={item.name}
+                          title={item.name}
+                          onClick={() => void preview(item)}
+                        >
+                          <Icon
+                            className="size-4 shrink-0 text-muted-foreground"
+                            aria-hidden="true"
+                          />
+                          <span className="min-w-0 flex-1 truncate text-sm">{item.name}</span>
+                          {item.kind === "file" && (
+                            <span
+                              className="shrink-0 text-[11px] tabular-nums text-muted-foreground"
+                              aria-hidden="true"
+                            >
+                              {formatFileSize(item.size, locale)}
+                            </span>
+                          )}
+                          <ChevronRight
+                            className="size-3.5 shrink-0 text-muted-foreground/50 group-hover:text-foreground"
+                            aria-hidden="true"
+                          />
+                        </Button>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {!error &&
+                  !loading &&
+                  !(tab === "files" ? listing?.entries.length : artifacts.length) && (
+                    <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed px-4 py-8 text-center text-muted-foreground">
+                      <FolderOpen className="size-5" aria-hidden="true" />
+                      <p className="text-xs">{copy.empty}</p>
                     </div>
                   )}
-                </div>
-              )}
-              {fileView && previewContent(true)}
-            </TabsContent>
-          </Tabs>
-        </ArtifactPanel>
-      )}
+                {tab === "artifacts" && cursor && (
+                  <div className="space-y-2 border-t pt-3">
+                    <p className="text-xs leading-5 text-muted-foreground">{copy.earlierHint}</p>
+                    <Button
+                      className="min-h-11 w-full gap-2 rounded-lg text-xs sm:min-h-9"
+                      variant="ghost"
+                      disabled={loading}
+                      onClick={() => void load(undefined, cursor)}
+                    >
+                      {copy.earlier}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+            {fileView && previewContent(true)}
+          </TabsContent>
+        </Tabs>
+      </ArtifactPanel>
     </>
   );
 }

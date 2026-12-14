@@ -335,6 +335,72 @@ it("does not slide a docked activity record inside the moving column", () => {
   expect(slides[0].element).toBe(column());
 });
 
+it.each([false, true])(
+  "reopens the same record without file access after returning (reduced motion %s)",
+  (reduced) => {
+    const slides = mockDockMotion(reduced);
+    const session = {
+      client: { request: vi.fn() },
+      access: { device: { files: false } },
+      selected: "same",
+      locale: "en-US",
+    } as unknown as SessionArtifactBrowserProps["session"];
+    function Reader() {
+      const [record, select] = useState<string>();
+      return (
+        <ArtifactWorkspace
+          browser={
+            <SessionArtifactBrowser
+              session={session}
+              showTrigger={false}
+              alternate={
+                record
+                  ? {
+                      labelledBy: "title",
+                      content: (
+                        <>
+                          <h2 id="title">{record}</h2>
+                          <button onClick={() => select(undefined)}>Back</button>
+                          <button onClick={() => select("Other record")}>Next record</button>
+                        </>
+                      ),
+                      onClose: () => select(undefined),
+                    }
+                  : undefined
+              }
+            />
+          }
+        >
+          <button onClick={() => select("Activity history")}>Read record</button>
+        </ArtifactWorkspace>
+      );
+    }
+    const { container } = render(
+      <SessionPlatformProvider platform={webSessionPlatform}>
+        <Reader />
+      </SessionPlatformProvider>,
+    );
+    const column = () => container.querySelector("#conversation-files");
+    for (let visit = 0; visit < 2; visit++) {
+      fireEvent.click(screen.getByRole("button", { name: "Read record" }));
+      expect(screen.getByRole("heading", { name: "Activity history" })).toBeVisible();
+      expect(slides).toHaveLength(reduced ? 0 : visit + 1);
+      if (!reduced) {
+        expect(slides[visit].element).toBe(column());
+        expect(slides[visit].frames.maxWidth).toEqual(["0px", "360px"]);
+        act(() => slides[visit].onfinish?.());
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Next record" }));
+      expect(screen.getByRole("heading", { name: "Other record" })).toBeVisible();
+      expect(slides).toHaveLength(reduced ? 0 : visit + 1);
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+      expect(column()).toBeNull();
+      expect(screen.queryByRole("heading", { name: "Other record" })).toBeNull();
+    }
+    expect(session.client.request).not.toHaveBeenCalled();
+  },
+);
+
 function renderLinkedDock() {
   const slides = mockDockMotion();
   const request = vi.fn(async (path: string) => {

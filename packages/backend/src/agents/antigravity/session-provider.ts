@@ -69,7 +69,11 @@ import {
   antigravityWorkSlot,
   freezeAntigravityUpgrade,
 } from "./upgrade-handoff";
-import { hasPendingAntigravityRecovery, recoverColdAntigravityHistory } from "./recovery-progress";
+import {
+  antigravityWriteGuard,
+  hasPendingAntigravityRecovery,
+  recoverColdAntigravityHistory,
+} from "./recovery-progress";
 import { antigravityPromptAdmission, hasUnconfirmedAntigravityClose } from "./recovery-attachment";
 import {
   AntigravityTargets,
@@ -1132,6 +1136,28 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           record.idleCliVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity
         )
           throw new AcpUndispatchedError("session-open-elsewhere");
+        const { binding, runner } = record;
+        const lease = runner.sharedLease;
+        const writeGuard =
+          binding?.storageScope === "shared-slot" && lease
+            ? antigravityWriteGuard(
+                this.host,
+                binding,
+                lease,
+                () => {
+                  if (
+                    !this.#canOpenForWrite() ||
+                    this.#attachments.get(request.sessionId) !== record ||
+                    record.launchRevision !== this.host.launchRevision?.() ||
+                    this.#deletion.active(request.sessionId)
+                  )
+                    throw new AcpUndispatchedError("stale-or-disabled-control");
+                  this.#targets.verifyBinding(request.sessionId, record);
+                  verify();
+                },
+                { ownCommand: { requestId: request.requestId, fingerprint } },
+              )
+            : undefined;
         await record.runner.send(
           prompt,
           writeRevision(),
@@ -1143,6 +1169,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           {
             requestId: request.requestId,
             reservation: hold.reservation,
+            writeGuard,
             accepted: sendAccepted,
             onNativeUserMessage: (id) =>
               anchorWorkerReportMessage(this.host.dataDir, request.sessionId, request.requestId, {

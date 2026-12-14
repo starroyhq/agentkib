@@ -15,6 +15,7 @@ import {
 } from "./recovery-attachment";
 import {
   antigravitySettingsAttachGuard,
+  type AntigravityRecoveryContinuation,
   withRecordedAntigravityRecovery,
 } from "./recovery-progress";
 import type { AntigravityControl, AntigravitySessionHost } from "./session-host";
@@ -235,7 +236,13 @@ export class AntigravityAttachmentLifecycle {
             initialRevision,
             leadTools,
             authorize,
-            writes.markResume,
+            next.closedLease
+              ? {
+                  continuation: writes.continuation,
+                  markResume: writes.markResume,
+                  deadline: attachment?.reservation?.ticket.deadline,
+                }
+              : undefined,
           );
         }),
     );
@@ -258,7 +265,11 @@ export class AntigravityAttachmentLifecycle {
     initialRevision: number,
     leadTools: LeadToolRegistration | null,
     authorize?: () => void,
-    markResume?: () => void,
+    recovery?: {
+      continuation: AntigravityRecoveryContinuation;
+      markResume(): void;
+      deadline?: number;
+    },
   ): Promise<AntigravityRunnerRecord> {
     const { nativeId, workspaceId, workspace, registeredWorkspace, catalogWorkspace } = target;
     const launchRevision = this.host.launchRevision?.();
@@ -305,13 +316,34 @@ export class AntigravityAttachmentLifecycle {
         leadTools: leadTools ?? undefined,
         config: this.state.settings.saved(nativeId),
         confirmSettings: true,
+        recoveryWrite:
+          target.closedLease && recovery
+            ? (operation, lease) => {
+                if (lease !== target.closedLease)
+                  throw new AcpUndispatchedError("session-unavailable");
+                const guard = recovery.continuation(
+                  lease,
+                  () => {
+                    verifyAttachment();
+                    if (operation === "attach") verify();
+                  },
+                  recovery.deadline,
+                );
+                if (operation !== "attach") return guard;
+                return {
+                  ...guard,
+                  submit: (write) =>
+                    guard.submit(() => {
+                      write();
+                      recovery.markResume();
+                    }),
+                };
+              }
+            : undefined,
         verifyManagedWrite: target.binding
           ? (operation) => {
               verifyAttachment();
-              if (operation === "attach") {
-                verify();
-                markResume?.();
-              }
+              if (operation === "attach") verify();
             }
           : undefined,
         canRetireForLogin: () =>

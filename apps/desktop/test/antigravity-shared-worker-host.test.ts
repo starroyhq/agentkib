@@ -2405,7 +2405,7 @@ const competingLedgerWriter = `
     } else {
       const changed = kind === "lease"
         ? db.prepare("UPDATE managed_shared_slot_leases SET state='retired' WHERE state='active'").run()
-        : db.prepare("INSERT INTO managed_commands(request_id,session_id,fingerprint,phase) VALUES('competing',?,?,'dispatched')").run(sessionId, "fixture");
+        : db.prepare("INSERT INTO managed_commands(request_id,session_id,fingerprint,phase) VALUES('competing',?,?,?)").run(sessionId, "fixture", kind === "prepared" ? "prepared" : "dispatched");
       if (changed.changes !== 1) process.exit(2);
       db.exec("COMMIT");
     }
@@ -2527,6 +2527,251 @@ it.each(["cold", "resident"] as const)(
       expect(history.attempts()).toEqual(["not-started"]);
       await history.pollNeighbor();
     }
+  },
+);
+
+function competingRecoveryWrite(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  operation: "lease" | "prepared" | "dispatched",
+) {
+  const child = spawnSync(
+    process.execPath,
+    ["-e", competingLedgerWriter, f.web.dataDir, operation, sessionId],
+    { encoding: "utf8", timeout: 2_000 },
+  );
+  expect(child.status, child.stderr || child.error?.message).toBe(0);
+  return child.stdout;
+}
+
+it.each(["prepared", "dispatched"] as const)(
+  "does not reconnect the resident after another %s command arrives during the close",
+  async (phase) => {
+    const f = fixture(false, false, undefined, 5_000);
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const neighbor = await f.create();
+    f.appendTrajectory(f.nativeId(sessionId));
+    const live = await f.live(sessionId);
+    const start = f.writes.length;
+    const close = f.holdNextClose();
+    const sending = sendDuringSharedReload(f, sessionId, live);
+    const confirm = await Promise.race([
+      close,
+      sending.then(() => {
+        throw new Error("Close was not submitted");
+      }),
+    ]);
+    try {
+      expect(competingRecoveryWrite(f, sessionId, phase)).toBe("available");
+    } finally {
+      confirm();
+    }
+    await expect(sending).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "control-outcome-unconfirmed",
+    });
+    expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+    expect(await f.live(neighbor.sessionId)).toMatchObject({ status: "running" });
+  },
+);
+
+it.each([
+  ["session/load", "lease"],
+  ["session/load", "command"],
+  ["session/close", "lease"],
+  ["session/close", "command"],
+] as const)(
+  "does not submit a recovered %s after a competing %s change",
+  async (method, change) => {
+    const { f, sessionId, nativeId, read, late, pollNeighbor, attempts, writes } =
+      await expiredColdHistory(fixture(false, false, undefined, 5_000));
+    late();
+    await pollNeighbor();
+    const pending = AntigravityRecoveryLedger.prototype.pendingForBinding;
+    const framesThen = method === "session/load" ? 2 : 3;
+    let atFrame = false;
+    const load = AntigravityAcp.prototype.loadSession;
+    const close = AntigravityAcp.prototype.closeSession;
+    vi.spyOn(AntigravityAcp.prototype, "loadSession").mockImplementation(function (
+      this: AntigravityAcp,
+      ...args: Parameters<typeof load>
+    ) {
+      atFrame = method === "session/load" && args[0] === nativeId && writes().length === framesThen;
+      return load.apply(this, args);
+    });
+    vi.spyOn(AntigravityAcp.prototype, "closeSession").mockImplementation(function (
+      this: AntigravityAcp,
+      ...args: Parameters<typeof close>
+    ) {
+      atFrame =
+        method === "session/close" && args[0] === nativeId && writes().length === framesThen;
+      return close.apply(this, args);
+    });
+    let injected = false;
+    vi.spyOn(AntigravityRecoveryLedger.prototype, "pendingForBinding").mockImplementation(function (
+      this: AntigravityRecoveryLedger,
+      ...args: Parameters<typeof pending>
+    ) {
+      const result = pending.apply(this, args);
+      if (
+        atFrame &&
+        !injected &&
+        !args[1] &&
+        !args[2] &&
+        args[0].target.nativeId === nativeId &&
+        writes().length === framesThen
+      ) {
+        injected = true;
+        expect(
+          competingRecoveryWrite(f, sessionId, change === "lease" ? "lease" : "dispatched"),
+        ).toBe("available");
+      }
+      return result;
+    });
+    await expect(read()).rejects.toThrow();
+    expect(injected).toBe(true);
+    expect(writes()).toEqual(
+      method === "session/load"
+        ? ["session/load", "session/close"]
+        : ["session/load", "session/close", "session/load"],
+    );
+    expect(attempts()).toEqual(["closed"]);
+    await pollNeighbor();
+  },
+);
+
+it.each(["settings", "prompt"] as const)(
+  "stops before %s when another command arrives after resume",
+  async (stage) => {
+    const f = fixture(false, false, undefined, 5_000);
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    f.appendTrajectory(f.nativeId(sessionId));
+    const live = await f.live(sessionId);
+    const start = f.writes.length;
+    const compete = () =>
+      expect(competingRecoveryWrite(f, sessionId, "dispatched")).toBe("available");
+    const configure = AntigravityAcp.prototype.setConfigOption;
+    const prompt = AntigravityAcp.prototype.prompt;
+    if (stage === "settings") {
+      vi.spyOn(AntigravityAcp.prototype, "setConfigOption").mockImplementationOnce(function (
+        this: AntigravityAcp,
+        ...args: Parameters<typeof configure>
+      ) {
+        compete();
+        return configure.apply(this, args);
+      });
+    } else {
+      vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (
+        this: AntigravityAcp,
+        ...args: Parameters<typeof prompt>
+      ) {
+        compete();
+        return prompt.apply(this, args);
+      });
+    }
+    await expect(sendDuringSharedReload(f, sessionId, live)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "control-outcome-unconfirmed",
+    });
+    expect(f.writes.slice(start).map(({ method }) => method)).toEqual(
+      stage === "settings"
+        ? ["session/close", "session/resume"]
+        : [
+            "session/close",
+            "session/resume",
+            "session/set_config_option",
+            "session/set_config_option",
+          ],
+    );
+  },
+);
+
+it.each([
+  ["session/resume", -1, true],
+  ["session/resume", 0, false],
+  ["session/resume", 1, false],
+  ["session/set_config_option", -1, true],
+  ["session/set_config_option", 0, false],
+  ["session/set_config_option", 1, false],
+] as const)(
+  "checks the send ticket at %s (offset=%s, accepted=%s)",
+  async (method, offset, accepted) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    f.appendTrajectory(f.nativeId(sessionId));
+    const live = await f.live(sessionId);
+    const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now());
+    const reserve = AntigravitySharedProcess.prototype.reserveSend;
+    let deadline = Infinity;
+    vi.spyOn(AntigravitySharedProcess.prototype, "reserveSend").mockImplementationOnce(
+      async function (this: AntigravitySharedProcess, ...args: Parameters<typeof reserve>) {
+        const held = await reserve.apply(this, args);
+        deadline = held.ticket.deadline;
+        clock.mockReturnValue(deadline - 1);
+        return held;
+      },
+    );
+    let stage = "";
+    const resume = AntigravityAcp.prototype.resumeSession;
+    const configure = AntigravityAcp.prototype.setConfigOption;
+    vi.spyOn(AntigravityAcp.prototype, "resumeSession").mockImplementation(function (
+      this: AntigravityAcp,
+      ...args: Parameters<typeof resume>
+    ) {
+      stage = "session/resume";
+      return resume.apply(this, args).finally(() => {
+        stage = "";
+      });
+    });
+    vi.spyOn(AntigravityAcp.prototype, "setConfigOption").mockImplementation(function (
+      this: AntigravityAcp,
+      ...args: Parameters<typeof configure>
+    ) {
+      stage = "session/set_config_option";
+      return configure.apply(this, args).finally(() => {
+        stage = "";
+      });
+    });
+    const start = f.writes.length;
+    try {
+      await expect(
+        sendDuringSharedReload(f, sessionId, live, () => {
+          if (stage === method) clock.mockReturnValue(deadline + offset);
+        }),
+      ).resolves.toMatchObject(
+        accepted
+          ? { accepted: true }
+          : { accepted: false, controlOutcome: "not-dispatched", reason: "operation-busy" },
+      );
+    } finally {
+      clock.mockRestore();
+    }
+    expect(f.writes.slice(start).map(({ method }) => method)).toEqual(
+      accepted
+        ? [
+            "session/close",
+            "session/resume",
+            "session/set_config_option",
+            "session/set_config_option",
+            "session/prompt",
+          ]
+        : method === "session/resume"
+          ? ["session/close"]
+          : ["session/close", "session/resume"],
+    );
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("fixture binding is not active");
+    expect(
+      new AntigravityRecoveryLedger(f.web.dataDir)
+        .list({ bindingHostId: binding.binding.hostId })
+        .entries.flatMap(({ attempts }) => attempts.map(({ status }) => status)),
+    ).toEqual([accepted ? "confirmed" : method === "session/resume" ? "closed" : "unknown"]);
+    if (accepted) await f.finishTurn(sessionId);
   },
 );
 

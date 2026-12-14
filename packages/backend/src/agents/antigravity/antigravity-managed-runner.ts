@@ -11,6 +11,7 @@ import {
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { safeWebField, projectPermissionToolCall, visible } from "./runner-permission";
 import { AntigravityRunnerUpdates } from "./runner-updates";
+import type { SharedSlotLeaseHandle } from "../../sessions/shared-slot-leases";
 import type { AntigravityReservedSend, AntigravitySharedProcess } from "./shared-process";
 import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-turn-failure";
 import { isAntigravityPromptEnd, isRecord, textUpdate } from "./antigravity-frame-value";
@@ -18,7 +19,7 @@ import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { REMOTE_ERROR_CODES, type SessionPlanProgress } from "@agentkib/runtime-protocol";
 import type {
-  AcpCloseWriteGuard,
+  AcpWriteGuard,
   AcpEvent,
   AcpId,
   AcpMcpServer,
@@ -63,6 +64,7 @@ type PermissionState = AcpPermission & {
 type ReportableSend = {
   requestId: string;
   reservation?: AntigravityReservedSend;
+  writeGuard?: AcpWriteGuard;
   accepted: Promise<boolean>;
   onNativeUserMessage?: (id: string) => void;
 };
@@ -81,6 +83,7 @@ export type AntigravityAttachOptions = {
   beforeAttach?(): Promise<void>;
   beforeConfigure?(sessionId: string): Promise<void>;
   verifyManagedWrite?(operation: "attach" | "settings"): void;
+  recoveryWrite?(operation: "attach" | "settings", lease: SharedSlotLeaseHandle): AcpWriteGuard;
   lease?: { transfer(): void; release(): void };
   shared?: { owner: AntigravitySharedProcess; slotId?: string };
   /** The Project Agent MCP tools registered for this session, if any. */
@@ -297,7 +300,12 @@ export class AntigravityManagedRunner {
             },
           ]
         : [],
-      beforeDispatch: () => options.verifyManagedWrite?.("attach"),
+      beforeDispatch: options.recoveryWrite
+        ? undefined
+        : () => options.verifyManagedWrite?.("attach"),
+      writeGuard:
+        options.recoveryWrite &&
+        ((lease: SharedSlotLeaseHandle) => options.recoveryWrite!("attach", lease)),
       onEvent: (event: AcpEvent) => {
         if (!runner || runner.#closed) return;
         try {
@@ -348,20 +356,22 @@ export class AntigravityManagedRunner {
       runner.ownSharedLease(options.lease.release);
       options.lease.transfer();
     }
+    const configGuard = () => options.recoveryWrite?.("settings", attached.lease);
+    const verifyConfig = options.recoveryWrite
+      ? undefined
+      : () => options.verifyManagedWrite?.("settings");
     try {
       await options.beforeConfigure?.(runner.sessionId);
       await runner.#initializeSession(
         attached.configuration,
         initialRevision,
         options,
-        (id, value) =>
-          attached.setConfigOption(id, value, () => options.verifyManagedWrite?.("settings")),
+        (id, value) => attached.setConfigOption(id, value, verifyConfig, configGuard()),
       );
       return runner;
     } catch (error) {
-      await runner
-        .closeShared(() => options.verifyManagedWrite?.("settings"))
-        .catch(() => undefined);
+      // Cleanup is another native write and needs the same fresh authority.
+      await runner.closeShared(verifyConfig, undefined, configGuard()).catch(() => undefined);
       throw error;
     }
   }
@@ -508,7 +518,7 @@ export class AntigravityManagedRunner {
     if (antigravityOptionsChanged(before, this.#confirmedConfig)) this.invalidateSettingsScope();
   }
 
-  async closeShared(verify?: () => void, confirmLate?: () => void, guard?: AcpCloseWriteGuard) {
+  async closeShared(verify?: () => void, confirmLate?: () => void, guard?: AcpWriteGuard) {
     if (!this.#shared) return;
     if (!this.#shared.transportOpen) {
       this.#closed = true;
@@ -767,7 +777,13 @@ export class AntigravityManagedRunner {
         this.#reportableTurn = reportableTurn;
       };
       const id = await (this.#shared
-        ? this.#shared.prompt(input, verify, reporting?.requestId, reporting?.reservation)
+        ? this.#shared.prompt(
+            input,
+            verify,
+            reporting?.requestId,
+            reporting?.reservation,
+            reporting?.writeGuard,
+          )
         : (this.client as AntigravityAcp).prompt(this.sessionId, input, verify));
       this.#updates.awaitingBoundary = false;
       this.#turnId = acpIdText(id);

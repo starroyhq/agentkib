@@ -19,7 +19,7 @@ import {
   type AcpEvent,
   type AcpId,
   type AcpMcpServer,
-  type AcpCloseWriteGuard,
+  type AcpWriteGuard,
   type AntigravityAcp,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
@@ -72,6 +72,7 @@ type Attach = {
   slotId?: string;
   mcpServers?: AcpMcpServer[];
   beforeDispatch?: () => void;
+  writeGuard?: (lease: SharedSlotLeaseHandle) => AcpWriteGuard;
   onEvent: (event: AcpEvent) => void;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
@@ -88,6 +89,7 @@ type HistoryRead = HistoryTarget & {
   recovery?: {
     check(): void;
     writable(): Promise<void>;
+    writeGuard(lease: SharedSlotLeaseHandle, verify: () => void): AcpWriteGuard;
     close(
       lease: SharedSlotLeaseHandle,
       expiredLoad: AcpId,
@@ -304,6 +306,7 @@ export class AntigravitySharedProcess {
           target.nativeId,
           reference,
           target.beforeDispatch,
+          target.writeGuard?.(connection.lease),
         );
         return this.#reference(connection, target.nativeId, reference, configuration);
       } catch (error) {
@@ -400,6 +403,7 @@ export class AntigravitySharedProcess {
           await recovery.writable();
           verify();
         };
+        const writeGuard = recovery.writeGuard(connection.lease, verifyReference);
         if (expired.phase === "closing") {
           await recheck();
           await recovery.close(connection.lease, expired.id, async (reserve, confirmedLate) => {
@@ -433,12 +437,13 @@ export class AntigravitySharedProcess {
           // The earlier new load finished, but its cleanup could not write.
           await recheck();
           await this.#request(connection, () =>
-            connection.client.closeSession(nativeId, verify, expired.id),
+            connection.client.closeSession(nativeId, verify, expired.id, writeGuard),
           );
         }
         return await this.#loadHistory(connection, nativeId, reference, verify, coldScope, {
           id: expired.id,
           recheck,
+          writeGuard,
         });
       } finally {
         this.#forget(connection, target.nativeId, reference);
@@ -457,7 +462,7 @@ export class AntigravitySharedProcess {
     reference: Reference,
     verify?: () => void,
     coldScope?: string,
-    recovery?: { id: AcpId; recheck(): Promise<void> },
+    recovery?: { id: AcpId; recheck(): Promise<void>; writeGuard: AcpWriteGuard },
   ) {
     const updates: Record<string, unknown>[] = [];
     let bytes = 0;
@@ -471,11 +476,19 @@ export class AntigravitySharedProcess {
     try {
       if (recovery) await recovery.recheck();
       await this.#request(connection, () =>
-        connection.client.loadSession(id, reference.workspace, [], verify, coldScope, recovery?.id),
+        connection.client.loadSession(
+          id,
+          reference.workspace,
+          [],
+          verify,
+          coldScope,
+          recovery?.id,
+          recovery?.writeGuard,
+        ),
       );
       if (recovery) await recovery.recheck();
       await this.#request(connection, () =>
-        connection.client.closeSession(id, verify, recovery?.id),
+        connection.client.closeSession(id, verify, recovery?.id, recovery?.writeGuard),
       );
       if (recovery) {
         await recovery.recheck();
@@ -639,6 +652,7 @@ export class AntigravitySharedProcess {
         verify?: () => void,
         requestId?: string,
         send?: AntigravityReservedSend,
+        guard?: AcpWriteGuard,
       ) =>
         this.#operation(connection, async () => {
           checked();
@@ -651,19 +665,19 @@ export class AntigravitySharedProcess {
           const reservation =
             send?.ticket ??
             (requestId && firstPrompt?.requestId === requestId ? firstPrompt : undefined);
-          return connection.client.prompt(id, input, verify, reservation);
+          return connection.client.prompt(id, input, verify, reservation, guard);
         }),
       cancel: (verify?: () => void) =>
         this.#operation(connection, async () => {
           checked();
           return connection.client.cancel(id, verify);
         }),
-      setConfigOption: (key: string, value: string, verify?: () => void) =>
+      setConfigOption: (key: string, value: string, verify?: () => void, guard?: AcpWriteGuard) =>
         this.#operation(connection, async () => {
           checked();
           if (reference.turnUncertain) throw unavailable();
           return this.#request(connection, () =>
-            connection.client.setConfigOption(id, key, value, verify),
+            connection.client.setConfigOption(id, key, value, verify, guard),
           );
         }),
       respondPermission: (request: AcpId, option: string | null, verify?: () => void) =>
@@ -671,7 +685,7 @@ export class AntigravitySharedProcess {
           checked();
           return connection.client.respondPermission(request, option, verify, id);
         }),
-      close: (verify?: () => void, confirmLate?: () => void, guard?: AcpCloseWriteGuard) =>
+      close: (verify?: () => void, confirmLate?: () => void, guard?: AcpWriteGuard) =>
         change(async () => {
           try {
             await this.#request(connection, () =>
@@ -720,9 +734,33 @@ export class AntigravitySharedProcess {
     if (connection.refs.get(id) === reference) connection.refs.delete(id);
   }
 
-  #resume(connection: Connection, id: string, target: Reference, verify?: () => void) {
+  #resume(
+    connection: Connection,
+    id: string,
+    target: Reference,
+    verify?: () => void,
+    guard?: AcpWriteGuard,
+  ) {
     return this.#request(connection, () =>
-      connection.client.resumeSession(id, target.workspace, target.mcpServers, verify),
+      connection.client.resumeSession(
+        id,
+        target.workspace,
+        target.mcpServers,
+        verify,
+        guard && {
+          deadline: guard.deadline,
+          submit: (write) =>
+            guard.submit(() => {
+              if (
+                connection !== this.#current ||
+                connection.closing ||
+                connection.refs.get(id) !== target
+              )
+                throw unavailable();
+              write();
+            }),
+        },
+      ),
     );
   }
 

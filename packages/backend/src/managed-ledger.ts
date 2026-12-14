@@ -1004,8 +1004,18 @@ export function managedSessionHasPendingCommands(dataDir: string, sessionId: str
 export function managedSessionHasPendingCommandsInLedger(
   database: DatabaseSync,
   sessionId: string,
+  own?: { requestId: string; fingerprint: string },
 ) {
-  return managedSessionHasCommandInLedger(database, sessionId, true);
+  if (
+    own &&
+    !database
+      .prepare(
+        "SELECT 1 FROM managed_commands WHERE request_id=? AND session_id=? AND fingerprint=? AND phase='dispatched'",
+      )
+      .get(own.requestId, sessionId, own.fingerprint)
+  )
+    return true;
+  return managedSessionHasCommandInLedger(database, sessionId, true, own?.requestId);
 }
 
 function managedSessionHasCommand(

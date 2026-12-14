@@ -71,6 +71,7 @@ export function sharedAntigravityHistory(
       recovery: recover && {
         check: () => recover.check(initial.binding),
         writable: recover.writable,
+        writeGuard: (lease, verify) => recover.writeGuard(initial.binding, lease, verify),
         close: (lease, expired, close) => recover.close(initial.binding, lease, expired, close),
       },
     });

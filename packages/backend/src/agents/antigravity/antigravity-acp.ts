@@ -15,7 +15,7 @@ import {
   type AcpPromptBlock,
 } from "../../acp-prompt-attachments";
 import { windowsProcessTree, type WindowsProcessTree } from "../../native-process";
-import { isAntigravityPromptEnd, isRecord } from "./antigravity-frame-value";
+import { isAntigravityPromptEnd, isRecord, promptProgress } from "./antigravity-frame-value";
 import { hasText } from "../../session-events";
 import { MAX_IMAGE_RECORD_BYTES, MAX_SESSION_IMAGE_BYTES } from "../../session-images";
 import { versionAtLeast } from "../../native-version";
@@ -29,7 +29,7 @@ export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
 export const MAX_ACP_PROMPT_BYTES = 64 * 1024;
 const SHARED_PROMPT_TIMEOUT_MS = 5 * 60_000;
 export type AcpId = bigint | string;
-export type AcpCloseWriteGuard = {
+export type AcpWriteGuard = {
   deadline?: number;
   submit(write: () => void): void;
 };
@@ -163,55 +163,6 @@ type PendingRequest = {
   toolProgress?: Map<string, { rank: number; output: number }>;
   coldHistoryScope?: string;
 };
-
-// Tool content replaces the previous snapshot. Keep only the high-water mark,
-// never the output itself. Even a stream of growing snapshots is frame-size bounded.
-function toolOutputSize(content: unknown) {
-  if (!Array.isArray(content)) return 0;
-  let size = 0;
-  for (const block of content) {
-    if (!isRecord(block) || block.type !== "content" || !isRecord(block.content)) continue;
-    const { type, text } = block.content;
-    if (type === "text" && typeof text === "string")
-      size += text.replace(/\p{White_Space}/gu, "").length;
-  }
-  return size;
-}
-
-// Called only for accepted updates. Tool IDs have already passed the per-session cap.
-function promptProgress(prompt: PendingRequest, update: Record<string, unknown>) {
-  const { sessionUpdate, toolCallId, content, status } = update;
-  if (sessionUpdate === "agent_message_chunk" || sessionUpdate === "agent_thought_chunk")
-    return (
-      isRecord(content) &&
-      content.type === "text" &&
-      typeof content.text === "string" &&
-      hasText(content.text)
-    );
-  if (
-    (sessionUpdate !== "tool_call" && sessionUpdate !== "tool_call_update") ||
-    typeof toolCallId !== "string" ||
-    !toolCallId
-  )
-    return false;
-  const states = (prompt.toolProgress ??= new Map());
-  const previous = states.get(toolCallId);
-  const rank =
-    status === "completed" || status === "failed"
-      ? 3
-      : status === "in_progress"
-        ? 2
-        : status === "pending"
-          ? 1
-          : status === undefined && sessionUpdate === "tool_call_update"
-            ? (previous?.rank ?? 0)
-            : 0;
-  if (previous && rank < previous.rank) return false;
-  const output = rank === 2 ? toolOutputSize(content) : 0;
-  if (previous?.rank === rank && output <= previous.output) return false;
-  states.set(toolCallId, { rank, output });
-  return true;
-}
 
 /** The leader can exit before the remaining members of its detached group. */
 async function confirmGroupExit(pid: number, afterExit: () => void, shared: boolean) {
@@ -435,7 +386,7 @@ export class AntigravityAcp {
     value: string,
     beforeDispatch?: () => void,
     expiredLoad?: AcpId,
-    guard?: AcpCloseWriteGuard,
+    guard?: AcpWriteGuard,
   ): Promise<AcpId> {
     return this.#serialize(async () => {
       if (!this.#ready().closeSession) throw new AcpUndispatchedError("unsupported-operation");
@@ -570,33 +521,40 @@ export class AntigravityAcp {
     beforeDispatch?: () => void,
     coldHistoryScope?: string,
     recoveredLoad?: AcpId,
+    guard?: AcpWriteGuard,
   ): Promise<AcpId> {
-    return this.#attach(
-      "session/load",
-      value,
-      cwd,
-      mcpServers,
+    return this.#attach("session/load", value, cwd, mcpServers, {
       beforeDispatch,
       coldHistoryScope,
       recoveredLoad,
-    );
+      guard,
+    });
   }
   resumeSession(
     value: string,
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
+    guard?: AcpWriteGuard,
   ): Promise<AcpId> {
-    return this.#attach("session/resume", value, cwd, mcpServers, beforeDispatch);
+    return this.#attach("session/resume", value, cwd, mcpServers, { beforeDispatch, guard });
   }
   #attach(
     method: "session/load" | "session/resume",
     value: string,
     cwd: string,
-    mcpServers: AcpMcpServer[] = [],
-    beforeDispatch?: () => void,
-    coldHistoryScope?: string,
-    recoveredLoad?: AcpId,
+    mcpServers: AcpMcpServer[],
+    {
+      beforeDispatch,
+      coldHistoryScope,
+      recoveredLoad,
+      guard,
+    }: {
+      beforeDispatch?: () => void;
+      coldHistoryScope?: string;
+      recoveredLoad?: AcpId;
+      guard?: AcpWriteGuard;
+    },
   ): Promise<AcpId> {
     return this.#serialize(() => {
       const compatibility = this.#ready();
@@ -620,6 +578,7 @@ export class AntigravityAcp {
         beforeDispatch,
         coldHistoryScope,
         () => this.#shared?.setPhase(value, "attaching"),
+        guard,
       );
     }, value);
   }
@@ -629,6 +588,7 @@ export class AntigravityAcp {
     configId: string,
     option: string,
     beforeDispatch?: () => void,
+    guard?: AcpWriteGuard,
   ): Promise<AcpId> {
     return this.#serialize(() => {
       this.#ready();
@@ -638,6 +598,9 @@ export class AntigravityAcp {
         { sessionId: value, configId, value: option },
         value,
         beforeDispatch,
+        undefined,
+        undefined,
+        guard,
       );
     }, value);
   }
@@ -646,6 +609,7 @@ export class AntigravityAcp {
     input: string | AcpPromptBlock[],
     beforeDispatch?: () => void,
     reservation?: AntigravityCreationReservation,
+    guard?: AcpWriteGuard,
   ): Promise<AcpId> {
     const shared = this.#shared;
     if (shared && (!this.transportOpen || shared.phase(value) !== "attached"))
@@ -695,6 +659,7 @@ export class AntigravityAcp {
                 creation.consumePrompt(reservation!, value, generation!, () =>
                   shared!.startingReservedPrompt(value),
                 )),
+            guard,
           );
           this.#cancelled.delete(value);
           this.#active.set(value, request);
@@ -1157,7 +1122,7 @@ export class AntigravityAcp {
     beforeDispatch?: () => void,
     coldHistoryScope?: string,
     commit?: () => void,
-    guard?: AcpCloseWriteGuard,
+    guard?: AcpWriteGuard,
   ): Promise<AcpId> {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
@@ -1257,7 +1222,7 @@ export class AntigravityAcp {
     value: unknown,
     beforeDispatch?: () => void,
     commit?: () => void,
-    guard?: AcpCloseWriteGuard,
+    guard?: AcpWriteGuard,
   ): Promise<void> {
     this.#check();
     const bytes = Buffer.from(stringifyAcpJson(value) + "\n");
@@ -1279,13 +1244,15 @@ export class AntigravityAcp {
     }
     beforeDispatch?.();
     let sent: Promise<void> | undefined;
+    let permitted = true;
     const submit = () => {
-      if (guard && (sent || !this.transportOpen || this.writer.writableLength > 0))
+      if (!permitted || (guard && (!this.transportOpen || this.writer.writableLength > 0)))
         throw new AcpUndispatchedError("session-unavailable");
       // The send ticket governs entry. Once written, the close has its own response budget.
       const now = this.#shared ? performance.now() : started;
       if (now >= Math.min(deadline, guard?.deadline ?? Infinity))
         throw new AcpUndispatchedError("operation-busy");
+      permitted = false;
       commit?.();
       sent = writeAcpFrame(this.writer, bytes, deadline - now, () => {
         const error = timeoutError();
@@ -1294,8 +1261,12 @@ export class AntigravityAcp {
       });
     };
     try {
-      if (guard) guard.submit(submit);
-      else submit();
+      try {
+        if (guard) guard.submit(submit);
+        else submit();
+      } finally {
+        permitted = false;
+      }
       if (!sent) throw new AcpUndispatchedError("control-outcome-unconfirmed");
       await sent;
       this.#check();

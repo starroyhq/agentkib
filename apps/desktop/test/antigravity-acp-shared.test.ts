@@ -58,6 +58,31 @@ function peer(shared: { timeout?: number; promptTimeout?: number; close?: boolea
   return { client, frames, reply, refuse, update, permission, send, start };
 }
 
+it("does not accept a late or repeated consumption of a frame permit", async () => {
+  const f = peer();
+  await f.start("A");
+  const start = f.frames.length;
+  let late!: () => void;
+  await expect(
+    f.client.closeSession("A", undefined, undefined, {
+      submit(write) {
+        late = write;
+      },
+    }),
+  ).rejects.toThrow("control-outcome-unconfirmed");
+  expect(late).toThrow("session-unavailable");
+  expect(f.frames.slice(start)).toEqual([]);
+  const closed = await f.client.closeSession("A", undefined, undefined, {
+    submit(write) {
+      write();
+      expect(write).toThrow("session-unavailable");
+    },
+  });
+  expect(f.frames.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+  f.reply(closed);
+  expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: closed });
+});
+
 it("keeps two prompts live, queues a third and settles in response-id order", async () => {
   const f = peer();
   await f.start("A", "B", "C");

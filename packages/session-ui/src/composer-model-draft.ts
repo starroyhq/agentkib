@@ -20,6 +20,8 @@ import {
 } from "@agentkib/web-client";
 import { sameModelSendState } from "./agents/session-turn-controls";
 import { verifySettingsWrite } from "./session-control-receipts";
+import { settingsTurnLocked } from "./session-settings-access";
+import { sessionTurnStatus } from "./session-turn-status";
 import { forgetPending, rememberPending } from "./conversation/sessions/pending-controls";
 
 type ModelFields = { model?: string; effort?: string | null; serviceTierId?: string | null };
@@ -658,6 +660,19 @@ export async function writeDetachedModelDraft({
         undefined)
   )
     throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+  const target = updated ?? live;
+  if (sessionTurnStatus(sessionId, target)) {
+    const [capabilities, settings] = await Promise.all([
+      client.sessionCapabilities(sessionId, agent).catch(() => undefined),
+      client.sessionSettings(sessionId, agent).catch(() => undefined),
+    ]);
+    if (
+      !stillAuthorized() ||
+      settingsTurnLocked("settings", fields, target, capabilities, settings) ||
+      (!updated && revision !== undefined && revision !== target.revision)
+    )
+      throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+  }
   const expectedRevision = updated?.revision ?? revision ?? live.revision;
   const body = { ...fields, sessionId, bootId: access.bootId, expectedRevision, requestId };
   try {

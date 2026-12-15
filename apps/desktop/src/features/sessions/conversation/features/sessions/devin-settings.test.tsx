@@ -4,7 +4,7 @@ import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sessionProviderCapabilities, type SessionSettings } from "@agentkib/web-client";
+import { sessionProviderCapabilities, type Live, type SessionSettings } from "@agentkib/web-client";
 import { SessionComposerControls } from "@agentkib/session-ui";
 import { sessionCopy } from "../../session-copy";
 import { composerModelCopy } from "@agentkib/session-ui";
@@ -14,6 +14,8 @@ afterEach(cleanup);
 
 function renderControls({
   running = false,
+  stageWhileRunning = false,
+  activeState = { status: "running" },
   writable = true,
   readRevision = 3,
   hasModel = false,
@@ -23,6 +25,8 @@ function renderControls({
   liveUsage,
 }: {
   running?: boolean;
+  stageWhileRunning?: boolean;
+  activeState?: Pick<Live, "status" | "activity" | "cancelling">;
   writable?: boolean;
   readRevision?: number;
   hasModel?: boolean;
@@ -85,6 +89,7 @@ function renderControls({
     current: { id: settings.sessionId, agent: "devin" },
     locale: "en-US",
     online: true,
+    controlReady: true,
     busy: false,
     access: {
       status: "approved",
@@ -93,14 +98,19 @@ function renderControls({
     },
     live: {
       sessionId: settings.sessionId,
-      status: running ? "running" : "idle",
+      ...(running ? activeState : { status: "idle" }),
       revision: 3,
       executionMode: "devin-print",
       usage: liveUsage,
     },
     capabilities: {
       sessionId: settings.sessionId,
-      features: { "settings-state": { available: true }, settings: { available: !running } },
+      executionMode: "devin-print",
+      status: running ? activeState.status : "idle",
+      features: {
+        "settings-state": { available: true },
+        settings: { available: !running || stageWhileRunning },
+      },
     },
     client: { sessionSettings },
     runSessionAction,
@@ -147,13 +157,6 @@ describe("permissions in an existing Devin conversation", () => {
   ] as const)("cannot change modes %s", async (_description, options) => {
     const { runSessionAction } = renderControls(options);
     const trigger = await permissionTrigger();
-    if ("running" in options) {
-      expect(trigger).toBeDisabled();
-      await userEvent.click(trigger);
-      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-      expect(runSessionAction).not.toHaveBeenCalled();
-      return;
-    }
     expect(trigger).toBeEnabled();
     await userEvent.setup().click(trigger);
     const menu = await screen.findByRole("menu");
@@ -173,9 +176,75 @@ describe("permissions in an existing Devin conversation", () => {
     expect(sessionSettings).toHaveBeenCalledWith("devin-session", "devin");
     expect(runSessionAction).not.toHaveBeenCalled();
   });
+
+  it.each([
+    { status: "running" },
+    { status: "waiting-approval" },
+    { status: "waiting-input" },
+    { status: "running", cancelling: true },
+    { status: "running", activity: "compacting" },
+  ] satisfies Pick<Live, "status" | "activity" | "cancelling">[])(
+    "saves the next-turn permission the host makes writable during %o",
+    async (activeState) => {
+      const { runSessionAction } = renderControls({
+        running: true,
+        stageWhileRunning: true,
+        activeState,
+      });
+      const user = userEvent.setup();
+      await user.click(await permissionTrigger());
+      await user.click(await screen.findByRole("menuitem", { name: /^Read only/ }));
+      expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
+        permissionMode: "auto",
+      });
+    },
+  );
+
+  it("browses a running session's catalog without acting on a denied setting", async () => {
+    const { runSessionAction } = renderControls({
+      running: true,
+      stageWhileRunning: true,
+      writable: false,
+    });
+    const user = userEvent.setup();
+    await user.click(await permissionTrigger());
+    const item = await screen.findByRole("menuitem", { name: /^Read only/ });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    await user.click(item);
+    expect(runSessionAction).not.toHaveBeenCalled();
+  });
 });
 
 describe("the model in an existing Devin conversation", () => {
+  it.each([true, false])(
+    "browses the model while active with settings grant %s",
+    async (granted) => {
+      const provider = sessionProviderCapabilities("devin")!;
+      const { runSessionAction } = renderControls({
+        running: true,
+        stageWhileRunning: granted,
+        hasModel: true,
+        provider: { ...provider, models: { ...provider.models, fastTierIds: ["priority"] } },
+      });
+      const user = userEvent.setup();
+      const copy = composerModelCopy["en-US"];
+      await user.click(
+        await screen.findByRole("button", { name: `${copy.chooseEffort}: Sol · Low` }),
+      );
+      const fast = await screen.findByRole("button", { name: copy.fast });
+      await user.click(fast);
+      if (granted)
+        await waitFor(() =>
+          expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
+            serviceTierId: "priority",
+          }),
+        );
+      else {
+        expect(fast).toBeDisabled();
+        expect(runSessionAction).not.toHaveBeenCalled();
+      }
+    },
+  );
   it("does not show live tokens as last-request usage when neither the last count nor the model limit is known", async () => {
     renderControls({
       liveUsage: { available: true, state: "ready", usedTokens: 35, contextWindow: 100 },

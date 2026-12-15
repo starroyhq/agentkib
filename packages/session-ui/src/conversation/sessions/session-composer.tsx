@@ -59,6 +59,7 @@ import {
 } from "../../composer-attachments";
 import { useDelayedBusy } from "../../delayed-busy";
 import { sessionTurnStatus } from "../../session-turn-status";
+import { settingsTurnLocked } from "../../session-settings-access";
 import type { ContextUsageHandle } from "../../context-usage-indicator";
 import type { InteractionLocale } from "../../interaction-model";
 import { parseGoalDraft, useNewSessionGoalDraft } from "../../new-session-draft";
@@ -386,7 +387,14 @@ export function SessionComposer({
     controlReady &&
     !busy &&
     !submitted &&
-    !settingsTurnActive &&
+    !settingsTurnLocked(
+      "settings",
+      { mode: nextMode },
+      live,
+      capabilities,
+      observedSettings,
+      settingsTurnActive,
+    ) &&
     session.settingsNotice?.status !== "writing"
   );
   const changeLimitedPlan = () => {

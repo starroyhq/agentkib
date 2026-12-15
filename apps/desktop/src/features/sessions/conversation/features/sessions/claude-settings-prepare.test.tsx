@@ -1242,7 +1242,7 @@ it.each([
       permissionMode: "auto",
     });
 
-    // Selected state matches terminal Auto trigger styling, and running disables changes (U44).
+    // The selected style stays visible, but unverified active options remain read-only.
     const selectedSettings = settings();
     selectedSettings.options.permissionModes!.push({ id: "auto", name: "auto", available: true });
     selectedSettings.current.permissionMode = "auto";
@@ -1257,8 +1257,13 @@ it.each([
     state.live = { ...state.live!, status: "running" };
     view.rerender(<SessionComposerControls session={state} {...props} />);
     const runningTrigger = screen.getByRole("button", { name: `${title}: ${label}` });
-    expect(runningTrigger).toBeDisabled();
-    expect(runningTrigger).toHaveClass("disabled:opacity-50", "disabled:grayscale");
+    expect(runningTrigger).toHaveClass("text-orange-600");
+    fireEvent.click(runningTrigger);
+    const activeMenu = within(await screen.findByRole("menu", { name: title }));
+    const activeChoice = activeMenu.getByRole("menuitem", { name: label });
+    expect(activeChoice).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(activeChoice);
+    expect(state.runSessionAction).toHaveBeenCalledOnce();
   },
 );
 

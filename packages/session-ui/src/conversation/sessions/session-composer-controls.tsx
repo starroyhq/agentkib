@@ -71,7 +71,11 @@ import { sessionDegradationEntry } from "../../agents/session-degradation";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useComposerModelPanel } from "../../use-composer-model-panel";
 import { useComposerModelDisplay } from "../../use-composer-model-display";
-import { canChangeRunningPolicy, isPolicyChange } from "../../session-settings-access";
+import {
+  activeSettingsEvidence,
+  activeSettingsGrant,
+  settingsTurnLocked,
+} from "../../session-settings-access";
 import {
   modelReadDenied,
   useComposerRevisionReads,
@@ -313,6 +317,7 @@ export function SessionComposerControls({
   }>();
   const nativeModels = sessionModelSettings(registeredSettings);
   const settingsExecutionScope = JSON.stringify([
+    live?.runtimeBootId,
     live?.executionMode,
     live?.connectionGeneration,
     live?.execution?.owner,
@@ -420,7 +425,8 @@ export function SessionComposerControls({
   const compacting = live?.activity === "compacting";
   const running = (live?.status !== "idle" && live?.status !== "outcome-unknown") || compacting;
   const turnActive = !!sessionTurnStatus(selected, live, current?.externalTurn);
-  const runningPolicy = canChangeRunningPolicy(declaration, currentLive, feature("settings"));
+  const settingsFieldsLocked = (fields: ComposerMutationFields) =>
+    settingsTurnLocked("settings", fields, currentLive, capabilities, scopedSettings, turnActive);
   const activeWrite = settingWrite?.scope === historyScope ? settingWrite : undefined;
   const history =
     full &&
@@ -799,7 +805,7 @@ export function SessionComposerControls({
     selected,
     load,
     retry: retrySettings,
-    runningPolicy,
+    runningSettings: activeSettingsGrant(currentLive, capabilities),
     desktop,
     desktopGoalDialog: desktop ? goalDialog?.kind : undefined,
     desktopApplyingStartupGoal: desktop && applyingStartupGoal,
@@ -858,12 +864,7 @@ export function SessionComposerControls({
       fields,
       permitted:
         full &&
-        !compacting &&
-        (!changesSettings ||
-          !turnActive ||
-          (runningPolicy &&
-            isPolicyChange(fields) &&
-            settings?.writable.policy?.available === true)),
+        (changesSettings ? !settingsWriteLocked && !settingsFieldsLocked(fields) : !compacting),
       settingsAllowed:
         !!settings?.available &&
         (desktop || settingsScopeMatches) &&
@@ -916,6 +917,17 @@ export function SessionComposerControls({
         settings?.revision === modelReceiptRevision.current &&
         (settings?.revision ?? -1) > live.revision
       ));
+  const settingsWriteLocked =
+    composerSettingsWriteLocked({
+      settings: scopedSettings,
+      online,
+      busy: disabled || busy || saving || preparingSettings,
+      stale: settingsReadStale,
+      uncertain: settingsAdmissionUnknown || !!session.blocksOutcome?.("settings"),
+      feature: feature("settings"),
+    }) ||
+    (turnActive &&
+      (!controlReady || !activeSettingsEvidence(currentLive, capabilities, scopedSettings)));
   const goalReadStale = live?.revision !== undefined && goal?.revision !== live.revision;
   const goalSnapshot = goalReadable && goal?.sessionId === selected ? goal : undefined;
   const activeGoal = goalSnapshot?.available ? goalSnapshot.goal : undefined;
@@ -936,6 +948,7 @@ export function SessionComposerControls({
     if (
       canPrepareSettings &&
       !running &&
+      !turnActive &&
       prepareComposerSettings({
         currentAuthority: currentPreparation,
         flight: settingsPreparation,
@@ -971,14 +984,14 @@ export function SessionComposerControls({
     settingsExecutionScope,
     runtimeBootId: live?.runtimeBootId,
     observed: scopedSettings,
-    ready:
-      online &&
-      full &&
-      !turnActive &&
-      !!settings?.available &&
-      controlReady &&
-      feature("settings")?.available === true,
-    write: session.writeModelSettings ?? ((fields) => runSessionAction("settings", fields)),
+    ready: full && controlReady && !settingsWriteLocked,
+    write: async (fields, mode) => {
+      if (settingsFieldsLocked(fields))
+        throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+      return session.writeModelSettings
+        ? session.writeModelSettings(fields, mode)
+        : runSessionAction("settings", fields);
+    },
     writeScope: follower ? writeScope : undefined,
     readSettings: () => load(false, "settings"),
     modelWriteInFlight,
@@ -1180,17 +1193,6 @@ export function SessionComposerControls({
     onStageGoal?.(goalDraft);
     closeGoal();
   };
-  const settingsWriteLocked = composerSettingsWriteLocked({
-    settings: scopedSettings,
-    online,
-    busy: disabled || busy || saving || preparingSettings,
-    stale: settingsReadStale,
-    uncertain:
-      settingsAdmissionUnknown || !!session.blocksOutcome?.("settings") || standaloneNoticeUnknown,
-    live,
-    capabilities,
-    feature: feature("settings"),
-  });
   const menuTitle =
     registeredSettings?.permissionField === "permissionMode"
       ? agentCopy.permission
@@ -1222,8 +1224,14 @@ export function SessionComposerControls({
     live: settingsUnavailable ? undefined : live,
     sessionId: selected,
     locale,
-    locked: settingsWriteLocked || turnActive,
-    permissionLocked: settingsWriteLocked || (turnActive && !runningPolicy),
+    locked: settingsWriteLocked || settingsFieldsLocked({ mode: "plan" }),
+    permissionLocked:
+      settingsWriteLocked ||
+      settingsFieldsLocked(
+        registeredSettings?.permissionField === "policyId"
+          ? { policyId: "" }
+          : { permissionMode: "" },
+      ),
     full,
     write: (fields, control) => mutate("settings", fields, control),
   });
@@ -1250,10 +1258,6 @@ export function SessionComposerControls({
     !permissionItems.length;
   const permissionTriggerLocked =
     providerDisabled ||
-    disabled ||
-    (turnActive &&
-      !permissionTerminalObserved &&
-      (!runningPolicy || !permissionField?.available)) ||
     !!activeWrite ||
     permissionCatalogEmpty ||
     !!nativePolicyReadOnlyReason ||
@@ -1263,9 +1267,8 @@ export function SessionComposerControls({
     permissionReadOnlyWithoutMenu;
   const modelTriggerLocked =
     providerDisabled ||
-    turnActive ||
     settingsUnavailable ||
-    (!canBrowseModelSettings && !canOpenTerminalModel);
+    (!canBrowseModelSettings && (!canOpenTerminalModel || turnActive));
   useEffect(() => {
     onPlan?.({ on: planOn, available: planAvailable });
   }, [onPlan, planOn, planAvailable]);
@@ -1529,7 +1532,7 @@ export function SessionComposerControls({
                   settingsUnavailable || modelDraft.fields ? undefined : modelReport,
                 displayFallback: settingsUnavailable ? undefined : displayModelFallback,
                 retainedEffortOptions,
-                disabled: settingsWriteLocked || turnActive,
+                disabled: settingsWriteLocked,
                 triggerDisabled: modelTriggerLocked,
                 readOnly: settingsReadOnly,
                 settingsAuthority: followerAuthority,
@@ -1564,7 +1567,7 @@ export function SessionComposerControls({
                     live,
                     ready: controlReady,
                     online,
-                    blocked: disabled || busy || running,
+                    blocked: disabled || busy || running || turnActive,
                     open: async () => !!(await runSessionAction("open-model-picker")),
                   },
                 }),
@@ -1581,7 +1584,8 @@ export function SessionComposerControls({
                     (!preparesSettings || canPrepareSettings)
                   : (provider?.models.clearEffort ?? preparesSettings),
                 onChange: (fields) => {
-                  if (settingsWriteLocked) return Promise.resolve(false);
+                  if (settingsWriteLocked || settingsFieldsLocked(fields))
+                    return Promise.resolve(false);
                   if (!isComposerModelDraft(fields)) return mutate("settings", fields);
                   modelDraft.stage(fields);
                   return Promise.resolve(true);

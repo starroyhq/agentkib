@@ -326,9 +326,11 @@ describe("responsive composer behavior", () => {
       status: "running",
       turnId: "turn",
     };
-    state.capabilities!.features = {
-      settings: { available: true },
-      "settings-state": { available: true },
+    state.capabilities = {
+      ...state.capabilities!,
+      executionMode: "dsh-follower",
+      status: "running",
+      features: { settings: { available: true }, "settings-state": { available: true } },
     };
     const preset = settings();
     preset.current.policyId = "workspace-write";
@@ -354,23 +356,28 @@ describe("responsive composer behavior", () => {
     view.rerender(<SessionComposer />);
     await act(async () => {});
     expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("button", { name: /Test Model/ })).toBeDisabled();
-    await userEvent.click(screen.getByRole("button", { name: /Execution policy: Read Only/ }));
+    await userEvent.click(screen.getByRole("button", { name: /Test Model/ }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByRole("slider")).toBeDisabled();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /Execution policy: Read Only/ }));
     await userEvent.click(
-      within(screen.getByRole("menu")).getByRole("menuitem", { name: /^Workspace Write/ }),
+      within(await screen.findByRole("menu")).getByRole("menuitem", { name: /^Workspace Write/ }),
     );
     expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
       policyId: "workspace-write",
     });
   });
 
-  it("locks model and permission controls during a turn, then uses each field grant when idle", async () => {
+  it("keeps unverified settings read-only during a turn and uses each field grant once idle", async () => {
     state.locale = "en-US";
     state.t = dictionaries["en-US"];
     state.live = { ...state.live!, executionMode: "codex-managed", status: "running" };
     const native = settings();
     native.writable.effort = { available: false };
     native.writable.restoreDefaults = { available: false };
+    native.options.policies.push({ id: "read-only", name: "Read only" });
     native.options.models.push({
       id: "second-model",
       name: "Second model",
@@ -382,10 +389,13 @@ describe("responsive composer behavior", () => {
     const model = await screen.findByRole("button", {
       name: /Select reasoning effort: Test Model/,
     });
-    expect(model).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Execution policy/ })).toBeDisabled();
     fireEvent.click(model);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(await screen.findByRole("slider")).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: /Execution policy/ }));
+    for (const option of await screen.findAllByRole("menuitem"))
+      expect(option).toHaveAttribute("aria-disabled", "true");
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     expect(state.runSessionAction).not.toHaveBeenCalled();
     state = { ...state, live: { ...state.live!, status: "idle" } };
     view.rerender(<SessionComposer />);
@@ -544,7 +554,7 @@ describe("responsive composer behavior", () => {
     expect(within(panel).queryByText(unknown)).not.toBeInTheDocument();
     expect(
       within(panel).getByRole("button", { name: composerModelCopy[locale].reset }),
-    ).toBeEnabled();
+    ).toBeDisabled();
     fireEvent.click(model);
     expect(screen.queryByText(unknown)).not.toBeInTheDocument();
     expect(state.runSessionAction).not.toHaveBeenCalled();
@@ -666,9 +676,10 @@ describe("responsive composer behavior", () => {
     });
     render(<SessionComposer />);
     const picker = await screen.findByRole("button", { name: /Test Model/ });
-    expect(picker).toBeDisabled();
     fireEvent.click(picker);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const model = within(await screen.findByRole("dialog"));
+    expect(model.getByRole("slider")).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "持续目标" }));
     expect(
       screen.getByRole("button", { name: sessionCopyForSurface("zh-CN", "web").goalUpdate }),

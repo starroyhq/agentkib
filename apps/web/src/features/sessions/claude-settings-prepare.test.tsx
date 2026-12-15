@@ -714,7 +714,7 @@ describe("Claude settings preparation", () => {
     }
   });
 
-  it("matches terminal auto trigger styling when selected and disables while running", async () => {
+  it("matches terminal auto styling and keeps unverified active choices read-only", async () => {
     const ready = settings();
     ready.options.permissionModes!.push({ id: "auto", name: "auto", available: true });
     ready.current.permissionMode = "auto";
@@ -738,12 +738,16 @@ describe("Claude settings preparation", () => {
     expect(auto).toHaveClass("text-orange-600");
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
 
-    // Running turn still disables permission changes (U44).
+    // The cached choice is readable during the turn, but it supplies no write grant.
     state.live = { ...state.live!, status: "running" };
     view.rerender(<SessionComposerControls session={state} {...props} />);
     const runningTrigger = screen.getByRole("button", { name: "Tool permissions: Auto approval" });
-    expect(runningTrigger).toBeDisabled();
-    expect(runningTrigger).toHaveClass("disabled:opacity-50", "disabled:grayscale");
+    fireEvent.click(runningTrigger);
+    const activeMenu = within(await screen.findByRole("menu", { name: "Tool permissions" }));
+    const manual = activeMenu.getByRole("menuitem", { name: /^Manual approval/ });
+    expect(manual).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(manual);
+    expect(state.runSessionAction).not.toHaveBeenCalled();
   });
 
   it.each(["resolve", "reject"] as const)(

@@ -11,6 +11,7 @@ import {
   type ResolvedHistoryReference,
   type SessionActionBody,
   type SessionActionResult,
+  type SessionSettings,
 } from "@agentkib/web-client";
 import { useSessionController } from "@/features/sessions/conversation/desktop-session-controller";
 import { pendingScope, readPending } from "@agentkib/session-ui";
@@ -450,6 +451,58 @@ describe("settings actions and their receipts", () => {
     sessionId: "original",
     runtimeBootId: "runtime",
   });
+
+  it.each([
+    { writable: true, readRevision: 1, denied: false, accepted: true },
+    { writable: false, readRevision: 1, denied: false, accepted: false },
+    { writable: true, readRevision: 0, denied: false, accepted: false },
+    { writable: true, readRevision: 1, denied: true, accepted: false },
+  ])(
+    "checks the active settings write against the current host evidence %o",
+    async ({ writable, readRevision, denied, accepted }) => {
+      const live = { ...baseIdle("original"), status: "running", sendEnabled: false };
+      const host = baseFixture(live, "codex");
+      vi.mocked(host.client.sessionCapabilities).mockResolvedValue({
+        sessionId: live.sessionId,
+        executionMode: live.executionMode!,
+        status: live.status,
+        features: {
+          fork: { available: true },
+          settings: { available: !denied },
+          "settings-state": { available: true },
+        },
+      });
+      const settings = vi.spyOn(host.client, "sessionSettings").mockResolvedValue({
+        sessionId: live.sessionId,
+        executionMode: live.executionMode,
+        revision: readRevision,
+        available: true,
+        current: { effort: "low" },
+        defaults: {},
+        writable: {
+          model: { available: true },
+          effort: { available: writable },
+          mode: { available: false },
+          policy: { available: false },
+          serviceTier: { available: false },
+          restoreDefaults: { available: false },
+        },
+        options: { models: [], policies: [], serviceTiers: [] },
+      } satisfies SessionSettings);
+      const { result } = await open(host);
+      host.request.mockImplementationOnce(async (_path, body) => ({
+        ...ack((body as SessionActionBody).requestId),
+      }));
+      await act(async () => result.current.runSessionAction("settings", { effort: "high" }));
+      if (accepted) {
+        expect(settings).toHaveBeenCalledExactlyOnceWith("original", "codex");
+        expect(host.request).toHaveBeenCalledExactlyOnceWith(
+          "managed/action",
+          expect.objectContaining({ operation: "settings", expectedRevision: 1, effort: "high" }),
+        );
+      } else expect(host.request).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     ["codex", "settings"],

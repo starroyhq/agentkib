@@ -52,7 +52,7 @@ export function useComposerRevisionReads({
   selected,
   load,
   retry,
-  runningPolicy,
+  runningSettings,
   desktop,
   desktopGoalDialog,
   desktopApplyingStartupGoal,
@@ -65,7 +65,7 @@ export function useComposerRevisionReads({
   selected: string;
   load(background: boolean, section?: "settings" | "goal"): Promise<void>;
   retry?: FailedRead;
-  runningPolicy: boolean;
+  runningSettings: boolean;
   desktop: boolean;
   desktopGoalDialog?: string;
   desktopApplyingStartupGoal: boolean;
@@ -77,11 +77,11 @@ export function useComposerRevisionReads({
   const idle = live?.status === "idle";
   useEffect(() => {
     // Idle revisions calibrate the CAS for settings and goals. Live updates
-    // during a turn matter only when the host offers a writable preset.
+    // during a turn matter only when the current host offers settings writes.
     if (
       !ready ||
       revision == null ||
-      (!idle && !runningPolicy) ||
+      (!idle && !runningSettings) ||
       revision === acknowledgedRevision?.current ||
       modelWriteInFlight?.current
     )
@@ -96,7 +96,7 @@ export function useComposerRevisionReads({
     ready,
     revision,
     idle,
-    runningPolicy,
+    runningSettings,
     load,
     desktop,
     desktopGoalDialog,
@@ -109,6 +109,7 @@ export function useComposerRevisionReads({
   useEffect(() => {
     // A later host state can recover a failed read at the same revision.
     // Typing, token output and the failed request itself don't create retries.
-    if (ready && revision != null && (idle || runningPolicy) && retry) void load(true, "settings");
-  }, [ready, revision, idle, runningPolicy, retry, load]);
+    if (ready && revision != null && (idle || runningSettings) && retry)
+      void load(true, "settings");
+  }, [ready, revision, idle, runningSettings, retry, load]);
 }

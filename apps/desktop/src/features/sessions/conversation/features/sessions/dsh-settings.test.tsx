@@ -96,6 +96,11 @@ describe("DeepSeek Harness model settings in the composer", () => {
       turnId: "turn",
     };
     const busy = { available: false, reason: "session-busy" };
+    state.capabilities = {
+      ...state.capabilities!,
+      executionMode: "dsh-follower",
+      status: "running",
+    };
     const presetSettings = {
       ...settings,
       current: { ...settings.current, policyId: "workspace-write" },
@@ -123,11 +128,18 @@ describe("DeepSeek Harness model settings in the composer", () => {
     view.rerender(<SessionComposerControls session={state} {...props} />);
     await act(async () => {});
     expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("button", { name: /DeepSeek Chat/ })).toBeDisabled();
+    const model = screen.getByRole("button", { name: /DeepSeek Chat/ });
+    await userEvent.click(model);
+    const dialog = await screen.findByRole("dialog");
+    const catalog = within(dialog);
+    fireEvent.click(catalog.getByRole("button", { name: "Select model: DeepSeek Chat" }));
+    expect(await catalog.findByRole("button", { name: "Mock One" })).toBeDisabled();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     const permissions = screen.getByRole("button", { name: /Execution policy: Read Only/ });
     expect(permissions).toBeEnabled();
-    await userEvent.click(permissions);
-    const preset = within(screen.getByRole("menu")).getByRole("menuitem", {
+    fireEvent.click(permissions);
+    const preset = within(await screen.findByRole("menu")).getByRole("menuitem", {
       name: /^Workspace Write/,
     });
     await userEvent.click(preset);
@@ -197,7 +209,7 @@ describe("DeepSeek Harness model settings in the composer", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("greys settings the executor cannot write during a turn", async () => {
+  it("allows browsing but greys model writes the executor cannot make during a turn", async () => {
     const busy = { available: false, reason: "session-busy" };
     state = {
       ...state,
@@ -216,9 +228,10 @@ describe("DeepSeek Harness model settings in the composer", () => {
     } as unknown as ReturnType<typeof useSession>;
     render(<SessionComposerControls session={state} {...props} />);
     const model = await screen.findByRole("button", { name: /DeepSeek Chat/ });
-    expect(model).toBeDisabled();
     fireEvent.click(model);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const catalog = within(await screen.findByRole("dialog"));
+    fireEvent.click(catalog.getByRole("button", { name: "Select model: DeepSeek Chat" }));
+    expect(await catalog.findByRole("button", { name: "Mock One" })).toBeDisabled();
     expect(state.runSessionAction).not.toHaveBeenCalled();
   });
 
@@ -260,9 +273,11 @@ describe("DeepSeek Harness model settings in the composer", () => {
       name: new RegExp(`^${copy.executionPolicy}:`),
     });
     expect(permissions).toHaveTextContent("Workspace Write");
-    expect(permissions).toBeDisabled();
     fireEvent.click(permissions);
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    const denied = await screen.findByRole("menuitem", { name: /^Read Only/i });
+    expect(denied).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(denied);
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     expect(state.runSessionAction).not.toHaveBeenCalled();
 
     vi.mocked(state.client.sessionSettings).mockResolvedValue({
@@ -273,8 +288,13 @@ describe("DeepSeek Harness model settings in the composer", () => {
     state.live = { ...state.live!, status: "idle", revision: 2 };
     state.capabilities!.features.settings = { available: true };
     view.rerender(<SessionComposerControls session={state} {...props} />);
-    await waitFor(() => expect(permissions).toBeEnabled());
     fireEvent.click(permissions);
+    await waitFor(() =>
+      expect(screen.getByRole("menuitem", { name: /^Read Only/i })).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      ),
+    );
     const menu = await screen.findByRole("menu");
     expect(within(menu).queryByRole("status")).not.toBeInTheDocument();
     expect(within(menu).getByRole("menuitem", { name: /^Workspace Write/ })).toBeVisible();

@@ -60,7 +60,7 @@ export function sharedAntigravityHistory(
     verify();
     return { session: initial.session, updates };
   };
-  const scoped = (id: string, workspace: string) => {
+  const scoped = (id: string, workspace: string, cursor: string | null = null) => {
     const initial = source(id, workspace);
     const identity = (current: ReturnType<typeof source>) =>
       createHash("sha256")
@@ -75,7 +75,7 @@ export function sharedAntigravityHistory(
     const key = identity(initial);
     const verify = () => {
       if (identity(source(id, workspace)) !== key)
-        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+        throw new Error(cursor ? REMOTE_ERROR_CODES.transcriptCursorStale : "session-unavailable");
     };
     const history: AntigravityHistory = {
       executable: () => `shared:${dataDir}:${key}`,
@@ -90,7 +90,12 @@ export function sharedAntigravityHistory(
   };
   return {
     async events(id: string, cursor: string | null, limit: number, workspace: string) {
-      return new AntigravityPaging(scoped(id, workspace)).readEvents(id, cursor, limit, workspace);
+      return new AntigravityPaging(scoped(id, workspace, cursor)).readEvents(
+        id,
+        cursor,
+        limit,
+        workspace,
+      );
     },
     async document(id: string, summary: Parameters<typeof finishDocument>[0], workspace: string) {
       const deadline = performance.now() + 15_000;

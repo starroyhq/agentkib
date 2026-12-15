@@ -46,6 +46,20 @@ const rowSchema = handleSchema.extend({
 type Reservation = z.infer<typeof reservationSchema>;
 export type SharedSlotLeaseHandle = z.infer<typeof handleSchema>;
 type ProcessIdentity = z.infer<typeof processSchema>;
+
+export function sameSharedProcessIdentity(
+  left: ProcessIdentity | null,
+  right: ProcessIdentity | null,
+) {
+  return (
+    left === right ||
+    (!!left &&
+      !!right &&
+      left.pid === right.pid &&
+      left.pgid === right.pgid &&
+      left.startTime === right.startTime)
+  );
+}
 type SharedSlotLease =
   | (SharedSlotLeaseHandle & { state: "intent"; process: null; recordedAt: number })
   | (SharedSlotLeaseHandle & { state: "active"; process: ProcessIdentity; recordedAt: number })
@@ -373,7 +387,7 @@ export function retireSharedSlotLease(
   dataDir: string,
   handle: SharedSlotLeaseHandle & { state: "intent" | "active" },
   now = Date.now(),
-  { busyTimeout }: { busyTimeout?: number } = {},
+  { busyTimeout, process }: { busyTimeout?: number; process?: ProcessIdentity | null } = {},
 ): boolean {
   const lease = handleSchema.parse(handle);
   const state = z.enum(["intent", "active"]).parse(handle.state);
@@ -384,7 +398,12 @@ export function retireSharedSlotLease(
       false,
       (database) => {
         const current = readLease(database, lease.authBase);
-        if (!current || current.state !== state) return false;
+        if (
+          !current ||
+          current.state !== state ||
+          (process !== undefined && !sameSharedProcessIdentity(current.process, process))
+        )
+          return false;
         return (
           database
             .prepare(`UPDATE managed_shared_slot_leases SET

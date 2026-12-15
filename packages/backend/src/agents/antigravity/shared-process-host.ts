@@ -33,7 +33,7 @@ export async function terminateOwnedAntigravityGroup(
   const signal = (name: NodeJS.Signals) => {
     const observed = macProcessExecutableIdentity(owned.pid);
     if (!observed) return antigravityProcessGroupGone(owned.pgid);
-    if (observed.startTime !== owned.startTime) return true;
+    if (observed.startTime !== owned.startTime) return antigravityProcessGroupGone(owned.pgid);
     if (observed.pgid !== owned.pgid || observed.executable !== executable) return false;
     try {
       process.kill(-owned.pgid, name);
@@ -62,6 +62,7 @@ export async function terminateOwnedAntigravityGroup(
 const host: AntigravitySharedProcessHost = {
   lock: acquireAntigravityAuthOwnershipLease,
   scanOwnership: scanAntigravityAuthProcesses,
+  groupGone: antigravityProcessGroupGone,
   inspect(pid) {
     const identity = macProcessExecutableIdentity(pid);
     return identity ? { kind: "live", ...identity } : { kind: "gone" };
@@ -77,17 +78,18 @@ const host: AntigravitySharedProcessHost = {
   },
   now: Date.now,
   wait: (ms, signal) => delay(ms, undefined, { signal }),
-  async spawn(options, slotDir, onExit, beforeLoginRetirement) {
+  async spawn(options, slotDir, lifecycle, beforeLoginRetirement) {
     const { dataDir, authBase, executable, environment, launchRevision } = options;
     if (canonicalize(dataDir) !== dataDir) throw new Error("session-unavailable");
     ensurePrivateDirectory(path.join(dataDir, "antigravity"));
     ensurePrivateDirectory(path.join(dataDir, "antigravity", "shared-slots"));
     ensurePrivateDirectory(slotDir);
-    const ticket = await prepareAntigravityControlLaunch(executable, launchRevision, environment);
-    let confirmExit!: () => void;
-    const exitConfirmed = new Promise<void>((resolve) => {
-      confirmExit = resolve;
-    });
+    const ticket = await prepareAntigravityControlLaunch(
+      executable,
+      launchRevision,
+      environment,
+      lifecycle.signature,
+    );
     let childIdentity: ReturnType<typeof macProcessExecutableIdentity>;
     return AntigravityAcp.spawn(
       ticket,
@@ -99,13 +101,13 @@ const host: AntigravitySharedProcessHost = {
         sharedSessions: {},
         traceRequest: traceAntigravityFrame,
         beforeLoginRetirement,
-        exitConfirmed,
+        ownLoginRelease: lifecycle.ownLoginRelease,
         loginEnvironment: environment,
-        afterExit: () => {
-          if (onExit()) confirmExit();
-        },
         onSpawn: (_client, child) => {
+          // The owner holds the lease and supplies its own group-exit verification.
+          child.once("close", lifecycle.onExit);
           if (!child.pid) return;
+          child.once("exit", lifecycle.onExit);
           try {
             const observed = macProcessExecutableIdentity(child.pid);
             if (observed?.pgid === child.pid && observed.executable === executable)

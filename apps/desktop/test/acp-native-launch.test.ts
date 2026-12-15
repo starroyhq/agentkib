@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { once } from "node:events";
 import { ChildProcess, execFile, type ExecFileException } from "node:child_process";
 import {
   copyFileSync,
@@ -39,6 +40,8 @@ import {
 import { antigravityLoginGate } from "../../../packages/backend/src/sessions/native-login-handoff";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
+import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
+import { readSharedSlotLease } from "../../../packages/backend/src/sessions/shared-slot-leases";
 
 vi.mock("node:child_process", async (original) => {
   const childProcess = await original<typeof import("node:child_process")>();
@@ -311,6 +314,137 @@ describe("ACP launch boundary", () => {
         vi.unstubAllEnvs();
         await closeAntigravitySharedProcesses(dataDir);
       }
+    },
+  );
+
+  it.skipIf(process.platform !== "darwin")(
+    "releases the real slot and login locks after a killed group and dispatches on the same owner",
+    async () => {
+      const { cwd } = fixture();
+      const dataDir = realpathSync(cwd);
+      const home = path.join(dataDir, "isolated-home");
+      const authBase = path.join(home, ".gemini");
+      mkdirSync(authBase, { recursive: true });
+      const executable = realpathSync(process.execPath);
+      const environment = { HOME: home };
+      const jobs: ChildProcess[] = [];
+      let slotDir: string | undefined;
+      // The native spawn, process identity, OS locks and SQLite are real. No AGY
+      // executable is started: replace its arguments with a local ACP peer.
+      const script = `
+        const fs = require('node:fs');
+        const readline = require('node:readline');
+        const lines = readline.createInterface({ input: process.stdin });
+        const result = { protocolVersion: 1,
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.31' },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } } };
+        lines.on('line', (line) => {
+          const frame = JSON.parse(line);
+          if (frame.method === 'session/prompt') fs.appendFileSync('observed', frame.params.prompt[0].text + '\\n');
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: frame.id,
+            result: frame.method === 'initialize' ? result : { stopReason: 'end_turn' } }) + '\\n');
+        });
+      `;
+      const codesign = vi.mocked(execFile);
+      const permitTestExecutable = () => {
+        codesign.mockImplementationOnce((...args) => {
+          expect(args[0]).toBe("/usr/bin/codesign");
+          queueMicrotask(() => (args.at(-1) as (error: null) => void)(null));
+          return new ChildProcess();
+        });
+      };
+      const originalSpawn = nativeLaunch.spawnVerifiedAcp;
+      const spawnFixture = vi
+        .spyOn(nativeLaunch, "spawnVerifiedAcp")
+        .mockImplementation((ticket, _args, slot, _childEnvironment, ...rest) => {
+          slotDir = slot;
+          const child = originalSpawn(ticket, ["-e", script], slot, environment, ...rest);
+          jobs.push(child);
+          return child;
+        });
+      const diagnostics = startLocalRuntimeDiagnostics(dataDir);
+      const target = { nativeId: "synthetic-native-id", workspace: dataDir, onEvent: vi.fn() };
+      const owner = antigravitySharedProcess({
+        dataDir,
+        authBase,
+        environment,
+        executable,
+        bindingHostId: "synthetic-host",
+      });
+      try {
+        permitTestExecutable();
+        const original = await owner.connect(target);
+        expect(
+          registerSharedManagedBinding(
+            dataDir,
+            {
+              sessionId: "synthetic-session",
+              provider: "antigravity",
+              nativeId: target.nativeId,
+              workspaceId: "synthetic-workspace",
+              verifiedCwd: dataDir,
+              workspaceRoot: dataDir,
+              hostId: "synthetic-host",
+              slotId: original.lease.slotId,
+              storageScope: "shared-slot",
+              ownershipMode: "agentkib-managed",
+            },
+            original.lease,
+          ),
+        ).toMatchObject({ status: "created" });
+        expect(antigravityLoginGate(environment).hasClients()).toBe(true);
+        const childExited = once(jobs[0]!, "exit");
+        expect(jobs[0]!.kill("SIGKILL")).toBe(true);
+        await childExited;
+        await vi.waitFor(() => {
+          expect(readSharedSlotLease(dataDir, authBase)).toMatchObject({
+            ...original.lease,
+            state: "retired",
+          });
+          expect(antigravityLoginGate(environment).hasClients()).toBe(false);
+        });
+        // No wall-clock sleep for the existing 15s launch-spacing rule.
+        vi.mocked(delay).mockResolvedValueOnce(undefined);
+        permitTestExecutable(); // new launch ticket
+        const replacement = await owner.connect({ ...target, slotId: original.lease.slotId });
+        expect(replacement.lease.leaseEpoch).toBe(original.lease.leaseEpoch + 1);
+        const prompt = await replacement.prompt("new independent task");
+        await vi.waitFor(() =>
+          expect(target.onEvent).toHaveBeenCalledWith(
+            expect.objectContaining({ type: "response", id: prompt, sessionId: target.nativeId }),
+          ),
+        );
+        expect(readFileSync(path.join(slotDir!, "observed"), "utf8")).toBe(
+          "new independent task\n",
+        );
+        expect(jobs).toHaveLength(2);
+        await replacement.close();
+      } finally {
+        for (const child of jobs)
+          if (child.exitCode === null && child.signalCode === null) child.kill();
+        await closeAntigravitySharedProcesses(dataDir);
+        await diagnostics.close();
+        spawnFixture.mockRestore();
+      }
+      const trace = readFileSync(localRuntimeTracePaths(dataDir)[0]!, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .filter((row) => row.kind === "antigravity-shared-process");
+      expect(
+        trace
+          .filter((row) => row.leaseEpoch === 1 && row.outcome !== "waiting")
+          .map(({ stage, outcome }) => [stage, outcome]),
+      ).toEqual([
+        ["signature", "ready"],
+        ["spawn", "ready"],
+        ["handshake", "ready"],
+        ["group-exit", "confirmed"],
+        ["lease-retirement", "retired"],
+      ]);
+      expect(trace.filter((row) => row.stage === "handshake").map((row) => row.cliVersion)).toEqual(
+        ["1.5.31", "1.5.31"],
+      );
     },
   );
 

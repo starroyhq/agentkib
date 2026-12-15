@@ -393,6 +393,28 @@ export type AntigravityAdmissionTrace = AntigravityAdmissionResult & {
   requestFingerprint?: string;
 };
 
+const antigravitySharedProcessOutcomes = {
+  signature: ["ready", "failed", "timeout"],
+  spawn: ["ready", "failed"],
+  handshake: ["ready", "failed"],
+  "group-exit": ["confirmed", "waiting", "unverified"],
+  "lease-retirement": ["retired", "retrying", "unverified"],
+} as const;
+
+export type AntigravitySharedProcessPhase = {
+  [Stage in keyof typeof antigravitySharedProcessOutcomes]: {
+    stage: Stage;
+    outcome: (typeof antigravitySharedProcessOutcomes)[Stage][number];
+  };
+}[keyof typeof antigravitySharedProcessOutcomes];
+
+type AntigravitySharedProcessTrace = AntigravitySharedProcessPhase & {
+  kind: "antigravity-shared-process";
+  leaseEpoch: number;
+  cliVersion?: string;
+  durationMs: number;
+};
+
 const codexAccountReadFailures = [
   "timeout",
   "rpc-error",
@@ -441,6 +463,7 @@ export type LocalRuntimeTraceEvent =
       device: string;
     }
   | AntigravityAdmissionTrace
+  | AntigravitySharedProcessTrace
   | CodexAccountReadTrace
   | ScheduleResultTrace
   | { kind: "worker-review"; observation: (typeof reviewObservations)[number]; count: number }
@@ -670,6 +693,30 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
           ? { cliVersion }
           : {}),
       };
+    }
+    case "antigravity-shared-process": {
+      const { stage, outcome, leaseEpoch, cliVersion, durationMs } = value;
+      const knownStage = (
+        Object.keys(antigravitySharedProcessOutcomes) as AntigravitySharedProcessTrace["stage"][]
+      ).find((candidate) => candidate === stage);
+      if (
+        knownStage &&
+        antigravitySharedProcessOutcomes[knownStage].some((entry) => entry === outcome) &&
+        counter(leaseEpoch) &&
+        leaseEpoch > 0 &&
+        duration(durationMs)
+      )
+        return {
+          kind: "antigravity-shared-process",
+          stage: knownStage,
+          outcome,
+          leaseEpoch,
+          durationMs,
+          ...(typeof cliVersion === "string" && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(cliVersion)
+            ? { cliVersion }
+            : {}),
+        } as AntigravitySharedProcessTrace;
+      break;
     }
     case "antigravity-worker-admission": {
       const { stage, result, durationMs, requestFingerprint } = value;

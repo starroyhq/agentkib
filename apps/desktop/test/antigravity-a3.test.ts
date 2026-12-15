@@ -1230,6 +1230,12 @@ it.each(["unavailable", "missing-cli", "incomplete", "not-matched"] as const)(
         result: result === "missing-cli" ? "unavailable" : result,
         durationMs: expect.any(Number),
       }),
+      expect.objectContaining({
+        stage: "binding-evidence",
+        result: "missing",
+        check: "initial-live",
+      }),
+      expect.objectContaining({ stage: "target-scope", result: "default", check: "initial-live" }),
     ]);
     const [row] = recentAntigravityAdmissions;
     expect(parseLocalRuntimeTraceRow({ ...row, sessionId: f.workerId, path: f.root })).toEqual(row);
@@ -2184,7 +2190,7 @@ it("checks for a newly opened App again after the next task passes eligibility",
     });
     // The resident avoids enumeration, so the fresh writer check must still refuse it.
     expect(list).not.toHaveBeenCalled();
-    expect(f.outsideWriter).toHaveBeenLastCalledWith(true);
+    expect(f.outsideWriter).toHaveBeenLastCalledWith(true, "dispatch-check");
     expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
   } finally {
     await diagnostics.close();
@@ -2192,8 +2198,14 @@ it("checks for a newly opened App again after the next task passes eligibility",
   const { recentAntigravityAdmissions } = await readRuntimeDiagnostics(f.root);
   expect(recentAntigravityAdmissions.map(({ stage, result }) => [stage, result])).toEqual([
     ["dispatch-check", "refused"],
+    ["command-claim", "claimed"],
+    ["runner-path", "resident"],
+    ["binding-evidence", "missing"],
+    ["target-scope", "default"],
     ["eligibility", "ready"],
     ["initial-live", "read"],
+    ["binding-evidence", "missing"],
+    ["target-scope", "default"],
   ]);
 });
 

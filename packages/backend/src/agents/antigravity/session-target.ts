@@ -167,7 +167,7 @@ export class AntigravityTargets {
     writerRefusal: (shared: boolean) => Promise<string | null>,
   ) {
     if (live.reason === "session-read-only" || this.isViewOnly(sessionId))
-      return "session-read-only";
+      return this.#readOnlyWorker();
     if (live.status === "unsupported")
       return typeof live.reason === "string" ? live.reason : "worker-not-controllable";
     let binding;
@@ -182,11 +182,20 @@ export class AntigravityTargets {
     return typeof live.reason === "string" ? live.reason : "worker-not-controllable";
   }
 
+  #readOnlyWorker() {
+    traceAntigravityAdmission(
+      { stage: "target-scope", result: "local-reference" },
+      performance.now(),
+    );
+    // The existing role/UI contract uses this reason and preserves an original unbound stop.
+    return ANTIGRAVITY_ACP_DISABLED;
+  }
+
   async workerAssignment(
     sessionId: string,
     probe: (capture: (target: AntigravityTarget) => void) => Promise<string | null>,
   ) {
-    if (this.isViewOnly(sessionId)) return { reason: "session-read-only" };
+    if (this.isViewOnly(sessionId)) return { reason: this.#readOnlyWorker() };
     let target: AntigravityTarget | undefined;
     const reason = await probe((value) => (target = value));
     return reason ? { reason } : this.#assignmentCheck(target);
@@ -205,7 +214,7 @@ export class AntigravityTargets {
         return null;
       } catch (error) {
         return error instanceof AcpUndispatchedError && error.reason === "session-read-only"
-          ? "session-read-only"
+          ? this.#readOnlyWorker()
           : "session-unavailable";
       }
     };

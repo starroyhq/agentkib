@@ -37,16 +37,49 @@ interface HistoryProof {
 }
 // Keep only digests, never message bodies. Busy reads cannot acquire the ACP
 // writer again to check whether a new connection reused an earlier address.
-const proofs = new Map<string, HistoryProof>();
-function proof(scope: string) {
-  const state: HistoryProof = proofs.get(scope) ?? { pending: [], skipped: 0 };
-  proofs.delete(scope);
-  proofs.set(scope, state);
-  if (proofs.size > 64) {
-    const idle = [...proofs].find(([key, entry]) => key !== scope && !entry.pending.length);
-    proofs.delete(idle?.[0] ?? proofs.keys().next().value!);
+const MAX_KNOWN_ADDRESSES = 4096;
+const idleProofs = new Map<string, HistoryProof>();
+const pendingProofs = new Map<string, HistoryProof>();
+// At the hard pending limit, an untracked tail must not become proof of an
+// empty tail later. A bounded membership filter can only downgrade coverage.
+const droppedTails = new Uint8Array(8192);
+function droppedTail(scope: string, remember = false) {
+  const bytes = createHash("sha256").update(scope).digest();
+  return [0, 2, 4].every((offset) => {
+    const bit = bytes.readUInt16BE(offset);
+    const cell = bit >> 3;
+    const mask = 1 << (bit & 7);
+    if (remember) droppedTails[cell] = droppedTails[cell]! | mask;
+    return (droppedTails[cell]! & mask) !== 0;
+  });
+}
+
+function cachedProof(scope: string) {
+  return pendingProofs.get(scope) ?? idleProofs.get(scope);
+}
+
+function proof(scope: string): HistoryProof | undefined {
+  return cachedProof(scope) ?? (droppedTail(scope) ? undefined : { pending: [], skipped: 0 });
+}
+
+function rememberIdleProof(scope: string, state: HistoryProof) {
+  pendingProofs.delete(scope);
+  idleProofs.delete(scope);
+  idleProofs.set(scope, state);
+  if (idleProofs.size > 64) idleProofs.delete(idleProofs.keys().next().value!);
+}
+
+function retainPendingProof(scope: string, state: HistoryProof) {
+  if (pendingProofs.has(scope)) return true;
+  idleProofs.delete(scope);
+  // Allow one pending proof per possible conversation subscription. Ordinary
+  // reads and later turns cannot evict evidence that still awaits history.
+  if (pendingProofs.size >= 128) {
+    droppedTail(scope, true);
+    return false;
   }
-  return state;
+  pendingProofs.set(scope, state);
+  return true;
 }
 const isMessage = (row: Row | ConversationEvent) =>
   row.kind === "user-message" || row.kind === "agent-message";
@@ -56,6 +89,7 @@ const isMessage = (row: Row | ConversationEvent) =>
 // tail. Text can veto a truncated replay, never identify a message by itself.
 export function sharedReplayCoversTail(scope: string, events: ConversationEvent[]) {
   const state = proof(scope);
+  if (!state) return false;
   const messages = events.filter(isMessage);
   const addresses = messages.map((item) => item.id);
   const size = state.prefix?.size ?? 0;
@@ -78,7 +112,8 @@ export function sharedReplayCoversTail(scope: string, events: ConversationEvent[
     state.pending = [];
     state.skipped = 0;
     state.prefix = { size: addresses.length, digest: digest(addresses) };
-    state.occupied = addresses.length <= 4096 ? new Set(addresses) : undefined;
+    state.occupied = addresses.length <= MAX_KNOWN_ADDRESSES ? new Set(addresses) : undefined;
+    rememberIdleProof(scope, state);
   }
   return covered;
 }
@@ -135,7 +170,7 @@ export class SharedTurnMessages {
         this.#seenBefore.has(messageId)
           ? sharedMessageId(this.scope, kind, messageId)
           : undefined;
-      const state = this.scope ? proofs.get(this.scope) : undefined;
+      const state = this.scope ? cachedProof(this.scope) : undefined;
       id =
         key &&
         !this.#seenBefore.get(String(messageId)) &&
@@ -171,10 +206,11 @@ export class SharedTurnMessages {
   finish() {
     if (!this.scope) return;
     const state = proof(this.scope);
+    if (!state || !retainPendingProof(this.scope, state)) return;
     for (const item of this.snapshot().items.filter(isMessage)) {
       const address = this.#native.get(String(item.id));
       if (address && state.occupied) {
-        if (state.occupied.size >= 4096) state.occupied = undefined;
+        if (state.occupied.size >= MAX_KNOWN_ADDRESSES) state.occupied = undefined;
         else state.occupied.add(address);
       }
       if (state.pending.length === 256) {

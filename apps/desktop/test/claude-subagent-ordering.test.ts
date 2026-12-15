@@ -193,6 +193,31 @@ it("retains confirmed text if a second full body conflicts at the same address",
   expect(state.events(first)).toMatchObject([{ id: "a", content: "first", timestamp: iso(10) }]);
 });
 
+it.each([false, true])(
+  "keeps a confirmed row in place when block evidence agrees with its position (head=%s)",
+  (withHead) => {
+    if (withHead) confirm(first, "msg_blocks", "head", "head", { apiBlockIndex: 0 });
+    confirm(first, "msg_blocks", "tail", "tail", { timestamp: iso(2) });
+    confirm(first, "msg_other", "other", "other", { apiBlockIndex: 0, timestamp: iso(3) });
+    const expected = [...(withHead ? ["head"] : []), "tail", "other"];
+    expect(state.events(first)?.map((row) => row.id)).toEqual(expected);
+
+    confirm(first, "msg_blocks", "tail", "tail", { apiBlockIndex: 2, timestamp: iso(2) });
+
+    expect(state.events(first)?.map((row) => row.id)).toEqual(expected);
+    expect(state.events(first)?.find((row) => row.id === "tail")?.timestamp).toBe(iso(2));
+  },
+);
+
+it("uses a later smaller block to move the confirmed row just past that anchor", () => {
+  confirm(first, "msg_blocks", "tail", "tail");
+  confirm(first, "msg_other", "before", "before", { apiBlockIndex: 0 });
+  confirm(first, "msg_blocks", "head", "head", { apiBlockIndex: 0 });
+  confirm(first, "msg_other", "after", "after", { apiBlockIndex: 1 });
+  confirm(first, "msg_blocks", "tail", "tail", { apiBlockIndex: 2 });
+  expect(state.events(first)?.map((row) => row.id)).toEqual(["before", "head", "tail", "after"]);
+});
+
 it("does not invent a live observation for an untimed replay", () => {
   confirm(first, "msg_old", "old", "restored", { isReplay: true, timestamp: 1e20 });
   confirm(first, "msg_new", "new", "now");

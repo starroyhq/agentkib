@@ -440,24 +440,34 @@ export class ClaudeSubagentState {
   #put(row: Observation, item: ObservedItem, previous?: ObservedItem): void {
     item.clock = resolveEventClock(previous?.clock, item.clock, Date.now());
     item.event.timestamp = item.clock ? new Date(item.clock.atMs).toISOString() : null;
-    const insert = !previous || (previous.index === undefined && item.index !== undefined);
+    const { messageId, index } = item;
+    let next = -1;
+    let prior = -1;
+    if (previous?.index === undefined && messageId && index !== undefined) {
+      for (const [position, entry] of row.items.entries()) {
+        if (entry.messageId !== messageId || entry.index === undefined) continue;
+        if (entry.index < index) prior = position;
+        if (entry.index > index && next < 0) {
+          next = position;
+          if (!previous) break;
+        }
+      }
+    }
     if (previous) {
       this.#bytes -= Buffer.byteLength(JSON.stringify(previous));
       const position = row.items.indexOf(previous);
-      // A singleton may just have acquired evidence of its position within this message.
-      if (insert) row.items.splice(position, 1);
-      else row.items[position] = item;
-    }
-    if (insert) {
+      row.items[position] = item;
+      // Acquiring a block number only moves an existing row if another block
+      // in the same message makes its current position impossible.
+      if (next < 0 || prior < next) {
+        const target = position < prior ? prior : next >= 0 && position > next ? next : position;
+        if (target !== position) {
+          row.items.splice(position, 1);
+          row.items.splice(target, 0, item);
+        }
+      }
+    } else {
       // A native row may supply a tool between two already streamed text blocks.
-      const { messageId, index } = item;
-      const next =
-        messageId && index !== undefined
-          ? row.items.findIndex(
-              (entry) =>
-                entry.messageId === messageId && entry.index !== undefined && entry.index > index,
-            )
-          : -1;
       if (next < 0) row.items.push(item);
       else row.items.splice(next, 0, item);
     }

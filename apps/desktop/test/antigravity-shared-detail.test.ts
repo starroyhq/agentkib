@@ -18,6 +18,11 @@ import {
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravityPaging } from "../../../packages/backend/src/agents/antigravity/antigravity-paging";
 import type { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
+import {
+  SharedTurnMessages,
+  sharedMessageId,
+  sharedReplayCoversTail,
+} from "../../../packages/backend/src/agents/antigravity/shared-messages";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import {
@@ -187,6 +192,10 @@ async function resident(prior = 0) {
         result: { stopReason: "end_turn" },
       }),
     live: () => store.getSnapshot().items,
+    close: async () => {
+      hub?.close();
+      await runner.close();
+    },
   };
 }
 
@@ -375,6 +384,39 @@ it.each([0, 4, 98, 99, 100, 101])(
   },
 );
 
+it.each([63, 64])(
+  "retains the subscribed tail after %i other shared sources end and close",
+  async (otherSources) => {
+    const f = await resident(4);
+    await f.subscribe();
+    const prompt = chunk("user", "Q", "prompt"),
+      reply = chunk("agent", "A", "answer");
+    await f.send("Q");
+    f.push(prompt);
+    f.push(reply);
+    f.end();
+    expect(await f.visible()).toEqual(["Q", "A"]);
+
+    for (let index = 0; index < otherSources; index++) {
+      const other = await resident(4);
+      await other.subscribe();
+      await other.send("Other");
+      other.push(chunk("user", "Other", "prompt"));
+      other.push(chunk("agent", "Still pending", "answer"));
+      other.end();
+      await other.close();
+    }
+    await vi.advanceTimersByTimeAsync(1200);
+    expect((await f.read()).completeItems).toBe(false);
+    expect(await f.visible()).toEqual(["Q", "A"]);
+
+    f.history.push(prompt, reply);
+    await vi.advanceTimersByTimeAsync(1200);
+    expect((await f.read()).completeItems).toBe(true);
+    expect(await f.visible()).toEqual(["Q", "A"]);
+  },
+);
+
 it("joins only uninterrupted runs of native fragments in both live and shared replay", async () => {
   const f = await resident();
   await f.subscribe();
@@ -414,4 +456,41 @@ it("does not turn a shared cursor into a default-library offset after disconnect
   });
   expect(replay).not.toHaveBeenCalled();
   expect((await local.readEvents(id, "antigravity-v1-1", 100)).events).toHaveLength(1);
+});
+
+it("still evicts ordinary idle address proofs", () => {
+  const scope = randomUUID();
+  const id = sharedMessageId(scope, "agent-message", "answer");
+  const publish = () => {
+    const turn = new SharedTurnMessages("turn", scope, { kind: "user-message" }, () => false);
+    const messageId = turn.observe({ sessionUpdate: "agent_message_chunk", messageId: "answer" });
+    return turn.add({ id: messageId, kind: "agent-message", content: "A" }, "answer");
+  };
+  expect(sharedReplayCoversTail(scope, [])).toBe(true);
+  expect(publish().id).toBe(id);
+  for (let index = 0; index < 64; index++)
+    expect(sharedReplayCoversTail(randomUUID(), [])).toBe(true);
+  expect(publish().id).not.toBe(id);
+});
+
+it("never infers full coverage for an untracked pending tail at the hard limit", () => {
+  const row = {
+    id: "native-prompt",
+    kind: "user-message" as const,
+    content: "pending",
+    timestamp: null,
+    tool_name: null,
+    tool_status: null,
+    duration_ms: null,
+    attachment_count: 0,
+  };
+  const scopes = Array.from({ length: 130 }, () => randomUUID());
+  for (const scope of scopes) {
+    sharedReplayCoversTail(scope, []);
+    new SharedTurnMessages("turn", scope, row, () => false).finish();
+  }
+  for (const scope of scopes) expect(sharedReplayCoversTail(scope, [])).toBe(false);
+  const restored = scopes.filter((scope) => sharedReplayCoversTail(scope, [row]));
+  expect(restored.length).toBeLessThanOrEqual(128);
+  expect(sharedReplayCoversTail(randomUUID(), [])).toBe(true);
 });

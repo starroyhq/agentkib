@@ -648,6 +648,118 @@ function fixture(
   };
 }
 
+function codexOrderingActivity(root: string) {
+  const database = openManagedLedger(root);
+  try {
+    if (
+      !database
+        ?.prepare("SELECT 1 FROM sqlite_master WHERE name='managed_session_activity_v1'")
+        .get()
+    )
+      return;
+    return database.prepare("SELECT activity_ms, kind FROM managed_session_activity_v1").get();
+  } finally {
+    database?.close();
+  }
+}
+
+it.each(["reply", "notification"] as const)(
+  "records Codex ordering activity from a native open confirmed by %s, steer, and terminal exactly once",
+  async (opening) => {
+    const f = fixture();
+    f.leave();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const base = Date.UTC(2026, 11, 15, 4);
+    const at = (second: number) => base + second * 1000;
+    const activity = () => codexOrderingActivity(f.root);
+
+    if (opening === "notification")
+      f.intercept((method, _params, server) => {
+        if (method === "turn/start")
+          server.emit("notification", {
+            method: "turn/started",
+            params: { threadId: nativeId, turn: { id: "new-turn", status: "inProgress" } },
+          });
+      });
+    vi.setSystemTime(at(1));
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const server = f.servers.at(-1)!;
+    const live = await f.live();
+    expect(live).toMatchObject({ turnId: "new-turn", status: "running" });
+    expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+    const requestId = randomUUID();
+    const completeItem = (item: object, threadId = nativeId) =>
+      server.emit("notification", {
+        method: "item/completed",
+        params: { threadId, turnId: "new-turn", item },
+      });
+
+    vi.setSystemTime(at(2));
+    completeItem({ id: "first-user-item", type: "userMessage", content: [] });
+    await f.live();
+    expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+    expect(await f.sendWithState(await f.live(), { operation: "queue-add" })).toMatchObject({
+      accepted: true,
+    });
+    expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+
+    vi.setSystemTime(at(3));
+    expect(
+      await f.sendWithState(await f.live(), { operation: "steer", requestId, turnId: "new-turn" }),
+    ).toMatchObject({ accepted: true });
+    expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+
+    vi.setSystemTime(at(4));
+    const steer = { id: "steer-item", clientId: requestId, type: "userMessage", content: [] };
+    completeItem(steer, randomUUID());
+    await f.live();
+    expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+    if (opening === "notification") {
+      server.emit("notification", {
+        method: "item/started",
+        params: { threadId: nativeId, turnId: "new-turn", item: steer },
+      });
+      await f.live();
+      expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+      const { clientId: _clientId, ...nativeItem } = steer;
+      completeItem(nativeItem);
+    } else completeItem(steer);
+    await f.live();
+    expect.soft(activity()).toEqual({ activity_ms: at(4), kind: 3 });
+
+    vi.setSystemTime(at(5));
+    completeItem(steer);
+    completeItem({
+      id: "native-preview",
+      type: "agentMessage",
+      phase: "commentary",
+      text: "Working",
+    });
+    await f.live();
+    expect.soft(activity()).toEqual({ activity_ms: at(4), kind: 3 });
+
+    vi.setSystemTime(at(7));
+    server.complete({ completedAt: at(6) / 1000 });
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    expect.soft(activity()).toEqual({ activity_ms: at(6), kind: 7 });
+    vi.setSystemTime(at(8));
+    server.complete({ completedAt: at(6) / 1000 });
+    await f.live();
+    expect(activity()).toEqual({ activity_ms: at(6), kind: 7 });
+
+    vi.setSystemTime(at(9));
+    expect(await f.sendWithState(await f.live(), { operation: "compact" })).toMatchObject({
+      accepted: true,
+    });
+    expect(await f.live()).toMatchObject({ turnId: "compact-turn" });
+    expect.soft(activity()).toEqual({ activity_ms: at(6), kind: 7 });
+    vi.setSystemTime(at(10));
+    server.complete({ id: "compact-turn", completedAt: at(10) / 1000 });
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    expect(activity()).toEqual({ activity_ms: at(6), kind: 7 });
+  },
+);
+
 describe("cold Codex Worker dispatch from an HTTP lead bridge", () => {
   const deviceId = "agentkib-local-owner";
   const input = { worker: "worker-1", text: "Synthetic task", title: "Task" };
@@ -5590,6 +5702,43 @@ describe("Codex MCP requests", () => {
       beforeWorkerDispatch ? { delegated: true, beforeWorkerDispatch } : undefined,
     );
   }
+
+  it("records approval activity only when a native request opens or our resolution is confirmed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const base = Date.UTC(2026, 11, 15, 4);
+    const at = (seconds: number) => base + seconds * 1000;
+    vi.setSystemTime(at(1));
+    const { f, replies } = await running();
+    const server = f.servers.at(-1)!;
+    const resolved = (id: number) =>
+      server.emit("notification", {
+        method: "serverRequest/resolved",
+        params: { threadId: nativeId, requestId: id },
+      });
+
+    vi.setSystemTime(at(2));
+    resolved(41);
+    expect(await f.live()).toMatchObject({ status: "running", approvals: [] });
+    expect(replies).toHaveLength(0);
+    expect(codexOrderingActivity(f.root)).toMatchObject({ activity_ms: at(1) });
+
+    vi.setSystemTime(at(3));
+    server.emit("serverRequest", { ...toolApproval, id: 42 });
+    expect(await f.live()).toMatchObject({ status: "awaiting-approval" });
+    expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(3), kind: 4 });
+
+    vi.setSystemTime(at(4));
+    expect(await approve(f, { decision: "accept", approvalId: 42 })).toMatchObject({
+      accepted: true,
+    });
+    expect(replies).toEqual([[42, { action: "accept", content: {} }]]);
+    expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(4), kind: 4 });
+
+    vi.setSystemTime(at(5));
+    resolved(42);
+    await f.live();
+    expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(4), kind: 4 });
+  });
 
   it.each([
     ["allow once", { decision: "accept" }, { action: "accept", content: {} }],

@@ -1602,6 +1602,30 @@ describe("session stream snapshot reads", () => {
     expect(reader).toHaveBeenCalledTimes(2);
   });
 
+  it("replaces an in-flight catalog observation after newer managed activity", async () => {
+    const started = deferred<void>();
+    const first = deferred<{ sessions: { updated_at: string }[] }>();
+    const newRow = { sessions: [{ updated_at: "2026-12-15T14:00:02Z" }] };
+    const reader = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return first.promise;
+      })
+      .mockResolvedValueOnce(newRow);
+    const catalog = new SessionCatalogRead();
+    const earlier = catalog.read(reader, { display: true });
+    const stale = expect(earlier).rejects.toThrow("catalog-stale");
+    await started.promise;
+    catalog.invalidate(true);
+    const current = catalog.read(reader, { display: true });
+    first.resolve({ sessions: [{ updated_at: "2026-12-15T14:00:01Z" }] });
+    await stale;
+    await expect(current).resolves.toEqual(newRow);
+    await expect(catalog.read(reader, { display: true })).resolves.toEqual(newRow);
+    expect(reader).toHaveBeenCalledTimes(2);
+  });
+
   it("uses a new projection for a scope check even without a known catalog mutation", async () => {
     const first = deferred<string>();
     const second = deferred<string>();

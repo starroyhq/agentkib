@@ -14,6 +14,8 @@ import { AntigravityRunnerUpdates } from "./runner-updates";
 import type { AntigravitySharedProcess } from "./shared-process";
 import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-turn-failure";
 import { isRecord, textUpdate } from "./antigravity-frame-value";
+import { AntigravityPromptActivity, type AntigravityActivityWriter } from "./managed-activity";
+import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { REMOTE_ERROR_CODES, type SessionPlanProgress } from "@agentkib/runtime-protocol";
@@ -126,6 +128,8 @@ export class AntigravityManagedRunner {
   #turnId: string | null = null;
   #completedTurn: string | null = null;
   #planProgress: SessionPlanProgress | null = null;
+  #recordActivity?: AntigravityActivityWriter;
+  #promptActivity?: AntigravityPromptActivity;
   #reportableTurn?: ReportableSend & {
     startedAt: number;
     nativeStart: ReturnType<typeof observeAcpWorkerTaskStart>;
@@ -426,6 +430,10 @@ export class AntigravityManagedRunner {
     this.observeTurn = observer;
   }
 
+  observeActivity(record: AntigravityActivityWriter) {
+    this.#recordActivity = record;
+  }
+
   get pendingHistory(): Promise<unknown> | undefined {
     return this.#shared?.pendingHistory();
   }
@@ -467,6 +475,7 @@ export class AntigravityManagedRunner {
           );
       });
     }
+    this.#discardActivity();
     const shared = this.#shared;
     await this.#restoreSharedSettings(configuration, (id, value) =>
       shared.setConfigOption(id, value, verify),
@@ -740,6 +749,11 @@ export class AntigravityManagedRunner {
     this.invalidateSettingsScope();
     try {
       const startedAt = performance.now();
+      const alreadyObserved = (messageId: string) =>
+        this.#items.has(messageId) ||
+        [...this.#items.values()].some(
+          (item) => item.worker_report_native_message_id === antigravityAcpReportProof(messageId),
+        );
       const reportableTurn = reporting && {
         ...reporting,
         startedAt,
@@ -747,23 +761,20 @@ export class AntigravityManagedRunner {
           this.observeTurn?.started?.(reporting.requestId),
         ),
         ...(reporting.onNativeUserMessage && attachmentCount === 0
-          ? {
-              prompt: trackAcpWorkerReportPrompt(
-                text,
-                (messageId) =>
-                  this.#items.has(messageId) ||
-                  [...this.#items.values()].some(
-                    (item) =>
-                      item.worker_report_native_message_id === antigravityAcpReportProof(messageId),
-                  ),
-              ),
-            }
+          ? { prompt: trackAcpWorkerReportPrompt(text, alreadyObserved) }
           : {}),
       };
       const verify = () => {
         if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
         beforeDispatch?.();
         this.#reportableTurn = reportableTurn;
+        if (this.#recordActivity)
+          this.#promptActivity = new AntigravityPromptActivity(
+            reporting?.requestId ?? randomUUID(),
+            attachmentCount === 0 ? text : undefined,
+            alreadyObserved,
+            this.#recordActivity,
+          );
       };
       const id = await (this.#shared
         ? this.#shared.prompt(input, verify)
@@ -796,6 +807,7 @@ export class AntigravityManagedRunner {
       this.invalidateSettingsScope();
     } catch (error) {
       if (error instanceof AcpUndispatchedError) {
+        this.#discardActivity();
         this.#turnId = null;
         this.#status = "idle";
         this.invalidateSettingsScope();
@@ -849,6 +861,7 @@ export class AntigravityManagedRunner {
       throw new Error("Antigravity approval is unavailable");
     if (!permission.availableDecisions.includes(optionId))
       throw new Error("Antigravity approval option is unavailable");
+    let settleActivity: ((sent: boolean) => void) | undefined;
     try {
       const verify = () => {
         if (
@@ -858,15 +871,18 @@ export class AntigravityManagedRunner {
         )
           throw new AcpUndispatchedError("approval-not-waiting");
         beforeDispatch?.();
+        settleActivity = this.#promptActivity?.sendDecision(requestId);
       };
       await (this.#shared
         ? this.#shared.respondPermission(permission.id, optionId, verify)
         : (this.client as AntigravityAcp).respondPermission(permission.id, optionId, verify));
+      settleActivity?.(true);
       if (this.#turnId !== turnId) return;
       this.#approvals.delete(requestId);
       this.#status = this.#approvals.size ? "waiting-approval" : "running";
       this.invalidateSettingsScope();
     } catch (error) {
+      settleActivity?.(false);
       if (!(error instanceof AcpUndispatchedError)) this.#fail(error);
       throw error;
     }
@@ -875,6 +891,7 @@ export class AntigravityManagedRunner {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#discardActivity();
     for (const pending of this.#pendingResponses.values())
       pending.reject(new Error("session-runner-unavailable"));
     this.#pendingResponses.clear();
@@ -953,7 +970,15 @@ export class AntigravityManagedRunner {
         ["available_commands_update", "usage_update", "session_info_update"].includes(
           String(update.sessionUpdate),
         ) || antigravityObserveModelEcho(update, this.option("model"), this.#settingWrite);
+      const previousProgress = this.#workerProgress;
+      const activity = replay ? undefined : this.#promptActivity;
+      if (activity) {
+        const prior =
+          typeof update.messageId === "string" ? this.#items.get(update.messageId) : undefined;
+        activity.beforeUpdate(update, !!prior && prior.turn_id !== this.#turnId);
+      }
       this.#applyUpdate(update, replay);
+      activity?.observeUpdate(update, this.#workerProgress > previousProgress);
       settingsChanged = configChanged
         ? antigravityOptionsChanged(priorOptions, this.#confirmedConfig, this.#settingWrite)
         : !displayOnly;
@@ -1011,6 +1036,15 @@ export class AntigravityManagedRunner {
         this.#reason = antigravityTurnFailure(event.error.message);
         outcome = this.#reason === "antigravity-usage-limited" ? "usage-limit" : "failed";
       } else outcome = result.stopReason === "end_turn" ? "completed" : String(result.stopReason);
+      if (!replay) {
+        this.#promptActivity?.terminal(
+          outcome === "completed" ? "completed" : outcome === "cancelled" ? "stopped" : "failed",
+          !event.error &&
+            ["end_turn", "max_tokens", "max_turn_requests"].includes(String(result.stopReason)),
+          !event.error && outcome !== "cancelled",
+        );
+        this.#discardActivity();
+      }
       this.#completedTurn = this.#turnId;
       this.#turnId = null;
       this.#status = "idle";
@@ -1287,6 +1321,7 @@ export class AntigravityManagedRunner {
       availableDecisions: usable.map(({ optionId }) => optionId),
     });
     this.#status = "waiting-approval";
+    if (supported) this.#promptActivity?.waitingForApproval(key);
   }
 
   async #recoverNativeHistory(read: () => Promise<JsonRecord[] | undefined>): Promise<void> {
@@ -1335,6 +1370,7 @@ export class AntigravityManagedRunner {
   }
 
   #fail(error: unknown): void {
+    this.#discardActivity();
     for (const pending of this.#pendingResponses.values())
       pending.reject(error instanceof Error ? error : new Error(String(error)));
     this.#pendingResponses.clear();
@@ -1348,6 +1384,11 @@ export class AntigravityManagedRunner {
       reason: "connection-unavailable",
     };
     this.invalidateSettingsScope();
+  }
+
+  #discardActivity(): void {
+    this.#promptActivity?.discard();
+    this.#promptActivity = undefined;
   }
 
   #publishSnapshot(): void {

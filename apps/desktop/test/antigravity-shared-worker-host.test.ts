@@ -31,6 +31,8 @@ import {
 import * as processIdentity from "../../../packages/backend/src/mac-owned-process-tree";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { antigravityActivityOwner } from "../../../packages/backend/src/sessions/activity-identities";
+import { readManagedActivity } from "../../../packages/backend/src/sessions/activity-ledger";
 import {
   ActiveTurnHistoryBusy,
   streamHistoryForLive,
@@ -348,12 +350,16 @@ function fixture(
       runtimeBootId: string;
       turnId: string | null;
     }>;
-  const reply = (sessionId: string, content: string) => {
+  const reply = (sessionId: string, content: string, messageId?: string) => {
     respond({
       method: "session/update",
       params: {
         sessionId,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: content } },
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          ...(messageId && { messageId }),
+          content: { type: "text", text: content },
+        },
       },
     });
   };
@@ -365,6 +371,41 @@ function fixture(
   const nativeId = (sessionId: string) => store.sessions.nativeRefHint(sessionId)!;
   return {
     create,
+    recordedActivity(sessionId: string) {
+      const current = binding(sessionId);
+      if (current.status !== "active") throw new Error("expected an active shared binding");
+      return readManagedActivity(data, store.sessions.identitySalt(), [
+        antigravityActivityOwner(current.binding),
+      ])[0];
+    },
+    async activityAt(sessionId: string) {
+      const catalog = (await web.request({ operation: "catalog" })) as {
+        sessions: { id: string; updated_at: string | null }[];
+      };
+      return Date.parse(catalog.sessions.find(({ id }) => id === sessionId)?.updated_at ?? "");
+    },
+    observeUpdate(sessionId: string, send: () => void, status?: string) {
+      const observed = Promise.withResolvers<void>();
+      publish.mockImplementation((target, type, _payload, live) => {
+        if (target === sessionId && type === "snapshot" && (!status || status === live.status))
+          observed.resolve();
+      });
+      send();
+      return observed.promise;
+    },
+    echo(sessionId: string, messageId: string, text: string) {
+      respond({
+        method: "session/update",
+        params: {
+          sessionId: nativeId(sessionId),
+          update: {
+            sessionUpdate: "user_message_chunk",
+            messageId,
+            content: { type: "text", text },
+          },
+        },
+      });
+    },
     tool(sessionId: string, toolCallId: string) {
       respond({
         method: "session/update",
@@ -416,6 +457,11 @@ function fixture(
         result: { stopReason: "end_turn" },
       }),
     confirmExit: () => closeOwner?.(),
+    retireSlotLease() {
+      const lease = readSharedSlotLease(data, path.join(home, ".gemini"));
+      if (lease?.state !== "active") throw new Error("expected an active shared lease");
+      expect(retireSharedSlotLease(data, lease)).toBe(true);
+    },
     holdNextLoad: () => {
       const started = Promise.withResolvers<() => void>();
       holdLoad = started.resolve;
@@ -489,6 +535,182 @@ function fixture(
     hasTrajectory: (id: string) => existsSync(path.join(slotDir, "conversations", id + ".db")),
   };
 }
+
+it("advances directory activity for a delegated shared turn only on native opening and settlement", async () => {
+  const f = fixture();
+  const createdAt = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(createdAt);
+  const { sessionId } = await f.create();
+  await f.observeUpdate(sessionId, () =>
+    f.reply(f.nativeId(sessionId), "Old reply", "previous-reply"),
+  );
+  await f.finishTurn(sessionId);
+  expect(await f.activityAt(sessionId)).toBe(createdAt);
+
+  clock.mockReturnValue(createdAt + 100);
+  const live = await f.live(sessionId);
+  const text = "Start this task";
+  const requestId = randomUUID();
+  await expect(
+    f.web.managedControl(
+      {
+        operation: "send",
+        sessionId,
+        requestId,
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text,
+      },
+      false,
+      { delegated: true, beforeWorkerDispatch: () => {} },
+    ),
+  ).resolves.toMatchObject({ accepted: true });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+  expect(await f.activityAt(sessionId)).toBe(createdAt);
+  await f.observeUpdate(sessionId, () =>
+    f.reply(f.nativeId(sessionId), "Delayed old reply chunk", "previous-reply"),
+  );
+  await f.observeUpdate(sessionId, () =>
+    f.reply(f.nativeId(sessionId), "Another chunk of the same old reply", "previous-reply"),
+  );
+  expect(await f.activityAt(sessionId)).toBe(createdAt);
+
+  clock.mockReturnValue(createdAt + 200);
+  await f.observeUpdate(sessionId, () => f.echo(sessionId, "opening-message", text));
+  expect(f.recordedActivity(sessionId)).toBe(createdAt + 200);
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 200);
+
+  clock.mockReturnValue(createdAt + 300);
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Still running"));
+  await f.observeUpdate(sessionId, () => f.tool(f.nativeId(sessionId), "fixture-tool"));
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 200);
+
+  clock.mockReturnValue(createdAt + 400);
+  await f.finishTurn(sessionId);
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 400);
+  clock.mockReturnValue(createdAt + 500);
+  await expect(f.readers.events({ sessionId, limit: 10 })).resolves.toMatchObject({
+    events: [{ kind: "agent-message", content: "Stored shared reply" }],
+  });
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 400);
+});
+
+it("counts native approvals and proven decisions without using the local permission write", async () => {
+  const f = fixture();
+  const createdAt = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(createdAt);
+  const { sessionId } = await f.create();
+  clock.mockReturnValue(createdAt + 100);
+  await f.observeUpdate(sessionId, () =>
+    f.echo(sessionId, "opening-message", "Synthetic first turn"),
+  );
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 100);
+
+  clock.mockReturnValue(createdAt + 200);
+  await f.awaitApproval(sessionId, 900n);
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 200);
+
+  clock.mockReturnValue(createdAt + 300);
+  const live = await f.live(sessionId);
+  await expect(
+    f.web.managedControl({
+      operation: "approve",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      turnId: live.turnId,
+      approvalId: "900",
+      decision: "deny",
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 200);
+
+  clock.mockReturnValue(createdAt + 400);
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Decision received"));
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 400);
+
+  clock.mockReturnValue(createdAt + 500);
+  await f.observeUpdate(
+    sessionId,
+    () => f.badPromptReply(f.nativeId(sessionId)),
+    "outcome-unknown",
+  );
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 400);
+});
+
+it("accepts a matching terminal as shared-turn evidence when no streaming update was received", async () => {
+  const f = fixture();
+  const createdAt = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(createdAt);
+  const { sessionId } = await f.create();
+  expect(await f.activityAt(sessionId)).toBe(createdAt);
+  clock.mockReturnValue(createdAt + 100);
+  await f.finishTurn(sessionId);
+  expect(f.recordedActivity(sessionId)).toBe(createdAt + 100);
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 100);
+});
+
+it("does not advance activity from a native report after the shared lease was retired", async () => {
+  const f = fixture();
+  const createdAt = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(createdAt);
+  const { sessionId } = await f.create();
+  clock.mockReturnValue(createdAt + 100);
+  await f.observeUpdate(sessionId, () =>
+    f.echo(sessionId, "opening-message", "Synthetic first turn"),
+  );
+  expect(f.recordedActivity(sessionId)).toBe(createdAt + 100);
+
+  clock.mockReturnValue(createdAt + 200);
+  f.retireSlotLease();
+  await f.finishTurn(sessionId);
+  expect(f.recordedActivity(sessionId)).toBe(createdAt + 100);
+});
+
+it("separates shared-turn activity when a new runner reuses a native prompt RPC ID", async () => {
+  const f = fixture();
+  const createdAt = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(createdAt);
+  const { sessionId } = await f.create();
+  clock.mockReturnValue(createdAt + 100);
+  await f.finishTurn(sessionId);
+  expect(f.recordedActivity(sessionId)).toBe(createdAt + 100);
+  for (const step of [200, 400]) {
+    expect(f.confirmExit()).toBe(true);
+    clock.mockReturnValue(createdAt + step);
+    const live = await f.live(sessionId);
+    await expect(
+      f.web.managedControl(
+        {
+          operation: "send",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Run again with the same native session",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: () => {} },
+      ),
+    ).resolves.toMatchObject({ accepted: true });
+    expect(f.recordedActivity(sessionId)).toBe(createdAt + step - 100);
+
+    clock.mockReturnValue(createdAt + step + 100);
+    await f.finishTurn(sessionId);
+    expect(f.recordedActivity(sessionId)).toBe(createdAt + step + 100);
+  }
+  const prompts = f.writes.filter(({ method }) => method === "session/prompt");
+  expect(f.launches()).toBe(3);
+  expect(prompts).toHaveLength(3);
+  expect(prompts[2].id).toBe(prompts[1].id);
+});
 
 it("reports a busy first turn on expiry and replay without resending when capacity returns", async () => {
   const f = fixture();

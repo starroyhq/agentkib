@@ -39,6 +39,7 @@ import {
 } from "../../../packages/backend/src/git-checkouts";
 import {
   listManagedRecords,
+  openManagedLedger,
   readManagedCatalogSnapshot,
   readManagedRecord,
   replayManagedCommand,
@@ -60,6 +61,11 @@ import {
   type SessionAgent,
 } from "../../../packages/backend/src/session-readers";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { codexActivityOwner } from "../../../packages/backend/src/sessions/activity-identities";
+import {
+  readManagedActivity,
+  recordManagedActivity,
+} from "../../../packages/backend/src/sessions/activity-ledger";
 import { BackendStore } from "../../../packages/backend/src/store";
 import {
   BackendTaskError,
@@ -1060,10 +1066,17 @@ describe("managed directory ownership", () => {
     f.nativeDatabase.prepare("UPDATE threads SET updated_at_ms=?").run(timestamp);
     f.sync();
     f.saveOwners([f.owner]);
+    const rowTime = async () =>
+      (await f.localCatalog()).sessions.find((row) => row.id === f.owner.id)?.updated_at;
+    expect(await rowTime()).toBe(f.owner.created_at);
+    f.nativeDatabase.exec("ALTER TABLE threads ADD COLUMN recency_at_ms INTEGER");
+    f.nativeDatabase.prepare("UPDATE threads SET recency_at_ms=?").run(timestamp);
     expect((await f.localCatalog()).sessions.find((row) => row.id === f.owner.id)?.updated_at).toBe(
       "2026-10-20T00:00:00Z",
     );
     f.nativeDatabase.prepare("UPDATE threads SET updated_at_ms=?").run(timestamp + 60_000);
+    expect(await rowTime()).toBe("2026-10-20T00:00:00Z");
+    f.nativeDatabase.prepare("UPDATE threads SET recency_at_ms=?").run(timestamp + 60_000);
     expect((await f.localCatalog()).sessions.find((row) => row.id === f.owner.id)?.updated_at).toBe(
       "2026-10-20T00:01:00Z",
     );
@@ -1077,6 +1090,51 @@ describe("managed directory ownership", () => {
     expect((await f.localCatalog()).sessions.find((row) => row.id === f.owner.id)?.updated_at).toBe(
       f.owner.created_at,
     );
+  });
+
+  it("keeps managed activity across rescans and separates an older host's release lifetime", async () => {
+    const f = fixture();
+    f.addNative(f.owner.native_id!);
+    f.sync();
+    f.saveOwners([f.owner]);
+    const db = openManagedLedger(f.root, true)!;
+    try {
+      const salt = String(
+        f.store.sql.one("SELECT value FROM schema_meta WHERE key='conversation_salt'")!.value,
+      );
+      const owner = codexActivityOwner(f.owner)!;
+      const at = "2026-10-20T00:02:00Z";
+      const accepted = {
+        event: { kind: "completed", turnId: "turn-first" },
+        clock: { atMs: Date.parse(at), precisionMs: 1, source: "native" },
+      } as const;
+      expect(recordManagedActivity(f.root, salt, owner, accepted, () => true)).toBe(true);
+      const localTime = async () =>
+        (await f.localCatalog()).sessions.find((row) => row.id === f.owner.id)?.updated_at;
+      const pairedTime = async () => (await f.pairedCatalog())[0]?.updated_at;
+      expect(await localTime()).toBe(at);
+      f.sync();
+      expect(await pairedTime()).toBe(at);
+      f.saveOwners([{ ...f.owner, released: true, adopted: true }]);
+      db.prepare(
+        "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,evidence,result) VALUES(?,?,?,'resolved',?,?)",
+      ).run(
+        "release-from-older-host",
+        f.owner.id,
+        "fixture-release",
+        JSON.stringify({ operation: "release" }),
+        JSON.stringify({ accepted: true, released: true }),
+      );
+      f.saveOwners([{ ...f.owner, adopted: true }]);
+      expect(await localTime()).toBe(f.owner.created_at);
+      expect(await pairedTime()).toBe(f.owner.created_at);
+      const rebound = codexActivityOwner(f.owner, "release-from-older-host")!;
+      expect(recordManagedActivity(f.root, salt, rebound, accepted, () => true)).toBe(true);
+      saveManagedRecord(f.root, { ...f.owner, released: true, adopted: true });
+      expect(readManagedActivity(f.root, salt, [rebound])).toEqual([undefined]);
+    } finally {
+      db.close();
+    }
   });
 
   it("batches managed aliases while preserving workspace and collection scopes", async () => {
@@ -1115,17 +1173,17 @@ describe("managed directory ownership", () => {
     );
     const timestamp = Date.parse("2026-10-20T00:00:00Z");
     f.nativeDatabase.exec(
-      "ALTER TABLE threads ADD COLUMN project_id TEXT; ALTER TABLE threads ADD COLUMN updated_at_ms INTEGER",
+      "ALTER TABLE threads ADD COLUMN project_id TEXT; ALTER TABLE threads ADD COLUMN recency_at_ms INTEGER",
     );
     f.nativeDatabase
-      .prepare("UPDATE threads SET project_id=?, updated_at_ms=? WHERE id=?")
+      .prepare("UPDATE threads SET project_id=?, recency_at_ms=? WHERE id=?")
       .run("assigned", timestamp, rootRef);
     // A later database still classifies this raw ID as projectless. Both scopes
     // must retain the row so the projection can use the latest verified activity.
     const legacy = new DatabaseSync(path.join(f.home, "state_2.sqlite"));
     try {
       legacy.exec(
-        "CREATE TABLE threads(id TEXT, rollout_path TEXT, cwd TEXT, source TEXT, updated_at_ms INTEGER)",
+        "CREATE TABLE threads(id TEXT, rollout_path TEXT, cwd TEXT, source TEXT, recency_at_ms INTEGER)",
       );
       legacy
         .prepare("INSERT INTO threads VALUES(?,?,?,?,?)")
@@ -1139,9 +1197,9 @@ describe("managed directory ownership", () => {
     const lookedUp: string[] = [];
     const lookup = vi
       .spyOn(f.readers, "managedCodexCandidates")
-      .mockImplementation((refs, scope) => {
+      .mockImplementation((refs, ...options) => {
         lookedUp.push(...refs);
-        return findCandidates(lookedUp, scope);
+        return findCandidates(lookedUp, ...options);
       });
     const verify = vi.spyOn(f.readers, "verifiedCodexIndexedIdentities");
     const { aliases, nativeByOwner } = await managedCatalogProjection(f.store, f.readers, {

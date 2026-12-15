@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/backend/src/sessions/activity-storage.ts` | `Compatibility: Empty and older ledgers may lack directory activity.` | 只读缺表时使用已核实原生时间或创建时间。旧宿主忽略并保留独立活动表，回升时重核归属。 | 支持的桌面升级与降级版本，以及尚未记录过活动的新库。 | 只要建表仍按需，就保留缺表分支。移除旧版适配前核对往返、无证 AGY 旧行和 Codex 交还后再接回的夹具。 |
 | `packages/backend/src/agents/devin/devin-managed-runner.ts` | `Compatibility: Devin ACP can advertise standard and priority models without a default.` | 从另一模型切到 SWE-2.1 时，按 CLI 目录识别唯一标准入口，推理强度单独设置。 | Devin 3000.17.16 及返回同类选项的版本。 | 支持的 CLI 都为多入口模型提供明确默认值后，重跑跨家族切换和歧义拒发用例再删除。 |
 | `packages/backend/src/agents/antigravity/antigravity-cli-tool-call.ts` | `Compatibility: agy 1.5.27 uses Path and a title relative to the ACP process directory.` | CLI 的 read_file 使用单个大写 Path，先核对重复参数和位置再接入已有只读审批。 | agy acp 1.5.27 及沿用该输入形状的 CLI。 | 所有支持的 CLI 均直接提供规范的读取参数且无需转换时，重跑文件审批夹具后移除。 |
 | `packages/backend/src/agents/antigravity/antigravity-acp.ts`            | `compatibility`                                                                                               | 选项探测从现有 ACP 握手读取附件能力，共享进程和旧单会话客户端使用同一判定。                                                                                                                                                                                                                                                                        | 托管 AGY 的既有单会话及共享会话。                                                                             | 旧单会话探测入口停用后，与共享能力视图一并复核。                                                                                                                                                                                |
@@ -258,6 +259,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/session-ui/src/conversation/preferences/web-accent.ts` | `Compatibility: Map retired Web and Desktop accent IDs to the unified D22 six-theme set.` | 配对 Web 浏览器 `localStorage` 里可能留有旧主题键（如 `green` -> `teal`、`minimal-neutral`/`vtron`/`ocean-breeze`/`rose` 等），按自身键映射并兜底回默认石墨中性，避免老用户升级被强切。 | 已配对外部浏览器升级前的本地主题缓存。 | 确认受支持的 Web 缓存均已迁至现行六套主题 ID 后，按需评估移除旧别名映射，保留自身键校验与默认兜底。 |
 | `packages/session-ui/src/conversation/preferences/send-while-running-provider.tsx` | `Compatibility: Import the old renderer choice only while the host has no saved value.` | 首次读到宿主缺键时，尝试迁入当前客户端明确保存过的 `queue` 或 `steer`；宿主原子判断缺键，已有选择时忽略浏览器旧值。保留旧键供降级。 | 从 0.39.4 及此前使用 `agentkib.send-while-running` 的桌面或配对 Web 升级。 | 受支持的升级起点和浏览器缓存都已改用宿主偏好后，移除迁入分支及条件写入。 |
 | `apps/desktop/electron/main/web/follow-up-preference.test.ts` | `approveLegacyBrowser` | 构造仅有单项设置授权的旧配对，证明它不能读写宿主偏好。 | 仍支持单项授权的旧配对记录。 | 退役旧配对档位后移除此夹具，保留只读权限覆盖。 |
+
+| `packages/backend/src/sessions/activity-identities.ts` | `Compatibility: Prior writers can reacquire a released Codex record with the same creation time.` | 旧宿主可用相同创建时间接回已交还的 Codex 会话。活动读取也以原有已确认交还回执区分托管代次，旧活动不进入新目录投影。 | 尚未在交还时清理私有活动记录的受支持宿主 | 所有支持的升级和降级版本都能在交还事务内清理活动行，且降级再升级验证通过后方可移除。 |
 
 ## 已停发的错误码
 

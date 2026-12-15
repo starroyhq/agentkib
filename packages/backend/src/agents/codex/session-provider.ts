@@ -442,7 +442,7 @@ type CodexSessionHost = {
   ) => void;
   isSessionObserved?(sessionId: string): boolean | undefined;
   hasRegisteredLead?(sessionId: string): boolean;
-  catalogChanged?(): void;
+  catalogChanged?(activity?: "activity"): void;
   hasLaneObserver(): boolean;
   observeLane(notify: (observer: LaneObserver) => void): void;
   isShuttingDown(): boolean;
@@ -784,17 +784,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       flush: () => runner.bridge.flush(),
       currentRecord: () => runner.state.record as ManagedRecord,
       onTurn: (turn) => {
-        if (
-          runner.state.status === "idle" &&
-          runner.state.lastTurnId !== turn.id &&
-          turn.status === "inProgress"
-        )
-          runner.state.acceptStartedTurn(turn.id, runner.state.revision);
+        const activity = runner.bridge.acceptStartedTurn(turn);
         this.#hostQueue.serial.observeTaskStart(id, request.requestId, (origin, itemId) =>
           notifyCodexTaskStart(this.host, id, origin, turn.id, itemId),
         );
         runner.written = true;
-        runner.persist(runner.state);
+        runner.persist(runner.state, undefined, undefined, activity);
       },
       idle: () => runner.state.status === "idle",
     });
@@ -4851,7 +4846,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (report) this.#hostQueue.beforeReportDispatch(request, report);
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         if (method === "turn/start" || method === "thread/compact/start")
-          dispatchRunner.state.noteTurnDispatch(request.requestId);
+          dispatchRunner.state.noteTurnDispatch(request.requestId, method);
+        else if (method === "turn/steer" && request.turnId)
+          dispatchRunner.bridge.activity.noteSteer(request.turnId, request.requestId);
       };
       let response: unknown;
       const turnsBefore = runner.state.turnsStarted;
@@ -4859,6 +4856,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         beforeDecisionDispatch?.();
         beforeDispatch();
         runner.session.respond(responseId, params);
+        runner.bridge.activity.noteDecision(request.turnId!, responseId, request.operation);
         const until = Date.now() + 12_000;
         while (!runner.state.hasResolvedRequest(request.turnId!, responseId)) {
           await runner.bridge.flush();
@@ -5069,13 +5067,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           response.turn.status !== "inProgress"
         )
           throw new Error("unconfirmed-turn");
-        if (runner.state.turnId === null && runner.state.revision === request.expectedRevision)
-          runner.state.acceptStartedTurn(response.turn.id, request.expectedRevision);
+        const activity = runner.bridge.acceptStartedTurn(response.turn, request.expectedRevision);
         const selectedPolicy = record.policy_id ?? "workspace-write-on-request";
         if (runner.state.lastTurnId === response.turn.id && isCodexPolicyId(selectedPolicy))
           runner.confirmedTurnPolicy = { turnId: response.turn.id, policyId: selectedPolicy };
         runner.written = true;
-        runner.persist(runner.state);
+        runner.persist(runner.state, undefined, undefined, activity);
       }
       const result = {
         accepted: true,
@@ -5941,8 +5938,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     let previousStreamText = "";
     let startingRunner: ManagedRunner | undefined;
     let verifiedLeadAdoption = false;
-    const writeSnapshot = createManagedSnapshotWriter(this.host.dataDir, record);
-    const persist: ManagedRunner["persist"] = (current, event, receipt) => {
+    const writeSnapshot = createManagedSnapshotWriter(this.host.dataDir, record, {
+      salt: this.host.store.sessions.identitySalt(),
+      current: () =>
+        startingRunner?.bridge.activity.enabled === true && !startingRunner.leaseReleased,
+      notify: () => this.host.catalogChanged?.("activity"),
+    });
+    const persist: ManagedRunner["persist"] = (current, event, receipt, activity) => {
       if (leadAdoption && !verifiedLeadAdoption) return;
       const active = startingRunner;
       const confirmed = active?.confirmedTurnPolicy;
@@ -5974,7 +5976,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           stamped = true;
         }
       }
-      writeSnapshot(current, event, receipt);
+      writeSnapshot(current, event, receipt, activity);
       if (active && stamped) active.confirmedTurnPolicy = undefined;
     };
     const credentials = new CodexRunnerCredentials(home);
@@ -6114,6 +6116,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         (value) =>
           this.#titleThreads.owns(value) ||
           this.#managedHistory.hasCompletePreview(state.record as ManagedRecord, value),
+        ({ event }) =>
+          event.kind === "stopped" && this.#quitInterruptions.get(record.id) === event.turnId,
       );
       startingRunner = {
         credentials,
@@ -6398,6 +6402,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         leadAdoption.beforePersist?.(mutableRecord);
         verifiedLeadAdoption = true;
       }
+      runner.bridge.activity.enable();
       persist(state, hydrated.events);
       if (workspaceResume)
         this.#workspaceResume.attached(

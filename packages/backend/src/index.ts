@@ -333,9 +333,9 @@ export class TypeScriptBackend {
   #catalogIndex = () => this.#sessionIndex?.generation();
   #catalogRead = new SessionCatalogRead(this.#catalogScope, this.#catalogIndex);
   #catalogCheckoutWork?: CatalogCheckoutWork;
-  #catalogChanged(reason: CatalogInvalidationReason, full = true) {
+  #catalogChanged(reason: CatalogInvalidationReason, full = true, activity = false) {
     recordCatalogInvalidation(reason, full ? "full" : "reconcile");
-    if (reason !== "read-state") this.#catalogRead.invalidate();
+    if (reason !== "read-state") this.#catalogRead.invalidate(activity);
     this.#sessionStream?.invalidateCatalog(reason === "read-state" ? reason : full);
   }
   #webRead?: WebReadRequests;
@@ -3463,7 +3463,7 @@ export class TypeScriptBackend {
             this.#publishSession(sessionId, type, payload, live, item),
           (sessionId) => this.#sessionStream?.hasSubscribers(sessionId) ?? false,
           this.#sessionIndex,
-          () => this.#catalogChanged("session-publish", false),
+          (activity) => this.#catalogChanged("session-publish", false, activity === "activity"),
           this.#claudeSessionProvider,
           this.#dshSessionProvider,
           this.#workerObserver.controlled,

@@ -108,6 +108,7 @@ export function catalogRequestParams(params: RecordValue) {
 }
 
 interface CatalogReadVersion {
+  activity: number;
   revision: number;
   scope?: ScopeStamp;
   index?: bigint;
@@ -128,6 +129,7 @@ interface CatalogProjectionOptions {
 export class SessionCatalogRead {
   #generation = 0;
   #revision = 0;
+  #activity = 0;
   #projectionEpoch = 0;
   #completed?: { version: CatalogReadVersion; value: unknown; at: number };
   #flight?: {
@@ -144,6 +146,7 @@ export class SessionCatalogRead {
 
   #version(): CatalogReadVersion {
     return {
+      activity: this.#activity,
       revision: this.#revision,
       scope: this.scopeStamp?.(),
       index: this.indexGeneration?.(),
@@ -154,7 +157,8 @@ export class SessionCatalogRead {
     return this.#revision;
   }
 
-  invalidate() {
+  invalidate(activity = false) {
+    if (activity) this.#activity += 1;
     this.#generation += 1;
     this.#revision += 1;
     this.#invalidateProjection();
@@ -298,6 +302,8 @@ export class SessionCatalogRead {
         promise: Promise.resolve()
           .then(read)
           .then((value) => {
+            if (version.activity !== this.#activity)
+              throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
             if (!isDeepStrictEqual(version, this.#version())) return value;
             const projected = continuations.size
               ? applyCatalogContinuations(value, continuations)

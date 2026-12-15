@@ -7,6 +7,10 @@ import { within, withinIdentity } from "../../files";
 import type { SessionReaders } from "../../session-readers";
 import type { BackendStore } from "../../store";
 import { sessionIdentity, type NativeSession } from "../../session-store";
+import {
+  codexCatalogActivityOwners,
+  projectManagedCatalogActivity,
+} from "../../sessions/activity-catalog";
 
 export const managedRecordSchema = z.object({
   id: z.string(),
@@ -187,17 +191,24 @@ export function managedCatalogProjection(
     );
   };
   let listing: ReturnType<SessionReaders["managedCodexCandidates"]>;
+  const managedActivity = (ref: string) =>
+    eligible.get(ref.toLowerCase())?.record.released === false;
   try {
     listing = selection
-      ? readers.managedCodexCandidates([...eligible.keys(), ...hidden], matchesScope, (ref) => {
-          const native = uuid(ref);
-          if (!native || !hidden.has(native)) return true;
-          // Resolve case variants from the native database without opening a hidden rollout, or
-          // treating an ambiguous/hidden owner as a separate ordinary indexed session.
-          rememberHiddenAlias(ref);
-          return false;
-        })
-      : readers.managedCodexCandidates(eligible.keys(), matchesScope);
+      ? readers.managedCodexCandidates(
+          [...eligible.keys(), ...hidden],
+          matchesScope,
+          (ref) => {
+            const native = uuid(ref);
+            if (!native || !hidden.has(native)) return true;
+            // Resolve case variants from the native database without opening a hidden rollout, or
+            // treating an ambiguous/hidden owner as a separate ordinary indexed session.
+            rememberHiddenAlias(ref);
+            return false;
+          },
+          managedActivity,
+        )
+      : readers.managedCodexCandidates(eligible.keys(), matchesScope, undefined, managedActivity);
   } catch {
     // An unavailable native source cannot prove a directory ownership alias.
     return { ...projection, complete: false };
@@ -286,10 +297,17 @@ export async function projectPairedManagedSessions(
   complete: boolean;
 }> {
   if (!sessions.some((session) => session.agent === "codex" && session.origin !== "auxiliary"))
-    return { sessions, complete: true };
+    return {
+      sessions: projectManagedCatalogActivity(dataDir, store, sessions, new Map()),
+      complete: true,
+    };
   const catalog = readManagedCatalog(dataDir);
-  if (!catalog.complete) return { sessions, complete: false };
-  const { aliases, complete } = managedCatalogProjection(store, readers, catalog);
+  if (!catalog.complete)
+    return {
+      sessions: projectManagedCatalogActivity(dataDir, store, sessions, new Map()),
+      complete: false,
+    };
+  const { aliases, complete, nativeByOwner } = managedCatalogProjection(store, readers, catalog);
   const owners = new Map<string, string>();
   for (const record of catalog.records)
     for (const alias of aliases.get(record.id) ?? [])
@@ -309,22 +327,28 @@ export async function projectPairedManagedSessions(
   // Keep the existing peer-visible native ID. Only suppressed native rows from
   // the same verified owner can become display aliases.
   const seen = new Set<string>();
+  const projected = sessions.flatMap((session) => {
+    const owner = ownerOf(session);
+    if (!owner) return [session];
+    if (seen.has(owner)) return [];
+    seen.add(owner);
+    const indexedSessionIds = [...(nativeIds.get(owner) ?? [])].filter((id) => id !== session.id);
+    return [
+      {
+        ...session,
+        ...(session.origin === "execution" && { origin: "interactive" as const }),
+        ...(indexedSessionIds.length > 0 && { indexedSessionIds }),
+      },
+    ];
+  });
   return {
     complete,
-    sessions: sessions.flatMap((session) => {
-      const owner = ownerOf(session);
-      if (!owner) return [session];
-      if (seen.has(owner)) return [];
-      seen.add(owner);
-      const indexedSessionIds = [...(nativeIds.get(owner) ?? [])].filter((id) => id !== session.id);
-      return [
-        {
-          ...session,
-          ...(session.origin === "execution" && { origin: "interactive" as const }),
-          ...(indexedSessionIds.length > 0 && { indexedSessionIds }),
-        },
-      ];
-    }),
+    sessions: projectManagedCatalogActivity(
+      dataDir,
+      store,
+      projected,
+      codexCatalogActivityOwners(catalog.records, nativeByOwner, aliases),
+    ),
   };
 }
 

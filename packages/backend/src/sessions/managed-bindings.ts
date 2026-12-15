@@ -18,6 +18,13 @@ import {
   type ManagedBindingStorageScope,
 } from "./managed-binding-record";
 import { managedSlotIdSchema as slotIdSchema } from "./managed-slot-id";
+import { bindingActivityOwners } from "./activity-identities";
+import {
+  hasManagedActivity,
+  optionalActivityWrite,
+  readActivitySalt,
+  removeManagedActivity,
+} from "./activity-storage";
 import {
   sharedSlotLeaseMatches,
   sharedSlotReserved,
@@ -115,6 +122,10 @@ function readBinding(database: DatabaseSync, scope: BindingScope): BindingRead {
   return row ? classifyBinding(row, scope) : { status: "missing" };
 }
 
+export function readManagedBindingFrom(database: DatabaseSync, scope: BindingScope): BindingRead {
+  return tableExists(database) ? readBinding(database, scope) : { status: "missing" };
+}
+
 function classifyBinding(row: unknown, scope: Omit<BindingScope, "sessionId">): BindingRead {
   const parsed = rowSchema.safeParse(row);
   if (
@@ -136,29 +147,35 @@ export function readManagedBindings(
   return (
     withManagedLedgerReader(
       dataDir,
-      (database) => {
-        const found = new Map<string, BindingRead>();
-        if (!tableExists(database)) return found;
-        const rows = database
-          .prepare(`SELECT ${columns} FROM managed_bindings
-      WHERE session_id IN (SELECT value FROM json_each(?))`)
-          .iterate(JSON.stringify(sessionIds));
-        for (const row of rows) {
-          if (typeof row.sessionId !== "string") continue;
-          found.set(row.sessionId, classifyBinding(row, scope));
-        }
-        return found;
-      },
+      (database) => readManagedBindingsFrom(database, scope, sessionIds),
       "no-wait",
     ) ?? new Map()
   );
+}
+
+export function readManagedBindingsFrom(
+  database: DatabaseSync,
+  scope: Omit<BindingScope, "sessionId">,
+  sessionIds: readonly string[],
+): Map<string, BindingRead> {
+  const found = new Map<string, BindingRead>();
+  if (!sessionIds.length || !tableExists(database)) return found;
+  const rows = database
+    .prepare(`SELECT ${columns} FROM managed_bindings
+      WHERE session_id IN (SELECT value FROM json_each(?))`)
+    .iterate(JSON.stringify(sessionIds));
+  for (const row of rows) {
+    if (typeof row.sessionId !== "string") continue;
+    found.set(row.sessionId, classifyBinding(row, scope));
+  }
+  return found;
 }
 
 export function readManagedBinding(dataDir: string, scope: BindingScope): BindingRead {
   return (
     withManagedLedgerReader(
       dataDir,
-      (database) => (tableExists(database) ? readBinding(database, scope) : null),
+      (database) => readManagedBindingFrom(database, scope),
       "no-wait",
     ) ?? { status: "missing" }
   );
@@ -404,6 +421,14 @@ export function retireManagedBinding(
       database
         .prepare("UPDATE managed_bindings SET retired_at=? WHERE session_id=?")
         .run(at, identity.sessionId);
+      const activityOwner = bindingActivityOwners[existing.binding.provider]?.(existing.binding);
+      if (activityOwner && hasManagedActivity(database))
+        optionalActivityWrite(database, () => {
+          const salt = readActivitySalt(dataDir);
+          if (salt && managedBindingHostId(salt) === existing.binding.hostId)
+            removeManagedActivity(database, dataDir, salt, activityOwner);
+          return false;
+        });
       if (receipt) resolvePreparedManagedCommand(database, identity.sessionId, receipt);
       return { status: "retired", binding: { ...existing.binding, retiredAt: at } };
     });

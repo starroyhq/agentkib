@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { appendFile, lstat, mkdir, readFile, realpath, writeFile, rm } from "node:fs/promises";
 import { request } from "node:http";
 import path from "node:path";
@@ -42,6 +42,70 @@ const ledger = (context) => path.join(context.data, "codex-managed", "executions
 const fixtureFile = (context, name) => path.join(context.scratch, name);
 const turnLog = async (file) =>
   (await readOptional(file)).split("\n").filter(Boolean).map(JSON.parse);
+
+function seedDirectoryActivity(context, fixture) {
+  // Seed only after the first candidate writer has exited. The downgrade stage
+  // must be able to read the original record and leave the new private row untouched.
+  const index = new DatabaseSync(path.join(context.data, "agentkib.db"), { readOnly: true });
+  let salt;
+  try {
+    salt = index
+      .prepare("SELECT value FROM schema_meta WHERE key='conversation_salt'")
+      .get()?.value;
+  } finally {
+    index.close();
+  }
+  assert.equal(typeof salt, "string");
+  const record = {
+    id: randomUUID().replaceAll("-", "").repeat(2),
+    workspace_id: fixture.workspaceId,
+    workspace: fixture.workspace,
+    home: path.join(context.home, ".codex"),
+    native_id: null,
+    title: "Persistence directory activity",
+    created_at: "2025-04-05T07:00:00Z",
+    released: false,
+    adopted: false,
+    snapshot: { revision: 0, status: "idle" },
+  };
+  const activity = Date.parse("2025-04-05T07:15:00Z");
+  const digest = (value) => createHmac("sha256", salt).update(JSON.stringify(value)).digest();
+  const key = digest([
+    "agentkib/activity/v1/owner",
+    path.resolve(context.data),
+    record.workspace_id,
+    "codex",
+    record.id,
+    JSON.stringify([record.created_at, record.workspace, record.home, null]),
+  ]);
+  const db = new DatabaseSync(ledger(context));
+  try {
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS managed_session_activity_v1 (
+        owner_key BLOB PRIMARY KEY NOT NULL CHECK(length(owner_key)=32),
+        activity_ms INTEGER NOT NULL CHECK(activity_ms>0),
+        kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 9),
+        fact_digest BLOB NOT NULL CHECK(length(fact_digest)=32),
+        source_seq INTEGER CHECK(source_seq>0)
+      ) WITHOUT ROWID, STRICT`);
+    db.prepare("INSERT INTO managed_sessions VALUES(?,?)").run(record.id, JSON.stringify(record));
+    db.prepare("INSERT INTO managed_session_activity_v1 VALUES(?,?,?,?,NULL)").run(
+      key,
+      activity,
+      7,
+      digest(["synthetic-terminal", record.id]),
+    );
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+  fixture.directoryActivity = {
+    id: record.id,
+    activity,
+    createdAt: Date.parse(record.created_at),
+    key,
+  };
+}
 
 async function until(description, signal, probe, timeout = 15_000) {
   const expires = Date.now() + timeout;
@@ -836,6 +900,7 @@ async function finishStage({ stage, prepared: fixture, ...context }) {
     assert(!batch.attempted && Date.now() < batch.notBefore);
     const { legacy, sqlite } = await queueOnDisk(context, fixture.binding.id);
     assert(!legacy.concat(sqlite).some(({ id }) => id === batch.reportId));
+    seedDirectoryActivity(context, fixture);
   }
   if (stage !== 0) return;
   const work = (kind, status) => ({
@@ -1035,6 +1100,27 @@ async function drive(context, result) {
     }
     stats.declinedTerminal = await verifyDeclinedTerminal(context, page, fixture, stage);
     const catalog = await desktop(page, "/catalog");
+    if (stage >= 2 && fixture.directoryActivity) {
+      const expected = fixture.directoryActivity;
+      const row = catalog.sessions.find(({ id }) => id === expected.id);
+      assert(row, "The managed activity fixture disappeared from the catalog");
+      assert.equal(
+        Date.parse(row.updated_at),
+        stage === 2 ? expected.createdAt : expected.activity,
+      );
+      const db = new DatabaseSync(ledger(context), { readOnly: true });
+      try {
+        assert.equal(
+          db
+            .prepare("SELECT activity_ms FROM managed_session_activity_v1 WHERE owner_key=?")
+            .get(expected.key)?.activity_ms,
+          expected.activity,
+        );
+      } finally {
+        db.close();
+      }
+      stats.directoryActivity = true;
+    }
     assert(
       [fixture.lead, fixture.worker].every((id) => catalog.sessions.some((row) => row.id === id)),
     );

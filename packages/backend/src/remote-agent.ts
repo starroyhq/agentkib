@@ -1141,7 +1141,7 @@ export class RemoteAgent {
           if (current()) throw error;
           continue;
         }
-        if (!current()) continue;
+        if (!current() || revision !== this.#catalogRevisionKey()) continue;
         this.#touchDevice(peerId);
         const { catalog, input, facts, checkedAt, ownershipComplete } = assembled;
         const registrations = this.store.workspaces.registrations();

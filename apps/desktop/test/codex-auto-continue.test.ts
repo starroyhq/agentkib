@@ -274,6 +274,7 @@ function fixture(
       id === summary.id ? (summary as ReturnType<typeof store.sessions.get>) : undefined,
     );
     readers = {
+      setAntigravityHistoryRecovery: vi.fn(),
       codexHome: () => home,
       resolve: vi.fn(async () => ({
         summary,

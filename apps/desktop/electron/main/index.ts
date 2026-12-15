@@ -435,7 +435,6 @@ async function startApplication(): Promise<void> {
   selectedRuntimeHost.on("crash-loop", (error: Error) => {
     process.stderr.write(`AgentKib runtime entered a crash loop: ${error.message}\n`);
   });
-
   conversationHub = new ConversationHub((method, params) => {
     if (!runtimeHandshake) return Promise.reject(new Error("runtime_unavailable"));
     return requireRuntime().request(method, params);
@@ -486,7 +485,9 @@ async function startApplication(): Promise<void> {
     onNotificationRead: (sessionId, resultId) =>
       sessionNotifications?.desktop.acknowledge(sessionId, resultId),
     approvalRules: nativeApprovalRules,
-    historyRequest: (method: string, params: unknown) => requestWhenRuntimeReady(method, params),
+    historyRequest: requestWhenRuntimeReady,
+    sendWhileRunningPreference: (params) =>
+      requestWhenRuntimeReady(RUNTIME_METHODS.sendWhileRunningPreference, params),
     computerName,
     conversationHub,
     desktopOrigin: devServerUrl ? new URL(devServerUrl).origin : "app://bundle",

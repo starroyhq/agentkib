@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { EventEmitter } from "node:events";
+import { REMOTE_ROUTE, SEND_WHILE_RUNNING_CHANGED } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WebContents, IpcMainInvokeEvent } from "electron";
@@ -50,6 +51,7 @@ function setup() {
   const completions: ((result: SessionSubscription) => void)[] = [];
   const listeners: ((event: SessionStreamEvent) => void)[] = [];
   const controls = new EventEmitter();
+  const controlEvents = new EventEmitter();
   const localSubscribe = vi.fn(
     (
       _sessionId: string,
@@ -72,6 +74,7 @@ function setup() {
     service: {
       localSubscribe,
       localRequest,
+      controlEvents,
       onControlChanged: (listener: (sessionId: string) => void) => {
         controls.on("changed", listener);
         return () => controls.off("changed", listener);
@@ -120,6 +123,7 @@ function setup() {
     acknowledge,
     acknowledgeControl,
     notifyControl,
+    notifyFollowUp: () => controlEvents.emit(SEND_WHILE_RUNNING_CHANGED),
   };
 }
 
@@ -145,6 +149,23 @@ function expectOverflow(event: SessionStreamEvent | undefined) {
 }
 
 beforeEach(() => handlers.clear());
+
+it("notifies a window that read the follow-up preference once per change, until destroyed", async () => {
+  const fixture = setup();
+  fixture.notifyFollowUp();
+  expect(fixture.sender.send).not.toHaveBeenCalled();
+
+  await fixture.invoke("request", fixture.sender, REMOTE_ROUTE.sendWhileRunningPreference);
+  await fixture.invoke("request", fixture.sender, REMOTE_ROUTE.sendWhileRunningPreference);
+  fixture.notifyFollowUp();
+  expect(fixture.sender.send).toHaveBeenCalledExactlyOnceWith(
+    "agentkib:conversation:send-while-running-changed",
+  );
+
+  fixture.sender.emit("destroyed");
+  fixture.notifyFollowUp();
+  expect(fixture.sender.send).toHaveBeenCalledTimes(1);
+});
 
 describe("conversation IPC history read cancellation", () => {
   function hold(fixture: ReturnType<typeof setup>) {

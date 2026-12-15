@@ -3677,6 +3677,7 @@ abstract final class AgentKibRemoteContract {
     "pushActivity": "/push/activity",
     "approvalAudit": "/approval-audit",
     "approvalRules": "/approval-rules",
+    "sendWhileRunningPreference": "/settings/send-while-running",
     "historyStatus": "/history/status",
     "access": "/access",
     "info": "/info",
@@ -3753,6 +3754,7 @@ abstract final class AgentKibRemoteContract {
     "pushActivity": "push/activity",
     "approvalAudit": "approval-audit",
     "approvalRules": "approval-rules",
+    "sendWhileRunningPreference": "settings/send-while-running",
     "historyStatus": "history/status",
     "access": "access",
     "info": "info",
@@ -3844,6 +3846,7 @@ abstract final class AgentKibRemoteContract {
       "/approval-rules": {
         "lan": true,
       },
+      "/settings/send-while-running": <String, Object?>{},
       "/history/status": {
         "lan": true,
       },
@@ -3938,6 +3941,7 @@ abstract final class AgentKibRemoteContract {
       "/push/policy": {
         "control": true,
       },
+      "/settings/send-while-running": <String, Object?>{},
       "/read-state": {
         "lan": true,
       },

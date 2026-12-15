@@ -3100,6 +3100,13 @@
           }
         }
       },
+      "sendWhileRunningPreference": {
+        "path": "/settings/send-while-running",
+        "methods": {
+          "GET": {},
+          "POST": {}
+        }
+      },
       "historyStatus": {
         "path": "/history/status",
         "methods": {

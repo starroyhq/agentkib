@@ -299,6 +299,12 @@ export interface WebAccessOptions {
   scopedSessionReads?: () => Promise<boolean>;
   supportsCatalogScope?: boolean;
   notificationPolicy?: NotificationPolicyStore;
+  sendWhileRunningPreference?: (
+    params: import("@agentkib/runtime-protocol").SendWhileRunningWrite | Record<string, never>,
+  ) => Promise<{
+    preference: import("@agentkib/runtime-protocol").SendWhileRunning | null;
+    changed?: boolean;
+  }>;
   onNotificationRead?: (sessionId: string, resultId: string) => void;
   approvalRules?: typeof nativeApprovalRules;
   verifiedCodex?: boolean;

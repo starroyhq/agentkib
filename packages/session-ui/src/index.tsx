@@ -236,11 +236,14 @@ export {
 } from "./conversation/preferences/web-accent";
 export {
   alternateFollowUpShortcut,
-  useSendWhileRunning,
-  setSendWhileRunning,
   runningSendAction,
-  type SendWhileRunning,
 } from "./conversation/preferences/send-while-running";
+export { type SendWhileRunning } from "@agentkib/web-client";
+export { followUpPreferenceObservation } from "./conversation/preferences/send-while-running-observation";
+export {
+  SendWhileRunningProvider,
+  useSendWhileRunningSetting,
+} from "./conversation/preferences/send-while-running-provider";
 export {
   claudeConnectionCopy,
   claudeConnectionReason,

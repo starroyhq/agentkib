@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
-import { controlDeliveryTrace } from "../control-delivery-trace";
+import {
+  controlDeliveryTrace,
+  controlRequestFingerprint,
+  projectControlDeliveryTrace,
+  workerReviewRequestFingerprint,
+} from "../control-delivery-trace";
 import { readControlReceipt } from "../control-receipt";
 import { recordLocalRuntimeTrace } from "../local-runtime-activity";
 import { withManagedLedgerReader } from "../managed-ledger";
@@ -13,6 +18,8 @@ import {
 } from "../orchestration-tool-results";
 import { hasWorkerTasksTable } from "../orchestration-turn-sources";
 import { isObject, workerReason } from "../orchestration-worker-state";
+import { reviewDispatchUnsettled } from "../worker-review/ledger";
+import { readRecordedWorkerDispatch } from "./worker-dispatch-ledger";
 
 type Context = Pick<OrchestrationService, "registry" | "lanes">;
 
@@ -51,9 +58,9 @@ export async function readWorkerSendReceipt(
   const parsed = z.uuid().safeParse(input);
   if (!parsed.success) return refuse(codes.invalidRequestDetail);
   const requestId = parsed.data;
-  const stillAssigned = () => {
+  const assignedLead = () => {
     const current = registry.get(lead.sessionId);
-    return (
+    if (
       current?.createdAt === lead.createdAt &&
       current.deviceId === lead.deviceId &&
       current.reason !== "authorization-changed" &&
@@ -65,18 +72,19 @@ export async function readWorkerSendReceipt(
           worker.sessionId === lane.sessionId &&
           worker.workspaceId === lane.workspaceId,
       )
-    );
+    )
+      return current;
   };
-  if (!stillAssigned()) return refuse(codes.workerNotAssigned);
-  const recordedRefusal = lead.records.some(
-    (row) =>
-      row.kind === "send" &&
-      row.outcome === "refused" &&
-      row.laneId === lane.id &&
-      row.requestId === requestId,
-  );
+  const current = assignedLead();
+  if (!current) return refuse(codes.workerNotAssigned);
+  const lastSend = (owner: Lead) => {
+    for (let index = owner.records.length - 1; index >= 0; index--) {
+      const row = owner.records[index];
+      if (row?.kind === "send" && row.laneId === lane.id && row.requestId === requestId) return row;
+    }
+  };
   const registered =
-    recordedRefusal ||
+    lastSend(current) !== undefined ||
     withManagedLedgerReader(
       registry.dataDir,
       (database) =>
@@ -89,28 +97,50 @@ export async function readWorkerSendReceipt(
     );
   if (!registered) return refuse(codes.sessionUnavailable);
 
-  const original = readControlReceipt(registry.dataDir, { requestId, deviceId: lead.deviceId });
-  const matches = (value: unknown) =>
+  const { dataDir } = registry;
+  const original = readControlReceipt(dataDir, { requestId, deviceId: lead.deviceId });
+  const dispatch = readRecordedWorkerDispatch(dataDir, lead, lane, requestId);
+  const matches = (value: unknown, recorded: typeof dispatch) =>
     isObject(value) &&
     value.found === true &&
     value.requestId === requestId &&
     value.sessionId === lane.sessionId &&
     value.workspaceId === lane.workspaceId &&
-    ["send", "queue-add", "steer"].includes(String(value.operation));
+    (value.operation === "send" ||
+      value.operation === "queue-add" ||
+      value.operation === "steer") &&
+    (recorded === null || (recorded !== undefined && recorded.operation === value.operation));
   const receipt =
-    matches(original) && "status" in original && original.status === "unknown"
+    matches(original, dispatch) && "status" in original && original.status === "unknown"
       ? ((await lanes.workerReceipt?.(original, lead.deviceId)) ?? original)
       : original;
-  if (!stillAssigned()) return refuse(codes.workerNotAssigned);
-  const status = isObject(receipt) && matches(receipt) ? receipt.status : undefined;
-  // The lead can refuse a send before the provider creates a receipt.
+  const after = assignedLead();
+  if (!after) return refuse(codes.workerNotAssigned);
+  const recorded =
+    receipt === original ? dispatch : readRecordedWorkerDispatch(dataDir, lead, lane, requestId);
+  const status =
+    isObject(receipt) &&
+    matches(receipt, recorded) &&
+    (receipt === original || ("operation" in original && receipt.operation === original.operation))
+      ? receipt.status
+      : undefined;
+  const reviewFingerprint = workerReviewRequestFingerprint(requestId);
+  // A refusal only proves no dispatch until that review claims another attempt with the same ID.
+  const recordedRefusal =
+    !original.found &&
+    lastSend(after)?.outcome === "refused" &&
+    (!reviewFingerprint || !reviewDispatchUnsettled(dataDir, lead, lane, requestId));
   const outcome =
     status === "accepted" || status === "not-dispatched"
       ? status
-      : recordedRefusal && !original.found
+      : recordedRefusal
         ? "not-dispatched"
         : "unknown";
-  const trace = controlDeliveryTrace(requestId, {
+  const trace = projectControlDeliveryTrace({
+    requestFingerprint:
+      reviewFingerprint && recorded?.source === "host-forwarded"
+        ? reviewFingerprint
+        : controlRequestFingerprint(requestId),
     stage: "worker-receipt",
     state: outcome,
     evidence:
@@ -118,7 +148,7 @@ export async function readWorkerSendReceipt(
         ? receipt === original
           ? "ledger"
           : "reconciled"
-        : recordedRefusal && !original.found
+        : recordedRefusal
           ? "orchestration-refusal"
           : "unverified",
   });

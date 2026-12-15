@@ -5,14 +5,18 @@ import {
   type WorkerReportPart,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
-import { withWorkerSendTrace } from "../control-delivery-trace";
 import { readControlReceipt } from "../control-receipt";
 import { recordLocalRuntimeTrace } from "../local-runtime-activity";
 import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
 import type { EndpointResult } from "../orchestration-endpoint";
 import { isReviewTurnLimited, type LaneReport } from "../orchestration-report-content";
 import { addLeadRecord, type Lane, type Lead, type LeadRegistry } from "../orchestration-registry";
-import { workerCallRefusal, workerRefusal, workerToolReason } from "../orchestration-tool-results";
+import {
+  observeWorkerControl,
+  workerCallRefusal,
+  workerRefusal,
+  workerToolReason,
+} from "../orchestration-tool-results";
 import {
   isObject,
   workerIsRunning,
@@ -266,11 +270,10 @@ export class WorkerReviewRuntime {
       return { outcome: "not-dispatched", reason: REMOTE_ERROR_CODES.delegationPaused };
     const lane = lead.lanes.find(({ id }) => id === worker.laneId)!;
     const reply = await withInternalLeadCallerWait((wait) =>
-      withWorkerSendTrace(
-        () => this.options.send(lead, lane.name, review, wait),
-        review.delivery.requestId,
+      observeWorkerControl("worker_send", () =>
+        this.options.send(lead, lane.name, review, wait).catch(workerCallRefusal),
       ),
-    ).catch(workerCallRefusal);
+    );
     const result: unknown = JSON.parse(reply.text);
     if (!isObject(result)) return { outcome: "unknown" };
     if (result.controlOutcome === "not-dispatched")

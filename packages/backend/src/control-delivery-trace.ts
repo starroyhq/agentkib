@@ -79,14 +79,24 @@ function shape(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
 }
 
-/** The same random UUID can correlate diagnostics without sharing request or device IDs. */
-export function controlRequestFingerprint(requestId: unknown): string | undefined {
+function requestFingerprint(requestId: unknown, version: "4" | "8"): string | undefined {
   if (
     typeof requestId !== "string" ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)
+    requestId[14] !== version ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)
   )
     return;
   return createHash("sha256").update(requestId.toLowerCase()).digest("hex").slice(0, 16);
+}
+
+/** Public control inputs are correlated only when they use a random request UUID. */
+export function controlRequestFingerprint(requestId: unknown): string | undefined {
+  return requestFingerprint(requestId, "4");
+}
+
+/** Use only for host-generated review deliveries or a matching host-forwarded registration. */
+export function workerReviewRequestFingerprint(requestId: string): string | undefined {
+  return requestFingerprint(requestId, "8");
 }
 
 const workerSendTrace = new AsyncLocalStorage<{
@@ -97,14 +107,14 @@ const workerSendTrace = new AsyncLocalStorage<{
   active: boolean;
 }>();
 
-/** A fresh context for each logical send, including eligibility before any claim. */
-export async function withWorkerSendTrace<T>(
+async function runWorkerSendTrace<T>(
   run: () => Promise<T>,
-  requestId: string = randomUUID(),
+  requestId: string,
+  fingerprint: string | undefined,
 ) {
   const trace = {
     requestId,
-    fingerprint: controlRequestFingerprint(requestId),
+    fingerprint,
     seen: new Set<string>(),
     observed: false,
     active: true,
@@ -114,6 +124,17 @@ export async function withWorkerSendTrace<T>(
   } finally {
     trace.active = false;
   }
+}
+
+/** A fresh context for each logical send, including eligibility before any claim. */
+export function withWorkerSendTrace<T>(run: () => Promise<T>) {
+  const requestId = randomUUID();
+  return runWorkerSendTrace(run, requestId, controlRequestFingerprint(requestId));
+}
+
+/** Keep the same review context from pending preflight through dispatch. */
+export function withWorkerReviewSendTrace<T>(requestId: string, run: () => Promise<T>) {
+  return runWorkerSendTrace(run, requestId, workerReviewRequestFingerprint(requestId));
 }
 
 export function currentWorkerSendRequestId(): string | undefined {

@@ -2413,7 +2413,6 @@ export class OrchestrationService {
       lastReport: null,
     };
   }
-
   async #send(
     lead: Lead,
     input: Record<string, unknown>,
@@ -2429,6 +2428,7 @@ export class OrchestrationService {
     };
     const body = stringField(input, "text", MAX_TEXT);
     if (!body) return refuse("missing-text");
+    const title = stringField(input, "title", MAX_TITLE);
     const mode = input.mode === undefined ? "queue" : input.mode;
     if (mode !== "queue" && mode !== "steer") return refuse("invalid-mode");
     const requestId = currentWorkerSendRequestId() ?? review?.delivery.requestId ?? randomUUID();
@@ -2578,7 +2578,7 @@ export class OrchestrationService {
         lead,
         assigned,
         request,
-        stringField(input, "title", MAX_TITLE),
+        title,
         body.length,
         delivery,
         review ? revalidate : undefined,

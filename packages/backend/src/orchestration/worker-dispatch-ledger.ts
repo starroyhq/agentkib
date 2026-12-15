@@ -74,6 +74,49 @@ function receiptQuery(queueItems: boolean): string {
 const READ_BATCH = 32;
 const MAX_DISPATCHES_PER_LEAD = 2_000;
 
+type RecordedWorkerDispatch = { operation: unknown; source: unknown };
+type StoredWorkerDispatch = RecordedWorkerDispatch & {
+  lead_id: string;
+  worker_id: string;
+  workspace_id: string;
+  device_id: string;
+};
+
+/** The retained row attests to the dispatched operation and origin after task cleanup. */
+export function readRecordedWorkerDispatch(
+  dataDir: string,
+  lead: Lead,
+  lane: Lane,
+  requestId: string,
+): RecordedWorkerDispatch | null | undefined {
+  try {
+    return withManagedLedgerReader(
+      dataDir,
+      (db) => {
+        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_dispatches'").get())
+          return { dispatch: null };
+        const row = db
+          .prepare(`SELECT operation, source, lead_id, worker_id, workspace_id, device_id
+          FROM worker_dispatches WHERE request_id=?`)
+          .get(requestId) as StoredWorkerDispatch | undefined;
+        if (!row) return { dispatch: null };
+        if (
+          row.lead_id !== lead.sessionId ||
+          row.worker_id !== lane.sessionId ||
+          row.workspace_id !== lane.workspaceId ||
+          row.device_id !== lead.deviceId
+        )
+          return {};
+        return { dispatch: { operation: row.operation, source: row.source } };
+      },
+      "no-wait",
+    )?.dispatch;
+  } catch {
+    // An unreadable ledger cannot attest to a receipt.
+    return undefined;
+  }
+}
+
 function receiptOutcome({ result, operation }: DispatchReceipt): DispatchOutcome | undefined {
   if (result === null)
     return { status: "unknown", reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed };
@@ -250,10 +293,17 @@ export class WorkerDispatchLedger {
       try {
         db.exec(TABLE);
         db.prepare(
-          `INSERT OR IGNORE INTO worker_dispatches(
+          `INSERT INTO worker_dispatches(
             request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,role,title,
             body_start,body_fingerprint,status
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'unknown')`,
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'unknown')
+          ON CONFLICT(request_id) DO UPDATE SET device_id=excluded.device_id,
+            operation=excluded.operation, body_start=excluded.body_start,
+            body_fingerprint=excluded.body_fingerprint, status='unknown', reason=NULL,
+            observed_receipt=0
+          WHERE worker_dispatches.source='host-forwarded' AND excluded.source='host-forwarded'
+            AND worker_dispatches.status='not-dispatched' AND worker_dispatches.lead_id=excluded.lead_id
+            AND worker_dispatches.worker_id=excluded.worker_id AND worker_dispatches.workspace_id=excluded.workspace_id`,
         ).run(
           request.requestId,
           lead.sessionId,

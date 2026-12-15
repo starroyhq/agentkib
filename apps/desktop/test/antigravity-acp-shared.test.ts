@@ -1,11 +1,9 @@
 // @vitest-environment node
-import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
-import { withWorkerSendTrace } from "../../../packages/backend/src/control-delivery-trace";
 import { performance } from "node:perf_hooks";
 import { PassThrough, Writable } from "node:stream";
 import { onTestFinished, expect, it, vi } from "vitest";
@@ -15,19 +13,33 @@ import {
   AntigravityAcp,
   type AcpId,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import {
+  controlRequestFingerprint,
+  currentWorkerSendRequestId,
+  withWorkerSendTrace,
+} from "../../../packages/backend/src/control-delivery-trace";
 
 const cwd = process.cwd();
 const endTurn = { stopReason: "end_turn" };
 
 function peer(
-  shared: { timeout?: number; promptTimeout?: number; close?: boolean; useDefault?: true } = {},
+  shared: {
+    timeout?: number;
+    promptTimeout?: number;
+    close?: boolean;
+    useDefault?: true;
+    onWrite?: (frame: Record<string, unknown>) => void | Promise<void>;
+  } = {},
 ) {
   const reader = new PassThrough();
   const frames: Array<Record<string, unknown>> = [];
   const output = new Writable({
     write(chunk, _encoding, done) {
-      frames.push(parseAcpJson(chunk) as Record<string, unknown>);
-      done();
+      const frame = parseAcpJson(chunk) as Record<string, unknown>;
+      frames.push(frame);
+      const written = shared.onWrite?.(frame);
+      if (written) void written.then(() => done(), done);
+      else done();
     },
   });
   const client = new AntigravityAcp(reader, output, {
@@ -86,24 +98,21 @@ it("keeps two prompts live, queues a third and settles in response-id order", as
 
 it("keeps management and prompt evidence linked to the initiating request across awaited replies", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "ak-agy-admission-"));
-  const diagnostics = startLocalRuntimeDiagnostics(root);
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
   const f = peer();
-  const requestId = randomUUID();
-  const fingerprint = createHash("sha256").update(requestId).digest("hex").slice(0, 16);
+  await f.start("A");
+  const diagnostics = startLocalRuntimeDiagnostics(root);
+  let requestId: string | undefined;
   try {
-    await f.start("A");
-    const management = await withWorkerSendTrace(
-      () => f.client.setConfigOption("A", "model", "fixture"),
-      requestId,
-    );
-    await withWorkerSendTrace(async () => {
-      f.reply(management);
-      expect(await f.client.nextEvent()).toMatchObject({ id: management });
+    const business = await withWorkerSendTrace(async () => {
+      requestId = currentWorkerSendRequestId();
+      const management = await f.client.setConfigOption("A", "model", "fixture");
+      await withWorkerSendTrace(async () => {
+        f.reply(management);
+        expect(await f.client.nextEvent()).toMatchObject({ id: management });
+      });
+      return f.client.prompt("A", "private fixture input");
     });
-    const business = await withWorkerSendTrace(
-      () => f.client.prompt("A", "private fixture input"),
-      requestId,
-    );
     await withWorkerSendTrace(async () => {
       f.reply(business, endTurn);
       expect(await f.client.nextEvent()).toMatchObject({ id: business });
@@ -115,8 +124,10 @@ it("keeps management and prompt evidence linked to the initiating request across
     });
   } finally {
     await diagnostics.close();
-    onTestFinished(() => rm(root, { recursive: true, force: true }));
   }
+  if (!requestId) throw new Error("missing worker send trace");
+  const fingerprint = controlRequestFingerprint(requestId);
+  expect(fingerprint).toEqual(expect.any(String));
   const raw = await readFile(localRuntimeTracePaths(root)[0]!, "utf8");
   const rows = raw
     .trim()
@@ -144,16 +155,20 @@ it("records a sent default-library prompt as unconfirmed when ACP disconnects", 
   const f = peer({ useDefault: true });
   await f.start("A");
   const diagnostics = startLocalRuntimeDiagnostics(root);
-  const requestId = randomUUID();
+  let requestId: string | undefined;
   try {
-    await withWorkerSendTrace(() => f.client.prompt("A", "No response expected"), requestId);
+    await withWorkerSendTrace(() => {
+      requestId = currentWorkerSendRequestId();
+      return f.client.prompt("A", "No response expected");
+    });
     f.client.shutdown();
   } finally {
     await diagnostics.close();
   }
   expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
   const raw = await readFile(localRuntimeTracePaths(root)[0]!, "utf8");
-  const fingerprint = createHash("sha256").update(requestId).digest("hex").slice(0, 16);
+  const fingerprint = controlRequestFingerprint(requestId);
+  expect(fingerprint).toEqual(expect.any(String));
   expect(
     raw
       .trimEnd()
@@ -162,6 +177,92 @@ it("records a sent default-library prompt as unconfirmed when ACP disconnects", 
       .filter((row) => row.requestFingerprint === fingerprint)
       .map((row) => row.result),
   ).toEqual(["possibly-written", "unconfirmed"]);
+});
+
+function tracedPeer({ holdFirstWrite = false } = {}) {
+  const traces = new Map<string, string | undefined>();
+  const guards: Array<[string, string | undefined]> = [];
+  const writes: Array<[string, string | undefined]> = [];
+  const didWrite = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const f = peer({
+    onWrite(frame) {
+      if (frame.method !== "session/prompt" && frame.method !== "session/set_config_option") return;
+      const { sessionId } = frame.params as { sessionId: string };
+      writes.push([sessionId, currentWorkerSendRequestId()]);
+      if (holdFirstWrite && sessionId === "A") {
+        didWrite.resolve();
+        return release.promise;
+      }
+    },
+  });
+  const submit = <T>(name: string, command: () => Promise<T>) =>
+    withWorkerSendTrace(() => {
+      traces.set(name, currentWorkerSendRequestId());
+      expect(traces.get(name)).toEqual(expect.any(String));
+      return command();
+    });
+  const guard = (name: string) => {
+    guards.push([name, currentWorkerSendRequestId()]);
+  };
+  return { ...f, traces, guards, writes, didWrite, release, submit, guard };
+}
+
+it.each(["prompt", "refused prompt", "setting"] as const)(
+  "runs a serialized %s under the caller that submitted it",
+  async (command) => {
+    const f = tracedPeer({ holdFirstWrite: true });
+    await f.start("A", "B");
+    const first = f.submit("A", () => f.client.prompt("A", "first", () => f.guard("A")));
+    await f.didWrite.promise;
+    const refusal = new Error("fixture dispatch rejected");
+    const second = f.submit("B", () => {
+      const beforeDispatch = () => {
+        f.guard("B");
+        if (command === "refused prompt") throw refusal;
+      };
+      return command === "setting"
+        ? f.client.setConfigOption("B", "model", "fixture", beforeDispatch)
+        : f.client.prompt("B", "second", beforeDispatch);
+    });
+    const results = Promise.allSettled([first, second]);
+    f.release.resolve();
+    expect(await results).toMatchObject([
+      { status: "fulfilled" },
+      command === "refused prompt"
+        ? { status: "rejected", reason: refusal }
+        : { status: "fulfilled" },
+    ]);
+    const expected = [
+      ["A", f.traces.get("A")],
+      ["B", f.traces.get("B")],
+    ];
+    expect({ guards: f.guards, writes: f.writes }).toEqual({
+      guards: expected,
+      writes: command === "refused prompt" ? expected.slice(0, 1) : expected,
+    });
+  },
+);
+
+it("runs a capacity waiter under its own caller when another caller drains the queue", async () => {
+  const f = tracedPeer();
+  await f.start("A", "B", "C");
+  const prompt = (id: string) => f.submit(id, () => f.client.prompt(id, id, () => f.guard(id)));
+  const a = await prompt("A");
+  const b = await prompt("B");
+  const c = prompt("C");
+  expect(f.writes.map(([id]) => id)).toEqual(["A", "B"]);
+  await f.submit("event consumer", async () => {
+    f.reply(b, endTurn);
+    expect(await f.client.nextEvent()).toMatchObject({ id: b, sessionId: "B" });
+    const third = await c;
+    f.reply(third, endTurn);
+    expect(await f.client.nextEvent()).toMatchObject({ id: third, sessionId: "C" });
+  });
+  f.reply(a, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ id: a, sessionId: "A" });
+  const expected = ["A", "B", "C"].map((id) => [id, f.traces.get(id)]);
+  expect({ guards: f.guards, writes: f.writes }).toEqual({ guards: expected, writes: expected });
 });
 
 it("expires a queued prompt before it can write, while the two original turns settle", async () => {

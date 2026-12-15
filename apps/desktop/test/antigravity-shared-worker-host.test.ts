@@ -1714,10 +1714,11 @@ async function assignedWorker(
 async function tracedWorkerSend(
   f: ReturnType<typeof fixture>,
   sessionId: string,
-  requestId: string,
   beforeEligibility?: () => void,
   control: (run: () => Promise<unknown>) => Promise<unknown> = (run) => run(),
 ) {
+  const requestId = currentWorkerSendRequestId();
+  if (!requestId) throw new Error("missing worker send trace");
   const live = await f.web.projectAgentWorkerSendLive(sessionId);
   beforeEligibility?.();
   const reason = await f.web.antigravityWorkerRefusal(sessionId, live);
@@ -1759,13 +1760,13 @@ it.each([
       if (scenario === "same file") f.appendTrajectory(id);
     });
     const diagnostics = startLocalRuntimeDiagnostics(f.data);
-    const requestId = randomUUID();
+    let requestId: string | undefined;
     const start = f.writes.length;
     try {
-      const outcome = await withWorkerSendTrace(
-        () => tracedWorkerSend(f, sessionId, requestId),
-        requestId,
-      );
+      const outcome = await withWorkerSendTrace(() => {
+        requestId = currentWorkerSendRequestId();
+        return tracedWorkerSend(f, sessionId);
+      });
       expect(outcome).toMatchObject(
         reason ? { accepted: false, reason, controlOutcome: "not-dispatched" } : { accepted: true },
       );
@@ -1784,6 +1785,7 @@ it.each([
         .filter(({ method }) => method === "session/prompt")
         .map(({ params }) => params.sessionId),
     ).toEqual(reason ? [] : [nativeId]);
+    if (!requestId) throw new Error("missing worker send trace");
     const trace = readAdmissionTrace(f.data, requestId);
     expect(trace).toContainEqual(
       expect.objectContaining({
@@ -1802,18 +1804,22 @@ it("retains the rejected claim phase when the AGY command transaction fails", as
   const f = fixture();
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
-  const requestId = randomUUID();
+  let requestId: string | undefined;
   const ledger = openManagedLedger(f.data)!;
   onTestFinished(() => ledger.close());
-  ledger.exec(`CREATE TRIGGER reject_worker_claim BEFORE INSERT ON managed_commands
-    WHEN NEW.request_id='${requestId}' BEGIN SELECT RAISE(ABORT,'private claim error'); END`);
   const diagnostics = startLocalRuntimeDiagnostics(f.data);
   const start = f.writes.length;
   try {
     await expect(
-      withWorkerSendTrace(() => tracedWorkerSend(f, sessionId, requestId), requestId),
+      withWorkerSendTrace(() => {
+        requestId = currentWorkerSendRequestId();
+        ledger.exec(`CREATE TRIGGER reject_worker_claim BEFORE INSERT ON managed_commands
+          WHEN NEW.request_id='${requestId}' BEGIN SELECT RAISE(ABORT,'private claim error'); END`);
+        return tracedWorkerSend(f, sessionId);
+      }),
     ).rejects.toThrow();
     expect(f.writes.slice(start)).toEqual([]);
+    if (!requestId) throw new Error("missing worker send trace");
     expect(f.receipt(requestId)).toMatchObject({ found: false });
   } finally {
     await diagnostics.close();
@@ -1835,7 +1841,7 @@ it.each(["eligibility read", "retired at write", "unreadable at write"] as const
     await f.finishTurn(sessionId);
     const binding = f.binding(sessionId);
     if (binding.status !== "active") throw new Error("missing fixture binding");
-    const requestId = randomUUID();
+    let requestId: string | undefined;
     const failLookup = () =>
       vi.spyOn(f.store.sessions, "identitySalt").mockImplementation(() => {
         throw new Error("private binding read failed");
@@ -1852,16 +1858,14 @@ it.each(["eligibility read", "retired at write", "unreadable at write"] as const
     const start = f.writes.length;
     const diagnostics = startLocalRuntimeDiagnostics(f.data);
     try {
-      const outcome = await withWorkerSendTrace(
-        () =>
-          tracedWorkerSend(
-            f,
-            sessionId,
-            requestId,
-            scenario === "eligibility read" ? failLookup : undefined,
-          ),
-        requestId,
-      );
+      const outcome = await withWorkerSendTrace(() => {
+        requestId = currentWorkerSendRequestId();
+        return tracedWorkerSend(
+          f,
+          sessionId,
+          scenario === "eligibility read" ? failLookup : undefined,
+        );
+      });
       expect(outcome).toMatchObject({
         accepted: false,
         reason: "session-unavailable",
@@ -1873,6 +1877,7 @@ it.each(["eligibility read", "retired at write", "unreadable at write"] as const
     expect(f.writes.slice(start)).toEqual([]);
     const stage = scenario === "eligibility read" ? "eligibility" : "dispatch-check";
     const result = scenario === "retired at write" ? "changed" : "unverified";
+    if (!requestId) throw new Error("missing worker send trace");
     const bindingTrace = readAdmissionTrace(f.data, requestId).filter(
       ({ stage }) => stage === "binding-evidence",
     );

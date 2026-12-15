@@ -123,14 +123,21 @@ export async function observeWorkerTool(
   call: () => Promise<EndpointResult>,
 ): Promise<EndpointResult> {
   if (!isTraceWorkerWrite(name) || workerToolReadOnly(name, input)) return call();
-  const started = performance.now();
-  const observe = () =>
-    withSessionLockEvidence(async (read) => {
-      const result = await call();
-      traceWorkerControl(name, "worker-control", started, result, read(), input.requestId);
-      return result;
-    });
+  const observe = () => observeWorkerControl(name, call, input.requestId);
   return name === "worker_send" ? withWorkerSendTrace(observe) : observe();
+}
+
+export async function observeWorkerControl(
+  operation: string,
+  call: () => Promise<EndpointResult>,
+  requestId?: unknown,
+): Promise<EndpointResult> {
+  const started = performance.now();
+  return withSessionLockEvidence(async (read) => {
+    const result = await call();
+    traceWorkerControl(operation, "worker-control", started, result, read(), requestId);
+    return result;
+  });
 }
 
 export function workerToolTransportFailure(

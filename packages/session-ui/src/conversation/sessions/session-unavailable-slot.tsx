@@ -6,6 +6,7 @@ import {
   type SessionAction,
   type SessionCapabilities,
   type SessionSchedule,
+  type SessionQueue,
   type WebClient,
 } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
@@ -19,7 +20,12 @@ import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft
 import { isCodexFollowerUnavailable } from "../../agents/session-turn-controls";
 import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-status-slot";
 import { composerTerm } from "./composer-layout-copy";
-import { isQueueResumable } from "./inline-queue-state";
+import {
+  isQueueResumable,
+  latestSessionSchedule,
+  queueResumeWriteBlocked,
+} from "./inline-queue-state";
+import { useQueuePauseGeneration, useQueueResumeGrant } from "./queue-pause-generation";
 
 const slotCopy = {
   "zh-CN": {
@@ -68,19 +74,7 @@ const slotCopy = {
   },
 } satisfies Record<InteractionLocale, Record<string, string>>;
 
-/** Returns the freshest schedule snapshot across live state and capabilities for `sessionId`. */
-export function latestSessionSchedule(
-  sessionId: string,
-  live?: Live,
-  capabilities?: SessionCapabilities,
-): SessionSchedule | undefined {
-  const liveSchedule = live?.sessionId === sessionId ? live.schedule : undefined;
-  const capSchedule = capabilities?.sessionId === sessionId ? capabilities.schedule : undefined;
-  if (liveSchedule && capSchedule) {
-    return capSchedule.revision > liveSchedule.revision ? capSchedule : liveSchedule;
-  }
-  return liveSchedule ?? capSchedule;
-}
+export { latestSessionSchedule };
 
 export function showsPausedSessionQueue(schedule?: SessionSchedule, live?: Live) {
   return (
@@ -130,6 +124,9 @@ export function SessionUnavailableSlot({
   online,
   controlReady,
   hasPendingQueue,
+  queue,
+  queueWriteAllowed = true,
+  queueReadError = false,
   inlineQueueRecovery = false,
   busy,
   locale,
@@ -155,6 +152,9 @@ export function SessionUnavailableSlot({
   online: boolean;
   controlReady: boolean;
   hasPendingQueue?: boolean;
+  queue?: SessionQueue;
+  queueWriteAllowed?: boolean;
+  queueReadError?: boolean;
   inlineQueueRecovery?: boolean;
   busy: boolean;
   locale: InteractionLocale;
@@ -198,13 +198,8 @@ export function SessionUnavailableSlot({
   const mounted = useRef(true);
   const pendingResume = useRef(false);
   const pendingRefresh = useRef(false);
-  const scheduleScope = JSON.stringify([
-    access.bootId,
-    access.device?.id,
-    sessionId,
-    schedule?.revision,
-    schedule?.paused,
-  ]);
+  const pauseGeneration = useQueuePauseGeneration({ sessionId, access, live, schedule, queue });
+  const scheduleScope = String(pauseGeneration);
   const resuming = resumingScope === scheduleScope;
   const queueResumable = isQueueResumable({
     sessionId,
@@ -212,6 +207,10 @@ export function SessionUnavailableSlot({
     live: selectedLive,
     capabilities,
     hasPendingQueue,
+    queue,
+    queueActionAllowed:
+      queueWriteAllowed && !queueResumeWriteBlocked(noticeReason, actionUnavailableReason),
+    readError: queueReadError,
   });
   const queuePaused = !inlineQueueRecovery && queueResumable;
   const canResume = !!(
@@ -224,6 +223,8 @@ export function SessionUnavailableSlot({
     !writerBlocked &&
     !blocksOutcome?.("queue-resume")
   );
+
+  const resumeGrant = useQueueResumeGrant(pauseGeneration, canResume);
 
   useEffect(() => {
     mounted.current = true;
@@ -285,7 +286,8 @@ export function SessionUnavailableSlot({
   if (canResume || (queuePaused && resuming)) {
     const resumeFailed = canResume && resumeFailedRevision === scheduleScope;
     const resumeQueue = async () => {
-      if (!canResume || pendingResume.current || !runSessionAction) return;
+      if (resumeGrant.current !== pauseGeneration || pendingResume.current || !runSessionAction)
+        return;
       pendingResume.current = true;
       setResumingScope(scheduleScope);
       setResumeFailedRevision(undefined);
@@ -304,6 +306,7 @@ export function SessionUnavailableSlot({
     };
     const resume: SessionStatusSlotAction = {
       id: "queue-resume",
+      generation: pauseGeneration,
       label: resuming ? copy.resuming : resumeFailed ? copy.retry : copy.resume,
       variant: "outline",
       disabled: !canResume,

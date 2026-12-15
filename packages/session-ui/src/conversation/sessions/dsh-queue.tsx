@@ -56,6 +56,7 @@ import { composerLayoutCopy } from "./composer-layout-copy";
 import { latestSessionSchedule } from "./session-unavailable-slot";
 import {
   isQueueResumable,
+  nextInlineQueueReadVersion,
   sessionStopPausesQueue,
   type InlineQueueSnapshot,
 } from "./inline-queue-state";
@@ -140,9 +141,11 @@ export function SessionSendQueue({
   const readable =
     canReadSessionQueue(panel, selected, capabilities, access) &&
     (!panel?.automatic || queueList?.available === true);
-  const scope = JSON.stringify([selected, agent, access?.bootId, access?.device?.id]);
+  const bootId = access?.bootId;
+  const deviceId = access?.device?.id;
+  const runtimeBootId = live?.sessionId === selected ? live.runtimeBootId : undefined;
+  const scope = JSON.stringify([selected, agent, bootId, deviceId, runtimeBootId]);
   const authority = useMemo(() => ({ client, scope, readable }), [client, scope, readable]);
-  const readVersionRef = useRef(0);
   const [snapshot, setSnapshot] = useState<{
     authority: typeof authority;
     readKey: string;
@@ -167,6 +170,7 @@ export function SessionSendQueue({
     reloadSignal,
     automaticTurn,
     schedule?.revision,
+    schedule?.paused,
     stopPauseIdle,
   ]);
   const current = snapshot?.authority === authority ? snapshot : undefined;
@@ -193,10 +197,11 @@ export function SessionSendQueue({
   useEffect(() => {
     if ((!readable && !forceQueueRead) || !online) return;
     const abort = new AbortController();
+    const readVersion = nextInlineQueueReadVersion();
     retryBusyRead(() => client.sessionQueue(selected, agent, abort.signal), abort.signal).then(
       (value) => {
         if (abort.signal.aborted || (value.sessionId && value.sessionId !== selected)) return;
-        setSnapshot({ authority, readKey, readVersion: ++readVersionRef.current, queue: value });
+        setSnapshot({ authority, readKey, readVersion, queue: value });
       },
       (reason) => {
         if (abort.signal.aborted) return;
@@ -282,6 +287,9 @@ export function SessionSendQueue({
       hasPanel && readable
         ? {
             sessionId: selected,
+            bootId,
+            deviceId,
+            runtimeBootId,
             queue,
             hasPendingItems,
             error,
@@ -296,6 +304,9 @@ export function SessionSendQueue({
     hasPanel,
     readable,
     selected,
+    bootId,
+    deviceId,
+    runtimeBootId,
     queue,
     hasPendingItems,
     error,
@@ -374,6 +385,7 @@ export function SessionSendQueue({
   const inlineRetryOnly = stopPausesQueue && retryRead;
   const isPausedVisual = stopPausesQueue
     ? hasRows &&
+      schedule?.paused !== false &&
       !retryRead &&
       (queuePaused || (schedule?.paused === true && schedule.reason !== "released"))
     : showResume;

@@ -2131,6 +2131,88 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     },
   );
 
+  it("retires an explicit live pause end before the queue and capabilities can catch up", async () => {
+    const { resolveQueue, sessionQueue } = setupManagedQueueSession({ includeSchedule: true });
+    const { rerender } = render(<SessionComposer />);
+    await resolveQueue();
+
+    const oldResume = screen.getByRole("button", { name: "Resume queue" });
+    expect(oldResume).toBeEnabled();
+    fireEvent.mouseDown(oldResume);
+    const pending = deferred<QueueFixture>();
+    sessionQueue.mockReturnValue(pending.promise);
+    doubles.session.live = {
+      ...doubles.session.live!,
+      revision: 5,
+      schedule: { paused: false, reason: null, revision: 5 },
+    };
+    rerender(<SessionComposer />);
+    expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+    fireEvent.click(oldResume);
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+
+    doubles.session.live = {
+      ...doubles.session.live!,
+      revision: 6,
+      schedule: { paused: true, reason: "cancelled", revision: 6 },
+    };
+    rerender(<SessionComposer />);
+    await act(async () => {
+      pending.resolve({
+        sessionId: "session",
+        paused: true,
+        requiresResume: true,
+        data: [{ id: "q-2", status: "pending", text: "New paused batch" }],
+      });
+      await pending.promise;
+    });
+    const nextResume = screen.getByRole("button", { name: "Resume queue" });
+    expect(nextResume).toBeEnabled();
+    fireEvent.mouseUp(nextResume);
+    fireEvent.click(nextResume);
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+    fireEvent.mouseDown(nextResume);
+    await act(async () => fireEvent.click(nextResume));
+    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+  });
+
+  it("preserves the first press when the same paused schedule briefly disappears", async () => {
+    const { resolveQueue } = setupManagedQueueSession({ includeSchedule: true });
+    const { rerender } = render(<SessionComposer />);
+    await resolveQueue();
+
+    const schedule = doubles.session.live!.schedule;
+    fireEvent.mouseDown(screen.getByRole("button", { name: "Resume queue" }));
+    doubles.session.live = { ...doubles.session.live!, schedule: undefined };
+    rerender(<SessionComposer />);
+    doubles.session.live = { ...doubles.session.live!, schedule };
+    rerender(<SessionComposer />);
+    await resolveQueue();
+
+    const resume = screen.getByRole("button", { name: "Resume queue" });
+    expect(resume).toBeEnabled();
+    fireEvent.mouseUp(resume);
+    await act(async () => fireEvent.click(resume));
+    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+  });
+
+  it("withdraws queue resume when the live writer is explicitly read-only", async () => {
+    const { resolveQueue } = setupManagedQueueSession({ includeSchedule: true });
+    const { rerender } = render(<SessionComposer />);
+    await resolveQueue();
+
+    expect(screen.getByRole("button", { name: "Resume queue" })).toBeEnabled();
+    doubles.session.live = {
+      ...doubles.session.live!,
+      reason: "session-read-only",
+      sendEnabled: false,
+    };
+    rerender(<SessionComposer />);
+
+    expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+    expect(doubles.runSessionAction).not.toHaveBeenCalled();
+  });
+
   it("keeps full 800ms cooling across an intermediate idle frame with stale snapshot and delayed capabilities or delayed queue re-read", async () => {
     vi.useFakeTimers();
     try {
@@ -2298,6 +2380,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
             ...doubles.session.live!,
             status: "idle",
             revision: 5,
+            turnId: undefined,
             sendEnabled: true,
           } as unknown as SessionController["live"],
           capabilities: {
@@ -2698,6 +2781,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
           ...doubles.session.live!,
           status: "idle",
           revision: 5,
+          turnId: undefined,
           sendEnabled: true,
           schedule: { paused: false, revision: 5 },
         } as unknown as SessionController["live"],
@@ -2786,6 +2870,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
           ...doubles.session.live!,
           status: "idle",
           revision: 7,
+          turnId: undefined,
           sendEnabled: true,
           schedule: { paused: true, reason: "usage-limit", revision: 7 },
         } as unknown as SessionController["live"],
@@ -2847,6 +2932,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
           ...doubles.session.live!,
           status: "idle",
           revision: 5,
+          turnId: undefined,
           sendEnabled: true,
           schedule: { paused: true, reason: "cancelled", revision: 5 },
         } as unknown as SessionController["live"],

@@ -112,9 +112,11 @@ import {
   type ContinuationComposerDraft,
   type MoveForkAttachments,
 } from "./continuation-draft";
+import { useComposerQueueResume } from "./queue-pause-generation";
 import { InlineQueueRecoveryContext, SessionSendQueue } from "./dsh-queue";
 import {
   resolveComposerQueueResume,
+  queueResumeWriteBlocked,
   useStopToResumeGuard,
   type InlineQueueSnapshot,
 } from "./inline-queue-state";
@@ -316,9 +318,6 @@ export function SessionComposer({
   const submitPending = useRef(false);
   const [waitingForSettings, setWaitingForSettings] = useState(false);
   const [queueSnapshot, setQueueSnapshot] = useState<InlineQueueSnapshot>();
-  const [queueReload, setQueueReload] = useState(0);
-  const [resumingQueue, setResumingQueue] = useState(false);
-  const resumingQueueRef = useRef(false);
   const draftEdits = useRef(0);
   const pendingAcceptedCleanup = useRef(false);
   const lastSendAction = useRef<"send" | "steer" | "queue-add">("send");
@@ -561,8 +560,6 @@ export function SessionComposer({
     if (!restrictedPlan) setAddMenuScope(undefined);
     setSubmitted(false);
     setWaitingForSettings(false);
-    setResumingQueue(false);
-    resumingQueueRef.current = false;
     firstMessage.current = undefined;
     submitPending.current = false;
     pendingAcceptedCleanup.current = false;
@@ -1145,7 +1142,6 @@ export function SessionComposer({
   }, [retryRef]);
   const sendActions = ["send", "steer", "queue-add"] as const;
   const showSending = useDelayedBusy(submitted);
-  const showResuming = useDelayedBusy(resumingQueue);
   const isReadOnlyReplacement =
     !renderWriteLock &&
     !!resume?.loadResumeCommand &&
@@ -1158,16 +1154,14 @@ export function SessionComposer({
     !resources.length &&
     !startupGoal;
   const draftEmpty =
-    !draft.trim() &&
-    uploads.length === 0 &&
-    resources.length === 0 &&
-    historyReferences.length === 0;
+    !draft.trim() && !uploads.length && !resources.length && !historyReferences.length;
   const {
     stopPausesQueue,
     composerOwnsQueueRecovery,
     showResumePrimary,
     snapshotFresh,
     settledWithoutResume,
+    activeSnapshot,
   } = resolveComposerQueueResume({
     sessionId: selected,
     access,
@@ -1176,7 +1170,12 @@ export function SessionComposer({
     queuePanel,
     queueSnapshot,
     providerDisabled,
-    composerRendered: !renderWriteLock && !isReadOnlyReplacement,
+    composerRendered:
+      !renderWriteLock &&
+      !isReadOnlyReplacement &&
+      display.continuation !== "view-only" &&
+      !readOnlyTerminalWait &&
+      !queueResumeWriteBlocked(session.noticeReason),
     followUp,
     stopping,
     draftEmpty,
@@ -1198,32 +1197,28 @@ export function SessionComposer({
     showResume: showResumePrimary,
     settledWithoutResume,
     draftEmpty,
-    snapshotReadVersion:
-      queueSnapshot?.sessionId === selected ? queueSnapshot.readVersion : undefined,
+    snapshotReadVersion: activeSnapshot?.readVersion,
   });
-  const resumeActionDisabled =
-    !online ||
-    !controlReady ||
-    !snapshotFresh ||
-    busy ||
-    submitted ||
-    resumingQueue ||
-    !access?.experimentalEnabled ||
-    !!session.blocksOutcome?.("queue-resume");
-  async function resumeQueue() {
-    if (resumeActionDisabled || resumeCooling || resumingQueueRef.current) return;
-    resumingQueueRef.current = true;
-    setResumingQueue(true);
-    const requestGeneration = generation.current;
-    try {
-      if (await runSessionAction("queue-resume")) {
-        if (requestGeneration === generation.current) setQueueReload((value) => value + 1);
-      }
-    } finally {
-      resumingQueueRef.current = false;
-      if (requestGeneration === generation.current) setResumingQueue(false);
-    }
-  }
+  const { pauseGeneration, resumeActionDisabled, resumeQueue, resumingQueue, queueReload } =
+    useComposerQueueResume({
+      sessionId: selected,
+      access,
+      live,
+      capabilities,
+      queue: activeSnapshot?.fresh && !activeSnapshot.error ? activeSnapshot.queue : undefined,
+      shown: showResumePrimary,
+      cooling: resumeCooling,
+      disabled:
+        !online ||
+        !controlReady ||
+        !snapshotFresh ||
+        busy ||
+        submitted ||
+        !access?.experimentalEnabled ||
+        !!session.blocksOutcome?.("queue-resume"),
+      runSessionAction,
+    });
+  const showResuming = useDelayedBusy(resumingQueue);
   const standardPrimaryAction = stopping ? (
     <ComposerPrimaryAction
       kind="stop"
@@ -1245,6 +1240,7 @@ export function SessionComposer({
   ) : showResumePrimary ? (
     <ComposerPrimaryAction
       kind="resume"
+      resumeGeneration={pauseGeneration}
       label={sessionAgentCopy[locale].resumeQueueAction}
       cooling={resumeCooling}
       loading={showResuming}

@@ -2829,10 +2829,11 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       expect(f.log("prompts.log")).toBe("Initial\n");
     });
 
-    async function limitedQueue() {
+    async function devinFifoQueue({ limited = true } = {}) {
       const f = fixture();
       offerSwe21(f);
-      await reachDailyLimit(f);
+      if (limited) await reachDailyLimit(f);
+      else await runTurn(f, () => f.send("Initial"));
       const next = async () => (await f.web.serialScheduleList())[0]?.next;
       await f.control("queue-pause");
       await f.control("queue-add", { text: "Earlier" });
@@ -2840,7 +2841,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         accepted: true,
       });
       await f.control("queue-resume");
-      expect(await next()).toBeNull();
+      if (limited) expect(await next()).toBeNull();
       return { f, next };
     }
 
@@ -2865,13 +2866,138 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     }
 
     it.each([
+      ["Error: not logged in", "devin-login-required"],
+      ["Error: this workspace is untrusted", "devin-workspace-untrusted"],
+    ])("keeps a Devin pause for %s when another setting is saved", async (native, reason) => {
+      const f = fixture();
+      const queue = () => f.web.managedQueueList({ operation: "queue-list", sessionId: f.id });
+      await f.control("queue-add", { text: "Pending" });
+      const prepared = await prepareNext(f);
+      const refusal = path.join(f.root, "bin", "refuse-attach");
+      writeFileSync(refusal, native);
+      expect(await f.web.serialSchedule(prepared)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason,
+      });
+      const held = {
+        paused: true,
+        reason,
+        data: [{ id: prepared.itemId, text: "Pending", status: "pending" }],
+      };
+      expect(await queue()).toMatchObject(held);
+      rmSync(refusal);
+      expect(await f.control("settings", { permissionMode: "auto" })).toMatchObject({
+        accepted: true,
+      });
+      expect.soft(await queue()).toMatchObject(held);
+      expect.soft(await f.web.serialScheduleList()).toMatchObject([{ next: null }]);
+      expect(f.log("prompts.log")).toBe("");
+      expect(await f.control("queue-resume")).toMatchObject({ accepted: true });
+      await runTurn(f, () => dispatchNext(f));
+      expect(f.log("prompts.log")).toBe("Pending\n");
+    });
+
+    it.each([
+      [true, false, false],
+      [true, true, false],
+      [true, true, true],
+      [false, true, true],
+    ] as const)(
+      "refreshes the same Devin FIFO intent after settings are saved (limited: %s, old permit: %s, write boundary: %s)",
+      async (limited, takePermit, atWrite) => {
+        vi.spyOn(devinUsage, "readDevinUsage").mockResolvedValue(null);
+        const { f, next } = await devinFifoQueue({ limited });
+        // The personal item provides permission to try the earlier head, not itself.
+        expect(await f.control("send", { text: "Later", allowQueue: true })).toMatchObject({
+          accepted: true,
+        });
+        const original = await next();
+        expect(original).toBeTruthy();
+        const oldPermit = takePermit ? await prepareNext(f) : null;
+        const revision = (await f.live()).revision;
+        const selection = { effort: "medium", permissionMode: "auto" };
+        f.turn();
+        if (atWrite) {
+          const lookup = Promise.withResolvers<void>();
+          const nativeModel = Promise.withResolvers<string>();
+          vi.spyOn(f.readers, "devinSessionModel").mockImplementationOnce(() => {
+            lookup.resolve();
+            return nativeModel.promise;
+          });
+          const save = f.control("settings", selection);
+          try {
+            await Promise.race([
+              lookup.promise,
+              save.then(() => {
+                throw new Error("The settings write bypassed the held lookup");
+              }),
+            ]);
+            const statesAtWrite: unknown[] = [];
+            const prompt = AntigravityAcp.prototype.prompt;
+            const pendingNative = vi
+              .spyOn(AntigravityAcp.prototype, "prompt")
+              .mockImplementationOnce(function (this: AntigravityAcp, ...args) {
+                nativeModel.resolve("swe-2-1-max");
+                const [sessionId, input, beforeWrite] = args;
+                return prompt.call(this, sessionId, input, () => {
+                  const file = path.join(f.root, "devin-session-settings.json");
+                  statesAtWrite.push(JSON.parse(readFileSync(file, "utf8"))["brisk-otter"]);
+                  beforeWrite?.();
+                });
+              });
+            const rejected = await f.web.serialSchedule(oldPermit!);
+            expect(pendingNative).toHaveBeenCalledOnce();
+            expect(statesAtWrite).toEqual([expect.objectContaining(selection)]);
+            expect
+              .soft(rejected)
+              .toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+          } finally {
+            nativeModel.resolve("swe-2-1-max");
+            expect(await save).toMatchObject({ accepted: true, appliesTo: "next-turn" });
+          }
+        } else {
+          expect(await f.control("settings", selection)).toMatchObject({ accepted: true });
+          if (oldPermit) {
+            expect(await f.web.serialSchedule(oldPermit)).toMatchObject({
+              accepted: false,
+              controlOutcome: "not-dispatched",
+            });
+          }
+        }
+        expect.soft(f.log("prompts.log")).toBe("Initial\n");
+        expect(await f.live()).toMatchObject({ revision: Number(revision) + 1 });
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        ).toMatchObject({
+          paused: false,
+          data: [
+            { id: original!.itemId, text: "Earlier", status: "pending" },
+            { text: "Later", status: "pending" },
+          ],
+        });
+        expect(await next()).toMatchObject({ itemId: original!.itemId });
+        await runTurn(f, () => dispatchNext(f));
+        expect(f.log("prompts.log")).toBe("Initial\nEarlier\n");
+        expect(f.log("efforts.log")).toBe(atWrite ? "max\nmedium\n" : "medium\n");
+        expect(f.log("permissions.log")).toBe("auto\n");
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        ).toMatchObject({
+          paused: false,
+          data: [{ text: "Later", status: "pending" }],
+        });
+      },
+    );
+
+    it.each([
       ["send", true],
       ["queue-add", true],
       ["send", false],
     ] as const)(
       "retries only the FIFO head once after a personal %s while Devin is limited (limited again: %s)",
       async (operation, limitedAgain) => {
-        const { f, next } = await limitedQueue();
+        const { f, next } = await devinFifoQueue();
 
         const fields = {
           requestId: randomUUID(),
@@ -2910,7 +3036,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     it.each(["medium", "max"] as const)(
       "takes the same FIFO head with a new permit after saving the %s effort",
       async (effort) => {
-        const { f, next } = await limitedQueue();
+        const { f, next } = await devinFifoQueue();
         await f.control("send", { text: "Later", allowQueue: true });
         const prepared = await prepareNext(f);
         expect(await f.control("settings", { effort })).toMatchObject({
@@ -2937,7 +3063,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     );
 
     it("releases a prepared FIFO head immediately when its retry is withdrawn before dispatch", async () => {
-      const { f, next } = await limitedQueue();
+      const { f, next } = await devinFifoQueue();
       const requestId = randomUUID();
       expect(
         await f.control("send", { allowQueue: true, text: "Withdraw", requestId }),
@@ -2974,7 +3100,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     it.each(["send", "queue-add"] as const)(
       "keeps an edited personal %s eligible after withdrawing the other retry source",
       async (operation) => {
-        const { f, next } = await limitedQueue();
+        const { f, next } = await devinFifoQueue();
         const submit = async (text: string) => {
           const result = await f.control(operation, {
             text,
@@ -3003,7 +3129,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     );
 
     it("does not make an ineligible edited item a retry source", async () => {
-      const { f, next } = await limitedQueue();
+      const { f, next } = await devinFifoQueue();
       const queue = await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id });
       const earlier = (queue.data as { id: string }[])[0]!.id;
       const later = await f.control("send", { allowQueue: true, text: "Retry" });
@@ -3023,7 +3149,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     it.each([false, true])(
       "retires Devin quota retry on committed disable, without a scheduler read (claimed: %s)",
       async (claim) => {
-        const { f, next } = await limitedQueue();
+        const { f, next } = await devinFifoQueue();
         const live = await f.live();
         await f.control("send", { text: "Old retry", allowQueue: true });
         const head = await next();

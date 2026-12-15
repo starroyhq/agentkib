@@ -3486,6 +3486,13 @@ describe("Worker control outcomes", () => {
       tools: orchestration.tools(),
       call: (name, input, callerWait) => orchestration.call(LEAD, name, input, { callerWait }),
     });
+    expect(endpoint.validateToolInput("worker_list", {})).toBe(true);
+    expect(endpoint.validateToolInput("worker_list", { scope: "future" })).toBe(false);
+    expect(
+      endpoint.validateToolInput("worker_send", { worker: "fixture", text: "synthetic" }),
+    ).toBe(true);
+    expect(endpoint.validateToolInput("worker_send", { worker: "fixture" })).toBe(false);
+    expect(endpoint.validateToolInput("worker_other", {})).toBe(false);
     cleanups.push(() => endpoint.close());
     const client = new Client({ name: "required-worker-arguments", version: "0" });
     await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url)));

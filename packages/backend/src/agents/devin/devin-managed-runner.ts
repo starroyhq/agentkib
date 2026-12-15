@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
-import { acpObject, stringifyAcpJson } from "../../acp-json";
+import { acpObject } from "../../acp-json";
 import { acpPlanUpdate } from "../../acp-plan-progress";
 import {
   observeAcpWorkerTaskStart,
@@ -30,6 +30,7 @@ import {
   shutdownDevinAcp,
   type DevinProcess,
 } from "./devin-acp-processes";
+import { devinPermissionEvidence } from "./devin-permission";
 import { DevinRoleLogin } from "./devin-role-login";
 import { DEVIN_NATIVE_ID, devinSessionLock } from "./devin-session-lock";
 import type { DevinWorkspaceTrust } from "./devin-workspace-trust";
@@ -112,7 +113,6 @@ const DEVIN_ACP_MODES: Record<DevinPermissionMode, string> = {
   smart: "smart",
   dangerous: "bypass",
 };
-const MAX_APPROVAL_FIELD_BYTES = 16 * 1024;
 
 export interface DevinTurnSettings {
   model?: string;
@@ -556,36 +556,6 @@ function modelControls(
   };
 }
 
-/** What a permission card shows of Devin's tool call: bounded and with secrets redacted. */
-function devinToolCall(source: Record<string, unknown>, rule: string): Record<string, unknown> {
-  const text = (value: unknown, limit: number) =>
-    typeof value === "string" && value && !value.includes("\0")
-      ? sanitizeHandoffExport(value, "markdown").slice(0, limit)
-      : undefined;
-  const json = (value: unknown) => {
-    if (value === undefined || value === null) return undefined;
-    try {
-      const raw = JSON.stringify(value);
-      if (Buffer.byteLength(raw) > MAX_APPROVAL_FIELD_BYTES) return undefined;
-      return JSON.parse(sanitizeHandoffExport(raw, "json")) as unknown;
-    } catch {
-      return undefined;
-    }
-  };
-  const call: Record<string, unknown> = {
-    toolCallId: text(source.toolCallId, 4096) ?? "[unavailable]",
-    title: text(source.title, 512) ?? text(rule, 512) ?? "Devin",
-  };
-  for (const [key, value] of [
-    ["kind", text(source.kind, 64)],
-    ["rawInput", json(source.rawInput)],
-    ["content", Array.isArray(source.content) ? json(source.content) : undefined],
-    ["locations", Array.isArray(source.locations) ? json(source.locations) : undefined],
-  ] as const)
-    if (value !== undefined) call[key] = value;
-  return call;
-}
-
 /**
  * One Devin session run by AgentKib. A turn is one `devin acp` process: AgentKib loads the
  * session (or starts it with the first message), sets the model and permission mode the turn
@@ -804,11 +774,7 @@ export class DevinManagedRunner {
     );
     const lead = await this.host.leadTools?.().catch(() => null);
     const mcpServers: AcpMcpServer[] = [];
-    const leadToolRules = new Set<string>();
-    if (lead) {
-      mcpServers.push({ type: "http", name: lead.serverName, url: lead.url, headers: [] });
-      for (const name of lead.toolNames) leadToolRules.add(`mcp__${lead.serverName}__${name}`);
-    }
+    if (lead) mcpServers.push({ type: "http", name: lead.serverName, url: lead.url, headers: [] });
     let acp: AntigravityAcp;
     try {
       acp = AntigravityAcp.spawn(binding.ticket(), args, this.workspace, this.host.environment, {
@@ -906,7 +872,7 @@ export class DevinManagedRunner {
       acp,
       promptId,
       startedAt,
-      leadToolRules,
+      lead ?? null,
       reportPrompt,
       observeAcpWorkerTaskStart(() => options.onTaskStarted?.(turnId)),
     );
@@ -1090,7 +1056,7 @@ export class DevinManagedRunner {
     acp: AntigravityAcp,
     promptId: AcpId,
     startedAt: number,
-    leadToolRules: ReadonlySet<string>,
+    lead: LeadToolRegistration | null,
     reportPrompt?: {
       matcher: ReturnType<typeof trackAcpWorkerReportPrompt>;
       anchor(id: string): boolean;
@@ -1103,7 +1069,7 @@ export class DevinManagedRunner {
         const event = await acp.nextEvent(ACP_EVENT_MS);
         if (!event) continue;
         if (event.type === "permission") {
-          await this.#permission(acp, event.id, event.request, leadToolRules);
+          await this.#permission(acp, event.id, event.request, lead);
           continue;
         }
         if (event.type === "permission-cancelled") continue;
@@ -1145,33 +1111,13 @@ export class DevinManagedRunner {
     acp: AntigravityAcp,
     id: AcpId,
     request: AcpPermission,
-    leadToolRules: ReadonlySet<string>,
+    lead: LeadToolRegistration | null,
   ) {
-    const toolCall = request.toolCall as Record<string, unknown>;
-    const meta =
-      toolCall._meta && typeof toolCall._meta === "object"
-        ? (toolCall._meta as Record<string, unknown>)
-        : {};
-    const rule =
-      typeof meta["cognition.ai/permissionRule"] === "string"
-        ? meta["cognition.ai/permissionRule"]
-        : "";
-    const presented = devinToolCall(toolCall, rule);
-    const knownToolShape =
-      Object.keys(toolCall).every((key) =>
-        ["toolCallId", "title", "kind", "rawInput", "content", "locations", "_meta"].includes(key),
-      ) &&
-      Object.keys(meta).every((key) => key === "cognition.ai/permissionRule") &&
-      (toolCall._meta === undefined || typeof meta["cognition.ai/permissionRule"] === "string") &&
-      ["toolCallId", "kind", "rawInput", "content", "locations"].every(
-        (key) =>
-          toolCall[key] === undefined ||
-          stringifyAcpJson(toolCall[key]) === stringifyAcpJson(presented[key] ?? null),
-      );
-    const once = knownToolShape ? unambiguousAcpPermissionOption(request, "allow_once") : undefined;
+    const { toolCall } = request;
+    const { presented, known, projectTool, presentation } = devinPermissionEvidence(toolCall, lead);
+    const once = known ? unambiguousAcpPermissionOption(request, "allow_once") : undefined;
     const reject = unambiguousAcpPermissionOption(request, "reject_once");
-    // Designating the session a Project Agent grants the worker tools registered for this turn.
-    if (once && leadToolRules.has(rule)) {
+    if (once && projectTool) {
       await acp.respondPermission(id, once.optionId);
       return;
     }
@@ -1188,7 +1134,7 @@ export class DevinManagedRunner {
       requestId,
       turnId,
       method: "session/request_permission",
-      presentation: rule.startsWith("mcp__") ? "mcp" : "tool",
+      presentation,
       toolCall: presented,
       // Legacy title can fall back to a permission rule or redact parts of the native text.
       ...(typeof toolCall.title === "string" && presented.title === toolCall.title

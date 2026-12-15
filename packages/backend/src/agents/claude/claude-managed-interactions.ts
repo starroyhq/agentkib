@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { PERMISSION_KEYS } from "./claude-frame-policy";
 import { claudeManagedQuestionAnswer } from "./claude-managed-questions";
 import type { JsonObject } from "./claude-managed-io";
@@ -14,30 +15,69 @@ export function nativeClaudeApproval(approval: JsonObject): JsonObject | undefin
   return nativeClaudeApprovals.get(approval);
 }
 
-const builtinInputs: ReadonlyMap<string, readonly string[]> = new Map([
-  ["Bash", ["command", "description", "timeout", "run_in_background"]],
-  ["Edit", ["file_path", "old_string", "new_string", "replace_all"]],
-  ["Read", ["file_path", "offset", "limit", "pages"]],
-  ["Write", ["file_path", "content"]],
-]);
+const nonEmptyText = z.string().refine((value) => value.trim().length > 0 && !value.includes("\0"));
+const count = z.number().int().nonnegative();
+const builtinInputs = {
+  Bash: z.strictObject({
+    command: nonEmptyText,
+    description: z.string().optional(),
+    timeout: count.optional(),
+    run_in_background: z.boolean().optional(),
+    dangerouslyDisableSandbox: z.literal(false).optional(),
+  }),
+  Edit: z.strictObject({
+    file_path: nonEmptyText,
+    old_string: z.string(),
+    new_string: z.string(),
+    replace_all: z.boolean().optional(),
+  }),
+  Read: z.strictObject({
+    file_path: nonEmptyText,
+    offset: count.optional(),
+    limit: count.optional(),
+    pages: z.string().optional(),
+    allow_large: z.boolean().optional(),
+  }),
+  Write: z.strictObject({ file_path: nonEmptyText, content: z.string() }),
+  NotebookEdit: z.strictObject({
+    notebook_path: nonEmptyText,
+    cell_id: nonEmptyText.optional(),
+    new_source: z.string(),
+    cell_type: z.enum(["code", "markdown"]).optional(),
+    edit_mode: z.enum(["replace", "insert", "delete"]).optional(),
+  }),
+};
 
 export function bindClaudeApproval(approval: JsonObject, request: JsonObject): void {
-  const retained = Buffer.byteLength(JSON.stringify(request)) <= 256 * 1024;
-  if (retained) nativeClaudeApprovals.set(approval, request);
-  // mcp_server is a display label. Other unclassified envelope fields may affect the operation.
-  if (
-    !retained ||
-    Object.keys(request).some((key) => !PERMISSION_KEYS.has(key) && key !== "mcp_server")
-  )
-    approval.availableDecisions = ["deny"];
-  const known = builtinInputs.get(String(request.tool_name));
-  // Built-in inputs are returned to the CLI verbatim. Do not approve an unexplained addition.
-  if (known && Object.keys(request.input as JsonObject).some((key) => !known.includes(key))) {
-    approval.input = Object.fromEntries(
-      Object.entries(request.input as JsonObject).filter(([key]) => known.includes(key)),
-    );
-    approval.availableDecisions = ["deny"];
+  const toolName = String(request.tool_name);
+  const input = request.input as JsonObject;
+  const envelopeKnown = Object.keys(request).every(
+    (key) => PERMISSION_KEYS.has(key) || key === "mcp_server",
+  );
+  const schema = Object.hasOwn(builtinInputs, toolName)
+    ? builtinInputs[toolName as keyof typeof builtinInputs]
+    : undefined;
+  const inputKnown = !schema || schema.safeParse(input).success;
+  const rawEvidenceLimit = 256 * 1024;
+  const retainWholeRequest = Buffer.byteLength(JSON.stringify(request)) <= rawEvidenceLimit;
+  if (retainWholeRequest) nativeClaudeApprovals.set(approval, request);
+  else if (
+    envelopeKnown &&
+    inputKnown &&
+    Buffer.byteLength(JSON.stringify(input)) <= rawEvidenceLimit
+  ) {
+    // The pending interaction already owns this bounded input. Large annotations
+    // need not survive alongside it to authorize a response echoing just the input.
+    nativeClaudeApprovals.set(approval, { input });
   }
+  if (!envelopeKnown || !inputKnown || !nativeClaudeApprovals.has(approval))
+    approval.availableDecisions = ["deny"];
+  if (schema && !inputKnown)
+    approval.input = Object.fromEntries(
+      Object.entries(schema.shape).flatMap(([key, field]: [string, z.ZodType]) =>
+        Object.hasOwn(input, key) && field.safeParse(input[key]).success ? [[key, input[key]]] : [],
+      ),
+    );
 }
 
 export function claudeApprovalResponse(

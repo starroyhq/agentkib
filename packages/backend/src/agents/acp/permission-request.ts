@@ -22,3 +22,11 @@ export function unambiguousAcpPermissionOption(request: AcpPermission, kind: str
   if (original?.options.filter((option) => option.kind === kind).length !== 1) return undefined;
   return request.options.find((option) => option.kind === kind);
 }
+
+/** A location line is a bounded display integer. Native RPC IDs remain untouched. */
+export function acpPermissionLine(value: unknown): number | undefined {
+  const line = typeof value === "bigint" ? Number(value) : value;
+  return typeof line === "number" && Number.isInteger(line) && line >= 0 && line <= 0xffff_ffff
+    ? line
+    : undefined;
+}

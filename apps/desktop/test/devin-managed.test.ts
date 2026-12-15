@@ -1217,6 +1217,8 @@ describe.runIf(posix)("Devin over ACP", () => {
     serverName: "agentkib_workers",
     url: "http://127.0.0.1:1/lead/x",
     toolNames: ["worker_list"],
+    validateToolInput: (name: string, input: Record<string, unknown>) =>
+      name === "worker_list" && Object.keys(input).length === 0,
   };
   const permission = (rule: string) => ({
     toolCall: {
@@ -1233,6 +1235,14 @@ describe.runIf(posix)("Devin over ACP", () => {
       { optionId: "reject_once", name: "Reject", kind: "reject_once" },
     ],
   });
+
+  const workerPermission = (serverName: string, name = "worker_list") => {
+    const original = permission(`mcp__${serverName}__${name}`);
+    return {
+      ...original,
+      toolCall: { ...original.toolCall, title: name, kind: "other", rawInput: {} },
+    };
+  };
 
   it("passes Devin's permission request to the person, with one-time answers only", async () => {
     const root = temp();
@@ -1328,7 +1338,7 @@ describe.runIf(posix)("Devin over ACP", () => {
       },
       { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Old answer" } },
     ]);
-    devin.turn({ permission: permission(`mcp__${lead.serverName}__worker_list`) });
+    devin.turn({ permission: workerPermission(lead.serverName) });
     const done = Promise.withResolvers<string>();
     const beforeDispatch = vi.fn();
     const runner = new DevinManagedRunner(root, "known-session", {
@@ -1362,7 +1372,7 @@ describe.runIf(posix)("Devin over ACP", () => {
     ],
   ])("does not auto-approve a registered rule with %s", async (_label, options) => {
     const devin = fakeDevinAcp(temp());
-    const original = permission(`mcp__${lead.serverName}__worker_list`);
+    const original = workerPermission(lead.serverName);
     const waiting = Promise.withResolvers<void>();
     const finished = Promise.withResolvers<void>();
     devin.turn({ permission: { ...original, options: [...options, original.options[3]!] } });
@@ -1389,12 +1399,107 @@ describe.runIf(posix)("Devin over ACP", () => {
     }
   });
 
+  it.each([
+    ["rule conflicts with shell", true, { kind: "execute", rawInput: { command: "pwd" } }, false],
+    [
+      "known tool with unknown scope",
+      true,
+      { kind: "other", title: "worker_list", rawInput: { scope: "future" } },
+      false,
+    ],
+    [
+      "known title with another tool name",
+      true,
+      { kind: "other", title: "worker_list", name: "different_tool", rawInput: {} },
+      false,
+    ],
+    ["missing input", false, { kind: "execute", rawInput: undefined }, false],
+    ["null input", false, { kind: "execute", rawInput: null }, false],
+    [
+      "unknown scope",
+      false,
+      { kind: "execute", rawInput: { command: "pwd", executionScope: "future" } },
+      false,
+    ],
+    ["unknown kind", false, { kind: "future", rawInput: { command: "pwd" } }, false],
+    [
+      "known read without a line",
+      false,
+      { kind: "read", rawInput: { path: "/tmp/test" }, locations: [{ path: "/tmp/test" }] },
+      true,
+    ],
+    [
+      "known read with a line",
+      false,
+      {
+        kind: "read",
+        rawInput: { path: "/tmp/test" },
+        locations: [{ path: "/tmp/test", line: 1 }],
+      },
+      true,
+    ],
+    [
+      "read with another path",
+      false,
+      {
+        kind: "read",
+        rawInput: { path: "/tmp/test" },
+        locations: [{ path: "/tmp/other", line: 1 }],
+      },
+      false,
+    ],
+  ] as const)(
+    "checks Devin operation evidence for %s",
+    async (_label, registered, fields, allow) => {
+      const root = temp();
+      const devin = fakeDevinAcp(root);
+      const original = registered ? workerPermission(lead.serverName) : permission("Exec(pwd)");
+      devin.turn({ permission: { ...original, toolCall: { ...original.toolCall, ...fields } } });
+      const waiting = Promise.withResolvers<void>();
+      const finished = Promise.withResolvers<void>();
+      const runner = new DevinManagedRunner(root, "known-session", {
+        ...host(devin.file, () => [], []),
+        ...(registered && { leadTools: async () => lead }),
+        waiting: () => waiting.resolve(),
+        turnEnded: () => finished.resolve(),
+      });
+      try {
+        await runner.send("Fixture operation", 0, () => {});
+        await Promise.race([waiting.promise, finished.promise]);
+        const snapshot = runner.snapshot();
+        expect(snapshot.approvals).toMatchObject([
+          { availableDecisions: allow ? ["allow_once", "reject_once"] : ["reject_once"] },
+        ]);
+        expect(readFileSync(devin.log, "utf8")).not.toContain("permission ");
+        const [approval] = snapshot.approvals as Array<{
+          requestId: string;
+          turnId: string;
+          toolCall: unknown;
+        }>;
+        if (allow && "locations" in fields)
+          expect(approval!.toolCall).toMatchObject({ locations: fields.locations });
+        if (!allow)
+          await expect(
+            runner.approve(approval!.requestId, approval!.turnId, "allow_once", snapshot.revision),
+          ).rejects.toThrow("approval-option-unavailable");
+        const option = allow ? "allow_once" : "reject_once";
+        await runner.approve(approval!.requestId, approval!.turnId, option, snapshot.revision);
+        await finished.promise;
+        expect(readFileSync(devin.log, "utf8").match(/^permission .*$/gm)).toEqual([
+          `permission ${option}`,
+        ]);
+      } finally {
+        runner.close();
+      }
+    },
+  );
+
   it.each([lead.serverName, "session_workers"])(
     "offers a Project Agent its registered MCP server %s and allows its worker tool once",
     async (serverName) => {
       const root = temp();
       const devin = fakeDevinAcp(root);
-      devin.turn({ permission: permission(`mcp__${serverName}__worker_list`) });
+      devin.turn({ permission: workerPermission(serverName) });
       const runner = new DevinManagedRunner(root, "known-session", {
         ...host(devin.file, () => [], []),
         leadTools: async () => ({ ...lead, serverName }),
@@ -1417,7 +1522,7 @@ describe.runIf(posix)("Devin over ACP", () => {
     ["from a similarly named server", "mcp__agentkib_workers_x__worker_list", lead],
     ["for an unregistered tool on the same server", "mcp__agentkib_workers__worker_other", lead],
   ] as const)(
-    "asks the person to approve an MCP request %s",
+    "offers only rejection for an unverifiable MCP request %s",
     async (_label, rule, registration) => {
       const root = temp();
       const devin = fakeDevinAcp(root);
@@ -1434,7 +1539,7 @@ describe.runIf(posix)("Devin over ACP", () => {
         expect(runner.snapshot().approvals).toEqual([
           expect.objectContaining({
             presentation: "mcp",
-            availableDecisions: ["allow_once", "reject_once"],
+            availableDecisions: ["reject_once"],
           }),
         ]);
         const calls = readFileSync(devin.log, "utf8");

@@ -7,6 +7,7 @@ import {
   AntigravityLocalStore,
   type AntigravityTrajectoryVersion,
 } from "./antigravity-local-store";
+import { AntigravityDispatchStore } from "./dispatch-store";
 import { withPersonStop } from "../../sessions/person-stop";
 import { createHash, randomUUID } from "node:crypto";
 import { antigravityCreateSchema } from "./create-schema";
@@ -67,8 +68,8 @@ import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
 import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
 import {
-  traceAntigravityAdmission,
   traceAntigravityStoreCheck,
+  traceAntigravityCommandClaim,
   type AntigravityAdmissionCheck,
 } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
@@ -146,7 +147,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   readonly typed = this;
   readonly #acpEnabled: boolean;
   readonly #initialRevision: number;
-  readonly #store: AntigravityLocalStore;
+  readonly #dispatchStore: AntigravityDispatchStore;
   readonly #listRecovery: AntigravityListRecovery;
   readonly #targets: AntigravityTargets;
   #closed = false;
@@ -209,7 +210,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       revision: (id) =>
         Number(this.#runners.get(id)?.runner.snapshot().revision ?? this.#inactiveRevision(id)),
       busy: (id) => this.#runnerFlights.has(id) || this.#runnerBusyForDeletion(id),
-      trajectory: (id, binding) => this.#trajectoryVersion(id, false, binding),
+      trajectory: (id, binding) => this.#dispatchStore.version(id, false, binding),
       withSlotCustody: (slotId, nativeId, run) =>
         this.#shared
           .connection(host.sessions.antigravityControlExecutable())
@@ -224,13 +225,18 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.#acpEnabled = antigravityAcpEnabled(host.environment);
     this.#initialRevision =
       2 ** 52 + createHash("sha256").update(host.runtimeBootId).digest().readUIntBE(0, 6);
-    this.#store = new AntigravityLocalStore(host.environment);
+    this.#dispatchStore = new AntigravityDispatchStore(
+      new AntigravityLocalStore(host.environment),
+      (binding) => this.#shared.source(binding),
+      (shared) => this.#checkWritable(true, shared),
+    );
     this.#targets = new AntigravityTargets(host, {
       enabled: () => this.acpEnabled,
       runner: (id) => this.#runners.get(id),
       checkWritable: (binding, check) =>
         this.#checkWritable(false, binding?.storageScope === "shared-slot", check),
-      checkTrajectory: (nativeId, binding) => this.#trajectoryVersion(nativeId, false, binding),
+      checkTrajectory: (nativeId, binding, check) =>
+        this.#dispatchStore.version(nativeId, false, binding, check),
     });
     this.#listRecovery = new AntigravityListRecovery(
       host.store,
@@ -464,7 +470,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             registered &&
             created !== null &&
             !managedSessionHasPendingCommands(this.host.dataDir, created) &&
-            this.#trajectoryVersion(current.sessionId, false, record?.binding)
+            this.#dispatchStore.version(current.sessionId, false, record?.binding)
               .cliDatabaseIdentity === record?.idleCliVersion.cliDatabaseIdentity,
           onNativeMode: (mode) => this.#saveNativeMode(record, mode),
           onIdle: () => {
@@ -487,7 +493,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             : undefined,
           beforeConfigure: async (id) => {
             await this.#checkWritable(true, useShared);
-            if (!useShared) this.#trajectoryVersion(id, true);
+            if (!useShared) this.#dispatchStore.version(id, true);
           },
         },
       );
@@ -504,7 +510,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         runner.ownSharedLease(lease.confirmExit);
         runner.observeSharedTurn(this.host.observeTurn(created));
       }
-      const { version, verify } = await this.#promptAdmission(nativeId, !binding, binding);
+      const { version, verify } = await this.#dispatchStore.admitPrompt(
+        nativeId,
+        !binding,
+        binding,
+      );
       record = {
         runner,
         nativeId,
@@ -743,40 +753,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (refusal) throw new Error(refusal);
   }
 
-  #trajectoryVersion(nativeId: string, creating = false, binding?: AntigravityTarget["binding"]) {
-    let version;
-    try {
-      version = (this.#shared.source(binding) ?? this.#store).trajectoryVersion(nativeId);
-    } catch {
-      throw new AcpUndispatchedError("session-unavailable");
-    }
-    if (version.appIde !== null) throw new AcpUndispatchedError("session-read-only");
-    if (version.cli === null && !creating) throw new AcpUndispatchedError("session-unavailable");
-    return version;
-  }
-
-  async #promptAdmission(
-    nativeId: string,
-    creating = false,
-    binding?: AntigravityTarget["binding"],
-  ) {
-    await this.#checkWritable(true, binding?.storageScope === "shared-slot");
-    const version = this.#trajectoryVersion(nativeId, creating, binding);
-    return {
-      version,
-      verify: () => {
-        const current = this.#trajectoryVersion(nativeId, creating, binding);
-        if (current.cli !== version.cli) {
-          traceAntigravityStoreCheck(version, current, "dispatch-check");
-          throw new AcpUndispatchedError("session-open-elsewhere");
-        }
-      },
-    };
-  }
-
   #rememberIdleVersion(record: AntigravityRunnerRecord) {
     try {
-      const version = this.#trajectoryVersion(record.nativeId, false, record.binding);
+      const version = this.#dispatchStore.version(record.nativeId, false, record.binding);
       const attachedDatabase = record.idleCliVersion.cliDatabaseIdentity;
       if (attachedDatabase !== null && attachedDatabase !== version.cliDatabaseIdentity)
         record.reloadBeforeNextTurn = true;
@@ -789,8 +768,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   async #observeDispatch(record: AntigravityRunnerRecord) {
     try {
       await this.#checkWritable(true, record.binding?.storageScope === "shared-slot");
-      if (this.#store.trajectoryVersion(record.nativeId, false).appIde !== null)
-        record.reloadBeforeNextTurn = true;
+      if (this.#dispatchStore.appIdePresent(record.nativeId)) record.reloadBeforeNextTurn = true;
     } catch {
       // Input already went out. Keep its receipt and reload native history before another turn.
       record.reloadBeforeNextTurn = true;
@@ -832,7 +810,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         throw new AcpUndispatchedError("stale-or-disabled-control");
       this.#targets.verifyBinding(sessionId, record);
       if (
-        this.#trajectoryVersion(record.nativeId, false, record.binding).cliDatabaseIdentity !==
+        this.#dispatchStore.version(record.nativeId, false, record.binding).cliDatabaseIdentity !==
         record.idleCliVersion.cliDatabaseIdentity
       )
         throw new AcpUndispatchedError("session-open-elsewhere");
@@ -920,7 +898,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new Error("stale-or-disabled-control");
     if (cached && current) {
       const latest = current.sendEnabled
-        ? (residentVersion ?? this.#trajectoryVersion(nativeId, false, cached.binding))
+        ? (residentVersion ?? this.#dispatchStore.version(nativeId, false, cached.binding))
         : cached.idleCliVersion;
       const sameDatabase = latest.cliDatabaseIdentity === cached.idleCliVersion.cliDatabaseIdentity;
       if (cached.idleCliVersion.cli !== latest.cli) cached.reloadBeforeNextTurn = true;
@@ -958,7 +936,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const baseline = resident.idleCliVersion;
     if (!resident.runner.snapshot().sendEnabled) return baseline;
     try {
-      const version = this.#trajectoryVersion(resident.nativeId, false, resident.binding);
+      const version = this.#dispatchStore.version(resident.nativeId, false, resident.binding);
       if (
         version.cliDatabaseIdentity === baseline.cliDatabaseIdentity &&
         version.cli === baseline.cli
@@ -991,7 +969,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const { binding } = target;
     const shared = binding?.storageScope === "shared-slot";
     const executable = this.host.sessions.antigravityControlExecutable();
-    const { version, verify } = await this.#promptAdmission(nativeId, false, binding);
+    const { version, verify } = await this.#dispatchStore.admitPrompt(nativeId, false, binding);
     if (attachmentVersion) traceAntigravityStoreCheck(attachmentVersion, version, "dispatch-check");
     if (
       attachmentVersion &&
@@ -1003,10 +981,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.#targets.verifyBinding(sessionId, target);
       if (this.host.launchRevision?.() !== launchRevision)
         throw new AcpUndispatchedError("stale-or-disabled-control");
-      const current = this.#trajectoryVersion(nativeId, false, binding);
+      const current = this.#dispatchStore.version(nativeId, false, binding, "dispatch-check");
       // Resume can change the database's contents, but must stay on the same file.
-      if (current.cliDatabaseIdentity !== version.cliDatabaseIdentity)
+      if (current.cliDatabaseIdentity !== version.cliDatabaseIdentity) {
+        traceAntigravityStoreCheck(version, current, "dispatch-check");
         throw new AcpUndispatchedError("session-open-elsewhere");
+      }
       return current;
     };
     let record: AntigravityRunnerRecord | undefined;
@@ -1069,7 +1049,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           this.#runners.get(sessionId) === record &&
           record !== undefined &&
           !managedSessionHasPendingCommands(this.host.dataDir, sessionId) &&
-          this.#trajectoryVersion(nativeId, false, binding).cliDatabaseIdentity ===
+          this.#dispatchStore.version(nativeId, false, binding).cliDatabaseIdentity ===
             record.idleCliVersion.cliDatabaseIdentity,
         onNativeMode: (mode) => this.#saveNativeMode(record, mode),
         onIdle: () => {
@@ -1209,26 +1189,24 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const { record, live, opened, revision } = prepared;
     if (activityBlocks(live, request.operation))
       return this.host.compactingRejection(request, runtimeBootId);
-    const claimed = claimManagedCommand(
-      this.host.dataDir,
-      request.requestId,
-      request.sessionId,
-      fingerprint,
-      request.deviceId ?? null,
-      {
-        operation: request.operation,
-        workspaceId: this.host.store.sessions.get(request.sessionId)?.workspace_id ?? null,
-        runtimeBootId,
-        expectedRevision: request.expectedRevision,
-        turnId: request.turnId ?? null,
-        nativeRequestId: request.approvalId ?? null,
-        executionMode: "antigravity-acp-managed",
-        ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
-      },
-    );
-    traceAntigravityAdmission(
-      { stage: "command-claim", result: claimed ? "replayed" : "claimed" },
-      performance.now(),
+    const claimed = traceAntigravityCommandClaim(() =>
+      claimManagedCommand(
+        this.host.dataDir,
+        request.requestId,
+        request.sessionId,
+        fingerprint,
+        request.deviceId ?? null,
+        {
+          operation: request.operation,
+          workspaceId: this.host.store.sessions.get(request.sessionId)?.workspace_id ?? null,
+          runtimeBootId,
+          expectedRevision: request.expectedRevision,
+          turnId: request.turnId ?? null,
+          nativeRequestId: request.approvalId ?? null,
+          executionMode: "antigravity-acp-managed",
+          ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
+        },
+      ),
     );
     if (claimed) return claimed;
     let finishReport!: (accepted: boolean) => void;
@@ -1269,12 +1247,18 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           this.#targets.verifyBinding(request.sessionId, record);
           if (record.launchRevision !== this.host.launchRevision?.())
             throw new AcpUndispatchedError("stale-or-disabled-control");
-          if (
-            record.binding &&
-            this.#trajectoryVersion(record.nativeId, false, record.binding).cliDatabaseIdentity !==
-              record.idleCliVersion.cliDatabaseIdentity
-          )
-            throw new AcpUndispatchedError("session-open-elsewhere");
+          if (record.binding) {
+            const current = this.#dispatchStore.version(
+              record.nativeId,
+              false,
+              record.binding,
+              "dispatch-check",
+            );
+            if (current.cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity) {
+              traceAntigravityStoreCheck(record.idleCliVersion, current, "dispatch-check");
+              throw new AcpUndispatchedError("session-open-elsewhere");
+            }
+          }
         }
         if (request.operation === "send" || request.operation === "settings")
           this.#settings.saved(record.nativeId);
@@ -1301,7 +1285,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             )
           : request.text;
         if (prompt === undefined) throw new Error("missing-text");
-        const { version, verify } = await this.#promptAdmission(
+        const { version, verify } = await this.#dispatchStore.admitPrompt(
           record.nativeId,
           false,
           record.binding,
@@ -1350,7 +1334,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           beforeDispatch,
         );
       } else if (request.operation === "settings") {
-        const { version, verify } = await this.#promptAdmission(
+        const { version, verify } = await this.#dispatchStore.admitPrompt(
           record.nativeId,
           false,
           record.binding,

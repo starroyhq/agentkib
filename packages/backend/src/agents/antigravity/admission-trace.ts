@@ -1,4 +1,4 @@
-import { AsyncResource } from "node:async_hooks";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   controlRequestFingerprint,
   currentWorkerSendRequestId,
@@ -148,8 +148,22 @@ export function traceAntigravityFrame(method: unknown) {
   if (!stage) return;
   const fingerprint = controlRequestFingerprint(currentWorkerSendRequestId());
   const started = performance.now();
-  return AsyncResource.bind(
+  return AsyncLocalStorage.bind(
     (result: "not-written" | "possibly-written" | "acknowledged" | "unconfirmed") =>
       traceAntigravityAdmission({ stage, result }, started, fingerprint),
   );
+}
+
+/** The caller must still distinguish a thrown claim from a receipt proving zero write. */
+export function traceAntigravityCommandClaim<T>(claim: () => T): T {
+  const started = performance.now();
+  let result: Extract<AntigravityAdmissionResult, { stage: "command-claim" }>["result"] =
+    "unverified";
+  try {
+    const previous = claim();
+    result = previous ? "replayed" : "claimed";
+    return previous;
+  } finally {
+    traceAntigravityAdmission({ stage: "command-claim", result }, started);
+  }
 }

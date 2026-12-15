@@ -112,7 +112,11 @@ export class AntigravityTargets {
         binding: ManagedBinding | undefined,
         check: AntigravityAdmissionCheck,
       ): Promise<void>;
-      checkTrajectory(nativeId: string, binding?: ManagedBinding): AntigravityTrajectoryVersion;
+      checkTrajectory(
+        nativeId: string,
+        binding?: ManagedBinding,
+        check?: AntigravityAdmissionCheck,
+      ): AntigravityTrajectoryVersion;
     },
   ) {}
 
@@ -172,7 +176,17 @@ export class AntigravityTargets {
       return typeof live.reason === "string" ? live.reason : "worker-not-controllable";
     let binding;
     try {
-      binding = this.#managedBinding(sessionId);
+      binding = this.#managedBinding(sessionId, "eligibility");
+      // Eligibility reuses the live snapshot, not its earlier binding evidence.
+      if (binding)
+        this.verifyBinding(sessionId, this.#boundTarget(binding, "eligibility"), "eligibility");
+      else {
+        this.#registeredWorkspace(
+          this.host.store.sessions.get(sessionId)?.workspace_id,
+          "eligibility",
+        );
+        this.#traceBinding("eligibility", "missing");
+      }
     } catch {
       return "session-unavailable";
     }
@@ -210,7 +224,7 @@ export class AntigravityTargets {
     const refusal = () => {
       if (!this.checks.enabled()) return ANTIGRAVITY_ACP_DISABLED;
       try {
-        this.checks.checkTrajectory(nativeId, binding);
+        this.checks.checkTrajectory(nativeId, binding, "eligibility");
         return null;
       } catch (error) {
         return error instanceof AcpUndispatchedError && error.reason === "session-read-only"
@@ -233,7 +247,11 @@ export class AntigravityTargets {
     return lexicalPathIdentity(canonicalize(cwd));
   }
 
-  #managedBinding(sessionId: string): ManagedBinding | undefined {
+  #managedBinding(
+    sessionId: string,
+    check?: AntigravityAdmissionCheck,
+  ): ManagedBinding | undefined {
+    let evidence: "changed" | "unverified" = "unverified";
     try {
       const result = readManagedBinding(this.host.dataDir, {
         sessionId,
@@ -243,13 +261,32 @@ export class AntigravityTargets {
       if (result.status === "missing") return undefined;
       if (result.status === "active" && eligibleAntigravityBinding(result.binding))
         return result.binding;
+      if (result.status === "retired") evidence = "changed";
     } catch {
       // Older sessions also require a successful ledger read to prove they have no binding.
     }
+    if (check) this.#traceBinding(check, evidence);
     throw new AcpUndispatchedError("session-unavailable");
   }
 
-  #boundTarget(binding: ManagedBinding): AntigravityTarget {
+  #traceBinding(
+    check: AntigravityAdmissionCheck,
+    result: "verified" | "missing" | "changed" | "unverified",
+  ) {
+    traceAntigravityAdmission({ stage: "binding-evidence", result, check }, performance.now());
+  }
+
+  #registeredWorkspace(workspaceId: string | undefined, check: AntigravityAdmissionCheck) {
+    try {
+      if (!workspaceId) throw new AcpUndispatchedError("session-unavailable");
+      return canonicalize(this.host.store.workspacePath(workspaceId));
+    } catch {
+      this.#traceBinding(check, "unverified");
+      throw new AcpUndispatchedError("session-unavailable");
+    }
+  }
+
+  #boundTarget(binding: ManagedBinding, check: AntigravityAdmissionCheck): AntigravityTarget {
     try {
       const registration = this.host.store.workspaces.scopeRegistration(binding.workspaceId);
       if (!registration) throw new AcpUndispatchedError("session-unavailable");
@@ -267,32 +304,34 @@ export class AntigravityTargets {
         binding,
       };
     } catch {
+      this.#traceBinding(check, "unverified");
       throw new AcpUndispatchedError("session-unavailable");
     }
   }
 
-  verifyBinding(sessionId: string, target: AntigravityTarget): void {
+  verifyBinding(
+    sessionId: string,
+    target: AntigravityTarget,
+    check: AntigravityAdmissionCheck = "dispatch-check",
+  ): void {
     const { sessions, workspaces } = this.host.store;
-    const binding = this.#managedBinding(sessionId);
+    const binding = this.#managedBinding(sessionId, check);
     if (!sameManagedBinding(binding, target.binding)) {
-      traceAntigravityAdmission(
-        { stage: "binding-evidence", result: "changed" },
-        performance.now(),
-      );
+      this.#traceBinding(check, "changed");
       throw new AcpUndispatchedError("session-unavailable");
     }
-    const current = sessions.get(sessionId);
-    const hint = sessions.nativeRefHint(sessionId);
-    if (
-      current?.agent !== "antigravity" ||
-      current.sidechain ||
-      current.availability !== "readable" ||
-      current.workspace_id !== target.workspaceId ||
-      (hint !== undefined && hint !== target.nativeId) ||
-      sessions.id("antigravity", target.nativeId) !== sessionId
-    )
-      throw new AcpUndispatchedError("session-unavailable");
     try {
+      const current = sessions.get(sessionId);
+      const hint = sessions.nativeRefHint(sessionId);
+      if (
+        current?.agent !== "antigravity" ||
+        current.sidechain ||
+        current.availability !== "readable" ||
+        current.workspace_id !== target.workspaceId ||
+        (hint !== undefined && hint !== target.nativeId) ||
+        sessions.id("antigravity", target.nativeId) !== sessionId
+      )
+        throw new AcpUndispatchedError("session-unavailable");
       const workspace = lexicalPathIdentity(target.workspace);
       if (binding) {
         const registered = workspaces.scopeRegistration(binding.workspaceId);
@@ -314,11 +353,14 @@ export class AntigravityTargets {
         within(target.workspace, target.registeredWorkspace) &&
         this.catalogWorkspace(sessionId) === target.catalogWorkspace &&
         (target.catalogWorkspace === null || target.catalogWorkspace === workspace)
-      )
+      ) {
+        this.#traceBinding(check, binding ? "verified" : "missing");
         return;
+      }
     } catch {
       // A directory that disappeared during attachment can no longer prove the binding.
     }
+    this.#traceBinding(check, "unverified");
     throw new AcpUndispatchedError("session-unavailable");
   }
 
@@ -335,7 +377,11 @@ export class AntigravityTargets {
       return false;
     try {
       this.verifyBinding(sessionId, resident);
-      const current = this.checks.checkTrajectory(resident.nativeId, resident.binding);
+      const current = this.checks.checkTrajectory(
+        resident.nativeId,
+        resident.binding,
+        "dispatch-check",
+      );
       return (
         current.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity &&
         current.cli === resident.idleCliVersion.cli
@@ -374,13 +420,9 @@ export class AntigravityTargets {
     const started = performance.now();
     let binding;
     try {
-      binding = this.#managedBinding(sessionId);
+      binding = this.#managedBinding(sessionId, check);
     } catch (error) {
       traceAntigravityAdmission({ stage: "target-scope", result: "unverified", check }, started);
-      traceAntigravityAdmission(
-        { stage: "binding-evidence", result: "unverified", check },
-        started,
-      );
       throw error;
     }
     traceAntigravityAdmission(
@@ -391,16 +433,12 @@ export class AntigravityTargets {
       },
       started,
     );
-    traceAntigravityAdmission(
-      { stage: "binding-evidence", result: binding ? "verified" : "missing", check },
-      started,
-    );
     const resident = this.checks.runner(sessionId);
-    const bound = binding && this.#boundTarget(binding);
+    const bound = binding && this.#boundTarget(binding, check);
     const registeredWorkspace =
-      bound?.registeredWorkspace ??
-      canonicalize(this.host.store.workspacePath(summary.workspace_id));
-    if (bound) this.verifyBinding(sessionId, bound);
+      bound?.registeredWorkspace ?? this.#registeredWorkspace(summary.workspace_id, check);
+    if (bound) this.verifyBinding(sessionId, bound, check);
+    else this.#traceBinding(check, "missing");
     if (
       allowActiveRunner &&
       resident?.runner.connected &&
@@ -412,7 +450,8 @@ export class AntigravityTargets {
     )
       return read ? { ...resident, residentRead: resident, activeRead: true } : resident;
     await this.checks.checkWritable(binding, check);
-    const hintedVersion = hint && !bound ? this.checks.checkTrajectory(hint) : undefined;
+    const hintedVersion =
+      hint && !bound ? this.checks.checkTrajectory(hint, undefined, check) : undefined;
     if (purpose === "send" && resident && this.canReuseForSend(sessionId, resident)) {
       traceAntigravityAdmission({ stage: "runner-path", result: "resident", check }, started);
       return { ...resident, residentSend: resident };
@@ -439,8 +478,8 @@ export class AntigravityTargets {
       };
     if (!read) traceAntigravityAdmission({ stage: "runner-path", result: "cold", check }, started);
     if (bound) {
-      this.verifyBinding(sessionId, bound);
-      const attachmentVersion = this.checks.checkTrajectory(bound.nativeId, bound.binding);
+      this.verifyBinding(sessionId, bound, check);
+      const attachmentVersion = this.checks.checkTrajectory(bound.nativeId, bound.binding, check);
       if (attachmentVersion.cliDatabaseIdentity === null)
         throw new AcpUndispatchedError("session-unavailable");
       return { ...bound, attachmentVersion };
@@ -462,12 +501,12 @@ export class AntigravityTargets {
       registeredWorkspace,
       catalogWorkspace: this.catalogWorkspace(sessionId),
     };
-    this.verifyBinding(sessionId, target);
+    this.verifyBinding(sessionId, target, check);
     if (purpose !== "send" && purpose !== "send-reload") {
-      if (nativeId !== hint) this.checks.checkTrajectory(nativeId);
+      if (nativeId !== hint) this.checks.checkTrajectory(nativeId, undefined, check);
       return target;
     }
-    const attachmentVersion = this.checks.checkTrajectory(nativeId);
+    const attachmentVersion = this.checks.checkTrajectory(nativeId, undefined, check);
     if (nativeId === hint && hintedVersion)
       traceAntigravityStoreCheck(hintedVersion, attachmentVersion, check);
     if (

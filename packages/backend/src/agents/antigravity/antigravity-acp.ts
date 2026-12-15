@@ -899,6 +899,8 @@ export class AntigravityAcp {
       return;
     }
     this.#pending.delete(responseId);
+    // A valid RPC response settles transport observability even if its result is unusable.
+    pending.trace?.("acknowledged");
     const session = pending.sessionId;
     let result = value.result;
     if (session !== null) {
@@ -938,7 +940,6 @@ export class AntigravityAcp {
       )
         this.#sessions.add(pending.sessionId);
     }
-    pending.trace?.("acknowledged");
     return {
       type: "response",
       id: responseId,
@@ -1086,7 +1087,7 @@ export class AntigravityAcp {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
     if (request === 9223372036854775807n) throw new Error("ACP request id exhausted");
-    const trace = this.#shared ? traceAntigravityFrame(method) : undefined;
+    const trace = traceAntigravityFrame(method);
     const pending = () => ({
       method,
       trace,
@@ -1182,24 +1183,26 @@ export class AntigravityAcp {
     beforeDispatch?: () => void,
     trace?: ReturnType<typeof traceAntigravityFrame>,
   ): Promise<void> {
-    this.#check();
-    const bytes = Buffer.from(stringifyAcpJson(value) + "\n");
-    if (bytes.length > MAX_ACP_FRAME_BYTES) {
-      if (beforeDispatch) throw new AcpUndispatchedError("attachments_too_large");
-      throw new Error("Outgoing ACP frame exceeds limit");
-    }
-    const remaining = Math.min(
-      this.options.timeout ?? 10_000,
-      (this.options.deadline ?? Infinity) - performance.now(),
-      this.#operationDeadline - performance.now(),
-    );
-    if (remaining <= 0) {
-      if (this.#shared) throw new AcpUndispatchedError("operation-busy");
-      const error = timeoutError();
-      this.#poison(error);
-      throw error;
-    }
+    let bytes: Buffer;
+    let remaining: number;
     try {
+      this.#check();
+      bytes = Buffer.from(stringifyAcpJson(value) + "\n");
+      if (bytes.length > MAX_ACP_FRAME_BYTES) {
+        if (beforeDispatch) throw new AcpUndispatchedError("attachments_too_large");
+        throw new Error("Outgoing ACP frame exceeds limit");
+      }
+      remaining = Math.min(
+        this.options.timeout ?? 10_000,
+        (this.options.deadline ?? Infinity) - performance.now(),
+        this.#operationDeadline - performance.now(),
+      );
+      if (remaining <= 0) {
+        if (this.#shared) throw new AcpUndispatchedError("operation-busy");
+        const error = timeoutError();
+        this.#poison(error);
+        throw error;
+      }
       beforeDispatch?.();
     } catch (error) {
       trace?.("not-written");
@@ -1364,6 +1367,8 @@ export class AntigravityAcp {
       this.#shared.shutdown();
       this.#commands.shutdown();
       this.#retiredPrompts.clear();
+    } else {
+      for (const pending of this.#pending.values()) pending.trace?.("unconfirmed");
     }
     this.#permissions.clear();
     this.#pending.clear();

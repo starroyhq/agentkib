@@ -330,7 +330,7 @@ const antigravityAdmissionResults = {
     "ownership-unverified",
   ],
   "store-evidence": ["unchanged", "version-changed", "identity-changed", "unverified"],
-  "command-claim": ["claimed", "replayed", "refused"],
+  "command-claim": ["claimed", "replayed", "refused", "unverified"],
   "management-frame": ["not-written", "possibly-written", "acknowledged", "unconfirmed"],
   "business-frame": ["not-written", "possibly-written", "acknowledged", "unconfirmed"],
   recovery: ["resumed", "refused", "unconfirmed"],

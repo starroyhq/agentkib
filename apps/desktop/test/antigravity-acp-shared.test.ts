@@ -18,7 +18,9 @@ import {
 const cwd = process.cwd();
 const endTurn = { stopReason: "end_turn" };
 
-function peer(shared: { timeout?: number; promptTimeout?: number; close?: boolean } = {}) {
+function peer(
+  shared: { timeout?: number; promptTimeout?: number; close?: boolean; useDefault?: true } = {},
+) {
   const reader = new PassThrough();
   const frames: Array<Record<string, unknown>> = [];
   const output = new Writable({
@@ -29,7 +31,7 @@ function peer(shared: { timeout?: number; promptTimeout?: number; close?: boolea
   });
   const client = new AntigravityAcp(reader, output, {
     timeout: shared.timeout ?? 1000,
-    sharedSessions: { promptTimeout: shared.promptTimeout },
+    sharedSessions: shared.useDefault ? undefined : { promptTimeout: shared.promptTimeout },
   });
   onTestFinished(() => client.shutdown());
   const send = (frame: Record<string, unknown>) =>
@@ -132,6 +134,32 @@ it("keeps management and prompt evidence linked to the initiating request across
   expect(raw).not.toContain(requestId);
   expect(raw).not.toContain("private fixture input");
   expect(raw).not.toContain("fixture blocked the native write");
+});
+
+it("records a sent default-library prompt as unconfirmed when ACP disconnects", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "ak-agy-default-disconnect-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const f = peer({ useDefault: true });
+  await f.start("A");
+  const diagnostics = startLocalRuntimeDiagnostics(root);
+  const requestId = randomUUID();
+  try {
+    await withWorkerSendTrace(() => f.client.prompt("A", "No response expected"), requestId);
+    f.client.shutdown();
+  } finally {
+    await diagnostics.close();
+  }
+  expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+  const raw = await readFile(localRuntimeTracePaths(root)[0]!, "utf8");
+  const fingerprint = createHash("sha256").update(requestId).digest("hex").slice(0, 16);
+  expect(
+    raw
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((row) => row.requestFingerprint === fingerprint)
+      .map((row) => row.result),
+  ).toEqual(["possibly-written", "unconfirmed"]);
 });
 
 it("expires a queued prompt before it can write, while the two original turns settle", async () => {

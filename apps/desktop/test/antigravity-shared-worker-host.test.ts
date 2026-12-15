@@ -1,10 +1,12 @@
 // @vitest-environment node
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  readFileSync,
   renameSync,
   rmSync,
   existsSync,
@@ -30,6 +32,17 @@ import {
 } from "../../../packages/backend/src/sessions/shared-slot-leases";
 import * as processIdentity from "../../../packages/backend/src/mac-owned-process-tree";
 import { Commands } from "../../../packages/backend/src/commands";
+import {
+  controlRequestFingerprint,
+  withWorkerSendTrace,
+} from "../../../packages/backend/src/control-delivery-trace";
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import {
+  localRuntimeTracePaths,
+  parseLocalRuntimeTraceRow,
+  type AntigravityAdmissionTrace,
+} from "../../../packages/backend/src/local-runtime-trace";
+import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   ActiveTurnHistoryBusy,
@@ -47,7 +60,10 @@ import {
   readManagedBinding,
   retireManagedBinding,
 } from "../../../packages/backend/src/sessions/managed-bindings";
-import { antigravityWriterPresent } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
+import {
+  AntigravityWriter,
+  antigravityWriterPresent,
+} from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { projectSettings } from "../electron/main/web/session-projection";
@@ -60,6 +76,7 @@ function fixture(
   invalidWorkspace = false,
   resetOnResume = false,
   efforts?: Record<string, string[]>,
+  realWriter = false,
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-worker-host-")));
   const home = path.join(root, "home");
@@ -88,7 +105,7 @@ function fixture(
     undefined,
     policy,
   );
-  vi.spyOn(readers.antigravityWriter, "sharedRefusal").mockResolvedValue(null);
+  if (!realWriter) vi.spyOn(readers.antigravityWriter, "sharedRefusal").mockResolvedValue(null);
   vi.spyOn(AntigravityHistory.prototype, "controlExecutable").mockReturnValue(
     realpathSync(process.execPath),
   );
@@ -107,6 +124,7 @@ function fixture(
   let respond!: (value: unknown) => void;
   let launches = 0;
   let slotDir = "";
+  let duringResume: ((id: string) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
   const choices = [
     {
@@ -255,6 +273,7 @@ function fixture(
                   respond({ id, result: { configOptions: choices } });
                   break;
                 case "session/resume":
+                  duringResume?.(params.sessionId);
                   respond({
                     id,
                     result: {
@@ -365,6 +384,11 @@ function fixture(
   const nativeId = (sessionId: string) => store.sessions.nativeRefHint(sessionId)!;
   return {
     create,
+    data,
+    store,
+    duringResume(callback: (id: string) => void) {
+      duringResume = callback;
+    },
     tool(sessionId: string, toolCallId: string) {
       respond({
         method: "session/update",
@@ -1574,3 +1598,272 @@ it("never probes a reused native ID after losing the in-memory session registry"
   expect(result).toMatchObject({ available: false, reason: "session-unavailable" });
   expect(f.binding(original.sessionId)).toEqual(binding);
 });
+
+function readAdmissionTrace(data: string, requestId: string) {
+  const raw = readFileSync(localRuntimeTracePaths(data)[0]!, "utf8");
+  const fingerprint = controlRequestFingerprint(requestId);
+  const rows = raw
+    .trimEnd()
+    .split("\n")
+    .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)))
+    .filter(
+      (row): row is AntigravityAdmissionTrace & { v: 1; at: number } =>
+        row?.kind === "antigravity-worker-admission" && row.requestFingerprint === fingerprint,
+    );
+  expect(raw).not.toContain(requestId);
+  return rows;
+}
+
+async function tracedWorkerSend(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  requestId: string,
+  beforeEligibility?: () => void,
+  control: (run: () => Promise<unknown>) => Promise<unknown> = (run) => run(),
+) {
+  const live = await f.web.projectAgentWorkerSendLive(sessionId);
+  beforeEligibility?.();
+  const reason = await f.web.antigravityWorkerRefusal(sessionId, live);
+  if (reason) return { accepted: false, reason, controlOutcome: "not-dispatched" };
+  return control(() =>
+    f.web.managedControl(
+      {
+        operation: "send",
+        sessionId,
+        requestId,
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: "Synthetic trace task",
+      },
+      false,
+      { delegated: true, beforeWorkerDispatch: () => {} },
+    ),
+  );
+}
+
+it.each([
+  ["replaced file", "identity-changed", "session-open-elsewhere"],
+  ["missing file", "unverified", "session-unavailable"],
+  ["same file", "unchanged", null],
+] as const)(
+  "records cold resume's %s at the check that decides dispatch",
+  async (scenario, evidence, reason) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    expect(f.confirmExit()).toBe(true);
+    const nativeId = f.nativeId(sessionId);
+    f.duringResume((id) => {
+      expect(id).toBe(nativeId);
+      if (scenario === "replaced file") f.replaceTrajectory(id);
+      if (scenario === "missing file") f.removeTrajectory(id);
+      if (scenario === "same file") f.appendTrajectory(id);
+    });
+    const diagnostics = startLocalRuntimeDiagnostics(f.data);
+    const requestId = randomUUID();
+    const start = f.writes.length;
+    try {
+      const outcome = await withWorkerSendTrace(
+        () => tracedWorkerSend(f, sessionId, requestId),
+        requestId,
+      );
+      expect(outcome).toMatchObject(
+        reason ? { accepted: false, reason, controlOutcome: "not-dispatched" } : { accepted: true },
+      );
+      if (!reason) await f.finishTurn(sessionId);
+    } finally {
+      await diagnostics.close();
+    }
+    const frames = f.writes.slice(start);
+    expect(
+      frames
+        .filter(({ method }) => method === "session/resume")
+        .map(({ params }) => params.sessionId),
+    ).toEqual([nativeId]);
+    expect(
+      frames
+        .filter(({ method }) => method === "session/prompt")
+        .map(({ params }) => params.sessionId),
+    ).toEqual(reason ? [] : [nativeId]);
+    const trace = readAdmissionTrace(f.data, requestId);
+    expect(trace).toContainEqual(
+      expect.objectContaining({
+        stage: "store-evidence",
+        result: evidence,
+        check: "dispatch-check",
+      }),
+    );
+    expect(trace).toContainEqual(
+      expect.objectContaining({ stage: "management-frame", result: "acknowledged" }),
+    );
+  },
+);
+
+it("retains the rejected claim phase when the AGY command transaction fails", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const requestId = randomUUID();
+  const ledger = openManagedLedger(f.data)!;
+  onTestFinished(() => ledger.close());
+  ledger.exec(`CREATE TRIGGER reject_worker_claim BEFORE INSERT ON managed_commands
+    WHEN NEW.request_id='${requestId}' BEGIN SELECT RAISE(ABORT,'private claim error'); END`);
+  const diagnostics = startLocalRuntimeDiagnostics(f.data);
+  const start = f.writes.length;
+  try {
+    await expect(
+      withWorkerSendTrace(() => tracedWorkerSend(f, sessionId, requestId), requestId),
+    ).rejects.toThrow();
+    expect(f.writes.slice(start)).toEqual([]);
+    expect(f.receipt(requestId)).toMatchObject({ found: false });
+  } finally {
+    await diagnostics.close();
+  }
+  const trace = readAdmissionTrace(f.data, requestId);
+  expect(
+    trace.filter(({ stage }) => stage === "command-claim").map(({ result }) => result),
+  ).toEqual(["unverified"]);
+  expect(readFileSync(localRuntimeTracePaths(f.data)[0]!, "utf8")).not.toContain(
+    "private claim error",
+  );
+});
+
+it.each(["eligibility read", "retired at write", "unreadable at write"] as const)(
+  "records the final binding evidence when it is %s",
+  async (scenario) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("missing fixture binding");
+    const requestId = randomUUID();
+    const failLookup = () =>
+      vi.spyOn(f.store.sessions, "identitySalt").mockImplementation(() => {
+        throw new Error("private binding read failed");
+      });
+    if (scenario !== "eligibility read") {
+      const prompt = AntigravityAcp.prototype.prompt;
+      vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (...args) {
+        if (scenario === "retired at write")
+          expect(retireManagedBinding(f.data, binding.binding).status).toBe("retired");
+        else failLookup();
+        return prompt.apply(this, args);
+      });
+    }
+    const start = f.writes.length;
+    const diagnostics = startLocalRuntimeDiagnostics(f.data);
+    try {
+      const outcome = await withWorkerSendTrace(
+        () =>
+          tracedWorkerSend(
+            f,
+            sessionId,
+            requestId,
+            scenario === "eligibility read" ? failLookup : undefined,
+          ),
+        requestId,
+      );
+      expect(outcome).toMatchObject({
+        accepted: false,
+        reason: "session-unavailable",
+        controlOutcome: "not-dispatched",
+      });
+    } finally {
+      await diagnostics.close();
+    }
+    expect(f.writes.slice(start)).toEqual([]);
+    const stage = scenario === "eligibility read" ? "eligibility" : "dispatch-check";
+    const result = scenario === "retired at write" ? "changed" : "unverified";
+    const bindingTrace = readAdmissionTrace(f.data, requestId).filter(
+      ({ stage }) => stage === "binding-evidence",
+    );
+    expect(bindingTrace.at(-1)).toMatchObject({ check: stage, result });
+    expect(readFileSync(localRuntimeTracePaths(f.data)[0]!, "utf8")).not.toContain(
+      "private binding read failed",
+    );
+  },
+);
+
+it.each([
+  ["only App", "clear", null],
+  ["CLI in App bundle", "ownership-unverified", "session-open-elsewhere"],
+  ["truncated process table", "process-table-unverified", "session-unavailable"],
+] as const)(
+  "records the actual writer evidence for %s during delegated dispatch",
+  async (scenario, evidence, reason) => {
+    const f = fixture(false, false, undefined, true);
+    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+    const phase = new AsyncLocalStorage<"control">();
+    vi.spyOn(Commands.prototype, "run").mockImplementation(async (command) => {
+      expect(command).toBe("/bin/ps");
+      const dispatch = phase.getStore() === "control";
+      const executable =
+        scenario === "CLI in App bundle" && dispatch
+          ? "/fixture/Antigravity.app/Contents/Resources/bin/agy"
+          : "/fixture/Antigravity.app/Contents/MacOS/Antigravity";
+      return {
+        success: true,
+        truncated: dispatch && scenario === "truncated process table",
+        bytes: Buffer.from("1 0 /system/init\n208 1 " + executable),
+      };
+    });
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const nativeId = f.nativeId(sessionId);
+    const requestId = randomUUID();
+    const start = f.writes.length;
+    const diagnostics = startLocalRuntimeDiagnostics(f.data);
+    try {
+      const reply = await withWorkerSendTrace(
+        () =>
+          tracedWorkerSend(f, sessionId, requestId, undefined, (run) => phase.run("control", run)),
+        requestId,
+      );
+      expect(reply).toMatchObject(
+        reason ? { accepted: false, reason, controlOutcome: "not-dispatched" } : { accepted: true },
+      );
+      if (!reason) {
+        await f.finishTurn(sessionId);
+        expect(f.receipt(requestId)).toMatchObject({ status: "accepted" });
+      }
+    } finally {
+      await diagnostics.close();
+    }
+    expect(
+      f.writes
+        .slice(start)
+        .filter(({ method }) => method === "session/prompt")
+        .map(({ params }) => params.sessionId),
+    ).toEqual(reason ? [] : [nativeId]);
+    const trace = readAdmissionTrace(f.data, requestId);
+    expect(trace).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ stage: "initial-live", result: "read" }),
+        expect.objectContaining({
+          stage: "writer-evidence",
+          check: "initial-live",
+          result: "clear",
+        }),
+        expect.objectContaining({ stage: "eligibility", result: "ready" }),
+        expect.objectContaining({
+          stage: "writer-evidence",
+          check: "eligibility",
+          result: "clear",
+        }),
+        expect.objectContaining({
+          stage: "writer-evidence",
+          check: "dispatch-check",
+          result: evidence,
+        }),
+      ]),
+    );
+    expect(
+      trace.filter(({ stage }) => stage === "business-frame").map(({ result }) => result),
+    ).toEqual(reason ? [] : ["possibly-written", "acknowledged"]);
+    expect(readFileSync(localRuntimeTracePaths(f.data)[0]!, "utf8")).not.toMatch(
+      /fixture\/Antigravity|Synthetic trace task/,
+    );
+  },
+);

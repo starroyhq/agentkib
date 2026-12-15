@@ -22,12 +22,6 @@ import { CursorSessions } from "./cursor-sessions";
 import { CursorIdeSessions } from "./cursor-ide-sessions";
 import { DevinSessions } from "./agents/devin/devin-sessions";
 import { dshSearchRecords } from "./agents/dsh/dsh-document";
-import {
-  AntigravityLocalHistoryRequired,
-  AntigravitySessions,
-} from "./agents/antigravity/antigravity-sessions";
-import { AntigravityWriter } from "./agents/antigravity/antigravity-writer";
-import { antigravityReadPermit } from "./agents/antigravity/acp-enabled";
 import { parseAntigravityReplay } from "./agents/antigravity/antigravity-replay";
 import { stringifyAcpJson } from "./acp-json";
 import { canonicalize, pathIdentity } from "./paths";
@@ -143,7 +137,7 @@ export async function readHistorySearchSource(
       return input.profiles;
     },
   };
-  const { readers, providerPolicy } = SessionReaders.forReadWorker(
+  const { readers } = SessionReaders.forReadWorker(
     store,
     commands,
     input.environment,
@@ -386,6 +380,7 @@ export async function readHistorySearchSource(
     };
     sink.fingerprint(historySourceIdentity(input, originalNative, resolved));
     const { native, workspace, transcript } = resolved;
+    let verifyReadSource: (() => void) | undefined;
     switch (native.agent) {
       case "codex":
       case "claude-code":
@@ -472,8 +467,12 @@ export async function readHistorySearchSource(
         break;
       }
       case "antigravity": {
-        if (resolved.proof !== undefined) {
-          sink.fingerprint(resolved.proof);
+        if (resolved.proof === undefined)
+          throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
+        sink.fingerprint(resolved.proof);
+        const deadline = performance.now() + 15_000;
+        const replay = readers.antigravityDefaultSearchReplay(resolved, deadline);
+        if (!replay) {
           const document = await readSourceSnapshot(sink, () =>
             readers.documentFromSource(resolved, undefined, true),
           ).catch((error: unknown) => {
@@ -490,105 +489,53 @@ export async function readHistorySearchSource(
           await emitTurns(document.turns, sink);
           break;
         }
-        const writer = new AntigravityWriter();
-        const permit = antigravityReadPermit(input.environment, providerPolicy);
-        const ref = native.native_ref;
-        const appHistory = () => readers.antigravityIsAppIdeReference(ref);
-        const provider = new AntigravitySessions(
-          input.environment,
-          permit,
-          async () => {
-            const refusal = await writer.refusal(true);
-            if (appHistory()) throw new AntigravityLocalHistoryRequired();
-            if (refusal) throw new Error(refusal);
-          },
-          undefined,
-          appHistory,
-        );
-        const cancel = () => provider.close();
-        const indexDocument = async (local: boolean) => {
-          const document = await readSourceSnapshot(sink, () =>
-            local
-              ? readers.antigravityLocalDocument(
-                  ref,
-                  { ...input.summary, agent: native.agent },
-                  workspace,
-                )
-              : readers.document(input.sessionId),
-          );
-          sink.limit("unsupported-text-content");
-          sink.limit("unsupported-tool-content");
-          await emitTurns(document.turns, sink);
-        };
-        options.signal?.addEventListener("abort", cancel, { once: true });
-        try {
-          const canReplay =
-            permit() !== undefined && !appHistory() && !(await writer.refusal(true));
-          const local = appHistory();
-          if (!canReplay || local || provider.optionalReadCommand() === null) {
-            await indexDocument(local);
-            break;
-          }
-          const deadline = performance.now() + 15_000;
-          const snapshot = await readSourceSnapshot(sink, () =>
-            provider.readReplay(ref, deadline),
-          ).catch((error: unknown) => {
-            if (error instanceof AntigravityLocalHistoryRequired) return null;
-            throw error;
-          });
-          if (!snapshot) {
-            await indexDocument(true);
-            break;
-          }
-          if (pathIdentity(snapshot.session.workspace) !== pathIdentity(canonicalize(workspace)))
-            throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
-          sink.fingerprint(stringifyAcpJson(snapshot.updates));
-          // Resource bodies are attachments, even when ACP exposes them as readable text.
-          const updates = snapshot.updates.map((update) => {
+        // The raw default replay keeps resource attachments separate from searchable tool text.
+        verifyReadSource = replay.verify;
+        const snapshot = await readSourceSnapshot(sink, replay.read);
+        if (pathIdentity(snapshot.session.workspace) !== pathIdentity(canonicalize(workspace)))
+          throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
+        // Resource bodies are attachments, even when ACP exposes them as readable text.
+        const updates = snapshot.updates.map((update) => {
+          if (
+            ["user_message_chunk", "agent_message_chunk"].includes(String(update.sessionUpdate))
+          ) {
+            const content = object(update.content);
+            // Replay groups unknown message blocks with ordinary attachment losses.
+            // Only unrecognized body structures reduce the searchable text coverage.
             if (
-              ["user_message_chunk", "agent_message_chunk"].includes(String(update.sessionUpdate))
-            ) {
-              const content = object(update.content);
-              // Replay groups unknown message blocks with ordinary attachment losses.
-              // Only unrecognized body structures reduce the searchable text coverage.
-              if (
-                typeof content.type === "string" &&
-                ![
-                  "text",
-                  "image",
-                  "audio",
-                  "resource",
-                  "resource_link",
-                  "thinking",
-                  "reasoning",
-                  "redacted_thinking",
-                ].includes(content.type)
-              )
-                sink.limit("unsupported-text-content");
-            }
-            if (
-              !["tool_call", "tool_call_update"].includes(String(update.sessionUpdate)) ||
-              !Array.isArray(update.content)
+              typeof content.type === "string" &&
+              ![
+                "text",
+                "image",
+                "audio",
+                "resource",
+                "resource_link",
+                "thinking",
+                "reasoning",
+                "redacted_thinking",
+              ].includes(content.type)
             )
-              return update;
-            return {
-              ...update,
-              content: update.content.filter((raw) => {
-                const block = object(raw);
-                return block.type !== "content" || object(block.content).type !== "resource";
-              }),
-            };
-          });
-          const parsed = await readSourceSnapshot(sink, () =>
-            parseAntigravityReplay(updates, deadline),
-          );
-          if (parsed.losses.has("source-content-truncated")) sink.limit("unsupported-tool-content");
-          await emitTurns(parsed.turns, sink);
-        } finally {
-          options.signal?.removeEventListener("abort", cancel);
-          provider.close();
-          writer.close();
-        }
+              sink.limit("unsupported-text-content");
+          }
+          if (
+            !["tool_call", "tool_call_update"].includes(String(update.sessionUpdate)) ||
+            !Array.isArray(update.content)
+          )
+            return update;
+          return {
+            ...update,
+            content: update.content.filter((raw) => {
+              const block = object(raw);
+              return block.type !== "content" || object(block.content).type !== "resource";
+            }),
+          };
+        });
+        sink.fingerprint(stringifyAcpJson(updates));
+        const parsed = await readSourceSnapshot(sink, () =>
+          parseAntigravityReplay(updates, deadline),
+        );
+        if (parsed.losses.has("source-content-truncated")) sink.limit("unsupported-tool-content");
+        await emitTurns(parsed.turns, sink);
         break;
       }
       case "devin": {
@@ -647,6 +594,7 @@ export async function readHistorySearchSource(
       throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
     if (current.proof !== resolved.proof || nativeEvidence(current.native) !== originalNative)
       throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
+    verifyReadSource?.();
     check();
     return {
       sourceRevision: hash.digest("hex"),

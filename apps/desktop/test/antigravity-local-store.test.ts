@@ -589,9 +589,10 @@ describe("Antigravity App ownership without a per-session lock", () => {
       "document",
       "search",
       "search after writer refusal",
+      "search after default trajectory replacement",
       "ACP cursor",
     ] as const)(
-    "uses the correct source for %s when a protobuf appears before native load",
+    "uses the correct source for %s when native storage changes before load",
     async (read) => {
       const f = fixture();
       f.add();
@@ -610,12 +611,21 @@ describe("Antigravity App ownership without a per-session lock", () => {
           return "session-open-elsewhere";
         });
       if (read === "ACP cursor") renameSync(saved, trajectory);
+      const cliDirectory = path.join(f.home, ".gemini/antigravity-cli/conversations");
+      const cliTrajectory = path.join(cliDirectory, ID + ".db");
+      if (read === "search after default trajectory replacement") {
+        mkdirSync(cliDirectory, { recursive: true });
+        writeFileSync(cliTrajectory, "Synthetic original");
+        writeFileSync(cliTrajectory + ".next", "Synthetic replacement");
+      }
       const loadSession = AntigravityAcp.prototype.loadSession;
       const load = vi.spyOn(AntigravityAcp.prototype, "loadSession").mockImplementation(function (
         this: AntigravityAcp,
         ...args
       ) {
-        if (existsSync(saved)) renameSync(saved, trajectory);
+        if (read === "search after default trajectory replacement")
+          renameSync(cliTrajectory + ".next", cliTrajectory);
+        else if (existsSync(saved)) renameSync(saved, trajectory);
         return loadSession.apply(this, args);
       });
       const source = {
@@ -640,11 +650,6 @@ describe("Antigravity App ownership without a per-session lock", () => {
         spawned_by_session_id: null,
         forked_from_session_id: null,
       };
-      const resolution = vi.spyOn(SessionReaders.prototype, "resolve").mockResolvedValue({
-        workspace: f.workspace,
-        summary,
-        native: { ...summary, native_ref: ID },
-      });
       try {
         if (read === "ACP cursor") {
           const page = await history.readEvents(ID, "antigravity-v1-2", 2, f.workspace);
@@ -662,22 +667,29 @@ describe("Antigravity App ownership without a per-session lock", () => {
           );
         } else {
           const records: string[] = [];
-          const result = await readHistorySearchSource(
+          await expect(
+            readHistorySearchSource(
+              {
+                sessionId: id,
+                summary,
+                workspacePath: f.workspace,
+                environment,
+                identitySalt: backend.sessions.identitySalt(),
+                providerPolicyDataDir: f.home,
+                profiles: [],
+              },
+              ({ content }) => {
+                records.push(content);
+              },
+            ),
+          ).rejects.toThrow(
             {
-              sessionId: id,
-              summary,
-              workspacePath: f.workspace,
-              environment,
-              identitySalt: backend.sessions.identitySalt(),
-              providerPolicyDataDir: f.home,
-              profiles: [],
-            },
-            ({ content }) => {
-              records.push(content);
-            },
+              search: "TRANSCRIPT_UNREADABLE",
+              "search after writer refusal": "session-open-elsewhere",
+              "search after default trajectory replacement": "history-source-changed",
+            }[read],
           );
-          expect(result.status).toBe("partial");
-          expect(records).toEqual(["你好\n", "Reply\n", "Second", "Done"]);
+          expect(records).toEqual([]);
           if (read === "search after writer refusal") {
             expect(writer).toHaveBeenCalledTimes(2);
             expect(load).not.toHaveBeenCalled();
@@ -687,7 +699,6 @@ describe("Antigravity App ownership without a per-session lock", () => {
         expect(readFileSync(log, "utf8")).not.toContain("session/load");
       } finally {
         await history.close();
-        resolution.mockRestore();
         load.mockRestore();
         writer.mockRestore();
         backend.close();

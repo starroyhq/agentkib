@@ -927,6 +927,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           (operation === "send" && cached.launchRevision !== this.host.launchRevision?.()));
       if (current.status !== "idle" || (sameDatabase && !reloadForTurn)) return cached;
     }
+    if (!target.binding && !target.attachmentVersion)
+      throw new AcpUndispatchedError("session-unavailable");
     if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
     const pending = this.#runnerFlights.get(sessionId);
     if (pending) return pending;
@@ -984,10 +986,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     } = target;
     const launchRevision = this.host.launchRevision?.();
     const { binding } = target;
-    if (!binding && !attachmentVersion) throw new AcpUndispatchedError("session-unavailable");
     const shared = binding?.storageScope === "shared-slot";
     const executable = this.host.sessions.antigravityControlExecutable();
-    const { version, verify } = await this.#promptAdmission(nativeId, false, binding);
+    const { version } = await this.#promptAdmission(nativeId, false, binding);
     if (
       attachmentVersion &&
       (attachmentVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
@@ -995,6 +996,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
     const verifyAttachment = () => {
+      if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
       this.#targets.verifyBinding(sessionId, target);
       if (this.host.launchRevision?.() !== launchRevision)
         throw new AcpUndispatchedError("stale-or-disabled-control");
@@ -1003,6 +1005,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (current.cliDatabaseIdentity !== version.cliDatabaseIdentity)
         throw new AcpUndispatchedError("session-open-elsewhere");
       return current;
+    };
+    let expectedVersion = version.cli;
+    const verifyResume = () => {
+      if (verifyAttachment().cli !== expectedVersion)
+        throw new AcpUndispatchedError("session-open-elsewhere");
     };
     let record: AntigravityRunnerRecord | undefined;
     const { runner, lease } = await connectAntigravityWithLease(
@@ -1054,9 +1061,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         leadTools: leadTools ?? undefined,
         config: this.#settings.saved(nativeId),
         confirmSettings: true,
-        verifyManagedWrite: (operation) => {
-          verifyAttachment();
-          if (operation === "attach") verify();
+        verifyManagedWrite: (operation) =>
+          operation === "attach" ? verifyResume() : void verifyAttachment(),
+        verifySharedRecovery: verifyAttachment,
+        afterRecoveryClose: () => {
+          expectedVersion = verifyAttachment().cli;
         },
         canRetireForLogin: () =>
           this.#runners.get(sessionId) === record &&
@@ -1070,8 +1079,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         },
         beforeAttach: async () => {
           await this.#checkWritable(true, shared);
-          verifyAttachment();
-          verify();
+          verifyResume();
         },
         beforeConfigure: async () => {
           await this.#checkWritable(true, shared);
@@ -1100,7 +1108,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.#runners.set(sessionId, record);
       return record;
     } catch (error) {
-      runner.close();
+      await runner.closeAfterFailedWrite();
       throw error;
     }
   }
@@ -1408,7 +1416,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         } catch (error) {
           if (dispatched && error instanceof AcpUndispatchedError) {
             settingsReadbackFailed = true;
-            record.runner.close();
+            await record.runner.closeAfterFailedWrite();
           }
           throw error;
         }

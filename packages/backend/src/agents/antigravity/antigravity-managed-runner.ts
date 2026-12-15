@@ -85,6 +85,8 @@ export type AntigravityAttachOptions = {
   launchRevision?(): number | undefined;
   beforeAttach?(): Promise<void>;
   beforeConfigure?(sessionId: string): Promise<void>;
+  afterRecoveryClose?(): void;
+  verifySharedRecovery?(): void;
   verifyManagedWrite?(operation: "attach" | "settings"): void;
   lease?: { transfer(): void; release(): void };
   shared?: { owner: AntigravitySharedProcess; slotId?: string };
@@ -107,6 +109,11 @@ export class AntigravityManagedRunner {
   #shared?: Awaited<ReturnType<AntigravitySharedProcess["connect"]>>;
   #sharedClose?: Promise<unknown>;
   #releaseSharedLease?: () => void;
+  #sharedWrites?: {
+    beforeNative?: () => Promise<void>;
+    beforeDispatch(): void;
+    verifyRecovery?: () => void;
+  };
   #configOptions: JsonRecord[] = [];
   #confirmedConfig: readonly JsonRecord[] = [];
   #expectedSettings?: Record<string, string>;
@@ -305,6 +312,7 @@ export class AntigravityManagedRunner {
         ? () => options.verifyManagedWrite!("attach")
         : undefined,
       beforeNative: options.beforeAttach,
+      afterClose: options.afterRecoveryClose,
       onEvent: (event: AcpEvent) => {
         if (!runner || runner.#closed) return;
         try {
@@ -349,20 +357,36 @@ export class AntigravityManagedRunner {
       runner.ownSharedLease(options.lease.release);
       options.lease.transfer();
     }
+    const confirmWrite = () => options.verifyManagedWrite?.("settings");
+    const { beforeConfigure } = options;
+    const sampleWriter =
+      beforeConfigure &&
+      (async () => {
+        try {
+          await beforeConfigure(attached.nativeId);
+        } catch (error) {
+          // The writer check runs before frame submission. Its failure cannot make this frame unknown.
+          throw new AcpUndispatchedError(
+            error instanceof Error ? error.message : "session-unavailable",
+          );
+        }
+      });
+    runner.#sharedWrites = {
+      beforeNative: sampleWriter,
+      beforeDispatch: confirmWrite,
+      verifyRecovery: options.verifySharedRecovery,
+    };
     try {
-      await options.beforeConfigure?.(runner.sessionId);
+      await sampleWriter?.();
       await runner.#initializeSession(
         attached.configuration,
         initialRevision,
         options,
-        (id, value) =>
-          attached.setConfigOption(id, value, () => options.verifyManagedWrite?.("settings")),
+        (id, value) => attached.setConfigOption(id, value, confirmWrite, sampleWriter),
       );
       return runner;
     } catch (error) {
-      await runner
-        .closeShared(() => options.verifyManagedWrite?.("settings"))
-        .catch(() => undefined);
+      await runner.closeAfterFailedWrite();
       throw error;
     }
   }
@@ -509,14 +533,14 @@ export class AntigravityManagedRunner {
     if (antigravityOptionsChanged(before, this.#confirmedConfig)) this.invalidateSettingsScope();
   }
 
-  async closeShared(verify?: () => void) {
+  async closeShared(verify?: () => void, observe?: () => Promise<void>) {
     if (!this.#shared) return;
     if (!this.#shared.transportOpen) {
       this.#closed = true;
       this.#releaseSharedLease?.();
       return;
     }
-    this.#sharedClose ??= this.#shared.close(verify);
+    this.#sharedClose ??= this.#shared.close(verify, observe);
     try {
       await this.#sharedClose;
       this.#closed = true;
@@ -524,6 +548,29 @@ export class AntigravityManagedRunner {
     } catch (error) {
       this.#sharedClose = undefined;
       throw error;
+    }
+  }
+
+  async closeAfterFailedWrite() {
+    const shared = this.#shared;
+    if (!shared) {
+      this.close();
+      return;
+    }
+    const checks = this.#sharedWrites;
+    try {
+      if (!checks?.beforeNative) throw new AcpUndispatchedError("session-unavailable");
+      await this.closeShared(checks.beforeDispatch, checks.beforeNative);
+    } catch {
+      shared.retainForRecovery(
+        checks?.verifyRecovery ??
+          (() => {
+            throw new AcpUndispatchedError("session-unavailable");
+          }),
+      );
+      this.#closed = true;
+      // The slot holds the old reference and process lock, while a fresh request may recover it.
+      this.#releaseSharedLease?.();
     }
   }
 
@@ -585,7 +632,7 @@ export class AntigravityManagedRunner {
 
   #verifySettings(expected: Record<string, string>): void {
     if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) return;
-    this.close();
+    if (!this.#shared) this.close();
     throw new AcpUndispatchedError("session-unavailable");
   }
 
@@ -620,7 +667,7 @@ export class AntigravityManagedRunner {
           this.#settingWrite = { id, value };
         };
         const result = this.#shared
-          ? await this.#shared.setConfigOption(id, value, verify)
+          ? await this.#shared.setConfigOption(id, value, verify, this.#sharedWrites?.beforeNative)
           : await new Promise<unknown>((resolve, reject) => {
               void (this.client as AntigravityAcp)
                 .setConfigOption(this.sessionId, id, value, verify)

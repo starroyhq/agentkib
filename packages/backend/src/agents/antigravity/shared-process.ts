@@ -69,6 +69,7 @@ type Attach = {
   mcpServers?: AcpMcpServer[];
   beforeDispatch?: () => void;
   beforeNative?: () => Promise<void>;
+  afterClose?: () => void;
   onEvent: (event: AcpEvent) => void;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
@@ -277,8 +278,9 @@ export class AntigravitySharedProcess {
       throw unavailable();
     return this.#operation(connection, async () => {
       const existing = connection.refs.get(target.nativeId);
-      const { beforeDispatch, beforeNative } = target;
-      const recovery = beforeDispatch && beforeNative && { beforeDispatch, beforeNative };
+      const { beforeDispatch, beforeNative, afterClose } = target;
+      const recovery = beforeDispatch &&
+        beforeNative && { beforeDispatch, beforeNative, afterClose };
       if (existing) {
         const pending = this.#readFlights.get(historyKey(target));
         if (pending) throw new AntigravityHistoryBusy(pending);
@@ -404,7 +406,14 @@ export class AntigravitySharedProcess {
     checks: Pick<HistoryChecks, "beforeNative" | "beforeDispatch">,
     send: (verify: () => void, observe: () => Promise<void>) => Promise<T>,
   ) {
-    return send(() => {
+    return send(
+      this.#verifyReference(connection, id, reference, checks.beforeDispatch),
+      checks.beforeNative,
+    );
+  }
+
+  #verifyReference(connection: Connection, id: string, reference: Reference, verify?: () => void) {
+    return () => {
       if (
         this.#current !== connection ||
         connection.closing ||
@@ -413,8 +422,8 @@ export class AntigravitySharedProcess {
       )
         throw unavailable();
       this.#verifyHistoryLease(connection);
-      checks.beforeDispatch();
-    }, checks.beforeNative);
+      verify?.();
+    };
   }
 
   async #closeHistory(
@@ -644,12 +653,23 @@ export class AntigravitySharedProcess {
           checked();
           return connection.client.cancel(id, verify);
         }),
-      setConfigOption: (key: string, value: string, verify?: () => void) =>
+      setConfigOption: (
+        key: string,
+        value: string,
+        verify?: () => void,
+        observe?: () => Promise<void>,
+      ) =>
         this.#operation(connection, async () => {
           checked();
           if (reference.turnUncertain) throw unavailable();
+          const check = observe
+            ? this.#verifyReference(connection, id, reference, () => {
+                checked();
+                verify?.();
+              })
+            : verify;
           return this.#request(connection, () =>
-            connection.client.setConfigOption(id, key, value, verify),
+            connection.client.setConfigOption(id, key, value, check, observe),
           );
         }),
       respondPermission: (request: AcpId, option: string | null, verify?: () => void) =>
@@ -657,11 +677,20 @@ export class AntigravitySharedProcess {
           checked();
           return connection.client.respondPermission(request, option, verify, id);
         }),
-      close: (verify?: () => void) =>
+      close: (verify?: () => void, observe?: () => Promise<void>) =>
         change(async () => {
-          await this.#request(connection, () => connection.client.closeSession(id, verify));
+          if (verify && observe)
+            await this.#closeHistory(connection, id, reference, {
+              beforeDispatch: verify,
+              beforeNative: observe,
+            });
+          else await this.#request(connection, () => connection.client.closeSession(id, verify));
           this.#forget(connection, id, reference);
         }),
+      retainForRecovery: (verify: () => void) => {
+        if (connection.refs.get(id) === reference && !reference.historyRecovery)
+          this.#releaseHistory(connection, id, reference, verify);
+      },
       restart: (verify?: () => void) =>
         change(async () => {
           await this.#request(connection, () => connection.client.closeSession(id, verify));

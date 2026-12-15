@@ -135,6 +135,40 @@ export class AntigravityHistory {
       return this.readLocalDocument(ref, source, workspace);
     return this.#readDefaultHistory(ref, () => this.#acp.readDocument(ref, source, workspace));
   }
+  defaultSearchReplay(
+    proof: string | undefined,
+    ref: string,
+    workspace: string,
+    deadline: number,
+    verifyOwnership: () => void,
+  ) {
+    if (!isAntigravityDefaultHistorySource(proof)) return;
+    const permit = this.#readPermit();
+    const identity = () => [
+      this.#local.defaultCliIdentity(),
+      this.#local.trajectoryVersion(ref, true, false).cliDatabaseIdentity,
+    ];
+    const [library, trajectory] = identity();
+    const verify = () => {
+      if (permit === undefined || permit !== this.#readPermit())
+        throw new Error(ANTIGRAVITY_ACP_DISABLED);
+      verifyOwnership();
+      if (this.isAppIdeReference(ref)) throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
+      const [currentLibrary, currentTrajectory] = identity();
+      if (currentLibrary !== library || currentTrajectory !== trajectory)
+        throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
+    };
+    return {
+      verify,
+      read: () =>
+        this.#readDefaultHistory(ref, async () => {
+          verify();
+          const replay = await this.#acp.readReplay(ref, deadline, workspace, false, verify);
+          verify();
+          return replay;
+        }),
+    };
+  }
   async readLocalDocument(
     ref: string,
     source: Parameters<AntigravitySessions["readDocument"]>[1],
@@ -149,7 +183,7 @@ export class AntigravityHistory {
   async list(
     workspace: string,
     matches?: (nativeRef: string) => boolean,
-    resolve?: { hint: string | undefined },
+    resolve?: { hint: string | undefined; acceptNativeSource(nativeRef: string): void },
     permitted: () => boolean = () => true,
     refresh?: bigint,
     preserveAlias?: (nativeRef: string) => string | undefined,
@@ -312,6 +346,10 @@ export class AntigravityHistory {
         retained.add(alias);
         return [];
       });
+      if (resolve) {
+        const target = eligibleNative.find(({ native_ref }) => matches?.(native_ref));
+        if (target) resolve.acceptNativeSource(target.native_ref);
+      }
       return {
         ...(retained.size && { retainedSessionIds: [...retained] }),
         sessions: [...local, ...eligibleNative],

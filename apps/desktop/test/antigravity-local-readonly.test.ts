@@ -64,6 +64,9 @@ function fixture(nativeRef: string) {
     summary: store.sessions.get(id)!,
     native,
     workspace,
+    proof: nativeRef.startsWith("antigravity-local-v1-")
+      ? "antigravity-app-ide"
+      : "antigravity-default-cli",
   });
   const executable = vi
     .spyOn(readers, "antigravityControlExecutable")

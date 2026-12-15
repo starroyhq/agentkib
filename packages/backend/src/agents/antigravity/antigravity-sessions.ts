@@ -294,6 +294,7 @@ export class AntigravitySessions {
     deadline = performance.now() + 15_000,
     workspace?: string,
     preserveCursorSource = false,
+    verifyTarget?: () => void,
   ): Promise<{ session: AntigravitySession; updates: Record<string, unknown>[] }> {
     const permit = this.#readPermit();
     const session = await this.#resolve(nativeRef, deadline, workspace, permit),
@@ -307,6 +308,7 @@ export class AntigravitySessions {
           // A cursor pins its original ACP source. New reads recheck local identity at the write.
           if (!preserveCursorSource && this.isLocalHistory?.(nativeRef))
             throw new AntigravityLocalHistoryRequired();
+          verifyTarget?.();
         }),
         replayDeadline = Math.min(deadline, performance.now() + 10_000),
         updates: Record<string, unknown>[] = [];

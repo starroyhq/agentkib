@@ -828,7 +828,10 @@ export class SessionReaders {
       matches?: (nativeRef: string) => boolean;
       indexedSessionIds?: readonly string[];
       catalogScan?: { generation: bigint; current: () => boolean };
-      antigravityResolve?: { hint: string | undefined };
+      antigravityResolve?: {
+        hint: string | undefined;
+        acceptNativeSource(nativeRef: string): void;
+      };
     } = {},
   ): Promise<NativeListing> {
     const collection = sessionCollection(workspace);
@@ -949,13 +952,22 @@ export class SessionReaders {
     reader?.assertCatalogReadable?.(id, summary);
     const antigravity = agent === "antigravity";
     const matches = (nativeRef: string) => this.store.id(agent, nativeRef) === id;
+    let listedNativeRef: string | undefined;
     let listing;
     try {
       listing = await this.list(
         agent as SessionAgent,
         workspace,
         antigravity
-          ? { matches, antigravityResolve: { hint: this.store.nativeRefHint?.(id) } }
+          ? {
+              matches,
+              antigravityResolve: {
+                hint: this.store.nativeRefHint?.(id),
+                acceptNativeSource: (nativeRef) => {
+                  listedNativeRef = nativeRef;
+                },
+              },
+            }
           : undefined,
       );
     } catch (error) {
@@ -973,7 +985,11 @@ export class SessionReaders {
       throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
     }
     const proof = antigravity
-      ? this.#antigravity.resolvedHistorySource(native.native_ref, cursor, "localOnly" in listing)
+      ? this.#antigravity.resolvedHistorySource(
+          native.native_ref,
+          cursor,
+          native.native_ref !== listedNativeRef,
+        )
       : undefined;
     return { summary, native, workspace, ...(proof && { proof }) };
   }
@@ -1308,12 +1324,7 @@ export class SessionReaders {
     return this.documentFromSource(await this.resolve(sessionId), options);
   }
 
-  async documentFromSource(
-    source: HistorySource & { summary: HistorySummary },
-    options?: DocumentOptions,
-    existingSharedOwnerOnly?: true,
-  ): Promise<SessionDocument> {
-    const { native, workspace, summary } = source;
+  #verifyHistoryScope({ summary, native, workspace }: HistorySource & { summary: HistorySummary }) {
     const current = this.store.get(summary.id);
     if (
       current?.availability !== "readable" ||
@@ -1323,6 +1334,35 @@ export class SessionReaders {
         this.store.workspacePath(current.workspace_id) !== workspace)
     )
       throw new Error("Conversation ownership changed while reading history");
+  }
+
+  antigravityDefaultSearchReplay(
+    source: HistorySource & { summary: HistorySummary },
+    deadline: number,
+  ) {
+    const { native, workspace, summary, proof } = source;
+    const reader = this.#history.get(native.agent);
+    return this.#antigravity.defaultSearchReplay(
+      proof,
+      native.native_ref,
+      workspace,
+      deadline,
+      () => {
+        this.#verifyHistoryScope(source);
+        reader?.assertCatalogReadable?.(summary.id, summary);
+        if (reader?.resolveHostDocument?.(summary.id, workspace))
+          throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
+      },
+    );
+  }
+
+  async documentFromSource(
+    source: HistorySource & { summary: HistorySummary },
+    options?: DocumentOptions,
+    existingSharedOwnerOnly?: true,
+  ): Promise<SessionDocument> {
+    const { native, workspace, summary } = source;
+    this.#verifyHistoryScope(source);
     const reader = this.#history.get(native.agent);
     if (reader?.document) return reader.document({ ...source, options, existingSharedOwnerOnly });
     if (native.agent === "opencode")

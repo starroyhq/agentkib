@@ -64,6 +64,7 @@ import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { projectSettings } from "../electron/main/web/session-projection";
 
 type Frame = { id: bigint; method: string; params: { cwd: string; sessionId: string } };
+type SettingFrame = Frame["params"] & { configId: string; value: string };
 const workspaceId = "work";
 const deviceId = "desktop-local";
 
@@ -296,10 +297,7 @@ function fixture(
                   });
                   break;
                 case "session/set_config_option": {
-                  const { configId, value } = params as typeof params & {
-                    configId: string;
-                    value: string;
-                  };
+                  const { configId, value } = params as SettingFrame;
                   const available = optionsFor(params.sessionId).find(
                     (option) => option.id === configId,
                   )?.options;
@@ -2469,3 +2467,234 @@ it.each([
     await f.finishTurn(sessionId);
   },
 );
+
+it.each(
+  [false, true].flatMap((cold) =>
+    (["settings", "send"] as const).flatMap((operation) =>
+      (
+        [
+          "resume",
+          "resume-unverified",
+          "first setting",
+          "acknowledged close changes file",
+          "later version change",
+        ] as const
+      ).map((change) => ({ cold, operation, change })),
+    ),
+  ),
+)(
+  "revalidates retained history before $operation after $change (cold=$cold)",
+  async ({ cold, operation, change }) => {
+    const f = fixture(false, true);
+    const { sessionId } = await f.create();
+    const nativeId = f.nativeId(sessionId);
+    await f.finishTurn(sessionId);
+    if (cold) expect(f.confirmExit()).toBe(true);
+    const read = () => f.readers.events({ sessionId, limit: 10 });
+    const writable = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+    const load = f.holdNextLoad();
+    const interrupted = expect(read()).rejects.toThrow("session-open-elsewhere");
+    const releaseLoad = await load;
+    writable.mockResolvedValue("session-open-elsewhere");
+    releaseLoad();
+    await interrupted;
+    const start = f.writes.length;
+    await expect(read()).rejects.toThrow("session-open-elsewhere");
+    expect(f.writes.slice(start)).toEqual([]);
+    writable.mockRestore();
+
+    const frames = () => f.writes.slice(start).map(({ method }) => method);
+    const changedAfterClose = change === "later version change";
+    const changedInClose = change === "acknowledged close changes file";
+    const sourceChanged = changedAfterClose || changedInClose;
+    const refusal =
+      change === "resume-unverified" ? "session-unavailable" : "session-open-elsewhere";
+    let changed = false;
+    let refuse = !sourceChanged;
+    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+    if (changedInClose)
+      f.changeOnClose((id) => {
+        if (changed) return;
+        expect(id).toBe(nativeId);
+        f.appendTrajectory(nativeId);
+        changed = true;
+      });
+    vi.spyOn(Commands.prototype, "run").mockImplementation(async (command) => {
+      expect(command).toBe("/bin/ps");
+      if (changedAfterClose && !changed && frames().includes("session/close")) {
+        f.appendTrajectory(nativeId);
+        changed = true;
+      }
+      const deny =
+        refuse &&
+        frames().includes(
+          change === "first setting" ? "session/set_config_option" : "session/resume",
+        );
+      return {
+        success: true,
+        truncated: deny && change === "resume-unverified",
+        bytes: Buffer.from(
+          deny && change !== "resume-unverified"
+            ? "1 0 /system/init\n908821 1 /usr/local/bin/agy"
+            : "1 0 /system/init",
+        ),
+      };
+    });
+    const perform = async () => {
+      if (operation === "settings") return f.settings(sessionId);
+      const live = await f.live(sessionId);
+      return f.web.managedControl({
+        operation: "send",
+        sessionId,
+        requestId: randomUUID(),
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        deviceId,
+        text: "Independent input after recovering the retained attachment",
+      });
+    };
+    const result = await perform();
+    if (changedInClose) {
+      expect(result).toMatchObject(
+        operation === "settings" ? { available: true } : { accepted: true },
+      );
+      const allowed = [
+        "session/close",
+        "session/resume",
+        "session/set_config_option",
+        "session/set_config_option",
+      ];
+      expect(frames()).toEqual(operation === "settings" ? allowed : [...allowed, "session/prompt"]);
+      if (operation === "send") await f.finishTurn(sessionId);
+    } else {
+      expect(result).toMatchObject(
+        operation === "settings"
+          ? { available: false, reason: refusal }
+          : {
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              reason: refusal,
+            },
+      );
+      expect(frames()).toEqual(
+        changedAfterClose
+          ? ["session/close"]
+          : change === "first setting"
+            ? ["session/close", "session/resume", "session/set_config_option"]
+            : ["session/close", "session/resume"],
+      );
+      if (!changedAfterClose) {
+        const refused = f.writes.length;
+        const second = await perform();
+        expect(second).toMatchObject(
+          operation === "settings" ? { available: false } : { accepted: false },
+        );
+        expect(f.writes.slice(refused)).toEqual([]);
+        refuse = false;
+        const recovered = await perform();
+        expect(recovered).toMatchObject(
+          operation === "settings" ? { available: true } : { accepted: true },
+        );
+        expect(f.writes.slice(refused).map(({ method }) => method)).toEqual(
+          operation === "settings"
+            ? [
+                "session/close",
+                "session/resume",
+                "session/set_config_option",
+                "session/set_config_option",
+              ]
+            : [
+                "session/close",
+                "session/resume",
+                "session/set_config_option",
+                "session/set_config_option",
+                "session/prompt",
+              ],
+        );
+        if (operation === "send") await f.finishTurn(sessionId);
+      }
+    }
+    expect(f.binding(sessionId).status).toBe("active");
+    expect(f.writes.slice(start).every(({ params }) => params.sessionId === nativeId)).toBe(true);
+  },
+);
+
+it("quarantines a recovered session if an explicit settings change loses authority mid-batch", async () => {
+  const f = fixture(false, true);
+  const { sessionId } = await f.create();
+  const nativeId = f.nativeId(sessionId);
+  await f.finishTurn(sessionId);
+  const read = () => f.readers.events({ sessionId, limit: 10 });
+  const writer = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+  const load = f.holdNextLoad();
+  const interrupted = expect(read()).rejects.toThrow("session-open-elsewhere");
+  const release = await load;
+  writer.mockResolvedValue("session-open-elsewhere");
+  release();
+  await interrupted;
+  const start = f.writes.length;
+  writer.mockRestore();
+  let denyAfterFirstWrite = true;
+  vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+  vi.spyOn(Commands.prototype, "run").mockImplementation(async (command) => {
+    expect(command).toBe("/bin/ps");
+    const deny =
+      denyAfterFirstWrite &&
+      f.writes
+        .slice(start)
+        .some(
+          ({ method, params }) =>
+            method === "session/set_config_option" && (params as SettingFrame).value === "second",
+        );
+    return {
+      success: true,
+      truncated: false,
+      bytes: Buffer.from(
+        deny ? "1 0 /system/init\n908821 1 /usr/local/bin/agy" : "1 0 /system/init",
+      ),
+    };
+  });
+  const control = async (operation: "settings" | "send") => {
+    const live = await f.live(sessionId);
+    return f.web.managedControl({
+      operation,
+      sessionId,
+      requestId: randomUUID(),
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      deviceId,
+      ...(operation === "settings" ? { model: "second", effort: "high" } : { text: "Fresh input" }),
+    });
+  };
+  await expect(control("settings")).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "unknown",
+    reason: "session-open-elsewhere",
+  });
+  expect(
+    f.writes.slice(start).map(({ method, params }) => [method, (params as SettingFrame).value]),
+  ).toEqual([
+    ["session/close", undefined],
+    ["session/resume", undefined],
+    ["session/set_config_option", "synthetic"],
+    ["session/set_config_option", "default"],
+    ["session/set_config_option", "second"],
+  ]);
+  const refused = f.writes.length;
+  await expect(control("send")).resolves.toMatchObject({ accepted: false });
+  expect(f.writes.slice(refused)).toEqual([]);
+  denyAfterFirstWrite = false;
+  const recovered = await control("send");
+  expect(recovered, JSON.stringify(recovered)).toMatchObject({ accepted: true });
+  expect(f.writes.slice(refused).map(({ method }) => method)).toEqual([
+    "session/close",
+    "session/resume",
+    "session/set_config_option",
+    "session/set_config_option",
+    "session/prompt",
+  ]);
+  expect(f.writes.slice(start).every(({ params }) => params.sessionId === nativeId)).toBe(true);
+  await f.finishTurn(sessionId);
+});

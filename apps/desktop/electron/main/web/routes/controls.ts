@@ -1,5 +1,6 @@
 import { isSerialQueueMode } from "@agentkib/backend/session-control-validation";
 import {
+  approvalRequiresFullCard,
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   parseRemoteErrorCode,
@@ -522,6 +523,8 @@ export async function handleControlPost(
               item.supported === true,
           )
         : undefined;
+    if (!receiptedReplay && pushAction && approvalRequiresFullCard(approval))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.interactionDecisionUnavailable);
     if (!receiptedReplay && interactionDecisionId) {
       const device = svc.grant(hash, permission);
       const descriptions = await pendingInteractionDescriptions(

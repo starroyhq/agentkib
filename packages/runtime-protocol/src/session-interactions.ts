@@ -1,5 +1,19 @@
 import { REMOTE_FEATURE_VERSIONS, type SessionQuestionOption } from "./generated/remote-contract";
 
+/** A known rule was withdrawn. The remaining decisions require the complete approval card. */
+export function approvalRequiresFullCard(approval: unknown): boolean {
+  if (!approval || typeof approval !== "object") return false;
+  const { method, supported, unsupportedMetadata } = approval as Record<string, unknown>;
+  return (
+    method === "item/commandExecution/requestApproval" &&
+    supported === true &&
+    Array.isArray(unsupportedMetadata) &&
+    unsupportedMetadata.some(
+      (entry) => entry?.field === "proposedExecpolicyAmendment" && entry.type === "array",
+    )
+  );
+}
+
 export type SessionInteractionRiskReason =
   | "deletion"
   | "network"

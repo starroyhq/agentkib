@@ -67,6 +67,7 @@ export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from 
 export { hasOnlyCatalogScanProgress, type IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";
 export {
+  approvalRequiresFullCard,
   antigravityPermissionRequiresFullAccess,
   claudeModelDisplayName,
   requestClaudeUpdateSummaries,

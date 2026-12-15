@@ -20,6 +20,11 @@ import type {
   PanelProps,
   SeparatorProps,
 } from "react-resizable-panels";
+import {
+  ActivityDockContext,
+  SessionActivitySurface,
+  useConversationColumn,
+} from "./session-activity-dock";
 import { useSessionPlatform } from "./session-platform";
 import { TranscriptFileLinks, type TranscriptLinkActivation } from "./transcript-file-links";
 import {
@@ -96,6 +101,7 @@ export function ArtifactWorkspace({
   const { ResizablePanelGroup, ResizablePanel } = useSessionPlatform().components;
   // Only a change to the column should slide, never a change to its contents.
   const dockOpen = useRef(false);
+  const conversation = useConversationColumn();
   const stage = useRef<HTMLDivElement>(null);
   const group = useRef<HTMLDivElement>(null);
   const groupApi = useRef<GroupImperativeHandle>(null);
@@ -154,12 +160,18 @@ export function ArtifactWorkspace({
         >
           <ResizablePanel
             id="conversation"
+            elementRef={conversation}
             minSize={conversationMinWidth}
-            className="flex min-h-0 min-w-0 flex-col overflow-hidden!"
+            className="relative flex min-h-0 min-w-0 overflow-hidden!"
           >
-            <TranscriptFileLinks value={{ ...onOpenFile, openWeb: onOpenWeb, canPreviewWeb }}>
-              {children}
-            </TranscriptFileLinks>
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              <TranscriptFileLinks value={{ ...onOpenFile, openWeb: onOpenWeb, canPreviewWeb }}>
+                {children}
+              </TranscriptFileLinks>
+            </div>
+            <SessionActivitySurface
+              previewInset={previewPlacement === "pinned" ? previewWidth + 40 : undefined}
+            />
           </ResizablePanel>
           {browser}
         </ResizablePanelGroup>
@@ -200,6 +212,11 @@ export function ArtifactPanel({
   );
   const layout = placement ?? (wide ? "dock" : "sheet");
   const docked = layout !== "overlay" && layout !== "sheet";
+  const closeActivityFloat = useContext(ActivityDockContext)?.closeFloating;
+  useLayoutEffect(() => {
+    // Switching files to a modal frees width before its portal can take focus.
+    if (open && !docked) closeActivityFloat?.();
+  }, [closeActivityFloat, docked, open]);
   const view = alternate ? "alternate" : "files";
   const dock = layout === "dock" ? width : undefined;
   const samePresentation = present?.view === view && present.layout === layout;

@@ -97,6 +97,7 @@ const builtins: Record<ArtifactPreviewKind, ComponentType<ArtifactViewerProps>> 
       <iframe
         title={entry?.name ?? "HTML"}
         src={ticket.url}
+        data-artifact-html-preview=""
         sandbox="allow-scripts"
         referrerPolicy="no-referrer"
         className="h-[55dvh] w-full rounded border"

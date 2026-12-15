@@ -1,4 +1,5 @@
-import { useLayoutEffect, useRef, type RefObject } from "react";
+import { useContext, useLayoutEffect, useRef, type RefObject } from "react";
+import { ActivityDockContext } from "./session-activity-dock";
 import type { PanelImperativeHandle } from "react-resizable-panels";
 
 export const conversationMinWidth = 420;
@@ -239,6 +240,7 @@ export function useArtifactDockMotion(
   wasOpen: RefObject<boolean> | undefined,
   release: () => void,
 ) {
+  const reserve = useContext(ActivityDockContext)?.reserve;
   const panelApi = useRef<PanelImperativeHandle>(null);
   const panel = useRef<HTMLDivElement>(null);
   const moving = useRef<Animation | null>(null);
@@ -280,13 +282,19 @@ export function useArtifactDockMotion(
     });
     moving.current = animation;
     const group = node.parentElement;
+    const reserveWidth = () => {
+      const available = dockAvailableWidth(node);
+      if (open && available > 0) reserve?.(available, size, animation);
+    };
+    reserveWidth();
     const syncEntrance = () => {
       if (moving.current !== animation) return;
       const next = openingWidth(node, width.current);
-      if (Math.abs(next - size) < 0.02) return;
+      if (Math.abs(next - size) < 0.02) return reserveWidth();
       // A new allocation can constrain the same column while it is moving.
       // Continue on the same timeline, clipping the shell to that allocation.
       size = next;
+      reserveWidth();
       (animation.effect as KeyframeEffect | null)?.setKeyframes(frames());
     };
     const stageResize =
@@ -347,7 +355,7 @@ export function useArtifactDockMotion(
       animation.onfinish = null;
       animation.cancel();
     };
-  }, [open, width, wasOpen, release]);
+  }, [open, width, wasOpen, release, reserve]);
 
   useLayoutEffect(() => {
     const node = panel.current;

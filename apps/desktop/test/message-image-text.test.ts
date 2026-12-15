@@ -167,11 +167,14 @@ describe("Devin / ACP user message attachment annotations", () => {
       "帮我看下这个报错",
     );
 
-    // Single notation present (only [Image 1: ...] or only User attached file)
+    // Single notation present:
+    // - [Image 1: .../attachments/<uuid>] matches the single image
+    // - standalone User attached file strips only with explicit matching image name
+    const namedImage = [{ id: "sent-1", name: "image.png", mimeType: "image/png" }];
     expect(displayUserMessageText(`${img1}\n请分析这张截图`, devinImage)).toBe("请分析这张截图");
-    expect(displayUserMessageText(`请分析这张截图\n\n${file1}`, devinImage)).toBe("请分析这张截图");
+    expect(displayUserMessageText(`请分析这张截图\n\n${file1}`, namedImage)).toBe("请分析这张截图");
     expect(displayUserMessageText(img1, devinImage)).toBe("");
-    expect(displayUserMessageText(file1, devinImage)).toBe("");
+    expect(displayUserMessageText(file1, namedImage)).toBe("");
 
     // Multi-image: same-line, multi-line grouped, and interleaved layouts
     expect(
@@ -184,17 +187,74 @@ describe("Devin / ACP user message attachment annotations", () => {
       displayUserMessageText(`${img1}\n${file1}\n${img2}\n${file2}\n\n对比两张图`, twoDevinImages),
     ).toBe("对比两张图");
 
-    // $HOME, Windows paths, escaped Markdown brackets, and preserved body indentation/spaces
+    // $HOME, Windows paths, terminal attachment copy paths, escaped brackets, and preserved body indentation
     const winImg = "[Image 1: C:\\Users\\dev\\attachments\\550e8400-e293-41d4-a716-446655440000]";
     const escapedFile =
       "User attached file [截屏 \\[1\\].png](file:///C:/Users/dev/attachments/550e8400-e293-41d4-a716-446655440000)";
     expect(
       displayUserMessageText(`${winImg}\n\n    keepIndent();  \n\n${escapedFile}`, devinImage),
     ).toBe("    keepIndent();  ");
-    const homeImg = "[Image 1: $HOME/Library/Application Support/AgentKib/attachments/abc]";
+    const homeImg =
+      "[Image 1: $HOME/Library/Application Support/AgentKib/attachments/550e8400-e293-41d4-a716-446655440003]";
     const homeFile =
-      "User attached file [screen.png](file://$HOME/Library/Application%20Support/AgentKib/attachments/abc)";
+      "User attached file [screen.png](file://$HOME/Library/Application%20Support/AgentKib/attachments/550e8400-e293-41d4-a716-446655440003)";
     expect(displayUserMessageText(`${homeImg}\n${homeFile}\n\nCheck`, devinImage)).toBe("Check");
+    const terminalCopyImg =
+      "[Image 1: /workspace/.agentkib-attachment-550e8400-e293-41d4-a716-446655440004/550e8400-e293-41d4-a716-446655440004.png]";
+    const terminalCopyFile =
+      "User attached file [shot.png](file:///workspace/.agentkib-attachment-550e8400-e293-41d4-a716-446655440004/550e8400-e293-41d4-a716-446655440004.png)";
+    expect(
+      displayUserMessageText(`${terminalCopyImg}\n${terminalCopyFile}\n\n看图`, devinImage),
+    ).toBe("看图");
+  });
+
+  it("preserves user-typed example paths and unrelated file links (F1 & F2)", () => {
+    const namedCapture = [{ id: "sent-capture", name: "capture.png", mimeType: "image/png" }];
+    const pdfFile =
+      "User attached file [spec.pdf](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440099)";
+    const secondBigPngFile =
+      "User attached file [second-big.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440088)";
+
+    for (const [text, list] of [
+      // F1: user-authored absolute paths (not generated attachment store paths) must never be stripped
+      ["[Image 1: /tmp/test.png]", devinImage],
+      ["[Image 1: /tmp/guide.txt]", namedCapture],
+      ["[Image 1: /workspace/manual.py]\n请解释首行的语法", devinImage],
+      ["请解释末行语法\n[Image 1: /tmp/test.png]", devinImage],
+      ["User attached file [capture.png](file:///tmp/other.png)", namedCapture],
+      ["请看这段\n\nUser attached file [capture.png](file:///tmp/other.png)", namedCapture],
+      ["[Image 1: /Users/dev/attachments/not-a-uuid.png]\n说明", devinImage],
+      // F2: small inline unnamed image + PDF (or second >600KiB image without index) must keep the file line
+      [`请看图和文档\n${pdfFile}`, devinImage],
+      [pdfFile, devinImage],
+      [`看两张图\n${secondBigPngFile}`, devinImage],
+      [file1, devinImage],
+    ] as const) {
+      expect(displayUserMessageText(text, list)).toBe(text);
+    }
+
+    // F2: 1 large image + 1 PDF: strip the matching image pair ([Image 1] + same-UUID file1), keep spec.pdf
+    expect(
+      displayUserMessageText(`${img1}\n\n请看图和文档\n\n${file1}\n${pdfFile}`, devinImage),
+    ).toBe(`请看图和文档\n\n${pdfFile}`);
+    // F2: [Image 1: <uuid-1>] + unrelated PDF <uuid-99>: strip [Image 1], preserve PDF line
+    expect(displayUserMessageText(`${img1}\n\n看图\n\n${pdfFile}`, devinImage)).toBe(
+      `看图\n\n${pdfFile}`,
+    );
+  });
+
+  it("preserves standalone carriage returns in body prose and fenced logs (F3)", () => {
+    expect(displayUserMessageText(`${img1}\n\nProgress-1%\rProgress-2%`, devinImage)).toBe(
+      "Progress-1%\rProgress-2%",
+    );
+    expect(displayUserMessageText(`${img1}\nA1\rA2\n${file1}`, devinImage)).toBe("A1\rA2");
+    const fencedLog = "```\nProgress-1%\rProgress-2%\n```";
+    expect(displayUserMessageText(`${img1}\n\n${fencedLog}\n\n${file1}`, devinImage)).toBe(
+      fencedLog,
+    );
+    // Standalone carriage return gluing prose to a marker must not split/strip the line
+    const glued = `Progress-1%\r${img1}`;
+    expect(displayUserMessageText(glued, devinImage)).toBe(glued);
   });
 
   it("never strips ACP notations inside fenced code blocks", () => {
@@ -246,12 +306,5 @@ describe("Devin / ACP user message attachment annotations", () => {
     ] as const) {
       expect(displayUserMessageText(text, list)).toBe(text);
     }
-
-    // Mixed 1 image + 1 non-image file: strip only the matching [Image 1: ...], keep both file links
-    const pdfFile =
-      "User attached file [spec.pdf](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440099)";
-    expect(
-      displayUserMessageText(`${img1}\n\n请看图和文档\n\n${file1}\n${pdfFile}`, devinImage),
-    ).toBe(`请看图和文档\n\n${file1}\n${pdfFile}`);
   });
 });

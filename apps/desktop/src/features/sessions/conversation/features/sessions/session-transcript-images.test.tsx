@@ -278,3 +278,111 @@ it("strips ACP [Image N: path] annotations when image thumbnails come from struc
   expect(row).not.toHaveTextContent("[Image 1:");
   expect(row).not.toHaveTextContent("/Users/dev");
 });
+
+it("keeps local pending preview text verbatim and preserves user-authored example paths, unindexed PDF hints, and CR progress logs", () => {
+  const imageLoader = vi.fn().mockResolvedValue({ mimeType: "image/png", base64: "iVBORw0KGgo=" });
+  const indexedEntries: Array<{ title: string }> = [];
+  const captureFile = new File([new Uint8Array([137, 80, 78, 71])], "capture.png", {
+    type: "image/png",
+  });
+  const historyEvents: ConversationEvent[] = [
+    {
+      id: "user-example-path",
+      kind: "user-message",
+      attachment_count: 1,
+      truncated: false,
+      images: [{ id: "devin-image-1-0", mimeType: "image/png" }],
+      content: "[Image 1: /workspace/manual.py]\n请解释首行的语法",
+    },
+    {
+      id: "reply-1",
+      kind: "agent-message",
+      attachment_count: 0,
+      truncated: false,
+      content: "好的",
+    },
+    {
+      id: "small-png-plus-pdf",
+      kind: "user-message",
+      attachment_count: 1,
+      truncated: false,
+      images: [{ id: "devin-image-2-0", mimeType: "image/png" }],
+      content:
+        "看图和文档\nUser attached file [spec.pdf](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440099)",
+    },
+    {
+      id: "reply-2",
+      kind: "agent-message",
+      attachment_count: 0,
+      truncated: false,
+      content: "收到",
+    },
+    {
+      id: "cr-progress-log",
+      kind: "user-message",
+      attachment_count: 1,
+      truncated: false,
+      images: [{ id: "devin-image-3-0", mimeType: "image/png" }],
+      content:
+        "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000]\n\nProgress-1%\rProgress-2%",
+    },
+    {
+      id: "reply-3",
+      kind: "agent-message",
+      attachment_count: 0,
+      truncated: false,
+      content: "已看",
+    },
+  ];
+
+  const view = render(
+    <SessionTranscript
+      {...props}
+      events={historyEvents}
+      pendingMessagePreviews={[
+        {
+          requestId: "pending-1",
+          presentationId: "pending-preview-1",
+          afterEventId: "reply-3",
+          text: "[Image 1: /tmp/guide.txt]",
+          attachmentFiles: [captureFile],
+        },
+      ]}
+      imageLoader={imageLoader}
+      onIndexEntries={(entries) => {
+        indexedEntries.length = 0;
+        indexedEntries.push(...entries);
+      }}
+    />,
+  );
+
+  // F1: Local pending preview must preserve user-typed text verbatim in bubble & index
+  const pendingRow = view.container.querySelector('[data-event-id="pending-preview-1"]')!;
+  expect(pendingRow.querySelector('[data-user-message-bubble="true"]')).toHaveTextContent(
+    "[Image 1: /tmp/guide.txt]",
+  );
+  expect(indexedEntries[3]?.title).toContain("[Image 1: /tmp/guide.txt]");
+
+  // F1: History user message with non-generated path must preserve full text in bubble & index
+  const exampleRow = view.container.querySelector('[data-event-id="user-example-path"]')!;
+  expect(exampleRow.querySelector('[data-user-message-bubble="true"]')).toHaveTextContent(
+    "[Image 1: /workspace/manual.py]",
+  );
+  expect(indexedEntries[0]?.title).toContain("[Image 1: /workspace/manual.py]");
+
+  // F2: Small inline PNG + unindexed spec.pdf must keep spec.pdf visible in bubble & index
+  const mixedPdfRow = view.container.querySelector('[data-event-id="small-png-plus-pdf"]')!;
+  expect(mixedPdfRow.querySelector('[data-user-message-bubble="true"]')).toHaveTextContent(
+    "spec.pdf",
+  );
+  expect(indexedEntries[1]?.title).toContain("spec.pdf");
+
+  // F3: Standalone CR log keeps both segments before and after \r in bubble & index
+  const crRow = view.container.querySelector('[data-event-id="cr-progress-log"]')!;
+  const crBubble = crRow.querySelector('[data-user-message-bubble="true"]')!;
+  expect(crBubble).toHaveTextContent("Progress-1%");
+  expect(crBubble).toHaveTextContent("Progress-2%");
+  expect(crRow).not.toHaveTextContent("[Image 1:");
+  expect(indexedEntries[2]?.title).toContain("Progress-1%");
+  expect(indexedEntries[2]?.title).toContain("Progress-2%");
+});

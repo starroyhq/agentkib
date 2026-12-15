@@ -43,7 +43,11 @@ function previewText(text: string) {
 function userHeading(events: IndexMessage["events"]) {
   for (const event of events) {
     if (event.kind !== "user-message") continue;
-    const text = previewText(displayUserMessageText(event.content ?? "", userMessageImages(event)));
+    const text = previewText(
+      event.ephemeral
+        ? (event.content ?? "")
+        : displayUserMessageText(event.content ?? "", userMessageImages(event)),
+    );
     if (text) return text;
   }
   return (

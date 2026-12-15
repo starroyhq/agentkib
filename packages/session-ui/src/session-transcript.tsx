@@ -127,7 +127,11 @@ function projectMessages(events: ConversationEvent[], incomplete: boolean): Tran
       isHiddenWrapperTool(event) ||
       (event.kind === "user-message" &&
         !isWorkerReportEvent(event) &&
-        !displayUserMessageText(event.content ?? "", userMessageImages(event)).trim() &&
+        !(
+          event.ephemeral
+            ? (event.content ?? "")
+            : displayUserMessageText(event.content ?? "", userMessageImages(event))
+        ).trim() &&
         !event.attachment_count &&
         !event.images?.length &&
         !event.attachments?.length &&
@@ -274,9 +278,12 @@ function projectTranscript(
 
 function messageBody(event: ConversationEvent): string {
   if (event.questionnaire) return "";
-  return event.kind === "user-message"
-    ? displayUserMessageText(event.content ?? "", userMessageImages(event))
-    : (event.content ?? "");
+  if (event.kind === "user-message") {
+    return event.ephemeral
+      ? (event.content ?? "")
+      : displayUserMessageText(event.content ?? "", userMessageImages(event));
+  }
+  return event.content ?? "";
 }
 
 function EventRow({

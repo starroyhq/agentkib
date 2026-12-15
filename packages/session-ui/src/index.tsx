@@ -1,4 +1,5 @@
 import "./disabled-action.css";
+import "./motion-tokens.css";
 
 export {
   useVisibleReadState,
@@ -626,6 +627,16 @@ export {
 export { SessionInteractionDock } from "./session-interaction-dock";
 export { catalogCopy, catalogCopyForSurface } from "./catalog-copy";
 export { ProjectSessionOverflow, useDirectoryFocusedSession } from "./project-session-overflow";
+export { FoldRegion, type FoldRegionProps } from "./fold-region";
+export {
+  DEFAULT_FOLD_DURATION_MS,
+  DEFAULT_FOLD_EASING,
+  MOTION_EASE_STANDARD_TOKEN,
+  MOTION_NORMAL_TOKEN,
+  readMotionDurationMs,
+  readMotionEasing,
+  usePrefersReducedMotion,
+} from "./motion-tokens";
 export { animateSidebarFold } from "./sidebar-fold-motion";
 export { worktreeCopy, worktreeLabel, worktreeChip } from "./worktree-copy";
 export { OrchestrationIcon, orchestrationText, toggleLeadWorkersLabel } from "./orchestration-note";

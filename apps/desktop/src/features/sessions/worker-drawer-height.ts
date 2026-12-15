@@ -149,11 +149,38 @@ export function resolveWorkerDrawerHeight(
 }
 
 /**
+ * Resolve the displayed height during an active pointer drag under the current layout bounds.
+ * Both render preview and release commit call this helper so they always share one baseline:
+ * downward drags follow the pointer target (`startHeight + deltaY`), while upward or zero-net
+ * drags never display shorter than the current resting baseline under relaxed bounds, preventing
+ * a release-time jump when the upper bound grows mid-drag.
+ */
+export function resolveWorkerDrawerDragHeight({
+  startHeight,
+  deltaY,
+  baselineAtCurrentBounds,
+  bounds,
+}: {
+  startHeight: number;
+  deltaY: number;
+  baselineAtCurrentBounds: number;
+  bounds: WorkerDrawerLayoutBounds;
+}): number {
+  const pointerRequested = Math.max(WORKER_DRAWER_MIN_HEIGHT, Math.round(startHeight + deltaY));
+  const roundedDeltaY = Math.round(deltaY);
+  const effectiveRequested =
+    roundedDeltaY >= 0 ? Math.max(pointerRequested, baselineAtCurrentBounds) : pointerRequested;
+  return clampWorkerDrawerHeight(effectiveRequested, bounds);
+}
+
+/**
  * Decide whether a pointer drag or keyboard step should persist a new height preference.
  * Both `startDisplayHeight` and `nextDisplayHeight` must be evaluated under the same current
- * layout bounds at commit time, so mid-drag layout changes (such as a growing directory header
- * or a shrinking window) are never mistaken for the user dragging downward. In addition, an
- * upward resize intent never lowers an already taller saved preference.
+ * layout bounds at commit time (`resolveWorkerDrawerHeight(savedHeight, releaseBounds)` for
+ * normal drags, or the clamped takeover height for mid-animation drags), so mid-drag layout
+ * changes (growing or shrinking headers, window resizes) are never mistaken for user intent.
+ * A zero net displacement (`direction === "none"`) never commits, and an upward resize
+ * intent never lowers an already taller saved preference.
  */
 export function resolveWorkerDrawerResizeCommit({
   startDisplayHeight,
@@ -164,8 +191,9 @@ export function resolveWorkerDrawerResizeCommit({
   startDisplayHeight: number;
   nextDisplayHeight: number;
   savedHeight: number | undefined;
-  direction?: "up" | "down";
+  direction?: "up" | "down" | "none";
 }): number | undefined {
+  if (direction === "none") return undefined;
   if (nextDisplayHeight === startDisplayHeight) return undefined;
   if (savedHeight !== undefined && nextDisplayHeight === savedHeight) return undefined;
   if (direction === "up" && nextDisplayHeight < startDisplayHeight) return undefined;

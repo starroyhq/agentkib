@@ -1,3 +1,4 @@
+import { canonicalize, lexicalPathIdentity } from "../../paths";
 import type {
   SessionHistoryContext,
   SessionHistoryProvider,
@@ -18,7 +19,14 @@ export function createAntigravityHistoryReader(
   return {
     resolve: (id, workspace) => {
       const bound = source(id);
-      return bound && { native: bound.native, workspace };
+      if (!bound) return;
+      const { binding } = bound;
+      if (
+        lexicalPathIdentity(canonicalize(workspace)) !==
+        lexicalPathIdentity(binding.workspaceRoot ?? binding.verifiedCwd)
+      )
+        throw new Error("session-unavailable");
+      return { native: bound.native, workspace };
     },
     reconcileCatalog: bindings?.reconcile.bind(bindings),
     assertCatalogReadable:

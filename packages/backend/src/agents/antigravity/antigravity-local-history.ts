@@ -35,6 +35,10 @@ export class AntigravityLocalHistory {
     this.#local = new AntigravityLocalStore(env);
   }
 
+  async cliRecords() {
+    return this.#local.listDefaultCli();
+  }
+
   async records(workspace: string, id?: string) {
     const listing = this.#local.list(workspace, id);
     return { ...listing, issues: listing.issues ?? [] };

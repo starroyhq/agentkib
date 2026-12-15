@@ -341,11 +341,15 @@ export class AntigravityLocalStore {
     return slot;
   }
 
-  proveSharedWorkspace(id: string, workspace: string): AntigravityTrajectoryVersion {
+  proveSharedWorkspace(
+    id: string,
+    workspace: string,
+    access: "read" | "write" = "write",
+  ): AntigravityTrajectoryVersion {
     if (!this.storage || !UUID.test(id)) throw new Error("session-unavailable");
     const version = this.trajectoryVersion(id);
-    if (!version.cliDatabaseIdentity || version.appIde)
-      throw new Error(version.appIde ? "session-read-only" : "session-unavailable");
+    if (!version.cliDatabaseIdentity || (access === "write" && version.appIde))
+      throw new Error(version.cliDatabaseIdentity ? "session-read-only" : "session-unavailable");
     const root = this.#cliRoot();
     const source = root && openDatabase(root);
     if (!source) throw new Error("session-unavailable");
@@ -392,6 +396,62 @@ export class AntigravityLocalStore {
       appIde: app || ide ? JSON.stringify([app?.version ?? null, ide?.version ?? null]) : null,
     };
   }
+  /** Workspaces are filtered by the caller after taking one read-only default CLI snapshot. */
+  listDefaultCli() {
+    const records: Array<Omit<AntigravityLocalRecord, "surface" | "evidenceSurface">> = [];
+    const issues: SessionListingIssue[] = [];
+    try {
+      const root = safeRoot(this.#home(), "cli");
+      if (!root) return { records, issues };
+      const source = openDatabase(root);
+      if (!source) throw new Error("Antigravity CLI summary unavailable");
+      try {
+        const rows = source.db
+          .prepare(
+            `SELECT conversation_id,substr(title,1,512) AS title,
+          substr(workspace_uris,1,${MAX_METADATA + 1}) AS workspace_uris,
+          last_modified_time,substr(raw_summary,1,${MAX_METADATA + 1}) AS raw_summary
+          FROM conversation_summaries LIMIT ${MAX_RECORDS + 1}`,
+          )
+          .iterate();
+        let bytes = 0;
+        let seen = 0;
+        for (const row of rows) {
+          bytes += storageBytes(row.workspace_uris) + storageBytes(row.raw_summary);
+          if (++seen > MAX_RECORDS || bytes > MAX_TOTAL) {
+            issues.push({ scope: "source", code: REMOTE_ERROR_CODES.antigravityLocalLimit });
+            break;
+          }
+          try {
+            const { id, workspaces, ...metadata } = databaseMetadata(row);
+            if (!safeFile(root, `conversations/${id}.db`, 512 * 1024 * 1024)) continue;
+            for (const workspace of new Set(workspaces)) {
+              if (records.length === MAX_RECORDS) break;
+              records.push({ ...metadata, id, workspace, availability: "metadata-only" });
+            }
+            if (records.length === MAX_RECORDS) {
+              issues.push({ scope: "source", code: REMOTE_ERROR_CODES.antigravityLocalLimit });
+              break;
+            }
+          } catch {
+            issues.push({ scope: "source", code: REMOTE_ERROR_CODES.antigravityDatabaseRecord });
+          }
+        }
+        source.verify();
+      } finally {
+        source.db.close();
+      }
+    } catch {
+      return {
+        records: [],
+        issues: [
+          { scope: "source", code: REMOTE_ERROR_CODES.antigravityDatabaseSource },
+        ] as SessionListingIssue[],
+      };
+    }
+    return { records, issues };
+  }
+
   list(
     workspace?: string,
     onlyId?: string,

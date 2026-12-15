@@ -1,9 +1,11 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { performance } from "node:perf_hooks";
 import { parseAntigravityReplay } from "./antigravity-replay";
 import type { AntigravitySession } from "./antigravity-sessions";
 import type { ConversationEvent, ConversationEventPage } from "../../session-events";
 export interface AntigravityHistory {
   executable(): string;
+  strictSnapshot?: true;
   resolve(nativeRef: string, deadline: number, workspace?: string): Promise<AntigravitySession>;
   replay(
     nativeRef: string,
@@ -127,6 +129,8 @@ export class AntigravityPaging {
         return result;
       }
     }
+    if (this.history.strictSnapshot && position.type !== "latest")
+      throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
     const { session, updates } = await this.history.replay(
         nativeRef,
         deadline,
@@ -154,6 +158,7 @@ export class AntigravityPaging {
         length(event.tool_name) +
         length(event.tool_status);
     if (bytes > MAX_BYTES) {
+      if (this.history.strictSnapshot) throw new Error(REMOTE_ERROR_CODES.transcriptScanStateLimit);
       const result = page(parsed.events, parsed.warnings, end, limit, null);
       check();
       return result;

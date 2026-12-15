@@ -4,8 +4,10 @@ import { canonicalize, lexicalPathIdentity } from "../../paths";
 import { finishDocument } from "../../session-document-providers";
 import type { SessionHistoryContext } from "../../sessions/history-provider";
 import { managedBindingHostId } from "../../sessions/managed-bindings";
+import { createHash } from "node:crypto";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { AntigravityBindingCatalog } from "./binding-catalog";
-import { AntigravityPaging } from "./antigravity-paging";
+import { AntigravityPaging, type AntigravityHistory } from "./antigravity-paging";
 import { parseAntigravityReplay } from "./antigravity-replay";
 import { antigravitySharedProcess } from "./shared-process-host";
 
@@ -37,20 +39,9 @@ export function sharedAntigravityHistory(
       },
     };
   };
-  const replay = async (nativeId: string, _deadline: number, workspace?: string) => {
-    if (!workspace) throw new Error("session-unavailable");
-    const initial = source(nativeId, workspace);
-    const revision = launchRevision?.();
-    const verify = () => {
-      const { binding, version } = source(nativeId, workspace);
-      if (
-        launchRevision?.() !== revision ||
-        binding.createdAt !== initial.binding.createdAt ||
-        binding.slotId !== initial.binding.slotId ||
-        version.cliDatabaseIdentity !== initial.version.cliDatabaseIdentity
-      )
-        throw new Error("session-unavailable");
-    };
+  const replay = async (initial: ReturnType<typeof source>, verify: () => void) => {
+    const nativeId = initial.session.id;
+    verify();
     const executable = antigravity.controlExecutable();
     const owner = antigravitySharedProcess({
       authBase,
@@ -69,17 +60,41 @@ export function sharedAntigravityHistory(
     verify();
     return { session: initial.session, updates };
   };
-  const paging = new AntigravityPaging({
-    // Prevent a cursor from crossing into the user's default library.
-    executable: () => `shared:${dataDir}`,
-    resolve: async (id, _deadline, workspace) => source(id, workspace!).session,
-    replay,
-  });
+  const scoped = (id: string, workspace: string) => {
+    const initial = source(id, workspace);
+    const identity = (current: ReturnType<typeof source>) =>
+      createHash("sha256")
+        .update(
+          JSON.stringify([
+            current.binding,
+            current.version.cliDatabaseIdentity,
+            launchRevision?.(),
+          ]),
+        )
+        .digest("hex");
+    const key = identity(initial);
+    const verify = () => {
+      if (identity(source(id, workspace)) !== key)
+        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+    };
+    const history: AntigravityHistory = {
+      executable: () => `shared:${dataDir}:${key}`,
+      strictSnapshot: true,
+      resolve: async () => {
+        verify();
+        return initial.session;
+      },
+      replay: () => replay(initial, verify),
+    };
+    return history;
+  };
   return {
-    events: paging.readEvents.bind(paging),
+    async events(id: string, cursor: string | null, limit: number, workspace: string) {
+      return new AntigravityPaging(scoped(id, workspace)).readEvents(id, cursor, limit, workspace);
+    },
     async document(id: string, summary: Parameters<typeof finishDocument>[0], workspace: string) {
       const deadline = performance.now() + 15_000;
-      const { updates } = await replay(id, deadline, workspace);
+      const { updates } = await scoped(id, workspace).replay(id, deadline, workspace, false);
       const parsed = parseAntigravityReplay(updates, deadline);
       return finishDocument(
         { ...summary, title: parsed.title ?? summary.title },

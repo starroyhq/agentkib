@@ -4,7 +4,7 @@ import { isMainThread, Worker } from "node:worker_threads";
 import { BoundedTaskQueue, currentTask } from "../../task-executor";
 import { AntigravityLocalHistory } from "./antigravity-local-history";
 
-type Method = "records" | "readEvents" | "readDocument";
+type Method = "records" | "cliRecords" | "readEvents" | "readDocument";
 type HistoryResult<K extends Method> = Awaited<ReturnType<AntigravityLocalHistory[K]>>;
 export type AntigravityHistoryRequest = {
   [K in Method]: { method: K; args: Parameters<AntigravityLocalHistory[K]> };
@@ -49,9 +49,11 @@ export class AntigravityHistoryWorker {
     if (local)
       return (await (input.method === "records"
         ? local.records(...input.args)
-        : input.method === "readEvents"
-          ? local.readEvents(...input.args)
-          : local.readDocument(...input.args))) as HistoryResult<K>;
+        : input.method === "cliRecords"
+          ? local.cliRecords(...input.args)
+          : input.method === "readEvents"
+            ? local.readEvents(...input.args)
+            : local.readDocument(...input.args))) as HistoryResult<K>;
     return this.#queue.run<HistoryResult<K>>(async (task): Promise<HistoryResult<K>> => {
       clearTimeout(this.#idle);
       await this.#terminating;

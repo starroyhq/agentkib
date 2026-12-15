@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import {
   copyFileSync,
+  writeFileSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -15,6 +16,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { expect, it, vi, onTestFinished } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
@@ -107,6 +109,7 @@ function fixture(
   let respond!: (value: unknown) => void;
   let launches = 0;
   let slotDir = "";
+  let pageHistory = false;
   let holdLoad: ((release: () => void) => void) | undefined;
   const choices = [
     {
@@ -234,6 +237,17 @@ function fixture(
                   break;
                 }
                 case "session/load": {
+                  if (pageHistory)
+                    respond({
+                      method: "session/update",
+                      params: {
+                        sessionId: params.sessionId,
+                        update: {
+                          sessionUpdate: "user_message_chunk",
+                          content: { type: "text", text: "Stored shared question" },
+                        },
+                      },
+                    });
                   respond({
                     method: "session/update",
                     params: {
@@ -374,6 +388,14 @@ function fixture(
         },
       });
     },
+    paginateHistory() {
+      pageHistory = true;
+    },
+    addAppTrajectory(id: string) {
+      const root = path.join(home, ".gemini", "antigravity", "conversations");
+      mkdirSync(root, { recursive: true });
+      writeFileSync(path.join(root, id + ".pb"), "Synthetic App trajectory");
+    },
     replaceTrajectory(id: string) {
       const file = path.join(slotDir, "conversations", id + ".db");
       renameSync(file, file + ".previous");
@@ -489,6 +511,37 @@ function fixture(
     hasTrajectory: (id: string) => existsSync(path.join(slotDir, "conversations", id + ".db")),
   };
 }
+
+it("keeps shared history on its own source when the App has the same native ID", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const nativeId = f.nativeId(sessionId);
+  f.addAppTrajectory(nativeId);
+  await expect(f.readers.events({ sessionId, limit: 10 })).resolves.toMatchObject({
+    events: [{ content: "Stored shared reply" }],
+  });
+  const live = await f.live(sessionId);
+  const promptCount = () => f.writes.filter(({ method }) => method === "session/prompt").length;
+  const before = promptCount();
+  expect(
+    await f.web.managedControl({
+      operation: "send",
+      sessionId,
+      deviceId,
+      requestId: randomUUID(),
+      expectedRevision: live.revision,
+      runtimeBootId: live.runtimeBootId,
+      experimentalEnabled: true,
+      text: "Must not write into a conflicting route",
+    }),
+  ).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-read-only",
+  });
+  expect(promptCount()).toBe(before);
+});
 
 it("reports a busy first turn on expiry and replay without resending when capacity returns", async () => {
   const f = fixture();
@@ -840,6 +893,22 @@ it("reads the idle session through the shared transport while leaving the runnin
       .map(({ params }) => params.sessionId),
   ).toEqual([f.nativeId(b.sessionId), f.nativeId(b.sessionId)]);
   expect(f.launches()).toBe(1);
+});
+
+it("keeps a shared-history cursor on its original physical database", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  f.paginateHistory();
+  const first = await f.readers.events({ sessionId, limit: 1 });
+  expect(first.events).toMatchObject([{ content: "Stored shared reply" }]);
+  expect(first.next_cursor).not.toBeNull();
+
+  const readOlder = () => f.readers.events({ sessionId, cursor: first.next_cursor, limit: 1 });
+  expect((await readOlder()).events).toMatchObject([{ content: "Stored shared question" }]);
+  f.replaceTrajectory(f.nativeId(sessionId));
+  await expect(readOlder()).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+  expect(f.writes.filter(({ method }) => method === "session/load")).toHaveLength(1);
 });
 
 it("reopens a waiting Worker with live controls when native history would interrupt its turn", async () => {

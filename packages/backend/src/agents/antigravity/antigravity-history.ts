@@ -1,3 +1,4 @@
+import { pathIdentity } from "../../paths";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { traceAntigravityAdmission } from "./admission-trace";
 import { AntigravityLocalHistoryRequired, AntigravitySessions } from "./antigravity-sessions";
@@ -30,6 +31,7 @@ export class AntigravityHistory {
   #readPermit: () => number | undefined;
   #history: AntigravityHistoryWorker;
   #local: AntigravityLocalStore;
+  #defaultCli?: Promise<ReturnType<AntigravityLocalStore["listDefaultCli"]>>;
   constructor(
     env: NodeJS.ProcessEnv,
     options: {
@@ -77,12 +79,8 @@ export class AntigravityHistory {
   }
   async recoveryListComplete(workspace: string, permitted: () => boolean): Promise<boolean> {
     if (!permitted() || !this.canReadAcp) return false;
-    const local = await this.#history.read("records", [workspace]);
-    if (local.incomplete || !permitted() || !this.canReadAcp || (await this.writer.refusal()))
-      return false;
-    if (!permitted() || !this.canReadAcp) return false;
-    const listing = await this.#acp.list(workspace, undefined, permitted);
-    return !listing.incomplete && !listing.noExecutable;
+    const listing = await this.list(workspace, undefined, undefined, permitted);
+    return permitted() && this.canReadAcp && !listing.incomplete && !listing.noExecutable;
   }
   readHandoff(ref: string) {
     if (!this.canReadAcp) throw new Error(ANTIGRAVITY_ACP_DISABLED);
@@ -134,16 +132,22 @@ export class AntigravityHistory {
     workspace: string,
     matches?: (nativeRef: string) => boolean,
     resolve?: { hint: string | undefined },
+    permitted: () => boolean = () => true,
   ): Promise<NativeListing & { retainUnlisted?: true; noExecutable?: true; localOnly?: true }> {
     const hint = resolve?.hint;
+    const policy = this.#readPermit();
+    const cliFlight = resolve ? undefined : this.#defaultCliRecords();
     const listing = await this.#history.read("records", [workspace]);
     const unique = new Map<string, AntigravityLocalRecord>();
     for (const record of listing.records) {
       const previous = unique.get(record.id);
       if (preferLocalRecord(record, previous)) unique.set(record.id, record);
     }
-    const sessions: NativeSession[] = [...unique.values()].map((record) => ({
-      native_ref: this.#localReference(record, matches),
+    const project = (
+      record: Omit<AntigravityLocalRecord, "surface">,
+      native_ref: string,
+    ): NativeSession => ({
+      native_ref,
       agent: "antigravity",
       title: record.title,
       origin: "interactive",
@@ -157,7 +161,10 @@ export class AntigravityHistory {
       sidechain: false,
       cwd: record.workspace,
       availability: record.availability,
-    }));
+    });
+    const sessions = [...unique.values()].map((record) =>
+      project(record, this.#localReference(record, matches)),
+    );
     if (
       resolve &&
       ((hint && this.isAppIdeReference(hint)) ||
@@ -166,20 +173,29 @@ export class AntigravityHistory {
         ))
     )
       return { sessions, incomplete: listing.incomplete, localOnly: true };
+    const defaultCli = await (cliFlight ?? this.#defaultCliRecords());
+    if (this.#readPermit() !== policy || !permitted())
+      return { sessions, incomplete: true, retainUnlisted: true };
+    const cwd = pathIdentity(workspace);
+    for (const record of defaultCli.records) {
+      if (pathIdentity(record.workspace) === cwd && !unique.has(record.id))
+        sessions.push(project(record, record.id));
+    }
+    const localIssues = [...listing.issues, ...defaultCli.issues];
     const localListing = () => {
       // Recheck policy after the writer probe or list. Only enabled ACP owes coverage.
       if (!this.canReadAcp)
         return {
           sessions,
-          incomplete: listing.incomplete,
+          incomplete: listing.incomplete || defaultCli.issues.length > 0,
           retainUnlisted: true as const,
-          ...(listing.issues.length ? { issues: listing.issues } : {}),
+          ...(localIssues.length ? { issues: localIssues } : {}),
         };
       return {
         sessions,
         incomplete: true,
         issues: [
-          ...listing.issues,
+          ...localIssues,
           { code: REMOTE_ERROR_CODES.antigravityAcpList, scope: "source" as const },
         ],
       };
@@ -195,7 +211,8 @@ export class AntigravityHistory {
       return localListing();
     }
     try {
-      const acp = await this.#acp.list(workspace);
+      const acp = await this.#acp.list(workspace, undefined, permitted);
+      if (!permitted() || this.#readPermit() !== policy) return localListing();
       if (matches)
         traceAntigravityAdmission(
           {
@@ -210,7 +227,7 @@ export class AntigravityHistory {
           },
           started,
         );
-      const issues = [...listing.issues, ...(acp.issues ?? [])];
+      const issues = [...localIssues, ...(acp.issues ?? [])];
       // Compatibility: prefer the existing catalog alias for a native ID also listed by ACP.
       const byId = new Map(
         acp.sessions.map((session) => [session.native_ref.toLowerCase(), session]),
@@ -228,7 +245,7 @@ export class AntigravityHistory {
       return {
         sessions: [...local, ...byId.values()],
         ...(acp.noExecutable && { retainUnlisted: true as const, noExecutable: true as const }),
-        incomplete: listing.incomplete || acp.incomplete,
+        incomplete: listing.incomplete || defaultCli.issues.length > 0 || acp.incomplete,
         ...(issues.length ? { issues } : {}),
       };
     } catch {
@@ -236,6 +253,18 @@ export class AntigravityHistory {
       return localListing();
     }
   }
+  #defaultCliRecords() {
+    return (this.#defaultCli ??= this.#history
+      .read("cliRecords", [])
+      .catch(() => ({
+        records: [],
+        issues: [{ code: REMOTE_ERROR_CODES.antigravityDatabaseSource, scope: "source" as const }],
+      }))
+      .finally(() => {
+        this.#defaultCli = undefined;
+      }));
+  }
+
   #localReference(
     record: AntigravityLocalRecord,
     matches?: (nativeRef: string) => boolean,

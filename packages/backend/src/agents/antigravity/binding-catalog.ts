@@ -86,7 +86,10 @@ function canProject(
   )
     return false;
   const version = local.trajectoryVersion(binding.nativeId);
-  return version.cliDatabaseIdentity !== null && version.appIde === null;
+  return (
+    version.cliDatabaseIdentity !== null &&
+    (binding.storageScope === "shared-slot" || version.appIde === null)
+  );
 }
 
 /** The default library stays intact. The ledger is the authority for directory projection. */
@@ -131,7 +134,7 @@ export class AntigravityBindingCatalog {
     )
       throw new Error("session-unavailable");
     const local = this.#source(binding);
-    const version = local.proveSharedWorkspace(binding.nativeId, binding.verifiedCwd);
+    const version = local.proveSharedWorkspace(binding.nativeId, binding.verifiedCwd, "read");
     return {
       binding,
       version,
@@ -219,7 +222,10 @@ export class AntigravityBindingCatalog {
       ref.startsWith(PREFIX)
         ? [store.id(agent, ref), store.id(agent, parseRef(ref).id)]
         : [store.id(agent, ref)];
-    const candidates = listing.sessions.map((row) => ({ row, ids: ids(row.native_ref) }));
+    const candidates = listing.sessions.map((row) => ({
+      row,
+      ids: ids(row.native_ref),
+    }));
     const bindings = readManagedBindings(
       this.dataDir,
       owner,
@@ -227,7 +233,16 @@ export class AntigravityBindingCatalog {
     );
     // A native listing cannot change a bound row. Reconciliation projects under the session lease.
     const sessions = candidates
-      .filter((candidate) => candidate.ids.every((id) => !bindings.has(id)))
+      .filter(({ row, ids }) => {
+        if (ids.some((id) => bindings.has(id))) return false;
+        const prior = store.get(ids[0]!);
+        return (
+          !listing.incomplete ||
+          row.availability !== "metadata-only" ||
+          row.native_ref.startsWith(PREFIX) ||
+          prior?.availability !== "readable"
+        );
+      })
       .map(({ row }) => row);
     const retainedSessionIds = this.reconcile(store, workspaceId);
     const retained = new Set(retainedSessionIds);

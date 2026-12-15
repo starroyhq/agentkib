@@ -161,6 +161,56 @@ reply({});
   return { environment, log };
 }
 
+it("discovers a previously unindexed default CLI trajectory while the writer check refuses ACP", async () => {
+  const f = fixture();
+  const cli = path.join(f.home, ".gemini/antigravity-cli");
+  mkdirSync(path.join(cli, "conversations"), { recursive: true });
+  const db = new DatabaseSync(path.join(cli, "conversation_summaries.db"));
+  try {
+    db.exec(
+      "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,title TEXT,workspace_uris TEXT,last_modified_time TEXT,raw_summary BLOB)",
+    );
+    const add = db.prepare("INSERT INTO conversation_summaries VALUES(?,?,?,?,NULL)");
+    add.run(
+      ID,
+      "Unindexed CLI",
+      JSON.stringify([pathToFileURL(f.workspace).href]),
+      "2026-11-10T00:00:00Z",
+    );
+    add.run(
+      SECOND,
+      "No trajectory",
+      JSON.stringify([pathToFileURL(f.workspace).href]),
+      "2026-11-10T00:00:00Z",
+    );
+  } finally {
+    db.close();
+  }
+  const trajectory = new DatabaseSync(path.join(cli, "conversations", ID + ".db"));
+  trajectory.exec("CREATE TABLE steps(uid TEXT PRIMARY KEY)");
+  trajectory.close();
+  const history = new AntigravityHistory(
+    { HOME: f.home, AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" },
+    { providerPolicy: { launchRevision: () => 1 } },
+  );
+  vi.spyOn(history.writer, "refusal").mockResolvedValue("session-open-elsewhere");
+  try {
+    const listing = await history.list(f.workspace);
+    expect(listing.sessions).toContainEqual(
+      expect.objectContaining({
+        native_ref: ID,
+        title: "Unindexed CLI",
+        availability: "metadata-only",
+      }),
+    );
+    expect(listing.sessions.map(({ native_ref }) => native_ref)).not.toContain(SECOND);
+    expect(listing.incomplete).toBe(true);
+    expect(readdirSync(cli).sort()).toEqual(["conversation_summaries.db", "conversations"]);
+  } finally {
+    await history.close();
+  }
+});
+
 describe("Antigravity App ownership without a per-session lock", () => {
   it("keeps App, IDE, external and detached ACP on the conservative side of process evidence", () => {
     const own = (pid: number) => pid === 99;

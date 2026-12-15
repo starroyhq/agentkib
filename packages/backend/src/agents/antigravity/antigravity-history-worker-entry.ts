@@ -14,9 +14,11 @@ port.on("message", (input: AntigravityHistoryRequest) => {
   void (
     input.method === "records"
       ? history.records(...input.args)
-      : input.method === "readEvents"
-        ? history.readEvents(...input.args)
-        : history.readDocument(...input.args)
+      : input.method === "cliRecords"
+        ? history.cliRecords(...input.args)
+        : input.method === "readEvents"
+          ? history.readEvents(...input.args)
+          : history.readDocument(...input.args)
   ).then(
     (value) => send({ value }),
     (error: unknown) =>

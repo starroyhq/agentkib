@@ -22,6 +22,17 @@ export class AntigravityDispatchRefusal extends AcpUndispatchedError {
   }
 }
 
+export function assertAntigravityBeforeWrite(verify: () => void) {
+  try {
+    verify();
+  } catch (error) {
+    if (error instanceof AcpUndispatchedError) throw error;
+    throw new AcpUndispatchedError(
+      error instanceof Error ? error.message : "control-preflight-rejected",
+    );
+  }
+}
+
 export function antigravityControlFailure(
   error: unknown,
   operation: string,

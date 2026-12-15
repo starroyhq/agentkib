@@ -108,6 +108,7 @@ export class AntigravityManagedRunner {
   #cli = false;
   #shared?: Awaited<ReturnType<AntigravitySharedProcess["connect"]>>;
   #sharedClose?: Promise<unknown>;
+  #closingRevision?: number;
   #releaseSharedLease?: () => void;
   #configOptions: JsonRecord[] = [];
   #confirmedConfig: readonly JsonRecord[] = [];
@@ -342,7 +343,10 @@ export class AntigravityManagedRunner {
       await runner.#restoreSharedSettings(value, configure);
     });
     attached.onTransportClosed(() => {
-      if (runner && !runner.#closed) runner.#fail(new Error("control-outcome-unconfirmed"));
+      if (!runner || runner.#closed) return;
+      if (runner.#idleForWrite() && !runner.#updates.liveCompactions.size)
+        runner.#closingRevision = runner.#revision;
+      runner.#fail(new Error("control-outcome-unconfirmed"));
     });
     if (options.lease) {
       runner.ownSharedLease(options.lease.release);
@@ -532,6 +536,10 @@ export class AntigravityManagedRunner {
       this.client.compatibility !== null &&
       (!this.#shared || this.#shared.transportOpen)
     );
+  }
+
+  retirementRefusal(revision: number) {
+    if (this.#closingRevision === revision) return this.#shared?.retirementRefusal();
   }
 
   get policyActiveTurn(): string | null {

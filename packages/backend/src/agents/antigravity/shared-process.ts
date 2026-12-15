@@ -2,6 +2,7 @@ import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { acpObject, stringifyAcpJson } from "../../acp-json";
+import { AntigravityDispatchRefusal } from "./dispatch-refusal";
 import { canonicalize } from "../../paths";
 import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import {
@@ -9,6 +10,8 @@ import {
   beginSharedSlotLease,
   readSharedSlotLease,
   retireSharedSlotLease,
+  sharedSlotLeaseMatches,
+  withSharedSlotReader,
   reusableSharedSlot,
   type SharedSlotLeaseHandle,
 } from "../../sessions/shared-slot-leases";
@@ -20,7 +23,6 @@ import {
   type AntigravityAcp,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
-import { AntigravityDispatchRefusal } from "./dispatch-refusal";
 import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
@@ -367,6 +369,26 @@ export class AntigravitySharedProcess {
     });
   }
 
+  #retirementRefusal(connection: Connection, id: string, reference: Reference) {
+    if (
+      !connection.closing ||
+      connection !== this.#current ||
+      connection.refs.get(id) !== reference
+    )
+      return;
+    try {
+      const active = withSharedSlotReader(this.options.dataDir, (database) =>
+        sharedSlotLeaseMatches(database, connection.lease),
+      );
+      if (active)
+        return new AntigravityDispatchRefusal(
+          this.#uncertain ? "slot-retirement-unconfirmed" : "connection-closing",
+        );
+    } catch {
+      // Unreadable or conflicting evidence cannot attribute the failure to this lease.
+    }
+  }
+
   #reference(connection: Connection, id: string, reference: Reference, configuration: unknown) {
     const scoped = historyKey({
       nativeId: id,
@@ -423,6 +445,7 @@ export class AntigravitySharedProcess {
       lease: connection.lease,
       configuration,
       pendingHistory: () => this.#readFlights.get(scoped),
+      retirementRefusal: () => this.#retirementRefusal(connection, id, reference),
       get transportOpen() {
         return (
           !connection.closing &&
@@ -656,25 +679,27 @@ export class AntigravitySharedProcess {
         throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
       if (previous?.process) {
         const observed = this.host.inspect(previous.process.pid);
-        if (observed.kind === "live" && observed.startTime === previous.process.startTime) {
-          if (
-            observed.pid !== previous.process.pid ||
+        const sameProcess =
+          observed.kind === "live" && observed.startTime === previous.process.startTime;
+        if (
+          sameProcess &&
+          (observed.pid !== previous.process.pid ||
             observed.pgid !== previous.process.pgid ||
-            observed.executable !== executable ||
-            !(await this.host.terminate(previous.process, this.options))
+            observed.executable !== executable)
+        )
+          throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+        try {
+          const mustTerminate = sameProcess || observed.kind === "gone";
+          if (
+            (mustTerminate && !(await this.host.terminate(previous.process, this.options))) ||
+            (previous.state === "active" &&
+              !retireSharedSlotLease(dataDir, previous, this.host.now()))
           )
-            throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+            throw unavailable();
+        } catch {
+          // Once the old lease is known, termination and retirement failures both leave it unverified.
+          throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
         }
-        if (
-          observed.kind === "gone" &&
-          !(await this.host.terminate(previous.process, this.options))
-        )
-          throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
-        if (
-          previous.state === "active" &&
-          !retireSharedSlotLease(dataDir, previous, this.host.now())
-        )
-          throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
       }
       const lastLease = readSharedSlotLease(dataDir, authBase);
       const lastActivity = Math.max(this.#lastStart, lastLease?.recordedAt ?? -Infinity);

@@ -1260,10 +1260,19 @@ describe("conversation reading position", () => {
     await waitFor(() => expect(node.scrollTop).toBe(1200));
   });
 
-  it("preserves the reading position and keeps the return-to-bottom control after prepending history", () => {
+  it("preserves the reading position and keeps the return-to-bottom control after prepending history", async () => {
+    vi.useFakeTimers();
     const view = render(<SessionReader />);
     const node = moveTo(100);
-    fireEvent.click(screen.getByRole("button", { name: dictionaries["zh-CN"].earlier }));
+    expect(screen.queryByRole("button", { name: dictionaries["zh-CN"].earlier })).toBeNull();
+    fireEvent.wheel(node, { deltaY: -100 });
+    node.scrollTop = 0;
+    fireEvent.scroll(node);
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    vi.useRealTimers();
+    // The host history controller restores the prepended message's anchor.
+    node.scrollTop = 100;
+    fireEvent.scroll(node);
     expect(state.earlier).toHaveBeenCalledOnce();
     state = {
       ...state,

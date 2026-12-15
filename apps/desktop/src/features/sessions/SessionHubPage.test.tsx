@@ -173,6 +173,7 @@ describe("SessionHubPage", () => {
   afterEach(() => {
     cleanup();
     delete window.desktopConversation;
+    vi.useRealTimers();
   });
 
   it("explains rejected records in the directory without reading a transcript", () => {
@@ -568,7 +569,7 @@ describe("SessionHubPage", () => {
       warnings: ["TRANSCRIPT_SCAN_BUDGET"],
       next_cursor: "older",
     });
-    render(sessionSurface());
+    const { container } = render(sessionSurface());
     expect(
       await screen.findByText(
         "No displayable records in this window. Continue loading earlier records.",
@@ -578,7 +579,11 @@ describe("SessionHubPage", () => {
     fireEvent.click(screen.getByText("Session details"));
     expect(screen.queryByText(/Initially loads up to 50 latest records/)).not.toBeInTheDocument();
     expect(screen.queryByText("No readable messages")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Load earlier records" }));
+    vi.useFakeTimers();
+    expect(screen.queryByRole("button", { name: "Load earlier records" })).toBeNull();
+    fireEvent.keyDown(container.querySelector(".session-hub-body")!, { key: "PageUp" });
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    vi.useRealTimers();
     expect(await screen.findByText("Saved theme review")).toBeVisible();
     expect(api.sessionEvents).toHaveBeenLastCalledWith(readable.id, "older");
   });
@@ -766,23 +771,30 @@ describe("SessionHubPage", () => {
     await screen.findByText("Recent anchor");
     const scroller = container.querySelector<HTMLDivElement>(".session-hub-body")!;
     scroller.scrollTop = 80;
-    let anchorTop = 100;
-    vi.spyOn(scroller, "getBoundingClientRect").mockImplementation(() => ({ top: 50 }) as DOMRect);
-    const rectSpy = vi
-      .spyOn(HTMLElement.prototype, "getClientRects")
-      .mockImplementation(() => [{}] as unknown as DOMRectList);
+    const anchor = screen.getByText("Recent anchor").closest<HTMLElement>("[data-event-id]")!;
+    const originalRect = HTMLElement.prototype.getBoundingClientRect;
     const boundsSpy = vi
       .spyOn(HTMLElement.prototype, "getBoundingClientRect")
       .mockImplementation(function (this: HTMLElement) {
-        return {
-          top: this.dataset.eventId === "recent" ? anchorTop : 0,
-          bottom: this.dataset.eventId === "recent" ? anchorTop + 50 : 50,
-          height: 50,
-        } as DOMRect;
+        if (this === scroller) return new DOMRect(0, 50, 700, 240);
+        const rows = [...scroller.querySelectorAll("[data-event-id]")];
+        const index = rows.indexOf(this);
+        return index >= 0
+          ? new DOMRect(0, 100 + index * 160 - scroller.scrollTop, 700, 50)
+          : originalRect.call(this);
       });
     try {
-      fireEvent.click(screen.getByRole("button", { name: "Load earlier records" }));
-      anchorTop = 260;
+      vi.useFakeTimers();
+      fireEvent.wheel(scroller, { deltaY: -80 });
+      scroller.scrollTop = 0;
+      fireEvent.scroll(scroller);
+      await act(async () => vi.advanceTimersByTimeAsync(180));
+      expect(api.sessionEvents).toHaveBeenCalledTimes(2);
+      fireEvent.wheel(scroller, { deltaY: 40 });
+      scroller.scrollTop = 40;
+      fireEvent.scroll(scroller);
+      const before = anchor.getBoundingClientRect().top;
+      vi.useRealTimers();
       await act(async () =>
         finish({
           events: [
@@ -797,13 +809,15 @@ describe("SessionHubPage", () => {
           warnings: [],
         }),
       );
-      expect(scroller.scrollTop).toBe(240);
+      expect(await screen.findByText("Older record")).toBeVisible();
+      expect(anchor.getBoundingClientRect().top).toBe(before);
+      expect(scroller.scrollTop).toBe(200);
       hub = { ...hub, selected: archived };
       rerender(sessionSurface());
       expect(scroller.scrollTop).toBe(0);
     } finally {
-      rectSpy.mockRestore();
       boundsSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 });

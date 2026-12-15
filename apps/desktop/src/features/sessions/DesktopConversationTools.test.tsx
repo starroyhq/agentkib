@@ -27,10 +27,11 @@ import {
   type ConversationClientBridge,
   type Live,
 } from "@agentkib/web-client";
-import { initializeI18n, changeLocale, conversationWords, tr } from "@/core/i18n";
+import { initializeI18n, changeLocale, tr } from "@/core/i18n";
 import { api } from "@/core/api";
 import type { AgentKind, ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { useAppStore } from "@/stores/app-store";
+import { deferred } from "@/test/deferred";
 import { useSessionHub } from "./SessionHubContext";
 import { SessionHubPage } from "./SessionHubPage";
 import { SessionWindowToolbar } from "./SessionWindowToolbar";
@@ -432,26 +433,24 @@ describe("desktop window conversation tools", () => {
     const f = fixture("claude-code");
     f.live.executionMode = "claude-follower";
     const originalRequest = f.request.getMockImplementation()!;
-    let finishEarlier!: (value: Awaited<ReturnType<typeof originalRequest>>) => void;
-    const earlier = new Promise<Awaited<ReturnType<typeof originalRequest>>>((resolve) => {
-      finishEarlier = resolve;
-    });
+    const earlierStarted = deferred<string>();
+    const earlier = deferred<Awaited<ReturnType<typeof originalRequest>>>();
     f.request.mockImplementation(async (path, body) => {
-      if (path.startsWith("events?") && new URLSearchParams(path.split("?")[1]).has("cursor"))
-        return earlier;
+      const [operation, query] = path.split("?");
+      const cursor = new URLSearchParams(query).get("cursor");
+      if (operation === "events" && cursor) {
+        earlierStarted.resolve(cursor);
+        return earlier.promise;
+      }
       const result = await originalRequest(path, body);
-      return path.startsWith("events?")
-        ? { ...result, next_cursor: "synthetic-older-page" }
-        : result;
+      return operation === "events" ? { ...result, next_cursor: "synthetic-older-page" } : result;
     });
     await mount(f);
-    await screen.findByText("Loaded session body");
+    const message = await screen.findByText("Loaded session body");
+    const history = message.closest(".reader-scroll")!;
+    fireEvent.wheel(history, { deltaY: -80 });
+    await expect(earlierStarted.promise).resolves.toBe("synthetic-older-page");
     const user = userEvent.setup();
-    const earlierButton = await screen.findByRole("button", {
-      name: conversationWords("en-US").earlier,
-    });
-    await user.click(earlierButton);
-    await waitFor(() => expect(earlierButton).toBeDisabled());
     const copy = claudeConnectionCopy["en-US"];
     await user.click(screen.getByRole("button", { name: tr("common.moreActions") }));
     await user.click(await screen.findByRole("menuitem", { name: `${copy.title}…` }));
@@ -461,7 +460,7 @@ describe("desktop window conversation tools", () => {
     expect(doubles.terminalRequest).not.toHaveBeenCalled();
     expect(mutations(f)).toEqual([]);
     expect(useSessionViewStore.getState().requestedPanel).toBeUndefined();
-    await act(async () => finishEarlier({ events: [], warnings: [] }));
+    await act(async () => earlier.resolve({ events: [], warnings: [] }));
   });
   it("does not replay a prior retirement from another client and shows a new retirement during this visit", async () => {
     const f = fixture("claude-code");

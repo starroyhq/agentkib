@@ -118,15 +118,18 @@ export function noticeHandledExternally({
     (notice === "interactionExpired" ||
       notice === "interactionHandledElsewhere" ||
       !!(live?.approvals.length || live?.questions?.length));
+  const modelRejected =
+    noticeReason === "unsupported-model" || noticeReason === "unsupported-effort";
   const handledBySettings =
     notice === "notDispatched" &&
-    ((agent === "codex" &&
-      (noticeReason === "unsupported-model" || noticeReason === "unsupported-effort")) ||
+    ((agent === "codex" && modelRejected) ||
       (agent === "claude-code" &&
         accessMode === "full" &&
         (noticeReason === "claude-model-unsupported" ||
           noticeReason === "claude-effort-unsupported")) ||
-      (agent === "devin" && DEVIN_TURN_REASONS.includes(noticeReason ?? "")));
+      (agent === "devin" &&
+        ((accessMode === "full" && modelRejected) ||
+          DEVIN_TURN_REASONS.includes(noticeReason ?? ""))));
   const handledByBanner = hasSeparateBanner && notice === "uncertain";
   return handledByInteraction || handledBySettings || handledByBanner;
 }

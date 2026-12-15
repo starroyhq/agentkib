@@ -17,6 +17,7 @@ import {
 import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
 import { MessageActions, messageActionGroups, type MessageReceiptPhase } from "./message-actions";
+import { MessageRenderBoundary, PlainTextMessage } from "./message-render-boundary";
 import type { PendingSend, PendingSendPreview } from "./session-control";
 import { correlateSendPreviews, type SendPreviewCorrelation } from "./send-preview-correlation";
 import {
@@ -466,18 +467,46 @@ function pendingImageLoader(preview: PendingSend): MessageImageLoader | undefine
   );
 }
 
-function MessageRows({
+type MessageRowsProps = Omit<ComponentProps<typeof EventRow>, "event"> & {
+  events: ConversationEvent[];
+  beforeActions?: ReactNode;
+  receiptPhase?: MessageReceiptPhase;
+  pending?: PendingSend;
+};
+
+function PlainTextMessageRows({ events, locale }: Pick<MessageRowsProps, "events" | "locale">) {
+  const text = events
+    .filter(
+      (event) =>
+        (event.kind === "user-message" || event.kind === "agent-message") &&
+        typeof event.content === "string" &&
+        !event.questionnaire &&
+        !event.worker_reports &&
+        !event.worker_dispatch,
+    )
+    .map(messageBody)
+    .filter((body) => body.trim())
+    .join("\n\n");
+  return <PlainTextMessage text={text} locale={locale} eventId={events[0]?.id} />;
+}
+
+function MessageRows(props: MessageRowsProps) {
+  return (
+    <MessageRenderBoundary
+      errorContent={<PlainTextMessageRows events={props.events} locale={props.locale} />}
+    >
+      <MessageRowsContent {...props} />
+    </MessageRenderBoundary>
+  );
+}
+
+function MessageRowsContent({
   events,
   beforeActions,
   receiptPhase,
   pending,
   ...rowProps
-}: Omit<ComponentProps<typeof EventRow>, "event"> & {
-  events: ConversationEvent[];
-  beforeActions?: ReactNode;
-  receiptPhase?: MessageReceiptPhase;
-  pending?: PendingSend;
-}) {
+}: MessageRowsProps) {
   const isUser = events[0]?.kind === "user-message";
   const timestamp = [...events].reverse().find((event) => event.timestamp)?.timestamp;
   const text = events
@@ -566,14 +595,20 @@ function MessageBlock({
           className="flex w-full justify-start"
         >
           <div className="flex min-w-0 w-full max-w-3xl flex-col">
-            <WorkerReportGroup
-              entries={entries}
-              omittedDetails={omittedDetails}
-              locale={locale}
-              agentMark={agentMark}
-              onOpenSession={onOpenSession}
-              teamPeers={reportPeers}
-            />
+            <MessageRenderBoundary
+              errorContent={
+                <PlainTextMessage text="" locale={locale} eventId={message.events[0]?.id} />
+              }
+            >
+              <WorkerReportGroup
+                entries={entries}
+                omittedDetails={omittedDetails}
+                locale={locale}
+                agentMark={agentMark}
+                onOpenSession={onOpenSession}
+                teamPeers={reportPeers}
+              />
+            </MessageRenderBoundary>
           </div>
         </article>
       );
@@ -1050,20 +1085,15 @@ export function SessionTranscript({
       ? firstMessage.segments.find((segment) => segment.kind === "process" && segment.outcome)?.key
       : undefined;
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
-      {hasEarlier && (
-        <Button
-          type="button"
-          className="mx-auto mb-1 inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-border/70 bg-background px-3 text-xs text-muted-foreground shadow-sm transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-          disabled={loadingEarlier}
-          aria-busy={loadingEarlier}
-          onClick={() => void onLoadEarlier?.()}
+    <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-6">
+      {hasEarlier && loadingEarlier && (
+        <div
+          role="status"
+          aria-label={earlierLabel}
+          className="pointer-events-none absolute inset-x-0 top-0 z-10"
         >
-          <span className="grid size-3.5 place-items-center" aria-hidden>
-            <DelayedSpinner active={loadingEarlier} />
-          </span>
-          {earlierLabel}
-        </Button>
+          <DelayedSpinner active className="mx-auto size-3.5 text-muted-foreground" />
+        </div>
       )}
       {current.messages.map((message) => (
         <Fragment key={message.id}>

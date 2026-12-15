@@ -176,6 +176,11 @@ describe("workspace navigation", () => {
     expect(button.closest("header")).toContainElement(
       screen.getByRole("heading", { name: "测试会话" }),
     );
+    const divider = button.closest("header")?.querySelector("[data-session-panel-divider]");
+    expect(divider).toHaveAttribute("aria-hidden", "true");
+    const files = screen.getByRole("button", { name: "文件与产物" });
+    expect(button.compareDocumentPosition(divider!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(divider?.compareDocumentPosition(files)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(button).toHaveClass("size-11");
     expect(button).toHaveAttribute("aria-expanded", "false");
     expect(button).toHaveAttribute("aria-description", expect.stringContaining("1 个子代理"));

@@ -1,7 +1,6 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import {
   applyTranscriptPosition,
-  captureHistoryScrollAnchor,
   captureTranscriptPosition,
   useUserTodos,
 } from "@agentkib/session-ui";
@@ -22,13 +21,8 @@ export function useSessionHistoryScroll(
   );
   const positionKey = `history:${sessionKey}`;
   const pendingRestore = useRef(false);
-  const scrollAnchor = useRef<{
-    key: string;
-    restore: () => void;
-  } | null>(null);
   const historyReady = !history.loading && !history.error && history.events.length > 0;
   useLayoutEffect(() => {
-    scrollAnchor.current = null;
     const saved = sourceJumpActive
       ? undefined
       : windowConversation?.getTranscriptPosition(positionKey);
@@ -63,25 +57,5 @@ export function useSessionHistoryScroll(
     container.addEventListener("scroll", onScroll, { passive: true });
     return () => container.removeEventListener("scroll", onScroll);
   }, [historyReady, positionKey, windowConversation]);
-  useLayoutEffect(() => {
-    const anchor = scrollAnchor.current;
-    const container = historyRef.current;
-    if (!anchor || !container || anchor.key !== sessionKey) return;
-    anchor.restore();
-    scrollAnchor.current = null;
-    if (history.loadingEarlier)
-      scrollAnchor.current = { key: sessionKey, restore: captureHistoryScrollAnchor(container) };
-  }, [history.nextCursor, history.loadingEarlier, sessionKey]);
-  const loadEarlier = (turnId?: string) => {
-    if (!history.nextCursor || history.loadingEarlier) return;
-    const container = historyRef.current;
-    if (container)
-      scrollAnchor.current = {
-        key: sessionKey,
-        restore: captureHistoryScrollAnchor(container),
-      };
-    void history.loadEarlier(turnId);
-  };
-
-  return { historyRef, loadEarlier };
+  return { historyRef, loadEarlier: history.loadEarlier };
 }

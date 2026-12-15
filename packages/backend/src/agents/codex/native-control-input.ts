@@ -3,7 +3,6 @@ import type { managedControlSchema } from "../../sessions/control-admission";
 import { realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { sessionMessageFits } from "@agentkib/runtime-protocol";
-import { stableJson } from "../../sessions/control-admission";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -66,12 +65,6 @@ export function followerInput(
   if (Buffer.byteLength(JSON.stringify(projected), "utf8") > 64 * 1024)
     throw new Error("invalid-input-size");
   return projected;
-}
-
-export function managedRequestKey(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
-  return stableJson(value);
 }
 
 export function managedAnswerPayload(

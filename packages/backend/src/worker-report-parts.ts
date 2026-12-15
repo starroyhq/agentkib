@@ -1,4 +1,8 @@
-import type { WorkerReportPart, WorkerReportWaitingItem } from "@agentkib/runtime-protocol";
+import {
+  approvalRequiresFullCard,
+  type WorkerReportPart,
+  type WorkerReportWaitingItem,
+} from "@agentkib/runtime-protocol";
 import type { Lane, LeadApproval, LeadScope } from "./orchestration-registry";
 import { sanitizeSessionText } from "./session-handoff";
 
@@ -57,7 +61,12 @@ export function delegatedApproval(
   live: Record<string, unknown>,
   approval: Record<string, unknown>,
 ): DelegatedApproval | undefined {
-  if (approval.supported !== true || approval.requiresExtendedApproval === true) return;
+  if (
+    approval.supported !== true ||
+    approval.requiresExtendedApproval === true ||
+    approvalRequiresFullCard(approval)
+  )
+    return;
   const decisions = Array.isArray(approval.availableDecisions) ? approval.availableDecisions : [];
   const kind = APPROVAL_KINDS[String(approval.method)];
   if (kind && decisions.includes("accept") && decisions.includes("decline"))

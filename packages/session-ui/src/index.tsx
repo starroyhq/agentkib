@@ -304,6 +304,8 @@ export {
   type WarmSessionStreamPool,
 } from "./warm-session-stream";
 export { captureHistoryScrollAnchor } from "./history-scroll-anchor";
+export { HistoryPrependAnchor } from "./history-prepend-anchor";
+export { useTopHistoryPaging } from "./use-top-history-paging";
 export { MessageActions, messageActionGroups } from "./message-actions";
 export {
   processToolSummary,
@@ -582,12 +584,7 @@ export { catalogCopy, catalogCopyForSurface } from "./catalog-copy";
 export { ProjectSessionOverflow, useDirectoryFocusedSession } from "./project-session-overflow";
 export { animateSidebarFold } from "./sidebar-fold-motion";
 export { worktreeCopy, worktreeLabel, worktreeChip } from "./worktree-copy";
-export {
-  OrchestrationIcon,
-  OrchestrationNote,
-  orchestrationText,
-  toggleLeadWorkersLabel,
-} from "./orchestration-note";
+export { OrchestrationIcon, orchestrationText, toggleLeadWorkersLabel } from "./orchestration-note";
 export { WorktreeMark, WorktreeNote } from "./worktree-note";
 export {
   ArtifactBrowser,
@@ -595,6 +592,7 @@ export {
   type ArtifactBrowserControls,
   type SessionArtifactBrowserProps,
 } from "./artifact-browser";
+export { SessionPanelToolbarEnd } from "./session-panel-toolbar-end";
 export { ArtifactPanel, ArtifactWorkspace, type ArtifactPanelsUI } from "./artifact-panel";
 export { isTranscriptLoopback, transcriptWebUrl } from "./transcript-file-links";
 export {

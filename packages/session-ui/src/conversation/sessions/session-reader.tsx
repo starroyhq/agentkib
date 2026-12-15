@@ -618,11 +618,9 @@ export function SessionReader({
                     ? t.untitled
                     : undefined
               }
-              sourceTitle={session.sourceTitle}
               banner={inlineBanner}
               executionMode={selectedLive?.executionMode}
               workspaceResumeRestriction={selectedLive?.workspaceResumeRestriction}
-              delegationInStatusBar
             />
           }
           composer={

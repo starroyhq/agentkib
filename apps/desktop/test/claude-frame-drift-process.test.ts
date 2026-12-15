@@ -242,7 +242,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                   },
                 ],
               }
-            : { file_path: "a.txt" };
+            : { file_path: "a.txt", content: "fixture" };
         const f = fake({
           onUser: [
             {
@@ -334,7 +334,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                   },
                 ],
               }
-            : { file_path: "a.txt" };
+            : { file_path: "a.txt", content: "fixture" };
         const f = fake({
           onUser: [
             mainBash(mainToolId),

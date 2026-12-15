@@ -3,8 +3,9 @@ import type { LeadReportDispatch } from "../../message-lead-reports";
 import { codexServerVersion } from "./codex-runtime-preflight";
 import { managedControlSchema } from "../../sessions/control-admission";
 import { readManagedRecord } from "../../managed-ledger";
+import { SCHEDULE_DISPATCH_REFUSED } from "../../schedule-rejection";
 import { managedRecordSchema } from "./managed-session-catalog";
-import type { CodexAppServerSession } from "./codex-app-server";
+import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
 import type { ManagedCodexEventBridge } from "./managed-codex-event-bridge";
 import type { ManagedRecord } from "./managed-records";
 import { persistIdleCodexRetirement } from "./idle-retirement";
@@ -17,6 +18,13 @@ import {
 import { SerialSessionQueue } from "../../sessions/serial-session-queue";
 import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
 import type { CodexUsageLimits } from "./usage-limits";
+import type { ManagedCodexState } from "./managed-codex-state";
+import { codexTurnMeta } from "./codex-turn-end";
+
+type DispatchState = Pick<
+  ManagedCodexState,
+  "lastTurnId" | "noteTurnDispatch" | "settleTurnDispatch"
+>;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -271,7 +279,7 @@ export class CodexHostQueue {
     currentRunner: () =>
       | {
           session: CodexAppServerSession;
-          state: { nativeId: string | null };
+          state: DispatchState & { nativeId: string | null };
           retiring?: boolean;
           leaseReleased?: boolean;
         }
@@ -290,17 +298,27 @@ export class CodexHostQueue {
     if (!runner || !ownsThread()) return { outcome: "unknown" as const };
     // A writable attachment to the same native thread excludes an earlier writer. On
     // the original connection, an unacknowledged add can still reach the native queue.
-    return reconcileCodexHostQueue(
+    const proof = await reconcileCodexHostQueue(
       runner.session,
       nativeId,
       requestId,
       () => !!ownsThread() && this.#nativeAddAttempts.get(runner.session) !== requestId,
     );
+    if (
+      ownsThread() &&
+      (proof.outcome === "not-dispatched" ||
+        proof.outcome === "retired-unconfirmed" ||
+        (proof.outcome === "accepted" &&
+          (codexTurnMeta(proof.turn) || runner.state.lastTurnId === proof.turnId)))
+    )
+      runner.state.settleTurnDispatch(requestId);
+    return proof;
   }
 
   async dispatch({
     session,
     bridge,
+    state,
     nativeId,
     id,
     record,
@@ -317,6 +335,7 @@ export class CodexHostQueue {
   }: {
     session: CodexAppServerSession;
     bridge: Pick<ManagedCodexEventBridge, "requestTurnStart" | "withTurnStartEvidence">;
+    state: DispatchState;
     nativeId: string;
     id: string;
     record: ManagedRecord;
@@ -331,30 +350,48 @@ export class CodexHostQueue {
     onTurn: (turn: { id: string; status: unknown; startedAt: unknown }) => void;
     idle: () => boolean;
   }) {
+    let dispatched = false;
+    const begin = () => {
+      attempt.beforeWrite();
+      // A queued draft becomes account activity once this dispatch owns a native write.
+      state.noteTurnDispatch(requestId);
+      dispatched = true;
+    };
+    const started = (id: string, turn: Record<string, unknown>) => {
+      attempt.started(id);
+      onTurn({ id, status: turn.status, startedAt: turn.startedAt });
+      if (state.lastTurnId === id || codexTurnMeta(turn)) state.settleTurnDispatch(requestId);
+      return { accepted: true, controlOutcome: "accepted" };
+    };
     if (!hasNativeQueue) {
-      const response = await bridge.requestTurnStart(
-        "turn/start",
-        {
-          threadId: nativeId,
-          clientUserMessageId: requestId,
-          input,
-          ...managedTurnSettings(record, cwd),
-        },
-        () => {
-          guard();
-          if (!idle()) throw new Error("session-busy");
-          attempt.beforeWrite();
-        },
-      );
+      let response: unknown;
+      try {
+        response = await bridge.requestTurnStart(
+          "turn/start",
+          {
+            threadId: nativeId,
+            clientUserMessageId: requestId,
+            input,
+            ...managedTurnSettings(record, cwd),
+          },
+          () => {
+            guard();
+            if (!idle()) throw new Error("session-busy");
+            begin();
+          },
+        );
+      } catch (error) {
+        if (
+          dispatched &&
+          error instanceof CodexAppServerError &&
+          [-32600, -32601, -32602].includes(error.code ?? 0)
+        )
+          state.settleTurnDispatch(requestId);
+        throw error;
+      }
       if (!isObject(response) || !isObject(response.turn) || typeof response.turn.id !== "string")
         throw new Error("control-outcome-unconfirmed");
-      attempt.started(response.turn.id);
-      onTurn({
-        id: response.turn.id,
-        status: response.turn.status,
-        startedAt: response.turn.startedAt,
-      });
-      return { accepted: true, controlOutcome: "accepted" };
+      return started(response.turn.id, response.turn);
     }
     await ensureCodexHostQueueSettings(session, nativeId, record, cwd, guard);
     await flush();
@@ -375,7 +412,7 @@ export class CodexHostQueue {
         dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {
           beforeAdd: () => {
             checkSettings();
-            attempt.beforeWrite();
+            begin();
             recordAdd();
             this.#nativeAddAttempts.set(session, requestId);
           },
@@ -389,14 +426,11 @@ export class CodexHostQueue {
           ? { turn: outcome.turn, evidence: outcome.evidence }
           : undefined,
     );
-    if (result.outcome === "accepted") {
-      attempt.started(result.turnId);
-      onTurn({ id: result.turnId, status: result.turn.status, startedAt: result.turn.startedAt });
-      return { accepted: true, controlOutcome: "accepted" };
-    }
+    if (result.outcome === "accepted") return started(result.turnId, result.turn);
     if (result.outcome === "not-dispatched") {
+      if (dispatched) state.settleTurnDispatch(requestId);
       attempt.refused();
-      if (!result.reason) this.waitForIdle(id, generation);
+      if (result.reason === REMOTE_ERROR_CODES.workerBusy) this.waitForIdle(id, generation);
     }
     return {
       accepted: false,
@@ -404,7 +438,7 @@ export class CodexHostQueue {
       reason:
         result.outcome === "unknown"
           ? "control-outcome-unconfirmed"
-          : (result.reason ?? "worker-busy"),
+          : (result.reason ?? SCHEDULE_DISPATCH_REFUSED),
     };
   }
 }

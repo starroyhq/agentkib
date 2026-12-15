@@ -8,6 +8,8 @@ import {
   type AcpId,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 
+import { nativeAcpPermission } from "../../../packages/backend/src/agents/acp/permission-request";
+
 const cwd = process.cwd();
 const endTurn = { stopReason: "end_turn" };
 
@@ -155,6 +157,67 @@ it("closes only the target generation, retires old replies and cancels old appro
   expect(await f.client.nextEvent()).toMatchObject({ id: b, sessionId: "B" });
   f.reply(current, endTurn);
   expect(await f.client.nextEvent()).toMatchObject({ id: current, sessionId: "A" });
+});
+
+it("rejects a hidden future grant at the native response boundary", async () => {
+  const f = peer();
+  await f.start("A");
+  const prompt = await f.client.prompt("A", "A");
+  f.update("A", "tool_call", { toolCallId: "tool" });
+  f.send({
+    id: 42n,
+    method: "session/request_permission",
+    params: {
+      sessionId: "A",
+      toolCall: { toolCallId: "tool" },
+      options: [
+        { optionId: "future", name: "Allow", kind: "allow_once", scope: "future" },
+        { optionId: "deny", name: "Reject", kind: "reject_once" },
+      ],
+    },
+  });
+  await f.client.nextEvent();
+  const event = await f.client.nextEvent();
+  expect(event).toMatchObject({ type: "permission", id: 42n });
+  if (event?.type !== "permission") throw new Error("Expected a permission request");
+  expect(nativeAcpPermission(event.request)?.options[0]).toMatchObject({ scope: "future" });
+  expect(JSON.stringify(event.request)).not.toContain("future");
+  await expect(f.client.respondPermission(42n, "future")).rejects.toThrow("approval-not-waiting");
+  expect(f.frames.some(({ id }) => id === 42n)).toBe(false);
+  await f.client.respondPermission(42n, "deny");
+  expect(f.frames.filter(({ id }) => id === 42n)).toEqual([
+    { jsonrpc: "2.0", id: 42n, result: { outcome: { outcome: "selected", optionId: "deny" } } },
+  ]);
+  f.reply(prompt, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ id: prompt });
+});
+
+it("cancels duplicate native choice ids without interrupting the neighboring session", async () => {
+  const f = peer();
+  await f.start("A", "B");
+  const a = await f.client.prompt("A", "A");
+  const b = await f.client.prompt("B", "B");
+  f.update("A", "tool_call", { toolCallId: "tool" });
+  f.send({
+    id: 43n,
+    method: "session/request_permission",
+    params: {
+      sessionId: "A",
+      toolCall: { toolCallId: "tool" },
+      options: [
+        { optionId: "same", name: "Allow", kind: "allow_once" },
+        { optionId: "same", name: "Reject", kind: "reject_once" },
+      ],
+    },
+  });
+  expect(await f.client.nextEvent()).toMatchObject({ type: "session-update" });
+  f.reply(b, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: b });
+  expect(f.frames.filter(({ id }) => id === 43n)).toEqual([
+    { jsonrpc: "2.0", id: 43n, result: { outcome: { outcome: "cancelled" } } },
+  ]);
+  f.reply(a, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ id: a });
 });
 
 it("admits historical updates only while load is pending", async () => {

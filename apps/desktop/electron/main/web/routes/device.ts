@@ -1,5 +1,6 @@
 import { randomInt } from "node:crypto";
 import {
+  approvalRequiresFullCard,
   REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -193,9 +194,24 @@ export async function notificationAlertContext(
   )?.filter((interaction) => interaction.kind === kind);
   if (!(await svc.workspaceAllowed(workspaceId, svc.grant(hash))) || !isCurrent()) return;
   if (matching?.length !== 1) return context;
-  if (forActivity) return { ...context, interaction: matching[0] };
+  const [interaction] = matching;
+  if (!interaction) return context;
+  const approvals = snapshotField(live, "approvals");
+  const { binding } = interaction;
+  if (
+    kind === "approval" &&
+    Array.isArray(approvals) &&
+    approvals.some(
+      (approval) =>
+        approval?.requestId === binding.requestId &&
+        approval.turnId === binding.turnId &&
+        approvalRequiresFullCard(approval),
+    )
+  )
+    interaction.decisions = [];
+  if (forActivity) return { ...context, interaction };
   return {
-    ...svc.pushApprovalActions.project(matching[0]!, device.id, boot, undefined, target.updatedAt),
+    ...svc.pushApprovalActions.project(interaction, device.id, boot, undefined, target.updatedAt),
     ...context,
   };
 }

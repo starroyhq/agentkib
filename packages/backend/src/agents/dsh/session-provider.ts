@@ -29,8 +29,8 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
   readonly typed = this;
   readonly #routes = new Map<string, Route>();
 
-  runningSessionIds(): Iterable<string> {
-    return this.bridge?.runningSessionIds() ?? [];
+  runningSessionIds(inspect?: (id: string) => void): Iterable<string> {
+    return this.bridge?.runningSessionIds(inspect) ?? [];
   }
 
   constructor(

@@ -7,10 +7,11 @@ import type {
   LocalAgentAccountStatus,
 } from "../local-runtime-ipc";
 import { userHome } from "../mcp-config-read";
+import { accountBlocking, type AccountRuntime, withAccountLaunch } from "./account-blocking";
 import { launchAccountTerminal } from "./interactive-terminal";
 import type { ProviderPolicy } from "./provider-policy";
 import {
-  antigravityAccountLoginAvailable,
+  antigravityAccountStatus,
   launchAntigravityAccountLogin,
 } from "../agents/antigravity/account-login";
 import { isClaudeConfigDirSet, resolveClaudeConfig } from "../agents/claude/claude-config";
@@ -152,8 +153,9 @@ export function sessionProviderReaders(): readonly SessionProviderReader[] {
 type AccountContext = {
   commands: Commands;
   environment: NodeJS.ProcessEnv;
-  policy: Pick<ProviderPolicy, "isEnabled" | "launchRevision">;
-  launchClaude(): Promise<unknown>;
+  policy: Pick<ProviderPolicy, "dataDir" | "isEnabled" | "launchRevision">;
+  runtime: AccountRuntime;
+  launchClaude(check: () => void): Promise<unknown>;
 };
 type AccountAdapter = {
   status(context: AccountContext): LocalAgentAccountStatus | Promise<LocalAgentAccountStatus>;
@@ -204,7 +206,7 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
       );
       return { state, loginAvailable: true };
     },
-    login: ({ launchClaude }) => launchClaude(),
+    login: ({ launchClaude }, check) => launchClaude(check),
   },
   devin: {
     async status({ environment }) {
@@ -230,15 +232,17 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
       }),
   },
   antigravity: {
-    status: async ({ commands, environment, policy }) => ({
-      state: "unsupported",
-      loginAvailable: await antigravityAccountLoginAvailable(commands, environment, () =>
+    status: ({ commands, environment, policy }) =>
+      antigravityAccountStatus(commands, environment, policy.dataDir, () =>
         policy.launchRevision("antigravity"),
       ),
-    }),
-    login: ({ commands, environment, policy }) =>
-      launchAntigravityAccountLogin(commands, environment, () =>
-        policy.launchRevision("antigravity"),
+    login: ({ commands, environment, policy }, check) =>
+      launchAntigravityAccountLogin(
+        commands,
+        environment,
+        policy.dataDir,
+        () => policy.launchRevision("antigravity"),
+        check,
       ),
   },
   "deepseek-harness": {
@@ -265,17 +269,16 @@ export async function requestProviderAccount(
   context: AccountContext,
 ): Promise<LocalAgentAccountStatus | LocalAgentAccountLaunch> {
   const enabled = () => context.policy.isEnabled(request.agent);
+  const runtime = context.runtime;
   const adapter = accountAdapters[request.agent];
   if (request.action === "status") {
     if (!enabled()) return { state: "unknown", loginAvailable: false };
     const status = await adapter.status(context);
-    return enabled() ? status : { state: "unknown", loginAvailable: false };
+    if (!enabled()) return { state: "unknown", loginAvailable: false };
+    const blocking = status.blocking ?? accountBlocking(runtime);
+    return blocking ? { ...status, loginAvailable: false, blocking } : status;
   }
-  const assertEnabled = () => {
-    if (!enabled()) throw new Error("account_unavailable");
-  };
-  assertEnabled();
-  await adapter.login(context, assertEnabled);
+  await withAccountLaunch(runtime, enabled, (check) => adapter.login(context, check));
   return { started: adapter.launcher ?? "terminal" };
 }
 
@@ -283,15 +286,25 @@ const accountCommands = new Commands();
 
 export function requestHostProviderAccount(
   input: LocalAgentAccountRequest,
-  host: { environment: NodeJS.ProcessEnv; launchClaudeLogin(): Promise<unknown> },
+  host: {
+    environment: NodeJS.ProcessEnv;
+    launchClaudeLogin(scope: undefined, check: () => void): Promise<unknown>;
+  },
   policy: AccountContext["policy"] | undefined,
+  runtime: AccountRuntime | undefined,
 ) {
   if (!policy) throw new Error("account_unavailable");
+  if (!runtime) {
+    if (input.action === "status" && !policy.isEnabled(input.agent))
+      return Promise.resolve({ state: "unknown", loginAvailable: false } as const);
+    throw new Error("account_unavailable");
+  }
   return requestProviderAccount(input, {
     commands: accountCommands,
     environment: { ...process.env, ...host.environment },
     policy,
-    launchClaude: () => host.launchClaudeLogin(),
+    runtime,
+    launchClaude: (check) => host.launchClaudeLogin(undefined, check),
   });
 }
 

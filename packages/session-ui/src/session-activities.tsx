@@ -13,15 +13,15 @@ import {
 import { Bot, File, ListTodo, LoaderCircle, Square, SquareTerminal } from "lucide-react";
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
-import { Popover } from "@base-ui/react/popover";
+import { ActivityDockContext, useActivityDock } from "./session-activity-dock";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import { readSessionArtifacts } from "./artifact-browser";
 import type { InteractionLocale } from "./interaction-model";
@@ -228,26 +228,47 @@ type ActivitySession = {
   modal?: unknown;
 };
 
+type ActivityPresentation = { id: number; entry: SidebarEntry; exiting: boolean };
+
+function activityEntryKey(entry: SidebarEntry) {
+  return entry.kind === "subagent" ? `record:${entry.childId}` : `output:${entry.artifact.id}`;
+}
+
 const ActivityContext = createContext<{
-  outputs: readonly ArtifactEntry[];
+  activities: SessionActivity[];
   selected?: SidebarEntry;
+  presentation?: ActivityPresentation;
   select: (entry?: SidebarEntry) => void;
+  returnFrom: (id: number) => void;
+  finishExit: (id: number) => void;
 } | null>(null);
 const noOutputs: readonly ArtifactEntry[] = [];
 
 export function SessionActivitiesProvider({
   session,
+  capabilities: declared,
+  onStop,
+  visible = true,
   children,
 }: {
   session: ActivitySession;
+  visible?: boolean;
+  capabilities?: SessionActivityCapabilities | null;
+  onStop?: (activityId: string) => void;
   children: ReactNode;
 }) {
   const { client, access, selected, current, online, modal } = session;
   const currentSession = current?.id === selected ? current : undefined;
   const workspaceId = currentSession?.workspace_id;
-  const capabilities = sessionProviderDeclaration(currentSession?.agent)?.activities;
+  const capabilities =
+    declared === undefined
+      ? sessionProviderDeclaration(currentSession?.agent)?.activities
+      : (declared ?? undefined);
   const canRead =
-    !!workspaceId && currentSession?.availability === "readable" && access?.status === "approved";
+    visible &&
+    !!workspaceId &&
+    currentSession?.availability === "readable" &&
+    access?.status === "approved";
   const canReadOutputs = canRead && access.device?.files === true;
   const authority = JSON.stringify([
     selected,
@@ -262,7 +283,33 @@ export function SessionActivitiesProvider({
   ]);
   const scope = useMemo(() => ({ client, authority }), [client, authority]);
   const [listing, setListing] = useState<{ scope: typeof scope; outputs: ArtifactEntry[] }>();
-  const [selection, setSelection] = useState<{ scope: typeof scope; entry: SidebarEntry }>();
+  const [selection, setSelection] = useState<ActivityPresentation & { scope: typeof scope }>();
+  const openingId = useRef(0);
+  const select = useCallback(
+    (entry?: SidebarEntry) => {
+      if (!entry) {
+        setSelection(undefined);
+        return;
+      }
+      const id = ++openingId.current;
+      setSelection((current) => {
+        const sameOpening =
+          current?.scope === scope &&
+          !current.exiting &&
+          activityEntryKey(current.entry) === activityEntryKey(entry);
+        return { scope, entry, id: sameOpening ? current.id : id, exiting: false };
+      });
+    },
+    [scope],
+  );
+  const returnFrom = useCallback((id: number) => {
+    setSelection((current) =>
+      current?.id === id && !current.exiting ? { ...current, exiting: true } : current,
+    );
+  }, []);
+  const finishExit = useCallback((id: number) => {
+    setSelection((current) => (current?.id === id && current.exiting ? undefined : current));
+  }, []);
   const outputs = listing?.scope === scope && canReadOutputs ? listing.outputs : noOutputs;
 
   useEffect(() => {
@@ -306,34 +353,63 @@ export function SessionActivitiesProvider({
     };
   }, [canReadOutputs, client, online, scope, selected, workspaceId]);
 
+  const activities = canRead
+    ? activityRows({
+        sessionId: selected,
+        live: session.live,
+        locale: session.locale,
+        capabilities,
+      })
+    : [];
+  const dock = useActivityDock(scope, !modal && (outputs.length > 0 || activities.length > 0));
   const proposed = selection?.scope === scope && canRead ? selection.entry : undefined;
   const valid =
     proposed?.kind === "output"
       ? canReadOutputs
       : proposed?.kind === "subagent" &&
         capabilities?.canOpenSubagentHistory &&
-        activityRows({
-          sessionId: selected,
-          live: session.live,
-          locale: session.locale,
-          capabilities,
-        }).some(
+        activities.some(
           (row) =>
             row.kind === "subagent" && row.id === proposed.id && row.childId === proposed.childId,
         );
-  const active = valid ? proposed : undefined;
-  useEffect(() => {
-    if (selection && !active) setSelection(undefined);
-  }, [active, selection]);
+  // A modal may temporarily hide an active selection. An exit is only a drawing
+  // of a closed selection and can be discarded as soon as it can no longer be shown.
+  if (selection && (!valid || (modal && selection.exiting))) setSelection(undefined);
+  const presentation = !modal && valid ? selection : undefined;
   return (
     <ActivityContext
       value={{
-        outputs,
-        selected: modal ? undefined : active,
-        select: (entry) => setSelection(entry ? { scope, entry } : undefined),
+        activities,
+        presentation,
+        selected: presentation?.exiting ? undefined : presentation?.entry,
+        select,
+        returnFrom,
+        finishExit,
       }}
     >
-      {children}
+      <ActivityDockContext
+        value={{
+          ...dock,
+          sessionId: selected,
+          label: activityCopy[session.locale].label,
+          rows: (
+            <ActivityRows
+              locale={session.locale}
+              activities={activities}
+              outputs={outputs}
+              capabilities={capabilities}
+              selected={presentation?.exiting ? undefined : presentation?.entry}
+              onOpen={(entry) => {
+                dock.closeFloating();
+                select(entry);
+              }}
+              onStop={onStop}
+            />
+          ),
+        }}
+      >
+        {children}
+      </ActivityDockContext>
     </ActivityContext>
   );
 }
@@ -346,28 +422,19 @@ export function SessionActivityButton({
   Button,
   className,
   variant = "outline",
-  onStop,
-  ...source
-}: ActivitySource & {
+  sessionId,
+  locale,
+}: Pick<ActivitySource, "sessionId" | "locale"> & {
   Button: SessionPlatform["components"]["Button"];
   className?: string;
   variant?: "outline" | "ghost";
-  onStop?: (activityId: string) => void;
 }) {
-  const { locale, capabilities } = source;
   const copy = activityCopy[locale];
   const context = useSessionActivitySelection();
-  const activities = activityRows(source);
-  const outputs = context?.outputs ?? noOutputs;
-  const hasContent = !!context && (outputs.length > 0 || activities.length > 0);
-  const [openSession, setOpenSession] = useState<string>();
-  const open = hasContent && openSession === source.sessionId;
-  if (openSession !== undefined && !open) setOpenSession(undefined);
-  const triggerId = useId();
-  const trigger = useRef<HTMLButtonElement>(null);
-  const popup = useRef<HTMLDivElement>(null);
-  const restoreFocus = useRef(false);
-  if (!hasContent) return null;
+  const dock = useContext(ActivityDockContext);
+  if (!context || !dock?.available || dock.sessionId !== sessionId) return null;
+  const { id, trigger, mode, toggle } = dock;
+  const { activities } = context;
   const active = activities.filter(({ status }) => inProgress.has(status));
   const first = active[0];
   const group = first && active.every(({ kind }) => kind === first.kind) ? first.kind : "mixed";
@@ -378,78 +445,27 @@ export function SessionActivityButton({
         count.toLocaleString(locale),
       )
     : undefined;
-  function openRecord(entry: SidebarEntry) {
-    restoreFocus.current = false;
-    setOpenSession(undefined);
-    context?.select(entry);
-  }
   return (
-    <Popover.Root
-      key={source.sessionId}
-      modal={false}
-      open={open}
-      triggerId={open ? triggerId : undefined}
-      onOpenChangeComplete={(next) => {
-        if (next || !restoreFocus.current) return;
-        const button = trigger.current;
-        const active = button?.ownerDocument.activeElement;
-        if (
-          button &&
-          (active === button.ownerDocument.body || popup.current?.contains(active ?? null))
-        )
-          button.focus({ preventScroll: true });
-      }}
-      onOpenChange={(next, { reason }) => {
-        restoreFocus.current =
-          !next &&
-          (reason === "escape-key" || reason === "trigger-press" || reason === "outside-press");
-        setOpenSession(next ? source.sessionId : undefined);
-      }}
+    <Button
+      type="button"
+      ref={trigger}
+      variant={mode ? "secondary" : variant}
+      size="icon"
+      className={className}
+      aria-expanded={!!mode}
+      aria-controls={mode ? id : undefined}
+      onClick={toggle}
+      aria-label={copy.label}
+      aria-description={status ? `${copy.active} · ${status}` : undefined}
+      title={copy.label}
     >
-      <Popover.Trigger
-        id={triggerId}
-        ref={trigger}
-        render={<Button variant={open ? "secondary" : variant} size="icon" className={className} />}
-        aria-label={copy.label}
-        aria-description={status ? `${copy.active} · ${status}` : undefined}
-        title={copy.label}
-      >
-        <span className="relative" aria-hidden>
-          <ListTodo className="size-4" />
-          {!!count && (
-            <span className="absolute -right-1 -top-0.5 size-1.5 rounded-full bg-primary-text" />
-          )}
-        </span>
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Positioner
-          side="bottom"
-          align="end"
-          sideOffset={6}
-          collisionPadding={8}
-          className="z-[90]"
-        >
-          <Popover.Popup
-            ref={popup}
-            aria-label={copy.label}
-            initialFocus={popup}
-            finalFocus={false}
-            inert={!open}
-            className="flex max-h-[var(--available-height)] w-[22rem] max-w-[var(--available-width)] flex-col rounded-xl border border-border bg-popover text-popover-foreground shadow-lg outline-none transition-[translate,opacity] duration-180 data-[ending-style]:duration-140 data-[starting-style]:translate-x-4 data-[ending-style]:translate-x-4 data-[starting-style]:opacity-0 data-[ending-style]:opacity-0 motion-reduce:data-[starting-style]:translate-x-0 motion-reduce:data-[ending-style]:translate-x-0"
-          >
-            <h2 className="shrink-0 px-3 pt-3 pb-1 text-xs font-medium">{copy.label}</h2>
-            <ActivityRows
-              locale={locale}
-              activities={activities}
-              outputs={outputs}
-              capabilities={capabilities}
-              onOpen={openRecord}
-              onStop={onStop}
-            />
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
+      <span className="relative" aria-hidden>
+        <ListTodo className="size-4" />
+        {!!count && (
+          <span className="absolute -right-1 -top-0.5 size-1.5 rounded-full bg-primary-text" />
+        )}
+      </span>
+    </Button>
   );
 }
 
@@ -458,6 +474,7 @@ function ActivityRows({
   activities,
   outputs,
   capabilities,
+  selected,
   onOpen,
   onStop,
 }: {
@@ -465,6 +482,7 @@ function ActivityRows({
   activities: SessionActivity[];
   outputs: readonly ArtifactEntry[];
   capabilities?: SessionActivityCapabilities;
+  selected?: SidebarEntry;
   onOpen: (entry: SidebarEntry) => void;
   onStop?: (activityId: string) => void;
 }) {
@@ -486,7 +504,7 @@ function ActivityRows({
     "flex min-h-8 w-full min-w-0 items-center gap-2 rounded-md px-1.5 text-left text-xs outline-none enabled:hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11";
   const groupLabel = "px-1.5 pt-1 pb-0.5 text-[11px] text-muted-foreground";
   return (
-    <div className="min-h-0 max-h-[19rem] space-y-2 overflow-y-auto overscroll-contain px-1.5 pb-1.5 [scrollbar-width:thin]">
+    <div className="min-h-0 flex-auto space-y-2 overflow-y-auto overscroll-contain px-1.5 pb-1.5 [scrollbar-width:thin]">
       {!!outputs.length && (
         <section aria-label={copy.output}>
           <h3 className={groupLabel}>{copy.output}</h3>
@@ -496,6 +514,10 @@ function ActivityRows({
                 <button
                   type="button"
                   className={rowStyle}
+                  aria-current={
+                    (selected?.kind === "output" && selected.artifact.id === artifact.id) ||
+                    undefined
+                  }
                   onClick={() => onOpen({ kind: "output", artifact })}
                 >
                   <File className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
@@ -535,6 +557,9 @@ function ActivityRows({
                   <button
                     type="button"
                     disabled={!opens}
+                    aria-current={
+                      (selected?.kind === "subagent" && selected.id === activity.id) || undefined
+                    }
                     aria-label={opens ? `${copy.history} · ${title}` : undefined}
                     className={rowStyle}
                     onClick={() =>
@@ -564,7 +589,7 @@ function ActivityRows({
                       type="button"
                       aria-label={`${copy.stop} · ${title}`}
                       title={copy.stop}
-                      className="absolute right-1.5 grid size-6 place-items-center rounded-md text-muted-foreground opacity-0 outline-none hover:bg-background hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100"
+                      className="session-activity-stop absolute right-1.5 grid size-6 place-items-center rounded-md opacity-0 outline-none focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100"
                       onClick={() => onStop?.(activity.id)}
                     >
                       <Square className="size-3 fill-current" aria-hidden />

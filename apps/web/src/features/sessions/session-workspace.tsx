@@ -1,5 +1,4 @@
 import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
-import { sessionProviderDeclaration } from "@agentkib/web-client";
 import {
   homeSessionCopy,
   IconAction,
@@ -11,6 +10,7 @@ import {
   SessionActivityButton,
   SessionActivitiesProvider,
   SessionHeaderStatus,
+  SessionPanelToolbarEnd,
   subscribeSessionForegroundRefresh,
   useUserTodos,
   userTodoCopy,
@@ -47,7 +47,7 @@ import { NewSessionEntryContext, newSessionEntryStatus } from "./new-session/new
 
 // Preserve the full toolbar hit area while centering the icon on wider screens.
 const sessionActionButtonClass =
-  "relative size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:h-9 md:w-auto md:px-2.5 lg:after:invisible lg:after:pl-[1.375rem] lg:after:content-[attr(aria-label)] lg:[&>svg]:absolute";
+  "session-panel-action relative size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:h-9 md:w-auto md:px-2.5 lg:after:invisible lg:after:pl-[1.375rem] lg:after:content-[attr(aria-label)] lg:[&>svg]:absolute";
 
 export function SessionWorkspace() {
   return (
@@ -84,10 +84,11 @@ function WorkspaceShell() {
   const inDetail = creating || reading;
   const disabledSelection = sessionProviderPolicyDisabled(access, session.current?.agent);
   const [filesRequested, setFilesOpen] = useState(false);
+  const currentRoute =
+    reading && !!selected && pathname === `/sessions/${encodeURIComponent(selected)}`;
   const canShowFiles = reading && !!selected && !!access?.device?.files;
   // Navigation and selection can arrive in either order.
-  const filesOpen =
-    filesRequested && canShowFiles && pathname === `/sessions/${encodeURIComponent(selected)}`;
+  const filesOpen = filesRequested && canShowFiles && currentRoute;
   const [actionsOpen, setActionsOpen] = useState(false);
   const requestedActions = useRef<string | undefined>(undefined);
   const [logoutOpen, setLogoutOpen] = useState(false);
@@ -203,10 +204,6 @@ function WorkspaceShell() {
   }
   const copy = webLayoutCopy[locale];
   const status = sessionDisplayState(session, "web");
-  const activityCapabilities =
-    session.current?.id === selected
-      ? sessionProviderDeclaration(session.current.agent)?.activities
-      : undefined;
   const content = (
     <SessionPanelsContext
       value={{
@@ -299,7 +296,7 @@ function WorkspaceShell() {
           <div
             className={cn(
               "flex shrink-0 items-center gap-0.5 pr-2 md:gap-2 md:pr-5",
-              !reading && "md:ml-auto",
+              reading ? "session-panel-actions" : "md:ml-auto",
             )}
           >
             <PendingCenter
@@ -339,27 +336,27 @@ function WorkspaceShell() {
                 <SessionActivityButton
                   sessionId={selected}
                   locale={locale}
-                  capabilities={activityCapabilities}
-                  live={session.live}
                   Button={Button}
                   variant="ghost"
-                  className="size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:size-9"
+                  className="session-panel-action size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:size-9"
                 />
-                {access?.device?.files && (
-                  <IconAction
-                    label={copy.files}
-                    render={
-                      <Button
-                        variant={filesOpen ? "secondary" : "ghost"}
-                        className={sessionActionButtonClass}
-                        aria-expanded={filesOpen}
-                        onClick={() => setFilesOpen(!filesOpen)}
-                      />
-                    }
-                  >
-                    <PanelRight />
-                  </IconAction>
-                )}
+                <SessionPanelToolbarEnd>
+                  {access?.device?.files && (
+                    <IconAction
+                      label={copy.files}
+                      render={
+                        <Button
+                          variant={filesOpen ? "secondary" : "ghost"}
+                          className={sessionActionButtonClass}
+                          aria-expanded={filesOpen}
+                          onClick={() => setFilesOpen(!filesOpen)}
+                        />
+                      }
+                    >
+                      <PanelRight />
+                    </IconAction>
+                  )}
+                </SessionPanelToolbarEnd>
               </>
             ) : (
               <Button
@@ -595,5 +592,9 @@ function WorkspaceShell() {
       </Dialog>
     </SessionPanelsContext>
   );
-  return <SessionActivitiesProvider session={session}>{content}</SessionActivitiesProvider>;
+  return (
+    <SessionActivitiesProvider session={session} visible={currentRoute && !disabledSelection}>
+      {content}
+    </SessionActivitiesProvider>
+  );
 }

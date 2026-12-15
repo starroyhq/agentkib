@@ -62,19 +62,7 @@ describe("paused delegation on the session page", () => {
     expect(screen.getByText("操作未完成")).toBeVisible();
   });
 
-  it("shows a Worker relationship only when its source can be resolved", () => {
-    const worker = session({ role: "worker", leadId: "private-parent", name: "worker-fixture" });
-    const header = (sourceTitle: () => string | undefined) => (
-      <SessionDetailHeader session={worker} locale="en-US" sourceTitle={sourceTitle} />
-    );
-    const { container, rerender } = render(header(() => undefined));
-    expect(container.querySelector('[data-orchestration="worker"]')).toBeNull();
-    expect(screen.queryByText(/private-parent/)).not.toBeInTheDocument();
-    rerender(header(() => "Visible Lead"));
-    expect(screen.getByText("Worker · Delegated by Visible Lead")).toBeVisible();
-  });
-
-  it("is paused only while not recovering by itself, and the header then drops its line", () => {
+  it("is paused only while not recovering by itself", () => {
     expect(isDelegationPaused(session({ role: "lead", workers: 1, paused: true }))).toBe(true);
     expect(isDelegationPaused(session({ role: "lead", workers: 1, paused: false }))).toBe(false);
     expect(
@@ -88,15 +76,25 @@ describe("paused delegation on the session page", () => {
         }),
       ),
     ).toBe(false);
-    render(
-      <SessionDetailHeader
-        session={session({ role: "lead", workers: 2, paused: true })}
-        locale="zh-CN"
-        forkTitle=""
-        sourceTitle={(id) => id}
-        delegationInStatusBar
-      />,
-    );
-    expect(screen.queryByText("项目 Agent · 已暂停")).not.toBeInTheDocument();
+  });
+});
+
+describe("session detail header", () => {
+  it("omits the Worker delegation line", () => {
+    const worker = session({ role: "worker", leadId: "private-parent", name: "worker-fixture" });
+    render(<SessionDetailHeader session={worker} locale="en-US" />);
+    expect(screen.queryByText(/Delegated by|private-parent/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["active", { role: "lead", workers: 2, paused: false }],
+    ["paused", { role: "lead", workers: 2, paused: true }],
+    [
+      "recovering",
+      { role: "lead", workers: 2, paused: true, recovering: true, reason: "usage-limit" },
+    ],
+  ] as const)("omits the Project Agent identity line while %s", (_, orchestration) => {
+    render(<SessionDetailHeader session={session(orchestration)} locale="zh-CN" />);
+    expect(screen.queryByText(/项目 Agent/)).not.toBeInTheDocument();
   });
 });

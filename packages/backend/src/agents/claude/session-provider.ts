@@ -67,9 +67,9 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   readonly #openedWorkerAdoptions = new Map<string, Promise<boolean>>();
   #openedWorker?: OpenedWorker;
 
-  *runningSessionIds(): Iterable<string> {
-    yield* this.managed.runningSessionIds();
-    yield* this.bridge.runningSessionIds();
+  *runningSessionIds(inspect?: (id: string) => void): Iterable<string> {
+    yield* this.managed.runningSessionIds(inspect);
+    yield* this.bridge.runningSessionIds(inspect);
   }
 
   constructor(

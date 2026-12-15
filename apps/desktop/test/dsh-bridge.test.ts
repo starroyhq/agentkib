@@ -47,6 +47,10 @@ import { admitControlReceipt } from "../../../packages/backend/src/sessions/cont
 import { stableJson } from "../../../packages/backend/src/sessions/control-admission";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { readPendingManagedCommands } from "../../../packages/backend/src/managed-ledger";
+import {
+  accountBlocking,
+  withAccountLaunch,
+} from "../../../packages/backend/src/sessions/account-blocking";
 import { DshSessionProvider } from "../../../packages/backend/src/agents/dsh/session-provider";
 import {
   DshHostQueue,
@@ -2217,6 +2221,9 @@ describe("DeepSeek Harness bridge", () => {
     );
     await waiting.promise;
     expect(f.bridge.live("ak-session-a", true)).toMatchObject({ status: "waiting-input" });
+    const provider = new DshSessionProvider(f.bridge);
+    expect([...provider.runningSessionIds()]).toEqual([]);
+    expect(accountBlocking(provider)).toEqual({ reason: "running-turn", count: 1 });
     const answer = { answers: [{ id: "q1", selected: ["Yes"] }] };
     f.dsh.nativeAnswers[0]!.resolve(answer);
     await expect(question).resolves.toEqual(answer);
@@ -3071,6 +3078,9 @@ describe("DeepSeek Harness bridge", () => {
       return (value.approvals as unknown[]).length > 0 && value;
     });
     expect(live.status).toBe("awaiting-approval");
+    const provider = new DshSessionProvider(f.bridge);
+    expect([...provider.runningSessionIds()]).toEqual([]);
+    expect(accountBlocking(provider)).toEqual({ reason: "running-turn", count: 1 });
     const approval = (live.approvals as any[])[0];
     expect(approval).toMatchObject({
       method: "dsh/approval",
@@ -3096,6 +3106,7 @@ describe("DeepSeek Harness bridge", () => {
       ),
     ).resolves.toBe("aborted");
     await until(() => (f.bridge.live("ak-session-a", true).approvals as unknown[]).length === 0);
+    expect(accountBlocking(provider)).toBeUndefined();
   });
 
   it.each([
@@ -4904,6 +4915,13 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
       sendEnabled: false,
       reason: "session-compacting",
     });
+    const provider = new DshSessionProvider(f.bridge);
+    const launch = vi.fn(async () => undefined);
+    expect([...provider.runningSessionIds()]).toEqual([]);
+    await expect
+      .soft(withAccountLaunch(provider, () => true, launch))
+      .rejects.toThrow("running-turn");
+    expect.soft(launch).not.toHaveBeenCalled();
     expect(features(f).compact).toEqual({ available: false, reason: "session-compacting" });
     expect(await f.control("send", { text: "after the compaction" })).toMatchObject({
       controlOutcome: "not-dispatched",
@@ -4911,6 +4929,8 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
     });
     release();
     await until(() => f.bridge.live("ak-session-a", true).sendEnabled === true);
+    expect(accountBlocking(provider)).toBeUndefined();
+
     expect(f.bridge.live("ak-session-a", true).activity).toBeNull();
     const page = await f.bridge.events("session-a", null, 50);
     expect(page.events.map((event) => event.content)).toEqual([
@@ -5713,6 +5733,9 @@ describe("DeepSeek Harness started in the background", () => {
       queueEnabled: false,
     };
     expect(f.bridge.live("ak-session-a", true)).toMatchObject(active);
+    const provider = new DshSessionProvider(f.bridge);
+    expect([...provider.runningSessionIds()]).toEqual([]);
+    expect(accountBlocking(provider)).toEqual({ reason: "running-turn", count: 1 });
     expect(published).toHaveBeenCalledWith(
       "ak-session-a",
       "state",
@@ -5727,6 +5750,7 @@ describe("DeepSeek Harness started in the background", () => {
 
     localTurn.mockResolvedValueOnce({ ...opened, size: 200, seq: 18, open: null });
     await f.bridge.refreshLocalTurns();
+    expect(accountBlocking(provider)).toBeUndefined();
     expect(f.bridge.live("ak-session-a", true)).toMatchObject({
       status: "unsupported",
       reason: "dsh-native-status-unknown",
@@ -5748,7 +5772,9 @@ describe("DeepSeek Harness started in the background", () => {
     await f.bridge.refreshLocalTurns();
     expect(f.bridge.live("ak-session-a", true)).toMatchObject(active);
 
+    expect(accountBlocking(provider)).toEqual({ reason: "running-turn", count: 1 });
     writer.mockReturnValue("free");
+    expect(accountBlocking(provider)).toBeUndefined();
     await f.bridge.refreshLocalTurns();
     expect(f.bridge.live("ak-session-a", true)).toMatchObject({
       status: "unsupported",

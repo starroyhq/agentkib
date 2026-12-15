@@ -3486,6 +3486,13 @@ describe("Worker control outcomes", () => {
       tools: orchestration.tools(),
       call: (name, input, callerWait) => orchestration.call(LEAD, name, input, { callerWait }),
     });
+    expect(endpoint.validateToolInput("worker_list", {})).toBe(true);
+    expect(endpoint.validateToolInput("worker_list", { scope: "future" })).toBe(false);
+    expect(
+      endpoint.validateToolInput("worker_send", { worker: "fixture", text: "synthetic" }),
+    ).toBe(true);
+    expect(endpoint.validateToolInput("worker_send", { worker: "fixture" })).toBe(false);
+    expect(endpoint.validateToolInput("worker_other", {})).toBe(false);
     cleanups.push(() => endpoint.close());
     const client = new Client({ name: "required-worker-arguments", version: "0" });
     await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url)));
@@ -9567,6 +9574,51 @@ describe("orchestration service", () => {
         orchestration.designate({ sessionId: "dsh-one", deviceId: DEVICE, workspaceId: "w1" }),
       ).toThrow("session-is-a-worker");
     });
+  });
+
+  it("leaves a degraded Codex command approval to the person even with delegated command scope", async () => {
+    const delivered: string[] = [];
+    const { lanes, calls, lives } = host();
+    const orchestration = service(lanes, directory(), "boot-1", (_lead, _device, text) => {
+      delivered.push(text);
+      return false;
+    });
+    orchestration.designate({ ...OWNER, scope: { approvals: ["command"], answers: true } });
+    await assignWorker(orchestration, "codex-existing");
+    lives.set("codex-existing", {
+      sessionId: "codex-existing",
+      status: "awaiting-approval",
+      revision: 7,
+      runtimeBootId: "boot",
+      turnId: "turn",
+      questions: [],
+      approvals: [
+        {
+          requestId: "approval-1",
+          turnId: "turn",
+          method: "item/commandExecution/requestApproval",
+          command: "pwd",
+          availableDecisions: ["accept", "decline", "cancel"],
+          supported: true,
+          unsupportedMetadata: [{ field: "proposedExecpolicyAmendment", type: "array" }],
+        },
+      ],
+    });
+    await orchestration.laneWaiting("codex-existing", "turn", "awaiting-approval");
+    expect(delivered.at(-1)).toMatch(/approval\n\nThe user decides in AgentKib/);
+    expect(
+      parse(await orchestration.call(LEAD, "worker_read", { worker: "worker-1" })),
+    ).toMatchObject({ waitingForUser: [{ id: "approval-1", youMayDecide: false }] });
+    expect(
+      parse(
+        await orchestration.call(LEAD, "worker_approve", {
+          worker: "worker-1",
+          approval: "approval-1",
+          decision: "accept",
+        }),
+      ),
+    ).toMatchObject({ accepted: false, reason: "approval-not-delegated" });
+    expect(calls).toEqual([]);
   });
 
   it("uses assigned DeepSeek Harness workers, whose approvals stay the user's", async () => {

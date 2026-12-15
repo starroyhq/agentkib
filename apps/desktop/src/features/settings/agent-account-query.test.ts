@@ -1,13 +1,19 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConversationSessionSummary } from "@/core/types";
 import { loginRefusalAgent } from "./agent-account-login-reasons";
 import {
   hasDesktopAgentAccount,
   resolveAccountActionState,
+  resolveUnavailableHintKey,
   runningWorkByAgent,
 } from "./agent-account-query";
+
+const here = dirname(fileURLToPath(import.meta.url));
 
 function session(
   id: string,
@@ -187,5 +193,63 @@ describe("resolveAccountActionState", () => {
         loading: false,
       }),
     ).toEqual({ kind: "ready" });
+  });
+});
+
+describe("resolveUnavailableHintKey (F3)", () => {
+  it("never claims CLI is missing when status proves CLI responded or installation evidence is absent", () => {
+    // Queue recheck failure preserves signed-in and loginAvailable=false with no blocking field.
+    expect(resolveUnavailableHintKey("codex", { state: "signed-in" }, true)).toBe(
+      "settings.accounts.hint.loginUnavailable",
+    );
+    expect(resolveUnavailableHintKey("codex", { state: "signed-in" }, undefined)).toBe(
+      "settings.accounts.hint.loginUnavailable",
+    );
+    expect(resolveUnavailableHintKey("codex", { state: "signed-in" }, false)).toBe(
+      "settings.accounts.hint.loginUnavailable",
+    );
+    expect(resolveUnavailableHintKey("claude-code", { state: "unknown" }, undefined)).toBe(
+      "settings.accounts.hint.loginUnavailable",
+    );
+    expect(resolveUnavailableHintKey("deepseek-harness", undefined, undefined)).toBe(
+      "settings.accounts.hint.loginUnavailable",
+    );
+  });
+
+  it("shows missing-installation hint only when explicit installation evidence reports not installed", () => {
+    expect(resolveUnavailableHintKey("codex", { state: "unknown" }, false)).toBe(
+      "settings.accounts.hint.cliUnavailable",
+    );
+    expect(resolveUnavailableHintKey("devin", { state: "unknown" }, false)).toBe(
+      "settings.accounts.hint.cliUnavailable",
+    );
+    expect(resolveUnavailableHintKey("deepseek-harness", { state: "unsupported" }, false)).toBe(
+      "settings.accounts.hint.appUnavailable",
+    );
+    expect(resolveUnavailableHintKey("antigravity", { state: "unsupported" }, true)).toBe(
+      "settings.accounts.hint.antigravityUnavailable",
+    );
+  });
+});
+
+describe("settings.accounts four-locale copy hygiene (S3)", () => {
+  it("keeps settings.accounts keys aligned across all 4 locales without trailing sentence periods", () => {
+    const locales = ["zh-CN", "zh-Hant", "ja-JP", "en-US"] as const;
+    const keySets: Record<string, string[]> = {};
+    for (const locale of locales) {
+      const json = JSON.parse(
+        readFileSync(join(here, `../../locales/${locale}.json`), "utf8"),
+      ) as Record<string, string>;
+      const accountKeys = Object.keys(json)
+        .filter((key) => key.startsWith("settings.accounts."))
+        .sort();
+      keySets[locale] = accountKeys;
+      for (const key of accountKeys) {
+        expect(json[key], `${locale} -> ${key}`).not.toMatch(/[。.!！]$/);
+      }
+    }
+    for (const locale of locales.slice(1)) {
+      expect(keySets[locale]).toEqual(keySets["zh-CN"]);
+    }
   });
 });

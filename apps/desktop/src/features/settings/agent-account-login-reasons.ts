@@ -1,4 +1,7 @@
-import type { LocalAgentAccountProvider } from "@agentkib/backend/local-runtime-ipc";
+import type {
+  LocalAgentAccountProvider,
+  LocalAgentAccountStatus,
+} from "@agentkib/backend/local-runtime-ipc";
 
 export const AGENT_ACCOUNT_PROVIDERS: readonly LocalAgentAccountProvider[] = [
   "codex",
@@ -7,6 +10,15 @@ export const AGENT_ACCOUNT_PROVIDERS: readonly LocalAgentAccountProvider[] = [
   "antigravity",
   "deepseek-harness",
 ];
+
+export type AccountNotInstalledHintKey =
+  | "settings.accounts.hint.cliUnavailable"
+  | "settings.accounts.hint.antigravityUnavailable"
+  | "settings.accounts.hint.appUnavailable";
+
+export type AccountUnavailableHintKey =
+  | AccountNotInstalledHintKey
+  | "settings.accounts.hint.loginUnavailable";
 
 export type AgentAccountProfile = {
   /** Whether official sign-in opens a system terminal or a standalone desktop application. */
@@ -19,11 +31,8 @@ export type AgentAccountProfile = {
   unsupportedStateKey:
     | "settings.accounts.state.checkInTerminal"
     | "settings.accounts.state.managedInApp";
-  /** Message key shown when loginAvailable is false without an active running guard. */
-  unavailableHintKey:
-    | "settings.accounts.hint.cliUnavailable"
-    | "settings.accounts.hint.antigravityUnavailable"
-    | "settings.accounts.hint.appUnavailable";
+  /** Message key shown when explicit installation evidence proves the CLI/app is missing. */
+  notInstalledHintKey: AccountNotInstalledHintKey;
   /** Optional standing hint shown while the provider is idle and available. */
   idleHintKey?: "settings.accounts.hint.antigravityTerminal";
 };
@@ -34,28 +43,28 @@ export const AGENT_ACCOUNT_PROFILES: Record<LocalAgentAccountProvider, AgentAcco
     supportsAuthRoot: false,
     terminalExcludesHost: false,
     unsupportedStateKey: "settings.accounts.state.checkInTerminal",
-    unavailableHintKey: "settings.accounts.hint.cliUnavailable",
+    notInstalledHintKey: "settings.accounts.hint.cliUnavailable",
   },
   "claude-code": {
     launcher: "terminal",
     supportsAuthRoot: false,
     terminalExcludesHost: false,
     unsupportedStateKey: "settings.accounts.state.checkInTerminal",
-    unavailableHintKey: "settings.accounts.hint.cliUnavailable",
+    notInstalledHintKey: "settings.accounts.hint.cliUnavailable",
   },
   devin: {
     launcher: "terminal",
     supportsAuthRoot: false,
     terminalExcludesHost: false,
     unsupportedStateKey: "settings.accounts.state.checkInTerminal",
-    unavailableHintKey: "settings.accounts.hint.cliUnavailable",
+    notInstalledHintKey: "settings.accounts.hint.cliUnavailable",
   },
   antigravity: {
     launcher: "terminal",
     supportsAuthRoot: true,
     terminalExcludesHost: true,
     unsupportedStateKey: "settings.accounts.state.checkInTerminal",
-    unavailableHintKey: "settings.accounts.hint.antigravityUnavailable",
+    notInstalledHintKey: "settings.accounts.hint.antigravityUnavailable",
     idleHintKey: "settings.accounts.hint.antigravityTerminal",
   },
   "deepseek-harness": {
@@ -63,7 +72,7 @@ export const AGENT_ACCOUNT_PROFILES: Record<LocalAgentAccountProvider, AgentAcco
     supportsAuthRoot: false,
     terminalExcludesHost: false,
     unsupportedStateKey: "settings.accounts.state.managedInApp",
-    unavailableHintKey: "settings.accounts.hint.appUnavailable",
+    notInstalledHintKey: "settings.accounts.hint.appUnavailable",
   },
 };
 
@@ -71,6 +80,28 @@ const ACCOUNT_PROVIDER_SET = new Set<string>(AGENT_ACCOUNT_PROVIDERS);
 
 export function isAgentAccountProvider(agent: string): agent is LocalAgentAccountProvider {
   return ACCOUNT_PROVIDER_SET.has(agent);
+}
+
+/**
+ * Resolves the disabled reason key when `loginAvailable` is false without an explicit blocking guard.
+ * Only reports "not installed" when there is positive evidence that the local CLI/app is absent and
+ * the CLI did not just return an active account state (e.g., signed-in + queue recheck failure).
+ */
+export function resolveUnavailableHintKey(
+  agent: LocalAgentAccountProvider,
+  status: Pick<LocalAgentAccountStatus, "state"> | undefined,
+  installed: boolean | undefined,
+): AccountUnavailableHintKey {
+  const profile = AGENT_ACCOUNT_PROFILES[agent];
+  const cliResponded =
+    status?.state === "signed-in" || status?.state === "signed-out" || status?.state === "external";
+  if (!cliResponded && installed === false) {
+    return profile.notInstalledHintKey;
+  }
+  if (!cliResponded && status && profile.terminalExcludesHost) {
+    return "settings.accounts.hint.antigravityUnavailable";
+  }
+  return "settings.accounts.hint.loginUnavailable";
 }
 
 /**

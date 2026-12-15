@@ -3661,11 +3661,20 @@ describe("a session row's menu on the desktop", () => {
     },
   );
 
-  it("offers inline confirmed desktop sign-in for login-refused worker candidates and hard-blocks running agents", async () => {
+  it("offers inline confirmed desktop sign-in for login-refused worker candidates, keeps rechecking across premature foreground returns until eligible, and never auto-assigns", async () => {
     const user = userEvent.setup();
-    const agentAccount = vi.fn(async ({ action }) =>
-      action === "status" ? { state: "signed-out", loginAvailable: true } : { started: "terminal" },
-    );
+    let statusCalls = 0;
+    const statusDone: Promise<unknown>[] = [];
+    let launchDeferred = deferred<{ started: "terminal" }>();
+    const agentAccount = vi.fn(({ action }: { agent: string; action: string }) => {
+      if (action === "status") {
+        statusCalls += 1;
+        const p = Promise.resolve({ state: "signed-out", loginAvailable: true });
+        statusDone.push(p);
+        return p;
+      }
+      return launchDeferred.promise;
+    });
     vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
     try {
       const lead = { ...summary("claude-code"), id: "lead-login", title: "Lead Session" };
@@ -3685,30 +3694,14 @@ describe("a session row's menu on the desktop", () => {
         title: "Busy Devin",
         continuation: { status: "running" },
       };
-      claudeRequest.mockResolvedValueOnce({
-        capable: true,
-        remaining: 4,
-        candidates: [
-          {
-            sessionId: "w-agy-login",
-            reason: "antigravity-login-required",
-            eligibility: {
-              executionSide: "agentkib",
-              actions: {},
-              availability: { available: false, reason: "antigravity-login-required" },
-            },
-          },
-          {
-            sessionId: "w-devin-login",
-            reason: "devin-login-required",
-            eligibility: {
-              executionSide: "agentkib",
-              actions: {},
-              availability: { available: false, reason: "devin-login-required" },
-            },
-          },
-        ],
-      });
+
+      const options1 = deferred<unknown>();
+      const options2 = deferred<unknown>();
+      const options3 = deferred<unknown>();
+      claudeRequest
+        .mockReturnValueOnce(options1.promise)
+        .mockReturnValueOnce(options2.promise)
+        .mockReturnValueOnce(options3.promise);
 
       render(
         <AppDialogProvider>
@@ -3720,8 +3713,40 @@ describe("a session row's menu on the desktop", () => {
         </AppDialogProvider>,
       );
 
-      const dialog = await screen.findByRole("dialog");
-      const devinSignIn = await within(dialog).findByRole("button", { name: "Sign in · Devin" });
+      await act(async () => {
+        options1.resolve({
+          capable: true,
+          remaining: 4,
+          candidates: [
+            {
+              sessionId: "w-agy-login",
+              reason: "antigravity-login-required",
+              eligibility: {
+                executionSide: "agentkib",
+                actions: {},
+                availability: { available: false, reason: "antigravity-login-required" },
+              },
+            },
+            {
+              sessionId: "w-devin-login",
+              reason: "devin-login-required",
+              eligibility: {
+                executionSide: "agentkib",
+                actions: {},
+                availability: { available: false, reason: "devin-login-required" },
+              },
+            },
+          ],
+        });
+        await options1.promise;
+        await Promise.all(statusDone);
+      });
+
+      const dialog = screen.getByRole("dialog");
+      const agyRowBtn = within(dialog).getByRole("button", { name: "AGY Worker" });
+      expect(agyRowBtn).toBeDisabled();
+
+      const devinSignIn = within(dialog).getByRole("button", { name: "Sign in · Devin" });
       expect(devinSignIn).toBeDisabled();
       expect(devinSignIn).toHaveAttribute("data-account-guard", "running");
 
@@ -3729,52 +3754,113 @@ describe("a session row's menu on the desktop", () => {
       expect(agySignIn).toBeEnabled();
       await user.click(agySignIn);
 
-      const confirm = await screen.findByRole("alertdialog");
+      const confirm = screen.getByRole("alertdialog");
       expect(within(confirm).getByText(/While agy stays open in the terminal/)).toBeVisible();
       expect(confirm.querySelectorAll("input, textarea, [contenteditable]")).toHaveLength(0);
       await user.click(within(confirm).getByRole("button", { name: "Open terminal to sign in" }));
-      await waitFor(() =>
-        expect(agentAccount).toHaveBeenCalledWith({ agent: "antigravity", action: "login" }),
-      );
-
-      // Returning to foreground after official sign-in reloads candidate eligibility automatically.
-      claudeRequest.mockResolvedValueOnce({
-        capable: true,
-        remaining: 4,
-        candidates: [
-          { sessionId: "w-agy-login", reason: null },
-          { sessionId: "w-devin-login", reason: "devin-login-required" },
-        ],
-      });
       await act(async () => {
-        window.dispatchEvent(new Event("focus"));
+        launchDeferred.resolve({ started: "terminal" });
+        await launchDeferred.promise;
       });
-      await waitFor(() => expect(claudeRequest).toHaveBeenCalledTimes(2));
+      expect(agentAccount).toHaveBeenCalledWith({ agent: "antigravity", action: "login" });
+
+      let nowMs = 10_000;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+      try {
+        // F2: 1st premature foreground return before sign-in completes still reports login-required.
+        await act(async () => {
+          window.dispatchEvent(new Event("focus"));
+          options2.resolve({
+            capable: true,
+            remaining: 4,
+            candidates: [
+              { sessionId: "w-agy-login", reason: "antigravity-login-required" },
+              { sessionId: "w-devin-login", reason: "devin-login-required" },
+            ],
+          });
+          await options2.promise;
+        });
+        expect(claudeRequest).toHaveBeenCalledTimes(2);
+        expect(within(dialog).getByRole("button", { name: "AGY Worker" })).toBeDisabled();
+        expect(within(dialog).getByRole("button", { name: "Sign in · Antigravity" })).toBeVisible();
+
+        // F2: 2nd foreground return after completing sign-in re-checks eligibility and enables candidate.
+        nowMs += 6_000;
+        await act(async () => {
+          window.dispatchEvent(new Event("focus"));
+          options3.resolve({
+            capable: true,
+            remaining: 4,
+            candidates: [
+              { sessionId: "w-agy-login", reason: null },
+              { sessionId: "w-devin-login", reason: "devin-login-required" },
+            ],
+          });
+          await options3.promise;
+        });
+        expect(claudeRequest).toHaveBeenCalledTimes(3);
+        const recoveredAgyBtn = within(dialog).getByRole("button", { name: "AGY Worker" });
+        expect(recoveredAgyBtn).toBeEnabled();
+        expect(recoveredAgyBtn).toHaveAttribute("aria-pressed", "false");
+        expect(within(dialog).queryByRole("button", { name: "Sign in · Antigravity" })).toBeNull();
+        expect(claudeRequest).not.toHaveBeenCalledWith(
+          expect.objectContaining({ operation: "lead-assign-workers" }),
+        );
+
+        // Once recovered, subsequent foreground returns stop re-reading eligibility.
+        nowMs += 6_000;
+        await act(async () => {
+          window.dispatchEvent(new Event("focus"));
+          await Promise.resolve();
+        });
+        expect(claudeRequest).toHaveBeenCalledTimes(3);
+        expect(statusCalls).toBeGreaterThanOrEqual(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
 
       // Lead-level login refusal also exposes confirmed inline sign-in in the dialog footer.
       cleanup();
-      claudeRequest.mockReset().mockResolvedValueOnce({
-        capable: false,
-        reason: "claude-auth-failed",
-        remaining: 0,
-        candidates: [],
-      });
+      claudeRequest.mockReset();
+      const leadOptions = deferred<unknown>();
+      claudeRequest.mockReturnValueOnce(leadOptions.promise);
       agentAccount.mockClear();
+      statusDone.length = 0;
+      launchDeferred = deferred<{ started: "terminal" }>();
+
+      const devinLead = { ...summary("devin"), id: "lead-devin-login", title: "Devin Lead" };
       render(
         <AppDialogProvider>
-          <SessionWorkerAssignmentDialog session={lead} sessions={[lead]} onClose={() => {}} />
+          <SessionWorkerAssignmentDialog
+            session={devinLead}
+            sessions={[devinLead]}
+            onClose={() => {}}
+          />
         </AppDialogProvider>,
       );
-      const leadSignIn = await screen.findByRole("button", { name: "Sign in · Claude Code" });
+      await act(async () => {
+        leadOptions.resolve({
+          capable: false,
+          reason: "devin-login-required",
+          remaining: 0,
+          candidates: [],
+        });
+        await leadOptions.promise;
+        await Promise.all(statusDone);
+      });
+
+      const leadSignIn = screen.getByRole("button", { name: "Sign in · Devin" });
       expect(leadSignIn).toBeEnabled();
       await user.click(leadSignIn);
-      const leadConfirm = await screen.findByRole("alertdialog");
+      const leadConfirm = screen.getByRole("alertdialog");
       await user.click(
         within(leadConfirm).getByRole("button", { name: "Open terminal to sign in" }),
       );
-      await waitFor(() =>
-        expect(agentAccount).toHaveBeenCalledWith({ agent: "claude-code", action: "login" }),
-      );
+      await act(async () => {
+        launchDeferred.resolve({ started: "terminal" });
+        await launchDeferred.promise;
+      });
+      expect(agentAccount).toHaveBeenCalledWith({ agent: "devin", action: "login" });
     } finally {
       vi.unstubAllGlobals();
     }

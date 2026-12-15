@@ -261,8 +261,17 @@ function WorkerAssignmentDialog({
       revokeTrustAuthorization();
     };
   }, [revokeTrustAuthorization]);
+  const pendingLoginTargetsRef = useRef(
+    new Map<LocalAgentAccountProvider, { launchedAtResponseId: number }>(),
+  );
+  const [trackedLogin, setTrackedLogin] = useState<{
+    agent: LocalAgentAccountProvider;
+    launchedAtResponseId: number;
+  } | null>(null);
   const closeDialog = () => {
     dialogOpenRef.current = false;
+    pendingLoginTargetsRef.current.clear();
+    setTrackedLogin(null);
     revokeTrustAuthorization();
     onClose();
   };
@@ -501,6 +510,7 @@ function WorkerAssignmentDialog({
       ? params.workers.filter((id): id is string => typeof id === "string")
       : [];
     setActionFailure(null);
+    setTrackedLogin(null);
     setTrustFeedback(null);
     revokeTrustAuthorization();
     setBusy(true);
@@ -562,20 +572,37 @@ function WorkerAssignmentDialog({
     if (confirmed) await change({ operation: "lead-worker-remove", worker: candidate.sessionId });
   }
 
-  const pendingLoginReload = useRef(false);
+  const busyRef = useRef(busy);
+  useLayoutEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+  const currentResponseIdRef = useRef(currentResponse?.id ?? 0);
+  useLayoutEffect(() => {
+    currentResponseIdRef.current = currentResponse?.id ?? 0;
+  }, [currentResponse?.id]);
+  const trackLoginTarget = (agent: LocalAgentAccountProvider) => {
+    const launchedAtResponseId = currentResponseIdRef.current;
+    pendingLoginTargetsRef.current.set(agent, { launchedAtResponseId });
+    setTrackedLogin({ agent, launchedAtResponseId });
+  };
   const accountLogin = useAgentAccountLogin({
     sessions,
-    onLaunched: () => {
-      pendingLoginReload.current = true;
+    onLaunchRequested: trackLoginTarget,
+    onLaunched: (agent) => {
+      trackLoginTarget(agent);
     },
   });
 
   useEffect(() => {
-    return subscribeSessionForegroundRefresh(() => {
-      if (!pendingLoginReload.current) return;
-      pendingLoginReload.current = false;
+    const targets = pendingLoginTargetsRef.current;
+    const stop = subscribeSessionForegroundRefresh(() => {
+      if (targets.size === 0 || busyRef.current) return;
       reload();
     });
+    return () => {
+      stop();
+      targets.clear();
+    };
   }, []);
 
   async function openDevinLogin() {
@@ -954,6 +981,42 @@ function WorkerAssignmentDialog({
   const leadLoginRecovery = accountLogin.available
     ? loginRefusalAgent(session.agent, leadBlockingReason)
     : undefined;
+  const unresolvedLoginAgents = new Set<LocalAgentAccountProvider>();
+  const leadLoginAgent = loginRefusalAgent(session.agent, leadBlockingReason);
+  if (leadLoginAgent) unresolvedLoginAgents.add(leadLoginAgent);
+  for (const { row, candidate } of displayedCandidates) {
+    if (candidate?.assigned) continue;
+    const candidateAgent = loginRefusalAgent(row.agent, candidateReasonOf(candidate));
+    if (candidateAgent) unresolvedLoginAgents.add(candidateAgent);
+  }
+  const readLoginAgent = loginRefusalAgent(session.agent, readFailure?.code);
+  if (readLoginAgent) unresolvedLoginAgents.add(readLoginAgent);
+  const unresolvedLoginAgentsKey = [...unresolvedLoginAgents].sort().join(",");
+  const actionLoginFailureAgent = actionFailure
+    ? loginRefusalAgent(actionLoginAgentHint, actionFailure.failure.code)
+    : undefined;
+  const visibleActionFailure =
+    actionFailure &&
+    trackedLogin &&
+    currentResponse &&
+    currentResponse.id > trackedLogin.launchedAtResponseId &&
+    actionLoginFailureAgent === trackedLogin.agent &&
+    !unresolvedLoginAgents.has(trackedLogin.agent)
+      ? null
+      : actionFailure;
+
+  // Keep re-reading across premature foreground returns until a fresh options response confirms
+  // that the tracked login refusal cleared or its target is no longer present.
+  useEffect(() => {
+    if (!currentResponse) return;
+    const unresolved = new Set(unresolvedLoginAgentsKey ? unresolvedLoginAgentsKey.split(",") : []);
+    for (const [agent, entry] of pendingLoginTargetsRef.current) {
+      if (currentResponse.id <= entry.launchedAtResponseId) continue;
+      if (!unresolved.has(agent)) {
+        pendingLoginTargetsRef.current.delete(agent);
+      }
+    }
+  }, [currentResponse, unresolvedLoginAgentsKey]);
 
   return (
     <>
@@ -991,16 +1054,16 @@ function WorkerAssignmentDialog({
               </div>
             )}
           </DialogHeader>
-          {actionFailure && (
+          {visibleActionFailure && (
             <div
               role="alert"
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-sm text-destructive-text"
             >
-              <span>{projectAgentReasonPhrase(locale, actionFailure.failure.code)}</span>
-              {renderRecovery(actionFailure.failure.recovery, {
+              <span>{projectAgentReasonPhrase(locale, visibleActionFailure.failure.code)}</span>
+              {renderRecovery(visibleActionFailure.failure.recovery, {
                 targetLeadId: actionOwnerLeadId,
                 trustTargetSessionId: actionTrustTargetId,
-                loginReason: actionFailure.failure.code,
+                loginReason: visibleActionFailure.failure.code,
                 loginAgentHint: actionLoginAgentHint,
               })}
             </div>

@@ -144,12 +144,13 @@ export async function scopedProjectAgentRequest<T>(
   admissions: ActiveAssignmentAdmissions,
   run: (scope: ProjectAgentRequestScope) => Promise<T>,
 ): Promise<T> {
-  const assigning =
-    params.deviceId !== PROJECT_AGENT_LOCAL_OWNER &&
-    params.operation === REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT.assignOperation;
+  const assignment = params.operation === REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT.assignOperation;
+  const assigning = params.deviceId !== PROJECT_AGENT_LOCAL_OWNER && assignment;
   let tracked: ReturnType<ActiveAssignmentAdmissions["track"]> | undefined;
   let enteredRegistration = false;
   try {
+    if (assignment && Object.hasOwn(params, "teamPosition"))
+      throw new Error(REMOTE_ERROR_CODES.operationUnavailable);
     const sessionId = projectAgentId(params.sessionId);
     const deviceId = projectAgentId(params.deviceId);
     const assignmentWorkspaces = remoteAssignmentWorkspaces(params, deviceId);

@@ -1,3 +1,6 @@
+import { assignExistingWorkers } from "./orchestration/assign-existing-workers";
+import { saveTeam, type SaveTeam } from "./orchestration/team-template/save";
+import type { TeamAssignment, TeamRevisionIssuer } from "./orchestration/team-template/seat";
 import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
@@ -38,8 +41,6 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
-  PROJECT_AGENT_ASSIGN_BATCH_MAX,
-  PROJECT_AGENT_MAX_WORKERS,
   parseClaudeSlashCommand,
   sessionProjectAgentPlatformSupported,
   sessionProviderCapabilities,
@@ -57,12 +58,7 @@ import {
 } from "./project-agent-eligibility";
 import { reviewLeadPause, type WorkerReview } from "./worker-review/model";
 import { WorkerReviewRuntime } from "./worker-review/runtime";
-import {
-  ActiveAssignmentAdmissions,
-  assignmentWorkspaceAccess,
-  verifyAssignmentProject,
-  projectAssignmentOptions,
-} from "./orchestration-assignment";
+import { ActiveAssignmentAdmissions, projectAssignmentOptions } from "./orchestration-assignment";
 import type { AssignWorkersInput } from "./orchestration-assignment-project";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
 import {
@@ -484,6 +480,10 @@ export class OrchestrationService {
     sessionId: string,
     workspaceId?: string,
   ): Promise<ProjectAgentLeadEligibility> {
+    return leadEligibility(await this.#leadRoleFacts(sessionId, workspaceId));
+  }
+
+  async #leadRoleFacts(sessionId: string, workspaceId?: string): Promise<ProviderRoleFacts> {
     const blocked = this.#providerBlock(this.lanes.session(sessionId)?.agent);
     const read = blocked ? undefined : this.lanes.projectAgentRole?.(sessionId, "lead");
     const facts = read
@@ -498,7 +498,7 @@ export class OrchestrationService {
     if (this.registry.leadOfLane(sessionId)) facts.reason = REMOTE_ERROR_CODES.sessionIsAWorker;
     else if (!workspaceId || !this.lanes.workspaces().some(({ id }) => id === workspaceId))
       facts.reason ??= REMOTE_ERROR_CODES.sessionWorkspaceUnavailable;
-    return leadEligibility(facts);
+    return facts;
   }
 
   #workerEligibility = async (
@@ -548,109 +548,36 @@ export class OrchestrationService {
     });
   }
 
-  /** Attach existing sessions directly, without creating or sending to any worker. */
-  async assignWorkers({
-    sessionId,
-    deviceId,
-    workspaceId,
-    workers,
-    authorizedWorkspaceIds,
-    assignmentProject,
-    mayDelegateApprovals,
-    admission,
-    beforeRegistration,
-    prepareLead,
-  }: AssignWorkersInput): Promise<{ designated: boolean }> {
-    if (!workers.length || new Set(workers).size !== workers.length)
-      throw new Error(REMOTE_ERROR_CODES.invalidLeadRequest);
-    if (workers.length > PROJECT_AGENT_ASSIGN_BATCH_MAX)
-      throw new Error(REMOTE_ERROR_CODES.workerLimitReached);
-    if (workers.includes(sessionId)) throw new Error(REMOTE_ERROR_CODES.sessionIsAProjectAgent);
-    const access = assignmentWorkspaceAccess(
-      authorizedWorkspaceIds,
-      (id) => this.lanes.session(id)?.workspaceId,
-    );
-    const verifyProject = () =>
-      verifyAssignmentProject(
-        sessionId,
-        assignmentProject,
-        authorizedWorkspaceIds,
-        this.lanes,
-        access,
-      );
-    const requireScope = (lead: Lead | null) => {
-      access.require(sessionId, workspaceId);
-      if (!lead) return [];
-      const scope = this.#effectiveScope(lead, workspaceId);
-      requireLeadWorkspaces(scope, authorizedWorkspaceIds);
-      if (scope.approvals?.length && !mayDelegateApprovals)
-        throw new Error(REMOTE_ERROR_CODES.permissionDenied);
-      for (const lane of lead.lanes) access.require(lane.sessionId, lane.workspaceId);
-      return scope.workspaceIds;
-    };
-    admission?.throwIfAborted();
-    if (authorizedWorkspaceIds) requireScope(this.registry.get(sessionId));
-    verifyProject();
-    this.#requireProvider(this.lanes.session(sessionId)?.agent);
-    const candidates = await Promise.all(
-      workers.map(async (id) => {
-        access.require(id);
-        const summary = this.#workerSession(id);
-        const role = await readWorkerRole(this.lanes, id, summary.agent, "assign");
-        if (role.reason) throw new Error(role.reason);
-        return { ...summary, id, verifyAssignment: role.verifyAssignment };
-      }),
-    );
-    admission?.throwIfAborted();
-    const { availability } = await this.leadEligibility(sessionId, workspaceId);
-    admission?.throwIfAborted();
-    if (!availability.available) throw new Error(availability.reason);
-    const candidateWorkspaces = [workspaceId, ...candidates.map((worker) => worker.workspaceId)];
-    const requireRegistered = (existing: readonly string[] = []) => {
-      const registered = new Set(this.lanes.workspaces().map(({ id }) => id));
-      if ([...candidateWorkspaces, ...existing].some((id) => !registered.has(id)))
-        throw new Error(REMOTE_ERROR_CODES.invalidLeadWorkspaces);
-    };
-    requireRegistered(authorizedWorkspaceIds ? requireScope(this.registry.get(sessionId)) : []);
-    const register = () => {
-      admission?.throwIfAborted();
-      verifyProject();
-      return this.registry.registerWorkers(
-        sessionId,
-        (lead, names) => {
-          if (authorizedWorkspaceIds) requireRegistered(requireScope(lead));
-          if (lead.paused) throw new Error(REMOTE_ERROR_CODES.delegationPaused);
-          if (lead.lanes.length + candidates.length > PROJECT_AGENT_MAX_WORKERS)
-            throw new Error(REMOTE_ERROR_CODES.workerLimitReached);
-          let number = 1;
-          const assigned = candidates.map((worker) => {
-            access.require(worker.id);
-            const current = this.#workerSession(worker.id);
-            if (current.agent !== worker.agent || current.workspaceId !== worker.workspaceId)
-              throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
-            worker.verifyAssignment?.();
-            while (names.has(`worker-${number}`)) number++;
-            const name = `worker-${number++}`;
-            return this.#newLane(name, worker.id, worker.workspaceId, worker.agent);
-          });
-          // The owner who assigns the sessions authorizes the expanded scope.
-          lead.deviceId = deviceId;
-          lead.scope = this.#effectiveScope(lead, workspaceId, assigned);
-          return assigned;
+  assignWorkers(input: AssignWorkersInput, position?: TeamAssignment) {
+    return assignExistingWorkers(
+      this.registry,
+      this.lanes,
+      input,
+      {
+        requireLeadProvider: (id) => this.#requireProvider(this.lanes.session(id)?.agent),
+        workerSession: (id) => this.#workerSession(id),
+        leadEligibility: async (id, workspace) => {
+          const facts = await this.#leadRoleFacts(id, workspace);
+          return { ...leadEligibility(facts), verifyAssignment: facts.verifyAssignment };
         },
-        null,
-        () => ({
-          sessionId,
-          deviceId,
-          createdAt: new Date().toISOString(),
-          paused: false,
-          reason: null,
-          scope: defaultLeadScope([workspaceId]),
-        }),
-        beforeRegistration,
-      );
+        newLane: (name, id, workspace, agent) => this.#newLane(name, id, workspace, agent),
+      },
+      position,
+    );
+  }
+
+  async saveTeamTemplate(input: SaveTeam, issueRevision: TeamRevisionIssuer): Promise<void> {
+    input.assertCurrent();
+    const facts = await this.#leadRoleFacts(input.sessionId, input.workspaceId);
+    const { availability } = leadEligibility(facts);
+    if (!availability.available) throw new Error(availability.reason);
+    const assertCurrent = () => {
+      input.assertCurrent();
+      this.#requireProvider(this.lanes.session(input.sessionId)?.agent);
+      facts.verifyAssignment?.();
     };
-    return prepareLead ? prepareLead(register) : register();
+    const removed = saveTeam(this.registry, this.lanes, { ...input, assertCurrent }, issueRevision);
+    for (const lane of removed) this.#workerRemoved(input.sessionId, lane.sessionId, lane.id);
   }
 
   /** Changes delegation settings and the device responsible for them. */
@@ -770,6 +697,10 @@ export class OrchestrationService {
       },
       outcome === "session-deleted" ? worker : undefined,
     );
+    this.#workerRemoved(sessionId, worker, laneId);
+  }
+
+  #workerRemoved(sessionId: string, worker: string, laneId: string) {
     this.#interventions.delete(worker);
     this.#notifications.remove(sessionId, laneId);
     this.lanes.workerQueueChanged?.(worker);

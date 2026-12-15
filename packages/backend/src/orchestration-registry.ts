@@ -161,6 +161,9 @@ export type Lane = {
   title: string | null;
   pendingTaskTitles?: Array<{ requestId: string; title: string }>;
   role?: WorkerRole;
+  positionId?: string;
+  roleId?: string;
+  temporaryTeamCover?: number;
   roleDelivery?: WorkerRoleDelivery;
   latestTaskStart?: { requestId: string; turnId: string; bootId: string; startedAt: number };
   // Compatibility: Older hosts preserve the optional continuation claim in the lane JSON.
@@ -217,6 +220,8 @@ export type Lead = {
   previousLeadSessionId?: string;
   transferredAt?: string;
   revision: number;
+  teamRevision?: number;
+  tier?: number;
   paused: boolean;
   reason: string | null;
   /** A person's next message resumes the pause created by Stop. */
@@ -356,6 +361,7 @@ export class LeadRegistry {
       unsupportedLanes: unknown[],
     ) => { lead: Lead | null; value: T },
     deletedSessionId?: string,
+    teamSave?: { assertCurrent(): void },
   ) {
     const database = this.#open();
     try {
@@ -368,10 +374,22 @@ export class LeadRegistry {
       const previousReports =
         this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
       const previousLanes = stored?.lead.lanes.slice() ?? [];
+      const previousTeamRevision = stored?.lead.teamRevision;
       const settled: string[] = [];
       let trimmed = 0;
       const withdraw = (lane: Lane) => {
         const tasks = withdrawWorkerQueue(database, sessionId, lane);
+        if (teamSave) {
+          // Only the ordinary withdrawal supplies positive evidence that pending work was cancelled.
+          const cancelled = new Set(tasks.map(({ origin }) => origin));
+          if (
+            pendingWorkerTaskRequestIds(database, sessionId, lane.id).some(
+              (id) => !cancelled.has(id),
+            ) ||
+            lane.pendingTaskTitles?.some(({ requestId }) => !cancelled.has(requestId))
+          )
+            throw new Error(REMOTE_ERROR_CODES.workerStateUnavailable);
+        }
         for (const task of tasks) {
           settled.push(task.origin);
           if (task.attempt) settled.push(task.attempt);
@@ -400,6 +418,11 @@ export class LeadRegistry {
           ({ id }) => !lead.lanes.some((lane) => lane.id === id),
         );
         if (removedLanes.length) {
+          if (
+            previousTeamRevision === lead.teamRevision &&
+            removedLanes.some(({ positionId }) => positionId !== undefined)
+          )
+            delete lead.teamRevision;
           for (const lane of removedLanes) {
             for (const task of withdraw(lane)) {
               addLeadRecord(lead, "send", lane.id, task.origin, "not-dispatched");
@@ -430,6 +453,7 @@ export class LeadRegistry {
           );
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
+      teamSave?.assertCurrent();
       database.exec("COMMIT");
       publishRoleChanges(this.dataDir, previousRoles, roleSnapshot(lead));
       if (trimmed) console.warn(`AgentKib trimmed ${trimmed} released Worker task identities`);
@@ -1040,13 +1064,19 @@ export class LeadRegistry {
    */
   registerWorkers(
     sessionId: string,
-    workers: (lead: Lead, usedNames: ReadonlySet<string>) => Lane[],
+    workers: (
+      lead: Lead,
+      usedNames: ReadonlySet<string>,
+      context: { database: DatabaseSync; unsupportedLanes: readonly unknown[] },
+    ) => Lane[],
     requestId: string | null,
     create?: () => NewLead,
     beforePersist?: () => void,
+    existingWorker?: string,
   ): { designated: boolean } {
     return this.#transaction(sessionId, (current, database, unsupportedLanes) => {
       this.#assertRoleAdmission(sessionId);
+      if (existingWorker) this.#assertRoleAdmission(existingWorker);
       if (this.#hasWorker(database, sessionId))
         throw new Error(REMOTE_ERROR_CODES.sessionIsAWorker);
       let lead = current;
@@ -1058,7 +1088,7 @@ export class LeadRegistry {
       for (const lane of unsupportedLanes)
         if (lane && typeof lane === "object" && "name" in lane && typeof lane.name === "string")
           names.add(lane.name);
-      const lanes = workers(lead, names);
+      const lanes = workers(lead, names, { database, unsupportedLanes });
       if (lead.lanes.length + unsupportedLanes.length + lanes.length > PROJECT_AGENT_MAX_WORKERS)
         throw new Error("worker-limit-reached");
       const sessions = new Set<string>();
@@ -1079,6 +1109,35 @@ export class LeadRegistry {
       beforePersist?.();
       return { lead, value: { designated: current === null } };
     });
+  }
+
+  updateTeam<T>(
+    sessionId: string,
+    assertCurrent: () => void,
+    change: (
+      database: DatabaseSync,
+      lead: Lead,
+      unsupportedLanes: readonly unknown[],
+      peers: readonly { lead: Lead; unsupportedLanes: readonly unknown[] }[],
+    ) => T,
+  ): T {
+    return this.#transaction(
+      sessionId,
+      (lead, database, unsupportedLanes) => {
+        this.#assertRoleAdmission(sessionId);
+        if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+        assertCurrent();
+        const peers = database
+          .prepare("SELECT record FROM orchestration_leads WHERE session_id<>?")
+          .all(sessionId)
+          .map(({ record }) => this.#readRecord(String(record)));
+        const value = change(database, lead, unsupportedLanes, peers);
+        lead.revision++;
+        return { lead, value };
+      },
+      undefined,
+      { assertCurrent },
+    );
   }
 
   /** Old-session UI callers must scope the destination independently of the retired source. */

@@ -76,6 +76,8 @@ const field = (value: unknown, max = 256): string => {
 };
 
 async function assignLocalWorkers(deps: LocalClaudeDependencies, input: Record<string, unknown>) {
+  if (Object.hasOwn(input, "teamPosition"))
+    throw new Error(REMOTE_ERROR_CODES.operationUnavailable);
   const sessionId = field(input.sessionId);
   const workers = assignmentWorkers(input.workers);
   const project = workerAssignmentProject(await deps.runtime({ operation: "catalog" }), sessionId);
@@ -187,6 +189,8 @@ async function localClaudeRequestInner(
     });
   if (operation === "codex-workspace-resume-preview") {
     const intent = record(input.intent);
+    if (intent.operation === "lead-assign-workers" && Object.hasOwn(intent, "teamPosition"))
+      throw new Error(REMOTE_ERROR_CODES.operationUnavailable);
     const sessionId = field(input.sessionId);
     if (
       intent.sessionId !== sessionId &&

@@ -1,3 +1,4 @@
+import { ActiveAssignmentAdmissions } from "../../../packages/backend/src/orchestration-assignment";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
@@ -80,7 +81,14 @@ import { LeadRegistry } from "../../../packages/backend/src/orchestration-regist
 import {
   assignedWorkersInput,
   authorizedLeadWorkspaces,
+  scopedProjectAgentRequest,
 } from "../../../packages/backend/src/orchestration-request";
+import { SOFTWARE_DEVELOPMENT } from "../../../packages/backend/src/orchestration/team-template/builtins";
+import {
+  ensureTeamTables,
+  putTeamBinding,
+  readTeamWorkspace,
+} from "../../../packages/backend/src/orchestration/team-template/store";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
 import {
   leadReportDeliveryArgs,
@@ -9428,6 +9436,265 @@ describe("orchestration service", () => {
         reason: "delegation-paused",
       });
       expect(calls).toEqual([]);
+    });
+
+    it.each(["agentkib-local-owner", DEVICE])(
+      "rejects an unadvertised position assignment before provider preparation for %s",
+      async (deviceId) => {
+        const run = vi.fn(async () => ({ designated: true }));
+        await expect(
+          scopedProjectAgentRequest(
+            {
+              sessionId: LEAD,
+              deviceId,
+              authorizedWorkspaceIds: ["w1"],
+              operation: "lead-assign-workers",
+              workers: ["existing"],
+              teamPosition: undefined,
+            },
+            new ActiveAssignmentAdmissions(),
+            run,
+          ),
+        ).rejects.toThrow(codes.operationUnavailable);
+        expect(run).not.toHaveBeenCalled();
+      },
+    );
+
+    describe("single-position assignment", () => {
+      function team() {
+        const root = directory();
+        const { lanes, calls } = host({
+          assignmentProjectKey: (participants) =>
+            participants.every(({ workspaceId }) => workspaceId !== "w9")
+              ? "repository:fixture"
+              : undefined,
+        });
+        const orchestration = service(lanes, root, undefined, undefined, () => true);
+        orchestration.designate(OWNER);
+        const database = openManagedLedger(root)!;
+        try {
+          beginManagedLedgerWrite(database);
+          ensureTeamTables(database);
+          putTeamBinding(database, "w1", { templateId: SOFTWARE_DEVELOPMENT, revision: 1 });
+          database.exec("COMMIT");
+        } finally {
+          database.close();
+        }
+        let sequence = 41;
+        const issueRevision = () => ++sequence;
+        orchestration.registry.update(LEAD, (lead) => {
+          lead.teamRevision = 41;
+          lead.tier = 3;
+        });
+        const assign = (
+          worker = WORKER,
+          positionId = "pos-dev-1",
+          expectedTeamRevision = 41,
+          extra = {},
+        ) =>
+          orchestration.assignWorkers(
+            { ...OWNER, workers: [worker], ...extra },
+            {
+              selection: { expectedRevision: 1, expectedTeamRevision, positionId },
+              issueRevision,
+              assertCurrent: () => {},
+            },
+          );
+        return { orchestration, calls, root, assign, issueRevision };
+      }
+
+      it("only gives a vacant seat to one caller and keeps the workspace revision fixed", async () => {
+        const { orchestration, calls, root, assign } = team();
+        const results = await Promise.allSettled([assign(), assign("codex-branch")]);
+        expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+        expect(orchestration.status(LEAD)).toMatchObject({
+          teamRevision: 42,
+          lanes: [{ positionId: "pos-dev-1" }],
+        });
+        expect(readTeamWorkspace(root, "w1").revision).toBe(1);
+        expect(calls).toEqual([]);
+      });
+
+      it("rejects an old revision after release and immediate reappointment of the same session", async () => {
+        const { orchestration, calls, assign } = team();
+        const first = orchestration.status(LEAD)!;
+        expect(await orchestration.release(LEAD)).toBe(true);
+        orchestration.designate(OWNER);
+        orchestration.registry.update(LEAD, (lead) => {
+          lead.createdAt = first.createdAt;
+        });
+        await expect(assign()).rejects.toThrow(codes.workerAssignmentChanged);
+        expect(orchestration.status(LEAD)?.lanes).toEqual([]);
+        expect(calls).toEqual([]);
+
+        // Simulate the next activated lifecycle without relying on the wall clock or the old id.
+        orchestration.registry.update(LEAD, (lead) => {
+          lead.teamRevision = 80;
+          lead.tier = 3;
+        });
+        await expect(assign()).rejects.toThrow(codes.workerAssignmentChanged);
+      });
+
+      it("uses an existing unseated lane without reopening the Worker", async () => {
+        const { orchestration, calls, assign } = team();
+        await assignWorker(orchestration);
+        const lane = orchestration.status(LEAD)!.lanes[0]!;
+        await expect(assign()).resolves.toEqual({ designated: false });
+        expect(orchestration.status(LEAD)?.lanes).toEqual([
+          expect.objectContaining({ ...lane, positionId: "pos-dev-1", roleId: "backend" }),
+        ]);
+        expect(calls).toEqual([]);
+      });
+
+      it("keeps an already-created session after another caller takes the selected seat", async () => {
+        const { orchestration, calls, assign } = team();
+        await assign();
+        await expect(assign("codex-branch")).rejects.toThrow(codes.workerAssignmentChanged);
+        expect(orchestration.status(LEAD)?.lanes.map(({ sessionId }) => sessionId)).toEqual([
+          WORKER,
+        ]);
+        await expect(assign("codex-branch", "pos-review", 42)).resolves.toEqual({
+          designated: false,
+        });
+        expect(calls).toEqual([]);
+      });
+
+      it("keeps replacement with an occupied seat on the P37 boundary", async () => {
+        const { orchestration, calls, assign, issueRevision } = team();
+        await assign();
+        const before = orchestration.status(LEAD);
+        await expect(
+          orchestration.assignWorkers(
+            { ...OWNER, workers: ["codex-branch"] },
+            {
+              selection: {
+                positionId: "pos-dev-1",
+                expectedRevision: 1,
+                expectedTeamRevision: 42,
+                replaceSessionId: WORKER,
+              },
+              issueRevision,
+              assertCurrent: () => {},
+            },
+          ),
+        ).rejects.toThrow(codes.operationUnavailable);
+        expect(orchestration.status(LEAD)).toEqual(before);
+        expect(calls).toEqual([]);
+      });
+
+      it("keeps another lead's tier and seat unchanged when saving a tier", async () => {
+        const { orchestration, calls, root, issueRevision } = team();
+        const other = "claude-other";
+        orchestration.designate({ ...OWNER, sessionId: other });
+        orchestration.registry.update(other, (lead) => {
+          lead.teamRevision = 40;
+          lead.tier = 2;
+        });
+        const before = orchestration.status(other);
+        await orchestration.saveTeamTemplate(
+          {
+            sessionId: LEAD,
+            workspaceId: "w1",
+            templateId: SOFTWARE_DEVELOPMENT,
+            tier: 5,
+            expectedRevision: 1,
+            expectedTeamRevision: 41,
+            assertCurrent: () => {},
+          },
+          issueRevision,
+        );
+        expect(orchestration.status(LEAD)).toMatchObject({ tier: 5, teamRevision: 42 });
+        expect(orchestration.status(other)).toEqual(before);
+        expect(readTeamWorkspace(root, "w1").revision).toBe(1);
+        expect(calls).toEqual([]);
+      });
+
+      it("shrinks only the confirmed seat and uses the ordinary post-commit queue notification", async () => {
+        const { orchestration, calls, assign, issueRevision, root } = team();
+        const queueChanged = vi.fn();
+        orchestration.lanes.workerQueueChanged = queueChanged;
+        await assign(WORKER, "pos-arch");
+        const source = orchestration.status(LEAD);
+        const save = (confirmedRemovals: Array<{ positionId: string; sessionId: string }>) =>
+          orchestration.saveTeamTemplate(
+            {
+              sessionId: LEAD,
+              workspaceId: "w1",
+              templateId: SOFTWARE_DEVELOPMENT,
+              tier: 2,
+              expectedRevision: 1,
+              expectedTeamRevision: 42,
+              confirmedRemovals,
+              assertCurrent: () => {},
+            },
+            issueRevision,
+          );
+        for (const confirmation of [
+          [],
+          [{ positionId: "pos-arch", sessionId: "codex-branch" }],
+          [
+            { positionId: "pos-arch", sessionId: WORKER },
+            { positionId: "pos-dev-1", sessionId: "codex-branch" },
+          ],
+        ]) {
+          await expect(save(confirmation)).rejects.toThrow(codes.workerAssignmentChanged);
+          expect(orchestration.status(LEAD)).toEqual(source);
+        }
+        expect(queueChanged).not.toHaveBeenCalled();
+        await save([{ positionId: "pos-arch", sessionId: WORKER }]);
+        expect(orchestration.status(LEAD)).toMatchObject({ tier: 2, teamRevision: 43, lanes: [] });
+        expect(queueChanged).toHaveBeenCalledExactlyOnceWith(WORKER);
+        expect(readTeamWorkspace(root, "w1").revision).toBe(1);
+        expect(calls).toEqual([]);
+      });
+
+      it("retains all seats when a confirmed removal still has unknown work", async () => {
+        const { orchestration, calls, assign, root, issueRevision } = team();
+        await assign(WORKER, "pos-arch");
+        const before = orchestration.status(LEAD)!;
+        const database = openManagedLedger(root)!;
+        try {
+          database
+            .prepare(
+              "INSERT INTO orchestration_worker_tasks (lead_id,lane_id,request_id,source) VALUES (?,?,?,'worker-send')",
+            )
+            .run(LEAD, before.lanes[0]!.id, "unknown-attempt");
+        } finally {
+          database.close();
+        }
+        await expect(
+          orchestration.saveTeamTemplate(
+            {
+              sessionId: LEAD,
+              workspaceId: "w1",
+              templateId: SOFTWARE_DEVELOPMENT,
+              tier: 2,
+              expectedRevision: 1,
+              expectedTeamRevision: 42,
+              confirmedRemovals: [{ positionId: "pos-arch", sessionId: WORKER }],
+              assertCurrent: () => {},
+            },
+            issueRevision,
+          ),
+        ).rejects.toThrow(codes.workerStateUnavailable);
+        expect(orchestration.status(LEAD)).toEqual(before);
+        expect(calls).toEqual([]);
+      });
+
+      it("leaves the old state intact when admission changes inside registration", async () => {
+        const { orchestration, calls, assign, root } = team();
+        const before = orchestration.status(LEAD);
+        await expect(
+          assign(WORKER, "pos-dev-1", 41, {
+            beforeRegistration: () => {
+              throw new Error(codes.accessChanged);
+            },
+          }),
+        ).rejects.toThrow(codes.accessChanged);
+        expect(orchestration.status(LEAD)).toEqual(before);
+        expect(readTeamWorkspace(root, "w1").revision).toBe(1);
+        expect(calls).toEqual([]);
+      });
     });
 
     it("limits each assignment to ten and fills the Worker capacity in batches", async () => {

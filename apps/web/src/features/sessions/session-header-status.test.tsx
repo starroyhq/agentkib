@@ -173,6 +173,39 @@ describe("session header status", () => {
     expect(screen.queryByText("Queue paused")).not.toBeInTheDocument();
   });
 
+  it("keeps a stale reservation visible only with evidence that its quota is still held", () => {
+    const recheckQuota = vi.fn();
+    const stale: UsageLimitNotice = {
+      ...limit,
+      resetsAt: Date.now() - 31 * 60_000,
+      manual: "stale",
+    };
+    const header = (usageLimit: UsageLimitNotice | null, requiresResume: boolean) => (
+      <SessionHeaderStatus
+        locale={locale}
+        status={ready}
+        reconnecting={false}
+        live={{ status: "idle", usageLimit }}
+        schedule={{
+          paused: false,
+          reason: null,
+          revision: 3,
+          workerQueueRequiresResume: requiresResume,
+        }}
+        recheckQuota={recheckQuota}
+      />
+    );
+    const view = render(header(stale, true));
+    expect(screen.getByRole("status")).toHaveTextContent(/^Usage limited$/);
+    expect(screen.queryByText("Queue paused")).not.toBeInTheDocument();
+    expect(recheckQuota).not.toHaveBeenCalled();
+
+    view.rerender(header(stale, false));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    view.rerender(header(null, true));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
   it("clears the quota label when the continuation is dispatched and only its count remains", () => {
     const continueAt = Date.now() + 60_000;
     const resumed = {

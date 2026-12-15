@@ -174,6 +174,48 @@ describe("ConversationWindowTools connection status indicator", () => {
     expect(host.querySelector("[data-connection-tone]")).toBeInTheDocument();
   });
 
+  it("shows a still-held quota after a missed reservation survives restart", () => {
+    doubles.session.live = {
+      ...doubles.session.live!,
+      status: "idle",
+      schedule: { paused: false, reason: null, revision: 4, workerQueueRequiresResume: true },
+      usageLimit: {
+        agent: "claude-code",
+        resetsAt: Date.now() - 31 * 60_000,
+        kind: "five-hour",
+        scope: null,
+        message: "Native quota detail",
+        continueAt: null,
+        manual: "stale",
+        autoContinues: 0,
+      },
+    };
+    const tools = () => (
+      <ConversationWindowTools
+        filesOpen={false}
+        onFilesOpenChange={vi.fn()}
+        onStatusInToolbarChange={vi.fn()}
+      />
+    );
+    const view = render(tools());
+
+    expect(screen.getByRole("status")).toHaveTextContent(/^用量受限$/);
+    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(doubles.session.refresh).not.toHaveBeenCalled();
+
+    doubles.session.live = {
+      ...doubles.session.live,
+      revision: 5,
+      schedule: { ...doubles.session.live.schedule!, revision: 5 },
+    };
+    view.rerender(tools());
+    expect(screen.getByRole("status")).toHaveTextContent(/^用量受限$/);
+
+    doubles.session.live = { ...doubles.session.live, usageLimit: null };
+    view.rerender(tools());
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
   it("renders the quota status next to the connection dot and clears it on session change", () => {
     doubles.session.live = {
       ...doubles.session.live!,

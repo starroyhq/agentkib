@@ -97,9 +97,15 @@ export function SessionHeaderSchedulingStatus({
   const delegationLabel = catalogCopy[locale].delegationPaused;
   const turnLabel = sessionTurnStatusLabel(locale, live, { mayContinue });
   const quotaDuringTurn = live?.status !== "idle" && hasUsageLimitHold(live?.usageLimit);
+  // The host can still require a resume when the expired reservation left no queued work.
+  const staleQuotaHold =
+    live?.status === "idle" &&
+    live.usageLimit?.manual === "stale" &&
+    schedule?.paused === false &&
+    schedule.workerQueueRequiresResume === true;
   const quotaLabel =
     (live?.status === "idle" ? turnLabel : undefined) ||
-    (quotaDelegation || quotaQueue || quotaDuringTurn
+    (quotaDelegation || quotaQueue || quotaDuringTurn || staleQuotaHold
       ? composerTerm(locale, "usageLimited")
       : null);
   const label = quotaDelegation ? `${delegationLabel} · ${quotaLabel}` : quotaLabel;

@@ -1,5 +1,5 @@
 import type { ConversationEvent } from "@agentkib/web-client";
-import { displayUserMessageText } from "./message-image-text";
+import { displayUserMessageText, userMessageImages } from "./message-image-text";
 import {
   resolveWorkerDisplayName,
   type WorkerDisplayCandidate,
@@ -43,7 +43,7 @@ function previewText(text: string) {
 function userHeading(events: IndexMessage["events"]) {
   for (const event of events) {
     if (event.kind !== "user-message") continue;
-    const text = previewText(displayUserMessageText(event.content ?? "", event.images ?? []));
+    const text = previewText(displayUserMessageText(event.content ?? "", userMessageImages(event)));
     if (text) return text;
   }
   return (

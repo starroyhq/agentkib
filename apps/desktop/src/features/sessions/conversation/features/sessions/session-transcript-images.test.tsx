@@ -195,3 +195,86 @@ it("removes a page-context prefix from ordinary user text without images", () =>
   expect(view.container).not.toHaveTextContent("external_codex_apps_open_page");
   expect(view.container).not.toHaveTextContent("page-1");
 });
+
+it("strips Devin/ACP transport image markers from user bubbles while rendering the thumbnail gallery", () => {
+  const imageLoader = vi.fn().mockResolvedValue({ mimeType: "image/png", base64: "iVBORw0KGgo=" });
+  const mixedEvent: ConversationEvent = {
+    id: "devin-mixed",
+    kind: "user-message",
+    attachment_count: 1,
+    truncated: false,
+    images: [{ id: "devin-image-1-0", mimeType: "image/png" }],
+    content: [
+      "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000]",
+      "",
+      "请帮我看下这个报错",
+      "",
+      "User attached file [image.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000)",
+    ].join("\n"),
+  };
+  const imageOnlyEvent: ConversationEvent = {
+    id: "devin-image-only",
+    kind: "user-message",
+    attachment_count: 1,
+    truncated: false,
+    images: [{ id: "devin-image-2-0", mimeType: "image/png" }],
+    content: [
+      "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440001]",
+      "User attached file [image.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440001)",
+    ].join("\n"),
+  };
+
+  const view = render(
+    <SessionTranscript
+      {...props}
+      events={[mixedEvent, imageOnlyEvent]}
+      imageLoader={imageLoader}
+    />,
+  );
+
+  const mixedRow = view.container.querySelector('[data-event-id="devin-mixed"]')!;
+  expect(mixedRow.querySelector(".not-prose")).toBeInTheDocument();
+  expect(mixedRow.querySelector('[data-user-message-bubble="true"]')).toHaveTextContent(
+    "请帮我看下这个报错",
+  );
+  expect(mixedRow).not.toHaveTextContent("[Image 1:");
+  expect(mixedRow).not.toHaveTextContent("User attached file");
+  expect(mixedRow).not.toHaveTextContent("/Users/dev");
+
+  const imageOnlyRow = view.container.querySelector('[data-event-id="devin-image-only"]')!;
+  expect(imageOnlyRow.querySelector(".not-prose")).toBeInTheDocument();
+  expect(imageOnlyRow.querySelector('[data-user-message-bubble="true"]')).toBeNull();
+  expect(imageOnlyRow).not.toHaveTextContent("[Image 1:");
+  expect(imageOnlyRow).not.toHaveTextContent("User attached file");
+});
+
+it("strips ACP [Image N: path] annotations when image thumbnails come from structured attachments", () => {
+  const imageLoader = Object.assign(
+    vi.fn(() => new Promise<never>(() => {})),
+    { cacheScope: "acp-sent-attachments" },
+  );
+  const event: ConversationEvent = {
+    id: "acp-sent-image",
+    kind: "user-message",
+    content: "[Image 1: /Users/dev/attachments/550e8400-e293-41d4-a716-446655440000]\n\n帮我看图",
+    attachment_count: 1,
+    attachments: [
+      {
+        name: "image.png",
+        kind: "image",
+        mimeType: "image/png",
+        size: 720_000,
+        available: true,
+        imageId: "session-image-v1-test",
+      },
+    ],
+    truncated: false,
+  };
+
+  const view = render(<SessionTranscript {...props} events={[event]} imageLoader={imageLoader} />);
+
+  const row = view.container.querySelector('[data-event-id="acp-sent-image"]')!;
+  expect(row.querySelector('[data-user-message-bubble="true"]')).toHaveTextContent("帮我看图");
+  expect(row).not.toHaveTextContent("[Image 1:");
+  expect(row).not.toHaveTextContent("/Users/dev");
+});

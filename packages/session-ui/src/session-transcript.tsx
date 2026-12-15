@@ -25,7 +25,7 @@ import {
   conversationImageCopy,
   type MessageImageLoader,
 } from "./conversation-images";
-import { displayUserMessageText } from "./message-image-text";
+import { displayUserMessageText, userMessageImages } from "./message-image-text";
 import {
   ToolDetailRow,
   TurnFileChanges,
@@ -127,7 +127,7 @@ function projectMessages(events: ConversationEvent[], incomplete: boolean): Tran
       isHiddenWrapperTool(event) ||
       (event.kind === "user-message" &&
         !isWorkerReportEvent(event) &&
-        !displayUserMessageText(event.content ?? "", event.images ?? []).trim() &&
+        !displayUserMessageText(event.content ?? "", userMessageImages(event)).trim() &&
         !event.attachment_count &&
         !event.images?.length &&
         !event.attachments?.length &&
@@ -275,7 +275,7 @@ function projectTranscript(
 function messageBody(event: ConversationEvent): string {
   if (event.questionnaire) return "";
   return event.kind === "user-message"
-    ? displayUserMessageText(event.content ?? "", event.images ?? [])
+    ? displayUserMessageText(event.content ?? "", userMessageImages(event))
     : (event.content ?? "");
 }
 

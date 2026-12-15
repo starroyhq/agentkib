@@ -132,3 +132,126 @@ describe("Codex native user message display text", () => {
       expect(displayUserMessageText(text, list)).toBe(text);
   });
 });
+
+describe("Devin / ACP user message attachment annotations", () => {
+  const devinImage = [{ id: "devin-image-1-0", mimeType: "image/png" }];
+  const twoDevinImages = [
+    { id: "devin-image-1-0", mimeType: "image/png" },
+    { id: "devin-image-1-1", mimeType: "image/webp" },
+  ];
+  const img1 =
+    "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000]";
+  const img2 =
+    "[Image 2: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440001]";
+  const file1 =
+    "User attached file [image.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000)";
+  const file2 =
+    "User attached file [second.webp](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440001)";
+
+  it("strips matching [Image N: path] and User attached file lines for image-only and mixed messages", () => {
+    // Exact Devin/ACP double-line transport leak (image-only -> empty string)
+    expect(displayUserMessageText(`${img1}\n${file1}`, devinImage)).toBe("");
+    expect(displayUserMessageText(`${img1}\r\n\r\n${file1}\r\n`, devinImage)).toBe("");
+
+    // Mixed text + both markers (leading/trailing, all-leading, all-trailing)
+    expect(displayUserMessageText(`${img1}\n\n帮我看下这个报错\n\n${file1}`, devinImage)).toBe(
+      "帮我看下这个报错",
+    );
+    expect(displayUserMessageText(`${img1}\n${file1}\n\n帮我看下这个报错`, devinImage)).toBe(
+      "帮我看下这个报错",
+    );
+    expect(displayUserMessageText(`帮我看下这个报错\n\n${img1}\n${file1}`, devinImage)).toBe(
+      "帮我看下这个报错",
+    );
+    expect(displayUserMessageText(`帮我看下这个报错\n${file1}\n${img1}`, devinImage)).toBe(
+      "帮我看下这个报错",
+    );
+
+    // Single notation present (only [Image 1: ...] or only User attached file)
+    expect(displayUserMessageText(`${img1}\n请分析这张截图`, devinImage)).toBe("请分析这张截图");
+    expect(displayUserMessageText(`请分析这张截图\n\n${file1}`, devinImage)).toBe("请分析这张截图");
+    expect(displayUserMessageText(img1, devinImage)).toBe("");
+    expect(displayUserMessageText(file1, devinImage)).toBe("");
+
+    // Multi-image: same-line, multi-line grouped, and interleaved layouts
+    expect(
+      displayUserMessageText(`${img1} ${img2}\n\n对比两张图\n\n${file1}\n${file2}`, twoDevinImages),
+    ).toBe("对比两张图");
+    expect(
+      displayUserMessageText(`对比两张图\n\n${img1}\n${file1}\n${img2}\n${file2}`, twoDevinImages),
+    ).toBe("对比两张图");
+    expect(
+      displayUserMessageText(`${img1}\n${file1}\n${img2}\n${file2}\n\n对比两张图`, twoDevinImages),
+    ).toBe("对比两张图");
+
+    // $HOME, Windows paths, escaped Markdown brackets, and preserved body indentation/spaces
+    const winImg = "[Image 1: C:\\Users\\dev\\attachments\\550e8400-e293-41d4-a716-446655440000]";
+    const escapedFile =
+      "User attached file [截屏 \\[1\\].png](file:///C:/Users/dev/attachments/550e8400-e293-41d4-a716-446655440000)";
+    expect(
+      displayUserMessageText(`${winImg}\n\n    keepIndent();  \n\n${escapedFile}`, devinImage),
+    ).toBe("    keepIndent();  ");
+    const homeImg = "[Image 1: $HOME/Library/Application Support/AgentKib/attachments/abc]";
+    const homeFile =
+      "User attached file [screen.png](file://$HOME/Library/Application%20Support/AgentKib/attachments/abc)";
+    expect(displayUserMessageText(`${homeImg}\n${homeFile}\n\nCheck`, devinImage)).toBe("Check");
+  });
+
+  it("never strips ACP notations inside fenced code blocks", () => {
+    for (const fenced of [
+      `\`\`\`\n${img1}\n\`\`\``,
+      `\`\`\`text\n${img1}\n${file1}\n\`\`\``,
+      `~~~\n${img1}\n${file1}\n~~~`,
+      `\`\`\`\n${img1}`,
+      `~~~\n${file1}`,
+      `看这段输出：\n\`\`\`\n${img1}\n${file1}\n\`\`\``,
+    ]) {
+      expect(displayUserMessageText(fenced, devinImage)).toBe(fenced);
+    }
+
+    // Real outer markers stripped while fenced examples stay completely intact
+    const bodyWithCodeExample = `为什么会渲染这两行：\n\`\`\`\n${img1}\n${file1}\n\`\`\``;
+    expect(
+      displayUserMessageText(`${img1}\n\n${bodyWithCodeExample}\n\n${file1}`, devinImage),
+    ).toBe(bodyWithCodeExample);
+  });
+
+  it("never strips when numbering is non-consecutive, count mismatches images, or text is ordinary prose", () => {
+    const img3 =
+      "[Image 3: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440002]";
+
+    for (const [text, list] of [
+      // Wrong / skipped / reversed numbering
+      [`${img2}\n看图`, devinImage],
+      [`${img1}\n${img3}\n对比`, twoDevinImages],
+      [`${img2}\n${img1}\n对比`, twoDevinImages],
+      // Count mismatch with images
+      [`${img1}\n对比`, twoDevinImages],
+      [`${img1}\n${img2}\n对比`, devinImage],
+      [`看图\n\n${file1}`, twoDevinImages],
+      [`看图\n\n${file1}\n${file2}`, devinImage],
+      // Empty images array (must preserve when no image gallery is attached)
+      [`${img1}\n${file1}\n看图`, []],
+      [`看图\n\n${file1}`, []],
+      // Name mismatch when image carries explicit name
+      [`看图\n\n${file1}`, [{ id: "1", name: "different.png" }]],
+      // Non-path caption, blockquote, indented code, mid-sentence, or sandwiched between paragraphs
+      ["[Image 1: login page screenshot]\n看图", devinImage],
+      [`> ${img1}\n> ${file1}`, devinImage],
+      [`    ${img1}\n    ${file1}`, devinImage],
+      [`你看 ${img1} 这张图`, devinImage],
+      [`请处理 ${file1}`, devinImage],
+      [`第一段\n${img1}\n第二段`, devinImage],
+      [`第一段\n${file1}\n第二段`, devinImage],
+    ] as const) {
+      expect(displayUserMessageText(text, list)).toBe(text);
+    }
+
+    // Mixed 1 image + 1 non-image file: strip only the matching [Image 1: ...], keep both file links
+    const pdfFile =
+      "User attached file [spec.pdf](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440099)";
+    expect(
+      displayUserMessageText(`${img1}\n\n请看图和文档\n\n${file1}\n${pdfFile}`, devinImage),
+    ).toBe(`请看图和文档\n\n${file1}\n${pdfFile}`);
+  });
+});

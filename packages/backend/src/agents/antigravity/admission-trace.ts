@@ -1,8 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import {
-  controlRequestFingerprint,
-  currentWorkerSendRequestId,
-} from "../../control-delivery-trace";
+import { currentWorkerFrameFingerprint } from "../../control-delivery-trace";
 import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
 import type { AntigravityAdmissionResult } from "../../local-runtime-trace";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
@@ -151,7 +148,7 @@ function antigravityFrameStage(method: unknown) {
 export function traceAntigravityFrame(method: unknown) {
   const stage = antigravityFrameStage(method);
   if (!stage) return;
-  const fingerprint = controlRequestFingerprint(currentWorkerSendRequestId());
+  const fingerprint = currentWorkerFrameFingerprint();
   const started = performance.now();
   return AsyncLocalStorage.bind(
     (result: "not-written" | "possibly-written" | "acknowledged" | "unconfirmed") =>

@@ -147,6 +147,12 @@ export function currentWorkerAdmissionFingerprint(): string | undefined {
   return trace?.active && trace.observed ? trace.fingerprint : undefined;
 }
 
+/** A native frame is admission evidence itself. Capture its host-assigned fingerprint at submission. */
+export function currentWorkerFrameFingerprint(): string | undefined {
+  const trace = workerSendTrace.getStore();
+  return trace?.active ? trace.fingerprint : undefined;
+}
+
 /** A refused writer can be checked more than once. Keep repeated actual list and write events. */
 export function correlateWorkerAdmission(
   stage: string,

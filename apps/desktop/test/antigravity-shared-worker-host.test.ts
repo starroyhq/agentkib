@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   copyFileSync,
   mkdirSync,
@@ -72,6 +72,7 @@ import {
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { projectSettings } from "../electron/main/web/session-projection";
+import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 
 type Frame = { id: bigint; method: string; params: { cwd: string; sessionId: string } };
 const workspaceId = "work";
@@ -125,6 +126,7 @@ function fixture(
   const publish = vi.fn();
   let owner: AntigravitySharedProcess | undefined;
   let closeOwner: (() => boolean) | undefined;
+  let disconnect: (() => void) | undefined;
   let nextNativeId: string | undefined;
   let respond!: (value: unknown) => void;
   let launches = 0;
@@ -333,6 +335,7 @@ function fixture(
             timeout: 500,
             traceRequest: traceAntigravityFrame,
           });
+          disconnect = () => acp.shutdown();
           vi.spyOn(acp, "childPid", "get").mockReturnValue(100);
           input.once("close", () => summary.close());
           return acp;
@@ -459,6 +462,7 @@ function fixture(
         result: { stopReason: "end_turn" },
       }),
     confirmExit: () => closeOwner?.(),
+    disconnect: () => disconnect?.(),
     holdNextLoad: () => {
       const started = Promise.withResolvers<() => void>();
       holdLoad = started.resolve;
@@ -1641,10 +1645,11 @@ async function assignedWorker(
   sessionId: string,
   phase: AsyncLocalStorage<"initial-live" | "eligibility" | "control">,
   beforeControl?: () => void,
+  authorId?: string,
 ) {
   const lead = "fixture-lead";
   const session = (id: string) =>
-    id === sessionId
+    id === sessionId || id === authorId
       ? { workspaceId, agent: "antigravity", title: null }
       : id === lead
         ? { workspaceId, agent: "codex", title: null }
@@ -1673,10 +1678,10 @@ async function assignedWorker(
       managed: async () => true,
       events: async () => [],
       live: async (id, intent) => {
-        if (id !== sessionId) return { status: "idle", workspaceId };
+        if (id !== sessionId && id !== authorId) return { status: "idle", workspaceId };
         if (intent !== "send") return f.live(id);
-        traceId = currentWorkerSendRequestId();
-        return phase.run("initial-live", () => f.web.projectAgentWorkerSendLive(sessionId));
+        if (id === sessionId) traceId = currentWorkerSendRequestId() ?? traceId;
+        return phase.run("initial-live", () => f.web.projectAgentWorkerSendLive(id));
       },
       projectAgentRole: (id, who, snapshot, purpose) =>
         id === lead
@@ -1687,8 +1692,9 @@ async function assignedWorker(
     (id) => id === lead,
   );
   onTestFinished(() => service.close());
-  await service.assignWorkers({ sessionId: lead, deviceId, workspaceId, workers: [sessionId] });
-  const [lane] = service.status(lead).lanes;
+  const workers = authorId ? [sessionId, authorId] : [sessionId];
+  await service.assignWorkers({ sessionId: lead, deviceId, workspaceId, workers });
+  const [lane, author] = service.status(lead).lanes;
   expect(lane?.sessionId).toBe(sessionId);
   const worker = lane!.name;
   return {
@@ -1704,12 +1710,104 @@ async function assignedWorker(
       });
       return JSON.parse(reply.text);
     },
+    async review() {
+      if (!author) throw new Error("missing fixture review author");
+      const reply = await service.call(lead, "worker_review", {
+        reviewer: worker,
+        author: author.name,
+        subject: "Synthetic review subject",
+        text: "Synthetic trace task",
+      });
+      expect(reply.isError).toBeFalsy();
+      expect(JSON.parse(reply.text)).toMatchObject({
+        accepted: true,
+        exchange: expect.any(String),
+      });
+      await service.catchUp();
+    },
     async read(requestId: string) {
       const reply = await service.call(lead, "worker_read", { worker, requestId });
       return JSON.parse(reply.text);
     },
   };
 }
+
+it.each([
+  { review: false, cold: false, disconnect: false },
+  { review: false, cold: false, disconnect: true },
+  { review: false, cold: true, disconnect: false },
+  { review: false, cold: true, disconnect: true },
+  { review: true, cold: false, disconnect: false },
+  { review: true, cold: false, disconnect: true },
+  { review: true, cold: true, disconnect: false },
+  { review: true, cold: true, disconnect: true },
+])(
+  "keeps the late ACP result linked to its original dispatch (review=$review, cold=$cold, disconnect=$disconnect)",
+  async ({ review, cold, disconnect }) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const author = review ? await f.create() : undefined;
+    if (author) await f.finishTurn(author.sessionId);
+    const worker = await assignedWorker(
+      f,
+      sessionId,
+      new AsyncLocalStorage(),
+      undefined,
+      author?.sessionId,
+    );
+    if (cold) expect(f.confirmExit()).toBe(true);
+    const start = f.writes.length;
+    const diagnostics = startLocalRuntimeDiagnostics(f.data);
+    let requestId: string;
+    try {
+      if (review) await worker.review();
+      else await expect(worker.send()).resolves.toMatchObject({ accepted: true });
+      requestId = worker.traceId();
+      expect(worker.control).toHaveBeenCalledOnce();
+      expect(worker.control.mock.calls[0]?.[0]).toMatchObject({ requestId, sessionId });
+      expect(requestId.at(14)).toBe(review ? "8" : "4");
+      expect(await worker.read(requestId)).toMatchObject({
+        receipt: { controlOutcome: "accepted" },
+      });
+      if (disconnect) f.disconnect();
+      else await f.finishTurn(sessionId);
+    } finally {
+      await diagnostics.close();
+    }
+    expect(
+      f.writes
+        .slice(start)
+        .filter(({ method }) => method === "session/prompt")
+        .map(({ params }) => params.sessionId),
+    ).toEqual([f.nativeId(sessionId)]);
+    expect(await worker.read(requestId)).toMatchObject({ receipt: { controlOutcome: "accepted" } });
+    const fingerprint = createHash("sha256").update(requestId).digest("hex").slice(0, 16);
+    const raw = readFileSync(localRuntimeTracePaths(f.data)[0]!, "utf8");
+    const exported = await readRuntimeDiagnostics(f.data);
+    for (const trace of [raw, JSON.stringify(exported)]) {
+      expect(trace).not.toContain(requestId);
+      expect(trace).not.toContain("Synthetic trace task");
+    }
+    const businessFrames = (rows: typeof exported.recentAntigravityAdmissions) =>
+      rows
+        .filter(({ stage }) => stage === "business-frame")
+        .map(({ requestFingerprint, result }) => [requestFingerprint, result]);
+    const expected = [
+      [fingerprint, "possibly-written"],
+      [fingerprint, disconnect ? "unconfirmed" : "acknowledged"],
+    ];
+    expect(businessFrames(exported.recentAntigravityAdmissions.toReversed())).toEqual(expected);
+    expect(
+      businessFrames(
+        raw
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line)),
+      ),
+    ).toEqual(expected);
+  },
+);
 
 async function tracedWorkerSend(
   f: ReturnType<typeof fixture>,

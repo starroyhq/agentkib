@@ -82,7 +82,20 @@ function findTextNode(root: Node, needle: string): Text {
   throw new Error(`Text node containing ${JSON.stringify(needle)} not found`);
 }
 
+const originalClientRects = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
+
 beforeEach(() => {
+  // JSDOM does not lay text out. Share the selection fixture's geometry with
+  // the ranges created to measure individual selected text nodes.
+  Object.defineProperty(Range.prototype, "getClientRects", {
+    configurable: true,
+    writable: true,
+    value() {
+      const selection = document.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
+      return range && Object.hasOwn(range, "getClientRects") ? range.getClientRects() : [];
+    },
+  });
   document.documentElement.dataset.platform = "macos";
   clearDomSelection();
 });
@@ -92,6 +105,11 @@ afterEach(() => {
   clearDomSelection();
   delete document.documentElement.dataset.platform;
   vi.restoreAllMocks();
+  if (originalClientRects) {
+    Object.defineProperty(Range.prototype, "getClientRects", originalClientRects);
+  } else {
+    Reflect.deleteProperty(Range.prototype, "getClientRects");
+  }
 });
 
 describe("transcript quote formatting and draft insertion", () => {
@@ -936,6 +954,73 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
     expect(textarea.value).toBe("");
     expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
   });
+
+  it.each(["scroll", "click", "shortcut"])(
+    "F7: ignores the gap between clipped code fragments when triggered by %s",
+    (trigger) => {
+      const onSend = vi.fn(async () => {});
+      const view = render(
+        <DemoReader
+          initialDraft="Keep the draft"
+          onSend={onSend}
+          events={[
+            {
+              id: "a-multiline",
+              kind: "agent-message",
+              content: "```ts\nconst rightSide = 1;\nconst leftSide = 2;\n```",
+              attachment_count: 0,
+              truncated: false,
+            },
+          ]}
+        />,
+      );
+      const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+      viewport.getBoundingClientRect = () => makeRect(0, 0, 1280, 720);
+      const pre = view.container.querySelector<HTMLElement>("pre.session-code-block-content")!;
+      pre.style.overflowX = "auto";
+      pre.getBoundingClientRect = () => makeRect(180, 260, 760, 80);
+
+      const start = findTextNode(pre, "rightSide");
+      const end = findTextNode(pre, "leftSide");
+      let right = 990;
+      const leftBox = makeRect(220, 40, 70, 20);
+      const rightBox = () => makeRect(200, right, 70, 20);
+      const lineBreak = makeRect(200, 500, 0, 20);
+      const range = selectDomRange(
+        start,
+        start.data.indexOf("rightSide"),
+        end,
+        end.data.indexOf("leftSide") + "leftSide".length,
+      );
+      range.getBoundingClientRect = () => makeRect(200, 40, right + 30, 40);
+      range.getClientRects = () => [rightBox(), lineBreak, leftBox] as unknown as DOMRectList;
+      vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (this: Range) {
+        if (this.startContainer === start) {
+          return (start === end
+            ? [rightBox(), lineBreak, leftBox]
+            : [rightBox()]) as unknown as DOMRectList;
+        }
+        return (this.startContainer === end ? [leftBox] : []) as unknown as DOMRectList;
+      });
+      fireEvent.mouseUp(pre);
+      const toolbar = screen.getByRole("toolbar", { name: "引用选中内容" });
+      expect(toolbar).toBeInTheDocument();
+
+      // The right fragment moves past the code viewport. The left fragment and
+      // zero-width line break still leave an enclosing rectangle across the viewport.
+      right = 1100;
+      if (trigger === "scroll") {
+        fireEvent.scroll(pre);
+        expect(toolbar).not.toBeInTheDocument();
+      }
+      if (trigger === "click") fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+      else fireEvent.keyDown(window, { key: "l", metaKey: true });
+
+      expect(screen.getByLabelText("输入消息")).toHaveValue("Keep the draft");
+      expect(toolbar).not.toBeInTheDocument();
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
 
   it("S1: blocks underlying quote shortcut when a real ShortcutHelpDialog modal is open", () => {
     initializeI18n("zh-CN");

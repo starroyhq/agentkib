@@ -18,7 +18,6 @@ export interface TranscriptQuoteSelection {
   timestamp?: string;
   inCodeBlock: boolean;
   rect: DOMRect;
-  anchorNode: Node;
 }
 
 export interface QuoteToolbarPosition {
@@ -279,16 +278,24 @@ function sliceTextNodeByRange(textNode: Text, range: Range): string | null {
   return null;
 }
 
+type MeasureSelectedText = (node: Text, start: number, end: number) => void;
+
 function collectRangeNodeText(
   node: Node,
   range: Range,
   chunks: TextChunk[],
   verbatim: boolean,
   isRoot: boolean,
+  measureText?: MeasureSelectedText,
 ): void {
   if (node.nodeType === Node.TEXT_NODE) {
-    const sliced = sliceTextNodeByRange(node as Text, range);
+    const text = node as Text;
+    const sliced = sliceTextNodeByRange(text, range);
     if (!sliced) return;
+    if (measureText && sliced.trim()) {
+      const start = range.startContainer === text ? range.startOffset : 0;
+      measureText(text, start, start + sliced.length);
+    }
     const raw = normalizeNewlines(sliced);
     if (!raw) return;
     if (verbatim) {
@@ -325,7 +332,7 @@ function collectRangeNodeText(
   const beforeChunks = chunks.length;
   const beforeLastLength = beforeChunks > 0 ? chunks[beforeChunks - 1]!.text.length : 0;
   for (const child of Array.from(element.childNodes)) {
-    collectRangeNodeText(child, range, chunks, nextVerbatim, false);
+    collectRangeNodeText(child, range, chunks, nextVerbatim, false, measureText);
   }
   const addedContent =
     chunks.length > beforeChunks ||
@@ -339,13 +346,14 @@ export function extractRangeText(
   range: Range,
   inCodeBlock: boolean,
   boundary?: Node | null,
+  measureText?: MeasureSelectedText,
 ): string {
   const root = range.commonAncestorContainer;
   if (hasIgnoredChromeAncestor(closestElement(root), boundary)) {
     return "";
   }
   const chunks: TextChunk[] = [];
-  collectRangeNodeText(root, range, chunks, inCodeBlock, true);
+  collectRangeNodeText(root, range, chunks, inCodeBlock, true, measureText);
   if (inCodeBlock) {
     return chunks.map((chunk) => chunk.text).join("");
   }
@@ -373,22 +381,6 @@ export function extractRangeText(
   return normalized.map((chunk) => chunk.text).join("");
 }
 
-function measureSingleRange(range: Range): DOMRect | null {
-  if (typeof range.getBoundingClientRect === "function") {
-    const rect = range.getBoundingClientRect();
-    if (rect && (rect.width > 0 || rect.height > 0)) return rect;
-  }
-  if (typeof range.getClientRects === "function") {
-    const list = range.getClientRects();
-    if (list && list.length > 0) return list[0]!;
-  }
-  return null;
-}
-
-function measureRangeRect(clipped: Range, original: Range): DOMRect | null {
-  return measureSingleRange(clipped) ?? measureSingleRange(original);
-}
-
 function rangeIntersectsNode(range: Range, node: Node): boolean {
   if (typeof range.intersectsNode === "function") {
     return range.intersectsNode(node);
@@ -408,6 +400,7 @@ function rangeIntersectsNode(range: Range, node: Node): boolean {
 export function resolveTranscriptQuoteSelection(
   selection: Selection | null,
   transcriptRoot: HTMLElement | null,
+  viewport: HTMLElement | null = null,
 ): TranscriptQuoteSelection | null {
   if (!selection || !transcriptRoot || selection.rangeCount === 0 || selection.isCollapsed) {
     return null;
@@ -450,11 +443,10 @@ export function resolveTranscriptQuoteSelection(
   const startPre = closestPreElement(targetRange.startContainer, firstBubble);
   const endPre = closestPreElement(targetRange.endContainer, firstBubble);
   const inCodeBlock = Boolean(startPre && startPre === endPre);
-  const text = extractRangeText(targetRange, inCodeBlock, firstBubble);
-  if (!text.trim()) return null;
-
-  const rect = measureRangeRect(targetRange, range);
-  if (!rect) return null;
+  const geometry = measureSelection(targetRange, viewport);
+  const text = extractRangeText(targetRange, inCodeBlock, firstBubble, geometry.addText);
+  const rect = geometry.visibleRect();
+  if (!text.trim() || !rect) return null;
 
   const role: QuoteMessageRole = firstBubble.dataset.quoteRole === "user" ? "user" : "assistant";
   const timestamp = firstBubble.dataset.quoteTimestamp || undefined;
@@ -464,7 +456,6 @@ export function resolveTranscriptQuoteSelection(
     timestamp,
     inCodeBlock,
     rect,
-    anchorNode: targetRange.commonAncestorContainer,
   };
 }
 
@@ -472,7 +463,7 @@ function clipsOverflow(value: string): boolean {
   return value === "hidden" || value === "auto" || value === "scroll" || value === "clip";
 }
 
-export function computeVisibleClipRect(
+function computeVisibleClipRect(
   anchorNode: Node | null,
   viewport: HTMLElement | null,
   windowWidth: number,
@@ -537,26 +528,60 @@ export function computeVisibleClipRect(
   } as DOMRect;
 }
 
+function measureSelection(selection: Range, viewport: HTMLElement | null) {
+  const fragment = document.createRange();
+  const clips = new Map<Element, DOMRect | null>();
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  return {
+    addText(text: Text, start: number, end: number) {
+      const parent = text.parentElement;
+      if (!parent) return;
+      if (!clips.has(parent)) {
+        clips.set(
+          parent,
+          computeVisibleClipRect(parent, viewport, window.innerWidth, window.innerHeight),
+        );
+      }
+      const clip = clips.get(parent);
+      if (!clip) return;
+
+      // A range over elements includes their boxes. Measure only the selected text
+      // so neither element boxes nor gaps between rendered fragments count as visible.
+      const range =
+        selection.startContainer === text && selection.endContainer === text ? selection : fragment;
+      if (range === fragment) {
+        range.setStart(text, start);
+        range.setEnd(text, end);
+      }
+      for (const rect of range.getClientRects()) {
+        const visibleLeft = Math.max(rect.left, clip.left);
+        const visibleTop = Math.max(rect.top, clip.top);
+        const visibleRight = Math.min(rect.right, clip.right);
+        const visibleBottom = Math.min(rect.bottom, clip.bottom);
+        if (visibleLeft >= visibleRight || visibleTop >= visibleBottom) continue;
+        left = Math.min(left, visibleLeft);
+        top = Math.min(top, visibleTop);
+        right = Math.max(right, visibleRight);
+        bottom = Math.max(bottom, visibleBottom);
+      }
+    },
+    visibleRect() {
+      return right > left && bottom > top
+        ? new DOMRect(left, top, right - left, bottom - top)
+        : null;
+    },
+  };
+}
+
 export function computeQuoteToolbarPosition(
   selectionRect: DOMRect,
   viewportRect: DOMRect | null,
   windowWidth: number,
   windowHeight: number,
-  clipRect?: DOMRect | null,
-): QuoteToolbarPosition | null {
-  if (clipRect === null) return null;
-  const visibilityRect = clipRect ?? viewportRect;
-  if (visibilityRect) {
-    if (
-      selectionRect.bottom <= visibilityRect.top ||
-      selectionRect.top >= visibilityRect.bottom ||
-      selectionRect.right <= visibilityRect.left ||
-      selectionRect.left >= visibilityRect.right
-    ) {
-      return null;
-    }
-  }
-
+): QuoteToolbarPosition {
   const gap = 8;
   const toolbarHeight = 36;
   const edgePadding = 76;
@@ -568,25 +593,12 @@ export function computeQuoteToolbarPosition(
   const boundLeft = hasViewportBounds ? viewportRect!.left : 0;
   const boundRight = hasViewportBounds ? viewportRect!.right : windowWidth;
 
-  const visibleTop = visibilityRect
-    ? Math.max(selectionRect.top, visibilityRect.top)
-    : selectionRect.top;
-  const visibleBottom = visibilityRect
-    ? Math.min(selectionRect.bottom, visibilityRect.bottom)
-    : selectionRect.bottom;
-  const visibleLeft = visibilityRect
-    ? Math.max(selectionRect.left, visibilityRect.left)
-    : selectionRect.left;
-  const visibleRight = visibilityRect
-    ? Math.min(selectionRect.right, visibilityRect.right)
-    : selectionRect.right;
-
-  const fitsAbove = visibleTop - boundTop >= toolbarHeight + gap + 4;
+  const fitsAbove = selectionRect.top - boundTop >= toolbarHeight + gap + 4;
   const placement: "above" | "below" = fitsAbove ? "above" : "below";
   const top = fitsAbove
-    ? visibleTop - gap
-    : Math.min(visibleBottom + gap, Math.max(boundTop + gap, boundBottom - toolbarHeight));
-  const rawCenter = (visibleLeft + visibleRight) / 2;
+    ? selectionRect.top - gap
+    : Math.min(selectionRect.bottom + gap, Math.max(boundTop + gap, boundBottom - toolbarHeight));
+  const rawCenter = (selectionRect.left + selectionRect.right) / 2;
   const minLeft = boundLeft + edgePadding;
   const maxLeft = Math.max(minLeft, boundRight - edgePadding);
   const left = Math.min(maxLeft, Math.max(minLeft, rawCenter));

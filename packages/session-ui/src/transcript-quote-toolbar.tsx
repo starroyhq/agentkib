@@ -2,7 +2,6 @@ import { Quote } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   computeQuoteToolbarPosition,
-  computeVisibleClipRect,
   detectQuotePlatform,
   formatQuoteShortcut,
   formatTranscriptQuote,
@@ -57,26 +56,18 @@ export function TranscriptQuoteToolbar({
     if (canQuoteRef.current && !canQuoteRef.current()) return null;
     if (hasOpenQuoteBlockingModal()) return null;
     const selection = typeof document !== "undefined" ? document.getSelection() : null;
-    const resolved = resolveTranscriptQuoteSelection(selection, transcriptRef.current);
-    if (!resolved) return null;
     const viewport = viewportRef?.current ?? null;
+    const resolved = resolveTranscriptQuoteSelection(selection, transcriptRef.current, viewport);
+    if (!resolved) return null;
     const windowWidth = typeof window !== "undefined" ? window.innerWidth : 1024;
     const windowHeight = typeof window !== "undefined" ? window.innerHeight : 768;
     const viewportRect = viewport ? viewport.getBoundingClientRect() : null;
-    const clipRect = computeVisibleClipRect(
-      resolved.anchorNode,
-      viewport,
-      windowWidth,
-      windowHeight,
-    );
     const position = computeQuoteToolbarPosition(
       resolved.rect,
       viewportRect,
       windowWidth,
       windowHeight,
-      clipRect,
     );
-    if (!position) return null;
     return { selection: resolved, position };
   }, [transcriptRef, viewportRef]);
 

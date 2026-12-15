@@ -2811,6 +2811,113 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       expect(f.log("prompts.log")).toBe("Initial\n");
     });
 
+    it.each(["new device", "revoked device", "new registration", "same owner"] as const)(
+      "holds reports after the first native quota hit with %s",
+      async (handoff) => {
+        const probe = vi.spyOn(devinUsage, "readDevinUsage").mockResolvedValue(null);
+        const submitted = Promise.withResolvers<void>();
+        const { f, orchestration, observe, stage } = quotaProject(({ type, payload }) => {
+          if (type === "state" && payload.status === "running") submitted.resolve();
+        });
+        const terminal = Promise.withResolvers<void>();
+        const terminated = vi.spyOn(DevinQuotaRecovery.prototype, "terminal");
+        observe(() => terminal.resolve());
+        f.turn({ hold: true });
+        expect(await f.send("Initial")).toMatchObject({ accepted: true });
+        await submitted.promise;
+        expect(readManagedUsageLimit(f.root, f.id)).toBeNull();
+        const original = orchestration.usageLeadAuthority(f.id)!;
+        if (handoff === "new registration") {
+          expect(await orchestration.release(f.id)).toBe(true);
+          orchestration.designate({ sessionId: f.id, deviceId: "phone", workspaceId: "workspace" });
+          expect(orchestration.usageLeadAuthority(f.id)?.generation).not.toBe(original.generation);
+        } else if (handoff !== "same owner") {
+          if (handoff === "revoked device") {
+            orchestration.invalidateDevice("phone");
+            f.web.invalidateUsageLimitDevice("phone");
+          }
+          orchestration.resume(f.id, "desktop-local");
+          expect(orchestration.usageLeadAuthority(f.id)?.deviceId).toBe("desktop-local");
+        }
+        f.turn({ stderr: DAILY_QUOTA, code: 1 });
+        await terminal.promise;
+        await terminated.mock.results[0]?.value;
+        expect(terminated).toHaveBeenCalledWith(
+          f.id,
+          f.workspace,
+          expect.objectContaining({ usageLimit: expect.any(Object) }),
+          true,
+        );
+        f.turn();
+        const reportId = stage("Report after first quota hit");
+        await orchestration.catchUp();
+        expect(f.web.leadUsage(f.id)).toBe("manual");
+        expect(orchestration.status(f.id)).toMatchObject({
+          paused: true,
+          reason: "usage-limit",
+          reportDeliveries: [expect.objectContaining({ reportId })],
+        });
+        expect(readManagedUsageLimit(f.root, f.id)?.limit).toMatchObject({ continueAt: null });
+        expect(probe).toHaveBeenCalledTimes(handoff === "same owner" ? 1 : 0);
+        expect(f.log("prompts.log")).toBe("Initial\n");
+      },
+    );
+
+    it.each(["handoff and return", "pause and resume", "no change"] as const)(
+      "keeps only a current Devin quota probe eligible for a reservation after %s",
+      async (change) => {
+        vi.useFakeTimers({
+          toFake: ["setTimeout", "clearTimeout", "Date"],
+          shouldAdvanceTime: true,
+        });
+        vi.spyOn(Math, "random").mockReturnValue(0);
+        const { f, orchestration, run, stage } = quotaProject();
+        const panel = Promise.withResolvers<devinUsage.DevinUsageWindow[]>();
+        const started = Promise.withResolvers<void>();
+        const ended = vi.spyOn(DevinQuotaRecovery.prototype, "terminal");
+        vi.spyOn(devinUsage, "readDevinUsage").mockImplementationOnce(() => {
+          started.resolve();
+          return panel.promise;
+        });
+        const resetsAt = minuteAfter(60 * 60_000);
+        f.turn({ stderr: DAILY_QUOTA, code: 1 });
+        await run(() => f.send("Initial"));
+        await started.promise;
+        const before = orchestration.usageLeadAuthority(f.id)!;
+        try {
+          if (change === "handoff and return") {
+            orchestration.resume(f.id, "desktop-local");
+            expect(orchestration.usageLeadAuthority(f.id)?.deviceId).toBe("desktop-local");
+            await vi.advanceTimersByTimeAsync(5_000);
+            orchestration.resume(f.id, "phone");
+          } else if (change === "pause and resume") {
+            orchestration.pause(f.id);
+            orchestration.resume(f.id, "phone");
+          }
+          expect(orchestration.usageLeadAuthority(f.id)).toMatchObject({
+            deviceId: before.deviceId,
+            generation: before.generation,
+          });
+        } finally {
+          panel.resolve([{ label: "Daily", usedPercent: 100, resetsAt }]);
+          await ended.mock.results[0]?.value;
+        }
+        const invalidated = change === "handoff and return";
+        expect(f.web.leadUsage(f.id)).toBe(invalidated ? "manual" : "scheduled");
+        expect(readManagedUsageLimit(f.root, f.id)?.limit.continueAt).toBe(
+          invalidated ? null : resetsAt + 30_000,
+        );
+        if (invalidated) {
+          f.turn();
+          const reportId = stage("Report retained after device return");
+          await vi.advanceTimersByTimeAsync(resetsAt + 31_000 - Date.now());
+          await orchestration.catchUp();
+          expect(f.log("prompts.log")).toBe("Initial\n");
+          expect(orchestration.status(f.id)?.reportDeliveries).toMatchObject([{ reportId }]);
+        }
+      },
+    );
+
     it("rejects a report if a Devin quota hit arrives after its empty queue was sampled", async () => {
       const { f, run } = quotaProject();
       const read = Promise.withResolvers<void>();
@@ -2998,10 +3105,11 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
 
     it.each(
       (["automatic", "personal"] as const).flatMap((source) =>
-        (["new registration", "new device"] as const).flatMap((change) =>
-          (["completed", "limited again"] as const).map(
-            (outcome) => [source, change, outcome] as const,
-          ),
+        (["new registration", "new device", "device handoff and return"] as const).flatMap(
+          (change) =>
+            (["completed", "limited again"] as const).map(
+              (outcome) => [source, change, outcome] as const,
+            ),
         ),
       ),
     )(
@@ -3020,11 +3128,19 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
           expect(await orchestration.release(f.id)).toBe(true);
           orchestration.designate({ sessionId: f.id, deviceId: "phone", workspaceId: "workspace" });
           expect(orchestration.usageLeadAuthority(f.id)?.generation).not.toBe(oldLead.generation);
-        } else {
+        } else if (change === "new device") {
           orchestration.invalidateDevice("phone");
           f.web.invalidateUsageLimitDevice("phone");
           orchestration.resume(f.id, "desktop-local");
           expect(orchestration.usageLeadAuthority(f.id)?.deviceId).toBe("desktop-local");
+        } else {
+          orchestration.resume(f.id, "desktop-local");
+          expect(orchestration.usageLeadAuthority(f.id)?.deviceId).toBe("desktop-local");
+          orchestration.resume(f.id, "phone");
+          expect(orchestration.usageLeadAuthority(f.id)).toMatchObject({
+            deviceId: oldLead.deviceId,
+            generation: oldLead.generation,
+          });
         }
         expect(orchestration.status(f.id)).toMatchObject({ paused: true, reason: "usage-limit" });
         const reportId = stage("Report for the current lead");

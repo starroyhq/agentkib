@@ -223,13 +223,18 @@ export class DevinQuotaRecovery {
     for (const hold of this.#limits.values()) clearTimeout(hold.timer);
   }
 
-  #matchingAuthority(id: string, proof: Authority): Authority | undefined {
+  #matchingNative(id: string, proof: Authority): Authority | undefined {
     if (proof.binding === undefined || this.host.closed() || this.host.isShuttingDown()) return;
     const current = this.#authority(id);
-    return current.launch === proof.launch &&
-      current.binding === proof.binding &&
+    if (current.launch === proof.launch && current.binding === proof.binding) return current;
+  }
+
+  #matchingAuthority(id: string, proof: Authority): Authority | undefined {
+    const current = this.#matchingNative(id, proof);
+    return current &&
       current.lead?.generation === proof.lead?.generation &&
       current.lead?.deviceId === proof.lead?.deviceId &&
+      current.lead?.ownerEpoch === proof.lead?.ownerEpoch &&
       current.lead?.pauseReason !== "authorization-changed"
       ? current
       : undefined;
@@ -431,8 +436,22 @@ export class DevinQuotaRecovery {
     ) {
       // An old completion can retire its own in-flight attempt only. Never probe or clear
       // the limit under the replacement route or delegation.
-      if (old && old === ended.hold && old.attempt === ended.requestId)
+      if (old && old === ended.hold && old.attempt === ended.requestId) {
         this.#manual(id, old, old.limit.manual ?? "restarted");
+      } else if (!old && ended.hold === null && nativeCurrent && end.usageLimit) {
+        const current = this.#matchingNative(id, ended.authority);
+        if (current) {
+          // The quota hit still belongs to this native session. Only the old delivery
+          // authority expired, so retain the first hit without probing or scheduling.
+          this.#cleared.delete(id);
+          const limit = holdUsageLimit("devin", end.usageLimit, {
+            deviceId: current.lead?.deviceId ?? "",
+            bootId: this.host.runtimeBootId,
+            autoContinue: false,
+          });
+          this.#install(id, { ...current, limit: { ...limit, manual: "restarted" } });
+        }
+      }
       return;
     }
     // Creation can supply a first quota hit without a managed send receipt. It cannot replace

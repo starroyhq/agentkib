@@ -109,7 +109,7 @@ export function publicWorkerRetirement(
     return omitted;
 
   const evidence = receiptEvidence(output);
-  if (source === "archive") return publicArchiveRetirement(evidence, containsRetirement);
+  if (source === "archive") return publicArchiveRetirement(evidence);
   if (!evidence.retirement && !containsRetirement) {
     // A recognized, serialized result with a damaged wrapper may contain only part
     // of the protected field. Never expose the remaining fragment.
@@ -157,7 +157,6 @@ export function publicWorkerRetirement(
 
 function publicArchiveRetirement(
   evidence: ReceiptEvidence,
-  containsRetirement: boolean,
 ): { text: string; omitted: true } | undefined {
   const omitted = { text: omission, omitted: true } as const;
   const [archive] = evidence.records;
@@ -166,7 +165,7 @@ function publicArchiveRetirement(
     !archive ||
     evidence.records.some((branch) => !isDeepStrictEqual(branch, archive))
   )
-    return containsRetirement ? omitted : undefined;
+    return omitted;
   const hits = Array.isArray(archive.hits) ? archive.hits : null;
   const chunks = hits ?? [archive];
   let changed = false;

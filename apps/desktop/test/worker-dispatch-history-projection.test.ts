@@ -408,3 +408,22 @@ it("hides an archived machine result in ordinary details and preserves a same-te
   expect(output).toContain("ordinary-note session-retiring");
   expect(JSON.stringify(raw)).toBe(original);
 });
+
+it("omits an incomplete archive envelope even when its retirement reason is escaped", () => {
+  const original = JSON.stringify({
+    rawOutput: {
+      chunk_id: "chunk-000001",
+      block_type: "tool-result",
+      content: '{"reasonDetail":"session\\u002dretiring","controlOutcome":"not-dispatched"}',
+    },
+    contentText: "{",
+  });
+  const tool = claudeToolDetail(
+    "mcp__agentkib__session_read_chunk",
+    {},
+    claudeToolResult(undefined, [{ type: "text", text: original }]),
+  );
+  const output = JSON.stringify(tool);
+  expect(output).toContain("Dispatch result unavailable.");
+  expect(output).not.toContain("reasonDetail");
+});

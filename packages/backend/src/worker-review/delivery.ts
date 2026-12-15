@@ -1,4 +1,5 @@
 import { parseRemoteErrorCode, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import type { DatabaseSync } from "node:sqlite";
 import { withWorkerReviewSendTrace } from "../control-delivery-trace";
 import { reportRetryDelay } from "../report-delivery";
 import type { WorkerReviewLedger } from "./ledger";
@@ -33,9 +34,11 @@ export type ReviewDispatch =
   | { outcome: "accepted" | "unknown" }
   | { outcome: "not-dispatched"; reason: string };
 
-export type ReviewReceipt =
+type ConfirmReceipt = (db: DatabaseSync) => boolean;
+export type ReviewReceipt = (
   | { status: "missing" | "pending" | "accepted" | "unconfirmed" }
-  | { status: "not-dispatched"; reason: string };
+  | { status: "not-dispatched"; reason: string }
+) & { confirm?: ConfirmReceipt };
 
 type ReviewReport = NonNullable<WorkerReview["terminalReport"]>;
 type ReviewStore = Pick<WorkerReviewLedger, "active" | "replace" | "unreported" | "prune">;
@@ -194,15 +197,16 @@ export class WorkerReviewDeliveryPump {
     if (result.outcome !== "not-dispatched")
       return this.#defer(claim, { ...claim.delivery, status: "unknown" });
     const receipt = await this.#readReceipt(claim, participant);
-    if (receipt.status === "accepted") return this.#accept(claim);
-    if (receipt.status === "unconfirmed") return this.#finish(claim, "delivery-unconfirmed");
+    if (receipt.status === "accepted") return this.#accept(claim, receipt.confirm);
+    if (receipt.status === "unconfirmed")
+      return this.#finish(claim, "delivery-unconfirmed", undefined, receipt.confirm);
     if (receipt.status === "pending")
       return this.#defer(claim, { ...claim.delivery, status: "unknown" });
     const verified = receipt.status === "not-dispatched";
-    this.#refuse(claim, verified ? receipt.reason : result.reason, verified);
+    this.#refuse(claim, verified ? receipt.reason : result.reason, verified, receipt.confirm);
   }
 
-  async #readReceipt(review: WorkerReview, participant: ReviewParticipant) {
+  async #readReceipt(review: WorkerReview, participant: ReviewParticipant): Promise<ReviewReceipt> {
     try {
       return await this.options.readReceipt(review, participant);
     } catch {
@@ -212,14 +216,15 @@ export class WorkerReviewDeliveryPump {
 
   async #reconcile(review: WorkerReview, participant: ReviewParticipant, deadline: number) {
     const receipt = await this.#readReceipt(review, participant);
-    if (receipt.status === "accepted") return this.#accept(review);
-    if (receipt.status === "not-dispatched") return this.#refuse(review, receipt.reason, true);
+    if (receipt.status === "accepted") return this.#accept(review, receipt.confirm);
+    if (receipt.status === "not-dispatched")
+      return this.#refuse(review, receipt.reason, true, receipt.confirm);
     if (receipt.status === "unconfirmed" || this.#now() >= deadline)
-      return this.#finish(review, "delivery-unconfirmed");
+      return this.#finish(review, "delivery-unconfirmed", undefined, receipt.confirm);
     this.#defer(review, { ...review.delivery, status: "unknown" });
   }
 
-  #accept(review: WorkerReview) {
+  #accept(review: WorkerReview, confirm?: ConfirmReceipt) {
     const now = this.#now();
     this.#replaceDelivery(
       review,
@@ -232,10 +237,11 @@ export class WorkerReviewDeliveryPump {
         text: "",
       },
       now,
+      confirm,
     );
   }
 
-  #refuse(review: WorkerReview, reason: string, verified: boolean) {
+  #refuse(review: WorkerReview, reason: string, verified: boolean, confirm?: ConfirmReceipt) {
     const now = this.#now();
     const refusalReason = fixedRefusal(reason);
     const attempt = review.delivery.attempt + (verified ? 1 : 0);
@@ -250,37 +256,51 @@ export class WorkerReviewDeliveryPump {
       refusalReason,
     };
     if (refusalReason === REMOTE_ERROR_CODES.workerUsageLimited)
-      return this.#holdQuota(review, { ...pending, nextAt: now + reportRetryDelay(1) });
+      return this.#holdQuota(review, { ...pending, nextAt: now + reportRetryDelay(1) }, confirm);
     const refusedAt = pending.refusedAt ?? now;
     if (now - refusedAt >= REVIEW_STALL_MS)
-      return this.#finish(review, "delivery-failed", refusalReason);
-    this.#defer(review, { ...pending, refusedAt });
+      return this.#finish(review, "delivery-failed", refusalReason, confirm);
+    this.#defer(review, { ...pending, refusedAt }, confirm);
   }
 
-  #defer(review: WorkerReview, delivery: ReviewDelivery) {
+  #defer(review: WorkerReview, delivery: ReviewDelivery, confirm?: ConfirmReceipt) {
     const retryCount = (delivery.retryCount ?? 0) + 1;
     const nextAt = this.#now() + reportRetryDelay(retryCount);
-    this.#replaceDelivery(review, {
-      ...delivery,
-      retryCount,
-      nextAt:
-        delivery.status === "pending" && delivery.refusedAt !== undefined
-          ? Math.min(nextAt, delivery.refusedAt + REVIEW_STALL_MS)
-          : nextAt,
-    });
+    this.#replaceDelivery(
+      review,
+      {
+        ...delivery,
+        retryCount,
+        nextAt:
+          delivery.status === "pending" && delivery.refusedAt !== undefined
+            ? Math.min(nextAt, delivery.refusedAt + REVIEW_STALL_MS)
+            : nextAt,
+      },
+      review.updatedAt,
+      confirm,
+    );
   }
 
-  #replaceDelivery(review: WorkerReview, delivery: ReviewDelivery, updatedAt = review.updatedAt) {
-    this.store.replace(review, { ...review, revision: review.revision + 1, delivery, updatedAt });
+  #replaceDelivery(
+    review: WorkerReview,
+    delivery: ReviewDelivery,
+    updatedAt = review.updatedAt,
+    confirm?: ConfirmReceipt,
+  ) {
+    this.store.replace(
+      review,
+      { ...review, revision: review.revision + 1, delivery, updatedAt },
+      confirm,
+    );
   }
 
   #hold(review: WorkerReview, hold: NonNullable<WorkerReview["hold"]>) {
     this.#replaceHold(review, hold);
   }
 
-  #holdQuota(review: WorkerReview, delivery?: ReviewDelivery) {
+  #holdQuota(review: WorkerReview, delivery?: ReviewDelivery, confirm?: ConfirmReceipt) {
     const next = holdForParticipantQuota(review, this.#now(), delivery);
-    if (next !== review) this.store.replace(review, next);
+    if (next !== review) this.store.replace(review, next, confirm);
   }
 
   #replaceHold(review: WorkerReview, hold: WorkerReview["hold"]) {
@@ -314,9 +334,9 @@ export class WorkerReviewDeliveryPump {
     return this.store.replace(review, next) ? next : undefined;
   }
 
-  #finish(review: WorkerReview, outcome: ReviewFinish, reason?: string) {
+  #finish(review: WorkerReview, outcome: ReviewFinish, reason?: string, confirm?: ConfirmReceipt) {
     const next = finishWorkerReview(review, outcome, this.#now(), { reason });
     if (outcome === "delivery-failed" && reason) next.delivery.refusalReason = fixedRefusal(reason);
-    this.store.replace(review, next);
+    this.store.replace(review, next, confirm);
   }
 }

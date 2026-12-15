@@ -3410,7 +3410,7 @@ describe("Worker control outcomes", () => {
     "uses the same scope for a lost Worker reply and the original receipt ($conflict, $outcome)",
     async ({ conflict, outcome }) => {
       const root = directory();
-      const control = vi.fn<LaneHost["control"]>(async ({ requestId }) => {
+      const control = vi.fn<LaneHost["control"]>(async ({ requestId, runtimeBootId }) => {
         const id = String(requestId);
         claimManagedCommand(
           root,
@@ -3421,10 +3421,14 @@ describe("Worker control outcomes", () => {
           {
             operation: conflict === "operation" ? "queue-add" : "send",
             workspaceId: conflict === "workspace" ? "w2" : "w1",
+            runtimeBootId,
           },
         );
         dispatchManagedCommand(root, id);
         finishManagedCommand(root, id, {
+          requestId: id,
+          sessionId: WORKER,
+          runtimeBootId,
           accepted: outcome === "accepted",
           controlOutcome: outcome,
         });
@@ -3603,6 +3607,13 @@ describe("Worker control outcomes", () => {
           ...(receipt as Record<string, unknown>),
           operation: reconciled,
           status: "accepted",
+          ack: {
+            accepted: true,
+            controlOutcome: "accepted",
+            operation: reconciled,
+            requestId: (receipt as Record<string, unknown>).requestId,
+            sessionId: WORKER,
+          },
         }));
       const attempted = parse(
         await orchestration.call(LEAD, "worker_send", {
@@ -4217,7 +4228,7 @@ describe("Worker control outcomes", () => {
     async (receiptOperation) => {
       const root = directory();
       const { lanes } = host({
-        control: async ({ requestId }) => {
+        control: async ({ requestId, runtimeBootId }) => {
           const db = openManagedLedger(root, true)!;
           try {
             db.prepare(
@@ -4226,8 +4237,8 @@ describe("Worker control outcomes", () => {
               String(requestId),
               WORKER,
               "fixture",
-              JSON.stringify({ accepted: true }),
-              JSON.stringify({ operation: receiptOperation, workspaceId: "w1" }),
+              JSON.stringify({ accepted: true, requestId, sessionId: WORKER, runtimeBootId }),
+              JSON.stringify({ operation: receiptOperation, workspaceId: "w1", runtimeBootId }),
               DEVICE,
             );
           } finally {

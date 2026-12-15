@@ -447,7 +447,7 @@ export class LeadRegistry {
     }
   }
 
-  #readRecord(record: string): { lead: Lead; unsupportedLanes: unknown[] } {
+  #readRecord(record: string, observeOnly = false): { lead: Lead; unsupportedLanes: unknown[] } {
     const { lanes, ...stored } = JSON.parse(record) as Omit<Lead, "lanes"> & { lanes?: unknown };
     if (stored.version !== 1 || !Array.isArray(lanes)) throw new Error("invalid-lead-record");
     const lead: Lead = {
@@ -471,6 +471,7 @@ export class LeadRegistry {
       // Keep future Workers on disk so reading or updating a project cannot discard them.
       unsupportedLanes.push(lane);
     }
+    if (observeOnly) return { lead, unsupportedLanes };
     this.#restarted(lead);
     if (!lead.paused) delete lead.resumeOnMessage;
     // Compatibility: An old host applied its default limit as a hard pause.
@@ -503,6 +504,19 @@ export class LeadRegistry {
 
   get(sessionId: string): Lead | null {
     return this.#transaction(sessionId, (lead) => ({ lead, value: lead && structuredClone(lead) }));
+  }
+
+  /** A display read leaves prior boot evidence and the report queue untouched. */
+  observeLead(sessionId: string, snapshot?: DatabaseSync): Lead | null {
+    const read = (database: DatabaseSync) => {
+      if (!database.prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_leads'").get())
+        return null;
+      const row = database
+        .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+        .get(sessionId);
+      return typeof row?.record === "string" ? this.#readRecord(row.record, true).lead : null;
+    };
+    return snapshot ? read(snapshot) : withManagedLedgerReader(this.dataDir, read, "no-wait");
   }
 
   /** Read the lead at the serial queue's existing write boundary without opening another writer. */

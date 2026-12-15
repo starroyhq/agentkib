@@ -14,8 +14,14 @@ import {
   withManagedLedgerReader,
 } from "../managed-ledger";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
+import { hasWorkerTasksTable } from "../orchestration-turn-sources";
 import { isObject } from "../orchestration-worker-state";
 import type { WorkerRoleDelivery } from "./worker-role-delivery";
+import {
+  classifyWorkerReceipt,
+  readWorkerReceiptOperation,
+  type WorkerReceiptOutcome,
+} from "./worker-receipt-evidence";
 
 export type DispatchOperation = "send" | "steer" | "queue-add";
 type DispatchOutcome = { status: WorkerDispatchStatus; reason?: RemoteErrorCode };
@@ -75,7 +81,13 @@ function receiptQuery(queueItems: boolean): string {
 const READ_BATCH = 32;
 const MAX_DISPATCHES_PER_LEAD = 2_000;
 
-type RecordedWorkerDispatch = { operation: unknown; source: unknown };
+type RecordedWorkerDispatch = {
+  operation: unknown;
+  source: unknown;
+  status: unknown;
+  started?: boolean;
+  item?: { sessionId: unknown; id: unknown };
+};
 type StoredWorkerDispatch = RecordedWorkerDispatch & {
   lead_id: string;
   worker_id: string;
@@ -83,7 +95,13 @@ type StoredWorkerDispatch = RecordedWorkerDispatch & {
   device_id: string;
 };
 
-type WorkerReceiptScope = { requestId: string; sessionId: string; workspaceId?: string };
+type WorkerReceiptScope = {
+  requestId: string;
+  sessionId: string;
+  workspaceId?: string;
+  deviceId?: string;
+  runtimeBootId?: unknown;
+};
 
 /** The device must already have been checked by the device-bound receipt reader. */
 export function matchesWorkerControlReceipt(
@@ -98,41 +116,139 @@ export function matchesWorkerControlReceipt(
     receipt.requestId === scope.requestId &&
     receipt.sessionId === scope.sessionId &&
     (scope.workspaceId === undefined || receipt.workspaceId === scope.workspaceId) &&
+    (typeof scope.runtimeBootId !== "string" || receipt.runtimeBootId === scope.runtimeBootId) &&
     typeof receipt.operation === "string" &&
     operations.includes(receipt.operation) &&
     (dispatch === null || dispatch?.operation === receipt.operation)
   );
 }
 
+/** A receipt status is a projection. Require an explicit, consistent acknowledgement. */
+export function workerReceiptVerdict(
+  receipt: Record<string, unknown> & { operation: string },
+  scope: WorkerReceiptScope,
+  dispatch: RecordedWorkerDispatch | null | undefined,
+): WorkerReceiptOutcome {
+  const ack = receipt.ack;
+  if (!isObject(ack) || !["accepted", "not-dispatched"].includes(String(receipt.status)))
+    return "unknown";
+  const identity = {
+    requestId: scope.requestId,
+    sessionId: scope.sessionId,
+    workspaceId: receipt.workspaceId,
+    deviceId: scope.deviceId,
+    runtimeBootId: receipt.runtimeBootId,
+    operation: receipt.operation,
+    executionMode: receipt.executionMode,
+  };
+  if (Object.entries(identity).some(([key, value]) => ack[key] !== undefined && ack[key] !== value))
+    return "unknown";
+  const { accepted, controlOutcome, outcome } = ack;
+  if (
+    (receipt.status === "accepted" &&
+      (accepted !== true ||
+        (controlOutcome !== undefined && controlOutcome !== "accepted") ||
+        (outcome !== undefined && outcome !== "accepted"))) ||
+    (receipt.status === "not-dispatched" &&
+      (accepted !== false ||
+        controlOutcome !== "not-dispatched" ||
+        (outcome !== undefined && outcome !== "not-dispatched")))
+  )
+    return "unknown";
+  const operation = readWorkerReceiptOperation(receipt.operation);
+  const { runtimeBootId, executionMode, workspaceId } = receipt;
+  if (
+    operation &&
+    dispatch &&
+    typeof runtimeBootId === "string" &&
+    typeof executionMode === "string" &&
+    typeof workspaceId === "string" &&
+    scope.deviceId &&
+    // Owner-wait has its own native queue evidence and is never a refusal.
+    ack.status !== "waiting-for-owner" &&
+    !(operation === "send" && ack.status === "queued")
+  )
+    return classifyWorkerReceipt(
+      { ...scope, workspaceId, runtimeBootId, executionMode, operation, deviceId: scope.deviceId },
+      { ...ack, runtimeBootId },
+      { status: dispatch.status, item: dispatch.item, started: dispatch.started },
+    );
+  if (
+    receipt.status === "not-dispatched" &&
+    ack.completed !== true &&
+    ack.completionObserved !== true &&
+    ack.queuedSubmission === undefined &&
+    (ack.status === undefined || ack.status === "not-dispatched") &&
+    !dispatch?.started &&
+    !dispatch?.item &&
+    dispatch?.status !== "sent" &&
+    dispatch?.status !== "queued"
+  )
+    return "not-dispatched";
+  if (
+    receipt.status === "accepted" &&
+    (dispatch?.status !== "not-dispatched" || receipt.operation === "queue-add") &&
+    ack.status !== "unknown" &&
+    ack.status !== "cancelled" &&
+    ack.error === undefined &&
+    ack.reason === undefined
+  )
+    return "accepted";
+  return "unknown";
+}
+
 /** The retained row attests to the dispatched operation and origin after task cleanup. */
 export function readRecordedWorkerDispatch(
   dataDir: string,
-  lead: Pick<Lead, "sessionId" | "deviceId">,
+  lead: { sessionId?: string; deviceId: string },
   lane: Pick<Lane, "sessionId" | "workspaceId">,
   requestId: string,
+  snapshot?: DatabaseSync,
 ): RecordedWorkerDispatch | null | undefined {
-  try {
-    return withManagedLedgerReader(
-      dataDir,
-      (db) => {
-        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_dispatches'").get())
-          return { dispatch: null };
-        const row = db
-          .prepare(`SELECT operation, source, lead_id, worker_id, workspace_id, device_id
-          FROM worker_dispatches WHERE request_id=?`)
-          .get(requestId) as StoredWorkerDispatch | undefined;
-        if (!row) return { dispatch: null };
-        if (
-          row.lead_id !== lead.sessionId ||
-          row.worker_id !== lane.sessionId ||
-          row.workspace_id !== lane.workspaceId ||
-          row.device_id !== lead.deviceId
+  const read = (db: DatabaseSync) => {
+    if (
+      !db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
+        .get()
+    )
+      return { dispatch: null };
+    const row = db
+      .prepare(`SELECT operation, source, status, lead_id, worker_id, workspace_id, device_id
+        FROM worker_dispatches WHERE request_id=?`)
+      .get(requestId) as StoredWorkerDispatch | undefined;
+    if (!row) return { dispatch: null };
+    if (
+      (lead.sessionId !== undefined && row.lead_id !== lead.sessionId) ||
+      row.worker_id !== lane.sessionId ||
+      row.workspace_id !== lane.workspaceId ||
+      row.device_id !== lead.deviceId
+    )
+      return {};
+    const item = hasQueueItems(db)
+      ? db
+          .prepare("SELECT worker_id,work_id FROM worker_dispatch_queue_items WHERE dispatch_id=?")
+          .get(requestId)
+      : undefined;
+    const started =
+      hasWorkerTasksTable(db) &&
+      db
+        .prepare(
+          "SELECT 1 FROM orchestration_worker_tasks WHERE lead_id=? AND request_id=? AND turn_id IS NOT NULL",
         )
-          return {};
-        return { dispatch: { operation: row.operation, source: row.source } };
+        .get(row.lead_id, requestId) !== undefined;
+    return {
+      dispatch: {
+        operation: row.operation,
+        source: row.source,
+        status: row.status,
+        started,
+        item: item && { sessionId: item.worker_id, id: item.work_id },
       },
-      "no-wait",
-    )?.dispatch;
+    };
+  };
+  try {
+    return (snapshot ? read(snapshot) : withManagedLedgerReader(dataDir, read, "no-wait"))
+      ?.dispatch;
   } catch {
     // An unreadable ledger cannot attest to a receipt.
     return undefined;

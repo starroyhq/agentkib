@@ -19,7 +19,11 @@ import {
 import { hasWorkerTasksTable } from "../orchestration-turn-sources";
 import { workerReason } from "../orchestration-worker-state";
 import { reviewDispatchUnsettled } from "../worker-review/ledger";
-import { matchesWorkerControlReceipt, readRecordedWorkerDispatch } from "./worker-dispatch-ledger";
+import {
+  matchesWorkerControlReceipt,
+  readRecordedWorkerDispatch,
+  workerReceiptVerdict,
+} from "./worker-dispatch-ledger";
 
 type Context = Pick<OrchestrationService, "registry" | "lanes">;
 
@@ -98,9 +102,20 @@ export async function readWorkerSendReceipt(
   if (!registered) return refuse(codes.sessionUnavailable);
 
   const { dataDir } = registry;
-  const original = readControlReceipt(dataDir, { requestId, deviceId: lead.deviceId });
+  const original = (() => {
+    try {
+      return readControlReceipt(dataDir, { requestId, deviceId: lead.deviceId });
+    } catch {
+      return undefined;
+    }
+  })();
   const dispatch = readRecordedWorkerDispatch(dataDir, lead, lane, requestId);
-  const scope = { requestId, sessionId: lane.sessionId, workspaceId: lane.workspaceId };
+  const scope = {
+    requestId,
+    sessionId: lane.sessionId,
+    workspaceId: lane.workspaceId,
+    deviceId: lead.deviceId,
+  };
   const matches = (value: unknown, recorded: typeof dispatch) =>
     matchesWorkerControlReceipt(value, scope, ["send", "queue-add", "steer"], recorded);
   const receipt =
@@ -115,13 +130,14 @@ export async function readWorkerSendReceipt(
     : dispatch;
   const status =
     matches(receipt, recorded) &&
-    (!reconciled || ("operation" in original && receipt.operation === original.operation))
-      ? receipt.status
+    (!reconciled ||
+      (original && "operation" in original && receipt.operation === original.operation))
+      ? workerReceiptVerdict(receipt, scope, recorded)
       : undefined;
   const reviewFingerprint = workerReviewRequestFingerprint(requestId);
   // A refusal only proves no dispatch until that review claims another attempt with the same ID.
   const recordedRefusal =
-    !original.found &&
+    original?.found === false &&
     lastSend(after)?.outcome === "refused" &&
     (!reviewFingerprint || !reviewDispatchUnsettled(dataDir, lead, lane, requestId));
   const outcome =
@@ -138,7 +154,7 @@ export async function readWorkerSendReceipt(
     stage: "worker-receipt",
     state: outcome,
     evidence:
-      status !== undefined
+      status !== undefined && status !== "unknown"
         ? reconciled
           ? "reconciled"
           : "ledger"

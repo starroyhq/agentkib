@@ -5,7 +5,6 @@ import {
   type WorkerReportPart,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
-import { readControlReceipt } from "../control-receipt";
 import { recordLocalRuntimeTrace } from "../local-runtime-activity";
 import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
 import type { EndpointResult } from "../orchestration-endpoint";
@@ -27,20 +26,12 @@ import {
 import type { reportKeyWriter } from "../orchestration-report-keys";
 import type { WorkerTaskSource } from "../orchestration-turn-sources";
 import { withInternalLeadCallerWait, type LeadCallerWait } from "../orchestration/caller-wait";
-import {
-  matchesWorkerControlReceipt,
-  readRecordedWorkerDispatch,
-} from "../orchestration/worker-dispatch-ledger";
 import { recordReports, type ReportDelivery } from "../report-delivery";
 import { workerReportPart } from "../worker-report-parts";
-import {
-  WorkerReviewDeliveryPump,
-  type ReviewDeliveryOptions,
-  type ReviewDispatch,
-  type ReviewPreflight,
-} from "./delivery";
+import { WorkerReviewDeliveryPump, type ReviewDispatch, type ReviewPreflight } from "./delivery";
 import { WorkerReviewLedger } from "./ledger";
 import type { WorkerReviewReply } from "./messages";
+import { readReviewReceipt } from "./receipt";
 import { reviewLeadPause, type ReviewParticipant, type WorkerReview } from "./model";
 import {
   createWorkerReview,
@@ -127,7 +118,8 @@ export class WorkerReviewRuntime {
       {
         active: () => this.#read((ledger) => ledger.active()) ?? [],
         unreported: () => this.#read((ledger) => ledger.unreported()) ?? [],
-        replace: (previous, next) => this.#write((ledger) => ledger.replace(previous, next)),
+        replace: (previous, next, confirm) =>
+          this.#write((ledger) => ledger.replace(previous, next, confirm)),
         prune: (now) => {
           if (this.#read(() => true)) this.#write((ledger) => ledger.prune(now));
         },
@@ -135,7 +127,10 @@ export class WorkerReviewRuntime {
       {
         preflight: (review, worker) => this.#reviewPreflight(review, worker),
         dispatch: (review, worker) => this.#dispatchReview(review, worker),
-        readReceipt: async (review, worker) => this.#receipt(review, worker),
+        readReceipt: async (review, worker) =>
+          readReviewReceipt(this.registry, review, worker, (lead) =>
+            this.validAssignment(lead, review),
+          ),
         report: async (review, report) => {
           if (!this.registry.get(review.leadId)) return;
           this.registry.updateReports(review.leadId, (lead, keys) => {
@@ -304,43 +299,6 @@ export class WorkerReviewRuntime {
     } finally {
       database.close();
     }
-  }
-
-  #receipt(
-    review: WorkerReview,
-    worker: ReviewParticipant,
-  ): Awaited<ReturnType<ReviewDeliveryOptions["readReceipt"]>> {
-    const { requestId, deviceId } = review.delivery;
-    if (!deviceId) return { status: "pending" };
-    const { dataDir } = this.registry;
-    const receipt = readControlReceipt(dataDir, { requestId, deviceId });
-    if (!receipt.found) return { status: "missing" };
-    const dispatch = readRecordedWorkerDispatch(
-      dataDir,
-      { sessionId: review.leadId, deviceId },
-      worker,
-      requestId,
-    );
-    if (
-      !matchesWorkerControlReceipt(
-        receipt,
-        { ...worker, requestId },
-        ["send", "queue-add"],
-        dispatch,
-      )
-    )
-      return { status: "pending" };
-    if (receipt.status === "accepted") return { status: "accepted" };
-    const ack = receipt.ack as Record<string, unknown> | null;
-    if (receipt.status === "not-dispatched")
-      return {
-        status: "not-dispatched",
-        reason:
-          workerToolReason(ack?.error) ??
-          workerToolReason(ack?.reason) ??
-          REMOTE_ERROR_CODES.workerActionFailed,
-      };
-    return { status: ack?.recovery === "orphaned-claude-command" ? "unconfirmed" : "pending" };
   }
 
   list(leadId: string) {

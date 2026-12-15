@@ -19,7 +19,11 @@ import type { LaneHost } from "./orchestration-service";
 import { workerToolReadOnly } from "./orchestration-tools";
 import { isObject } from "./orchestration-worker-state";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
-import { matchesWorkerControlReceipt } from "./orchestration/worker-dispatch-ledger";
+import {
+  matchesWorkerControlReceipt,
+  readRecordedWorkerDispatch,
+  workerReceiptVerdict,
+} from "./orchestration/worker-dispatch-ledger";
 
 type WorkerControlOutcome = "accepted" | "not-dispatched" | "unknown";
 type Response = {
@@ -36,6 +40,7 @@ type ControlRequest = {
   requestId: string;
   deviceId: string;
   workspaceId?: string;
+  runtimeBootId?: unknown;
 };
 
 export type WorkerStopResult = Omit<Response, "controlOutcome"> & {
@@ -267,17 +272,20 @@ export function workerControlResult(
         requestId: request.requestId,
         deviceId: request.deviceId,
       });
-      if (
-        matchesWorkerControlReceipt(receipt, request, [request.operation], null) &&
-        (receipt.status === "accepted" ||
-          receipt.status === REMOTE_CONTROL_OUTCOMES.notDispatched ||
-          receipt.status === REMOTE_CONTROL_OUTCOMES.unknown) &&
-        isObject(receipt.ack)
-      ) {
-        phase = receipt.status;
-        reason =
-          workerToolReason(receipt.ack.error) ?? workerToolReason(receipt.ack.reason) ?? reason;
-        reasonDetail = workerToolReason(receipt.ack.reasonDetail);
+      const recorded = request.workspaceId
+        ? readRecordedWorkerDispatch(
+            dataDir,
+            { deviceId: request.deviceId },
+            { sessionId: request.sessionId, workspaceId: request.workspaceId },
+            request.requestId,
+          )
+        : null;
+      if (matchesWorkerControlReceipt(receipt, request, [request.operation], recorded)) {
+        phase = workerReceiptVerdict(receipt, request, recorded);
+        if (phase !== "unknown" && isObject(receipt.ack))
+          reason =
+            workerToolReason(receipt.ack.error) ?? workerToolReason(receipt.ack.reason) ?? reason;
+        if (isObject(receipt.ack)) reasonDetail = workerToolReason(receipt.ack.reasonDetail);
       }
     } catch {
       // A missing or unreadable receipt cannot prove that the original call was refused.

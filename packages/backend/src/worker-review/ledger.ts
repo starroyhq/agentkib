@@ -131,7 +131,11 @@ export class WorkerReviewLedger {
   }
 
   /** Persist the conclusion, state and next delivery together, before sending anything. */
-  replace(previous: WorkerReview, next: WorkerReview): boolean {
+  replace(
+    previous: WorkerReview,
+    next: WorkerReview,
+    confirmReceipt?: (db: DatabaseSync) => boolean,
+  ): boolean {
     if (
       previous.leadId !== next.leadId ||
       previous.exchange !== next.exchange ||
@@ -140,6 +144,7 @@ export class WorkerReviewLedger {
     )
       return false;
     return this.#write(() => {
+      if (confirmReceipt && !confirmReceipt(this.database)) return false;
       if (
         previous.delivery.status === "pending" &&
         next.delivery.status === "dispatching" &&

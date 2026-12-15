@@ -1,14 +1,14 @@
-import {
-  managedAgentOf,
-  type ConversationSessionSummary,
-  type WebClient,
-  type Live,
-  type SessionAction,
-  type SessionActionBody,
-  type SessionCapabilities,
-  type SessionSettings,
+import type {
+  ConversationSessionSummary,
+  WebClient,
+  Live,
+  SessionAction,
+  SessionActionBody,
+  SessionCapabilities,
+  SessionSettings,
 } from "@agentkib/web-client";
 import { sessionTurnStatus } from "./session-turn-status";
+import { projectedExecutionMode, settingsAgentForCurrentSession } from "./use-session-capabilities";
 
 export function activeSettingsGrant(
   live: Live | undefined,
@@ -18,7 +18,7 @@ export function activeSettingsGrant(
     !!live &&
     capabilities?.sessionId === live.sessionId &&
     capabilities.status === live.status &&
-    capabilities.executionMode === live.executionMode &&
+    projectedExecutionMode(capabilities) === projectedExecutionMode(live) &&
     capabilities.features["settings-state"]?.available === true &&
     capabilities.features.settings?.available === true
   );
@@ -39,6 +39,7 @@ export function activeSettingsEvidence(
   capabilities: SessionCapabilities | undefined,
   settings: SessionSettings | undefined,
 ) {
+  const mode = projectedExecutionMode(settings);
   // A grant from an idle or previous executor and a display-only cached catalog
   // are not evidence that a setting is writable in the current turn.
   return (
@@ -47,7 +48,7 @@ export function activeSettingsEvidence(
     settings?.available === true &&
     settings.sessionId === live.sessionId &&
     settings.revision === live.revision &&
-    (settings.executionMode === undefined || settings.executionMode === live.executionMode) &&
+    (mode === undefined || mode === projectedExecutionMode(live)) &&
     settings.applicationStatus !== "unknown"
   );
 }
@@ -92,7 +93,7 @@ export async function admitSettingsTurn(
   const active = (state: Live | undefined) =>
     !!sessionTurnStatus(live.sessionId, state, session?.externalTurn);
   if (!active(live) && !active(liveValue.current)) return true;
-  const agent = managedAgentOf(session?.agent);
+  const agent = settingsAgentForCurrentSession(session, live.sessionId);
   if (
     request.action !== "settings" ||
     !agent ||
@@ -108,7 +109,7 @@ export async function admitSettingsTurn(
     current.revision === request.revision &&
     current.turnId === live.turnId &&
     current.runtimeBootId === live.runtimeBootId &&
-    current.executionMode === live.executionMode &&
+    projectedExecutionMode(current) === projectedExecutionMode(live) &&
     current.connectionGeneration === live.connectionGeneration &&
     current.execution?.owner === live.execution?.owner &&
     !settingsTurnLocked(request.action, request.fields, current, checked, settings, true)

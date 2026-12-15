@@ -868,8 +868,12 @@ export class OrchestrationService {
     return paused;
   }
 
-  userDelegationPaused = (id: string) => this.registry.userDelegationPaused(id);
-  leadPauseReason = (id: string) => this.registry.pauseReason(id);
+  userDelegationPaused(id: string): boolean {
+    return this.registry.userDelegationPaused(id);
+  }
+  leadPauseReason(id: string): string | null | undefined {
+    return this.registry.pauseReason(id);
+  }
   usageLeadAuthority = (id: string) => this.registry.usageAuthority(id);
 
   usageChanged(id: string): boolean {
@@ -969,11 +973,7 @@ export class OrchestrationService {
     }
   }
 
-  /**
-   * The person spoke to the lead: its count of turns started without them restarts, and
-   * reports held at a turn or usage limit can go on. Pauses the person chose
-   * or that concern device authorization wait for the panel.
-   */
+  /** A personal message restores only pauses that allow it and resets automatic turn limits. */
   userSpoke(sessionId: string): void {
     this.#resumeOnMessage(sessionId);
   }

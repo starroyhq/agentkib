@@ -525,6 +525,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     return {
       launchRevision: this.host.launchRevision,
       readiness: this.#roleReadiness.login,
+      retainUsageLimit: true,
       trust: this.#roleReadiness.trust,
       executable: () => devinExecutable(environment),
       modelCatalog: () => this.#readCatalog(),

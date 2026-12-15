@@ -140,6 +140,8 @@ export interface DevinTurnEnd {
 }
 
 export interface DevinRunnerHost {
+  /** A Provider correlates its held quota with the terminal result of a recovery turn. */
+  retainUsageLimit?: true;
   launchRevision?(): number | undefined;
   readiness?: DevinRoleLogin;
   trust?: DevinWorkspaceTrust;
@@ -887,6 +889,7 @@ export class DevinManagedRunner {
     this.#modelControls = applied.controls;
     this.#status = "running";
     this.#reason = null;
+    if (!this.host.retainUsageLimit) this.#usageLimit = null;
     this.#approvals.clear();
     const turnId = randomUUID();
     this.#turnId = turnId;
@@ -1235,7 +1238,9 @@ export class DevinManagedRunner {
     // (docs/agents/usage-limits.md).
     this.#usageLimit = limit
       ? { ...limit, agent: "devin", continueAt: null, manual: "reset-unknown", autoContinues: 0 }
-      : this.#usageLimit;
+      : this.host.retainUsageLimit
+        ? this.#usageLimit
+        : null;
     const turnId = this.#turnId;
     this.#completedTurnId = turnId;
     this.#turnId = null;

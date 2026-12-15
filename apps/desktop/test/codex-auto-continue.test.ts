@@ -2,6 +2,7 @@ import { unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { createRequire } from "node:module";
 import {
   chmodSync,
@@ -31,6 +32,7 @@ import {
   removeSupersededHistoryRows,
 } from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
   validateSessionActionSnapshot,
@@ -12100,13 +12102,16 @@ describe("a managed Codex turn that meets the usage limit", () => {
   );
 
   it.each([-32600, -32601, -32602])(
-    "allows login after the native queue explicitly refuses the hosted add (%i)",
+    "allows login and can dispatch the next item after a refused native add (%i)",
     async (code) => {
       const f = fixture();
       f.setServerUserAgent("agentkib/0.167.0");
       const provider = f.web.codexSessionProvider() as CodexSessionProvider;
       expect(await f.send({ text: "First" })).toMatchObject({ accepted: true });
       expect(await f.send({ operation: "queue-add", text: "Hosted input" })).toMatchObject({
+        accepted: true,
+      });
+      expect(await f.send({ operation: "queue-add", text: "Next input" })).toMatchObject({
         accepted: true,
       });
       f.servers.at(-1)!.complete();
@@ -12144,6 +12149,157 @@ describe("a managed Codex turn that meets the usage limit", () => {
       expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
       expect(f.methods).not.toContain("thread/queue/start");
       expect(f.methods).not.toContain("thread/queue/delete");
+
+      const scheduler = new ClaudeHostScheduler(async (operation) =>
+        operation.operation === "schedule-list"
+          ? { sessions: await provider.ownerWaitScheduleList() }
+          : provider.ownerWaitSchedule(operation),
+      );
+      const unregister = scheduler.register({
+        owns: () => true,
+        authorize: async () => ({ restrictNativePolicy: true }),
+        reserve: () => true,
+        release: () => undefined,
+        settled: async () => undefined,
+      });
+      try {
+        await scheduler.tick();
+        expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
+        const queue = await f.web.managedQueueList({
+          operation: "queue-list",
+          sessionId: row!.sessionId,
+        });
+        expect.soft(queue).toMatchObject({ paused: true, reason: "scheduled-dispatch-refused" });
+        expect(
+          await f.send({ operation: "queue-delete", queuedSubmissionId: queue.data[0]!.id }),
+        ).toMatchObject({ accepted: true });
+        expect(await f.send({ operation: "queue-resume" })).toMatchObject({ accepted: true });
+        f.intercept((method) => {
+          if (method === "thread/queue/start")
+            return { turn: { id: "next-turn", status: "inProgress" } };
+        });
+        await scheduler.tick();
+        const submitted = f.requests.filter(({ method }) => method === "thread/queue/add");
+        expect(submitted.map(({ params }) => params)).toEqual([
+          expect.objectContaining({
+            input: [{ type: "text", text: "Hosted input" }],
+          }),
+          expect.objectContaining({
+            input: [{ type: "text", text: "Next input" }],
+          }),
+        ]);
+      } finally {
+        unregister();
+      }
+    },
+  );
+
+  it.each(["thread/queue/add", "thread/queue/start"] as const)(
+    "blocks login until the old Codex process closes after %s disconnects",
+    async (interruptedMethod) => {
+      const f = fixture();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      f.setServerUserAgent("agentkib/0.167.0");
+      expect(await f.send()).toMatchObject({ accepted: true });
+      expect(await f.send({ operation: "queue-add", text: "Hosted input" })).toMatchObject({
+        accepted: true,
+      });
+      const resident = f.servers.at(-1)!;
+      resident.complete();
+      const [row] = await provider.ownerWaitScheduleList();
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId: row!.next!.itemId,
+        requestId: row!.next!.requestId,
+        deviceId: row!.next!.deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
+
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const closing = Promise.withResolvers<void>();
+      const child = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        exitCode: null,
+        signalCode: null,
+      });
+      const wire = Reflect.construct(CodexAppServerSession, [child]) as CodexAppServerSession;
+      const methods: string[] = [];
+      stdin.once("finish", () => closing.resolve());
+      stdin.on("data", (frame: Buffer) => {
+        const { id, method, params } = JSON.parse(frame.toString());
+        methods.push(method);
+        queueMicrotask(() => {
+          if (method === interruptedMethod) stdin.emit("error", new Error("synthetic EPIPE"));
+          else
+            stdout.write(
+              JSON.stringify({
+                id,
+                result: {
+                  queuedSubmission: {
+                    id: "native-item",
+                    clientUserMessageId: params.clientUserMessageId,
+                  },
+                },
+              }) + "\n",
+            );
+        });
+      });
+      wire.once("close", () => resident.emit("close"));
+      Object.defineProperties(resident, {
+        connected: { get: () => wire.connected },
+        closed: { get: () => wire.closed },
+      });
+      resident.close = () => wire.close();
+      f.intercept((method, params, server) => {
+        if (
+          server === resident &&
+          (method === "thread/queue/add" || method === "thread/queue/start" || !wire.connected)
+        )
+          return wire.request(method, params);
+      });
+      const launch = vi.fn(async () => undefined);
+      const login = () => withAccountLaunch(provider, () => true, launch);
+      try {
+        await expect(
+          provider.ownerWaitSchedule({
+            ...request,
+            operation: "schedule-dispatch",
+            permitId: permit.permitId,
+            restrictNativePolicy: true,
+          }),
+        ).resolves.toMatchObject({ controlOutcome: "unknown" });
+        expect(methods.at(-1)).toBe(interruptedMethod);
+        await expect(login()).rejects.toThrow("running-turn");
+        const reading = expect(f.live()).rejects.toThrow("Codex app-server process did not close");
+        await closing.promise;
+        expect.soft(wire.closed).toBe(false);
+        await expect.soft(login()).rejects.toThrow("running-turn");
+        expect([...provider.runningSessionIds()]).toEqual([]);
+        await reading;
+        expect(await f.live()).toMatchObject({
+          status: "outcome-unknown",
+          reason: "control-outcome-unconfirmed",
+        });
+        await expect.soft(login()).rejects.toThrow("running-turn");
+        expect.soft(launch).not.toHaveBeenCalled();
+        child.emit("close", 0);
+        expect(wire.closed).toBe(true);
+        await expect(login()).resolves.toBeUndefined();
+        expect.soft(launch).toHaveBeenCalledOnce();
+      } finally {
+        if (!wire.closed) child.emit("close", 0);
+        stdout.end();
+      }
     },
   );
 

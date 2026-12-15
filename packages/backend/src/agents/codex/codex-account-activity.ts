@@ -1,5 +1,5 @@
 type Resident = {
-  session: { connected: boolean };
+  session: { connected: boolean; closed: boolean };
   retiring?: boolean;
   state: { status: string; turnId: string | null; pendingTurnStart?: boolean };
 };
@@ -10,13 +10,15 @@ export function* runningCodexSessions(
   inspect?: (id: string) => void,
 ) {
   for (const [id, runner] of new Map([...starting, ...runners])) {
-    if (runner.retiring) continue;
-    if (starting.has(id) || runner.state.pendingTurnStart) inspect?.(id);
-    if (!runner.session.connected) continue;
-    if (runner.state.status === "running") yield id;
+    // A disconnect or a shutdown timeout says nothing about an unsettled native write.
+    if (runner.session.closed) continue;
+    const { status, turnId, pendingTurnStart } = runner.state;
+    if (status === "running" && runner.session.connected && !runner.retiring) yield id;
     else if (
-      ["starting", "awaiting-approval", "waiting-input"].includes(runner.state.status) ||
-      (runner.state.status === "outcome-unknown" && runner.state.turnId !== null)
+      starting.has(id) ||
+      pendingTurnStart ||
+      ["running", "starting", "awaiting-approval", "waiting-input"].includes(status) ||
+      (status === "outcome-unknown" && turnId !== null)
     )
       inspect?.(id);
   }

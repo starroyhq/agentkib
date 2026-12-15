@@ -199,9 +199,9 @@ it("counts waiting and running sessions once each in the status returned to anot
 });
 
 it("counts resident Codex work awaiting input for login without inflating the running turn metric", () => {
-  const resident = (status: string, connected = true) => ({
-    session: { connected },
-    state: { status },
+  const resident = (status: string, connected = true, closed = false) => ({
+    session: { connected, closed },
+    state: { status, turnId: null },
   });
   const starting = new Map([["opening", resident("starting", false)]]);
   const runners = new Map([
@@ -209,7 +209,7 @@ it("counts resident Codex work awaiting input for login without inflating the ru
     ["approval", resident("awaiting-approval")],
     ["question", resident("waiting-input")],
     ["idle", resident("idle")],
-    ["closed", resident("running", false)],
+    ["closed", resident("running", false, true)],
   ]);
   expect([...runningCodexSessions(starting, runners)]).toEqual(["turn"]);
   expect(

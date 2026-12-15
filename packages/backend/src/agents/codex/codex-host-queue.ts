@@ -3,6 +3,7 @@ import type { LeadReportDispatch } from "../../message-lead-reports";
 import { codexServerVersion } from "./codex-runtime-preflight";
 import { managedControlSchema } from "../../sessions/control-admission";
 import { readManagedRecord } from "../../managed-ledger";
+import { SCHEDULE_DISPATCH_REFUSED } from "../../schedule-rejection";
 import { managedRecordSchema } from "./managed-session-catalog";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
 import type { ManagedRecord } from "./managed-records";
@@ -415,7 +416,7 @@ export class CodexHostQueue {
     if (result.outcome === "not-dispatched") {
       if (dispatched) state.settleTurnDispatch(requestId);
       attempt.refused();
-      if (!result.reason) this.waitForIdle(id, generation);
+      if (result.reason === REMOTE_ERROR_CODES.workerBusy) this.waitForIdle(id, generation);
     }
     return {
       accepted: false,
@@ -423,7 +424,7 @@ export class CodexHostQueue {
       reason:
         result.outcome === "unknown"
           ? "control-outcome-unconfirmed"
-          : (result.reason ?? "worker-busy"),
+          : (result.reason ?? SCHEDULE_DISPATCH_REFUSED),
     };
   }
 }

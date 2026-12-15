@@ -4,6 +4,8 @@ import {
   parseRemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 
+export const SCHEDULE_DISPATCH_REFUSED = "scheduled-dispatch-refused";
+
 const needsUser = new Set<string>([
   ...Object.values(REMOTE_ERROR_CONTRACT)
     .filter(({ retry }) => retry === "after-user-action")
@@ -12,6 +14,7 @@ const needsUser = new Set<string>([
   "claude-auth-failed",
   "permission_denied",
   "request_not_authorized",
+  SCHEDULE_DISPATCH_REFUSED,
   "unsupported_model",
   "unsupported_effort",
   "unsupported_permission_mode",
@@ -28,5 +31,5 @@ export function scheduleRejection(reason: unknown, outcome: unknown) {
 
 export function scheduleRejectionReason(value: unknown) {
   if (typeof value === "string" && needsUser.has(value)) return value;
-  return parseRemoteErrorCode(value) ?? "scheduled-dispatch-refused";
+  return parseRemoteErrorCode(value) ?? SCHEDULE_DISPATCH_REFUSED;
 }

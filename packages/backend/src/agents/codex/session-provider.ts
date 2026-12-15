@@ -93,7 +93,6 @@ import {
   followerInput,
   managedAnswerPayload,
   managedCommandContext,
-  managedRequestKey,
   normalizeManagedTier,
 } from "./native-control-input";
 import {
@@ -4716,11 +4715,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error("missing-approval");
         const approval = (Array.isArray(snapshot.approvals) ? snapshot.approvals : [])
           .filter(isObject)
-          .find(
-            (item) =>
-              managedRequestKey(item.requestId) === managedRequestKey(approvalId) &&
-              item.turnId === request.turnId,
-          );
+          .find((item) => item.requestId === approvalId && item.turnId === request.turnId);
         if (!approval || approval.supported !== true) throw new Error("unsupported-approval");
         const decision = request.nativeDecision ?? request.decision;
         if (decision === undefined) throw new Error("missing-decision");
@@ -4747,11 +4742,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error("missing-question");
         const question = (Array.isArray(snapshot.questions) ? snapshot.questions : [])
           .filter(isObject)
-          .find(
-            (item) =>
-              managedRequestKey(item.requestId) === managedRequestKey(questionId) &&
-              item.turnId === request.turnId,
-          );
+          .find((item) => item.requestId === questionId && item.turnId === request.turnId);
         if (!question || question.supported !== true || !Array.isArray(question.questions))
           throw new Error("unsupported-question");
         if (!request.answers) throw new Error("missing-answers");
@@ -5473,14 +5464,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (!turnId || state.activeTurn() !== turnId) throw new Error("missing-approval");
         const approvalId = request.approvalId;
         if (approvalId === undefined) throw new Error("missing-approval");
-        const approval = state
+        const [approval, duplicate] = state
           .approvals(true)
-          .find(
-            (item) =>
-              managedRequestKey(item.requestId) === managedRequestKey(approvalId) &&
-              item.turnId === turnId,
-          );
-        if (!approval || approval.supported !== true) throw new Error("unsupported-approval");
+          .filter((item) => item.requestId === approvalId && item.turnId === turnId);
+        if (!approval || duplicate || approval.supported !== true)
+          throw new Error("unsupported-approval");
         const decision = request.nativeDecision ?? request.decision;
         if (decision === undefined) throw new Error("missing-decision");
         const options = Array.isArray(approval.decisionOptions)

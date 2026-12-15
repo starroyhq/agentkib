@@ -1006,6 +1006,28 @@ describe("managed Codex server requests", () => {
     expect(state.hasResolvedRequest("turn-a", 7)).toBe(true);
   });
 
+  it("records only the exact typed request in managed completion evidence", () => {
+    const state = managed();
+    start(state);
+    for (const id of [7, "7"]) {
+      state.apply({
+        id,
+        method: "item/commandExecution/requestApproval",
+        params: { threadId, turnId: "turn-a", cwd: "/fixture", command: "printf offline" },
+      });
+    }
+    notify(state, "serverRequest/resolved", { requestId: 7 });
+    expect(state.hasResolvedRequest("turn-a", 7)).toBe(true);
+    expect(state.hasResolvedRequest("turn-a", "7")).toBe(false);
+    expect(state.snapshot("boot", true)).toMatchObject({
+      approvals: [{ requestId: "7" }],
+    });
+    notify(state, "serverRequest/resolved", { requestId: "7" });
+    expect(state.hasResolvedRequest("turn-a", "7")).toBe(true);
+    expect(state.hasResolvedRequest("another-turn", "7")).toBe(false);
+    expect(state.snapshot("boot", true)).toMatchObject({ approvals: [] });
+  });
+
   it("offers only declining for a form with fields or a link", () => {
     const state = managed();
     start(state);

@@ -10038,7 +10038,12 @@ describe("Codex Desktop follow", () => {
           ]
         : [];
     const state = new CodexFollowerState(nativeId, "fixture-owner");
-    const setSnapshot = (revision = options.revision ?? 1, model = "model-a", effort = "low") =>
+    const setSnapshot = (
+      revision = options.revision ?? 1,
+      model = "model-a",
+      effort = "low",
+      snapshotRequests: unknown[] = requests,
+    ) =>
       state.notification({
         type: "broadcast",
         sourceClientId: "fixture-owner",
@@ -10053,7 +10058,7 @@ describe("Codex Desktop follow", () => {
             conversationState: {
               id: nativeId,
               hostId: "local",
-              requests,
+              requests: snapshotRequests,
               threadRuntimeStatus: { type: turnId ? "active" : "idle" },
               turns: turnId ? [{ turnId, status: "inProgress", items: [] }] : [],
               ...(options.settings
@@ -10929,6 +10934,145 @@ describe("Codex Desktop follow", () => {
     );
     expect(f.start).not.toHaveBeenCalled();
   });
+
+  function collidingFollowerApprovals(workspace: string, other: "command" | "file") {
+    const base = { threadId: nativeId, turnId: "followed-turn", cwd: workspace };
+    const script = "x".repeat(4097);
+    const proposal = ["/bin/zsh", "-lc", script];
+    return [
+      {
+        id: 7,
+        method:
+          other === "command"
+            ? "item/commandExecution/requestApproval"
+            : "item/fileChange/requestApproval",
+        params:
+          other === "command"
+            ? { ...base, command: "ls", availableDecisions: ["accept"] }
+            : {
+                ...base,
+                changes: [
+                  {
+                    path: path.join(workspace, "example.txt"),
+                    kind: { type: "add" },
+                    diff: "+demo",
+                  },
+                ],
+                availableDecisions: ["cancel"],
+              },
+      },
+      {
+        id: "7",
+        method: "item/commandExecution/requestApproval",
+        params: {
+          ...base,
+          itemId: "long-command-item",
+          command: "/bin/zsh -lc '" + script + "'",
+          proposedExecpolicyAmendment: proposal,
+          availableDecisions: [
+            "cancel",
+            { acceptWithExecpolicyAmendment: { execpolicy_amendment: proposal } },
+          ],
+        },
+      },
+    ] as const;
+  }
+
+  it.each([
+    { other: "command", longFirst: false, duplicate: false },
+    { other: "file", longFirst: false, duplicate: false },
+    { other: "file", longFirst: true, duplicate: false },
+    { other: "file", longFirst: false, duplicate: true },
+  ] as const)(
+    "binds follower cancel beside a $other approval (long first: $longFirst, duplicate: $duplicate)",
+    async ({ other, longFirst, duplicate }) => {
+      const { f, bridge, setSnapshot } = followerFixture({ turn: true });
+      const [neighbor, long] = collidingFollowerApprovals(f.workspace, other);
+      const adjacent = duplicate ? { ...neighbor, id: "7" } : neighbor;
+      setSnapshot(4, undefined, undefined, longFirst ? [long, adjacent] : [adjacent, long]);
+      const live = await f.live();
+      expect(live).toMatchObject({
+        approvals: expect.arrayContaining(
+          [
+            { requestId: adjacent.id, supported: true, method: neighbor.method },
+            { requestId: "7", supported: true, availableDecisions: ["cancel"] },
+          ].map((approval) => expect.objectContaining(approval)),
+        ),
+      });
+      const request = {
+        operation: "approve",
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        turnId: "followed-turn",
+        approvalId: "7",
+        decision: "cancel",
+      };
+      if (duplicate) {
+        await expect(f.web.managedControl(request)).resolves.toMatchObject({
+          controlOutcome: "not-dispatched",
+        });
+        expect(bridge.mutate).not.toHaveBeenCalled();
+        return;
+      }
+      await expect(f.web.managedControl(request)).resolves.toMatchObject({ accepted: true });
+      await expect(f.web.managedControl(request)).resolves.toMatchObject({ accepted: true });
+      expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
+        "thread-follower-command-approval-decision",
+        { conversationId: nativeId, requestId: "7", decision: "cancel" },
+        4,
+        expect.any(Function),
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "reconciles only the exact follower approval after disconnect (original still pending: %s)",
+    async (originalPending) => {
+      const { f, bridge, setSnapshot } = followerFixture({ turn: true });
+      const [neighbor, long] = collidingFollowerApprovals(f.workspace, "file");
+      setSnapshot(4, undefined, undefined, [long]);
+      const live = await f.live();
+      bridge.mutate.mockImplementationOnce(async (_method, _params, _revision, onDispatch) => {
+        onDispatch();
+        throw new Error("Codex IPC disconnected");
+      });
+      const requestId = randomUUID();
+      expect(
+        await f.web.managedControl({
+          operation: "approve",
+          sessionId: f.summary.id,
+          requestId,
+          deviceId: "fixture",
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          turnId: "followed-turn",
+          approvalId: "7",
+          decision: "cancel",
+        }),
+      ).toMatchObject({ controlOutcome: "unknown" });
+      expect(readUnknownManagedCommands(f.root, f.summary.id)).toHaveLength(1);
+      setSnapshot(5, undefined, undefined, originalPending ? [neighbor, long] : [neighbor]);
+      await f.web.managedQuery({
+        operation: "inspect",
+        sessionId: f.summary.id,
+        experimentalEnabled: true,
+      });
+      expect(readUnknownManagedCommands(f.root, f.summary.id)).toHaveLength(
+        originalPending ? 1 : 0,
+      );
+      expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
+        "thread-follower-command-approval-decision",
+        { conversationId: nativeId, requestId: "7", decision: "cancel" },
+        4,
+        expect.any(Function),
+      );
+    },
+  );
 
   it.each([
     ["ASCII accept", "x".repeat(4097), "accept"],

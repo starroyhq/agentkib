@@ -179,7 +179,7 @@ export class CodexFollowerState {
       requests.some(
         (request) =>
           isRecord(request) &&
-          managedRequestKey(request.id) === managedRequestKey(requestId) &&
+          request.id === requestId &&
           isRecord(request.params) &&
           request.params.turnId === turnId &&
           request.params.threadId === this.conversationId,
@@ -894,12 +894,6 @@ function deepEqual(left: unknown, right: unknown): boolean {
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function managedRequestKey(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
-  return "";
 }
 
 function validRequestId(value: unknown): boolean {

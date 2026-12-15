@@ -139,6 +139,10 @@ class OfflineAppServer extends EventEmitter {
 
   respond(id: unknown, result: unknown) {
     this.calls.push({ method: "response", params: { id, result } });
+    this.resolveRequest(id);
+  }
+
+  resolveRequest(id: unknown) {
     this.emit("notification", {
       method: "serverRequest/resolved",
       params: { threadId, requestId: id },
@@ -152,7 +156,7 @@ class OfflineAppServer extends EventEmitter {
     });
   }
 
-  prompt(id: number, method: string, payload: Body) {
+  prompt(id: string | number, method: string, payload: Body) {
     this.emit("serverRequest", { id, method, params: { threadId, turnId, ...payload } });
   }
 }
@@ -878,6 +882,119 @@ describe("Codex session baseline through HTTP and backend RPC", () => {
       { method: "response", params: { id: 71, result: { decision: "accept" } } },
     ]);
   });
+
+  function requestNumericApproval() {
+    runtime.prompt(7, "item/commandExecution/requestApproval", {
+      cwd: workspace,
+      itemId: "numeric-command",
+      command: "printf offline",
+      availableDecisions: ["accept"],
+    });
+  }
+
+  function requestStringApproval() {
+    const script = "x".repeat(7043);
+    const proposal = ["/bin/zsh", "-lc", script];
+    runtime.prompt("7", "item/commandExecution/requestApproval", {
+      cwd: workspace,
+      itemId: "string-command",
+      command: "/bin/zsh -lc '" + script + "'",
+      proposedExecpolicyAmendment: proposal,
+      availableDecisions: [
+        { acceptWithExecpolicyAmendment: { execpolicy_amendment: proposal } },
+        "cancel",
+      ],
+    });
+  }
+
+  it.each([false, true])(
+    "retains and resolves both typed managed approvals independently (string first: %s)",
+    async (stringFirst) => {
+      const sessionId = await create();
+      await control(sessionId, "/send", "send", { text: "Wait for two approvals" });
+      if (stringFirst) {
+        requestStringApproval();
+        requestNumericApproval();
+      } else {
+        requestNumericApproval();
+        requestStringApproval();
+      }
+      const numeric = { requestId: 7, supported: true, availableDecisions: ["accept"] };
+      const text = { requestId: "7", supported: true, availableDecisions: ["cancel"] };
+      expect(await live(sessionId)).toMatchObject({
+        approvals: stringFirst ? [text, numeric] : [numeric, text],
+      });
+      await control(sessionId, "/approve", "approve", {
+        turnId,
+        approvalId: "7",
+        decision: "cancel",
+      });
+      expect(await live(sessionId)).toMatchObject({ approvals: [numeric] });
+      await control(sessionId, "/approve", "approve", {
+        turnId,
+        approvalId: 7,
+        decision: "accept",
+      });
+      expect(await live(sessionId)).toMatchObject({ status: "running", approvals: [] });
+      expect(nativeCalls.filter(({ method }) => method === "response")).toEqual([
+        { method: "response", params: { id: "7", result: { decision: "cancel" } } },
+        { method: "response", params: { id: 7, result: { decision: "accept" } } },
+      ]);
+    },
+  );
+
+  it.each([false, true])(
+    "does not settle a string approval from a numeric notification (numeric pending: %s)",
+    async (numericPending) => {
+      const sessionId = await create();
+      await control(sessionId, "/send", "send", { text: "Wait for a correlated acknowledgement" });
+      if (numericPending) requestNumericApproval();
+      requestStringApproval();
+      const pending = await live(sessionId);
+      const request = {
+        sessionId,
+        approvalId: "7",
+        turnId,
+        decision: "cancel",
+        bootId: host.bootId,
+        expectedRevision: pending.revision,
+        requestId: randomUUID(),
+      };
+      const written = Promise.withResolvers<void>();
+      vi.spyOn(runtime, "respond").mockImplementationOnce((id, result) => {
+        nativeCalls.push({ method: "response", params: { id, result } });
+        runtime.resolveRequest(7);
+        written.resolve();
+      });
+      const response = host.http("/approve", request);
+      try {
+        await Promise.race([
+          written.promise,
+          response.then(({ status }) => {
+            throw new Error(`Approval returned ${status} before native write`);
+          }),
+        ]);
+        expect.soft(await live(sessionId)).toMatchObject({
+          status: "awaiting-approval",
+          approvals: [{ requestId: "7", availableDecisions: ["cancel"] }],
+        });
+      } finally {
+        await runtime.close();
+      }
+      expect(await response).toMatchObject({
+        status: 502,
+        body: { controlOutcome: "unknown" },
+      });
+      expect(await host.http(`/requests/${request.requestId}`)).toMatchObject({
+        status: 200,
+        body: { found: true, status: "unknown", requestId: request.requestId },
+      });
+      await host.http("/approve", request);
+      expect(nativeCalls.filter(({ method }) => method === "response")).toEqual([
+        { method: "response", params: { id: "7", result: { decision: "cancel" } } },
+      ]);
+    },
+  );
 
   it("loads options and capability projections, then applies model and permission settings", async () => {
     const options = await host.http("/managed/options?agent=codex&workspaceId=workspace");

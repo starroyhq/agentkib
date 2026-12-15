@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { claudeBridgeFeatures, type ClaudeBridgeIdentity } from "@agentkib/runtime-protocol";
+import {
+  claudeBridgeFeatures,
+  LEAD_REPORT_SUBMIT_PERMIT,
+  type ClaudeBridgeIdentity,
+} from "@agentkib/runtime-protocol";
 import {
   LeadReportSubmitLedger,
   type LeadReportSubmitAttempt,
@@ -14,7 +18,6 @@ import type {
   QueuedReport,
 } from "./claude-bridge-reports";
 
-export const LEAD_REPORT_SUBMIT_PERMIT = "lead-report-submit-permit";
 export const leadReportSubmitPath = "/v1/report-submit";
 
 export type TerminalReportSubmissionAuthority = {
@@ -168,11 +171,16 @@ export class ClaudeTerminalReportSubmission {
         return [];
       }
       if (previous && previous.phase !== "offered") return [];
-      if (previous && previous.context.leaseId === lease.leaseId)
-        return previous.context.generation === gate.generation &&
-          !this.#taken.get(lease)?.has(previous.context.attemptId)
-          ? [this.#project(original, previous.context.attemptId)]
-          : [];
+      if (
+        previous &&
+        previous.context.leaseId === lease.leaseId &&
+        previous.context.generation === gate.generation &&
+        previous.context.authorizationRevision === permission.revision &&
+        previous.context.deviceId === permission.deviceId
+      )
+        return this.#taken.get(lease)?.has(previous.context.attemptId)
+          ? []
+          : [this.#project(original, previous.context.attemptId)];
       if (previous && !this.ledger.sealUnissued(previous.context.attemptId)) return [];
       const attempt = this.ledger.offer(gate, {
         nativeSessionId: row.target.nativeId,
@@ -225,7 +233,8 @@ export class ClaudeTerminalReportSubmission {
     if (!stored || !belongs(stored.context, row, lease)) return denied;
     const attempt = stored.context;
     if (request.action === "abandoned") {
-      const recorded = this.ledger.settle(attempt, { kind: "abandoned" });
+      const recorded =
+        stored.phase === "abandoned" || this.ledger.settle(attempt, { kind: "abandoned" });
       if (recorded) this.authority.changed?.(row.target.sessionId);
       return { recorded };
     }

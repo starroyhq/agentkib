@@ -118,6 +118,39 @@ it.each(["taken", "durable"] as const)(
   },
 );
 
+it.each([false, true])(
+  "reoffers an untouched old generation under the same lease after pause and resume (%s)",
+  async (durable) => {
+    const { f, registry, ledger, id, poll, originals } = await setup();
+    const reportId = randomUUID();
+    f.bridge.queueReport(id, "preserved worker report", reportId);
+    const mode = durable ? { reportAckIds: [] } : {};
+    const old = (await poll(mode)).body.lead.reports[0];
+    expect(old).toMatchObject({ id: reportId });
+    registry.update(id, (lead) => {
+      lead.paused = true;
+      lead.reason = "user-paused";
+    });
+    expect(
+      (await f.post(attemptPath, { action: "grant", attemptId: old.submitAttemptId })).body.allowed,
+    ).toBe(false);
+    expect(ledger.confirmPause(ledger.state(id)!)).toBe("confirmed");
+    registry.update(id, (lead) => {
+      lead.paused = false;
+      lead.reason = null;
+    });
+    const next = (await poll(mode)).body.lead.reports[0];
+    expect(next).toMatchObject({ id: reportId, text: old.text });
+    expect(next.submitAttemptId).not.toBe(old.submitAttemptId);
+    expect(ledger.attempt(old.submitAttemptId)?.phase).toBe("abandoned");
+    expect(
+      (await f.post(attemptPath, { action: "grant", attemptId: next.submitAttemptId })).body
+        .allowed,
+    ).toBe(true);
+    expect(originals()).toHaveLength(1);
+  },
+);
+
 it("holds new automatic reports for an unprotected connection, leaving its tools available", async () => {
   const { f, poll, id, originals } = await setup([]);
   const reportId = randomUUID();

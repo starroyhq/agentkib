@@ -99,6 +99,18 @@ export function offeredLeadTools(
   }
 }
 
+export function connectedBridgeLeadTools(
+  lead: BridgeLead | undefined,
+  id: string,
+  connection: Connection,
+) {
+  return offeredLeadTools(
+    connection.leadTools ? lead : undefined,
+    id,
+    connection.leadOptionalTools,
+  );
+}
+
 /** A lease can acknowledge only the complete tool list this host offered to it. */
 export class ClaudeLeadToolsRegistration {
   static optional(input: Partial<ClaudeBridgeCommandsRequest>): string[] {

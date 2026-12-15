@@ -429,6 +429,8 @@ export type ClaudeBridgeCommand =
 export interface ClaudeBridgeCommandsRequest extends ClaudeBridgeLease {
   afterCommandId: string | null;
   waitMs: number;
+  /** Negotiated intake proof. Legacy takenReports names report IDs only. */
+  takenReportAttempts?: string[];
   leadWorkerSettings?: true;
   leadWorkerReview?: true;
   leadWorkerNotice?: true;

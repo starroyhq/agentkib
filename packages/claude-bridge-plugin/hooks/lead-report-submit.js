@@ -9,6 +9,7 @@ export function protectedReportRoundTrip($, send) {
   return Promise.race([send(), $.clock.sleep(2_500).then(() => undefined)]);
 }
 
+// Compatibility: Only the current negotiated lease can submit automatic reports.
 export function protectedReports(connection) {
   return connection?.features?.includes(LEAD_REPORT_SUBMIT_PERMIT) === true;
 }

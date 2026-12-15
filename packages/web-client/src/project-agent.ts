@@ -105,6 +105,7 @@ export interface ManageProjectAgentInput {
     | typeof REMOTE_WORKER_ROLE_CONTRACT.operation;
   scope?: Partial<ProjectAgentScope>;
   worker?: string;
+  terminalReportPauseVersion?: 1;
   /** Required for worker-role; null clears the role. */
   role?: WorkerRoleInput | null;
 }
@@ -225,6 +226,7 @@ export interface ProjectAgentState {
   readonly notice?: ProjectAgentNotice;
   team?: ProjectAgentTeamOverview;
   paused: boolean;
+  terminalReportPause?: "checking" | "confirmed";
   /** The host will resume delegation once recovery completes. */
   recovering?: true;
   reason: string | null;

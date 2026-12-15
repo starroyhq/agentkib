@@ -886,6 +886,28 @@ describe("Claude Code native session plugin as a Project Agent", () => {
     },
   );
 
+  it("does not leave a legacy write marker before the protected grant can be issued", async () => {
+    const waiting = deferred<void>();
+    const grant = deferred<Value>();
+    const l = await leading({
+      durableReports: true,
+      permit: ({ action }) => {
+        if (action !== "grant") return { recorded: true };
+        waiting.resolve();
+        return grant.promise;
+      },
+    });
+    const report = { id: randomUUID(), text: "host is the durable authority for this attempt" };
+    l.setLead({ tools: [tool], reports: [report], paused: null });
+    const tick = l.f.tick();
+    await waiting.promise;
+    const markerBeforeGrant = l.f.stored.get(`lead-report:1:${l.f.nativeId}:${report.id}`);
+    grant.resolve({ allowed: false });
+    await tick;
+    expect(markerBeforeGrant).toBe("ready");
+    expect(l.f.dispatches).toBe(0);
+  });
+
   it("keeps an old host's unprotected offer out of the outbox without acknowledging it", async () => {
     const l = await leading({ permitFeature: false });
     const report = { id: randomUUID(), text: "[AgentKib report] old host" };
@@ -1442,7 +1464,7 @@ describe("Claude Code native session plugin as a Project Agent", () => {
     const release = deferred<void>();
     const save = l.f.api.store.set;
     l.f.api.store.set = async (name: string, value: string) => {
-      if (name === key && value === "submitting") {
+      if (name === key && value === "ready") {
         preparing.resolve();
         await release.promise;
       }

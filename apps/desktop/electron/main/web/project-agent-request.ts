@@ -381,7 +381,14 @@ export async function requestProjectAgent(
       ? ["sessionId", "operation"]
       : assigning
         ? ["sessionId", "operation", "workers"]
-        : ["sessionId", "operation", "scope", "worker", "role"];
+        : [
+            "sessionId",
+            "operation",
+            "scope",
+            "worker",
+            "role",
+            ...(body.operation === "pause" ? ["terminalReportPauseVersion"] : []),
+          ];
   if (Object.keys(body).some((key) => !fields.includes(key)))
     throw HttpError.fromContract(errors.invalidInput);
   const sessionId = deps.field(body.sessionId);
@@ -504,6 +511,8 @@ export async function requestProjectAgent(
       ...(worker && { worker }),
       ...(editingRole && { role: body.role }),
       ...(operation === "pause" && body.resumeOnMessage === true && { resumeOnMessage: true }),
+      ...(operation === "pause" &&
+        body.terminalReportPauseVersion === 1 && { terminalReportPauseVersion: 1 }),
     })
     .catch((error: unknown) => {
       const { status, code, reason } = projectAgentResponseError(error, editingRole);

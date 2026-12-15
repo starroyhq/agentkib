@@ -24,7 +24,6 @@ import { z } from "zod";
 import { nextReportOfferAt, trackReportRecovery } from "../../report-delivery";
 import {
   CLAUDE_BRIDGE_CLI_VERSION,
-  CLAUDE_BRIDGE_COMPATIBILITY,
   CLAUDE_BRIDGE_PATHS,
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   SESSION_MESSAGE_LIMITS,
@@ -83,7 +82,7 @@ import { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import {
   callClaudeBridgeLead,
   ClaudeLeadToolsRegistration,
-  offeredLeadTools,
+  connectedBridgeLeadTools,
   type BridgeLead,
 } from "./claude-bridge-lead-tools";
 import {
@@ -147,12 +146,14 @@ import {
   ClaudeTerminalReportSubmission,
   leadReportSubmitPath,
   terminalReportBridgeFeatures,
+  reportTerminalHandover,
+  terminalLeadPauseReason,
 } from "./claude-bridge-report-submit";
 import type { ContextUsage } from "../../context-usage";
 import type { ClaudeObservedPermissionMode } from "./claude-managed-runner";
 import type { WorkerObserver } from "../../orchestration-service";
 import {
-  terminalReportCandidates,
+  bridgeReportCandidates,
   bindOfferedTerminalReportMessage,
   ClaudeBridgeReportStore,
   reconcileTerminalReports,
@@ -341,10 +342,10 @@ export class ClaudeBridge {
       this.#terminalExitModels,
     );
     this.#readLegacyBindings();
-    for (const row of this.#bindings.values()) this.#reportSubmit?.track(row, true);
     this.#timer = setInterval(() => {
       for (const [id, connection] of this.#connections)
         if (Date.now() - connection.lastSeen > HEARTBEAT_MS) this.#disconnect(id);
+      if (this.#reportSubmit) this.#bindings.forEach(this.#recheckReportExit);
     }, 5_000);
     this.#timer.unref();
   }
@@ -562,7 +563,7 @@ export class ClaudeBridge {
     });
   }
 
-  /** Called only after observing the exact native process die and no alternate owner. */
+  /** Confirm native exit for the same binding and lease. */
   confirmRemoteTerminalExit(source: ClaudeTerminalExitSource): void {
     const { sessionId } = source.target;
     const row = this.#bindings.get(sessionId);
@@ -627,9 +628,6 @@ export class ClaudeBridge {
       owned: () => this.#ownedReports(id),
       transcript: () => this.options.validate(row.target, true, row.bindingId, true),
       verifyNoOwner,
-      ...(this.#reportSubmit && {
-        verifiedExit: () => this.#reportSubmit?.reconcilePriorExit(row),
-      }),
       isCurrent: () =>
         !!this.#releaseLock &&
         !this.#closed &&
@@ -2042,7 +2040,6 @@ export class ClaudeBridge {
     );
   }
 
-  /** Whether this session's terminal can take a Project Agent's tools now. */
   leadCapable(sessionId: string): boolean {
     const connection = this.#connections.get(sessionId);
     return connection?.leadTools === true && this.#leadConnected(sessionId, connection);
@@ -2051,21 +2048,12 @@ export class ClaudeBridge {
   #leadConnected(id: string, connection: Connection) {
     return connection.leadOnly ? this.holdsLeadEndpoint(id) : this.#online(id);
   }
-
-  #leadTools(sessionId: string, connection: Connection) {
-    return offeredLeadTools(
-      connection.leadTools ? this.options.lead : undefined,
-      sessionId,
-      connection.leadOptionalTools,
-    );
-  }
-
   leadToolsReady(sessionId: string): boolean | null {
     const connection = this.#connections.get(sessionId);
     const registration = connection?.leadToolsRegistration;
     if (!connection || !registration || !this.#leadConnected(sessionId, connection)) return null;
     if (connection.leadTools === false) return false;
-    return registration.ready(this.#leadTools(sessionId, connection));
+    return registration.ready(connectedBridgeLeadTools(this.options.lead, sessionId, connection));
   }
 
   *runningSessionIds(): Iterable<string> {
@@ -2090,12 +2078,33 @@ export class ClaudeBridge {
   leadReportsPaused(sessionId: string): boolean {
     return this.#connections.get(sessionId)?.leadReportsPaused === true;
   }
-  /** The session became a Project Agent or stopped being one: its poll answers at once. */
   leadChanged(sessionId: string): void {
     const connection = this.#connections.get(sessionId);
-    connection?.leadToolsRegistration?.offer(this.#leadTools(sessionId, connection));
+    connection?.leadToolsRegistration?.offer(
+      connectedBridgeLeadTools(this.options.lead, sessionId, connection),
+    );
     connection?.wake?.();
   }
+
+  terminalReportPause(id: string) {
+    const row = this.#bindings.get(id);
+    return row && this.#reportSubmit?.pauseState(row);
+  }
+
+  #recheckReportExit = (row: Binding) => {
+    const id = row.target.sessionId;
+    const lock = this.#releaseLock;
+    if (!lock || !this.#server?.listening) return;
+    const lease = this.#lastConnectionLease.get(row);
+    this.#reportSubmit?.recheckExit(
+      row,
+      () =>
+        !this.#closed &&
+        this.#releaseLock === lock &&
+        this.#bindings.get(id) === row &&
+        this.#lastConnectionLease.get(row) === lease,
+    );
+  };
 
   workspaceOf(sessionId: string): string | null {
     return this.#bindings.get(sessionId)?.target.workspaceId ?? null;
@@ -2122,7 +2131,6 @@ export class ClaudeBridge {
     return binding && this.#reportStore.receipts(binding.bindingId).get(reportId);
   }
 
-  /** Queue for the next idle terminal poll. Returns true when merged into a waiting report. */
   queueReport(
     sessionId: string,
     text: string,
@@ -2139,7 +2147,6 @@ export class ClaudeBridge {
     if (!connection?.leadReportsPaused) connection?.wake?.();
     return merged;
   }
-  /** Frees room for a new automatic binding by dropping the oldest idle automatic one. */
   #evictAutoBinding(): void {
     for (const [id, row] of this.#bindings) {
       if (
@@ -2151,7 +2158,6 @@ export class ClaudeBridge {
         readUnknownManagedCommands(this.options.dataDir, id).length > 0
       )
         continue;
-      // Resuming that terminal later pairs it again automatically.
       this.#bindings.delete(id);
       this.#reportStore.forget(row.bindingId);
       this.#autoBindings.delete(row.bindingId);
@@ -2167,6 +2173,7 @@ export class ClaudeBridge {
     this.#listening = (async () => {
       privatePath(this.root, true);
       this.#releaseLock = acquirePortableFileLease(path.join(this.root, "broker.lock"));
+      for (const row of this.#bindings.values()) this.#reportSubmit?.track(row, true);
       const identity = digest(realpathSync(this.root)).toString("hex").slice(0, 20);
       const directory = path.join(
         realpathSync("/tmp"),
@@ -2558,11 +2565,14 @@ export class ClaudeBridge {
       if (request.url === leadReportSubmitPath && this.#reportSubmit)
         return reply(
           200,
-          this.#reportSubmit.request(
+          await this.#reportSubmit.request(
             row,
             connection,
             value,
-            () => this.#connections.get(row.target.sessionId) === connection && !row.revoked,
+            () =>
+              !this.#closed &&
+              this.#connections.get(row.target.sessionId) === connection &&
+              !row.revoked,
             (report, message) => {
               if (this.#reportStore.bindProtectedReport(row, report, message))
                 this.#publishReportHistory(row);
@@ -2622,14 +2632,11 @@ export class ClaudeBridge {
         const nativeOffers = nativeReceipts
           ? (connection.nativeReportOffers ??= new Map())
           : undefined;
+        this.#reportSubmit?.taken(row, connection, input.takenReportAttempts);
         if (input.takenReports?.length || input.reportAckIds?.length) {
           const queue = this.#reportQueue(sessionId);
-          retireUnprotectedPolledReports(
-            queue,
-            input,
-            nativeOffers,
-            (id) => this.#reportSubmit?.taken(row, connection, id),
-            (retired, messages) => this.#retireReports(row, queue, retired, messages),
+          retireUnprotectedPolledReports(queue, input, nativeOffers, (retired, messages) =>
+            this.#retireReports(row, queue, retired, messages),
           );
         }
         if (connection.returnedReports)
@@ -2642,31 +2649,16 @@ export class ClaudeBridge {
             !!connection.leadOnly,
           );
         const reportCandidates = (reason: string | null) =>
-          terminalReportCandidates(
-            connection.leadReportsRecovery ? [] : this.#reportQueue(sessionId),
-            nativeReceipts,
-            reason,
-            !!connection.leadOnly,
+          bridgeReportCandidates(connection, nativeReceipts, reason, () =>
+            this.#reportQueue(sessionId),
           );
-        const pauseReason = () => {
-          try {
-            return this.options.lead?.paused?.(sessionId) ?? null;
-          } catch {
-            return "authorization-changed";
-          }
-        };
-        // What a terminal Project Agent needs: its tools, and the reports for it to queue.
         const lead = (stopping = false) => {
           if (!connection.leadTools || !this.options.lead) return {};
-          const tools = this.#leadTools(sessionId, connection);
+          const tools = connectedBridgeLeadTools(this.options.lead, sessionId, connection);
           const toolsRegistrationId = connection.leadToolsRegistration?.offer(tools);
-          const paused = pauseReason();
+          const paused = terminalLeadPauseReason(this.options.lead, sessionId);
           if (!tools) return { lead: null };
-          const handover =
-            connection.pending?.command.kind === "handover-exit" ||
-            readUnknownManagedCommands(this.options.dataDir, sessionId).some(
-              ({ evidence }) => evidence?.operation === "handover-terminal",
-            );
+          const handover = reportTerminalHandover(this.options.dataDir, row, connection);
           const reports =
             stopping || connection.leadReportsPaused || handover
               ? []
@@ -2707,7 +2699,11 @@ export class ClaudeBridge {
           const nextReportAt =
             connection.leadReportsPaused || !connection.leadTools
               ? Infinity
-              : nextReportOfferAt(reportCandidates(pauseReason()), nativeOffers, now);
+              : nextReportOfferAt(
+                  reportCandidates(terminalLeadPauseReason(this.options.lead, sessionId)),
+                  nativeOffers,
+                  now,
+                );
           const waitMs = firstLeadPoll
             ? 0
             : Math.min(input.waitMs, Math.max(0, nextReportAt - now));

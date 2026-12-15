@@ -517,6 +517,11 @@ export class LeadRegistry {
     return typeof row?.record === "string" ? this.#readRecord(row.record).lead : null;
   }
 
+  terminalMayAttach(id: string, database?: DatabaseSync): boolean {
+    const reason = database ? this.readReportLead(database, id)?.reason : this.pauseReason(id);
+    return reason !== undefined && reason !== "authorization-changed";
+  }
+
   userDelegationPaused(sessionId: string): boolean {
     return this.pauseReason(sessionId) === "user-paused";
   }

@@ -1036,15 +1036,11 @@ export class TypeScriptBackend {
           },
         );
         const leadOwner = this.#claudeManaged;
-        // A lead is a Claude Code session AgentKib runs, or one connected from a terminal whose
-        // plugin can take the worker tools; a connected terminal gets its reports there.
         const claudeExecution = (id: string) => this.#claudeSessionProvider?.executionSource(id);
         const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
-        // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
         const dsh = (sessionId: string) => dshBridge.leadCapable(sessionId);
         const devin = (sessionId: string) => this.#webRead?.devinLeadCapable(sessionId) === true;
-        const antigravity = (sessionId: string) =>
-          this.#webRead?.antigravityLeadCapable(sessionId) === true;
+        const antigravity = (id: string) => this.#webRead?.antigravityLeadCapable(id) === true;
         this.#orchestration = new OrchestrationService(
           dataDir,
           leadOwner.bootId,
@@ -1068,9 +1064,7 @@ export class TypeScriptBackend {
             dshReports: this.#dshLeadReports,
             managedReports: this.#codexLeadReports,
           }),
-          (sessionId) =>
-            leadOwner.queuedReports(sessionId) +
-            (this.#claudeBridge?.queuedReports(sessionId) ?? 0),
+          (id) => leadOwner.queuedReports(id) + (this.#claudeBridge?.queuedReports(id) ?? 0),
           (sessionId) => {
             if (this.#claudeBridge?.leadReportsPaused(sessionId)) return true;
             if (dshBridge.handles(sessionId))
@@ -1079,8 +1073,7 @@ export class TypeScriptBackend {
           },
           () => this.#catalogChanged("orchestration"),
           (sessionId, turnId) => this.#quitWork?.isUpgradeInterruption(sessionId, turnId) === true,
-          (sessionId, assignment) =>
-            this.#quitWork?.isUpgradeDispatching(sessionId, assignment) === true,
+          (id, assignment) => this.#quitWork?.isUpgradeDispatching(id, assignment) === true,
         );
         leadOwner.observeWorkers(this.#workerObserver);
         this.#dshLeads?.close();
@@ -2489,6 +2482,13 @@ export class TypeScriptBackend {
     if (codex && (operation === "lead-designate" || operation === "lead-release" || toolsChanged))
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
+    // Compatibility: Older callers receive the existing refusal while pause is checking.
+    if (
+      operation === "lead-pause" &&
+      params.terminalReportPauseVersion !== 1 &&
+      this.#claudeBridge?.terminalReportPause(sessionId) === "checking"
+    )
+      throw new ProjectAgentCommandRefusal(REMOTE_ERROR_CODES.claudeTerminalReportUnconfirmed);
     const eligibility = await orchestration.leadEligibility(sessionId, workspaceId);
     return {
       lead: await orchestration.overview(
@@ -2627,6 +2627,7 @@ export class TypeScriptBackend {
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
+      terminalReportPause: (id) => this.#claudeBridge?.terminalReportPause(id),
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
       reportTransfer: leadReportTransferAdapter((id) => {
         const provider = sessionProviderDeclaration(session(id)?.agent);

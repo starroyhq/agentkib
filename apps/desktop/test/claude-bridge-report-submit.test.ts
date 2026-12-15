@@ -151,6 +151,70 @@ it.each([false, true])(
   },
 );
 
+it("exposes pending pause until original native start proof, independently of delivery", async () => {
+  const { f, registry, id, poll, originals } = await setup();
+  expect(f.bridge.terminalReportPause(id)).toBeUndefined();
+  f.bridge.queueReport(id, "terminal pause still needs proof", randomUUID());
+  const { submitAttemptId: attemptId } = (await poll()).body.lead.reports[0];
+  expect((await f.post(attemptPath, { action: "grant", attemptId })).body.allowed).toBe(true);
+  registry.update(id, (lead) => {
+    lead.paused = true;
+    lead.reason = "user-paused";
+  });
+  expect(f.bridge.terminalReportPause(id)).toBe("checking");
+  await f.reconnect();
+  expect(f.bridge.terminalReportPause(id)).toBe("checking");
+  expect(
+    (await f.post(attemptPath, { action: "started", attemptId, messageId: randomUUID() })).body
+      .recorded,
+  ).toBe(true);
+  expect(f.bridge.terminalReportPause(id)).toBe("confirmed");
+  expect(originals()).toHaveLength(1);
+  registry.update(id, (lead) => {
+    lead.paused = false;
+    lead.reason = null;
+  });
+  expect(f.bridge.terminalReportPause(id)).toBeUndefined();
+});
+
+it("confirms a clean pause for an old plugin while leaving its new reports on the host", async () => {
+  const { f, poll, registry, id, originals } = await setup([]);
+  registry.update(id, (lead) => {
+    lead.paused = true;
+    lead.reason = "user-paused";
+  });
+  f.bridge.queueReport(id, "no old exposure", randomUUID());
+  expect((await poll()).body.lead.reports).toEqual([]);
+  expect(f.bridge.terminalReportPause(id)).toBe("confirmed");
+  expect(originals()).toHaveLength(1);
+});
+
+it("does not let an old intake replay hide a new same-report attempt", async () => {
+  const { f, poll, registry, id } = await setup();
+  const reportId = randomUUID();
+  f.bridge.queueReport(id, "exact intake attempt", reportId);
+  const [old] = (await poll()).body.lead.reports;
+  expect(
+    (await poll({ takenReports: [reportId], takenReportAttempts: [old.submitAttemptId] })).body.lead
+      .reports,
+  ).toEqual([]);
+  registry.update(id, (lead) => {
+    lead.paused = true;
+    lead.reason = "user-paused";
+  });
+  registry.update(id, (lead) => {
+    lead.paused = false;
+    lead.reason = null;
+  });
+  const [next] = (await poll()).body.lead.reports;
+  expect(next.id).toBe(reportId);
+  expect(next.submitAttemptId).not.toBe(old.submitAttemptId);
+  expect(
+    (await poll({ takenReports: [reportId], takenReportAttempts: [old.submitAttemptId] })).body.lead
+      .reports,
+  ).toEqual([next]);
+});
+
 it("holds new automatic reports for an unprotected connection, leaving its tools available", async () => {
   const { f, poll, id, originals } = await setup([]);
   const reportId = randomUUID();

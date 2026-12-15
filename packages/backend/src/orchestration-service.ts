@@ -2082,23 +2082,22 @@ export class OrchestrationService {
     return terminalWorkerToolSpecs(tools, lead.scope);
   }
 
-  /**
-   * The `--mcp-config` content that gives a lead session its tools, or null for any other
-   * session.
-   */
+  /** The MCP configuration for a registered lead. */
   async leadTools(sessionId: string): Promise<Record<string, unknown> | null> {
     return (await this.leadEndpoint(sessionId))?.mcpConfig ?? null;
   }
 
-  canAttachTerminalLead(id: string, workspaceId: string): boolean {
-    if (
-      this.#closed ||
-      !this.#enabledLead(id) ||
-      this.lanes.session(id)?.workspaceId !== workspaceId
-    )
-      return false;
-    const pause = this.registry.pauseReason(id);
-    return pause !== undefined && pause !== "authorization-changed";
+  canAttachTerminalLead(
+    id: string,
+    workspaceId: string,
+    db?: import("node:sqlite").DatabaseSync,
+  ): boolean {
+    return (
+      !this.#closed &&
+      this.#enabledLead(id) &&
+      this.lanes.session(id)?.workspaceId === workspaceId &&
+      this.registry.terminalMayAttach(id, db)
+    );
   }
 
   terminalLeadAttached(id: string): void {

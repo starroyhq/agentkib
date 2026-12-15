@@ -260,6 +260,15 @@ function readAttempt(db: DatabaseSync, attemptId: string) {
   );
 }
 
+function pruneAbandonedAttempts(db: DatabaseSync, bindingId: string): void {
+  // Missing attempt IDs cannot authorize a write. Keep only recent zero-write receipts.
+  db.prepare(`
+    DELETE FROM lead_report_submit_attempts WHERE attempt_id IN (
+      SELECT attempt_id FROM lead_report_submit_attempts
+      WHERE binding_id=? AND phase='abandoned' ORDER BY rowid DESC LIMIT -1 OFFSET 16
+    )`).run(bindingId);
+}
+
 function sameAttempt(stored: LeadReportSubmitAttempt, supplied: LeadReportSubmitAttempt) {
   return JSON.stringify(stored) === JSON.stringify(attemptSchema.parse(supplied));
 }
@@ -454,11 +463,26 @@ export class LeadReportSubmitLedger {
       if (blocked) return null;
       const counts = db
         .prepare(`
-        SELECT count(*) AS total, sum(binding_id=?) AS bound
-        FROM lead_report_submit_attempts WHERE phase<>'abandoned' AND json_extract(evidence,'$.retired') IS NOT 1
+        WITH live AS (
+          SELECT binding_id FROM lead_report_submit_attempts
+          WHERE phase<>'abandoned' AND json_extract(evidence,'$.retired') IS NOT 1
+        ), occupied AS (
+          SELECT binding_id FROM live
+          UNION SELECT binding_id FROM lead_report_submit_prior_outboxes WHERE pending=1
+        )
+        SELECT (SELECT count(*) FROM live) AS total,
+          (SELECT count(*) FROM live WHERE binding_id=?) AS bound,
+          (SELECT count(*) FROM occupied) AS bindings,
+          (SELECT count(*) FROM occupied WHERE binding_id=?) AS occupied_here
       `)
-        .get(offer.bindingId);
-      if (Number(counts?.total) >= 64 * 16 || Number(counts?.bound) >= 16) return null;
+        .get(offer.bindingId, offer.bindingId);
+      if (
+        Number(counts?.total) >= 64 * 16 ||
+        Number(counts?.bound) >= 16 ||
+        (Number(counts?.bindings) >= 64 && !counts?.occupied_here)
+      )
+        return null;
+      pruneAbandonedAttempts(db, offer.bindingId);
       const attempt = attemptSchema.parse({
         ...offer,
         attemptId: randomUUID(),
@@ -488,7 +512,8 @@ export class LeadReportSubmitLedger {
   grant(
     attempt: LeadReportSubmitAttempt,
     runtimeBootId: string,
-    assertCurrent: () => boolean,
+    assertCurrent: (db: DatabaseSync) => boolean,
+    nativeProcess?: LeadReportSubmitAttempt["nativeProcess"],
   ): boolean {
     return this.#write((db) => {
       const stored = readAttempt(db, attempt.attemptId);
@@ -505,15 +530,18 @@ export class LeadReportSubmitLedger {
             "SELECT 1 FROM lead_report_submit_attempts WHERE native_session_id=? AND phase='granted'",
           )
           .get(attempt.nativeSessionId) ||
-        !verifySynchronously(assertCurrent)
+        !verifySynchronously(() => assertCurrent(db))
       )
         return false;
       return (
         db
           .prepare(
-            "UPDATE lead_report_submit_attempts SET phase='granted' WHERE attempt_id=? AND phase='offered'",
+            "UPDATE lead_report_submit_attempts SET phase='granted',context=? WHERE attempt_id=? AND phase='offered'",
           )
-          .run(attempt.attemptId).changes === 1
+          .run(
+            JSON.stringify({ ...attempt, ...(nativeProcess && { nativeProcess }) }),
+            attempt.attemptId,
+          ).changes === 1
       );
     });
   }
@@ -560,6 +588,22 @@ export class LeadReportSubmitLedger {
       ).run(evidence.kind, record, attempt.attemptId);
       return true;
     });
+  }
+
+  grantedForNative(nativeSessionId: string): LeadReportSubmitAttempt[] {
+    return (
+      withManagedLedgerReader(
+        this.dataDir,
+        (db) =>
+          db
+            .prepare(
+              "SELECT context FROM lead_report_submit_attempts WHERE native_session_id=? AND phase='granted'",
+            )
+            .all(nativeSessionId)
+            .map(({ context }) => attemptSchema.parse(JSON.parse(String(context)))),
+        "no-wait",
+      ) ?? []
+    );
   }
 
   confirmPause(

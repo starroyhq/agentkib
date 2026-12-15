@@ -45,6 +45,7 @@ export type LaneHost = {
   leadTransferred?(source: string, target: string): void;
   urgentTodo?(notice: ProjectAgentUrgentTodo): void;
   terminalLeadOwnsEndpoint?(id: string): boolean;
+  terminalReportPause?(id: string): "checking" | "confirmed" | undefined;
   resumeDueUsageLimit?(sessionId: string): void;
   workerQueueChanged?(sessionId: string): void;
   dispatchHistoryChanged?(leadId: string): void;

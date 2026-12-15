@@ -4,6 +4,7 @@ import {
   extractProjectAgentFailure,
   isWorkspaceResumeRefusal,
   projectAgentCopy,
+  projectAgentReasonPhrase,
 } from "@agentkib/session-ui";
 import type {
   ProjectAgentLeadEligibility,
@@ -45,18 +46,19 @@ type AssignmentOptionsResult = {
   candidates: AssignmentOptionCandidate[];
 };
 
+type AssignmentCheck = {
+  allowed: boolean;
+  needsCandidateResume: boolean;
+  needsLeadResume: boolean;
+  refusal?: string;
+};
+
 type CachedAssignCheck = {
   dragId: number;
   leadId: string;
   candidateId: string;
   status: "pending" | "allowed" | "denied";
-  needsCandidateResume: boolean;
-  needsLeadResume: boolean;
-  promise: Promise<{
-    allowed: boolean;
-    needsCandidateResume: boolean;
-    needsLeadResume: boolean;
-  }>;
+  promise: Promise<AssignmentCheck>;
 };
 
 const COLLAPSED_HOVER_EXPAND_MS = 350;
@@ -75,11 +77,7 @@ function candidateReasonOf(candidate: AssignmentOptionCandidate | undefined): st
 function evaluateOptions(
   result: Partial<AssignmentOptionsResult> | null | undefined,
   candidateIds: readonly string[],
-): {
-  allowed: boolean;
-  needsCandidateResume: boolean;
-  needsLeadResume: boolean;
-} {
+): AssignmentCheck {
   if (
     !result ||
     typeof result.capable !== "boolean" ||
@@ -106,7 +104,7 @@ function evaluateOptions(
   const reason = candidateReasonOf(candidate);
   const needsCandidateResume = isWorkspaceResumeRefusal(reason);
   if (reason && !needsCandidateResume) {
-    return { allowed: false, needsCandidateResume: false, needsLeadResume: false };
+    return { allowed: false, needsCandidateResume: false, needsLeadResume: false, refusal: reason };
   }
   return { allowed: true, needsCandidateResume, needsLeadResume };
 }
@@ -146,6 +144,7 @@ export function useWorkerDrawerDrop({
   const activeDragRef = useRef<WorkerDrawerDragPayload | null>(null);
   const [activeDrag, setActiveDrag] = useState<WorkerDrawerDragPayload | null>(null);
   const [drawerDropState, setDrawerDropState] = useState<"idle" | "valid" | "invalid">("idle");
+  const [dropRefusal, setDropRefusal] = useState<string>();
   const [upperRemoveActive, setUpperRemoveActive] = useState(false);
   const [transientOverTenNotice, setTransientOverTenNotice] = useState(false);
   const [inFlightWorkerId, setInFlightWorkerId] = useState<string>();
@@ -184,6 +183,7 @@ export function useWorkerDrawerDrop({
     clearHoverExpand();
     activeDragRef.current = null;
     assignCheckRef.current = null;
+    setDropRefusal(undefined);
     setActiveDrag(null);
     setDrawerDropState("idle");
     setUpperRemoveActive(false);
@@ -203,13 +203,11 @@ export function useWorkerDrawerDrop({
           leadId,
           candidateId: candidate.id,
           status: "denied",
-          needsCandidateResume: false,
-          needsLeadResume: false,
           promise: denied,
         };
         return;
       }
-      const promise = requestProjectAgentControl({
+      const promise: Promise<AssignmentCheck> = requestProjectAgentControl({
         operation: "lead-assignment-options",
         sessionId: leadId,
         candidateIds,
@@ -222,22 +220,21 @@ export function useWorkerDrawerDrop({
         leadId,
         candidateId: candidate.id,
         status: "pending",
-        needsCandidateResume: false,
-        needsLeadResume: false,
         promise,
       };
       assignCheckRef.current = entry;
       void promise.then((outcome) => {
         if (assignCheckRef.current !== entry) return;
         entry.status = outcome.allowed ? "allowed" : "denied";
-        entry.needsCandidateResume = outcome.needsCandidateResume;
-        entry.needsLeadResume = outcome.needsLeadResume;
         if (!outcome.allowed && mountedRef.current) {
+          // A rejected drag may never fire drop. Show the host's reason while hovering.
+          setDropRefusal(outcome.refusal);
+          clearHoverExpand();
           setDrawerDropState((current) => (current === "valid" ? "invalid" : current));
         }
       });
     },
-    [],
+    [clearHoverExpand],
   );
 
   const startAssignDrag = useCallback(
@@ -245,6 +242,7 @@ export function useWorkerDrawerDrop({
       const dragId = ++dragSeqRef.current;
       const payload: WorkerDrawerDragPayload = { kind: "assign", session, groupId };
       activeDragRef.current = payload;
+      setDropRefusal(undefined);
       setActiveDrag(payload);
       try {
         event.dataTransfer.setData(
@@ -400,7 +398,7 @@ export function useWorkerDrawerDrop({
       const stillCurrent = () => mountedRef.current;
       try {
         const candidateIds = [draggedSession.id, ...(draggedSession.indexedSessionIds ?? [])];
-        const check =
+        const check: AssignmentCheck =
           cachedCheck &&
           cachedCheck.leadId === targetLead.id &&
           cachedCheck.candidateId === draggedSession.id
@@ -414,7 +412,12 @@ export function useWorkerDrawerDrop({
                   evaluateOptions(value as Partial<AssignmentOptionsResult> | null, candidateIds),
                 () => ({ allowed: false, needsCandidateResume: false, needsLeadResume: false }),
               );
-        if (!stillCurrent() || !check.allowed) return;
+        if (!stillCurrent()) return;
+        if (!check.allowed) {
+          if (check.refusal)
+            void dialogs?.notify({ description: projectAgentReasonPhrase(locale, check.refusal) });
+          return;
+        }
 
         // D-5: first assignment into non-lead session must show existing first-assignment confirm.
         if (!wasLead) {
@@ -604,6 +607,10 @@ export function useWorkerDrawerDrop({
   return {
     activeDrag,
     drawerDropState,
+    dropRefusal:
+      drawerDropState === "invalid" && dropRefusal
+        ? projectAgentReasonPhrase(locale, dropRefusal)
+        : undefined,
     upperRemoveActive,
     operationBusy,
     inFlightWorkerId,

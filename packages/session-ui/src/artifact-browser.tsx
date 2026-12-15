@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentProps,
@@ -116,7 +117,7 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
   ]);
   return (
     <ArtifactBrowser
-      key={JSON.stringify([scope, controls.reference?.serial])}
+      key={scope}
       {...controls}
       session={session}
       surface={kind}
@@ -222,9 +223,19 @@ export function ArtifactBrowser({
     },
     [onOpenChange],
   );
-  const [roots, setRoots] = useState<Root[]>([]);
+  const [resolvedRoots, setRoots] = useState<Root[]>();
+  const roots = resolvedRoots ?? [];
   const [browsedWorkspaceId, setWorkspaceId] = useState("");
-  const workspaceId = previewOnly ? (current?.workspace_id ?? "") : browsedWorkspaceId;
+  // Keep the column mounted across links, including a reversal during exit. A new
+  // reference must resolve its own directory before it can issue a file request.
+  const serial = reference?.serial;
+  const [browserSerial, setBrowserSerial] = useState(serial);
+  const changingFile = open && serial !== browserSerial;
+  const workspaceId = previewOnly
+    ? (current?.workspace_id ?? "")
+    : changingFile
+      ? ""
+      : browsedWorkspaceId;
   const previewAllowed = livePreview != null;
   const views = previewAllowed ? VIEWS : VIEWS.filter((view) => view !== "preview");
   const [selectedTab, setTab] = useState<(typeof VIEWS)[number]>(
@@ -248,7 +259,8 @@ export function ArtifactBrowser({
   const [oid, setOid] = useState("");
   const [error, setError] = useState<{ text: string; retry?: () => void }>();
   const [rootsRevision, setRootsRevision] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loadingContent, setLoading] = useState(false);
+  const loading = loadingContent || (!previewOnly && !resolvedRoots && !error);
   const generation = useRef(0);
   const media = useRef<HTMLMediaElement | null>(null);
   const playback = useRef({ time: 0, playing: false });
@@ -281,6 +293,19 @@ export function ArtifactBrowser({
     setTextPreview(undefined);
     playback.current = { time: 0, playing: false };
   }, [stopMedia]);
+  useLayoutEffect(() => {
+    if (!changingFile) return;
+    setBrowserSerial(serial);
+    openedReference.current = false;
+    resetPreview();
+    setRoots(undefined);
+    setWorkspaceId("");
+    setTab(linkSequence !== undefined ? "preview" : "artifacts");
+    setKind("worktree");
+    setOid("");
+    setError(undefined);
+    setLoading(false);
+  }, [changingFile, serial, linkSequence, resetPreview]);
   useEffect(() => () => stopMedia(), [stopMedia]);
   useEffect(() => {
     if (!access?.device?.files) setOpen(false);
@@ -675,6 +700,7 @@ export function ArtifactBrowser({
       {(access?.device?.files || alternate) && (
         <ArtifactPanel
           open={open || !!alternate}
+          releaseOnClose={tab === "preview" || entry?.previewKind === "html"}
           alternate={alternate?.content}
           labelledBy={alternate?.labelledBy ?? titleId}
           onClose={alternate?.onClose ?? (() => setOpen(false))}
@@ -699,6 +725,7 @@ export function ArtifactBrowser({
             </SheetClose>
           </header>
           <Tabs
+            key={browserSerial}
             value={tab}
             onValueChange={(value) => setTab(value as typeof tab)}
             className="min-h-0 flex-1 gap-0"
@@ -733,7 +760,7 @@ export function ArtifactBrowser({
                   </Select>
                 </label>
               </div>
-              {!roots.length && (
+              {!roots.length && !loading && !error && (
                 <p className="pt-2 text-xs text-muted-foreground">{copy.authorize}</p>
               )}
               <TabsList

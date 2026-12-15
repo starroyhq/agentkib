@@ -1032,6 +1032,41 @@ describe("Web NewSessionComposer", () => {
     expect(takeNewSessionDraft("made")).toBeUndefined();
   });
 
+  it.each(["direct", "receipt"])("keeps a busy first turn as a draft via %s", async (via) => {
+    localStorage.setItem(
+      "agentkib.newSession.target",
+      JSON.stringify({ workspaceId: "atlas", agent: "antigravity" }),
+    );
+    const { client, onCreated } = setup();
+    client.managedAction.mockRejectedValue(
+      via === "direct"
+        ? new ApiError(409, "session-busy", "not-dispatched")
+        : new ApiError(504, "request_timeout"),
+    );
+    await write("Third turn");
+    fireEvent.click(send());
+    if (via === "receipt") {
+      await screen.findByText("Outcome unconfirmed");
+      const requestId = client.managedAction.mock.calls[0]![1].requestId as string;
+      client.receipt.mockImplementation(async () => ({
+        found: true,
+        operation: "create",
+        requestId,
+        status: "not-dispatched",
+        ack: { reason: "session-busy" },
+      }));
+      await act(async () => publishSessionInvalidation(client, "", ["receipts"]));
+    }
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Antigravity is busy");
+    expect(alert).toHaveTextContent("Check the session list");
+    expect(alert).not.toHaveTextContent("The session was not created");
+    expect(message()).toHaveValue("Third turn");
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(client.managedAction).toHaveBeenCalledOnce();
+    expect(send()).toBeEnabled();
+  });
+
   it("keeps the draft and says why when nothing was created", async () => {
     const { client, onCreated } = setup();
     client.managedAction.mockRejectedValue(

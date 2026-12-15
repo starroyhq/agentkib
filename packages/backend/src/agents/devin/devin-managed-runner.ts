@@ -480,6 +480,12 @@ function advertisedAcpModel(
     );
     if (option?.preferred && familyChoices.includes(option.preferred)) return option.preferred;
     if (familyChoices.length === 1) return familyChoices[0]!;
+    // Compatibility: Devin ACP can advertise standard and priority models without a default.
+    // Only discard known tier choices. Leave ambiguous or unrecognized variants undecided.
+    const standard = familyChoices
+      .map((id) => devinModelVariant(catalog, id))
+      .filter((variant) => !variant?.serviceTierId);
+    if (standard.length === 1 && standard[0]?.effort) return standard[0].id;
   }
 }
 

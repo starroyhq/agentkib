@@ -489,10 +489,7 @@ export class SessionIndex {
         listing =
           agent === "antigravity"
             ? await this.readers.list(agent, workspace, {
-                indexedSessionIds: this.store
-                  .list(workspaceId)
-                  .filter((session) => session.agent === agent)
-                  .map(({ id }) => id),
+                indexedSessionIds: this.store.indexedSessionIds(workspaceId, agent),
               })
             : await this.readers.list(agent, workspace);
         this.#assertCurrent(epoch);

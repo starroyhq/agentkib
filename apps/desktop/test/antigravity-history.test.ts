@@ -299,6 +299,26 @@ describe("Antigravity read-only history aggregation", () => {
     expect(listing.sessions.map(({ native_ref }) => native_ref)).toEqual([appAlias, OTHER_ID]);
   });
 
+  it.each(["session-open-elsewhere", "session-unavailable"])(
+    "attributes missing ACP coverage on %s without losing local rows or issues",
+    async (reason) => {
+      const localIssue = { code: "antigravity-local-record", scope: "workspace", id: OTHER_ID };
+      sources.local.list.mockReturnValue({
+        records: [record("app")],
+        incomplete: true,
+        issues: [localIssue],
+      });
+      vi.mocked(AntigravityWriter.prototype.refusal).mockResolvedValueOnce(reason);
+      await expect(
+        new AntigravityHistory(acpOptIn, enabledPolicy).list(workspace),
+      ).resolves.toMatchObject({
+        incomplete: true,
+        sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
+        issues: [localIssue, { code: "antigravity-acp-list", scope: "source" }],
+      });
+      expect(sources.acp.list).not.toHaveBeenCalled();
+    },
+  );
   it("preserves local sessions and records incompleteness when configured ACP fails", async () => {
     localRecords([record("app")]);
     sources.acp.list.mockRejectedValue(new Error("configured server failed"));

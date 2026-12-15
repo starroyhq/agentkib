@@ -88,6 +88,26 @@ function failure(id: unknown, code: number, message: string) {
   return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
+/** Private desktop transports only. Shared clients must pass admission first. */
+export function isLocalRuntimeAgentAccount(value: unknown): value is RecordValue {
+  const frame = record(value);
+  return frame?.jsonrpc === "2.0" && frame.method === LOCAL_RUNTIME_AGENT_ACCOUNT;
+}
+
+export async function localRuntimeAccountReply(
+  frame: RecordValue,
+  backend: Pick<TypeScriptBackend, "requestAgentAccount">,
+) {
+  const id = frame.id ?? null;
+  const input = localAgentAccountRequest(record(frame.params));
+  if (!input) return failure(id, -32602, "invalid_agent_account_request");
+  try {
+    return { jsonrpc: "2.0", id, result: await backend.requestAgentAccount(input) };
+  } catch {
+    return failure(id, -32001, "account_unavailable");
+  }
+}
+
 export function isLocalRuntimeScopeShadow(value: unknown): boolean {
   const frame = record(value);
   return frame?.jsonrpc === "2.0" && frame.method === LOCAL_RUNTIME_SCOPE_SHADOW;
@@ -508,15 +528,8 @@ export async function serveLocalRuntime(
     }
     if (method === LOCAL_RUNTIME_PRESENCE)
       return respond({ jsonrpc: "2.0", id, result: presence(client) });
-    if (method === LOCAL_RUNTIME_AGENT_ACCOUNT) {
-      const input = localAgentAccountRequest(params);
-      if (!input) return respond(failure(id, -32602, "invalid_agent_account_request"));
-      try {
-        return respond({ jsonrpc: "2.0", id, result: await backend.requestAgentAccount(input) });
-      } catch {
-        return respond(failure(id, -32001, "account_unavailable"));
-      }
-    }
+    if (method === LOCAL_RUNTIME_AGENT_ACCOUNT)
+      return respond(await localRuntimeAccountReply(incoming, backend));
     if (method === RUNTIME_METHODS.quitWorkPrepare) {
       const input = quitWorkPrepareSchema.safeParse(params).data;
       if (input?.cancelAdmission) {

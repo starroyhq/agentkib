@@ -35,6 +35,7 @@ import {
   newSessionCopy,
   type NewSessionTarget,
   newSessionCreateFields,
+  sessionCreationDescription,
   useLocalComposerAttachments,
   useNewSessionModel,
   isNewSessionPermissionFailure,
@@ -353,15 +354,18 @@ export function NewSessionComposer({
     if (room > 0) setFiles((current) => [...current, ...list.slice(0, room)]);
   }
 
+  const creation = sessionCreationDescription(agent);
   const notice = session.unknown ? (
     <Notice tone="warning" icon={<Hourglass className="size-3.5" />}>
       {copy.unknown}
     </Notice>
   ) : session.failure ? (
     <Notice tone="error" icon={<CircleX className="size-3.5" />}>
-      {isNewSessionPermissionFailure(session.failure.detail)
-        ? session.failure.reason
-        : fillCopy(copy.notCreated, { reason: session.failure.reason })}
+      {session.failure.detail === "session-busy" && creation?.busy
+        ? creation.busy[locale]
+        : isNewSessionPermissionFailure(session.failure.detail)
+          ? session.failure.reason
+          : fillCopy(copy.notCreated, { reason: session.failure.reason })}
       {session.failure.detail && (
         <Disclosure className="mt-1">
           <DisclosureSummary>{copy.details}</DisclosureSummary>

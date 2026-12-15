@@ -479,6 +479,7 @@ describe("useSessionCatalog", () => {
     client.setQueryData(homeKeys.continuations("one"), [
       {
         ...session("one"),
+        updated_at: "2026-12-14T09:00:00Z",
         readState: {
           source: "agentkib",
           status: "unread",
@@ -489,15 +490,19 @@ describe("useSessionCatalog", () => {
         },
       },
     ]);
+    const current = { ...session("one", "Current"), updated_at: "2026-12-14T01:00:00Z" };
+    vi.mocked(api.refreshWorkspaceSessions).mockResolvedValue([current]);
     const stored = deferred<ConversationSessionSummary[]>();
     vi.mocked(api.workspaceSessions).mockReturnValueOnce(stored.promise);
     const view = renderHook(() => useSessionCatalog([workspace("one")], true), { wrapper });
     expect(view.result.current.sessions[0]?.id).toBe("session-one");
     expect(view.result.current.sessions[0]?.readState).toBeUndefined();
     expect(view.result.current.usable).toBe(true);
-    await act(async () => stored.resolve([session("one")]));
+    await act(async () => stored.resolve([current]));
     await waitFor(() => expect(view.result.current.ready).toBe(true));
     expect(view.result.current.sessions[0]?.readState).toBeUndefined();
+    expect(view.result.current.sessions[0]).toMatchObject(current);
+    expect(client.getQueryData(homeKeys.continuations("one"))).toMatchObject([current]);
   });
 
   it("retains a cached row through an interim empty stored read until its scan confirms deletion", async () => {

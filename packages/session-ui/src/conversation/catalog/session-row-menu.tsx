@@ -257,6 +257,12 @@ export type SessionManagementRowMenuProps = {
     isMacOS?: boolean;
     onOpenWorkspace?: () => Promise<void>;
     onOpenFork?: () => void;
+    workerMenu?: {
+      label: string;
+      open: boolean;
+      onOpenChange: (open: boolean) => void;
+      items: ReactNode;
+    };
   };
   copy: Record<
     | "rowMenu"
@@ -353,7 +359,10 @@ export function SessionManagementRowMenu({
   const deleteCancel = useRef<HTMLButtonElement>(null);
   const openingDelete = useRef(false);
   const retryFocusMenu = useRef<HTMLElement | null>(null);
-  const [open, setOpen] = useState(false);
+  const workerMenu = sidebar?.workerMenu;
+  const [rowOpen, setRowOpen] = useState(false);
+  const open = workerMenu?.open ?? rowOpen;
+  const setOpen = workerMenu?.onOpenChange ?? setRowOpen;
   const [pointerAnchor, setPointerAnchor] = useState<{ x: number; y: number }>();
   const cacheHost = readStateMark?.cacheHost ?? client;
   const cacheScopeKey = readStateMark?.scopeKey ?? "";
@@ -401,7 +410,7 @@ export function SessionManagementRowMenu({
     command?: string | null;
   }>({ key: capKey, status: "idle" });
   const [resumeRetry, setResumeRetry] = useState(0);
-  const showPin = hasSessionPinning(session);
+  const showPin = !workerMenu && hasSessionPinning(session);
   const canManage = !pinOnly && !!managedAgentOf(agent);
   const currentFeatures =
     canManage && managementAllowed
@@ -424,7 +433,7 @@ export function SessionManagementRowMenu({
     agent,
     managementAllowed ? { reason: features?.sessionReason, features } : undefined,
   );
-  const readStateProvider = sessionDetailCapabilities(agent).history.readState;
+  const readStateProvider = !workerMenu && sessionDetailCapabilities(agent).history.readState;
   const sameProbeScope = probeState.host === cacheHost && probeState.scopeKey === cacheScopeKey;
   const cachedRegistration = readCachedReadStateMarkRegistration(cacheHost, cacheScopeKey);
   const detectedReadStateMark =
@@ -613,7 +622,7 @@ export function SessionManagementRowMenu({
       row.removeEventListener("contextmenu", onContextMenu);
       row.removeEventListener("keydown", onKeyDown);
     };
-  }, [sidebarMenu]);
+  }, [sidebarMenu, setOpen]);
   if (!canManage && !showPin && !sidebar && !showReadStateMark) return null;
 
   async function toggleReadState() {
@@ -718,7 +727,10 @@ export function SessionManagementRowMenu({
     : archived
       ? copy.unarchive
       : copy.archive;
-  const offers = (action: SessionManagementAction) => canManage && registered.includes(action);
+  const offers = (action: SessionManagementAction) =>
+    canManage &&
+    registered.includes(action) &&
+    (!workerMenu || action === "rename" || action === "fork");
   const capDeferred = canManage && managementAllowed && !features;
   const confirmedUnavailable = (action: SessionManagementAction) =>
     busy || !managementAllowed || (features !== undefined && features[action]?.available !== true);
@@ -791,7 +803,7 @@ export function SessionManagementRowMenu({
       {copy.cancel}
     </Button>
   );
-  const extraItems = canManage ? extraMenuItems?.(features, capabilityView) : null;
+  const extraItems = canManage && !workerMenu ? extraMenuItems?.(features, capabilityView) : null;
   const renameActions = (
     <>
       {cancel}
@@ -833,15 +845,27 @@ export function SessionManagementRowMenu({
         <DropdownMenuTrigger
           id={triggerId}
           ref={trigger}
-          render={<Button variant="ghost" size={triggerSize} className={triggerClassName} />}
-          aria-label={copy.rowMenu}
-          title={sessionTitle}
+          render={
+            <Button
+              variant={workerMenu ? "bare" : "ghost"}
+              size={workerMenu ? "content" : triggerSize}
+              className={triggerClassName}
+            />
+          }
+          aria-label={workerMenu?.label ?? copy.rowMenu}
+          title={workerMenu?.label ?? sessionTitle}
         >
           <MoreHorizontal size={iconSize} aria-hidden="true" />
         </DropdownMenuTrigger>
         <DropdownMenuContent
-          aria-label={copy.rowMenu}
-          className="w-max min-w-48"
+          aria-label={workerMenu?.label ?? copy.rowMenu}
+          data-solid-action-menu={workerMenu ? "" : undefined}
+          data-worker-drawer-menu={workerMenu ? "" : undefined}
+          className={
+            workerMenu
+              ? "z-80 w-max min-w-48 border border-border bg-popover text-popover-foreground shadow-lg"
+              : "w-max min-w-48"
+          }
           anchor={
             pointerAnchor && {
               getBoundingClientRect: () => new DOMRect(pointerAnchor.x, pointerAnchor.y, 0, 0),
@@ -849,7 +873,8 @@ export function SessionManagementRowMenu({
             }
           }
           align={pointerAnchor ? "start" : "end"}
-          sideOffset={pointerAnchor ? 0 : undefined}
+          side={workerMenu && !pointerAnchor ? "top" : undefined}
+          sideOffset={pointerAnchor ? 0 : workerMenu ? 4 : undefined}
           finalFocus={() =>
             openingDelete.current ? (deleteCancel.current ?? false) : (returnFocus.current ?? true)
           }
@@ -996,7 +1021,10 @@ export function SessionManagementRowMenu({
                   {sidebar.isMacOS ? rowCopy.workspace : rowCopy.workspaceOther}
                 </DropdownMenuItem>
               )}
-              {(offers(archiveAction) || offers("delete")) && <DropdownMenuSeparator />}
+              {(workerMenu || offers(archiveAction) || offers("delete")) && (
+                <DropdownMenuSeparator />
+              )}
+              {workerMenu?.items}
             </>
           )}
           {offers(archiveAction) && (

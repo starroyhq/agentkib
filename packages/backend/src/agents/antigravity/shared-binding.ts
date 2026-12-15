@@ -35,6 +35,7 @@ export class AntigravitySharedBindings {
   constructor(
     private readonly host: {
       dataDir: string;
+      runtimeBootId: string;
       environment: NodeJS.ProcessEnv;
       store: BackendStore;
       sessions: Pick<
@@ -86,6 +87,7 @@ export class AntigravitySharedBindings {
       owner: antigravitySharedProcess({
         dataDir: canonicalize(dataDir),
         authBase,
+        runtimeBootId: this.host.runtimeBootId,
         executable: canonicalize(executable),
         environment: { ...process.env, ...environment },
         bindingHostId: managedBindingHostId(store.sessions.identitySalt()),

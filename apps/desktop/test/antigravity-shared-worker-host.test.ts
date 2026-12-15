@@ -192,8 +192,8 @@ function fixture(
         terminate: async () => true,
         now: () => 1_797_000_000_000,
         wait: async () => {},
-        async spawn(_options, slot, onExit) {
-          launches++;
+        async spawn(_options, slot, onExit, _retire, start) {
+          start(() => launches++);
           closeOwner = onExit;
           slotDir = slot;
           mkdirSync(path.join(slot, "conversations"), { recursive: true });
@@ -350,7 +350,10 @@ function fixture(
                   });
                   break;
                 default:
-                  respond({ id, error: { code: -32601, message: "Unexpected synthetic method" } });
+                  respond({
+                    id,
+                    error: { code: -32601, message: "Unexpected synthetic method" },
+                  });
               }
               done();
             },
@@ -513,6 +516,7 @@ function fixture(
         environment: env,
         store,
         sessions: readers,
+        runtimeBootId: "",
       }).recoverableProcess(identity.pid, executable);
     },
     leaveStaleIntent: (
@@ -769,7 +773,8 @@ it("registers both Workers before their first prompt and closes or restarts only
       { delegated: true, beforeWorkerDispatch: beforeDispatch },
     ),
   ).toMatchObject({ accepted: true });
-  expect(beforeDispatch).toHaveBeenCalledTimes(3);
+  // Delegation is checked again under the final write gate.
+  expect(beforeDispatch).toHaveBeenCalledTimes(4);
   const running = await f.live(b.sessionId);
   expect(
     await f.web.managedControl(
@@ -917,7 +922,89 @@ it("protects an AGY first prompt when the create receipt cannot be saved", async
     controlOutcome: "not-dispatched",
     reason: "control-outcome-unconfirmed",
   });
+  const launches = f.launches();
+  // Starting a sibling could recover the uncertain old prompt before any ACP frame is sent.
+  await expect(f.create()).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(f.launches()).toBe(launches);
   expect(f.writes.slice(start)).toEqual([]);
+});
+
+it("rechecks the entire reused slot after startup preparation and before spawning", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  await f.restartAfterExit();
+  const live = await f.live(sessionId);
+  // Model a previous host's late ledger evidence without assuming that its work stopped.
+  const ledger = openManagedLedger(f.web.dataDir, true)!;
+  onTestFinished(() => ledger.close());
+  ledger
+    .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.runtimeBootId',?)
+    WHERE json_extract(evidence,'$.agyCreateSessionId')=?`)
+    .run(live.runtimeBootId, sessionId);
+  const original = AntigravityRecoveryLedger.prototype.submitWrite;
+  const guarded = vi
+    .spyOn(AntigravityRecoveryLedger.prototype, "submitWrite")
+    .mockImplementationOnce(function <T>(this: AntigravityRecoveryLedger, check, write: () => T) {
+      const oldRequestId = randomUUID();
+      claimManagedCommand(
+        f.web.dataDir,
+        oldRequestId,
+        sessionId,
+        "during-native-preparation",
+        deviceId,
+        {
+          operation: "send",
+          executionMode: "antigravity-acp-managed",
+          runtimeBootId: randomUUID(),
+          workspaceId,
+        },
+      );
+      dispatchManagedCommand(f.web.dataDir, oldRequestId);
+      return original.call(this, check, write) as T;
+    });
+  const start = f.writes.length;
+  const launches = f.launches();
+  await expect(f.create()).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(guarded).toHaveBeenCalledTimes(1);
+  expect(f.launches()).toBe(launches);
+  expect(f.writes.slice(start)).toEqual([]);
+});
+
+it("rechecks the first prompt's exact command just before writing", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const ledger = openManagedLedger(f.web.dataDir, true)!;
+  onTestFinished(() => ledger.close());
+  const submit = AntigravityRecoveryLedger.prototype.submitWrite;
+  const guarded = vi
+    .spyOn(AntigravityRecoveryLedger.prototype, "submitWrite")
+    .mockImplementationOnce(submit)
+    .mockImplementationOnce(function (this: AntigravityRecoveryLedger, check, write) {
+      const evidence = ledger.prepare("SELECT phase FROM managed_commands WHERE request_id=?");
+      expect(evidence.get(requestId)).toMatchObject({ phase: "dispatched" });
+      ledger
+        .prepare(`UPDATE managed_commands
+        SET evidence=json_set(evidence,'$.agySlot.leaseEpoch',999) WHERE request_id=?`)
+        .run(requestId);
+      return submit.call(this, check, write);
+    });
+  await expect(f.create(requestId)).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(guarded).toHaveBeenCalledTimes(3);
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toEqual([]);
+  expect(f.receipt(requestId)).toMatchObject({ status: "not-dispatched" });
 });
 
 it("does not send the first prompt if its original claim cannot be bound", async () => {
@@ -1975,7 +2062,7 @@ it.each([false, true])(
         ? { accepted: false, controlOutcome: "not-dispatched", reason: "session-open-elsewhere" }
         : { accepted: true },
     );
-    expect(revalidate).toHaveBeenCalledTimes(revoked ? 0 : 3);
+    expect(revalidate).toHaveBeenCalledTimes(revoked ? 0 : 4);
     expect(
       f.writes.filter(
         (frame) =>
@@ -2078,7 +2165,7 @@ it("dispatches the first task to B after its history refresh restores the same c
   expect(revalidate).not.toHaveBeenCalled();
   const receipt = await f.web.managedControl(request, false, delegated);
   expect(receipt, JSON.stringify(receipt)).toMatchObject({ accepted: true });
-  expect(revalidate).toHaveBeenCalledTimes(3);
+  expect(revalidate).toHaveBeenCalledTimes(4);
   expect(
     f.writes
       .filter(({ method }) => method === "session/prompt")
@@ -3226,6 +3313,7 @@ it.each([
 
 it.each([
   "accepted",
+  "dispatched with handoff",
   "missing command",
   "queued",
   "queued then started",
@@ -3288,24 +3376,27 @@ it.each([
         executionMode: "antigravity-acp-managed",
         workspaceId,
       });
-      finishManagedCommand(f.web.dataDir, requestId, {
-        accepted: evidence !== "not dispatched",
-        completed: false,
-        requestId,
-        sessionId,
-        runtimeBootId: oldBoot,
-        ...(evidence === "not dispatched" && { controlOutcome: "not-dispatched" }),
-        ...(evidence.startsWith("queued")
-          ? {
-              queuedSubmission: {
-                id: "prior-queue-item",
-                requestId: "prior-queue-execution",
-                clientUserMessageId: requestId,
-                status: "queued",
-              },
-            }
-          : {}),
-      });
+      if (evidence === "dispatched with handoff") {
+        dispatchManagedCommand(f.web.dataDir, requestId);
+      } else
+        finishManagedCommand(f.web.dataDir, requestId, {
+          accepted: evidence !== "not dispatched",
+          completed: false,
+          requestId,
+          sessionId,
+          runtimeBootId: oldBoot,
+          ...(evidence === "not dispatched" && { controlOutcome: "not-dispatched" }),
+          ...(evidence.startsWith("queued")
+            ? {
+                queuedSubmission: {
+                  id: "prior-queue-item",
+                  requestId: "prior-queue-execution",
+                  clientUserMessageId: requestId,
+                  status: "queued",
+                },
+              }
+            : {}),
+        });
     }
     if (evidence === "queued attempt") {
       claimManagedCommand(f.web.dataDir, "prior-queue-execution", sessionId, "attempt", deviceId, {
@@ -3344,7 +3435,22 @@ it.each([
     }
     expect(live).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
     const start = f.writes.length;
-    await expect(sendDuringSharedReload(f, sessionId, live)).resolves.toMatchObject({
+    const blocked = {
+      operation: "send",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "Task requested before the old write authority was verified",
+    };
+    const sendBlocked = () =>
+      f.web.managedControl(blocked, false, {
+        delegated: true,
+        beforeWorkerDispatch: () => {},
+      });
+    await expect(sendBlocked()).resolves.toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
       reason: "control-outcome-unconfirmed",
@@ -3362,7 +3468,7 @@ it.each([
       expect(f.writes.slice(start)).toEqual([]);
       expect(f.launches()).toBe(launches);
     }
-    if (evidence !== "accepted") return;
+    if (evidence !== "accepted" && evidence !== "dispatched with handoff") return;
     const handoff = {
       upgradeId: oldBoot,
       runtimeBootId: oldBoot,
@@ -3399,6 +3505,25 @@ it.each([
     expect(await f.live(sessionId)).toMatchObject({ sendEnabled: false });
     expect(recordAntigravityUpgradeHandoff(f.web.dataDir, handoff, proved)).toBe(true);
     expect(await f.live(sessionId)).toMatchObject({ status: "idle", sendEnabled: true });
+    if (evidence === "dispatched with handoff") {
+      await expect(sendBlocked()).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "control-outcome-unconfirmed",
+      });
+      expect(f.writes.slice(start)).toEqual([]);
+      const ready = await f.live(sessionId);
+      await expect(sendDuringSharedReload(f, sessionId, ready)).resolves.toMatchObject({
+        accepted: true,
+      });
+      expect(f.writes.slice(start)).toMatchObject([
+        { method: "session/prompt", params: { sessionId: binding.binding.nativeId } },
+      ]);
+      expect(f.receipt(requestId)).toMatchObject({ status: "unknown", ack: null });
+      await f.finishTurn(sessionId);
+      expect(f.receipt(requestId)).toMatchObject({ status: "unknown", ack: null });
+      return;
+    }
     expect(f.writes.slice(start)).toEqual([]);
   },
 );
@@ -3554,6 +3679,44 @@ it("checks the original database identity before closing an idle shared referenc
     reason: "session-open-elsewhere",
   });
   expect(f.writes.slice(start)).toEqual([]);
+});
+
+it("blocks a cold resume if the old-work evidence changes after shared startup", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  expect(f.confirmExit()).toBe(true);
+  const neighbor = await f.create();
+  expect(neighbor.accepted).toBe(true);
+  const live = await f.live(sessionId);
+  const ledger = openManagedLedger(f.web.dataDir, true)!;
+  onTestFinished(() => ledger.close());
+  const oldRequestId = randomUUID();
+  const original = AntigravityRecoveryLedger.prototype.submitWrite;
+  const recheck = vi
+    .spyOn(AntigravityRecoveryLedger.prototype, "submitWrite")
+    .mockImplementationOnce(function (this: AntigravityRecoveryLedger, check, write) {
+      claimManagedCommand(f.web.dataDir, oldRequestId, sessionId, "late-old-evidence", deviceId, {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        runtimeBootId: randomUUID(),
+        workspaceId,
+      });
+      dispatchManagedCommand(f.web.dataDir, oldRequestId);
+      return original.call(this, check, write);
+    });
+
+  const start = f.writes.length;
+  await expect(sendDuringSharedReload(f, sessionId, live)).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(recheck).toHaveBeenCalledTimes(1);
+  expect(f.writes.slice(start)).toEqual([]);
+  expect(await f.live(neighbor.sessionId)).toMatchObject({ status: "running" });
+  expect(f.receipt(oldRequestId)).toMatchObject({ status: "unknown" });
+  await f.finishTurn(neighbor.sessionId);
 });
 
 it("refuses a cold Worker while the writer process listing is truncated", async () => {

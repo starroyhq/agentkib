@@ -16,6 +16,7 @@ import {
 } from "./recovery-attachment";
 import {
   antigravitySettingsAttachGuard,
+  antigravityWriteGuard,
   type AntigravityRecoveryContinuation,
   withRecordedAntigravityRecovery,
 } from "./recovery-progress";
@@ -294,29 +295,28 @@ export class AntigravityAttachmentLifecycle {
         throw new AcpUndispatchedError("session-open-elsewhere");
       return current;
     };
-    const recoveryWrite: AntigravityAttachOptions["recoveryWrite"] =
-      target.closedLease && recovery
-        ? (operation, lease) => {
-            if (lease !== target.closedLease) throw new AcpUndispatchedError("session-unavailable");
-            const guard = recovery.continuation(
-              lease,
-              () => {
-                verifyAttachment();
-                if (operation === "attach") verify();
-              },
-              recovery.deadline,
-            );
-            if (operation !== "attach") return guard;
-            return {
-              ...guard,
-              submit: (write) =>
-                guard.submit(() => {
-                  write();
-                  recovery.markResume();
-                }),
-            };
-          }
-        : undefined;
+    const recoveryWrite: AntigravityAttachOptions["recoveryWrite"] = shared
+      ? (operation, lease) => {
+          if (target.closedLease && lease !== target.closedLease)
+            throw new AcpUndispatchedError("session-unavailable");
+          const verifyWrite = () => {
+            verifyAttachment();
+            if (operation === "attach") verify();
+          };
+          const guard = recovery
+            ? recovery.continuation(lease, verifyWrite, recovery.deadline)
+            : antigravityWriteGuard(this.host, binding, lease, verifyWrite);
+          if (!recovery || operation !== "attach") return guard;
+          return {
+            ...guard,
+            submit: (write) =>
+              guard.submit(() => {
+                write();
+                recovery.markResume();
+              }),
+          };
+        }
+      : undefined;
     let record: AntigravityRunnerRecord | undefined;
     const { runner, lease } = await connectAntigravityWithLease(
       this.host.dataDir,

@@ -1,9 +1,5 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import {
-  managedSessionHasPendingCommands,
-  managedSessionHasPendingCommandsInLedger,
-} from "../../managed-ledger";
 import { userHome } from "../../mcp-config-read";
 import { canonicalize } from "../../paths";
 import {
@@ -17,7 +13,9 @@ import { AntigravityRecoveryLedger } from "./recovery-ledger";
 import type { AntigravityRunnerRecord, AntigravityTarget } from "./session-target";
 import {
   hasUnaccountedAntigravityWork,
-  hasUnaccountedAntigravityWorkInLedger,
+  antigravityWriteConflictInLedger,
+  hasAntigravityWriteConflict,
+  type AntigravityWriteClaim,
 } from "./upgrade-work";
 
 type RecoveryHost = {
@@ -88,7 +86,7 @@ export function antigravityWriteGuard(
   options: {
     deadline?: number;
     attempt?: RecoveryAttempt;
-    ownCommand?: Parameters<typeof managedSessionHasPendingCommandsInLedger>[2];
+    ownCommand?: AntigravityWriteClaim;
   } = {},
 ): AcpWriteGuard {
   return {
@@ -102,8 +100,10 @@ export function antigravityWriteGuard(
             if (binding.slotId !== lease.slotId || !sharedSlotLeaseMatches(db, lease))
               throw new AcpUndispatchedError("session-unavailable");
             if (
-              managedSessionHasPendingCommandsInLedger(db, binding.sessionId, options.ownCommand) ||
-              hasUnaccountedAntigravityWorkInLedger(db, host, binding) ||
+              antigravityWriteConflictInLedger(db, host, binding, {
+                pending: true,
+                own: options.ownCommand,
+              }) ||
               ledger.pendingForBinding(scopeFor(binding, lease.authBase), options.attempt, db)
             )
               throw new AcpUndispatchedError("control-outcome-unconfirmed");
@@ -250,8 +250,8 @@ export async function withRecordedAntigravityRecovery<T>(
 
 function verifyAntigravityRecoveryWrite(host: RecoveryHost, binding: ManagedBinding) {
   if (
-    managedSessionHasPendingCommands(host.dataDir, binding.sessionId) ||
-    hasPendingAntigravityRecovery(host, { binding })
+    hasAntigravityWriteConflict(host, { binding }, binding.sessionId, { pending: true }) ||
+    hasPendingAntigravityMaintenance(host, binding)
   )
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }

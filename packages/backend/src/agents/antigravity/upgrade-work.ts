@@ -1,15 +1,32 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
-import { withManagedLedgerReader } from "../../managed-ledger";
+import { managedSessionHasUnknownCommands, withManagedLedgerReader } from "../../managed-ledger";
 import { hasWorkerTasksTable } from "../../orchestration-turn-sources";
+import {
+  managedBindingRowSchema,
+  managedBindingSlotRows,
+} from "../../sessions/managed-binding-record";
+import type { SharedSlotLeaseHandle } from "../../sessions/shared-slot-leases";
 import { hasTable } from "../../sessions/worker-restart-budget";
+import { AcpUndispatchedError } from "./antigravity-acp";
 import { isRecord } from "./antigravity-frame-value";
 import { readAntigravityHandoffInLedger, type AntigravityUpgradeHandoff } from "./recovery-ledger";
 import type { AntigravityTarget } from "./session-target";
 
 type Binding = NonNullable<AntigravityTarget["binding"]>;
 type Host = { dataDir: string; runtimeBootId: string };
+export class AntigravityReadmissionPending extends AcpUndispatchedError {
+  constructor() {
+    super("control-outcome-unconfirmed");
+  }
+}
+type WorkScope = { runtimeBootId?: string };
+export type AntigravityWriteClaim = {
+  requestId: string;
+  fingerprint: string;
+  create?: SharedSlotLeaseHandle;
+};
 
-function priorWork(database: DatabaseSync, host: Host, binding: Binding) {
+function priorWork(database: DatabaseSync, host: WorkScope, binding: Binding) {
   if (!hasTable(database, "managed_commands")) return [];
   const assigned = hasWorkerTasksTable(database)
     ? `SELECT task.request_id AS requestId, task.turn_id AS turnId,
@@ -38,6 +55,7 @@ function priorWork(database: DatabaseSync, host: Host, binding: Binding) {
         ${assigned} UNION ALL ${released}
       ), command AS (
         SELECT request_id AS requestId,device_id AS deviceId,phase,evidence,result,
+          session_id AS sessionKey,
           json_extract(evidence,'$.runtimeBootId') AS oldBoot,
           json_extract(result,'$.queuedSubmission.requestId') AS queuedAttempt
         FROM managed_commands
@@ -51,7 +69,7 @@ function priorWork(database: DatabaseSync, host: Host, binding: Binding) {
           ))
       ), candidates AS (
         SELECT requestId FROM command
-        WHERE oldBoot IS NOT $currentBoot
+        WHERE ($currentBoot IS NULL OR oldBoot IS NOT $currentBoot)
           AND json_extract(evidence,'$.workspaceId')=$workspaceId
           AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed'
           AND json_extract(evidence,'$.operation') IN ('send','create')
@@ -62,11 +80,12 @@ function priorWork(database: DatabaseSync, host: Host, binding: Binding) {
              json_extract(result,'$.controlOutcome') IS NOT 'not-dispatched'))))
         UNION
         SELECT task.requestId FROM task LEFT JOIN command USING(requestId)
-        WHERE oldBoot IS NOT $currentBoot AND (task.turnId IS NOT NULL OR (
+        WHERE ($currentBoot IS NULL OR oldBoot IS NOT $currentBoot) AND (task.turnId IS NOT NULL OR (
           task.observed AND json_extract(result,'$.queuedSubmission.id') IS NULL
           AND json_extract(result,'$.controlOutcome') IS NOT 'not-dispatched'))
       )
-      SELECT work.requestId, cmd.deviceId, cmd.oldBoot, cmd.evidence,
+      SELECT work.requestId, cmd.deviceId, cmd.oldBoot, cmd.evidence, cmd.phase, cmd.sessionKey,
+        json_extract(cmd.result,'$.sessionId') AS resultSessionId,
         coalesce(task.turnId,json_extract(cmd.result,'$.turnId')) AS turnId,
         task.leadId, task.laneId, task.leadCreatedAt,
         origin.requestId AS queueOriginRequestId
@@ -81,7 +100,7 @@ function priorWork(database: DatabaseSync, host: Host, binding: Binding) {
     .iterate({
       sessionId: binding.sessionId,
       workspaceId: binding.workspaceId,
-      currentBoot: host.runtimeBootId,
+      currentBoot: host.runtimeBootId ?? null,
     });
 }
 
@@ -145,13 +164,29 @@ export function originalAntigravityWorkIdentity(
 
 export function hasUnaccountedAntigravityWorkInLedger(
   db: DatabaseSync,
-  host: Host,
+  host: WorkScope,
   binding: Binding,
+  fencedRequests?: Set<string>,
 ) {
   for (const row of priorWork(db, host, binding)) {
-    const slot = typeof row.evidence === "string" ? JSON.parse(row.evidence)?.agySlot : null;
-    const identity = originalAntigravityWorkIdentity(binding, row, slot);
+    const evidence = typeof row.evidence === "string" ? JSON.parse(row.evidence) : null;
+    if (
+      evidence?.operation === "create" &&
+      ((typeof evidence.agyCreateSessionId === "string" &&
+        evidence.agyCreateSessionId !== binding.sessionId) ||
+        (row.resultSessionId !== null && row.resultSessionId !== binding.sessionId))
+    )
+      return true;
+    const identity = originalAntigravityWorkIdentity(binding, row, evidence?.agySlot);
     if (!identity || !readAntigravityHandoffInLedger(db, identity)) return true;
+    if (
+      row.sessionKey === binding.sessionId &&
+      row.phase === "dispatched" &&
+      evidence?.operation === "send" &&
+      evidence.executionMode === "antigravity-acp-managed" &&
+      evidence.workspaceId === binding.workspaceId
+    )
+      fencedRequests?.add(identity.requestId);
   }
   return false;
 }
@@ -169,9 +204,107 @@ export function hasUnaccountedAntigravityWork(
         host.dataDir,
         (db) => hasUnaccountedAntigravityWorkInLedger(db, host, binding),
         "no-wait",
-      ) === true
+      ) !== false
     );
   } catch {
     return true;
+  }
+}
+
+/** Proven loss of write authority can clear a conflict without settling the business receipt. */
+export function antigravityWriteConflictInLedger(
+  db: DatabaseSync,
+  host: Host,
+  binding: Binding,
+  options: { pending?: true; own?: AntigravityWriteClaim } = {},
+) {
+  const { own } = options;
+  const fenced = new Set<string>();
+  if (hasUnaccountedAntigravityWorkInLedger(db, host, binding, fenced)) return true;
+  if (!hasTable(db, "managed_commands")) return Boolean(own);
+  if (
+    own &&
+    !db
+      .prepare(`SELECT 1 FROM managed_commands
+        WHERE request_id=$request AND session_id=$key AND fingerprint=$fingerprint
+          AND phase='dispatched' AND json_extract(evidence,'$.runtimeBootId')=$boot
+          AND json_extract(evidence,'$.workspaceId')=$workspace
+          AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed'
+          AND (NOT $create OR (
+            json_extract(evidence,'$.operation')='create'
+            AND json_extract(evidence,'$.agyCreateSessionId')=$session
+            AND json_extract(evidence,'$.agySlot.nativeId')=$native
+            AND json_extract(evidence,'$.agySlot.slotId')=$slot
+            AND json_extract(evidence,'$.agySlot.bindingHostId')=$host
+            AND json_extract(evidence,'$.agySlot.bindingCreatedAt')=$created
+            AND json_extract(evidence,'$.agySlot.hostInstanceId')=$instance
+            AND json_extract(evidence,'$.agySlot.leaseEpoch')=$epoch
+          ))`)
+      .get({
+        request: own.requestId,
+        key: own.create ? "antigravity-create:" + own.requestId : binding.sessionId,
+        fingerprint: own.fingerprint,
+        boot: host.runtimeBootId,
+        workspace: binding.workspaceId,
+        create: Number(Boolean(own.create)),
+        session: binding.sessionId,
+        native: binding.nativeId,
+        slot: binding.slotId,
+        host: binding.hostId,
+        created: binding.createdAt,
+        instance: own.create?.hostInstanceId ?? null,
+        epoch: own.create?.leaseEpoch ?? null,
+      })
+  )
+    return true;
+  for (const row of db
+    .prepare(`SELECT request_id,phase FROM managed_commands
+      WHERE session_id=? AND request_id IS NOT ?
+        AND phase IN ('prepared','dispatched')`)
+    .iterate(binding.sessionId, own?.requestId ?? null)) {
+    if (row.phase === "prepared" ? options.pending : !fenced.has(String(row.request_id)))
+      return true;
+  }
+  return false;
+}
+
+export function hasAntigravityWriteConflict(
+  host: Host,
+  target: Pick<AntigravityTarget, "binding">,
+  sessionId: string,
+  options?: { pending?: true },
+) {
+  const { binding } = target;
+  if (binding?.storageScope !== "shared-slot")
+    return managedSessionHasUnknownCommands(host.dataDir, sessionId);
+  try {
+    return (
+      withManagedLedgerReader(
+        host.dataDir,
+        (db) => antigravityWriteConflictInLedger(db, host, binding, options),
+        "no-wait",
+      ) !== false
+    );
+  } catch {
+    return true;
+  }
+}
+
+/** Startup can resume old work elsewhere in the same physical slot before an ACP reply. */
+export function assertAntigravitySlotStartup(
+  db: DatabaseSync,
+  scope: WorkScope & { bindingHostId: string },
+  slotId: string,
+) {
+  if (!hasTable(db, "managed_bindings")) return;
+  for (const row of managedBindingSlotRows(db, slotId)) {
+    const binding = managedBindingRowSchema.parse(row);
+    if (
+      binding.provider !== "antigravity" ||
+      binding.storageScope !== "shared-slot" ||
+      binding.hostId !== scope.bindingHostId ||
+      hasUnaccountedAntigravityWorkInLedger(db, scope, binding)
+    )
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
   }
 }

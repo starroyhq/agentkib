@@ -2,6 +2,7 @@ import type { AntigravityCreationReservation } from "./creation-capacity";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { acpObject, stringifyAcpJson } from "../../acp-json";
+import { withManagedLedgerReader } from "../../managed-ledger";
 import { canonicalize } from "../../paths";
 import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import {
@@ -23,9 +24,11 @@ import {
   type AntigravityAcp,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
+import { AntigravityRecoveryLedger } from "./recovery-ledger";
 import type { ReservedAntigravityClose } from "./recovery-progress";
 import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
+import { assertAntigravitySlotStartup } from "./upgrade-work";
 
 const START_SPACING_MS = 15_000;
 const READ_WINDOW_MS = 1_000;
@@ -49,6 +52,7 @@ export type AntigravitySharedProcessOptions = {
   executable: string;
   environment: NodeJS.ProcessEnv;
   bindingHostId: string;
+  runtimeBootId?: string;
   launchRevision?: () => number | undefined;
 };
 export type AntigravitySharedProcessHost = {
@@ -61,6 +65,7 @@ export type AntigravitySharedProcessHost = {
     slotDir: string,
     onExit: () => boolean,
     beforeLoginRetirement: () => (() => void) | undefined,
+    start: <T>(spawn: () => T) => T,
   ): Promise<AntigravityAcp>;
   now(): number;
   wait(ms: number, signal: AbortSignal): Promise<void>;
@@ -938,6 +943,18 @@ export class AntigravitySharedProcess {
       }
       const reusable = reusableSharedSlot(dataDir, authBase, bindingHostId);
       if (expectedSlot !== undefined && reusable !== expectedSlot) throw unavailable();
+      if (
+        reusable &&
+        !withManagedLedgerReader(
+          dataDir,
+          (db) => {
+            assertAntigravitySlotStartup(db, this.options, reusable);
+            return true;
+          },
+          "no-wait",
+        )
+      )
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
       if (previous?.state === "intent") throw unavailable();
       if (previous?.process) {
         const observed = this.host.inspect(previous.process.pid);
@@ -987,6 +1004,13 @@ export class AntigravitySharedProcess {
         antigravitySharedSlotPath(dataDir, slotId),
         settleExit,
         this.beforeLoginRetirement,
+        (spawn) => {
+          // Hold the ledger write gate only for the final check and synchronous spawn.
+          return new AntigravityRecoveryLedger(dataDir).submitWrite((db) => {
+            if (!lease || !sharedSlotLeaseMatches(db, lease, "intent")) throw unavailable();
+            assertAntigravitySlotStartup(db, this.options, slotId);
+          }, spawn);
+        },
       );
       childStarted = true;
       if (exited) throw unavailable();
@@ -1031,11 +1055,12 @@ export class AntigravitySharedProcess {
       if (!client.supportsSharedLifecycle()) throw unavailable();
       void this.#readEvents(connection);
       return connection;
-    } catch {
+    } catch (error) {
       if (connection) this.#shutdown(connection);
       else if (!childStarted) settleExit();
       // Without positive exit evidence, this host keeps the root locked.
       else if (!exited) this.#uncertain = true;
+      if (error instanceof AcpUndispatchedError) throw error;
       throw unavailable();
     }
   }

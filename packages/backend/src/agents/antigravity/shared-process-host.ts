@@ -76,7 +76,7 @@ const host: AntigravitySharedProcessHost = {
   },
   now: Date.now,
   wait: (ms, signal) => delay(ms, undefined, { signal }),
-  async spawn(options, slotDir, onExit, beforeLoginRetirement) {
+  async spawn(options, slotDir, onExit, beforeLoginRetirement, start) {
     const { dataDir, authBase, executable, environment, launchRevision } = options;
     if (canonicalize(dataDir) !== dataDir) throw new Error("session-unavailable");
     ensurePrivateDirectory(path.join(dataDir, "antigravity"));
@@ -88,35 +88,37 @@ const host: AntigravitySharedProcessHost = {
       confirmExit = resolve;
     });
     let childIdentity: ReturnType<typeof macProcessExecutableIdentity>;
-    return AntigravityAcp.spawn(
-      ticket,
-      ["acp", "--gemini-dir", authBase, "--app-data-dir", path.relative(authBase, slotDir)],
-      slotDir,
-      childEnvironment(environment),
-      {
-        timeout: 10_000,
-        sharedSessions: {},
-        beforeLoginRetirement,
-        exitConfirmed,
-        loginEnvironment: environment,
-        afterExit: () => {
-          if (onExit()) confirmExit();
+    return start(() =>
+      AntigravityAcp.spawn(
+        ticket,
+        ["acp", "--gemini-dir", authBase, "--app-data-dir", path.relative(authBase, slotDir)],
+        slotDir,
+        childEnvironment(environment),
+        {
+          timeout: 10_000,
+          sharedSessions: {},
+          beforeLoginRetirement,
+          exitConfirmed,
+          loginEnvironment: environment,
+          afterExit: () => {
+            if (onExit()) confirmExit();
+          },
+          onSpawn: (_client, child) => {
+            if (!child.pid) return;
+            try {
+              const observed = macProcessExecutableIdentity(child.pid);
+              if (observed?.pgid === child.pid && observed.executable === executable)
+                childIdentity = observed;
+            } catch {
+              // No identity means no group signal. Closing stdin still lets ACP exit.
+            }
+          },
+          stopChild: (pid) => {
+            if (!childIdentity || childIdentity.pid !== pid) return;
+            void terminateOwnedAntigravityGroup(childIdentity, executable).catch(() => undefined);
+          },
         },
-        onSpawn: (_client, child) => {
-          if (!child.pid) return;
-          try {
-            const observed = macProcessExecutableIdentity(child.pid);
-            if (observed?.pgid === child.pid && observed.executable === executable)
-              childIdentity = observed;
-          } catch {
-            // No identity means no group signal. Closing stdin still lets ACP exit.
-          }
-        },
-        stopChild: (pid) => {
-          if (!childIdentity || childIdentity.pid !== pid) return;
-          void terminateOwnedAntigravityGroup(childIdentity, executable).catch(() => undefined);
-        },
-      },
+      ),
     );
   },
 };
@@ -143,9 +145,13 @@ export function antigravitySharedProcess(options: AntigravitySharedProcessOption
     if (
       previous.options.dataDir !== options.dataDir ||
       previous.options.bindingHostId !== options.bindingHostId ||
-      previous.options.executable !== options.executable
+      previous.options.executable !== options.executable ||
+      (previous.options.runtimeBootId !== undefined &&
+        options.runtimeBootId !== undefined &&
+        previous.options.runtimeBootId !== options.runtimeBootId)
     )
       throw new Error("session-unavailable");
+    previous.options.runtimeBootId ??= options.runtimeBootId;
     return previous;
   }
   const owner = new AntigravitySharedProcess(options, host);

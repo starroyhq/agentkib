@@ -72,9 +72,11 @@ import {
 } from "./upgrade-handoff";
 import {
   antigravityWriteGuard,
+  hasPendingAntigravityMaintenance,
   hasPendingAntigravityRecovery,
   recoverColdAntigravityHistory,
 } from "./recovery-progress";
+import { AntigravityReadmissionPending, hasAntigravityWriteConflict } from "./upgrade-work";
 import { antigravityPromptAdmission, hasUnconfirmedAntigravityClose } from "./recovery-attachment";
 import {
   AntigravityTargets,
@@ -199,6 +201,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         if (hasPendingAntigravityRecovery(host, { binding }))
           throw new AcpUndispatchedError("control-outcome-unconfirmed");
       },
+      host.runtimeBootId,
     );
     this.#listRecovery = new AntigravityListRecovery(
       host.store,
@@ -509,20 +512,39 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       };
       if (created) this.#attachments.register(created, record);
       this.#settings.save(nativeId, runner.confirmedSettings);
+      const sharedLease = runner.sharedLease;
+      const verifyFirstPrompt = () => {
+        verify();
+        if (request.requireInteractivePermission) requireInteractiveMode(runner!);
+        if (!this.#canOpenForWrite() || this.host.launchRevision?.() !== launchRevision)
+          throw new AcpUndispatchedError("session-unavailable");
+        if (binding) this.#targets.verifyBinding(binding.sessionId, record!);
+      };
       await runner.send(
         request.prompt,
         Number(runner.snapshot().revision),
         () => {
-          verify();
+          verifyFirstPrompt();
           this.#settings.saved(nativeId);
-          if (request.requireInteractivePermission) requireInteractiveMode(runner!);
-          if (!this.#canOpenForWrite() || this.host.launchRevision?.() !== launchRevision)
-            throw new AcpUndispatchedError("session-unavailable");
-          if (binding) this.#targets.verifyBinding(binding.sessionId, record!);
-          dispatchAntigravityFirstPrompt(this.host, request, record!);
+          dispatchAntigravityFirstPrompt(this.host, request, record!, fingerprint);
           dispatched = true;
         },
-        binding ? { requestId: request.requestId, accepted: firstSend } : undefined,
+        binding && sharedLease
+          ? {
+              requestId: request.requestId,
+              accepted: firstSend,
+              writeGuard: antigravityWriteGuard(
+                this.host,
+                binding,
+                sharedLease,
+                verifyFirstPrompt,
+                {
+                  deadline,
+                  ownCommand: { requestId: request.requestId, fingerprint, create: sharedLease },
+                },
+              ),
+            }
+          : undefined,
       );
       void this.#observeDispatch(record);
       // Antigravity lists a session once it has a message; index it so that its ID resolves.
@@ -571,8 +593,33 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (!registered) {
         settleFirstSend(false);
         if (created) this.#attachments.forget(created, record);
-        if (runner?.sharedLease) await runner.closeShared().catch(() => undefined);
-        else runner?.close();
+        if (runner?.sharedLease) {
+          // If the final gate rejected the write, its authority is also needed to close.
+          // In particular a refusal due to lost ownership cannot justify a cleanup frame.
+          const current = record;
+          const binding = current?.binding;
+          if (!binding) await runner.closeShared().catch(() => undefined);
+          else {
+            const lease = runner.sharedLease;
+            await runner
+              .closeShared(
+                undefined,
+                undefined,
+                antigravityWriteGuard(
+                  this.host,
+                  binding,
+                  lease,
+                  () => {
+                    if (!this.#canOpenForWrite() || launchRevision !== this.host.launchRevision?.())
+                      throw new AcpUndispatchedError("session-unavailable");
+                    this.#targets.verifyBinding(binding.sessionId, current);
+                  },
+                  { deadline },
+                ),
+              )
+              .catch(() => undefined);
+          }
+        } else runner?.close();
       }
     }
   }
@@ -666,8 +713,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         const unknown =
           cached?.runner.snapshot().status === "outcome-unknown" ||
           hasUnconfirmedAntigravityClose(cached) ||
-          hasPendingAntigravityRecovery(this.host, target) ||
-          managedSessionHasUnknownCommands(this.host.dataDir, sessionId);
+          (target.binding && hasPendingAntigravityMaintenance(this.host, target.binding)) ||
+          hasAntigravityWriteConflict(this.host, target, sessionId);
         const current = readableRunner(cached, target);
         const snapshot = current?.snapshot() ?? {
           executionMode: "acp-managed",
@@ -863,19 +910,25 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new Error("stale-or-disabled-control");
     // Wait only for the replay already borrowing this session. Recheck the target before claim.
     if (request.operation === "send") await this.#targets.waitForIdleReplay(request.sessionId);
-    if (
-      hasUnconfirmedAntigravityClose(this.#attachments.get(request.sessionId)) ||
-      managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId)
-    )
+    if (hasUnconfirmedAntigravityClose(this.#attachments.get(request.sessionId)))
       throw new Error("control-outcome-unconfirmed");
     const target =
       request.operation === "send"
         ? await this.#targets.lookup(request.sessionId, false, "send")
         : await this.#targets.lookup(request.sessionId, true);
+    const writesIdleSession = request.operation === "send" || request.operation === "settings";
+    if (request.operation === "send") {
+      if (hasAntigravityWriteConflict(this.host, target, request.sessionId))
+        throw new AntigravityReadmissionPending();
+    } else if (managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId)) {
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    }
     const executable = this.host.sessions.antigravityControlExecutable();
     if (
-      (request.operation === "send" || request.operation === "settings") &&
-      (antigravityUpgradeFrozen(this.host) || hasPendingAntigravityRecovery(this.host, target))
+      writesIdleSession &&
+      (antigravityUpgradeFrozen(this.host) ||
+        (target.binding && hasPendingAntigravityMaintenance(this.host, target.binding)) ||
+        (request.operation === "settings" && hasPendingAntigravityRecovery(this.host, target)))
     )
       throw new Error("control-outcome-unconfirmed");
     const cached = this.#attachments.get(request.sessionId);
@@ -892,7 +945,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           request.expectedRevision
     )
       throw new Error("stale-or-disabled-control");
-    const writesIdleSession = request.operation === "send" || request.operation === "settings";
     if (!before) {
       if (!writesIdleSession) throw new Error("session-not-running");
       if (
@@ -1015,14 +1067,19 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         requestId: request.requestId,
         runtimeBootId,
       };
-      if (capacity) {
+      if (capacity || (error instanceof AntigravityReadmissionPending && !authorize)) {
         const prior = claimManagedCommand(
           this.host.dataDir,
           request.requestId,
           request.sessionId,
           fingerprint,
           request.deviceId ?? null,
-          { operation: request.operation, runtimeBootId },
+          {
+            operation: request.operation,
+            runtimeBootId,
+            workspaceId: this.host.store.sessions.get(request.sessionId)?.workspace_id ?? null,
+            executionMode: "antigravity-acp-managed",
+          },
         );
         if (prior) return prior;
         finishManagedCommand(this.host.dataDir, request.requestId, result);
@@ -1153,6 +1210,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
                     this.#deletion.active(request.sessionId)
                   )
                     throw new AcpUndispatchedError("stale-or-disabled-control");
+                  authorizeDirect?.();
+                  if (antigravityUpgradeFrozen(this.host))
+                    throw new AntigravityReadmissionPending();
                   this.#targets.verifyBinding(request.sessionId, record);
                   verify();
                 },

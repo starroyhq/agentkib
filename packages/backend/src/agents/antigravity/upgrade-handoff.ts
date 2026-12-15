@@ -38,6 +38,7 @@ export function dispatchAntigravityFirstPrompt(
   host: Host,
   request: { requestId: string; deviceId: string },
   record: AntigravityRunnerRecord,
+  fingerprint: string,
 ) {
   const { binding, runner } = record;
   const { requestId, deviceId } = request;
@@ -65,6 +66,7 @@ export function dispatchAntigravityFirstPrompt(
         SET phase='dispatched', evidence=json_set(evidence,
           '$.agyCreateSessionId',$sessionId,'$.agySlot',json($slot))
         WHERE request_id=$requestId AND session_id=$claimId AND device_id=$deviceId
+          AND fingerprint=$fingerprint
           AND phase='prepared' AND json_extract(evidence,'$.operation')='create'
           AND json_extract(evidence,'$.runtimeBootId')=$boot
           AND json_extract(evidence,'$.workspaceId')=$workspaceId
@@ -78,6 +80,7 @@ export function dispatchAntigravityFirstPrompt(
         requestId,
         claimId: "antigravity-create:" + requestId,
         deviceId,
+        fingerprint,
         boot: host.runtimeBootId,
         workspaceId: binding.workspaceId,
         nativeId: binding.nativeId,

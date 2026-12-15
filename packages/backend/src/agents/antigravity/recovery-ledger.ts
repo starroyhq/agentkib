@@ -174,13 +174,13 @@ export class AntigravityRecoveryLedger {
   }
 
   /** Exclude competing ledger writes until the frame is handed to the transport. */
-  submitWrite(check: (database: DatabaseSync) => void, submit: () => void) {
+  submitWrite<T>(check: (database: DatabaseSync) => void, submit: () => T): T {
     const database = openManagedLedger(this.dataDir, false, 0);
     if (!database) throw new Error("control-outcome-unconfirmed");
     try {
       beginManagedLedgerWrite(database);
       check(database);
-      submit();
+      return submit();
     } finally {
       // No ledger changes and no waiting for the native reply under this lock.
       database.close();

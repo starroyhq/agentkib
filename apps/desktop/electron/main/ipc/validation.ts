@@ -1,3 +1,4 @@
+import { isAccentThemeId, type AccentThemeId } from "@agentkib/runtime-protocol";
 import type { AgentKind, AppNavigationRequest } from "../../../src/core/types";
 
 // Record 强制覆盖 AgentKind 的每个成员：新增 agent 时漏写这里会直接编译失败。
@@ -66,18 +67,8 @@ export function requireThemePreference(value: unknown): "system" | "light" | "da
   return value;
 }
 
-export function requireAccentThemePreference(
-  value: unknown,
-): "minimal-neutral" | "vtron" | "claude" | "sakura" | "ocean-breeze" {
-  if (
-    value !== "minimal-neutral" &&
-    value !== "vtron" &&
-    value !== "claude" &&
-    value !== "sakura" &&
-    value !== "ocean-breeze"
-  ) {
-    throw new TypeError("accent theme preference is not supported");
-  }
+export function requireAccentThemePreference(value: unknown): AccentThemeId {
+  if (!isAccentThemeId(value)) throw new TypeError("accent theme preference is not supported");
   return value;
 }
 

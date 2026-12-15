@@ -13,9 +13,10 @@ import { cacheEffectiveLocale, changeLocale } from "@/core/i18n";
 import {
   applyAccentTheme,
   applyTheme,
-  backendAccentThemePreference,
+  accentThemeToMigrate,
   cacheAccentTheme,
   cacheEffectiveTheme,
+  clearRendererAccentTheme,
   resolveRuntimeAccentTheme,
 } from "@/core/theme";
 import { useAppDialogs } from "@/components/AppDialogProvider";
@@ -28,7 +29,12 @@ import { useInsightsQueryEvents } from "@/features/insights/insights-query";
 import { useQuotaQueryEvents } from "@/features/quota/quota-query";
 import { useSkillSyncEvents } from "@/features/skills/skills-query";
 import { withAsyncCleanup } from "@/lib/utils";
-import type { AppMenuCommandRequest, AppNavigationRequest, EffectiveTheme } from "@/core/types";
+import type {
+  AppMenuCommandRequest,
+  AppNavigationRequest,
+  EffectiveTheme,
+  RuntimeInfo,
+} from "@/core/types";
 import type { DesktopRuntimeStatus, QuitRequest } from "../../../electron/api";
 
 /** Up to three of the sessions a quit would stop, by title, in the locale's list style. */
@@ -48,6 +54,18 @@ function hasUnsavedWorkspaceDraft(workspace: ReturnType<typeof useWorkspaceStore
     JSON.stringify(workspace.manifest) !== workspace.baselineManifest,
   );
   return manifestChanged || Object.keys(workspace.workspaceDrafts).length > 0;
+}
+
+async function migrateRuntimeAccent(runtime: RuntimeInfo): Promise<RuntimeInfo> {
+  const preference = accentThemeToMigrate(runtime.accent_theme_preference);
+  return preference === undefined ? runtime : api.setAccentThemePreference(preference);
+}
+
+function applyRuntimeAccent(preference: RuntimeInfo["accent_theme_preference"]) {
+  const accent = resolveRuntimeAccentTheme(preference);
+  applyAccentTheme(accent);
+  cacheAccentTheme(accent);
+  if (accent === preference) clearRendererAccentTheme();
 }
 
 export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
@@ -98,21 +116,17 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
       let nextRuntime = await api.runtime();
       if (disposed) return;
       clearRuntimeError();
-      if (nextRuntime.accent_theme_preference == null) {
-        try {
-          nextRuntime = await api.setAccentThemePreference(backendAccentThemePreference());
-        } catch (error) {
-          if (!disposed) setMessage(localizeMessage(error));
-        }
+      try {
+        nextRuntime = await migrateRuntimeAccent(nextRuntime);
+      } catch (error) {
+        if (!disposed) setMessage(localizeMessage(error));
       }
       if (disposed) return;
       nextRuntime = synchronizeSidebarWidth(nextRuntime, widthRevision);
       setRuntime(nextRuntime);
       applyTheme(nextRuntime.effective_theme);
       cacheEffectiveTheme(nextRuntime.effective_theme, nextRuntime.theme_preference);
-      const accentTheme = resolveRuntimeAccentTheme(nextRuntime.accent_theme_preference);
-      applyAccentTheme(accentTheme);
-      cacheAccentTheme(accentTheme);
+      applyRuntimeAccent(nextRuntime.accent_theme_preference);
       cacheEffectiveLocale(nextRuntime.effective_locale, nextRuntime.locale_preference);
       await changeLocale(nextRuntime.effective_locale);
     };
@@ -183,17 +197,12 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
         .runtime()
         .then(async (runtime) => {
           clearRuntimeError();
-          let nextRuntime =
-            runtime.accent_theme_preference == null
-              ? await api.setAccentThemePreference(backendAccentThemePreference())
-              : runtime;
+          let nextRuntime = await migrateRuntimeAccent(runtime);
           nextRuntime = synchronizeSidebarWidth(nextRuntime, widthRevision);
           setRuntime(nextRuntime);
           applyTheme(nextRuntime.effective_theme);
           cacheEffectiveTheme(nextRuntime.effective_theme, nextRuntime.theme_preference);
-          const accentTheme = resolveRuntimeAccentTheme(nextRuntime.accent_theme_preference);
-          applyAccentTheme(accentTheme);
-          cacheAccentTheme(accentTheme);
+          applyRuntimeAccent(nextRuntime.accent_theme_preference);
           cacheEffectiveLocale(nextRuntime.effective_locale, nextRuntime.locale_preference);
           await changeLocale(nextRuntime.effective_locale);
         })

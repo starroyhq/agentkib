@@ -2,6 +2,7 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
+  DESKTOP_ACCENT_THEME_IDS,
   REMOTE_ERROR_CODES,
   isSendWhileRunning,
   isSendWhileRunningWrite,
@@ -9,7 +10,7 @@ import {
 } from "@agentkib/runtime-protocol";
 
 const THEMES = ["system", "light", "dark"];
-const ACCENTS = ["minimal-neutral", "vtron", "claude", "sakura", "ocean-breeze"];
+export const ACCENTS = DESKTOP_ACCENT_THEME_IDS;
 const ICONS = ["white", "black"];
 const CLOSE_BEHAVIORS = ["minimize-to-tray", "quit"];
 
@@ -129,7 +130,7 @@ export function preferenceSnapshot(dataDir: string, environment: NodeJS.ProcessE
   };
 }
 
-function member(value: unknown, values: string[]): string | null {
+function member(value: unknown, values: readonly string[]): string | null {
   return typeof value === "string" && values.includes(value) ? value : null;
 }
 

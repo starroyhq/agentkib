@@ -1,5 +1,6 @@
 import type { QuotaWindowSelector } from "@agentkib/runtime-protocol";
 import type {
+  AccentThemeId,
   ConversationCompactionTrigger,
   ConversationEventKind,
   ConversationReadState,
@@ -210,7 +211,7 @@ export type CloseBehavior = "minimize-to-tray" | "quit";
 export type SupportedLocale = "zh-CN" | "zh-Hant" | "ja-JP" | "en-US";
 export type LocalePreference = "system" | SupportedLocale;
 export type ThemePreference = "system" | "light" | "dark";
-export type AccentThemeId = "minimal-neutral" | "vtron" | "claude" | "sakura" | "ocean-breeze";
+export type { AccentThemeId } from "@agentkib/runtime-protocol";
 export type EffectiveTheme = "light" | "dark";
 export type AppIconPreference = "white" | "black";
 export interface LocalizedMessage {

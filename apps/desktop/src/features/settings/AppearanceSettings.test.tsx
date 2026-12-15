@@ -5,8 +5,9 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { changeLocale, initializeI18n } from "@/core/i18n";
-import { resolveRuntimeAccentTheme, saveRendererAccentTheme } from "@/core/theme";
+import { resolveRuntimeAccentTheme } from "@/core/theme";
 import type { RuntimeInfo } from "@/core/types";
+import { deferred } from "@/test/deferred";
 import { AppearanceSettings } from "./AppearanceSettings";
 
 const { setAccentThemePreference, setThemePreference } = vi.hoisted(() => ({
@@ -93,28 +94,35 @@ describe("AppearanceSettings", () => {
     expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("sakura");
   });
 
-  it("applies Iris (violet) locally without invoking backend IPC with an unsupported ID", async () => {
+  it("persists Iris through the same host setter before applying the accent", async () => {
     const user = userEvent.setup();
-    render(<AppearanceSettings runtime={runtime} onChanged={vi.fn()} />);
+    const onChanged = vi.fn();
+    const saved = deferred<RuntimeInfo>();
+    const next = { ...runtime, accent_theme_preference: "violet" } as RuntimeInfo;
+    setAccentThemePreference.mockReturnValue(saved.promise);
+    render(<AppearanceSettings runtime={runtime} onChanged={onChanged} />);
 
     await user.click(screen.getByRole("button", { name: "Iris" }));
+    expect(setAccentThemePreference).toHaveBeenCalledExactlyOnceWith("violet");
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(document.documentElement.dataset.accentTheme).not.toBe("violet");
 
-    expect(setAccentThemePreference).not.toHaveBeenCalled();
+    saved.resolve(next);
+    await waitFor(() => expect(onChanged).toHaveBeenCalledWith(next));
     expect(document.documentElement.dataset.accentTheme).toBe("violet");
-    expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("violet");
-    expect(screen.getByRole("button", { name: "Iris" }).getAttribute("aria-pressed")).toBe("true");
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBeNull();
   });
 
   it("keeps explicit Iris (violet) when rendered with undefined runtime before the same host preference arrives", () => {
-    saveRendererAccentTheme("violet", "minimal-neutral");
+    window.localStorage.setItem("agentkib.accent-theme", "violet");
+    const marker = JSON.stringify({ theme: "violet", base: "minimal-neutral" });
+    window.localStorage.setItem("agentkib.accent-theme.local", marker);
     const onChanged = vi.fn();
     const { rerender } = render(<AppearanceSettings runtime={undefined} onChanged={onChanged} />);
 
     expect(screen.getByRole("button", { name: "Iris" }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("button", { name: "Rose" }).getAttribute("aria-pressed")).toBe("false");
-    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBe(
-      JSON.stringify({ theme: "violet", base: "minimal-neutral" }),
-    );
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBe(marker);
 
     rerender(
       <AppearanceSettings
@@ -128,9 +136,7 @@ describe("AppearanceSettings", () => {
       "false",
     );
     expect(resolveRuntimeAccentTheme("minimal-neutral")).toBe("violet");
-    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBe(
-      JSON.stringify({ theme: "violet", base: "minimal-neutral" }),
-    );
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBe(marker);
 
     rerender(
       <AppearanceSettings
@@ -142,7 +148,7 @@ describe("AppearanceSettings", () => {
     expect(screen.getByRole("button", { name: "Cobalt" }).getAttribute("aria-pressed")).toBe(
       "true",
     );
-    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBeNull();
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBe(marker);
   });
 
   it("persists a selected appearance mode", async () => {

@@ -1,9 +1,10 @@
 import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check } from "lucide-react";
 import {
   DelayedSpinner,
   LoadingSkeleton,
+  devinTerminalCopy,
   extractProjectAgentFailure,
   isWorkspaceResumeRefusal,
   projectAgentCopy,
@@ -213,11 +214,59 @@ function WorkerAssignmentDialog({
   const { locale, tr } = useI18n();
   const copy = workerAssignmentCopy[locale];
   const management = projectAgentCopy(locale);
+  const trustCopy = devinTerminalCopy(locale);
+  const [trustOpeningOp, setTrustOpeningOp] = useState<{
+    opId: number;
+    evidenceKey: string;
+  } | null>(null);
+  const [trustFeedback, setTrustFeedback] = useState<
+    | { evidenceKey: string; kind: "opened"; terminalName: string }
+    | { evidenceKey: string; kind: "failed" }
+    | null
+  >(null);
+  const nextResponseIdRef = useRef(0);
+  const nextReadIssueIdRef = useRef(0);
+  const activeReadIssueIdRef = useRef(0);
+  const [activeReadIssueId, setActiveReadIssueId] = useState(0);
+  const settledReadRef = useRef<{ readId: number; key: string } | undefined>(undefined);
+  const nextActionFailureIdRef = useRef(0);
+  const nextTrustOpIdRef = useRef(0);
+  const trustGenerationRef = useRef(0);
+  const lastTrustEvidenceKeyRef = useRef<string | null>(null);
+  const activeTrustGrantRef = useRef<{
+    targetId: string;
+    evidenceKey: string;
+    generation: number;
+    issueId: number;
+  } | null>(null);
+  const inFlightTrustOpRef = useRef<{ opId: number; generation: number } | null>(null);
+  const dialogOpenRef = useRef(true);
+  const revokeTrustAuthorization = useCallback(() => {
+    trustGenerationRef.current += 1;
+    lastTrustEvidenceKeyRef.current = null;
+    activeTrustGrantRef.current = null;
+    inFlightTrustOpRef.current = null;
+  }, []);
+  useLayoutEffect(() => {
+    dialogOpenRef.current = true;
+    return () => {
+      dialogOpenRef.current = false;
+      revokeTrustAuthorization();
+    };
+  }, [revokeTrustAuthorization]);
+  const closeDialog = () => {
+    dialogOpenRef.current = false;
+    revokeTrustAuthorization();
+    onClose();
+  };
   const dialogs = useAppDialogs();
   const disabled = useDisabledLocalSessionProviders();
   const [bridge] = useState(desktopApi);
   const [previous, setPrevious] = useState(() => assignmentCache.get(bridge)?.get(scope));
   const [response, setResponse] = useState<{
+    id: number;
+    readId: number;
+    issueId: number;
     key: string;
     value: AssignmentOptions | null;
     failure?: ProjectAgentFailure;
@@ -226,6 +275,7 @@ function WorkerAssignmentDialog({
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [actionFailure, setActionFailure] = useState<{
+    id: number;
     failure: ProjectAgentFailure;
     attemptedWorkers: string[];
     ownerLeadId?: string;
@@ -235,6 +285,8 @@ function WorkerAssignmentDialog({
   const retries = useRef(0);
   const pending = useRef<
     | {
+        readId: number;
+        issueId: number;
         key: string;
         promise: Promise<{ value: AssignmentOptions | null; failure?: ProjectAgentFailure }>;
       }
@@ -278,10 +330,12 @@ function WorkerAssignmentDialog({
     };
   }, [scopeKey]);
   // A candidate's eligibility follows its live state (a terminal exits, another client takes the
-  // session). Re-read when that changes, keeping the rows, scroll position and choices in place.
+  // session, or a candidate moves to another workspace). Re-read when that changes, keeping the
+  // rows, scroll position and choices in place.
   const candidateStateKey = JSON.stringify(
     candidateRows.map(({ row }) => [
       row.id,
+      row.workspace_id ?? null,
       row.availability,
       row.archived ?? false,
       row.continuation?.status ?? null,
@@ -290,7 +344,22 @@ function WorkerAssignmentDialog({
     ]),
   );
   const requestKey = JSON.stringify([scopeKey, candidateStateKey]);
-  const currentResponse = response?.key === requestKey ? response : undefined;
+  const [readInstance, setReadInstance] = useState(() => ({
+    key: requestKey,
+    id: 1,
+  }));
+  const currentRead =
+    readInstance.key === requestKey ? readInstance : { key: requestKey, id: readInstance.id + 1 };
+  if (readInstance.key !== requestKey) {
+    setReadInstance(currentRead);
+  }
+  const currentResponse =
+    response &&
+    response.readId === currentRead.id &&
+    response.issueId === activeReadIssueId &&
+    response.key === requestKey
+      ? response
+      : undefined;
   const result = currentResponse?.value;
   const options = result ?? previous;
   const readFailure = result === null ? currentResponse?.failure : undefined;
@@ -299,6 +368,15 @@ function WorkerAssignmentDialog({
 
   useEffect(() => {
     if (busy) return;
+    const reusePending =
+      pending.current?.readId === currentRead.id && pending.current.key === requestKey;
+    if (
+      !reusePending &&
+      settledReadRef.current?.readId === currentRead.id &&
+      settledReadRef.current.key === requestKey
+    ) {
+      return;
+    }
     let active = true;
     const candidateIds = JSON.parse(candidateKey) as string[];
     const loadWithBackoff = async (
@@ -312,7 +390,9 @@ function WorkerAssignmentDialog({
         try {
           return { value: await assignmentOptions(bridge, session.id, candidateIds) };
         } catch (error) {
-          const parsed = extractProjectAgentFailure(error, locale);
+          // Failure code, retry policy, and recovery kind do not depend on UI locale;
+          // display phrases are localized in render so locale sync never re-reads eligibility.
+          const parsed = extractProjectAgentFailure(error, "en-US");
           if (
             parsed.retry !== "after-backoff" ||
             attempt >= READ_BACKOFF_DELAYS_MS.length ||
@@ -329,27 +409,45 @@ function WorkerAssignmentDialog({
       }
     };
     const request: {
+      readId: number;
+      issueId: number;
       key: string;
       promise: Promise<{ value: AssignmentOptions | null; failure?: ProjectAgentFailure }>;
-    } =
-      pending.current?.key === requestKey
-        ? pending.current
-        : (() => {
-            const entry = {
-              key: requestKey,
-              promise: undefined as unknown as Promise<{
-                value: AssignmentOptions | null;
-                failure?: ProjectAgentFailure;
-              }>,
-            };
-            entry.promise = loadWithBackoff(() => pending.current === entry);
-            return entry;
-          })();
+    } = reusePending
+      ? pending.current!
+      : (() => {
+          const issueId = ++nextReadIssueIdRef.current;
+          activeReadIssueIdRef.current = issueId;
+          if (activeTrustGrantRef.current || inFlightTrustOpRef.current) {
+            revokeTrustAuthorization();
+            setTrustOpeningOp((current) => (current ? null : current));
+            setTrustFeedback((current) => (current ? null : current));
+          }
+          setActiveReadIssueId(issueId);
+          const entry = {
+            readId: currentRead.id,
+            issueId,
+            key: requestKey,
+            promise: undefined as unknown as Promise<{
+              value: AssignmentOptions | null;
+              failure?: ProjectAgentFailure;
+            }>,
+          };
+          entry.promise = loadWithBackoff(() => pending.current === entry);
+          return entry;
+        })();
     pending.current = request;
     void request.promise.then((outcome) => {
       if (!active || pending.current !== request) return;
       pending.current = undefined;
-      setResponse({ key: requestKey, ...outcome });
+      settledReadRef.current = { readId: currentRead.id, key: requestKey };
+      setResponse({
+        id: ++nextResponseIdRef.current,
+        readId: currentRead.id,
+        issueId: request.issueId,
+        key: requestKey,
+        ...outcome,
+      });
       if (!outcome.value) return;
       const cached = assignmentCache.get(bridge) ?? new Map<string, AssignmentOptions>();
       cached.delete(scope);
@@ -362,7 +460,16 @@ function WorkerAssignmentDialog({
     return () => {
       active = false;
     };
-  }, [bridge, busy, candidateKey, locale, requestKey, scope, session.id]);
+  }, [
+    bridge,
+    busy,
+    candidateKey,
+    currentRead.id,
+    requestKey,
+    revokeTrustAuthorization,
+    scope,
+    session.id,
+  ]);
 
   useEffect(() => {
     if (!readFailed || !previous || busy || retries.current >= MAX_REFRESH_RETRIES) return;
@@ -387,6 +494,8 @@ function WorkerAssignmentDialog({
       ? params.workers.filter((id): id is string => typeof id === "string")
       : [];
     setActionFailure(null);
+    setTrustFeedback(null);
+    revokeTrustAuthorization();
     setBusy(true);
     const stillCurrent = () => requestScope.current === scopeKey;
     let sent = false;
@@ -403,6 +512,7 @@ function WorkerAssignmentDialog({
       if (!stillCurrent() || (resumeSessions.length && !workspaceResumeTickets)) return;
       // Qualification shown while revalidating is advisory. Mutations still go through runtime checks.
       pending.current = undefined;
+      settledReadRef.current = undefined;
       assignmentCache.get(bridge)?.delete(scope);
       setPrevious(undefined);
       sent = true;
@@ -411,7 +521,7 @@ function WorkerAssignmentDialog({
         ...(workspaceResumeTickets && { workspaceResumeTickets }),
       });
       onChanged?.();
-      if (params.operation === "lead-assign-workers") onClose();
+      if (params.operation === "lead-assign-workers") closeDialog();
       else reload();
     } catch (error) {
       const parsed = extractProjectAgentFailure(error, locale);
@@ -423,7 +533,12 @@ function WorkerAssignmentDialog({
           findOwnerLeadId(freshSessions, session, parsed.code, attemptedWorkers) ??
           findOwnerLeadId(sessions, session, parsed.code, attemptedWorkers);
       }
-      setActionFailure({ failure: parsed, attemptedWorkers, ownerLeadId });
+      setActionFailure({
+        id: ++nextActionFailureIdRef.current,
+        failure: parsed,
+        attemptedWorkers,
+        ownerLeadId,
+      });
       if (sent) reload();
     } finally {
       setBusy(false);
@@ -448,6 +563,68 @@ function WorkerAssignmentDialog({
       });
     } catch {
       // Leave recovery action available without replacing the primary failure phrase.
+    }
+  }
+
+  async function openTrustTerminal(targetSessionId: string) {
+    const grant = activeTrustGrantRef.current;
+    if (
+      busy ||
+      !dialogOpenRef.current ||
+      pending.current ||
+      !grant ||
+      activeReadIssueIdRef.current !== grant.issueId ||
+      grant.targetId !== targetSessionId ||
+      inFlightTrustOpRef.current?.generation === grant.generation
+    ) {
+      return;
+    }
+    const opId = ++nextTrustOpIdRef.current;
+    inFlightTrustOpRef.current = { opId, generation: grant.generation };
+    setTrustOpeningOp({ opId, evidenceKey: grant.evidenceKey });
+    setTrustFeedback(null);
+    const stillValidGrant = () =>
+      dialogOpenRef.current &&
+      !pending.current &&
+      activeReadIssueIdRef.current === grant.issueId &&
+      activeTrustGrantRef.current?.generation === grant.generation &&
+      activeTrustGrantRef.current.evidenceKey === grant.evidenceKey &&
+      activeTrustGrantRef.current.targetId === grant.targetId;
+    try {
+      const client = createDesktopConversationClient();
+      const access = await client.access?.();
+      if (!stillValidGrant()) return;
+      if (
+        access &&
+        typeof access === "object" &&
+        "status" in access &&
+        access.status !== "approved"
+      ) {
+        setTrustFeedback({ evidenceKey: grant.evidenceKey, kind: "failed" });
+        return;
+      }
+      const opened = await client.devinTerminal({
+        action: "trust",
+        sessionId: grant.targetId,
+      });
+      if (!stillValidGrant()) return;
+      const terminalName = typeof opened?.terminal === "string" ? opened.terminal.trim() : "";
+      setTrustFeedback(
+        terminalName
+          ? { evidenceKey: grant.evidenceKey, kind: "opened", terminalName }
+          : { evidenceKey: grant.evidenceKey, kind: "failed" },
+      );
+    } catch {
+      if (stillValidGrant()) {
+        setTrustFeedback({ evidenceKey: grant.evidenceKey, kind: "failed" });
+      }
+    } finally {
+      if (inFlightTrustOpRef.current?.opId === opId) {
+        inFlightTrustOpRef.current = null;
+      }
+      if (dialogOpenRef.current) {
+        setTrustOpeningOp((current) => (current?.opId === opId ? null : current));
+      }
     }
   }
 
@@ -531,11 +708,73 @@ function WorkerAssignmentDialog({
       : [];
   const remaining = options ? Math.max(0, options.remaining - workers.length) : 0;
   const displayedCandidates = result ? candidates.filter(({ candidate }) => candidate) : candidates;
+  const isUntrustedWorkspace = (reason: string | null | undefined) =>
+    reason === REMOTE_ERROR_CODES.devinWorkspaceUntrusted;
+  // Authorize trust actions only from the current fresh options response, never cached `previous`.
+  const leadUntrusted = Boolean(result) && isUntrustedWorkspace(leadUnavailableReason);
+  const leadTrustTargetId =
+    leadRecovery === "devin-trust" && leadUntrusted ? session.id : undefined;
+  const untrustedAttemptedWorkers =
+    actionFailure?.failure.recovery === "devin-trust" && result
+      ? candidates.filter(
+          ({ row, candidate }) =>
+            actionFailure.attemptedWorkers.includes(row.id) &&
+            isUntrustedWorkspace(candidateReasonOf(candidate)),
+        )
+      : [];
+  // Only attribute a submit-time workspace trust failure to a specific Worker when fresh host
+  // eligibility uniquely identifies it; never substitute the lead's sessionId.
+  const actionTrustTargetId =
+    actionFailure?.failure.recovery === "devin-trust" &&
+    Boolean(result) &&
+    !leadUntrusted &&
+    untrustedAttemptedWorkers.length === 1
+      ? untrustedAttemptedWorkers[0].row.id
+      : undefined;
+  const activeTrustTargetId = leadTrustTargetId ?? actionTrustTargetId;
+  const activeTrustEvidenceKey =
+    !busy && currentResponse && leadTrustTargetId
+      ? `lead:${currentResponse.id}:${leadTrustTargetId}`
+      : !busy && currentResponse && actionFailure && actionTrustTargetId
+        ? `worker:${currentResponse.id}:${actionFailure.id}:${actionTrustTargetId}`
+        : null;
+  const activeTrustIssueId = currentResponse?.issueId ?? null;
+  useLayoutEffect(() => {
+    if (lastTrustEvidenceKeyRef.current === activeTrustEvidenceKey) return;
+    lastTrustEvidenceKeyRef.current = activeTrustEvidenceKey;
+    trustGenerationRef.current += 1;
+    const generation = trustGenerationRef.current;
+    activeTrustGrantRef.current =
+      dialogOpenRef.current &&
+      activeTrustEvidenceKey &&
+      activeTrustTargetId &&
+      activeTrustIssueId !== null
+        ? {
+            targetId: activeTrustTargetId,
+            evidenceKey: activeTrustEvidenceKey,
+            generation,
+            issueId: activeTrustIssueId,
+          }
+        : null;
+    inFlightTrustOpRef.current = null;
+    setTrustOpeningOp((current) => (current ? null : current));
+    setTrustFeedback((current) => (current ? null : current));
+  }, [activeTrustEvidenceKey, activeTrustIssueId, activeTrustTargetId]);
+  const trustOpening = Boolean(
+    activeTrustEvidenceKey && trustOpeningOp?.evidenceKey === activeTrustEvidenceKey,
+  );
+  const activeTrustFeedback =
+    activeTrustEvidenceKey && trustFeedback?.evidenceKey === activeTrustEvidenceKey
+      ? trustFeedback.kind === "opened"
+        ? trustCopy.opened.replace("{terminal}", trustFeedback.terminalName)
+        : trustCopy.failed
+      : null;
 
   const renderRecovery = (
     recovery: ProjectAgentRecoveryKind,
     allowManualRetry = false,
     targetLeadId?: string,
+    trustTargetSessionId?: string,
   ) => {
     if (recovery === "connect-terminal" && onConnectTerminal) {
       return (
@@ -544,7 +783,7 @@ function WorkerAssignmentDialog({
           size="sm"
           disabled={busy}
           onClick={() => {
-            onClose();
+            closeDialog();
             onConnectTerminal();
           }}
         >
@@ -559,7 +798,7 @@ function WorkerAssignmentDialog({
           size="sm"
           disabled={busy}
           onClick={() => {
-            onClose();
+            closeDialog();
             onOpenIntegrations();
           }}
         >
@@ -574,7 +813,7 @@ function WorkerAssignmentDialog({
           size="sm"
           disabled={busy}
           onClick={() => {
-            onClose();
+            closeDialog();
             onOpenWorkspaces();
           }}
         >
@@ -589,7 +828,7 @@ function WorkerAssignmentDialog({
           size="sm"
           disabled={busy}
           onClick={() => {
-            onClose();
+            closeDialog();
             onOpenLeadPanel(targetLeadId);
           }}
         >
@@ -616,6 +855,18 @@ function WorkerAssignmentDialog({
         </Button>
       );
     }
+    if (recovery === "devin-trust" && trustTargetSessionId) {
+      return (
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={busy || trustOpening}
+          onClick={() => void openTrustTerminal(trustTargetSessionId)}
+        >
+          {trustCopy.trust}
+        </Button>
+      );
+    }
     if (recovery === "refresh") {
       return (
         <Button
@@ -624,6 +875,7 @@ function WorkerAssignmentDialog({
           disabled={busy}
           onClick={() => {
             setActionFailure(null);
+            setTrustFeedback(null);
             reload();
           }}
         >
@@ -639,6 +891,7 @@ function WorkerAssignmentDialog({
           disabled={busy}
           onClick={() => {
             setActionFailure(null);
+            setTrustFeedback(null);
             reload();
           }}
         >
@@ -653,7 +906,7 @@ function WorkerAssignmentDialog({
   const toolsNotReady = leadEligibility?.toolsReady === false;
 
   return (
-    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
+    <Dialog open onOpenChange={(open) => !open && !busy && closeDialog()}>
       <DialogContent className="sm:max-w-lg" initialFocus={cancel}>
         <DialogHeader className="pr-6">
           <DialogTitle className="flex items-center gap-2">
@@ -692,15 +945,22 @@ function WorkerAssignmentDialog({
             role="alert"
             className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-sm text-destructive-text"
           >
-            <span>{actionFailure.failure.phrase}</span>
-            {renderRecovery(actionFailure.failure.recovery, false, actionOwnerLeadId)}
+            <span>{projectAgentReasonPhrase(locale, actionFailure.failure.code)}</span>
+            {renderRecovery(
+              actionFailure.failure.recovery,
+              false,
+              actionOwnerLeadId,
+              actionTrustTargetId,
+            )}
           </div>
         )}
         {readFailed && (
           <div
             className={`flex flex-wrap items-start justify-between gap-2${options ? "" : " min-h-40"}`}
           >
-            <p role="alert">{readFailure?.phrase ?? management.failed}</p>
+            <p role="alert">
+              {readFailure ? projectAgentReasonPhrase(locale, readFailure.code) : management.failed}
+            </p>
             {renderRecovery(readFailure?.recovery ?? "retry", true) ?? (
               <Button variant="outline" size="sm" onClick={reload}>
                 {management.retry}
@@ -798,9 +1058,15 @@ function WorkerAssignmentDialog({
             )}
           </div>
         )}
+        {activeTrustFeedback && (
+          <p role="status" className="text-xs leading-5 text-muted-foreground">
+            {activeTrustFeedback}
+          </p>
+        )}
         <DialogFooter>
-          {leadRecovery !== "none" && renderRecovery(leadRecovery, false, leadOwnerLeadId)}
-          <Button ref={cancel} variant="outline" onClick={onClose} disabled={busy}>
+          {leadRecovery !== "none" &&
+            renderRecovery(leadRecovery, false, leadOwnerLeadId, leadTrustTargetId)}
+          <Button ref={cancel} variant="outline" onClick={closeDialog} disabled={busy}>
             {tr("common.cancel")}
           </Button>
           <Button

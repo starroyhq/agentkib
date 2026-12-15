@@ -12195,6 +12195,87 @@ describe("a managed Codex turn that meets the usage limit", () => {
   );
 
   it.each(["thread/queue/add", "thread/queue/start"] as const)(
+    "backs off a hosted Codex permit expiring before %s and gets a new permit",
+    async (expiredWrite) => {
+      const f = fixture();
+      f.setServerUserAgent("agentkib/0.167.0");
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      expect(await f.send({ operation: "queue-add", text: "Hosted input" })).toMatchObject({
+        accepted: true,
+      });
+      f.servers.at(-1)!.complete();
+      const permits: { id: unknown; expiresAt: number }[] = [];
+      const dispatches: Record<string, unknown>[] = [];
+      const scheduler = new ClaudeHostScheduler(async (operation) => {
+        if (operation.operation === "schedule-list")
+          return { sessions: await provider.ownerWaitScheduleList() };
+        const result = await provider.ownerWaitSchedule(operation);
+        if (operation.operation === "schedule-prepare" && typeof result.expiresAt === "number")
+          permits.push({ id: result.permitId, expiresAt: result.expiresAt });
+        if (operation.operation === "schedule-dispatch") dispatches.push(result);
+        return result;
+      });
+      const unregister = scheduler.register({
+        owns: () => true,
+        authorize: async () => ({ restrictNativePolicy: true }),
+        reserve: () => true,
+        release: () => undefined,
+        settled: async () => undefined,
+      });
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+      const addCount = () => f.methods.filter((method) => method === "thread/queue/add").length;
+      const addsBeforeRetry = expiredWrite === "thread/queue/add" ? 0 : 1;
+      f.beforeNativeDispatch((method) => {
+        if (method === expiredWrite && permits.length === 1)
+          clock.mockReturnValue(permits[0]!.expiresAt + 1);
+        return undefined;
+      });
+      f.intercept((method) => {
+        if (method === "thread/queue/delete") return { deleted: true };
+        if (method === "thread/queue/start")
+          return { turn: { id: "retried-turn", status: "inProgress" } };
+      });
+      try {
+        await scheduler.tick();
+        expect(permits).toHaveLength(1);
+        expect
+          .soft(dispatches)
+          .toMatchObject([{ controlOutcome: "not-dispatched", schedulePaused: false }]);
+        expect(addCount()).toBe(addsBeforeRetry);
+        expect(f.methods).not.toContain("thread/queue/start");
+        expect(f.methods.filter((method) => method === "thread/queue/delete")).toHaveLength(
+          addsBeforeRetry,
+        );
+        expect
+          .soft(await f.web.managedQueueList({ operation: "queue-list", sessionId: f.summary.id }))
+          .toMatchObject({
+            paused: false,
+            requiresResume: false,
+            data: [{ status: "pending" }],
+          });
+        expect.soft(accountBlocking(provider)).toBeUndefined();
+        const expiredAt = Date.now();
+        clock.mockReturnValue(expiredAt + 4_999);
+        await scheduler.tick();
+        expect(permits).toHaveLength(1);
+        expect(addCount()).toBe(addsBeforeRetry);
+
+        clock.mockReturnValue(expiredAt + 5_000);
+        await scheduler.tick();
+        expect(permits).toHaveLength(2);
+        expect(permits[1]!.id).not.toBe(permits[0]!.id);
+        expect(dispatches[1]).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+        expect(addCount()).toBe(addsBeforeRetry + 1);
+        expect(f.methods.filter((method) => method === "thread/queue/start")).toHaveLength(1);
+      } finally {
+        clock.mockRestore();
+        unregister();
+      }
+    },
+  );
+
+  it.each(["thread/queue/add", "thread/queue/start"] as const)(
     "blocks login until the old Codex process closes after %s disconnects",
     async (interruptedMethod) => {
       const f = fixture();
@@ -12231,6 +12312,7 @@ describe("a managed Codex turn that meets the usage limit", () => {
         stdout,
         exitCode: null,
         signalCode: null,
+        kill: vi.fn(),
       });
       const wire = Reflect.construct(CodexAppServerSession, [child]) as CodexAppServerSession;
       const methods: string[] = [];

@@ -4,6 +4,7 @@ import {
   parseRemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 
+// This label covers both paused queues and temporary preflight refusals.
 export const SCHEDULE_DISPATCH_REFUSED = "scheduled-dispatch-refused";
 
 const needsUser = new Set<string>([
@@ -14,7 +15,6 @@ const needsUser = new Set<string>([
   "claude-auth-failed",
   "permission_denied",
   "request_not_authorized",
-  SCHEDULE_DISPATCH_REFUSED,
   "unsupported_model",
   "unsupported_effort",
   "unsupported_permission_mode",

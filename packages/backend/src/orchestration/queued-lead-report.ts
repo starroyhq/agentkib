@@ -80,8 +80,10 @@ export function queuedLeadReportAuthority(options: {
         return "return";
       const usage = options.usage?.(sessionId);
       const limited = usage !== undefined && usage !== "cleared" && usage !== "unrestricted";
-      if (limited && (!personalRetry || routing.kind === "lead-briefing" || routing.quitLaneId))
-        return "hold";
+      if (limited) {
+        if (!personalRetry) return "hold";
+        if (routing.kind === "lead-briefing" || routing.quitLaneId) return "return";
+      }
       return leadReportPauseAllows(
         lead,
         routing,

@@ -78,7 +78,6 @@ import { captureProviderWork, parkProviderWork } from "./sessions/provider-polic
 import {
   createSessionProviders,
   getSessionProviderReader,
-  unavailableClaudeProvider,
   withProviderCapabilities,
 } from "./sessions/providers";
 import {
@@ -152,7 +151,7 @@ export class WebReadRequests {
     return this.#codex;
   }
 
-  claudeSessionProvider(): SessionProviders["claude-code"] {
+  claudeSessionProvider(): SessionProviders["claude-code"] | undefined {
     return this.claudeProvider;
   }
 
@@ -167,7 +166,7 @@ export class WebReadRequests {
       "devin-print": this.#devin,
       "antigravity-acp-managed": this.#antigravity,
     };
-    return (await providers[lease.executionMode].reconcileWorkerRestart?.(lease)) ?? false;
+    return (await providers[lease.executionMode]?.reconcileWorkerRestart?.(lease)) ?? false;
   }
 
   antigravitySessionProvider(): SessionProviders["antigravity"] {
@@ -209,7 +208,7 @@ export class WebReadRequests {
     readonly isSessionObserved?: (sessionId: string) => boolean,
     readonly sessionIndex?: SessionIndex,
     readonly catalogChanged?: () => void,
-    private readonly claudeProvider = unavailableClaudeProvider(),
+    private readonly claudeProvider?: SessionProviders["claude-code"],
     private readonly dshProvider = new DshSessionProvider(),
     personControlled?: (sessionId: string, operation: string, nativeDispatched?: boolean) => void,
     requestCodexSession?: (request: Record<string, unknown>) => Promise<unknown>,
@@ -382,6 +381,7 @@ export class WebReadRequests {
       (id) => this.#serialQueueTarget(id, true),
       undefined,
       deferredCodex?.serialLeadReports,
+      (id) => this.#devin.personalQuotaProof(id),
     );
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
@@ -863,7 +863,12 @@ export class WebReadRequests {
           !report && !delegated,
           authority,
           provider.blocksQueueAdd?.bind(provider),
-          (direct, execute) => this.#managedControlAdmission(direct, schema, execute),
+          (direct, execute) =>
+            this.#managedControlAdmission(direct, schema, (request, fingerprint) =>
+              acp === this.#devin
+                ? acp.withPersonalQuotaSend(sessionId, () => execute(request, fingerprint))
+                : execute(request, fingerprint),
+            ),
           (direct, guard) =>
             acp === this.#devin
               ? this.#devin.control(
@@ -1351,7 +1356,10 @@ export class WebReadRequests {
       ...(includeRefusal && { refusal }),
     });
     const indexed = this.store.sessions.get(sessionId);
-    const managed = claude.catalogScopes(sessionId, indexed?.agent === this.claudeProvider.agent);
+    const managed = claude.catalogScopes(
+      sessionId,
+      indexed?.agent === this.sessionProviders.registered("claude-code").agent,
+    );
     const projected = managed.find((session) => session.id === sessionId);
     if (projected) {
       const scope = catalogScopeRow(projected);

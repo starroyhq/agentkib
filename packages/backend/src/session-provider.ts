@@ -633,9 +633,13 @@ export class SessionProviderRegistry {
     );
   }
 
+  registered<Agent extends LiveSessionAgent>(agent: Agent): SessionProviders[Agent] {
+    return this.#providers[agent];
+  }
+
   creatable(agent: unknown) {
     return isSessionProviderAgent(agent) && this.enabled(agent)
-      ? this.#providers[agent]
+      ? this.registered(agent)
       : undefined;
   }
 

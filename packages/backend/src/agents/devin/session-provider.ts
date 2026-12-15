@@ -362,10 +362,18 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         );
       const execute = () =>
         this.#executeControl(request, fingerprint, beforeNativeDispatch, false, source);
-      return request.operation === "send"
-        ? this.management.sending(request, fingerprint, execute)
-        : execute();
+      if (request.operation !== "send") return execute();
+      const send = () => this.management.sending(request, fingerprint, execute);
+      return source === "person" ? this.withPersonalQuotaSend(request.sessionId, send) : send();
     });
+  }
+
+  withPersonalQuotaSend<T>(sessionId: string, run: () => Promise<T>): Promise<T> {
+    return this.#quota.withPersonalSend(sessionId, run);
+  }
+
+  personalQuotaProof(sessionId: string): (() => boolean) | undefined {
+    return this.#quota.personalProof(sessionId);
   }
 
   resumeCommand(sessionId: string) {
@@ -602,8 +610,16 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     } catch {
       // A result that cannot be recorded changes nothing about the turn.
     }
-    if (this.host.serialQueueTarget(sessionId)?.workspaceId === workspaceId)
-      this.#quota.terminal(sessionId, workspace, end);
+    const target = this.host.serialQueueTarget(sessionId);
+    void this.#quota
+      .terminal(
+        sessionId,
+        workspace,
+        end,
+        target?.workspaceId === workspaceId &&
+          target.nativeId === this.host.store.sessions.id("devin", end.nativeId),
+      )
+      ?.catch(() => undefined);
     this.host.turnEnded(
       sessionId,
       end.turnId,

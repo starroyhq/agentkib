@@ -32,21 +32,23 @@ export type DevinSendSource =
   | "personal-queue"
   | "continuation";
 
+type Authority = { binding?: string; lead?: UsageLeadAuthority; launch?: number };
 type Turn = {
   requestId: string;
   turnId?: string;
   deviceId: string;
   account?: string;
   automatic: boolean;
+  authority: Authority;
+  hold: Hold | null;
+  revoked?: true;
 };
-type Hold = {
+type Hold = Authority & {
   limit: UsageLimit;
-  binding: string | undefined;
-  lead?: UsageLeadAuthority;
-  launch?: number;
   account?: string;
   pending?: boolean;
   attempt?: string;
+  yielded?: string;
   checking?: boolean;
   misses?: number;
   timer?: ReturnType<typeof setTimeout>;
@@ -78,7 +80,8 @@ const UNKNOWN_LIMIT_AGE = 7 * 24 * 60 * MINUTE;
 export class DevinQuotaRecovery {
   #limits = new Map<string, Hold>();
   #turns = new Map<string, Turn>();
-  #cleared = new Set<string>();
+  #personalPreflights = new Map<string, number>();
+  #cleared = new Map<string, Authority>();
   #abort = new AbortController();
   #reads = new DevinUsageReads();
   #spacing = new UsageLimitResumeSpacing();
@@ -104,20 +107,28 @@ export class DevinQuotaRecovery {
     return hold;
   }
 
-  #snapshot(id: string, limit: UsageLimit, account?: string): Hold {
-    let lead: UsageLeadAuthority | undefined;
+  #authority(id: string): Authority {
     try {
-      lead = this.host.usageLeadAuthority?.(id);
+      return {
+        binding: this.host.route(id),
+        lead: this.host.usageLeadAuthority?.(id),
+        launch: this.host.launchRevision?.(),
+      };
     } catch {
-      // Keep the quota interruption even when its delegation cannot be verified.
-      return { limit: { ...limit, continueAt: null, manual: "restarted" }, binding: undefined };
+      return {};
     }
+  }
+
+  #snapshot(id: string, limit: UsageLimit, account?: string): Hold {
+    const authority = this.#authority(id);
+    // Keep the interruption as manual when its delegation cannot be verified.
     return {
-      limit,
+      ...authority,
+      limit:
+        authority.binding === undefined
+          ? { ...limit, continueAt: null, manual: "restarted" }
+          : limit,
       account,
-      binding: this.host.route(id),
-      lead,
-      launch: this.host.launchRevision?.(),
     };
   }
 
@@ -130,7 +141,7 @@ export class DevinQuotaRecovery {
           : hold.limit.continueAt === null
             ? "manual"
             : "scheduled"
-        : this.#cleared.has(id)
+        : this.#clearedCurrent(id)
           ? "cleared"
           : "unrestricted";
     } catch {
@@ -165,15 +176,9 @@ export class DevinQuotaRecovery {
     const environment = devinChildEnvironment({ ...process.env, ...this.host.environment });
     const executable = devinExecutable(environment);
     if (!executable) return;
-    const authority = this.#snapshot(id, limit);
+    const authority = this.#authority(id);
     const account = await readDevinAccountIdentity(executable, environment).catch(() => undefined);
-    const lead = this.host.usageLeadAuthority?.(id);
-    return this.editable(id) === limit &&
-      this.host.route(id) === authority.binding &&
-      this.host.launchRevision?.() === authority.launch &&
-      lead?.generation === authority.lead?.generation &&
-      lead?.deviceId === authority.lead?.deviceId &&
-      lead?.pauseReason !== "authorization-changed"
+    return this.editable(id) === limit && this.#matchingAuthority(id, authority)
       ? account
       : undefined;
   }
@@ -196,6 +201,8 @@ export class DevinQuotaRecovery {
   }
 
   invalidate(device?: string): void {
+    for (const turn of this.#turns.values())
+      if (!device || turn.deviceId === device) turn.revoked = true;
     for (const [id, hold] of this.#limits)
       if (!device || hold.limit.deviceId === device || hold.lead?.deviceId === device)
         this.configurationChanged(id);
@@ -216,33 +223,83 @@ export class DevinQuotaRecovery {
     for (const hold of this.#limits.values()) clearTimeout(hold.timer);
   }
 
+  #matchingAuthority(id: string, proof: Authority): Authority | undefined {
+    if (proof.binding === undefined || this.host.closed() || this.host.isShuttingDown()) return;
+    const current = this.#authority(id);
+    return current.launch === proof.launch &&
+      current.binding === proof.binding &&
+      current.lead?.generation === proof.lead?.generation &&
+      current.lead?.deviceId === proof.lead?.deviceId &&
+      current.lead?.pauseReason !== "authorization-changed"
+      ? current
+      : undefined;
+  }
+
   #current(id: string, hold: Hold): boolean {
-    if (this.#limits.get(id) !== hold || this.host.closed() || this.host.isShuttingDown())
-      return false;
-    let lead: UsageLeadAuthority | undefined;
+    return this.#limits.get(id) === hold && !!this.#matchingAuthority(id, hold);
+  }
+
+  #clearedCurrent(id: string): boolean {
+    const proof = this.#cleared.get(id);
+    return !!proof && !!this.#matchingAuthority(id, proof);
+  }
+
+  personalProof(id: string): (() => boolean) | undefined {
+    const hold = this.#limits.get(id);
+    if (!hold) return;
+    const proof = this.#authority(id);
+    const current = () => {
+      if (this.#limits.get(id) !== hold || this.#writtenAttempt(id, hold)) return false;
+      const authority = this.#matchingAuthority(id, proof);
+      const reason = authority?.lead?.pauseReason;
+      try {
+        return (
+          !!authority &&
+          authority.lead?.pauseEpoch === proof.lead?.pauseEpoch &&
+          (reason == null || reason === "usage-limit") &&
+          this.host.userDelegationPaused?.(id) !== true &&
+          this.host.queuePaused?.(id) !== true
+        );
+      } catch {
+        return false;
+      }
+    };
+    return current() ? current : undefined;
+  }
+
+  async withPersonalSend<T>(id: string, run: () => Promise<T>): Promise<T> {
+    this.#personalPreflights.set(id, (this.#personalPreflights.get(id) ?? 0) + 1);
+    const hold = this.#limits.get(id);
+    if (hold?.attempt && !this.#writtenAttempt(id, hold)) hold.yielded = hold.attempt;
     try {
-      lead = this.host.usageLeadAuthority?.(id);
-    } catch {
-      return false;
+      return await run();
+    } finally {
+      const pending = this.#personalPreflights.get(id)! - 1;
+      if (pending) this.#personalPreflights.set(id, pending);
+      else {
+        this.#personalPreflights.delete(id);
+        this.wake(id);
+      }
     }
-    return (
-      hold.binding !== undefined &&
-      this.host.launchRevision?.() === hold.launch &&
-      this.host.route(id) === hold.binding &&
-      lead?.generation === hold.lead?.generation &&
-      lead?.deviceId === hold.lead?.deviceId &&
-      lead?.pauseReason !== "authorization-changed"
-    );
+  }
+
+  #writtenAttempt(id: string, hold: Hold): boolean {
+    return !!hold.attempt && this.#turns.get(id)?.requestId === hold.attempt;
   }
 
   #paused(id: string): boolean {
-    const reason = this.host.usageLeadAuthority?.(id)?.pauseReason;
-    return (
-      this.host.userDelegationPaused?.(id) === true ||
-      this.host.queuePaused?.(id) === true ||
-      this.host.personalQueueRetry?.(id) === true ||
-      (reason != null && reason !== "usage-limit")
-    );
+    if (this.#personalPreflights.has(id)) return true;
+    try {
+      const reason = this.host.usageLeadAuthority?.(id)?.pauseReason;
+      return (
+        this.host.userDelegationPaused?.(id) === true ||
+        this.host.queuePaused?.(id) === true ||
+        this.host.personalQueueRetry?.(id) === true ||
+        (reason != null && reason !== "usage-limit")
+      );
+    } catch {
+      return true;
+    }
   }
 
   #install(id: string, hold: Hold): void {
@@ -270,6 +327,7 @@ export class DevinQuotaRecovery {
       pending: false,
       checking: false,
       attempt: undefined,
+      yielded: undefined,
       timer: undefined,
     });
   }
@@ -281,6 +339,7 @@ export class DevinQuotaRecovery {
     const { sessionId: id, requestId, deviceId = "" } = request;
     const personal = source === "person" || source === "personal-queue";
     const lead = this.host.usageLeadAuthority?.(id);
+    const authority = { binding: this.host.route(id), launch: this.host.launchRevision?.(), lead };
     const pausedForQuota = lead?.pauseReason === "usage-limit";
     const worker = source === "delegated" && !lead;
     let hold: Hold | null;
@@ -294,6 +353,7 @@ export class DevinQuotaRecovery {
       if (
         !hold ||
         hold.attempt !== requestId ||
+        hold.yielded === requestId ||
         !this.#current(id, hold) ||
         this.#paused(id) ||
         !usageLimitAutoContinue(this.host.dataDir)
@@ -311,20 +371,27 @@ export class DevinQuotaRecovery {
       (this.host.queuePaused?.(id) || this.host.queueHasWork?.(id))
     ) {
       throw new Error(REMOTE_ERROR_CODES.sessionBusy);
-    } else if ((hold || (pausedForQuota && !this.#cleared.has(id))) && !personal && !worker) {
+    } else if ((hold || (pausedForQuota && !this.#clearedCurrent(id))) && !personal && !worker) {
       throw new Error(REMOTE_ERROR_CODES.reportLeadUsageLimited);
     }
-    if (hold?.attempt && this.#turns.get(id)?.requestId === hold.attempt)
+    if (hold && this.#writtenAttempt(id, hold))
       throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
     return () => {
       if (hold) {
         clearTimeout(hold.timer);
         hold.attempt = requestId;
+        hold.yielded = undefined;
         hold.pending = false;
         if (source === "continuation")
           hold.limit = { ...hold.limit, autoContinues: hold.limit.autoContinues + 1 };
       }
-      this.#turns.set(id, { requestId, deviceId, automatic: source === "continuation" });
+      this.#turns.set(id, {
+        requestId,
+        deviceId,
+        automatic: source === "continuation",
+        authority,
+        hold,
+      });
     };
   }
 
@@ -345,11 +412,32 @@ export class DevinQuotaRecovery {
     // The existing managed-command receipt blocks additional writes until reconciled.
   }
 
-  terminal(id: string, workspace: string, end: DevinTurnEnd): void {
+  terminal(
+    id: string,
+    workspace: string,
+    end: DevinTurnEnd,
+    nativeCurrent: boolean,
+  ): Promise<void> | void {
     const turn = this.#turns.get(id);
     const ended = turn?.turnId === end.turnId ? turn : undefined;
     if (ended) this.#turns.delete(id);
     const old = this.#limits.get(id);
+    if (
+      ended &&
+      (!nativeCurrent ||
+        ended.revoked ||
+        !this.#matchingAuthority(id, ended.authority) ||
+        (old ?? null) !== ended.hold)
+    ) {
+      // An old completion can retire its own in-flight attempt only. Never probe or clear
+      // the limit under the replacement route or delegation.
+      if (old && old === ended.hold && old.attempt === ended.requestId)
+        this.#manual(id, old, old.limit.manual ?? "restarted");
+      return;
+    }
+    // Creation can supply a first quota hit without a managed send receipt. It cannot replace
+    // a current hold, and a late or unbound result must not settle another request.
+    if (!ended && (!nativeCurrent || turn || old)) return;
     if (end.usageLimit) {
       this.#cleared.delete(id);
       const context = {
@@ -365,7 +453,7 @@ export class DevinQuotaRecovery {
       );
       hold.pending = !this.host.closed() && !this.host.isShuttingDown();
       this.#install(id, hold);
-      if (hold.pending) void this.#probe(id, workspace, hold, end.usageLimit, context);
+      if (hold.pending) return this.#probe(id, workspace, hold, end.usageLimit, context);
       return;
     }
     if (end.outcome === "completed" && ended && (!old || old.attempt === ended.requestId)) {
@@ -379,7 +467,7 @@ export class DevinQuotaRecovery {
         }
         clearTimeout(old?.timer);
         this.#limits.delete(id);
-        this.#cleared.add(id);
+        this.#cleared.set(id, ended.authority);
         this.#publish(id, null);
       }
       this.host.limitEnded?.(id);
@@ -508,8 +596,13 @@ export class DevinQuotaRecovery {
       })
       .catch(() => null)) as Record<string, unknown> | null;
     if (this.#limits.get(id) === hold && hold.attempt === requestId && result?.accepted !== true) {
-      if (this.#paused(id) && result?.controlOutcome === "not-dispatched") {
+      if (
+        (hold.yielded === requestId || this.#paused(id)) &&
+        result?.controlOutcome === "not-dispatched"
+      ) {
         hold.attempt = undefined;
+        hold.yielded = undefined;
+        this.wake(id);
         return;
       }
       this.#manual(id, hold, hold.limit.manual ?? "restarted");

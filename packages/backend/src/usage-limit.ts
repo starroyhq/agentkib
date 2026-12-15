@@ -33,6 +33,8 @@ export type UsageLeadAuthority = {
   generation: string;
   deviceId: string;
   pauseReason: string | null;
+  /** Process-local seal for a personal queue opportunity. */
+  pauseEpoch?: object;
 };
 
 export type UsageLimitKind = "five-hour" | "weekly" | "model" | "credits" | "quota";

@@ -2,6 +2,8 @@ import {
   codexUsageRecovery,
   followerUsageRecovery,
   providerLeadUsageLimited,
+  ProviderLeadUsageReleases,
+  resumeLeadAfterMessage,
   scanProviderLeadUsage,
   syncProviderLeadUsage,
 } from "./orchestration/lead-usage-recovery";
@@ -322,8 +324,6 @@ const INTERVENTION_QUIET_MS = 60_000;
 const CODEX_OWNER_WAIT_REASON = "codex-waiting-for-owner";
 /** The default 10-minute silence threshold gives commands one hour before a note. */
 const LONG_COMMAND_FACTOR = 6;
-/** Pauses that end when the person sends the lead a message (`userSpoke`). */
-const RESUMED_BY_MESSAGE = new Set(["auto-turn-limit", "auto-turn-runaway", "usage-limit"]);
 
 function deferredCodexSend(
   lane: Lane,
@@ -362,6 +362,7 @@ export class OrchestrationService {
   #dispatches: WorkerDispatchLedger;
   #reservingReportTurn = new Set<string>();
   #readyUsageHolds = new Map<string, boolean>();
+  #providerUsageReleases = new ProviderLeadUsageReleases();
   #endedUsageHolds = new Set<string>();
   #workerRestarts = new Set<string>();
   #closed = false;
@@ -760,10 +761,15 @@ export class OrchestrationService {
     return removed;
   }
 
-  async #clearLeadState(sessionId: string) {
+  #clearUsageRecovery(sessionId: string): void {
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
+    this.#providerUsageReleases.cancel(sessionId);
+  }
+
+  async #clearLeadState(sessionId: string) {
+    this.#clearUsageRecovery(sessionId);
     this.#reportWake.schedule(sessionId);
     this.#notifications.remove(sessionId);
     await this.#endpoints.revoke(sessionId);
@@ -860,11 +866,7 @@ export class OrchestrationService {
       return structuredClone(lead);
     });
     this.#reportWake.schedule(sessionId);
-    if (reason !== "usage-limit") {
-      this.#leadUsageHolds.delete(sessionId);
-      this.#readyUsageHolds.delete(sessionId);
-      this.#endedUsageHolds.delete(sessionId);
-    }
+    if (reason !== "usage-limit") this.#clearUsageRecovery(sessionId);
     return paused;
   }
 
@@ -881,6 +883,10 @@ export class OrchestrationService {
     return syncProviderLeadUsage(this.lanes.leadUsage?.(id), id, {
       registry: this.registry,
       holds: this.#leadUsageHolds,
+      releases: this.#providerUsageReleases,
+      scan: () => Promise.resolve(this.#catchingUp).then(() => this.catchUp()),
+      cleared: () =>
+        !this.#closed && this.#enabledLead(id) && this.lanes.leadUsage?.(id) === "cleared",
       pause: () => this.pause(id, "usage-limit"),
       sort: (lead) => this.#sortUsageReports(lead),
       notify: () => this.delegationChanged(),
@@ -904,7 +910,8 @@ export class OrchestrationService {
       if (report && lead.paused)
         sealReportBatch(report, (batch) => this.#appendLiveReportDetails(lead, keys, batch));
       restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent));
-      const limited = providerLeadUsageLimited(usage, lead.reason);
+      const recovering = usage === "cleared" && lead.reason === "usage-limit";
+      const limited = recovering || providerLeadUsageLimited(usage, lead.reason);
       if (lead.reason === "usage-limit" && !limited) this.#sortUsageReports(lead);
       else if (!limited) queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
       lead.paused = limited;
@@ -915,9 +922,7 @@ export class OrchestrationService {
       lead.deviceId = deviceId;
       addLeadRecord(lead, "resume", null, null, "resumed");
     });
-    this.#leadUsageHolds.delete(sessionId);
-    this.#readyUsageHolds.delete(sessionId);
-    this.#endedUsageHolds.delete(sessionId);
+    this.#clearUsageRecovery(sessionId);
     this.usageChanged(sessionId);
     this.lanes.resumeDueUsageLimit?.(sessionId);
     this.#kickReports(sessionId, Date.now(), true, true);
@@ -934,7 +939,7 @@ export class OrchestrationService {
       this.#quotaReports.end(this.registry, owner);
       this.#kickReviews();
     }
-    if (this.usageChanged(sessionId)) return;
+    if (this.usageChanged(sessionId)) return this.#providerUsageReleases.pending(sessionId);
     if (this.registry.get(sessionId)?.reason !== "usage-limit") {
       this.#releaseUsageHold(sessionId, Date.now());
       return;
@@ -980,30 +985,15 @@ export class OrchestrationService {
 
   #resumeOnMessage(sessionId: string): void {
     if (!this.#enabledLead(sessionId)) return;
-    let resumeAfterStop = false;
     const hold = this.#leadUsageHolds.get(sessionId);
     const dsh = hold
       ? hold.resumeWhen !== "native-reset"
       : this.lanes.session(sessionId)?.agent === "deepseek-harness";
-    const waitForUsage = this.registry.update(sessionId, (lead) => {
-      clearLeadAutoTurns(lead);
-      if (
-        !lead.paused ||
-        (!RESUMED_BY_MESSAGE.has(lead.reason ?? "") &&
-          !(lead.reason === "user-paused" && lead.resumeOnMessage))
-      )
-        return false;
-      // Wait for the person's native send before using its next control revision.
-      if (lead.reason === "usage-limit") return true;
-      resumeAfterStop = lead.resumeOnMessage === true;
-      lead.paused = false;
-      lead.reason = null;
-      delete lead.resumeOnMessage;
-      addLeadRecord(lead, "resume", null, null, "user-message");
-      queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
-      return false;
-    });
-    if (resumeAfterStop) this.lanes.resumeDueUsageLimit?.(sessionId);
+    const usage = this.lanes.leadUsage?.(sessionId);
+    const { waitForUsage, resumedStop } = this.registry.update(sessionId, (lead) =>
+      resumeLeadAfterMessage(lead, usage, (entry) => this.#enabledReport(lead, entry)),
+    );
+    if (resumedStop) this.lanes.resumeDueUsageLimit?.(sessionId);
     if (waitForUsage && !this.usageChanged(sessionId)) {
       this.#leadUsageHolds.set(sessionId, {
         resumeWhen: dsh ? "native-ready" : "native-reset",
@@ -1791,12 +1781,15 @@ export class OrchestrationService {
     );
   }
 
+  #reportLeadUsage = (id: string) =>
+    this.#providerUsageReleases.blocksReports(id) ? "checking" : this.lanes.leadUsage?.(id);
+
   serialLeadReports = queuedLeadReportAuthority({
     registry: (id) => (!this.#closed && this.#enabledLead(id) ? this.registry : undefined),
     enabled: (lead, report) =>
       this.#enabledReport(lead, report) && this.#assignedReport(lead, report),
     ready: (id) => this.#readyUsageHolds.has(id),
-    usage: (id) => this.lanes.leadUsage?.(id),
+    usage: this.#reportLeadUsage,
     wake: (id) => this.#kickReports(id),
   });
 
@@ -1806,7 +1799,13 @@ export class OrchestrationService {
     allowManualUsage = false,
     usageReady = false,
   ): void {
-    if (this.#closed || this.#reportPumps.busy(leadId) || !this.#enabledLead(leadId)) return;
+    if (
+      this.#closed ||
+      this.#reportPumps.busy(leadId) ||
+      this.#providerUsageReleases.blocksReports(leadId) ||
+      !this.#enabledLead(leadId)
+    )
+      return;
     const lead = this.registry.get(leadId);
     if (!lead || lead.reason === "authorization-changed") return;
     if (!lead.reportDeliveries?.some((report) => this.#enabledReport(lead, report)))
@@ -1880,7 +1879,7 @@ export class OrchestrationService {
           leadReportUsageHold(
             this.leadLimited(leadId),
             allowManualUsage || this.#readyUsageHolds.get(leadId),
-            this.lanes.leadUsage?.(leadId),
+            this.#reportLeadUsage(leadId),
           );
         const canSend = () => {
           const current = this.registry.get(leadId);

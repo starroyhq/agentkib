@@ -102,7 +102,10 @@ export class PersonalQueueRetry {
   readonly #items = new Set<string>();
   #suspended = false;
 
-  constructor(readonly revision: number) {}
+  constructor(
+    readonly revision: number,
+    readonly current: () => boolean = () => true,
+  ) {}
 
   add(state: ClaudeHostState, itemId: string): void {
     // Editing can replace the origin request receipt while the queue item remains.

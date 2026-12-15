@@ -1606,6 +1606,41 @@ describe("complete history search source extraction", () => {
     },
   );
 
+  it.each([
+    [false, false],
+    [true, true],
+    [true, false],
+    [false, true],
+  ])("rechecks Antigravity source selection after reading (%s → %s)", async (first, last) => {
+    const f = fixture("antigravity", "11111111-2222-4333-8444-555555555555");
+    vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue(null);
+    vi.spyOn(SessionReaders.prototype, "antigravityIsAppIdeReference").mockReturnValue(false);
+    const resolve = (shared: boolean) => ({
+      summary: f.input.summary,
+      native: f.native,
+      workspace: f.project,
+      ...(shared && { providerResolved: true as const }),
+    });
+    const lookup = vi
+      .spyOn(SessionReaders.prototype, "resolve")
+      .mockResolvedValueOnce(resolve(first))
+      .mockResolvedValueOnce(resolve(last));
+    const document = vi.spyOn(SessionReaders.prototype, "document").mockResolvedValue({
+      schema_version: 1,
+      source: { agent: "antigravity", workspace_id: f.input.summary.workspace_id },
+      turns: [{ id: "a", role: "assistant", blocks: [{ type: "text", text: "search excerpt" }] }],
+      losses: [],
+      redaction_count: 0,
+    });
+    if (first === last) {
+      await expect(f.read()).resolves.toMatchObject({ records: [{ content: "search excerpt" }] });
+    } else {
+      await expect(f.read()).rejects.toThrow("history-source-unavailable");
+    }
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(document).toHaveBeenCalledExactlyOnceWith(f.input.sessionId);
+  });
+
   it("uses the host policy ledger before attempting ACP replay in search", async () => {
     const f = fixture("antigravity", "indexed-acp-id");
     f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";

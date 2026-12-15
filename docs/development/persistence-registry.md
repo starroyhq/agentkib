@@ -36,7 +36,7 @@
 | `runtime` | `dsh-bridge/sessions-v1.json`                     | `agents/dsh/dsh-bridge.ts`                                 | 严格。失败清空离线目录，插件可重新登记。                                                       |
 | `runtime` | `dsh-bridge/context-usage-v1.json`                | `agents/dsh/dsh-bridge.ts`                                 | 可重建的显示观察。                                                                             |
 | `runtime` | `dsh-bridge/broker.lock`                          | `agents/dsh/dsh-bridge.ts`                                 | 进程互斥租约。                                                                                 |
-| `runtime` | `session-search.sqlite{sqlite-sidecar}`           | `history-search.ts`、`history-search-store.ts`             | 可重建的会话搜索缓存。                                                                         |
+| `runtime` | `session-search.sqlite{sqlite-sidecar}`           | `history-search.ts`、`history-search-store.ts`             | 可重建的会话搜索缓存。来源验证 v8 在首次查询前淘汰 v6/v7 的 Antigravity 文本索引，只重扫派生索引。旧版本遇到新验证版本时按现有规则重建搜索缓存。 |
 | `runtime` | `skill-cache/**`                                  | `skills.ts`                                                | 逐技能重建的原生元数据缓存。                                                                   |
 | `runtime` | `tool-cache/agent-tools.json`                     | `agent-tools.ts`                                           | 可重建的工具清单缓存。                                                                         |
 | `runtime` | `quota/**`                                        | `quota.ts`                                                 | 可重建的额度探查和第三方费用缓存。跨版本额度保持本身另由账本处理。                             |

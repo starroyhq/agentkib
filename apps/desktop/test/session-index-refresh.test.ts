@@ -1008,6 +1008,37 @@ describe("cached directory refresh", () => {
     expect(scopedReads()).toHaveLength(3);
     expect(f.index.incompleteSources(["workspace"])).toEqual([]);
   });
+  it("backs off a thrown Antigravity listing failure until its deadline or invalidation", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const agent = "antigravity";
+    let available = false;
+    const list = vi.fn(async (source: SessionAgent): Promise<NativeListing> => {
+      if (source === agent && !available) throw new Error("fixture listing failure");
+      return { sessions: source === agent ? [native(agent, "recovered")] : [], incomplete: false };
+    });
+    const f = fixture(list);
+    const refresh = () => f.index.refresh({ workspaceId: "workspace" });
+    const attempts = () => list.mock.calls.filter(([source]) => source === agent).length;
+    f.store.sync("workspace", agent, [native(agent, "cached")], false);
+
+    expect((await refresh()).map(({ title }) => title)).toEqual(["cached"]);
+    expect(attempts()).toBe(1);
+    vi.setSystemTime(Date.now() + 4_999);
+    await refresh();
+    expect(attempts()).toBe(1);
+    vi.setSystemTime(Date.now() + 1);
+    await refresh();
+    expect(attempts()).toBe(2);
+    expect(f.index.incompleteSources(["workspace"])).toEqual([{ workspaceId: "workspace", agent }]);
+
+    available = true;
+    await refresh();
+    expect(attempts()).toBe(2);
+    f.index.invalidate();
+    expect((await refresh()).map(({ title }) => title)).toEqual(["recovered"]);
+    expect(attempts()).toBe(3);
+    expect(f.index.incompleteSources(["workspace"])).toEqual([]);
+  });
   it("checks aliases only in the due workspace and source without loading the whole catalog twice", async () => {
     const list = vi.fn(async () => ({
       sessions: [],

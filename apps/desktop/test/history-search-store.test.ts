@@ -518,6 +518,48 @@ describe("committed history content cache", () => {
       expect(recovered.query({ query: "revalidated" }, ["a"], () => {}).hits).toHaveLength(1);
     },
   );
+  it.each(["6", "7"])(
+    "withdraws unverified Antigravity search generations before opening a v%s cache",
+    (version) => {
+      const writer = fixture();
+      const agy = { ...session("shared-slot"), agent: "antigravity" };
+      const devin = { ...session("devin"), agent: "devin" };
+      const claude = session("other-agent");
+      const ids = [agy.sessionId, devin.sessionId, claude.sessionId];
+      publish(writer, agy, [record("wrong", 0, "default-library-only excerpt")]);
+      publish(writer, devin, [record("old", 0, "existing Devin excerpt")]);
+      publish(writer, claude, [record("kept", 0, "verified Claude excerpt")]);
+      const old = writer.query({ query: "default-library-only" }, ids, () => {}).hits[0]!.location;
+      writer.db
+        .prepare("UPDATE metadata SET value=? WHERE key='source_validation_version'")
+        .run(version);
+      writer.close();
+      stores.splice(stores.indexOf(writer), 1);
+
+      expect(() => new HistorySearchStore(writer.filename, false).close()).toThrow(
+        "rebuild required",
+      );
+      const migrated = new HistorySearchStore(writer.filename, true);
+      stores.push(migrated);
+      const reader = new HistorySearchStore(writer.filename, false);
+      stores.push(reader);
+      const hits = (query: string) => reader.query({ query }, ids, () => {}).hits;
+      expect(hits("default-library-only")).toEqual([]);
+      expect(reader.cachedSourceRevision(agy)).toBeUndefined();
+      expect(hits("verified Claude")).toHaveLength(1);
+      expect(hits("existing Devin")).toHaveLength(version === "7" ? 1 : 0);
+
+      migrated.markUnindexed(agy, "source-unavailable");
+      expect(() => reader.locate(old, ids)).toThrow("history-source-stale");
+      expect(hits("default-library-only")).toEqual([]);
+
+      publish(migrated, agy, [record("correct", 0, "verified shared library")], "rev-verified");
+      migrated.markUnindexed(agy, "source-unavailable");
+      expect(hits("verified shared library")).toMatchObject([
+        { stale: true, location: { sessionId: agy.sessionId, sourceRevision: "rev-verified" } },
+      ]);
+    },
+  );
   it("withdraws only the rejected owner and removes its text from the committed cache", () => {
     const db = fixture();
     publish(db, session("rejected"), [record("r", 0, "withdrawal marker")]);

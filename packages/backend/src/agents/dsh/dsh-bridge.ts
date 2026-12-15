@@ -89,6 +89,13 @@ import {
 import { privateJson, privatePath } from "./dsh-private-files";
 import type { DshManagedRuntime } from "./dsh-managed-runtime";
 import type { DshLocalTurnCheckpoint } from "./dsh-local-history";
+import {
+  type DshToolCoverage,
+  DshHistoryClocks,
+  dshHistoryRows,
+  dshToolContext,
+  dshToolEvent,
+} from "./dsh-history-projection";
 import type { DshWriterStatus } from "./dsh-writer";
 import type { DshHistoryImportBridge, DshHistoryImportContext } from "./history-import";
 import { pathIdentity } from "../../paths";
@@ -101,7 +108,6 @@ import type { UsageLimitView } from "../../usage-limit";
 import { sanitizeSessionText } from "../../session-handoff";
 import type { DocumentSource } from "../../session-document-providers";
 import type { ConversationEvent, ConversationEventPage } from "../../session-events";
-import { historyQuestionnaire } from "./dsh-history-questions";
 import { decodedSessionImage, sessionImageResult } from "../../session-images";
 import type { DocumentOptions, SessionDocument } from "../../session-model";
 import type { NativeSession } from "../../session-store";
@@ -656,8 +662,11 @@ const canonical = (value: string) => {
 };
 const within = (child: string, parent: string) =>
   child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`);
-const iso = (time: number | null) =>
-  typeof time === "number" && Number.isFinite(time) ? new Date(time).toISOString() : null;
+function iso(time: number | null) {
+  if (time === null || !Number.isSafeInteger(time) || time < 0) return null;
+  const date = new Date(time);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
 
 class BridgeHttpError extends Error {
   constructor(
@@ -669,25 +678,27 @@ class BridgeHttpError extends Error {
 }
 
 /**
- * Converts one page of DSH history records into conversation items. Tool calls pair with their
- * results by call ID; injected context and hidden reasoning never reach this point.
+ * Converts one page of DSH history records into conversation items. Injected context and
+ * hidden reasoning never reach this point.
  */
 export function dshConversationEvents(
   records: readonly DshBridgeHistoryRecord[],
+  coverage?: DshToolCoverage,
+  timestamp = (record: DshBridgeHistoryRecord) =>
+    record.kind === "tool-result" ? null : iso(record.time),
 ): ConversationEvent[] {
   const events: ConversationEvent[] = [];
-  const calls = new Map<string, { name: string; index: number }>();
   const aborted = new Map<string, { index: number; record: DshBridgeHistoryRecord }>();
   let turn: number | null = null;
   const base = (record: DshBridgeHistoryRecord) => ({
-    timestamp: iso(record.time),
+    timestamp: timestamp(record),
     tool_name: null,
     tool_status: null,
     duration_ms: null,
     attachment_count: 0,
     truncated: false,
   });
-  for (const record of records) {
+  for (const { record, result } of dshHistoryRows(records, coverage)) {
     switch (record.kind) {
       case "turn-start":
         turn = record.turn;
@@ -732,48 +743,10 @@ export function dshConversationEvents(
           truncated: record.truncated,
         });
         break;
-      case "tool-call": {
-        const questionnaire =
-          record.name === "ask_user_question"
-            ? historyQuestionnaire(record.questionnaire)
-            : undefined;
-        calls.set(record.callId, { name: record.name, index: events.length });
-        events.push({
-          ...base(record),
-          id: `dsh-tool:${record.callId}`,
-          kind: "tool-summary",
-          ...(turnIdOf(record.turn) ? { turn_id: turnIdOf(record.turn)! } : {}),
-          content: null,
-          tool_name: sanitizeSessionText(record.name, { value: 0 }),
-          tool_status: questionnaire ? "completed" : "running",
-          ...(questionnaire ? { questionnaire } : {}),
-        });
+      case "tool-call":
+      case "tool-result":
+        events.push(dshToolEvent(record, result, timestamp(record)));
         break;
-      }
-      case "tool-result": {
-        const call = calls.get(record.callId);
-        const questionnaire =
-          (!call || call.name === "ask_user_question") &&
-          (historyQuestionnaire(record.questionnaire) ||
-            (call ? events[call.index]?.questionnaire : undefined));
-        const item: ConversationEvent = {
-          ...base(record),
-          id: `dsh-tool:${record.callId}`,
-          kind: "tool-summary",
-          ...(turnIdOf(record.turn) ? { turn_id: turnIdOf(record.turn)! } : {}),
-          content:
-            !questionnaire && record.preview
-              ? sanitizeSessionText(record.preview, { value: 0 })
-              : null,
-          tool_name: call ? sanitizeSessionText(call.name, { value: 0 }) : null,
-          tool_status: record.isError && !questionnaire ? "failed" : "completed",
-          ...(questionnaire ? { questionnaire } : {}),
-          truncated: record.truncated,
-        };
-        if (call) events[call.index] = { ...item, timestamp: events[call.index]!.timestamp };
-        else events.push(item);
-        break;
-      }
       // A slash command reads as what the person typed, and DSH's answer as text DSH wrote
       // itself, the way a Claude Code local command and its output read.
       case "command":
@@ -850,6 +823,7 @@ export class DshBridge {
   readonly #subagentSalt = randomBytes(32);
   /** Pages by `<session>\n<cursor>`, oldest first. */
   #pages = new Map<string, { page: ConversationEventPage; chars: number }>();
+  #historyClocks = new DshHistoryClocks();
   #pageChars = 0;
   /** Sessions whose history was answered without a DSH; they read again once one serves them. */
   #servedOffline = new Set<string>();
@@ -1354,7 +1328,13 @@ export class DshBridge {
     const row = nativeId ? this.#catalog.get(nativeId) : undefined;
     if (!nativeId || !row) return [];
     const page = await this.options.localHistory?.(nativeId, row.cwd, undefined, limit);
-    return page ? dshConversationEvents(page.records) : [];
+    return page
+      ? dshConversationEvents(page.records, {
+          earlier: [],
+          fromStart: page.nextBefore === null,
+          throughEnd: true,
+        })
+      : [];
   }
 
   /** One page, newest first in paging order; each page is chronological. */
@@ -1373,9 +1353,10 @@ export class DshBridge {
       : this.#online().find((candidate) => candidate.services.sessionQuery);
     const size = Math.min(Math.max(limit, 1), 100);
     const key = `${nativeId}\n${cursor ?? ""}`;
-    let page: DshBridgeHistoryPage | null = null;
+    const deadline = performance.now() + HISTORY_TIMEOUT_MS;
     let failure: typeof dshHistoryTimeout | typeof dshHistoryUnavailable | undefined;
-    if (runtime) {
+    const query = async (before: number | undefined, limit: number) => {
+      if (!runtime) return null;
       const result = await this.#command(
         runtime,
         {
@@ -1383,23 +1364,21 @@ export class DshBridge {
           type: "history",
           sessionId: nativeId,
           ...(before !== undefined ? { before } : {}),
-          limit: size,
+          limit,
         },
-        HISTORY_TIMEOUT_MS,
+        Math.max(1, deadline - performance.now()),
       );
       const report = result.ok ? (result.value as DshBridgeHistoryPage | null) : null;
-      if (report?.sessionId === nativeId && Array.isArray(report.records)) {
-        page = report;
-        if (runtime === preferred)
-          for (const record of page.records)
-            if (
-              record.kind === "turn-end" &&
-              record.reason === "aborted" &&
-              !record.quitInterruption
-            )
-              this.#observeStoppedTurn(nativeId, record.turn);
-      } else failure = result.outcome === "timeout" ? dshHistoryTimeout : dshHistoryUnavailable;
-    }
+      if (report?.sessionId === nativeId && Array.isArray(report.records)) return report;
+      failure = result.outcome === "timeout" ? dshHistoryTimeout : dshHistoryUnavailable;
+      return null;
+    };
+    let page = await query(before, size);
+    const online = !!page;
+    if (page && runtime === preferred)
+      for (const record of page.records)
+        if (record.kind === "turn-end" && record.reason === "aborted" && !record.quitInterruption)
+          this.#observeStoppedTurn(nativeId, record.turn);
     if (!page) {
       this.#servedOffline.add(nativeId);
       const cached = this.#pages.get(key)?.page;
@@ -1413,8 +1392,22 @@ export class DshBridge {
         return { events: [], next_cursor: null, warnings };
       }
     }
+    const coverage = await dshToolContext(page, before === undefined, async (boundary) => {
+      if (online) {
+        if (!runtime || !this.#online().includes(runtime) || performance.now() >= deadline)
+          return null;
+        const adjacent = await query(boundary, 100);
+        return this.#online().includes(runtime) ? adjacent : null;
+      }
+      const row = this.#catalog.get(nativeId);
+      return row ? (this.options.localHistory?.(nativeId, row.cwd, boundary, 100) ?? null) : null;
+    });
     const history: ConversationEventPage = {
-      events: dshConversationEvents(page.records),
+      events: dshConversationEvents(
+        page.records,
+        coverage,
+        this.#historyClocks.forPage(page, online && runtime ? runtime.activityScope : "local"),
+      ),
       next_cursor:
         typeof page.nextBefore === "number" ? `${CURSOR_PREFIX}${page.nextBefore}` : null,
       warnings: [],

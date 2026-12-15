@@ -2392,6 +2392,23 @@ describe("DeepSeek Harness bridge", () => {
     );
   });
 
+  it("does not claim a result from a partial turn with a duplicate call beyond the overlap", async () => {
+    const f = await fixture();
+    f.dsh.append("session-a", "tool/call", { turn: 1, callId: "x", name: "First" });
+    for (let i = 0; i < 98; i++)
+      f.dsh.append("session-a", "assistant/message", { turn: 1, message: { content: "gap" } });
+    f.dsh.append("session-a", "tool/call", { turn: 1, callId: "x", name: "Second" });
+    f.dsh.append("session-a", "tool/result", {
+      turn: 1,
+      message: { toolCallId: "x", content: "result" },
+    });
+    const page = await f.bridge.events("session-a", null, 1);
+    expect(page.next_cursor).toBe("dsh-v1:100");
+    expect(page.events).toMatchObject([
+      { id: "dsh:100", content: "result", timestamp: null, tool_name: null },
+    ]);
+  });
+
   it("restores answered DSH questionnaires across separate call and result pages", async () => {
     const f = await fixture();
     const label = "优".repeat(400);
@@ -2445,17 +2462,15 @@ describe("DeepSeek Harness bridge", () => {
         },
       ],
     };
-    expect(latest.events).toMatchObject([
-      { id: "dsh-tool:questions", content: null, questionnaire },
-    ]);
+    expect(latest.events).toMatchObject([{ id: "dsh-tool:0", content: null, questionnaire }]);
     expect(latest.next_cursor).toBeTruthy();
     const older = await f.bridge.events("session-a", latest.next_cursor, 1);
     expect(older.events).toMatchObject([
-      { id: "dsh-tool:questions", content: null, questionnaire },
+      { id: latest.events[0]!.id, content: null, questionnaire },
     ]);
     const together = await f.bridge.events("session-a", null, 10);
     expect(together.events).toMatchObject([
-      { id: "dsh-tool:questions", content: null, questionnaire },
+      { id: latest.events[0]!.id, content: null, questionnaire },
     ]);
   });
 
@@ -3903,7 +3918,7 @@ describe("DeepSeek Harness plugin projections", () => {
           truncated: false,
         },
       ]),
-    ).toEqual([expect.objectContaining({ id: "dsh-tool:x", tool_status: "failed" })]);
+    ).toEqual([expect.objectContaining({ id: "dsh:1", tool_status: "failed", timestamp: null })]);
   });
 
   it("bounds goals, commands, presets and subagents", () => {

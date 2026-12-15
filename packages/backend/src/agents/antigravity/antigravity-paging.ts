@@ -1,22 +1,32 @@
 import { performance } from "node:perf_hooks";
+import { randomBytes } from "node:crypto";
+import {
+  TranscriptCacheLimitError,
+  TranscriptPathChangedError,
+} from "../../session-history-errors";
+import { sharedReplayCoversTail } from "./shared-messages";
 import { parseAntigravityReplay } from "./antigravity-replay";
 import type { AntigravitySession } from "./antigravity-sessions";
 import type { ConversationEvent, ConversationEventPage } from "../../session-events";
+type HistorySession = AntigravitySession & { messageScope?: string };
 export interface AntigravityHistory {
+  /** Only the default library supports unbound native offsets. */
+  supportsNativeOffsets?: true;
   executable(): string;
-  resolve(nativeRef: string, deadline: number, workspace?: string): Promise<AntigravitySession>;
+  resolve(nativeRef: string, deadline: number, workspace?: string): Promise<HistorySession>;
   replay(
     nativeRef: string,
     deadline: number,
     workspace: string | undefined,
     preserveCursorSource: boolean,
-  ): Promise<{ session: AntigravitySession; updates: Record<string, unknown>[] }>;
+  ): Promise<{ session: HistorySession; updates: Record<string, unknown>[] }>;
 }
 interface Snapshot {
   id: bigint;
   executable: string;
   nativeRef: string;
   workspace: string;
+  messageScope?: string;
   created: number;
   bytes: number;
   events: ConversationEvent[];
@@ -29,6 +39,9 @@ type Cursor =
 const MAX_BYTES = 256 * 1024 * 1024,
   MAX_U64 = 18446744073709551615n;
 const MAX_USIZE = process.arch === "ia32" ? 4294967295n : MAX_U64;
+// Reserve the high half for shared cursors. An evicted shared cursor must not
+// become a valid offset after returning to the default library or restarting.
+const SHARED = 1n << 63n;
 let snapshots: Snapshot[] = [],
   nextId = 1n;
 const length = (value: string | null | undefined) =>
@@ -117,24 +130,36 @@ export class AntigravityPaging {
           snapshot.executable === executable &&
           snapshot.nativeRef === nativeRef,
       );
-      if (
-        snapshot &&
-        (await this.history.resolve(nativeRef, deadline, workspace)).workspace ===
-          snapshot.workspace
-      ) {
-        const result = page(snapshot.events, snapshot.warnings, position.end, limit, snapshot.id);
-        check();
-        return result;
+      if (snapshot) {
+        const current = await this.history.resolve(nativeRef, deadline, workspace);
+        if (
+          (!this.history.supportsNativeOffsets && !current.messageScope) ||
+          current.messageScope !== snapshot.messageScope
+        )
+          throw new TranscriptPathChangedError();
+        if (current.workspace === snapshot.workspace) {
+          const result = page(snapshot.events, snapshot.warnings, position.end, limit, snapshot.id);
+          check();
+          return result;
+        }
       }
     }
+    if (
+      position.type !== "latest" &&
+      (!this.history.supportsNativeOffsets ||
+        (position.type === "snapshot" && position.id >= SHARED))
+    )
+      throw new TranscriptPathChangedError();
     const { session, updates } = await this.history.replay(
         nativeRef,
         deadline,
         workspace,
         position.type !== "latest",
       ),
-      parsed = parseAntigravityReplay(updates, deadline);
+      parsed = parseAntigravityReplay(updates, deadline, session.messageScope);
     check();
+    if (session.messageScope && !sharedReplayCoversTail(session.messageScope, parsed.events))
+      parsed.warnings.push("TRANSCRIPT_ASSOCIATION_WINDOW");
     const end = position.type === "latest" ? BigInt(parsed.events.length) : position.end;
     if (position.type === "legacy") {
       const result = page(parsed.events, parsed.warnings, end, limit, null);
@@ -154,15 +179,18 @@ export class AntigravityPaging {
         length(event.tool_name) +
         length(event.tool_status);
     if (bytes > MAX_BYTES) {
+      if (!this.history.supportsNativeOffsets && end > BigInt(limit))
+        throw new TranscriptCacheLimitError();
       const result = page(parsed.events, parsed.warnings, end, limit, null);
       check();
       return result;
     }
     const snapshot: Snapshot = {
-      id: nextId,
+      id: this.history.supportsNativeOffsets ? nextId : SHARED | randomBytes(8).readBigUInt64BE(),
       executable: this.history.executable(),
       nativeRef: session.id,
       workspace: session.workspace,
+      messageScope: session.messageScope,
       created: performance.now(),
       bytes,
       events: parsed.events,

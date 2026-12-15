@@ -8,6 +8,7 @@ import type { AntigravityBindingCatalog } from "./binding-catalog";
 import { AntigravityPaging } from "./antigravity-paging";
 import { parseAntigravityReplay } from "./antigravity-replay";
 import { antigravitySharedProcess } from "./shared-process-host";
+import { sharedMessageScope } from "./shared-messages";
 
 export function sharedAntigravityHistory(
   { store, providerEnvironment, antigravity }: SessionHistoryContext,
@@ -30,6 +31,7 @@ export function sharedAntigravityHistory(
       version: read.version,
       session: {
         id: nativeId,
+        messageScope: sharedMessageScope(binding, read.version.cliDatabaseIdentity),
         workspace: binding.verifiedCwd,
         title: indexed.title,
         created_at: indexed.created_at,
@@ -45,6 +47,10 @@ export function sharedAntigravityHistory(
       const { binding, version } = source(nativeId, workspace);
       if (
         launchRevision?.() !== revision ||
+        binding.hostId !== initial.binding.hostId ||
+        binding.workspaceId !== initial.binding.workspaceId ||
+        binding.sessionId !== initial.binding.sessionId ||
+        binding.nativeId !== initial.binding.nativeId ||
         binding.createdAt !== initial.binding.createdAt ||
         binding.slotId !== initial.binding.slotId ||
         version.cliDatabaseIdentity !== initial.version.cliDatabaseIdentity
@@ -79,8 +85,8 @@ export function sharedAntigravityHistory(
     events: paging.readEvents.bind(paging),
     async document(id: string, summary: Parameters<typeof finishDocument>[0], workspace: string) {
       const deadline = performance.now() + 15_000;
-      const { updates } = await replay(id, deadline, workspace);
-      const parsed = parseAntigravityReplay(updates, deadline);
+      const { session, updates } = await replay(id, deadline, workspace);
+      const parsed = parseAntigravityReplay(updates, deadline, session.messageScope);
       return finishDocument(
         { ...summary, title: parsed.title ?? summary.title },
         parsed.turns,

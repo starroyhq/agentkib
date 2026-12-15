@@ -1,6 +1,33 @@
 import { codexItemTool, type ToolContext } from "../../conversation-tools";
+import { resolveEventClock } from "../../sessions/event-clock";
 
 type JsonObject = Record<string, unknown>;
+
+/** One native thread per state. Reads can use a known creation observation,
+ * but cannot manufacture one from the read time or the enclosing turn. */
+export class CodexItemClocks {
+  readonly #seen = new Map<string, string>();
+  constructor(private readonly limit: number) {}
+
+  time(turnId: string, item: JsonObject | null, live = false): string | null {
+    if (item && (typeof item.id !== "string" || !item.id || typeof item.type !== "string"))
+      return null;
+    const key = JSON.stringify(item ? [turnId, item.type, item.id] : [turnId]);
+    const known = this.#seen.get(key);
+    if (known || !live) return known ?? null;
+    const now = Date.now();
+    const clock = resolveEventClock(
+      undefined,
+      { source: "observed", atMs: now, precisionMs: 1 },
+      now,
+    );
+    if (!clock) return null;
+    const stamp = new Date(clock.atMs).toISOString();
+    if (this.#seen.size >= this.limit) this.#seen.delete(this.#seen.keys().next().value!);
+    this.#seen.set(key, stamp);
+    return stamp;
+  }
+}
 
 function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -10,6 +37,7 @@ export function projectItem(
   item: JsonObject,
   turnId: string,
   context: ToolContext = {},
+  timestamp: string | null = null,
 ): JsonObject | undefined {
   const id = typeof item.id === "string" ? item.id : null;
   if (!id) throw new Error("invalid-item");
@@ -39,7 +67,7 @@ export function projectItem(
         id,
         kind: "tool-summary",
         turn_id: turnId,
-        timestamp: new Date().toISOString(),
+        timestamp,
         content: "",
         tool_name: tool.name,
         tool_status: tool.status,
@@ -50,8 +78,8 @@ export function projectItem(
       };
     }
   }
-  const truncated = Buffer.byteLength(content, "utf8") > 128 * 1024;
   const boundedContent = [...content].slice(0, 32768).join("");
+  const truncated = boundedContent.length !== content.length;
   // app-server agent messages carry the same phase as rollout messages; without it
   // a connected session groups commentary and tools differently from its history.
   const phase =
@@ -63,7 +91,7 @@ export function projectItem(
     kind,
     turn_id: turnId,
     ...(phase ? { message_phase: phase } : {}),
-    timestamp: new Date().toISOString(),
+    timestamp,
     content: boundedContent,
     tool_name: null,
     tool_status: null,

@@ -5,7 +5,7 @@ import {
 } from "../../../packages/backend/src/session-snapshot-history";
 
 const history = (text: string) => ({
-  items: [{ id: "message", content: text }],
+  items: [{ id: "message", kind: "agent-message", content: text }],
   completeItems: true,
 });
 

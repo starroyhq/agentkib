@@ -113,6 +113,7 @@
   "apps/desktop/test/mcp-agent-home.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/mcp-claude-scopes.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/mcp-continuation.test.ts": {"jobs": ["desktop"]},
+  "apps/desktop/test/native-detail-ordering.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/native-memory.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/orchestration.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/private-application-data.test.ts": {"jobs": ["desktop"]},

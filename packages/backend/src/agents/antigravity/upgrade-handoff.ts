@@ -1,7 +1,13 @@
-import { withManagedLedgerReader } from "../../managed-ledger";
+import {
+  beginManagedLedgerWrite,
+  dispatchManagedCommand,
+  openManagedLedger,
+  withManagedLedgerReader,
+} from "../../managed-ledger";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import type { AntigravityRunnerRecord } from "./session-target";
 import { recordAntigravityUpgradeHandoff } from "./recovery-ledger";
+import { AcpUndispatchedError } from "./antigravity-acp";
 import { originalAntigravityWorkIdentity } from "./upgrade-work";
 export { hasUnaccountedAntigravityWork } from "./upgrade-work";
 
@@ -25,6 +31,68 @@ export function antigravityWorkSlot(record: AntigravityRunnerRecord) {
         },
       }
     : {};
+}
+
+/** Preserve the create replay key and bind its first possible write to the real session. */
+export function dispatchAntigravityFirstPrompt(
+  host: Host,
+  request: { requestId: string; deviceId: string },
+  record: AntigravityRunnerRecord,
+) {
+  const { binding, runner } = record;
+  const { requestId, deviceId } = request;
+  if (binding?.storageScope !== "shared-slot") {
+    dispatchManagedCommand(host.dataDir, requestId);
+    return;
+  }
+  const lease = runner.sharedLease;
+  const { agySlot } = antigravityWorkSlot(record);
+  const refusal = () => new AcpUndispatchedError("control-outcome-unconfirmed");
+  if (
+    !agySlot ||
+    !lease ||
+    lease.slotId !== binding.slotId ||
+    lease.bindingHostId !== binding.hostId
+  )
+    throw refusal();
+  const database = openManagedLedger(host.dataDir, false, 0);
+  if (!database) throw refusal();
+  try {
+    beginManagedLedgerWrite(database);
+    if (!sharedSlotLeaseMatches(database, lease)) throw refusal();
+    const { changes } = database
+      .prepare(`UPDATE managed_commands
+        SET phase='dispatched', evidence=json_set(evidence,
+          '$.agyCreateSessionId',$sessionId,'$.agySlot',json($slot))
+        WHERE request_id=$requestId AND session_id=$claimId AND device_id=$deviceId
+          AND phase='prepared' AND json_extract(evidence,'$.operation')='create'
+          AND json_extract(evidence,'$.runtimeBootId')=$boot
+          AND json_extract(evidence,'$.workspaceId')=$workspaceId
+          AND EXISTS (SELECT 1 FROM managed_bindings
+            WHERE session_id=$sessionId AND provider='antigravity' AND native_id=$nativeId
+              AND storage_scope='shared-slot' AND slot_id=$slotId AND host_id=$hostId
+              AND workspace_id=$workspaceId AND created_at=$createdAt AND retired_at IS NULL)`)
+      .run({
+        sessionId: binding.sessionId,
+        slot: JSON.stringify({ ...agySlot, nativeId: binding.nativeId }),
+        requestId,
+        claimId: "antigravity-create:" + requestId,
+        deviceId,
+        boot: host.runtimeBootId,
+        workspaceId: binding.workspaceId,
+        nativeId: binding.nativeId,
+        slotId: lease.slotId,
+        hostId: binding.hostId,
+        createdAt: binding.createdAt,
+      });
+    if (changes !== 1) throw refusal();
+    database.exec("COMMIT");
+  } catch {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw refusal();
+  } finally {
+    database.close();
+  }
 }
 
 /** Called before the old provider and orchestration service are dismantled. */

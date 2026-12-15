@@ -67,6 +67,7 @@ import type {
 import {
   antigravityUpgradeFrozen,
   antigravityWorkSlot,
+  dispatchAntigravityFirstPrompt,
   freezeAntigravityUpgrade,
 } from "./upgrade-handoff";
 import {
@@ -518,7 +519,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           if (!this.#canOpenForWrite() || this.host.launchRevision?.() !== launchRevision)
             throw new AcpUndispatchedError("session-unavailable");
           if (binding) this.#targets.verifyBinding(binding.sessionId, record!);
-          dispatchManagedCommand(this.host.dataDir, request.requestId);
+          dispatchAntigravityFirstPrompt(this.host, request, record!);
           dispatched = true;
         },
         binding ? { requestId: request.requestId, accepted: firstSend } : undefined,

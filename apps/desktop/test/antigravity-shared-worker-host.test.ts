@@ -31,10 +31,12 @@ import {
   readAntigravityUpgradeHandoff,
   recordAntigravityUpgradeHandoff,
 } from "../../../packages/backend/src/agents/antigravity/recovery-ledger";
+import { hasUnaccountedAntigravityWork } from "../../../packages/backend/src/agents/antigravity/upgrade-handoff";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
+  openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
 import {
@@ -360,17 +362,9 @@ function fixture(
         },
       })),
   );
-  const web = new WebReadRequests(
-    store,
-    readers,
-    data,
-    () => 0n,
-    env,
-    publish,
-    undefined,
-    undefined,
-    policy,
-  );
+  const makeWeb = () =>
+    new WebReadRequests(store, readers, data, () => 0n, env, publish, undefined, undefined, policy);
+  let web = makeWeb();
   onTestFinished(async () => {
     try {
       await web.closeAsync();
@@ -383,9 +377,9 @@ function fixture(
       vi.restoreAllMocks();
     }
   });
-  const create = () =>
+  const create = (requestId = randomUUID()) =>
     web.sessionProviderCreate("antigravity", {
-      requestId: randomUUID(),
+      requestId,
       deviceId,
       workspaceId,
       prompt: "Synthetic first turn",
@@ -547,8 +541,17 @@ function fixture(
     done,
     live,
     reply,
-    web,
+    get web() {
+      return web;
+    },
+    async restartAfterExit() {
+      expect(closeOwner?.()).toBe(true);
+      await web.closeAsync();
+      owner = undefined;
+      web = makeWeb();
+    },
     nativeId,
+    sessionForNative: (native: string) => store.sessions.id("antigravity", native),
     binding,
     readers,
     writes,
@@ -854,6 +857,117 @@ it("lets explicit deletion settle a stale intent without reopening the shared se
   expect(f.hasTrajectory(nativeId)).toBe(true);
   expect(f.launches()).toBe(1);
 });
+
+it("protects an AGY first prompt when the create receipt cannot be saved", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const ledger = openManagedLedger(f.web.dataDir, true)!;
+  onTestFinished(() => ledger.close());
+  ledger.exec(`CREATE TRIGGER fail_create_receipt BEFORE UPDATE OF result ON managed_commands
+    WHEN NEW.request_id='${requestId}' BEGIN SELECT RAISE(ABORT,'create receipt unavailable'); END`);
+
+  await expect(f.create(requestId)).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "unknown",
+  });
+  const prompts = f.writes.filter(({ method }) => method === "session/prompt");
+  expect(prompts).toHaveLength(1);
+  const nativeId = prompts[0]!.params.sessionId;
+  const sessionId = f.sessionForNative(nativeId);
+  const binding = f.binding(sessionId);
+  const lease = f.activeLease();
+  if (binding.status !== "active" || lease?.state !== "active")
+    throw new Error("first prompt must have the original binding and lease");
+  const command = ledger
+    .prepare("SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?")
+    .get(requestId)!;
+  expect(command).toMatchObject({
+    session_id: "antigravity-create:" + requestId,
+    phase: "dispatched",
+    result: null,
+  });
+  const live = await f.live(sessionId);
+  expect(JSON.parse(String(command.evidence))).toMatchObject({
+    agyCreateSessionId: sessionId,
+    runtimeBootId: live.runtimeBootId,
+    workspaceId,
+    agySlot: {
+      nativeId,
+      hostInstanceId: lease.hostInstanceId,
+      leaseEpoch: lease.leaseEpoch,
+      bindingCreatedAt: binding.binding.createdAt,
+      bindingHostId: lease.bindingHostId,
+      slotId: lease.slotId,
+    },
+  });
+  expect(
+    hasUnaccountedAntigravityWork(
+      { dataDir: f.web.dataDir, runtimeBootId: randomUUID() },
+      { binding: binding.binding },
+    ),
+  ).toBe(true);
+  const start = f.writes.length;
+  await f.restartAfterExit();
+  const afterRestart = await f.live(sessionId);
+  expect(afterRestart.runtimeBootId).not.toBe(live.runtimeBootId);
+  expect(afterRestart).toMatchObject({ status: "outcome-unknown", sendEnabled: false });
+  await expect(f.create(requestId)).resolves.toMatchObject({ controlOutcome: "unknown" });
+  await expect(sendDuringSharedReload(f, sessionId, afterRestart)).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(f.writes.slice(start)).toEqual([]);
+});
+
+it("does not send the first prompt if its original claim cannot be bound", async () => {
+  const f = fixture();
+  const ledger = openManagedLedger(f.web.dataDir, true)!;
+  onTestFinished(() => ledger.close());
+  ledger.exec(`CREATE TRIGGER fail_create_evidence BEFORE UPDATE OF evidence ON managed_commands
+    WHEN OLD.session_id='antigravity-create:' || OLD.request_id
+    BEGIN SELECT RAISE(ABORT,'create evidence unavailable'); END`);
+  await expect(f.create()).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(1);
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(0);
+});
+
+it.each(["same workspace", "unrelated workspace", "different known target", "prepared"] as const)(
+  "scopes a legacy unfinished first prompt with %s evidence",
+  async (scenario) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("fixture must be bound");
+    const requestId = randomUUID();
+    const dataDir = f.web.dataDir;
+    claimManagedCommand(
+      dataDir,
+      requestId,
+      "antigravity-create:" + requestId,
+      "old create",
+      deviceId,
+      {
+        operation: "create",
+        runtimeBootId: randomUUID(),
+        workspaceId: scenario === "unrelated workspace" ? "another-workspace" : workspaceId,
+        executionMode: "antigravity-acp-managed",
+        ...(scenario === "different known target" && { agyCreateSessionId: "another-session" }),
+      },
+    );
+    if (scenario !== "prepared") dispatchManagedCommand(dataDir, requestId);
+    expect(
+      hasUnaccountedAntigravityWork(
+        { dataDir, runtimeBootId: (await f.live(sessionId)).runtimeBootId },
+        { binding: binding.binding },
+      ),
+    ).toBe(scenario === "same workspace");
+  },
+);
 
 it("refuses a native ID reused by session/new before sending its first prompt", async () => {
   const f = fixture();

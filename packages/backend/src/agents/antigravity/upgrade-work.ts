@@ -30,6 +30,8 @@ function priorWork(database: DatabaseSync, host: Host, binding: Binding) {
     ? `SELECT request_id,turn_id,NULL,NULL,NULL,1
        FROM orchestration_released_worker_tasks WHERE session_id=$sessionId`
     : "SELECT NULL,NULL,NULL,NULL,NULL,0 WHERE 0";
+  // Compatibility: An older dispatched create may lack both the target and the result.
+  // Its workspace is then the smallest scope we can verify.
   return database
     .prepare(`
       WITH task(requestId,turnId,leadId,laneId,leadCreatedAt,observed) AS (
@@ -40,8 +42,13 @@ function priorWork(database: DatabaseSync, host: Host, binding: Binding) {
           json_extract(result,'$.queuedSubmission.requestId') AS queuedAttempt
         FROM managed_commands
         WHERE session_id=$sessionId
-          OR (session_id='antigravity-create:' || request_id
-            AND json_extract(result,'$.sessionId')=$sessionId)
+          OR (session_id='antigravity-create:' || request_id AND (
+            json_extract(evidence,'$.agyCreateSessionId')=$sessionId
+            OR json_extract(result,'$.sessionId')=$sessionId
+            OR (json_type(evidence,'$.agyCreateSessionId') IS NOT 'text'
+              AND json_type(result,'$.sessionId') IS NOT 'text'
+              AND json_extract(evidence,'$.workspaceId')=$workspaceId)
+          ))
       ), candidates AS (
         SELECT requestId FROM command
         WHERE oldBoot IS NOT $currentBoot
@@ -99,6 +106,7 @@ export function originalAntigravityWorkIdentity(
     slot.slotId !== binding.slotId ||
     slot.bindingHostId !== binding.hostId ||
     slot.bindingCreatedAt !== binding.createdAt ||
+    (slot.nativeId !== undefined && slot.nativeId !== binding.nativeId) ||
     typeof slot.hostInstanceId !== "string" ||
     typeof slot.leaseEpoch !== "number" ||
     typeof oldBoot !== "string" ||

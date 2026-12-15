@@ -2425,6 +2425,266 @@ describe("a session row's menu on the desktop", () => {
     );
   });
 
+  it("revokes Worker trust eligibility and in-flight handshakes when a same-ID Worker moves to another workspace while keeping title-only updates valid", async () => {
+    const trustCopy = devinTerminalCopy("en-US");
+    const leadInA = {
+      ...summary("claude-code"),
+      id: "lead-ws-a-move",
+      workspace_id: "ws-a",
+      title: "Lead A",
+    };
+    const makeWorker = (workspaceId: string, title = "Devin Worker B") => ({
+      ...summary("devin"),
+      id: "worker-ws-b",
+      indexedSessionIds: ["worker-ws-b-alias"],
+      workspace_id: workspaceId,
+      title,
+      continuation: { status: "idle", executionLocation: "agentkib" as const },
+    });
+    const availableOptions = (workerId: string) => ({
+      capable: true,
+      remaining: 4,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: true },
+        toolsReady: true,
+      },
+      candidates: [{ sessionId: workerId, reason: null }],
+    });
+    const workerUntrustedOptions = (workerId: string) => ({
+      capable: true,
+      remaining: 4,
+      eligibility: {
+        executionSide: "agentkib",
+        availability: { available: true },
+        toolsReady: true,
+      },
+      candidates: [
+        {
+          sessionId: workerId,
+          reason: "devin-workspace-untrusted",
+          eligibility: {
+            executionSide: "agentkib",
+            actions: { send: false },
+            availability: { available: false, reason: "devin-workspace-untrusted" },
+          },
+        },
+      ],
+    });
+    const eligibilityCalls = () =>
+      claudeRequest.mock.calls.filter(([call]) => call.operation === "lead-assignment-options");
+
+    const mountConfirmedUntrustedWorker = async (
+      leadId: string,
+      worker: ConversationSessionSummary,
+    ) => {
+      claudeRequest.mockReset();
+      client.access.mockReset();
+      client.devinTerminal.mockReset();
+      const lead = { ...leadInA, id: leadId };
+      const initialRead = deferred<unknown>();
+      const assignRejected = deferred<unknown>();
+      const postSubmitRead = deferred<unknown>();
+      claudeRequest
+        .mockReturnValueOnce(initialRead.promise)
+        .mockReturnValueOnce(assignRejected.promise)
+        .mockReturnValueOnce(postSubmitRead.promise);
+
+      const renderDialog = (sessions: ConversationSessionSummary[]) => (
+        <AppDialogProvider>
+          <SessionWorkerAssignmentDialog session={lead} sessions={sessions} onClose={() => {}} />
+        </AppDialogProvider>
+      );
+      const view = render(renderDialog([lead, worker]));
+      await act(async () => {
+        initialRead.resolve(availableOptions(worker.id));
+        await initialRead.promise;
+      });
+      const dialog = screen.getByRole("dialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: worker.title }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Assign" }));
+      await act(async () => {
+        assignRejected.reject(new ApiError(409, "devin-workspace-untrusted"));
+        await assignRejected.promise.catch(() => undefined);
+      });
+      await act(async () => {
+        postSubmitRead.resolve(workerUntrustedOptions(worker.id));
+        await postSubmitRead.promise;
+      });
+      expect(eligibilityCalls()).toHaveLength(2);
+      expect(within(dialog).getByRole("button", { name: trustCopy.trust })).toBeEnabled();
+      return {
+        lead,
+        dialog,
+        rerender: (sessions: ConversationSessionSummary[]) => view.rerender(renderDialog(sessions)),
+        unmount: view.unmount,
+      };
+    };
+
+    // Case 1: same-ID Worker changes workspace_id before click -> immediately hides old trust button,
+    // triggers a fresh 3rd read with pure ID/alias candidateIds, and never calls access() or devinTerminal().
+    const workerInB1 = makeWorker("ws-b");
+    const case1 = await mountConfirmedUntrustedWorker("lead-ws-move-before-click", workerInB1);
+    const rereadAfterMove1 = deferred<unknown>();
+    claudeRequest.mockReturnValueOnce(rereadAfterMove1.promise);
+    case1.rerender([case1.lead, makeWorker("ws-c")]);
+    expect(eligibilityCalls()).toHaveLength(3);
+    expect(eligibilityCalls()[2]?.[0].candidateIds).toEqual(["worker-ws-b", "worker-ws-b-alias"]);
+    expect(
+      within(case1.dialog).queryByRole("button", { name: trustCopy.trust }),
+    ).not.toBeInTheDocument();
+    expect(client.access).not.toHaveBeenCalled();
+    expect(client.devinTerminal).not.toHaveBeenCalled();
+
+    // Resolving the new read as trusted keeps the trust button hidden.
+    await act(async () => {
+      rereadAfterMove1.resolve(availableOptions(workerInB1.id));
+      await rereadAfterMove1.promise;
+    });
+    expect(
+      within(case1.dialog).queryByRole("button", { name: trustCopy.trust }),
+    ).not.toBeInTheDocument();
+    expect(client.devinTerminal).not.toHaveBeenCalled();
+
+    // Moving to another workspace whose fresh read explicitly confirms untrusted re-enables trust.
+    const rereadConfirmedWsD = deferred<unknown>();
+    const accessWsD = deferred<{ status: string; bootId: string; csrfToken: string }>();
+    const trustWsDDispatched = deferred<void>();
+    const trustWsDResult = deferred<{ terminal: string }>();
+    claudeRequest.mockReturnValueOnce(rereadConfirmedWsD.promise);
+    client.access.mockReturnValueOnce(accessWsD.promise);
+    client.devinTerminal.mockImplementationOnce(() => {
+      trustWsDDispatched.resolve();
+      return trustWsDResult.promise;
+    });
+    case1.rerender([case1.lead, makeWorker("ws-d")]);
+    expect(eligibilityCalls()).toHaveLength(4);
+    expect(
+      within(case1.dialog).queryByRole("button", { name: trustCopy.trust }),
+    ).not.toBeInTheDocument();
+    await act(async () => {
+      rereadConfirmedWsD.resolve(workerUntrustedOptions(workerInB1.id));
+      await rereadConfirmedWsD.promise;
+    });
+    fireEvent.click(within(case1.dialog).getByRole("button", { name: trustCopy.trust }));
+    await act(async () => {
+      accessWsD.resolve({ status: "approved", bootId: "boot", csrfToken: "" });
+      await trustWsDDispatched.promise;
+    });
+    expect(client.devinTerminal).toHaveBeenCalledExactlyOnceWith({
+      action: "trust",
+      sessionId: workerInB1.id,
+    });
+    await act(async () => {
+      trustWsDResult.resolve({ terminal: "Ghostty" });
+      await trustWsDResult.promise;
+    });
+    case1.unmount();
+
+    // Case 2: same-ID Worker changes workspace_id while access() handshake is in flight -> revokes
+    // authorization, hides old button, triggers 3rd read, and settling access() dispatches 0 times;
+    // a late stale ws-c response after bouncing back to ws-b must not re-authorize trust.
+    const workerInB2 = makeWorker("ws-b");
+    const case2 = await mountConfirmedUntrustedWorker("lead-ws-move-in-flight", workerInB2);
+    const accessInFlight = deferred<{ status: string; bootId: string; csrfToken: string }>();
+    const rereadWsC = deferred<unknown>();
+    const rereadBackToWsB = deferred<unknown>();
+    client.access.mockReturnValueOnce(accessInFlight.promise);
+    claudeRequest
+      .mockReturnValueOnce(rereadWsC.promise)
+      .mockReturnValueOnce(rereadBackToWsB.promise);
+
+    fireEvent.click(within(case2.dialog).getByRole("button", { name: trustCopy.trust }));
+    expect(client.access).toHaveBeenCalledTimes(1);
+    case2.rerender([case2.lead, makeWorker("ws-c")]);
+    expect(eligibilityCalls()).toHaveLength(3);
+    expect(
+      within(case2.dialog).queryByRole("button", { name: trustCopy.trust }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      accessInFlight.resolve({ status: "approved", bootId: "boot", csrfToken: "" });
+      await accessInFlight.promise;
+    });
+    expect(client.devinTerminal).not.toHaveBeenCalled();
+
+    // Bounce back ws-c -> ws-b while ws-c read is still pending; late ws-c untrusted result is ignored.
+    case2.rerender([case2.lead, makeWorker("ws-b")]);
+    expect(eligibilityCalls()).toHaveLength(4);
+    await act(async () => {
+      rereadWsC.resolve(workerUntrustedOptions(workerInB2.id));
+      await rereadWsC.promise;
+    });
+    expect(
+      within(case2.dialog).queryByRole("button", { name: trustCopy.trust }),
+    ).not.toBeInTheDocument();
+    await act(async () => {
+      rereadBackToWsB.resolve(availableOptions(workerInB2.id));
+      await rereadBackToWsB.promise;
+    });
+    expect(
+      within(case2.dialog).queryByRole("button", { name: trustCopy.trust }),
+    ).not.toBeInTheDocument();
+    expect(client.devinTerminal).not.toHaveBeenCalled();
+    case2.unmount();
+
+    // Control 1: title-only update on Worker B keeps the same workspace_id -> no extra read,
+    // old button remains enabled, and handshake dispatches once to worker-ws-b.
+    const workerInB3 = makeWorker("ws-b");
+    const case3 = await mountConfirmedUntrustedWorker("lead-ws-title-only", workerInB3);
+    const accessTitleOnly = deferred<{ status: string; bootId: string; csrfToken: string }>();
+    const trustTitleDispatched = deferred<void>();
+    const trustTitleResult = deferred<{ terminal: string }>();
+    client.access.mockReturnValueOnce(accessTitleOnly.promise);
+    client.devinTerminal.mockImplementationOnce(() => {
+      trustTitleDispatched.resolve();
+      return trustTitleResult.promise;
+    });
+
+    case3.rerender([case3.lead, makeWorker("ws-b", "Renamed Devin Worker B")]);
+    expect(eligibilityCalls()).toHaveLength(2);
+    fireEvent.click(within(case3.dialog).getByRole("button", { name: trustCopy.trust }));
+    await act(async () => {
+      accessTitleOnly.resolve({ status: "approved", bootId: "boot", csrfToken: "" });
+      await trustTitleDispatched.promise;
+    });
+    expect(client.devinTerminal).toHaveBeenCalledExactlyOnceWith({
+      action: "trust",
+      sessionId: workerInB3.id,
+    });
+    await act(async () => {
+      trustTitleResult.resolve({ terminal: "iTerm2" });
+      await trustTitleResult.promise;
+    });
+    case3.unmount();
+
+    // Control 2: removing Worker B from the project group mid-handshake revokes authorization and dispatches 0 times.
+    const workerInB4 = makeWorker("ws-b");
+    const case4 = await mountConfirmedUntrustedWorker("lead-ws-removed", workerInB4);
+    const accessRemoved = deferred<{ status: string; bootId: string; csrfToken: string }>();
+    const rereadAfterRemove = deferred<unknown>();
+    client.access.mockReturnValueOnce(accessRemoved.promise);
+    claudeRequest.mockReturnValueOnce(rereadAfterRemove.promise);
+
+    fireEvent.click(within(case4.dialog).getByRole("button", { name: trustCopy.trust }));
+    expect(client.access).toHaveBeenCalledTimes(1);
+    case4.rerender([case4.lead]);
+    expect(eligibilityCalls()).toHaveLength(3);
+    expect(
+      within(case4.dialog).queryByRole("button", { name: trustCopy.trust }),
+    ).not.toBeInTheDocument();
+    await act(async () => {
+      accessRemoved.resolve({ status: "approved", bootId: "boot", csrfToken: "" });
+      await accessRemoved.promise;
+    });
+    expect(client.devinTerminal).not.toHaveBeenCalled();
+    await act(async () => {
+      rereadAfterRemove.resolve({ ...availableOptions(workerInB4.id), candidates: [] });
+      await rereadAfterRemove.promise;
+    });
+    case4.unmount();
+  });
+
   it.each([
     ["lead-claude-terminal-disconnected", "Disconnected"],
     ["delegation-paused", "Paused"],

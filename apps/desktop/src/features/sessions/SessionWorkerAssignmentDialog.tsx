@@ -330,10 +330,12 @@ function WorkerAssignmentDialog({
     };
   }, [scopeKey]);
   // A candidate's eligibility follows its live state (a terminal exits, another client takes the
-  // session). Re-read when that changes, keeping the rows, scroll position and choices in place.
+  // session, or a candidate moves to another workspace). Re-read when that changes, keeping the
+  // rows, scroll position and choices in place.
   const candidateStateKey = JSON.stringify(
     candidateRows.map(({ row }) => [
       row.id,
+      row.workspace_id ?? null,
       row.availability,
       row.archived ?? false,
       row.continuation?.status ?? null,

@@ -29,15 +29,23 @@ const DURABLE_USAGE_LIMITS: Record<UsageLimitAgent, boolean> = {
 /** Private Provider evidence for the orchestration report gate. */
 export type LeadUsageState = "unrestricted" | "checking" | "scheduled" | "manual" | "cleared";
 
-export type UsageLeadAuthority = {
-  generation: string;
-  deviceId: string;
-  pauseReason: string | null;
-  /** Process-local seal for a personal queue opportunity. */
-  pauseEpoch?: object;
-  /** Changes on reassignment or authorization loss, even if the same device later returns. */
-  ownerEpoch?: object;
-};
+export type UsageLeadAuthority =
+  | {
+      generation: string;
+      deviceId: string;
+      pauseReason: string | null;
+      /** Process-local seal for a personal queue opportunity. */
+      pauseEpoch: object;
+      ownerEpoch?: object;
+    }
+  | {
+      /** Process-local ownership change observed even after the lead was removed. */
+      ownerEpoch: object;
+      generation?: undefined;
+      deviceId?: undefined;
+      pauseReason?: undefined;
+      pauseEpoch?: undefined;
+    };
 
 export type UsageLimitKind = "five-hour" | "weekly" | "model" | "credits" | "quota";
 

@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { PERMISSION_KEYS } from "./claude-frame-policy";
 import { claudeManagedQuestionAnswer } from "./claude-managed-questions";
 import type { JsonObject } from "./claude-managed-io";
 import type { ClaudeRunnerState } from "./claude-managed-runner";
@@ -6,6 +8,77 @@ type InteractionState = Pick<
   ClaudeRunnerState,
   "revision" | "turnId" | "status" | "approvals" | "questions" | "subagentObservation"
 >;
+
+// Retain the request before the renderer's bounded context projection.
+const nativeClaudeApprovals = new WeakMap<JsonObject, JsonObject>();
+export function nativeClaudeApproval(approval: JsonObject): JsonObject | undefined {
+  return nativeClaudeApprovals.get(approval);
+}
+
+const nonEmptyText = z.string().refine((value) => value.trim().length > 0 && !value.includes("\0"));
+const count = z.number().int().nonnegative();
+const builtinInputs = {
+  Bash: z.strictObject({
+    command: nonEmptyText,
+    description: z.string().optional(),
+    timeout: count.optional(),
+    run_in_background: z.boolean().optional(),
+    dangerouslyDisableSandbox: z.literal(false).optional(),
+  }),
+  Edit: z.strictObject({
+    file_path: nonEmptyText,
+    old_string: z.string(),
+    new_string: z.string(),
+    replace_all: z.boolean().optional(),
+  }),
+  Read: z.strictObject({
+    file_path: nonEmptyText,
+    offset: count.optional(),
+    limit: count.optional(),
+    pages: z.string().optional(),
+    allow_large: z.boolean().optional(),
+  }),
+  Write: z.strictObject({ file_path: nonEmptyText, content: z.string() }),
+  NotebookEdit: z.strictObject({
+    notebook_path: nonEmptyText,
+    cell_id: nonEmptyText.optional(),
+    new_source: z.string(),
+    cell_type: z.enum(["code", "markdown"]).optional(),
+    edit_mode: z.enum(["replace", "insert", "delete"]).optional(),
+  }),
+};
+
+export function bindClaudeApproval(approval: JsonObject, request: JsonObject): void {
+  const toolName = String(request.tool_name);
+  const input = request.input as JsonObject;
+  const envelopeKnown = Object.keys(request).every(
+    (key) => PERMISSION_KEYS.has(key) || key === "mcp_server",
+  );
+  const schema = Object.hasOwn(builtinInputs, toolName)
+    ? builtinInputs[toolName as keyof typeof builtinInputs]
+    : undefined;
+  const inputKnown = !schema || schema.safeParse(input).success;
+  const rawEvidenceLimit = 256 * 1024;
+  const retainWholeRequest = Buffer.byteLength(JSON.stringify(request)) <= rawEvidenceLimit;
+  if (retainWholeRequest) nativeClaudeApprovals.set(approval, request);
+  else if (
+    envelopeKnown &&
+    inputKnown &&
+    Buffer.byteLength(JSON.stringify(input)) <= rawEvidenceLimit
+  ) {
+    // The pending interaction already owns this bounded input. Large annotations
+    // need not survive alongside it to authorize a response echoing just the input.
+    nativeClaudeApprovals.set(approval, { input });
+  }
+  if (!envelopeKnown || !inputKnown || !nativeClaudeApprovals.has(approval))
+    approval.availableDecisions = ["deny"];
+  if (schema && !inputKnown)
+    approval.input = Object.fromEntries(
+      Object.entries(schema.shape).flatMap(([key, field]: [string, z.ZodType]) =>
+        Object.hasOwn(input, key) && field.safeParse(input[key]).success ? [[key, input[key]]] : [],
+      ),
+    );
+}
 
 export function claudeApprovalResponse(
   state: InteractionState,
@@ -23,6 +96,13 @@ export function claudeApprovalResponse(
   const index = state.approvals.findIndex((item) => item.requestId === requestId);
   if (index < 0) throw new Error("unknown or already answered Claude approval");
   const approval = state.approvals[index]!;
+  const native = nativeClaudeApproval(approval);
+  if (
+    (decision === "allow" && !native) ||
+    !Array.isArray(approval.availableDecisions) ||
+    !approval.availableDecisions.includes(decision)
+  )
+    throw new Error("unsupported Claude approval decision");
   settleInteraction(state, state.approvals, index, requestId, deferCommit);
   return {
     type: "control_response",
@@ -31,7 +111,7 @@ export function claudeApprovalResponse(
       request_id: requestId,
       response:
         decision === "allow"
-          ? { behavior: "allow", updatedInput: approval.input }
+          ? { behavior: "allow", updatedInput: native!.input }
           : { behavior: "deny", message: "Denied by the user" },
     },
   };

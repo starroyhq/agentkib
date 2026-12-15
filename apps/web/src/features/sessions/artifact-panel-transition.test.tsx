@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useLayoutEffect, useState, type ComponentProps } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -12,16 +12,19 @@ import {
   SessionPanelToolbarEnd,
   SessionPlatformProvider,
 } from "@agentkib/session-ui";
+import { WebClient } from "@agentkib/web-client";
 import { webSessionPlatform } from "@/features/conversation/session-platform";
 import type { ArtifactEntry, ArtifactTicket } from "@agentkib/web-client";
 
 const originalAnimate = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "animate");
+const dockPreference = "agentkib.session-activity-dock.preferred";
 const originalMeasure = Object.getOwnPropertyDescriptor(
   HTMLElement.prototype,
   "getBoundingClientRect",
 );
 afterEach(() => {
   cleanup();
+  localStorage.removeItem(dockPreference);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   if (originalAnimate) Object.defineProperty(HTMLElement.prototype, "animate", originalAnimate);
@@ -89,6 +92,9 @@ function mockDockMotion(reduced = false) {
     frames: PropertyIndexedKeyframes;
     onfinish: (() => void) | null;
     playState: string;
+    currentTime: number;
+    settlePause: () => void;
+    complete: () => void;
     cancel: () => void;
     finish: () => void;
     effect: { setKeyframes: (frames: PropertyIndexedKeyframes) => void };
@@ -100,20 +106,41 @@ function mockDockMotion(reduced = false) {
       frames: PropertyIndexedKeyframes,
       timing: KeyframeAnimationOptions,
     ) {
+      const completion = deferred<void>();
+      let clock = 33;
+      let pendingPause = false;
       const motion = {
         element: this,
         frames,
         timing,
-        onfinish: null,
+        onfinish: null as (() => void) | null,
+        finished: completion.promise,
+        complete: () => {
+          motion.onfinish?.();
+          completion.resolve();
+        },
         playState: "running",
+        get currentTime() {
+          return clock;
+        },
+        set currentTime(time: number) {
+          clock = time;
+          pendingPause = false;
+        },
+        settlePause: () => {
+          if (pendingPause) clock += 16;
+          pendingPause = false;
+        },
         pause: () => {
           motion.playState = "paused";
+          pendingPause = true;
         },
         play: () => {
           motion.playState = "running";
         },
         cancel: vi.fn(() => {
           motion.playState = "idle";
+          completion.resolve();
         }),
         finish: vi.fn(),
         effect: {
@@ -135,6 +162,74 @@ function mockDockMotion(reduced = false) {
     },
   });
 }
+
+it.each([
+  [1114, false],
+  [1176, true],
+] as const)(
+  "reserves room for the opening 360px file panel before the first resize at %ipx",
+  (width, stays) => {
+    const slides = mockDockMotion();
+    const widths = vi
+      .spyOn(Element.prototype, "clientWidth", "get")
+      .mockImplementation(function (this: Element) {
+        return this.id === "conversation" || this.hasAttribute("data-group") ? width : 0;
+      });
+    const session = {
+      client: new WebClient(),
+      locale: "en-US",
+      selected: "parent",
+      access: {
+        status: "approved",
+        protocolVersion: 2,
+        bootId: "test",
+        csrfToken: "fixture",
+        experimentalEnabled: true,
+      },
+      current: {
+        id: "parent",
+        workspace_id: "workspace",
+        availability: "readable",
+        agent: "codex",
+        sidechain: false,
+        archived: false,
+      },
+      live: {
+        sessionId: "parent",
+        revision: 1,
+        status: "idle",
+        sendEnabled: true,
+        approvals: [],
+        activities: [{ id: "task", title: "Research", kind: "subagent", status: "running" }],
+      },
+    } satisfies ComponentProps<typeof SessionActivitiesProvider>["session"];
+    const view = (open: boolean) => (
+      <SessionPlatformProvider platform={webSessionPlatform}>
+        <SessionActivitiesProvider session={session}>
+          <ArtifactWorkspace
+            browser={
+              <ArtifactPanel open={open} labelledBy="files-heading" onClose={() => {}}>
+                <h2 id="files-heading">Files</h2>
+              </ArtifactPanel>
+            }
+          >
+            Conversation
+          </ArtifactWorkspace>
+        </SessionActivitiesProvider>
+      </SessionPlatformProvider>
+    );
+    try {
+      const { rerender } = render(view(false));
+      const list = screen.getByRole("complementary", { name: "Session activities" });
+      rerender(view(true));
+      expect(slides).toHaveLength(1);
+      expect(list.isConnected).toBe(stays);
+      expect(screen.queryByRole("dialog", { name: "Session activities" })).toBeNull();
+    } finally {
+      widths.mockRestore();
+    }
+  },
+);
 
 const Group = webSessionPlatform.components.ResizablePanelGroup;
 const expandedGripPlatform = {
@@ -262,6 +357,11 @@ function observeDockWidths() {
     act(() => listeners.forEach((notify) => notify(targetId, width)));
   return Object.assign((width: number) => resize("conversation-files", width), {
     stage: (width: number) => resize("group", width),
+    conversation: (width: number) => {
+      const target = document.getElementById("conversation")!;
+      Object.defineProperty(target, "clientWidth", { configurable: true, value: width });
+      resize("conversation", width);
+    },
   });
 }
 
@@ -553,6 +653,8 @@ function renderActivityDock({
   reduced = false,
   files = false,
   filesOpen = false,
+  remountWorkspace = false,
+  webPreview = false,
   artifact = report,
   readText = async (_signal: AbortSignal) => ({ text: "Loaded output body" }),
   readHistory = async (_path: string, _signal: AbortSignal) => new Promise(() => {}),
@@ -562,18 +664,25 @@ function renderActivityDock({
 } = {}) {
   const resize = observeDockWidths();
   const slides = mockDockMotion(reduced);
+  const onFileChange = vi.fn();
   const request = vi.fn(async (path: string, _body?: unknown, signal?: AbortSignal) => {
     if (path.startsWith("artifacts?")) return { artifacts: [artifact] };
     if (path === "files/workspaces") return { workspaces: [{ id: "workspace", name: "Project" }] };
     if (path.startsWith("files/list?")) return { directoryId: "workspace", entries: [] };
     if (path.startsWith("files/text?")) return readText(signal!);
     if (path === "artifact-tickets") return readTicket();
+    if (webPreview && path === "live-preview-tickets")
+      return { url: "https://preview.example.test/live", expiresAt: Date.now() + 600_000 };
     if (path.startsWith("subagent/events?")) return readHistory(path, signal!);
     return new Promise(() => {});
   });
   const session = {
     client: { connection: { type: "lan-http" }, request, subscribe: () => () => {} },
-    access: { status: "approved", device: { files } },
+    access: {
+      status: "approved",
+      experimentalEnabled: webPreview,
+      device: { files, accessMode: "full", advancedControl: webPreview },
+    },
     selected: "same",
     current: {
       id: "same",
@@ -605,17 +714,17 @@ function renderActivityDock({
               Button={webSessionPlatform.components.Button}
               sessionId={state.selected}
               locale={state.locale}
-              capabilities={{
-                kinds: ["subagent"],
-                canOpenSubagentHistory: true,
-                canStopIndividually: false,
-              }}
-              live={state.live}
             />
           </SessionPanelToolbarEnd>
           <ArtifactWorkspace
+            key={remountWorkspace ? state.selected : undefined}
             browser={
-              <SessionActivitySidebar key={state.selected} session={state} open={fileBrowserOpen} />
+              <SessionActivitySidebar
+                key={state.selected}
+                session={state}
+                open={fileBrowserOpen}
+                onOpenChange={onFileChange}
+              />
             }
           >
             Conversation
@@ -633,12 +742,27 @@ function renderActivityDock({
   const back = () => fireEvent.click(screen.getByRole("button", { name: "Back" }));
   return {
     slides,
+    onFileChange,
     open,
     async openOutput() {
       fireEvent.click(screen.getByRole("button", { name: "Session activities" }));
       fireEvent.click(await screen.findByRole("button", { name: artifact.name }));
     },
     openFileBrowser: () => rerender(view(session, true)),
+    closeFileBrowser: () => rerender(view(session, false)),
+    switchWithFiles(id: string) {
+      rerender(
+        view(
+          {
+            ...session,
+            selected: id,
+            current: { ...session.current!, id },
+            live: { ...session.live!, sessionId: id },
+          },
+          true,
+        ),
+      );
+    },
     settings: (shown: boolean) =>
       rerender(view({ ...session, modal: shown ? "preferences" : undefined })),
     request,
@@ -661,6 +785,199 @@ function renderActivityDock({
       ),
   };
 }
+
+it.each([780, 999])(
+  "closes a temporary float when files become a modal sheet at %ipx without saving it",
+  async (width) => {
+    localStorage.setItem(dockPreference, "false");
+    const dock = renderActivityDock({ files: true, filesOpen: true, reduced: true });
+    dock.resize.conversation(639);
+    const toggle = screen.getByRole("button", { name: "Session activities" });
+    fireEvent.click(toggle);
+    expect(screen.getByRole("dialog", { name: "Session activities" })).toBeVisible();
+
+    await act(async () => {
+      dock.slides.setWide(false);
+      dock.resize.conversation(width);
+    });
+    const sheet = document.querySelector<HTMLElement>(
+      '[data-slot="sheet-content"][aria-modal="true"]',
+    )!;
+    expect(sheet.contains(document.activeElement)).toBe(true);
+    expect(localStorage.getItem(dockPreference)).toBe("false");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    const firstEscape = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    fireEvent(document.activeElement!, firstEscape);
+    expect(dock.onFileChange).toHaveBeenCalledWith(false);
+    expect(toggle).not.toHaveFocus();
+    expect(localStorage.getItem(dockPreference)).toBe("false");
+  },
+);
+
+it.each(["HTML", "web page"] as const)(
+  "dismisses only a floating activity list on entering the %s preview",
+  async (kind) => {
+    const artifact = {
+      ...report,
+      name: "report.html",
+      mime: "text/html",
+      previewKind: "html",
+    } as const;
+    const dock = renderActivityDock({
+      reduced: true,
+      files: true,
+      webPreview: kind === "web page",
+      artifact,
+      readTicket: async () => ({
+        url: "https://preview.example.test/report",
+        expiresAt: Date.now() + 600_000,
+        revision: artifact.revision,
+        kind: "html",
+      }),
+    });
+    dock.resize.conversation(799);
+    if (kind === "HTML") await dock.openOutput();
+    else {
+      dock.openFileBrowser();
+      fireEvent.click(screen.getByRole("tab", { name: "Web preview" }));
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: "http://localhost:8080/" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Open$/ }));
+    }
+    const preview = await waitFor(() => {
+      const iframe = document.querySelector<HTMLIFrameElement>(
+        kind === "HTML"
+          ? 'iframe[title="report.html"]'
+          : 'iframe[src="https://preview.example.test/live"]',
+      );
+      expect(iframe).toBeInTheDocument();
+      return iframe!;
+    });
+    const toggle = screen.getByRole("button", { name: "Session activities" });
+    fireEvent.click(toggle);
+    const floating = screen.getByRole("dialog", { name: "Session activities" });
+    vi.useFakeTimers();
+    try {
+      const blur = async () => {
+        await act(async () => {
+          fireEvent.blur(window);
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      };
+      await blur();
+      fireEvent.click(screen.getByRole("heading", { name: "Session activities" }));
+      expect(floating).toBeVisible();
+      act(() => preview.focus());
+      expect(preview).toHaveFocus();
+      await blur();
+      expect(floating).not.toBeInTheDocument();
+      expect(preview).toHaveFocus();
+      dock.resize.conversation(860);
+      const docked = screen.getByRole("complementary", { name: "Session activities" });
+      await blur();
+      expect(docked).toBeVisible();
+      expect(preview).toHaveFocus();
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([815, 816, 817])(
+  "reopens a resized file column with %ipx using settled activity hysteresis",
+  async (net) => {
+    const available = 1204;
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+      return this.hasAttribute("data-group")
+        ? available + 1
+        : this.hasAttribute("data-separator")
+          ? 1
+          : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.id === "conversation-files") return 360;
+        return this.id === "conversation" ? available - 360 : 1;
+      },
+    );
+    vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.hasAttribute("data-separator")) return available - 360;
+        return this.id === "conversation-files" ? available - 359 : 0;
+      },
+    );
+    const dock = renderActivityDock({ files: true });
+    const toggle = screen.getByRole("button", { name: "Session activities" });
+    const settle = () => act(async () => dock.slides.at(-1)?.complete());
+    dock.resize.conversation(available);
+    dock.openFileBrowser();
+    await settle();
+    dock.resize.conversation(available - 360);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    const grip = mockDockGrip(dock.column()!, 360, available);
+    grip.down();
+    expect(grip.move(available - 360 - net)).toBeCloseTo(available - net, 1);
+    grip.up();
+    dock.resize.conversation(net);
+    expect(toggle).toHaveAttribute("aria-expanded", String(net >= 816));
+
+    dock.closeFileBrowser();
+    await settle();
+    dock.resize.conversation(available);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    dock.openFileBrowser();
+    const frames = dock.slides.at(-1)?.frames.maxWidth;
+    expect(Array.isArray(frames) ? parseFloat(String(frames.at(-1))) : NaN).toBeCloseTo(
+      available - net,
+      1,
+    );
+    expect.soft(toggle).toHaveAttribute("aria-expanded", String(net >= 816));
+    await settle();
+    dock.resize.conversation(net);
+    expect(toggle).toHaveAttribute("aria-expanded", String(net >= 816));
+    expect(localStorage.getItem(dockPreference)).toBeNull();
+  },
+);
+
+it.each(
+  [false, true].flatMap((reduced) => [815, 816, 830, 839, 840].map((room) => ({ reduced, room }))),
+)(
+  "uses the settled file width on Reader remount ($room, reduced motion $reduced)",
+  async ({ room, reduced }) => {
+    let net = 799;
+    let complete = net + 360;
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+      if (this.id === "conversation") return net;
+      return this.hasAttribute("data-group") ? complete : 0;
+    });
+    const dock = renderActivityDock({
+      reduced,
+      files: true,
+      filesOpen: true,
+      remountWorkspace: true,
+    });
+    await act(async () => dock.slides.at(-1)?.complete());
+    dock.resize.conversation(799);
+    const toggle = screen.getByRole("button", { name: "Session activities" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    complete = room + 360;
+    net = reduced ? room : complete;
+    dock.switchWithFiles("next");
+    dock.resize.conversation(net);
+    const nextToggle = screen.getByRole("button", { name: "Session activities" });
+    expect(nextToggle).toHaveAttribute("aria-expanded", String(room >= 840));
+    await act(async () => dock.slides.at(-1)?.complete());
+    dock.resize.conversation(room);
+    expect(nextToggle).toHaveAttribute("aria-expanded", String(room >= 840));
+    expect(localStorage.getItem(dockPreference)).toBeNull();
+  },
+);
 
 it.each([false, true])(
   "returns from and reopens the same record without file access (reduced motion %s)",
@@ -1166,16 +1483,17 @@ function mockDockSplitMetrics() {
   );
 }
 
-function mockDockGrip(dock: HTMLElement, width: number) {
+function mockDockGrip(dock: HTMLElement, width: number, available = 1000) {
   const handle = dock.previousElementSibling!;
-  vi.spyOn(dock, "getBoundingClientRect").mockReturnValue(new DOMRect(1001 - width, 0, width, 600));
-  const x = 1000 - width;
+  vi.spyOn(dock, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(available + 1 - width, 0, width, 600),
+  );
+  const x = available - width;
   vi.spyOn(handle, "getBoundingClientRect").mockReturnValue(new DOMRect(x, 0, 1, 600));
   const pointer = { pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: 10 };
   const move = (delta: number) => {
     fireEvent.pointerMove(handle, { ...pointer, clientX: x - delta });
-    // The resize library expresses each panel as a percentage of the 1000px pair.
-    return Number(dock.style.flexGrow) * 10;
+    return (Number(dock.style.flexGrow) * available) / 100;
   };
   return {
     dock,
@@ -1202,6 +1520,18 @@ it("continues the entrance after a press without dragging and accepts a new grab
   expect(motion.playState).toBe("running");
   down();
   expect(move(100)).toBeCloseTo(364);
+  up();
+});
+
+it("holds the exact entrance frame while the pointer is down", async () => {
+  const { motion, down, up, move } = renderEarlyGrip(363);
+  const pressedTime = motion.currentTime;
+  down();
+  await act(async () => {});
+  expect(motion.playState).toBe("paused");
+  motion.settlePause();
+  expect(motion.currentTime).toBe(pressedTime);
+  expect(move(8)).toBeCloseTo(371);
   up();
 });
 
@@ -1373,6 +1703,26 @@ function prepareRememberedDock(reduced = false) {
 
   return { ...dock, open, close, grip, layoutWidth, resize: (room: number) => (available = room) };
 }
+
+it.each([264, 295, 335])(
+  "keeps the width preference after an entrance drag returns to its origin at %ipx",
+  (px) => {
+    const dock = prepareRememberedDock();
+    dock.close();
+    dock.update(true);
+    const grip = mockDockGrip(dock.column()!, px);
+    grip.down();
+    expect(grip.handle).toHaveAttribute("data-separator", "active");
+    grip.move(150);
+    expect(dock.layoutWidth()).toBeCloseTo(px + 150, 1);
+    grip.move(0);
+    grip.up();
+    expect(dock.layoutWidth()).toBeCloseTo(Math.max(320, px), 1);
+    dock.close();
+    dock.open();
+    expect(dock.layoutWidth()).toBeCloseTo(740, 1);
+  },
+);
 
 it.each(["click", "vertical move", "close while held", "reduced motion click"] as const)(
   "does not overwrite the 740px preference with a clamped allocation after %s",

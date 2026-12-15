@@ -48,8 +48,9 @@ interface SessionExecutor {
     live: Record<string, unknown>,
     generation: bigint,
   ): string | null;
-  /** Running turns confirmed by resident state, without connecting to a native process. */
-  runningSessionIds?(): Iterable<string>;
+  /** Yield running turns for resource counts. The optional observer also
+   * visits resident work such as approvals that must block a login. */
+  runningSessionIds?(inspect?: (id: string) => void): Iterable<string>;
   workerSettingsObservation?(sessionId: string, source?: "worker"): Promise<unknown>;
   query(request: SessionQuery): Promise<unknown>;
   control(request: Record<string, unknown>): Promise<unknown>;

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
-import { managedAgentOf, sessionProviderDeclaration } from "@agentkib/web-client";
+import { managedAgentOf } from "@agentkib/web-client";
 import { createPortal } from "react-dom";
 import { PanelRight } from "lucide-react";
 import {
@@ -212,13 +212,7 @@ export function ConversationWindowTools({
         : null}
       {slots.activity &&
         createPortal(
-          <SessionActivityButton
-            sessionId={selected}
-            locale={locale}
-            capabilities={sessionProviderDeclaration(current.agent)?.activities}
-            live={session.live}
-            Button={Button}
-          />,
+          <SessionActivityButton sessionId={selected} locale={locale} Button={Button} />,
           slots.activity,
         )}
     </>

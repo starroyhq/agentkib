@@ -154,7 +154,12 @@ export class ClaudeLoginGate {
     return claudeWorkerLiveControls(host && this.view(this.enabled ? load() : null, host), runner);
   }
 
-  async launch(home: string, scope: string | undefined, executable: () => Promise<string>) {
+  async launch(
+    home: string,
+    scope: string | undefined,
+    executable: () => Promise<string>,
+    check?: () => void,
+  ) {
     if (scope !== undefined && scope !== this.scope(home))
       throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
     const { commands, environment } = this.runtime;
@@ -166,6 +171,7 @@ export class ClaudeLoginGate {
       userHome(environment),
       commands,
       environment,
+      check,
     );
     this.recheck();
     return launch;

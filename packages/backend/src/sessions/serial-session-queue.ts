@@ -51,7 +51,11 @@ import {
 import type { ManagedControlRequest } from "./control-admission";
 import { messageText } from "../session-events";
 import { resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
-import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
+import {
+  SCHEDULE_DISPATCH_REFUSED,
+  scheduleRejection,
+  scheduleRejectionReason,
+} from "../schedule-rejection";
 import { copyWorkerReportRequestProofInTransaction } from "../worker-report-ledger";
 
 export type SerialQueueTarget = {
@@ -1357,6 +1361,13 @@ export class SerialSessionQueue {
     ) {
       const busy = structuredQueueOptions[scope.agent]?.busy;
       const reason = result.reason ?? result.error;
+      // A confirmed Codex refusal follows a native write. An expired permit can
+      // carry the same reason without reaching that write.
+      const codexRefusal =
+        codex &&
+        dispatched &&
+        result.controlOutcome === "not-dispatched" &&
+        reason === SCHEDULE_DISPATCH_REFUSED;
       const rejection =
         result.accepted === true ? "unknown" : scheduleRejection(reason, result.controlOutcome);
       const held =
@@ -1373,7 +1384,8 @@ export class SerialSessionQueue {
         }
         if (
           !held &&
-          ((rejection === "unknown" && !codex) || (rejection !== "transient" && !state.paused))
+          ((rejection === "unknown" && !codex) ||
+            ((codexRefusal || rejection !== "transient") && !state.paused))
         ) {
           schedulePaused = true;
           state.paused = true;

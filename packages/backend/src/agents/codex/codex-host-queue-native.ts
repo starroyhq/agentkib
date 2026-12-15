@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
 import { readManagedQueue } from "./codex-quit-work";
 
@@ -15,6 +16,14 @@ export type CodexHostQueueOutcome =
   | { outcome: "unknown" };
 
 type CodexHostQueueRecovery = CodexHostQueueOutcome | { outcome: "retired-unconfirmed" };
+
+function explicitlyRejected(error: unknown): boolean {
+  return (
+    error instanceof CodexAppServerError &&
+    error.code !== undefined &&
+    [-32600, -32601, -32602].includes(error.code)
+  );
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -119,6 +128,7 @@ export async function dispatchCodexHostQueue(
     );
   } catch (error) {
     if (!addDispatched) throw error;
+    if (explicitlyRejected(error)) return { outcome: "not-dispatched" };
     return reconcileCodexHostQueue(session, threadId, requestId);
   }
   const item = isObject(added) && added.queuedSubmission;
@@ -154,12 +164,13 @@ export async function dispatchCodexHostQueue(
       startDispatched && error instanceof CodexAppServerError && error.code === -32600;
     if (invalidRequest && error.message === `queued submission not found: ${queuedSubmissionId}`)
       return proofOfTurn<never>(session, threadId, requestId);
-    const refused =
-      error instanceof CodexAppServerError &&
-      error.code !== undefined &&
-      [-32600, -32601, -32602].includes(error.code);
-    if (!startDispatched || refused)
-      return withdraw(session, threadId, requestId, queuedSubmissionId, "immediate", guardReason);
+    if (!startDispatched || explicitlyRejected(error)) {
+      const reason =
+        invalidRequest && error.message === "thread already has an active or pending turn"
+          ? REMOTE_ERROR_CODES.workerBusy
+          : guardReason;
+      return withdraw(session, threadId, requestId, queuedSubmissionId, "immediate", reason);
+    }
   }
   // Codex can start the turn before returning an internal error while removing its queue row.
   return withdraw(session, threadId, requestId, queuedSubmissionId, "none");

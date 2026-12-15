@@ -1,14 +1,44 @@
+import { AsyncResource } from "node:async_hooks";
+import {
+  controlRequestFingerprint,
+  currentWorkerSendRequestId,
+} from "../../control-delivery-trace";
 import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
 import type { AntigravityAdmissionResult } from "../../local-runtime-trace";
+import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
+
+export type AntigravityAdmissionCheck = NonNullable<AntigravityAdmissionResult["check"]>;
+
+export function traceAntigravityStoreCheck(
+  before: AntigravityTrajectoryVersion,
+  after: AntigravityTrajectoryVersion,
+  check: AntigravityAdmissionCheck,
+) {
+  traceAntigravityAdmission(
+    {
+      stage: "store-evidence",
+      check,
+      result:
+        before.cliDatabaseIdentity !== after.cliDatabaseIdentity
+          ? "identity-changed"
+          : before.cli !== after.cli
+            ? "version-changed"
+            : "unchanged",
+    },
+    performance.now(),
+  );
+}
 
 export function traceAntigravityAdmission(
   event: AntigravityAdmissionResult,
   started: number,
+  requestFingerprint?: string,
 ): void {
   recordLocalRuntimeTrace({
     kind: "antigravity-worker-admission",
     ...event,
     durationMs: performance.now() - started,
+    ...(requestFingerprint && { requestFingerprint }),
   });
 }
 
@@ -97,4 +127,29 @@ export async function antigravityWorkerDispatch(
   } finally {
     if (!checked) traceAntigravityAdmission({ stage: "dispatch-check", result }, started);
   }
+}
+
+/** A frame entry is recorded only on the side of the transport boundary reached by that frame. */
+function antigravityFrameStage(method: unknown) {
+  switch (method) {
+    case "session/prompt":
+      return "business-frame";
+    case "session/new":
+    case "session/load":
+    case "session/resume":
+    case "session/set_config_option":
+    case "session/close":
+      return "management-frame";
+  }
+}
+
+export function traceAntigravityFrame(method: unknown) {
+  const stage = antigravityFrameStage(method);
+  if (!stage) return;
+  const fingerprint = controlRequestFingerprint(currentWorkerSendRequestId());
+  const started = performance.now();
+  return AsyncResource.bind(
+    (result: "not-written" | "possibly-written" | "acknowledged" | "unconfirmed") =>
+      traceAntigravityAdmission({ stage, result }, started, fingerprint),
+  );
 }

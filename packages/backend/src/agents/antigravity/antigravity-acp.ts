@@ -1,3 +1,4 @@
+import { traceAntigravityFrame } from "./admission-trace";
 import type { ChildProcess } from "node:child_process";
 import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
 import { AcpReplayEnvelope } from "../acp/replay-envelope";
@@ -251,6 +252,7 @@ type PendingRequest = {
   sessionId: string | null;
   generation: number;
   expiresAt: number;
+  trace?: ReturnType<typeof traceAntigravityFrame>;
   toolProgress?: Map<string, { rank: number; output: number }>;
 };
 
@@ -936,6 +938,7 @@ export class AntigravityAcp {
       )
         this.#sessions.add(pending.sessionId);
     }
+    pending.trace?.("acknowledged");
     return {
       type: "response",
       id: responseId,
@@ -983,6 +986,7 @@ export class AntigravityAcp {
   #retire(id: AcpId, pending: PendingRequest, reason: "timeout" | "closed" | "connection") {
     this.#pending.delete(id);
     const { method, sessionId, generation } = pending;
+    pending.trace?.("unconfirmed");
     if (sessionId === null && method !== "session/new") return;
     if (sessionId !== null && method === "session/prompt") {
       this.#active.delete(sessionId);
@@ -1082,18 +1086,24 @@ export class AntigravityAcp {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
     if (request === 9223372036854775807n) throw new Error("ACP request id exhausted");
+    const trace = this.#shared ? traceAntigravityFrame(method) : undefined;
     const pending = () => ({
       method,
+      trace,
       sessionId: session,
       generation: session === null ? 0 : (this.#shared?.generation(session) ?? 0),
       expiresAt: method === "session/prompt" ? this.#promptDeadline() : this.#operationDeadline,
     });
-    await this.#write({ jsonrpc: "2.0", id: request, method, params }, () => {
-      beforeDispatch?.();
-      this.#nextId++;
-      this.#pending.set(request, pending());
-      this.#wakeRead?.();
-    });
+    await this.#write(
+      { jsonrpc: "2.0", id: request, method, params },
+      () => {
+        beforeDispatch?.();
+        this.#nextId++;
+        this.#pending.set(request, pending());
+        this.#wakeRead?.();
+      },
+      trace,
+    );
     return request;
   }
   #activePrompt(session: string) {
@@ -1167,7 +1177,11 @@ export class AntigravityAcp {
       },
     );
   }
-  async #write(value: unknown, beforeDispatch?: () => void): Promise<void> {
+  async #write(
+    value: unknown,
+    beforeDispatch?: () => void,
+    trace?: ReturnType<typeof traceAntigravityFrame>,
+  ): Promise<void> {
     this.#check();
     const bytes = Buffer.from(stringifyAcpJson(value) + "\n");
     if (bytes.length > MAX_ACP_FRAME_BYTES) {
@@ -1185,7 +1199,12 @@ export class AntigravityAcp {
       this.#poison(error);
       throw error;
     }
-    beforeDispatch?.();
+    try {
+      beforeDispatch?.();
+    } catch (error) {
+      trace?.("not-written");
+      throw error;
+    }
     try {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(
@@ -1196,6 +1215,7 @@ export class AntigravityAcp {
           },
           Math.max(0, remaining),
         );
+        trace?.("possibly-written");
         this.writer.write(bytes, (error) => {
           clearTimeout(timer);
           if (error) reject(error);

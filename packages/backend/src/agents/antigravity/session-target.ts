@@ -9,6 +9,11 @@ import {
   type ManagedBinding,
 } from "../../sessions/managed-bindings";
 import type { BackendStore } from "../../store";
+import {
+  traceAntigravityAdmission,
+  traceAntigravityStoreCheck,
+  type AntigravityAdmissionCheck,
+} from "./admission-trace";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
@@ -103,18 +108,13 @@ export class AntigravityTargets {
     private readonly checks: {
       enabled(): boolean;
       runner(id: string): AntigravityRunnerRecord | undefined;
-      checkWritable(binding?: ManagedBinding): Promise<void>;
+      checkWritable(
+        binding: ManagedBinding | undefined,
+        check: AntigravityAdmissionCheck,
+      ): Promise<void>;
       checkTrajectory(nativeId: string, binding?: ManagedBinding): AntigravityTrajectoryVersion;
     },
   ) {}
-
-  isShared(sessionId: string) {
-    try {
-      return this.#managedBinding(sessionId)?.storageScope === "shared-slot";
-    } catch {
-      return false;
-    }
-  }
 
   /** An App or IDE surface is view-only even when the external writer exits. */
   isViewOnly(sessionId: string): boolean {
@@ -167,8 +167,16 @@ export class AntigravityTargets {
     writerRefusal: (shared: boolean) => Promise<string | null>,
   ) {
     if (live.reason === "session-read-only" || this.isViewOnly(sessionId))
-      return ANTIGRAVITY_ACP_DISABLED;
-    const refusal = await writerRefusal(this.isShared(sessionId));
+      return "session-read-only";
+    if (live.status === "unsupported")
+      return typeof live.reason === "string" ? live.reason : "worker-not-controllable";
+    let binding;
+    try {
+      binding = this.#managedBinding(sessionId);
+    } catch {
+      return "session-unavailable";
+    }
+    const refusal = await writerRefusal(binding?.storageScope === "shared-slot");
     if (refusal || !this.checks.enabled()) return refusal ?? ANTIGRAVITY_ACP_DISABLED;
     if (["idle", "running", "waiting-approval"].includes(String(live.status))) return null;
     return typeof live.reason === "string" ? live.reason : "worker-not-controllable";
@@ -178,7 +186,7 @@ export class AntigravityTargets {
     sessionId: string,
     probe: (capture: (target: AntigravityTarget) => void) => Promise<string | null>,
   ) {
-    if (this.isViewOnly(sessionId)) return { reason: ANTIGRAVITY_ACP_DISABLED };
+    if (this.isViewOnly(sessionId)) return { reason: "session-read-only" };
     let target: AntigravityTarget | undefined;
     const reason = await probe((value) => (target = value));
     return reason ? { reason } : this.#assignmentCheck(target);
@@ -197,7 +205,7 @@ export class AntigravityTargets {
         return null;
       } catch (error) {
         return error instanceof AcpUndispatchedError && error.reason === "session-read-only"
-          ? ANTIGRAVITY_ACP_DISABLED
+          ? "session-read-only"
           : "session-unavailable";
       }
     };
@@ -257,8 +265,13 @@ export class AntigravityTargets {
   verifyBinding(sessionId: string, target: AntigravityTarget): void {
     const { sessions, workspaces } = this.host.store;
     const binding = this.#managedBinding(sessionId);
-    if (!sameManagedBinding(binding, target.binding))
+    if (!sameManagedBinding(binding, target.binding)) {
+      traceAntigravityAdmission(
+        { stage: "binding-evidence", result: "changed" },
+        performance.now(),
+      );
       throw new AcpUndispatchedError("session-unavailable");
+    }
     const current = sessions.get(sessionId);
     const hint = sessions.nativeRefHint(sessionId);
     if (
@@ -340,10 +353,39 @@ export class AntigravityTargets {
     if (!summary || summary.agent !== "antigravity") throw new Error("session-unavailable");
     // Check local-only rows first. An occupied App must not lead to an ACP load.
     const hint = this.host.store.sessions.nativeRefHint(sessionId);
-    if (hint?.startsWith("antigravity-local-v1-") || summary.availability === "metadata-only")
+    if (hint?.startsWith("antigravity-local-v1-") || summary.availability === "metadata-only") {
+      traceAntigravityAdmission(
+        { stage: "target-scope", result: "local-reference" },
+        performance.now(),
+      );
       throw new Error("session-read-only");
+    }
     if (summary.availability !== "readable") throw new Error("session-unavailable");
-    const binding = this.#managedBinding(sessionId);
+    const check = read ? "initial-live" : "dispatch-check";
+    const started = performance.now();
+    let binding;
+    try {
+      binding = this.#managedBinding(sessionId);
+    } catch (error) {
+      traceAntigravityAdmission({ stage: "target-scope", result: "unverified", check }, started);
+      traceAntigravityAdmission(
+        { stage: "binding-evidence", result: "unverified", check },
+        started,
+      );
+      throw error;
+    }
+    traceAntigravityAdmission(
+      {
+        stage: "target-scope",
+        result: binding?.storageScope === "shared-slot" ? "shared" : "default",
+        check,
+      },
+      started,
+    );
+    traceAntigravityAdmission(
+      { stage: "binding-evidence", result: binding ? "verified" : "missing", check },
+      started,
+    );
     const resident = this.checks.runner(sessionId);
     const bound = binding && this.#boundTarget(binding);
     const registeredWorkspace =
@@ -360,10 +402,12 @@ export class AntigravityTargets {
       within(resident.workspace, registeredWorkspace)
     )
       return read ? { ...resident, residentRead: resident, activeRead: true } : resident;
-    await this.checks.checkWritable(binding);
+    await this.checks.checkWritable(binding, check);
     const hintedVersion = hint && !bound ? this.checks.checkTrajectory(hint) : undefined;
-    if (purpose === "send" && resident && this.canReuseForSend(sessionId, resident))
+    if (purpose === "send" && resident && this.canReuseForSend(sessionId, resident)) {
+      traceAntigravityAdmission({ stage: "runner-path", result: "resident", check }, started);
       return { ...resident, residentSend: resident };
+    }
     if (
       read &&
       resident?.runner.connected &&
@@ -384,6 +428,7 @@ export class AntigravityTargets {
         binding: bound?.binding,
         residentRead: resident,
       };
+    if (!read) traceAntigravityAdmission({ stage: "runner-path", result: "cold", check }, started);
     if (bound) {
       this.verifyBinding(sessionId, bound);
       const attachmentVersion = this.checks.checkTrajectory(bound.nativeId, bound.binding);
@@ -414,6 +459,8 @@ export class AntigravityTargets {
       return target;
     }
     const attachmentVersion = this.checks.checkTrajectory(nativeId);
+    if (nativeId === hint && hintedVersion)
+      traceAntigravityStoreCheck(hintedVersion, attachmentVersion, check);
     if (
       nativeId === hint &&
       hintedVersion &&

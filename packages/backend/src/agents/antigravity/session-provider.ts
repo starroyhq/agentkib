@@ -66,6 +66,11 @@ import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
 import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
+import {
+  traceAntigravityAdmission,
+  traceAntigravityStoreCheck,
+  type AntigravityAdmissionCheck,
+} from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
 import {
   AntigravityTargets,
@@ -223,8 +228,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.#targets = new AntigravityTargets(host, {
       enabled: () => this.acpEnabled,
       runner: (id) => this.#runners.get(id),
-      checkWritable: (binding) =>
-        this.#checkWritable(false, binding?.storageScope === "shared-slot"),
+      checkWritable: (binding, check) =>
+        this.#checkWritable(false, binding?.storageScope === "shared-slot", check),
       checkTrajectory: (nativeId, binding) => this.#trajectoryVersion(nativeId, false, binding),
     });
     this.#listRecovery = new AntigravityListRecovery(
@@ -724,14 +729,16 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     }
   }
 
-  #writerRefusal(fresh: boolean, shared = false) {
+  #writerRefusal(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     const writer = this.host.sessions.antigravityWriter;
-    return shared ? writer.sharedRefusal(this.#shared.recoverableProcess) : writer.refusal(fresh);
+    return shared
+      ? writer.sharedRefusal(this.#shared.recoverableProcess, check)
+      : writer.refusal(fresh, check);
   }
 
-  async #checkWritable(fresh: boolean, shared = false) {
+  async #checkWritable(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
-    const refusal = await this.#writerRefusal(fresh, shared);
+    const refusal = await this.#writerRefusal(fresh, shared, check ?? "dispatch-check");
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (refusal) throw new Error(refusal);
   }
@@ -758,8 +765,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return {
       version,
       verify: () => {
-        if (this.#trajectoryVersion(nativeId, creating, binding).cli !== version.cli)
+        const current = this.#trajectoryVersion(nativeId, creating, binding);
+        if (current.cli !== version.cli) {
+          traceAntigravityStoreCheck(version, current, "dispatch-check");
           throw new AcpUndispatchedError("session-open-elsewhere");
+        }
       },
     };
   }
@@ -844,7 +854,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   async workerRefusal(id: string, snapshot?: Record<string, unknown>) {
     if (!this.acpEnabled) return ANTIGRAVITY_ACP_DISABLED;
     const live = snapshot ?? (await this.live(id));
-    return this.#targets.workerRefusal(id, live, (shared) => this.#writerRefusal(false, shared));
+    return this.#targets.workerRefusal(id, live, (shared) =>
+      this.#writerRefusal(false, shared, "eligibility"),
+    );
   }
 
   /** Read visible replies not yet persisted by ACP without starting a second transport. */
@@ -980,6 +992,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const shared = binding?.storageScope === "shared-slot";
     const executable = this.host.sessions.antigravityControlExecutable();
     const { version, verify } = await this.#promptAdmission(nativeId, false, binding);
+    if (attachmentVersion) traceAntigravityStoreCheck(attachmentVersion, version, "dispatch-check");
     if (
       attachmentVersion &&
       (attachmentVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
@@ -1213,6 +1226,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
       },
     );
+    traceAntigravityAdmission(
+      { stage: "command-claim", result: claimed ? "replayed" : "claimed" },
+      performance.now(),
+    );
     if (claimed) return claimed;
     let finishReport!: (accepted: boolean) => void;
     const sendAccepted = new Promise<boolean>((resolve) => {
@@ -1289,6 +1306,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           false,
           record.binding,
         );
+        traceAntigravityStoreCheck(record.idleCliVersion, version, "dispatch-check");
         if (
           record.idleCliVersion.cli !== version.cli ||
           record.idleCliVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity

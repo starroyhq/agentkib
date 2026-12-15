@@ -178,14 +178,20 @@ it("bounds automatic paging for a missing source turn and leaves manual paging a
       </>
     );
   }
-  render(
+  const view = render(
     <UserTodoProvider client={client} access={access}>
       <Harness />
     </UserTodoProvider>,
   );
   fireEvent.click(await screen.findByRole("button", { name: "View thread" }));
   expect(reads.mock.calls).toEqual([[0], [1], [2]]);
-  fireEvent.click(screen.getByRole("button", { name: dictionaries["en-US"].earlier }));
+  vi.useFakeTimers();
+  try {
+    fireEvent.wheel(view.container.querySelector(".reader-scroll")!, { deltaY: -80 });
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+  } finally {
+    vi.useRealTimers();
+  }
   expect(reads.mock.calls).toEqual([[0], [1], [2], [3]]);
   expect(screen.getByText("latest-turn")).toBeVisible();
 });

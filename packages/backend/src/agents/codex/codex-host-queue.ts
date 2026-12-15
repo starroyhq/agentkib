@@ -5,6 +5,7 @@ import { managedControlSchema } from "../../sessions/control-admission";
 import { readManagedRecord } from "../../managed-ledger";
 import { managedRecordSchema } from "./managed-session-catalog";
 import type { CodexAppServerSession } from "./codex-app-server";
+import type { ManagedCodexEventBridge } from "./managed-codex-event-bridge";
 import type { ManagedRecord } from "./managed-records";
 import { persistIdleCodexRetirement } from "./idle-retirement";
 import { managedTurnSettings } from "./managed-policy";
@@ -299,6 +300,7 @@ export class CodexHostQueue {
 
   async dispatch({
     session,
+    bridge,
     nativeId,
     id,
     record,
@@ -314,6 +316,7 @@ export class CodexHostQueue {
     idle,
   }: {
     session: CodexAppServerSession;
+    bridge: Pick<ManagedCodexEventBridge, "requestTurnStart">;
     nativeId: string;
     id: string;
     record: ManagedRecord;
@@ -329,7 +332,7 @@ export class CodexHostQueue {
     idle: () => boolean;
   }) {
     if (!hasNativeQueue) {
-      const response = await session.request(
+      const response = await bridge.requestTurnStart(
         "turn/start",
         {
           threadId: nativeId,
@@ -363,8 +366,9 @@ export class CodexHostQueue {
     const generation = this.generation(id);
     const guardedSession = {
       request: async (...args: Parameters<CodexAppServerSession["request"]>) => {
-        if (args[0] === "thread/queue/start") await flush();
-        return session.request(...args);
+        if (args[0] !== "thread/queue/start") return session.request(...args);
+        await flush();
+        return bridge.requestTurnStart(args[0], args[1], args[2], args[3]);
       },
     };
     const result = await dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {

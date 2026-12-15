@@ -792,6 +792,166 @@ describe("Codex Worker terminal evidence", () => {
     },
   );
 
+  const hostedEvidenceCases = [
+    "inverted",
+    "inverted-null",
+    "reply-conflict",
+    "terminal-conflict",
+    "valid",
+    "same-second",
+  ] as const;
+  const sharedEvidenceCases = [
+    "reassigned",
+    "late-closed-before-reply",
+    "late-closed-after-reply",
+  ] as const;
+  it.each(
+    (["direct", "fallback", "atomic"] as const).flatMap((pathway) =>
+      (pathway === "direct"
+        ? sharedEvidenceCases
+        : [...hostedEvidenceCases, ...sharedEvidenceCases]
+      ).map((evidence) => ({ pathway, evidence })),
+    ),
+  )("binds $pathway terminal evidence when $evidence", async ({ pathway, evidence }) => {
+    const f = fixture();
+    const hosted = pathway !== "direct";
+    const lateClosed = evidence.startsWith("late-closed");
+    if (pathway === "fallback") f.withoutQueue();
+    if (hosted)
+      f.setServerUserAgent(pathway === "fallback" ? "agentkib/0.147.0" : "agentkib/0.167.0");
+    if (hosted || lateClosed) {
+      expect(await f.send()).toMatchObject({ accepted: true });
+      if (hosted)
+        expect(await f.send({ operation: "queue-add", text: "Next" })).toMatchObject({
+          accepted: true,
+        });
+      f.servers.at(-1)!.complete();
+      expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+    }
+
+    const id = "clock-target";
+    const start = Math.floor(Date.now() / 1000) - 2;
+    const completedAt = evidence.startsWith("inverted")
+      ? start - 1
+      : start + Number(evidence !== "same-second");
+    const notificationStart =
+      evidence === "inverted"
+        ? undefined
+        : evidence === "inverted-null"
+          ? null
+          : evidence === "reply-conflict"
+            ? start - 2
+            : start;
+    const terminalStart = evidence === "terminal-conflict" ? start - 2 : undefined;
+    let owner = "assigned-before-write";
+    const signal = Promise.withResolvers<unknown[]>();
+    const ended = vi.fn((...args: unknown[]) => {
+      if (args[1] === id) signal.resolve(args);
+    });
+    f.web.observeLanes({ terminalOwner: () => owner, turnEnded: ended, waiting: () => {} });
+
+    const target = pathway === "atomic" ? "thread/queue/start" : "turn/start";
+    const startFrame = (turnId: string, startedAt: number | null | undefined) => ({
+      method: "turn/started",
+      params: { threadId: nativeId, turn: { id: turnId, status: "inProgress", startedAt } },
+    });
+    f.intercept((method, params, server) => {
+      if (method !== target) return;
+      const stdout = new EventEmitter();
+      const write = (...frames: unknown[]) =>
+        stdout.emit(
+          "data",
+          Buffer.from(frames.map((frame) => JSON.stringify(frame) + "\n").join("")),
+        );
+      const stdin = Object.assign(new EventEmitter(), {
+        writable: true,
+        write: (bytes: Buffer) => {
+          const { id: rpcId } = JSON.parse(bytes.toString());
+          if (evidence === "reassigned") owner = "assigned-after-write";
+          setImmediate(() => {
+            write(startFrame(id, notificationStart));
+            setImmediate(() => {
+              const reply = {
+                id: rpcId,
+                result: { turn: { id, status: "inProgress", startedAt: start } },
+              };
+              const old = startFrame("new-turn", start - 10);
+              const terminal = {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeId,
+                  turn: { id, status: "completed", startedAt: terminalStart, completedAt },
+                },
+              };
+              if (evidence === "late-closed-before-reply") write(old, reply, terminal);
+              else if (evidence === "late-closed-after-reply") write(reply, old, terminal);
+              else if (evidence === "terminal-conflict") {
+                write(reply);
+                setImmediate(() => write(terminal));
+              } else write(reply, terminal);
+            });
+          });
+          return true;
+        },
+      });
+      const child = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        exitCode: null,
+        signalCode: null,
+      });
+      const session: CodexAppServerSession = Reflect.construct(CodexAppServerSession, [child]);
+      session.on("notification", (frame) => server.emit("notification", frame));
+      return session.request(method, params);
+    });
+
+    if (hosted) {
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const [row] = await provider.ownerWaitScheduleList();
+      expect(row).toMatchObject({ hostQueue: true, next: { kind: "queue" } });
+      const { itemId, requestId, deviceId } = row!.next!;
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId,
+        requestId,
+        deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
+      expect(
+        await provider.ownerWaitSchedule({
+          ...request,
+          operation: "schedule-dispatch",
+          permitId: permit.permitId,
+        }),
+      ).toMatchObject({ accepted: true });
+    } else {
+      expect(await f.send()).toMatchObject({ accepted: true });
+    }
+
+    const args = await signal.promise;
+    expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+    expect(ended).toHaveBeenCalledTimes(1);
+    expect(args[8]).toEqual(
+      lateClosed || evidence === "valid" || evidence === "same-second"
+        ? {
+            turnId: id,
+            outcome: "completed",
+            source: "native",
+            precisionMs: 1000,
+            atMs: completedAt * 1000,
+          }
+        : undefined,
+    );
+  });
+
   it("keeps the native end separate from dispatch time when a verified terminal arrives late", async () => {
     const f = fixture(true);
     const signal = Promise.withResolvers<unknown[]>();

@@ -768,6 +768,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     guard();
     return this.#hostQueue.dispatch({
       session,
+      bridge: runner.bridge,
       nativeId,
       id,
       record: selected,
@@ -4920,6 +4921,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                 )
               : method === "turn/start"
                 ? await runner.bridge.requestTurnStart(
+                    "turn/start",
                     params,
                     beforeDispatch,
                     workerRestart ? 4_000 : undefined,

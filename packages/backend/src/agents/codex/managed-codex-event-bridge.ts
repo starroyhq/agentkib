@@ -22,6 +22,7 @@ type TurnSource = {
   threadId: string;
   owner: Owner;
   startedAt: unknown;
+  reply?: StartReply;
   outcome?: string;
   clock?: TerminalClock;
   conflict?: boolean;
@@ -29,10 +30,10 @@ type TurnSource = {
 type StartReply = {
   threadId: string | null;
   owner: Owner;
-  priorSource: TurnSource | undefined;
+  priorTurnId: string | undefined;
   received: Promise<void>;
   pending: boolean;
-  turn?: JsonObject;
+  turn?: { id: string; startedAt: unknown };
 };
 
 function isObject(value: unknown): value is JsonObject {
@@ -135,7 +136,12 @@ export class ManagedCodexEventBridge {
     }
   }
 
-  async requestTurnStart(params: unknown, beforeDispatch: () => void, timeoutMs?: number) {
+  async requestTurnStart(
+    method: "turn/start" | "thread/queue/start",
+    params: unknown,
+    beforeDispatch: (() => void) | undefined,
+    timeoutMs?: number,
+  ) {
     let finishReply!: () => void;
     const received = new Promise<void>((resolve) => {
       finishReply = resolve;
@@ -143,22 +149,23 @@ export class ManagedCodexEventBridge {
     let reply: StartReply | undefined;
     try {
       const result = await this.session.request(
-        "turn/start",
+        method,
         params,
         () => {
-          beforeDispatch();
+          beforeDispatch?.();
           reply = this.#startReply = {
             threadId: this.state.nativeId,
             owner: this.terminalOwner(),
-            priorSource: this.#source,
+            priorTurnId: this.#source?.id,
             received,
             pending: true,
           };
         },
         timeoutMs,
       );
-      if (reply && isObject(result) && isObject(result.turn) && result.turn.status === "inProgress")
-        reply.turn = result.turn;
+      const turn = isObject(result) ? result.turn : undefined;
+      if (reply && isObject(turn) && turn.status === "inProgress" && typeof turn.id === "string")
+        reply.turn = { id: turn.id, startedAt: turn.startedAt };
       return result;
     } finally {
       if (reply) reply.pending = false;
@@ -171,7 +178,7 @@ export class ManagedCodexEventBridge {
     revision = this.state.revision,
   ) {
     const { id, status, startedAt } = turn;
-    if (typeof id !== "string" || status !== "inProgress") return;
+    if (typeof id !== "string" || status !== "inProgress" || this.state.hasClosedTurn(id)) return;
     const threadId = this.state.nativeId;
     if (this.state.turnId === id) {
       const source = this.#source;
@@ -195,12 +202,17 @@ export class ManagedCodexEventBridge {
   }
 
   #start(threadId: string, id: string, startedAt: unknown) {
+    if (this.state.hasClosedTurn(id)) return;
     const source = this.#source;
     if (source && source.id === id && source.threadId === threadId) {
       if (source.owner === this.terminalOwner()) this.#recordStart(source, startedAt);
       return;
     }
-    this.#source = { id, threadId, startedAt, owner: this.terminalOwner() };
+    const next: TurnSource = { id, threadId, startedAt, owner: this.terminalOwner() };
+    // A command can be in flight while the Worker is reassigned. Keep the
+    // request associated and compare its original owner after its turn is known.
+    next.reply = this.#matchingStartReply(next);
+    this.#source = next;
   }
 
   #recordStart(source: TurnSource, startedAt: unknown) {
@@ -256,7 +268,7 @@ export class ManagedCodexEventBridge {
         source.conflict = true;
     }
     if (!source.clock || clock.source === "native") source.clock = clock;
-    const reply = this.#matchingStartReply(source);
+    const reply = source.reply;
     if (reply) this.#recordStart(source, turn.startedAt);
     return {
       reply,
@@ -286,8 +298,7 @@ export class ManagedCodexEventBridge {
     const reply = this.#startReply;
     if (
       reply?.threadId === source.threadId &&
-      reply.owner === source.owner &&
-      reply.priorSource !== source &&
+      reply.priorTurnId !== source.id &&
       (reply.pending || reply.turn?.id === source.id)
     )
       return reply;
@@ -323,7 +334,7 @@ export class ManagedCodexEventBridge {
         const reply = terminal?.reply;
         if (terminal && reply) {
           if (reply.pending) await reply.received;
-          if (reply.turn?.id === terminal.source.id)
+          if (reply.turn?.id === terminal.source.id && reply.owner === terminal.source.owner)
             this.#recordStart(terminal.source, reply.turn.startedAt);
           else terminal.source.conflict = true;
         }

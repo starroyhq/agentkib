@@ -185,6 +185,10 @@ export class ManagedCodexState {
         };
   }
 
+  hasClosedTurn(turnId: string): boolean {
+    return this.#closedTurns.has(turnId);
+  }
+
   hasResolvedRequest(turnId: string, requestId: unknown): boolean {
     return this.#resolved.has(`${turnId}:${requestKey(requestId)}`);
   }
@@ -306,8 +310,7 @@ export class ManagedCodexState {
       }
       case "turn/started": {
         const turn = isObject(params.turn) ? params.turn : {};
-        if (typeof turn.id === "string" && this.#closedTurns.has(turn.id))
-          return { changed: false };
+        if (typeof turn.id === "string" && this.hasClosedTurn(turn.id)) return { changed: false };
         if (turn.id !== this.#turn) {
           this.#workspaceResumeRestriction = false;
           this.#planProgress = null;

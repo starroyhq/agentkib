@@ -3,6 +3,10 @@ import {
   dispatchManagedCommand,
   openManagedLedger,
   withManagedLedgerReader,
+  notifyManagedCommandResolution,
+  prepareManagedCommandInTransaction,
+  replayManagedCommandInTransaction,
+  resolvePreparedManagedCommand,
 } from "../../managed-ledger";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import type { AntigravityRunnerRecord } from "./session-target";
@@ -28,6 +32,7 @@ export function antigravityWorkSlot(record: AntigravityRunnerRecord) {
           bindingCreatedAt: record.binding.createdAt,
           bindingHostId: lease.bindingHostId,
           slotId: lease.slotId,
+          nativeId: record.binding.nativeId,
         },
       }
     : {};
@@ -96,6 +101,40 @@ export function dispatchAntigravityFirstPrompt(
   } finally {
     database.close();
   }
+}
+
+/** A refusal before claim must be durable before reporting a definite zero-write result. */
+export function recordAntigravityPreflightRefusal(
+  host: Host,
+  request: {
+    requestId: string;
+    sessionId: string;
+    deviceId?: string;
+    operation: string;
+    workspaceId: string | null;
+  },
+  fingerprint: string,
+  result: Record<string, unknown>,
+) {
+  const { requestId, sessionId, deviceId, operation, workspaceId } = request;
+  const db = openManagedLedger(host.dataDir, true)!;
+  try {
+    beginManagedLedgerWrite(db);
+    const prior = replayManagedCommandInTransaction(db, requestId, fingerprint);
+    if (prior) return prior;
+    prepareManagedCommandInTransaction(db, requestId, sessionId, fingerprint, deviceId ?? null, {
+      operation,
+      workspaceId,
+      runtimeBootId: host.runtimeBootId,
+      executionMode: "antigravity-acp-managed",
+    });
+    resolvePreparedManagedCommand(db, sessionId, { requestId, result });
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+  notifyManagedCommandResolution(host.dataDir, requestId);
+  return result;
 }
 
 /** Called before the old provider and orchestration service are dismantled. */

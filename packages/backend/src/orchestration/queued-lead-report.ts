@@ -67,7 +67,7 @@ export function queuedLeadReportAuthority(options: {
     check(database, { sessionId, generation, deviceId, routing, text }) {
       const registry = options.registry(sessionId);
       if (!registry) return "return";
-      const lead = registry.readReportLead(database, sessionId);
+      const lead = registry.readLead(database, sessionId);
       if (!lead || lead.createdAt !== generation || lead.reason === "authorization-changed")
         return "drop";
       return lead.deviceId === deviceId &&

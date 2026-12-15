@@ -8,6 +8,7 @@ import type { WorkerRestartLease } from "../orchestration-worker-restart-recover
 import type { WorkerEvidenceEvent } from "./worker-role-delivery";
 import type { LeadReportTransferAdapter } from "./lead-report-transfer-types";
 import type { QueuedReportTiming } from "./lead-report-wait";
+import type { ManagedDispatchCheck } from "../managed-ledger";
 import type { LeadCallerWait } from "./caller-wait";
 import type {
   DeferredCodexSendOwner,
@@ -57,7 +58,7 @@ export type LaneHost = {
     value: Record<string, unknown>,
     intent?: "desktop-owner-handoff" | "codex-worker-turn",
     interaction?: Record<string, unknown>,
-    beforeDispatch?: () => void,
+    beforeDispatch?: ManagedDispatchCheck,
   ): Promise<unknown>;
   restart?(request: WorkerRestartRequest, beforeDispatch: () => void): Promise<WorkerRestartResult>;
   reconcileWorkerRestart?(lease: WorkerRestartLease): Promise<boolean>;

@@ -376,7 +376,15 @@ export class LeadRegistry {
           if (task.attempt) settled.push(task.attempt);
         }
         if (lane.sessionId !== deletedSessionId)
-          trimmed += retainReleasedWorkerTasks(database, sessionId, lane.id, lane.sessionId);
+          trimmed += retainReleasedWorkerTasks(
+            database,
+            sessionId,
+            lane.id,
+            lane.sessionId,
+            stored
+              ? { workspaceId: lane.workspaceId, leadCreatedAt: stored.lead.createdAt }
+              : undefined,
+          );
         return tasks;
       };
       if (stored) importReportKeys(database, stored.lead);
@@ -504,8 +512,8 @@ export class LeadRegistry {
     return this.#transaction(sessionId, (lead) => ({ lead, value: lead && structuredClone(lead) }));
   }
 
-  /** Read the lead at the serial queue's existing write boundary without opening another writer. */
-  readReportLead(database: DatabaseSync, sessionId: string): Lead | null {
+  /** Read current authority from the existing transaction without starting a nested writer. */
+  readLead(database: DatabaseSync, sessionId: string): Lead | null {
     const row = database
       .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
       .get(sessionId);

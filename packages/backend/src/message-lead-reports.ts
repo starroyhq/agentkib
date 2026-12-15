@@ -16,7 +16,7 @@ import {
 import type { LeadReportCanSend, LeadReportOptions, QueuedReportRouting } from "./report-delivery";
 import { randomUUID } from "node:crypto";
 import { readControlReceipt } from "./control-receipt";
-import { withManagedLedgerReader } from "./managed-ledger";
+import { withManagedLedgerReader, type ManagedDispatchCheck } from "./managed-ledger";
 import {
   appendWorkerReportMessage,
   bindWorkerReportMessage,
@@ -28,7 +28,13 @@ export type LeadReportDispatch = {
   /** A report may only extend the pending tail whose text it read. */
   expectedQueuedText?: string;
   /** Recheck permission at the final synchronous write boundary and throw to prevent the write. */
-  beforeDispatch(): void;
+  beforeDispatch: ManagedDispatchCheck;
+};
+
+export type ManagedControlOptions = {
+  delegated?: boolean;
+  beforeWorkerDispatch?: ManagedDispatchCheck;
+  report?: LeadReportDispatch;
 };
 
 type LeadMessageQueue = {
@@ -336,9 +342,9 @@ export class MessageLeadReports {
       const result = await this.controls.control(request, {
         queueRouting: canSend.queueRouting,
         ...(expectedQueuedText !== undefined && { expectedQueuedText }),
-        beforeDispatch() {
+        beforeDispatch(database) {
           try {
-            if (canSend()) return;
+            if (canSend(database)) return;
           } catch (error) {
             refusal = { error };
             throw error;

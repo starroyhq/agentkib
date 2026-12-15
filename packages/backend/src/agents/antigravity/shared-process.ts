@@ -672,10 +672,10 @@ export class AntigravitySharedProcess {
             (requestId && firstPrompt?.requestId === requestId ? firstPrompt : undefined);
           return connection.client.prompt(id, input, verify, reservation, guard);
         }),
-      cancel: (verify?: () => void) =>
+      cancel: (verify?: () => void, guard?: AcpWriteGuard) =>
         this.#operation(connection, async () => {
           checked();
-          return connection.client.cancel(id, verify);
+          return connection.client.cancel(id, verify, guard);
         }),
       setConfigOption: (key: string, value: string, verify?: () => void, guard?: AcpWriteGuard) =>
         this.#operation(connection, async () => {
@@ -685,10 +685,15 @@ export class AntigravitySharedProcess {
             connection.client.setConfigOption(id, key, value, verify, guard),
           );
         }),
-      respondPermission: (request: AcpId, option: string | null, verify?: () => void) =>
+      respondPermission: (
+        request: AcpId,
+        option: string | null,
+        verify?: () => void,
+        guard?: AcpWriteGuard,
+      ) =>
         this.#operation(connection, async () => {
           checked();
-          return connection.client.respondPermission(request, option, verify, id);
+          return connection.client.respondPermission(request, option, verify, id, guard);
         }),
       close: (verify?: () => void, confirmLate?: () => void, guard?: AcpWriteGuard) =>
         change(async () => {

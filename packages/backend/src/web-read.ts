@@ -47,10 +47,14 @@ import {
   type CheckoutWorkspace,
 } from "./git-checkouts";
 import { hasOtherManagedNativeOwner, readManagedRecord } from "./managed-ledger";
-import type { LeadReportDispatch } from "./message-lead-reports";
+import type { ManagedControlOptions } from "./message-lead-reports";
 import type { LeadToolRegistration } from "./orchestration-endpoint";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
-import { SerialSessionQueue, isSerialQueueControl } from "./sessions/serial-session-queue";
+import {
+  SerialSessionQueue,
+  isSerialQueueControl,
+  type SerialDispatchAuthority,
+} from "./sessions/serial-session-queue";
 import type { SessionIndex } from "./session-index";
 import { managedDeleteWithReceipt } from "./sessions/control-receipts";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
@@ -669,7 +673,7 @@ export class WebReadRequests {
     beforeDispatch: () => void,
     restrictNativePolicy: boolean,
     item: ClaudeHostWork,
-    authorize?: () => void,
+    authorize?: SerialDispatchAuthority,
   ) {
     return this.#runOperation(() => {
       const target =
@@ -677,9 +681,8 @@ export class WebReadRequests {
       if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
       if (target.agent === this.dshProvider.agent && this.#dshQueue)
         return this.#dshQueue.dispatch(value, beforeDispatch, item);
-      return target.agent === "antigravity"
-        ? this.#antigravity.control(value, beforeDispatch, restrictNativePolicy, authorize)
-        : this.#devin.control(value, beforeDispatch);
+      if (target.agent !== "antigravity") return this.#devin.control(value, beforeDispatch);
+      return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy, authorize);
     });
   }
   dshQueueRequest(value: Record<string, unknown> & { sessionId: string }, delegated: boolean) {
@@ -833,11 +836,7 @@ export class WebReadRequests {
   managedControl(
     value: unknown,
     restrictNativePolicy = false,
-    {
-      delegated = false,
-      beforeWorkerDispatch,
-      report,
-    }: { delegated?: boolean; beforeWorkerDispatch?: () => void; report?: LeadReportDispatch } = {},
+    { delegated = false, beforeWorkerDispatch, report }: ManagedControlOptions = {},
   ) {
     return this.#runOperation(() => {
       if (report && (delegated || beforeWorkerDispatch))

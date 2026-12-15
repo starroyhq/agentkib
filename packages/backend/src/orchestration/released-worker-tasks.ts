@@ -20,6 +20,7 @@ export function retainReleasedWorkerTasks(
   leadId: string,
   laneId: string,
   sessionId: string,
+  assignment?: { workspaceId: string; leadCreatedAt: string },
 ) {
   db.exec(`CREATE TABLE IF NOT EXISTS orchestration_released_worker_tasks (
     session_id TEXT NOT NULL,
@@ -58,6 +59,29 @@ export function retainReleasedWorkerTasks(
         )
       ))
     )`).run(sessionId, Date.now(), sessionId, leadId, laneId, TASK_TERMINAL_PREFIX);
+  if (assignment) {
+    // Reported tasks and the bounded released-task cache have a different lifetime
+    // from upgrade evidence. Keep the original assignment and turn on its receipt.
+    db.prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.releasedWorkerAssignment',
+      json_object('leadId', $lead, 'leadCreatedAt', $created,
+        'laneId', $lane, 'turnId', (
+          SELECT task.turn_id FROM orchestration_worker_tasks task
+          WHERE lead_id=$lead AND lane_id=$lane AND request_id=managed_commands.request_id
+        )))
+      WHERE session_id=$session AND phase IN ('dispatched','resolved') AND json_valid(evidence)
+        AND EXISTS (SELECT 1 FROM orchestration_worker_tasks task
+          WHERE lead_id=$lead AND lane_id=$lane AND request_id=managed_commands.request_id)
+        AND json_extract(evidence,'$.workspaceId')=$workspace
+        AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed'
+        AND json_extract(evidence,'$.operation') IN ('send','queue-add')
+        AND json_type(evidence,'$.releasedWorkerAssignment') IS NULL`).run({
+      lead: leadId,
+      created: assignment.leadCreatedAt,
+      lane: laneId,
+      session: sessionId,
+      workspace: assignment.workspaceId,
+    });
+  }
   const trimmed = db
     .prepare(`DELETE FROM orchestration_released_worker_tasks
     WHERE session_id=? AND request_id IN (

@@ -1,4 +1,5 @@
 import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
+import type { DatabaseSync } from "node:sqlite";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
 import { codexWorkerSendOwner, type LaneHost } from "./orchestration/lane-host";
@@ -55,10 +56,11 @@ import {
   readWorkerRole,
   workerEligibility,
 } from "./project-agent-eligibility";
-import { reviewLeadPause, type WorkerReview } from "./worker-review/model";
+import type { WorkerReview } from "./worker-review/model";
 import { WorkerReviewRuntime } from "./worker-review/runtime";
 import {
   ActiveAssignmentAdmissions,
+  currentWorkerAssignment,
   assignmentWorkspaceAccess,
   verifyAssignmentProject,
   projectAssignmentOptions,
@@ -1883,8 +1885,8 @@ export class OrchestrationService {
             this.leadLimited(leadId),
             allowManualUsage || this.#readyUsageHolds.get(leadId),
           );
-        const canSend = () => {
-          const current = this.registry.get(leadId);
+        const canSend = (db?: DatabaseSync) => {
+          const current = db ? this.registry.readLead(db, leadId) : this.registry.get(leadId);
           if (
             this.#closed ||
             !this.#enabledLead(leadId) ||
@@ -2262,21 +2264,18 @@ export class OrchestrationService {
     if (indexed && indexed.workspaceId !== lane.workspaceId) throw new Error(reason);
   }
 
-  /** A user may remove a worker while its native state is being read. */
-  #currentAssignment(lead: Lead, lane: Lane, delegated: boolean, review = false): Lead {
-    const current = this.registry.get(lead.sessionId);
-    if (!current?.lanes.some((worker) => worker.id === lane.id))
-      throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
-    if (!this.#enabledLead(lead.sessionId) || !this.#enabledProvider(lane.agent))
-      throw new Error("worker-agent-unsupported");
-    this.#checkAssignedWorkspace(lane);
-    if (
-      delegated &&
-      ((current.paused && (!review || reviewLeadPause(current) !== undefined)) ||
-        current.deviceId !== lead.deviceId)
-    )
-      throw new Error(REMOTE_ERROR_CODES.delegationPaused);
-    return current;
+  #currentAssignment(
+    lead: Lead,
+    lane: Lane,
+    delegated: boolean,
+    review = false,
+    db?: DatabaseSync,
+  ) {
+    return currentWorkerAssignment(this.registry, lead, lane, delegated, review, db, () => {
+      if (!this.#enabledLead(lead.sessionId) || !this.#enabledProvider(lane.agent))
+        throw new Error("worker-agent-unsupported");
+      this.#checkAssignedWorkspace(lane);
+    });
   }
 
   async #readState(sessionId: string, intent?: "supervision" | "send") {
@@ -2420,9 +2419,9 @@ export class OrchestrationService {
     callerWait?: LeadCallerWait,
   ): Promise<EndpointResult> {
     const lane = this.#lane(lead, input);
-    const revalidate = () => {
-      const current = this.#currentAssignment(lead, lane, true, !!review);
-      if (review && !this.#reviews.canDispatch(current, review))
+    const revalidate = (db?: DatabaseSync) => {
+      const current = this.#currentAssignment(lead, lane, true, !!review, db);
+      if (review && !this.#reviews.canDispatch(current, review, db))
         throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
       return current;
     };
@@ -2785,8 +2784,8 @@ export class OrchestrationService {
     return workerControlText(result);
   }
 
-  #decisionScope(lead: Lead, lane: Lane) {
-    const current = this.#currentAssignment(lead, lane, true);
+  #decisionScope(lead: Lead, lane: Lane, db?: DatabaseSync) {
+    const current = this.#currentAssignment(lead, lane, true, false, db);
     if (leadHasOccupiedReports(current)) throw new Error(REMOTE_ERROR_CODES.delegationPaused);
     return current.scope;
   }
@@ -2821,8 +2820,8 @@ export class OrchestrationService {
         decision: delegated[decision],
       },
       approval,
-      () => {
-        if (!this.#decisionScope(lead, lane).approvals?.includes(delegated.kind))
+      (database) => {
+        if (!this.#decisionScope(lead, lane, database).approvals?.includes(delegated.kind))
           throw new Error(REMOTE_ERROR_CODES.approvalNotDelegated);
       },
     );
@@ -2864,8 +2863,8 @@ export class OrchestrationService {
         ),
       },
       question,
-      () => {
-        if (this.#decisionScope(lead, lane).answers !== true)
+      (database) => {
+        if (this.#decisionScope(lead, lane, database).answers !== true)
           throw new Error(REMOTE_ERROR_CODES.questionNotDelegated);
       },
     );
@@ -2877,7 +2876,7 @@ export class OrchestrationService {
     operation: "approve" | "answer",
     fields: Record<string, unknown>,
     interaction: Record<string, unknown>,
-    beforeDispatch: () => void,
+    beforeDispatch: (database?: DatabaseSync) => void,
   ): Promise<EndpointResult> {
     const request = {
       operation,

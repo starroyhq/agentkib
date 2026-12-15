@@ -283,6 +283,9 @@ function openManagedLedgerForRead(
   }
 }
 
+/** A synchronous authority check can reuse the caller's managed-ledger write transaction. */
+export type ManagedDispatchCheck = (database?: DatabaseSync) => void;
+
 export function withManagedLedgerReader<T>(
   dataDir: string,
   read: (database: DatabaseSync) => T,
@@ -616,7 +619,31 @@ export function replayManagedCommand(
   requestId: string,
   fingerprint: string,
 ): Record<string, unknown> | null {
-  const replay = readManagedCommandReplay(dataDir, requestId, fingerprint);
+  return projectManagedCommandReplay(
+    readManagedCommandReplay(dataDir, requestId, fingerprint),
+    requestId,
+  );
+}
+
+export function replayManagedCommandInTransaction(
+  database: DatabaseSync,
+  requestId: string,
+  fingerprint: string,
+) {
+  const row = database.prepare(managedCommandReplaySql).get(requestId) as
+    | ManagedCommandReplayRow
+    | undefined;
+  if (!row) return null;
+  if (row.fingerprint !== fingerprint) throw new Error("request-id-reused-with-different-input");
+  return projectManagedCommandReplay(
+    row.result
+      ? { settled: true, result: projectedManagedResult(row.result, row.evidence) }
+      : { settled: false, phase: row.phase },
+    requestId,
+  );
+}
+
+function projectManagedCommandReplay(replay: ManagedCommandReplay | null, requestId: string) {
   if (!replay) return null;
   if (replay.settled) return replay.result;
   return {
@@ -668,21 +695,10 @@ export function claimManagedCommand(
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
-    const prior = database.prepare(managedCommandReplaySql).get(requestId) as
-      | ManagedCommandReplayRow
-      | undefined;
+    const prior = replayManagedCommandInTransaction(database, requestId, fingerprint);
     if (prior) {
-      if (prior.fingerprint !== fingerprint)
-        throw new Error("request-id-reused-with-different-input");
       database.exec("COMMIT");
-      if (prior.result) return projectedManagedResult(prior.result, prior.evidence);
-      return {
-        accepted: false,
-        completed: false,
-        requestId,
-        controlOutcome: "unknown",
-        reason: prior.phase === "prepared" ? "request-interrupted" : "control-outcome-unconfirmed",
-      };
+      return prior;
     }
     prepareManagedCommandInTransaction(
       database,

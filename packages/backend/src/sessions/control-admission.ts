@@ -7,6 +7,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import { DEVIN_PERMISSION_MODES } from "../agents/devin/devin-managed-runner";
 import { historyReferenceSchema, validHistoryControl } from "../history-control-schema";
+import type { ManagedDispatchCheck } from "../managed-ledger";
 import type { SerialSessionQueue } from "./serial-session-queue";
 import { admitControlReceipt, stableJson } from "./control-receipts";
 
@@ -128,17 +129,17 @@ export function admitAcpSend(
   sessionId: string,
   queue: SerialSessionQueue,
   personal: boolean,
-  beforeDispatch: (() => void) | undefined,
+  beforeDispatch: ManagedDispatchCheck | undefined,
   blocksQueueAdd: ((sessionId: string) => boolean) | undefined,
   admit: (
     direct: Record<string, unknown>,
     execute: ApplyManagedControl<ManagedControlRequest>,
   ) => Promise<unknown>,
-  send: (direct: Record<string, unknown>, guard?: () => void) => Promise<unknown>,
+  send: (direct: Record<string, unknown>, guard?: ManagedDispatchCheck) => Promise<unknown>,
 ) {
-  const guard = () => {
-    beforeDispatch?.();
-    const admission = queue.acpWorkerAdmission(sessionId);
+  const guard: ManagedDispatchCheck = (database) => {
+    beforeDispatch?.(database);
+    const admission = queue.acpWorkerAdmission(sessionId, database);
     if (!admission) throw new Error("session-unavailable");
     if (admission.workerQueue || admission.workerQueueBacklog)
       throw new Error(REMOTE_ERROR_CODES.sessionBusy);

@@ -608,12 +608,16 @@ export class AntigravityManagedRunner {
     expectedRevision: number,
     beforeDispatch?: (id: string, value: string) => void,
     allowDisplayDrift = false,
+    guard?: AcpWriteGuard,
   ): Promise<void> {
     this.#checkRevision(expectedRevision);
     if (!this.#idleForWrite()) throw new Error("session-busy");
     const expected = { ...this.#expectedSettings, ...changes };
     const floor = this.#settingsRevisionFloor;
     let written = false;
+    const writeOption = () => {
+      written = true;
+    };
     this.#settingOptions = true;
     try {
       for (const [id, value] of antigravitySettingsInOrder(expected)) {
@@ -625,11 +629,23 @@ export class AntigravityManagedRunner {
           )
             throw new AcpUndispatchedError("stale-or-disabled-control");
           beforeDispatch?.(id, value);
-          written = true;
+          if (!guard) writeOption();
           this.#settingWrite = { id, value };
         };
         const result = this.#shared
-          ? await this.#shared.setConfigOption(id, value, verify)
+          ? await this.#shared.setConfigOption(
+              id,
+              value,
+              verify,
+              guard && {
+                ...guard,
+                submit: (frame) =>
+                  guard.submit(() => {
+                    frame();
+                    writeOption();
+                  }),
+              },
+            )
           : await new Promise<unknown>((resolve, reject) => {
               void (this.client as AntigravityAcp)
                 .setConfigOption(this.sessionId, id, value, verify)
@@ -823,7 +839,12 @@ export class AntigravityManagedRunner {
     }
   }
 
-  async stop(turnId: string, expectedRevision: number, beforeDispatch?: () => void): Promise<void> {
+  async stop(
+    turnId: string,
+    expectedRevision: number,
+    beforeDispatch?: () => void,
+    guard?: AcpWriteGuard,
+  ): Promise<void> {
     this.#checkRevision(expectedRevision);
     if (
       this.#turnId !== turnId ||
@@ -836,10 +857,20 @@ export class AntigravityManagedRunner {
         if (this.#turnId !== turnId || this.#cancellingAt !== null)
           throw new AcpUndispatchedError("session-not-running");
         beforeDispatch?.();
-        this.#cancellingAt = Date.now();
+        if (!guard) this.#cancellingAt = Date.now();
       };
       await (this.#shared
-        ? this.#shared.cancel(verify)
+        ? this.#shared.cancel(
+            verify,
+            guard && {
+              ...guard,
+              submit: (frame) =>
+                guard.submit(() => {
+                  frame();
+                  this.#cancellingAt = Date.now();
+                }),
+            },
+          )
         : (this.client as AntigravityAcp).cancel(this.sessionId, verify));
       if (this.#turnId !== turnId) return;
       this.#approvals.clear();
@@ -857,6 +888,7 @@ export class AntigravityManagedRunner {
     optionId: string,
     expectedRevision: number,
     beforeDispatch?: () => void,
+    guard?: AcpWriteGuard,
   ) {
     this.#checkRevision(expectedRevision);
     if (this.#turnId !== turnId || this.#cancellingAt !== null)
@@ -877,7 +909,7 @@ export class AntigravityManagedRunner {
         beforeDispatch?.();
       };
       await (this.#shared
-        ? this.#shared.respondPermission(permission.id, optionId, verify)
+        ? this.#shared.respondPermission(permission.id, optionId, verify, guard)
         : (this.client as AntigravityAcp).respondPermission(permission.id, optionId, verify));
       if (this.#turnId !== turnId) return;
       this.#approvals.delete(requestId);

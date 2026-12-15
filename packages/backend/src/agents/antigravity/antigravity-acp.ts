@@ -684,13 +684,18 @@ export class AntigravityAcp {
       throw new AcpUndispatchedError("operation-busy");
   }
 
-  cancel(value: string, beforeDispatch?: () => void): Promise<void> {
+  cancel(value: string, beforeDispatch?: () => void, guard?: AcpWriteGuard): Promise<void> {
     return this.#serialize(async () => {
       this.#ready();
       if (!this.#active.has(value) || this.#cancelled.has(value))
         throw new AcpUndispatchedError("session-not-running");
       beforeDispatch?.();
-      await this.#write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: value } });
+      await this.#write(
+        { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: value } },
+        undefined,
+        undefined,
+        guard,
+      );
       this.#cancelled.add(value);
       await this.#cancelPermissions(value);
     }, value);
@@ -704,6 +709,7 @@ export class AntigravityAcp {
     option: string | null,
     beforeDispatch?: () => void,
     session?: string,
+    guard?: AcpWriteGuard,
   ): Promise<void> {
     const permission = this.#permissions.get(value);
     return this.#serialize(() => {
@@ -712,13 +718,14 @@ export class AntigravityAcp {
         (this.#shared && this.#permissions.get(value) !== permission)
       )
         throw new AcpUndispatchedError("approval-not-waiting");
-      return this.#respondPermission(value, option, beforeDispatch);
+      return this.#respondPermission(value, option, beforeDispatch, guard);
     }, permission?.sessionId ?? null);
   }
   async #respondPermission(
     value: AcpId,
     option: string | null,
     beforeDispatch?: () => void,
+    guard?: AcpWriteGuard,
   ): Promise<void> {
     this.#ready();
     const permission = this.#permissions.get(value);
@@ -730,14 +737,19 @@ export class AntigravityAcp {
     )
       throw new AcpUndispatchedError("approval-not-waiting");
     beforeDispatch?.();
-    await this.#write({
-      jsonrpc: "2.0",
-      id: value,
-      result: {
-        outcome:
-          option === null ? { outcome: "cancelled" } : { outcome: "selected", optionId: option },
+    await this.#write(
+      {
+        jsonrpc: "2.0",
+        id: value,
+        result: {
+          outcome:
+            option === null ? { outcome: "cancelled" } : { outcome: "selected", optionId: option },
+        },
       },
-    });
+      undefined,
+      undefined,
+      guard,
+    );
     this.#permissions.delete(value);
     // Only the last answer for this turn starts another native response window.
     const session = permission.sessionId;

@@ -12,7 +12,6 @@ import {
   finishManagedCommand,
   managedSessionHasUnknownCommands,
   replayManagedCommand,
-  saveManagedUsageLimit,
 } from "../../managed-ledger";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestration-service";
@@ -38,16 +37,10 @@ import { legacySessionFields } from "../../sessions/routing";
 import { validateDevinControl } from "../../sessions/validate/devin";
 import type { BackendStore } from "../../store";
 import {
-  AUTO_CONTINUE_TEXT,
   armUsageLimit,
-  holdUsageLimit,
   usageLimitArmable,
-  usageLimitAutoContinue,
-  UsageLimitResumeSpacing,
-  usageLimitTimerDelay,
-  usageLimitView,
   type UsageLimit,
-  type UsageLimitHit,
+  type UsageLeadAuthority,
 } from "../../usage-limit";
 import { DevinRoleReadiness } from "./devin-role-readiness";
 import { devinWorkspaceResources } from "./devin-workspace-resources";
@@ -56,13 +49,7 @@ import { DevinManagementControls } from "./devin-management-controls";
 import { devinModelOptions, type DevinModelControls } from "./devin-model-options";
 import { devinCreateSchema } from "./devin-session-create";
 import { devinSessionHome } from "./devin-sessions";
-import {
-  devinLimitReset,
-  DevinUsageReads,
-  observeDevinWorkerUsage,
-  readDevinUsage,
-  restoreDevinUsageLimit,
-} from "./devin-usage";
+import { DevinQuotaRecovery, type DevinSendSource } from "./devin-quota-recovery";
 import { DEVIN_DEFAULT_PERMISSION_MODE, DevinSessionSettings } from "./devin-session-settings";
 import { devinWorkerRestartEvidence, reconcileDevinWorkerRestart } from "./devin-worker-restart";
 import {
@@ -227,6 +214,10 @@ type DevinSessionHost = {
   runOperation<T>(run: () => Promise<T>): Promise<T>;
   launchRevision?(): number | undefined;
   userDelegationPaused?(sessionId: string): boolean;
+  queuePaused?(sessionId: string): boolean;
+  personalQueueRetry?(sessionId: string): boolean;
+  usageLeadAuthority?(sessionId: string): UsageLeadAuthority | undefined;
+  usageChanged?(sessionId: string): void;
   serialQueueTarget(sessionId: string): SerialQueueTarget | undefined;
   admitControl(value: Record<string, unknown>, execute: ApplyManagedControl): Promise<unknown>;
   queue: NonNullable<DevinExecutor["queue"]>;
@@ -287,25 +278,24 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       : this.#roleReadiness.refusal(this.host, sessionId, purpose, runner);
   }
   #savedSettings: DevinSessionSettings | undefined;
-  /**
-   * The usage limit each Devin session AgentKib runs last met, and the continue armed for it, as
-   * `#codexLimits` holds Codex's. The notice is also kept in the managed ledger, so that it
-   * outlives a restart. `continuing` is the request of the continue AgentKib sent, until that
-   * turn ends.
-   */
-  #limits = new Map<
-    string,
-    { limit: UsageLimit; timer?: ReturnType<typeof setTimeout>; continuing?: string }
-  >();
-  #senders = new Map<string, string>();
-  #usageReads = new DevinUsageReads();
-  #usagePending = new WeakSet<UsageLimit>();
-  #usageAbort = new AbortController();
-  #resumeSpacing = new UsageLimitResumeSpacing();
+  #quota: DevinQuotaRecovery;
   #models: { expiresAt: number; catalog: DevinModelCatalog } | undefined;
   #modelRead?: Promise<DevinModelCatalog>;
 
   constructor(private readonly host: DevinSessionHost) {
+    this.#quota = new DevinQuotaRecovery({
+      ...host,
+      closed: this.#providerClosed,
+      route: (id) => {
+        const target = host.serialQueueTarget(id);
+        return target && JSON.stringify([target.workspaceId, target.nativeId]);
+      },
+      cliVersion: (file) => this.#roleReadiness.login.observedCliVersion(file),
+      live: (id) => this.live(id),
+      send: (value) => host.runOperation(() => this.control(value, undefined, "continuation")),
+      show: (id, view) => this.#runners.get(id)?.runner.showUsageLimit(view),
+    });
+
     this.management = new DevinManagementControls(
       host,
       (id) => {
@@ -320,16 +310,14 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       (id) => {
         this.#runners.get(id)?.runner.close();
         this.#runners.delete(id);
-        this.#senders.delete(id);
-        this.#armUsageLimit(id, null, undefined, false);
+        this.#quota.forget(id);
       },
       (id) => this.#runners.get(id)?.runner.bump(),
     );
   }
 
   beginShutdown(): void {
-    for (const entry of this.#limits.values()) clearTimeout(entry.timer);
-    this.#usageAbort.abort();
+    this.#quota.close();
   }
 
   close(): void {
@@ -345,12 +333,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   }
 
   parkUsageLimits(deviceId?: string): void {
-    for (const [sessionId, held] of this.#limits)
-      if (
-        (!deviceId || held.limit.deviceId === deviceId) &&
-        (held.limit.continueAt !== null || held.continuing)
-      )
-        this.#armUsageLimit(sessionId, { ...held.limit, continueAt: null, manual: "cancelled" });
+    this.#quota.invalidate(deviceId);
   }
 
   queue(request: Parameters<NonNullable<DevinExecutor["queue"]>>[0]) {
@@ -365,7 +348,11 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     return this.control(value);
   }
 
-  control(value: Record<string, unknown>, beforeNativeDispatch?: () => void) {
+  control(
+    value: Record<string, unknown>,
+    beforeNativeDispatch?: () => void,
+    source: DevinSendSource = "person",
+  ) {
     return this.host.admitControl(value, (request, fingerprint) => {
       if (request.operation === "rename")
         return this.management.execute(
@@ -373,7 +360,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           fingerprint,
           beforeNativeDispatch,
         );
-      const execute = () => this.#executeControl(request, fingerprint, beforeNativeDispatch);
+      const execute = () =>
+        this.#executeControl(request, fingerprint, beforeNativeDispatch, false, source);
       return request.operation === "send"
         ? this.management.sending(request, fingerprint, execute)
         : execute();
@@ -559,7 +547,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         null,
       turnEnded: (end) => {
         const id = sessionId();
-        if (id) this.#turnEnded(id, workspace, end);
+        if (id) this.#turnEnded(id, workspace, workspaceId, end);
       },
       waiting: (turnId) => {
         const id = sessionId();
@@ -591,7 +579,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   }
 
   /** Record the result and establish any quota hold before reporting the terminal turn. */
-  #turnEnded(sessionId: string, workspace: string, end: DevinTurnEnd): void {
+  #turnEnded(sessionId: string, workspace: string, workspaceId: string, end: DevinTurnEnd): void {
     const itemId = end.observedAnswerItemId ?? null;
     try {
       this.host.recordResult(
@@ -613,7 +601,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     } catch {
       // A result that cannot be recorded changes nothing about the turn.
     }
-    if (end.usageLimit) void this.#holdUsageLimit(sessionId, workspace, end.usageLimit);
+    if (this.host.serialQueueTarget(sessionId)?.workspaceId === workspaceId)
+      this.#quota.terminal(sessionId, workspace, end);
     this.host.turnEnded(
       sessionId,
       end.turnId,
@@ -623,10 +612,6 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       end.observedReplyText ?? null,
       Date.parse(end.endedAt),
     );
-    if (!end.usageLimit) {
-      if (this.#limits.has(sessionId)) this.#armUsageLimit(sessionId, null);
-      if (end.outcome !== "cancelled") this.host.limitEnded?.(sessionId);
-    }
   }
 
   /** Devin's native history has no terminal markers. Only AgentKib-observed results can catch up. */
@@ -678,156 +663,38 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   }
 
   observeWorkerUsage(sessionId: string, startedAt: number) {
-    const held = this.#limits.get(sessionId);
-    const pending = held !== undefined && this.#usagePending.has(held.limit);
-    return observeDevinWorkerUsage(this.host.dataDir, sessionId, startedAt, pending);
+    return this.#quota.observeWorker(sessionId, startedAt);
   }
 
-  /** Hold immediately and add the reset time after `/usage` confirms it. */
-  async #holdUsageLimit(sessionId: string, workspace: string, hit: UsageLimitHit): Promise<void> {
-    const held = this.#limits.get(sessionId);
-    const probe = !this.#providerClosed();
-    const context = {
-      deviceId: this.#senders.get(sessionId) ?? held?.limit.deviceId ?? "",
-      bootId: this.host.runtimeBootId,
-      // Only a turn AgentKib's continue started counts toward the three in a row.
-      previous: held?.continuing ? held.limit : null,
-      autoContinue: probe && usageLimitAutoContinue(this.host.dataDir),
-    };
-    const first = holdUsageLimit("devin", hit, context);
-    if (probe) this.#usagePending.add(first);
-    this.#armUsageLimit(sessionId, first);
-    if (!probe) return;
-    const revision = this.host.launchRevision?.();
-    const windows = await this.#usageReads.read(() => {
-      const environment = devinChildEnvironment({ ...process.env, ...this.host.environment });
-      const executable = devinExecutable(environment);
-      return executable
-        ? readDevinUsage(executable, workspace, environment, {
-            signal: this.#usageAbort.signal,
-            cliVersion: this.#roleReadiness.login.observedCliVersion(executable),
-          })
-        : Promise.resolve(null);
-    });
-    this.#usagePending.delete(first);
-    if (this.host.launchRevision?.() !== revision) return;
-    const reset = windows ? devinLimitReset(windows, hit) : null;
-    // A turn that started meanwhile decides instead.
-    if (!reset || this.host.isShuttingDown() || this.#limits.get(sessionId)?.limit !== first)
-      return;
-    this.#armUsageLimit(sessionId, holdUsageLimit("devin", { ...hit, ...reset }, context));
+  leadUsage(sessionId: string) {
+    return this.#quota.state(sessionId);
   }
-
-  /**
-   * Holds `limit` for a Devin session (null ends the hold), arms its continue, keeps its notice
-   * for a later run of AgentKib, and with `show` puts it on the session's live state.
-   */
-  #armUsageLimit(
-    sessionId: string,
-    limit: UsageLimit | null,
-    continuing?: string,
-    show = true,
-  ): void {
-    const held = this.#limits.get(sessionId);
-    clearTimeout(held?.timer);
-    if (!limit) this.#limits.delete(sessionId);
-    else {
-      const timer =
-        limit.continueAt === null
-          ? undefined
-          : setTimeout(
-              () => void this.#fireContinue(sessionId).catch(() => undefined),
-              usageLimitTimerDelay(limit.continueAt),
-            );
-      timer?.unref?.();
-      this.#limits.set(sessionId, { limit, timer, continuing });
-    }
-    try {
-      // What the person is told outlives a restart; a continue on its way is a turn that started.
-      saveManagedUsageLimit(this.host.dataDir, sessionId, limit && !continuing ? limit : null);
-    } catch {
-      // The notice still shows until AgentKib quits.
-    }
-    if (show)
-      this.#runners
-        .get(sessionId)
-        ?.runner.showUsageLimit(usageLimitView(limit, this.host.runtimeBootId));
-  }
-
-  /** A new runner shows the hold for its session, also one an earlier run of AgentKib kept. */
-  #showUsageLimit(sessionId: string, runner: DevinManagedRunner): void {
-    let limit = this.#limits.get(sessionId)?.limit;
-    if (!limit) {
-      limit =
-        restoreDevinUsageLimit(this.host.dataDir, sessionId, this.host.runtimeBootId) ?? undefined;
-      if (limit) this.#limits.set(sessionId, { limit });
-    }
-    if (limit) runner.showUsageLimit(usageLimitView(limit, this.host.runtimeBootId));
-  }
-
-  /**
-   * The continue armed after a Devin usage limit is due: AgentKib sends its continue in the name
-   * of the device whose turn met the limit, as for Codex.
-   */
   resumeDueUsageLimit(sessionId: string): void {
-    const held = this.#limits.get(sessionId);
-    if (held && !held.continuing && held.limit.continueAt !== null)
-      this.#armUsageLimit(sessionId, held.limit, undefined, false);
-  }
-
-  async #fireContinue(sessionId: string): Promise<void> {
-    const held = this.#limits.get(sessionId);
-    if (!held || this.host.isShuttingDown()) return;
-    if (this.host.userDelegationPaused?.(sessionId)) return;
-    const next = this.#resumeSpacing.plan(held.limit, this.host);
-    if (next === "never") return;
-    if (next !== "due") return this.#armUsageLimit(sessionId, next);
-    const requestId = randomUUID();
-    this.#armUsageLimit(
-      sessionId,
-      { ...held.limit, continueAt: null, autoContinues: held.limit.autoContinues + 1 },
-      requestId,
-      false,
-    );
-    const live = await this.live(sessionId).catch(() => null);
-    if (this.#limits.get(sessionId)?.continuing !== requestId) return;
-    if (this.host.userDelegationPaused?.(sessionId))
-      return this.#armUsageLimit(sessionId, held.limit);
-    if (!usageLimitAutoContinue(this.host.dataDir))
-      return this.#armUsageLimit(sessionId, { ...held.limit, continueAt: null, manual: "off" });
-    if (!live || live.status !== "idle" || live.sendEnabled !== true)
-      // Something else runs: look again shortly.
-      return this.#armUsageLimit(sessionId, { ...held.limit, continueAt: Date.now() + 60_000 });
-    const result = (await this.host
-      .controlSession({
-        operation: "send",
-        sessionId,
-        requestId,
-        ...(held.limit.deviceId ? { deviceId: held.limit.deviceId } : {}),
-        runtimeBootId: live.runtimeBootId,
-        expectedRevision: live.revision,
-        experimentalEnabled: true,
-        text: AUTO_CONTINUE_TEXT.devin,
-      })
-      .catch(() => null)) as Record<string, unknown> | null;
-    const current = this.#limits.get(sessionId);
-    if (result?.accepted !== true && current?.continuing === requestId)
-      // Refused: the person continues.
-      this.#armUsageLimit(sessionId, { ...current.limit, manual: "stale" });
+    this.#quota.wake(sessionId);
   }
 
   /**
    * The person's choice about a Devin session's continue: off this time (`usage-limit-cancel`),
    * or on. Armed again, it goes in the name of the device that asked.
    */
-  #limitChoice(
+  async #limitChoice(
     request: z.infer<typeof managedControlSchema>,
     fingerprint: string,
     choose: (limit: UsageLimit) => UsageLimit | null,
-  ): Record<string, unknown> {
-    const held = this.#limits.get(request.sessionId);
-    const next = held && !held.continuing ? choose(held.limit) : null;
-    if (!next) throw new Error("usage-limit-continue-unavailable");
+  ): Promise<Record<string, unknown>> {
+    const { sessionId } = request;
+    const limit = this.#quota.editable(sessionId);
+    const next = limit ? choose(limit) : null;
+    if (!limit || !next) throw new Error("usage-limit-continue-unavailable");
+    const account =
+      next.continueAt === null ? undefined : await this.#quota.verifyChoice(sessionId, limit);
+    if (
+      next.continueAt !== null &&
+      (!account ||
+        this.#providerClosed() ||
+        this.#runners.get(sessionId)?.runner.snapshot().revision !== request.expectedRevision)
+    )
+      throw new Error("usage-limit-continue-unavailable");
     const claimed = claimManagedCommand(
       this.host.dataDir,
       request.requestId,
@@ -845,7 +712,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       },
     );
     if (claimed) return claimed;
-    this.#armUsageLimit(request.sessionId, next);
+    this.#quota.choose(sessionId, next, account);
     const result = {
       sessionId: request.sessionId,
       accepted: true,
@@ -916,7 +783,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       this.#saved().get(resolved.native.native_ref),
       workspaceId,
     );
-    this.#showUsageLimit(sessionId, runner);
+    runner.showUsageLimit(this.#quota.view(sessionId));
     return record;
   }
 
@@ -953,9 +820,9 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     const live = await this.live(request.sessionId);
     const experimental = request.experimentalEnabled === true;
     const canStageSettings = this.#runners.get(request.sessionId)?.runner.canStageSettings;
-    const held = this.#limits.get(request.sessionId);
+    const limit = this.#quota.editable(request.sessionId);
     const limitChoice = (available: boolean) =>
-      experimental && available && !held?.continuing && live.status !== "unsupported"
+      experimental && available && live.status !== "unsupported"
         ? { available: true }
         : { available: false, reason: "usage-limit-continue-unavailable" };
     const reason =
@@ -1001,8 +868,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       resume: unsupported,
       usage: { available: false, reason: "usage-not-reported" },
       // The continue armed after a usage limit, once Devin's `/usage` said when it resets.
-      "usage-limit-cancel": limitChoice(typeof held?.limit.continueAt === "number"),
-      "usage-limit-continue": limitChoice(usageLimitArmable(held?.limit, this.host.runtimeBootId)),
+      "usage-limit-cancel": limitChoice(typeof limit?.continueAt === "number"),
+      "usage-limit-continue": limitChoice(usageLimitArmable(limit, this.host.runtimeBootId)),
     };
     const base = {
       sessionId: request.sessionId,
@@ -1021,6 +888,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     fingerprint: string,
     beforeNativeDispatch?: () => void,
     workerRestart = false,
+    source: DevinSendSource = "person",
   ) {
     const runtimeBootId = this.host.runtimeBootId;
     if (!request.experimentalEnabled || request.runtimeBootId !== runtimeBootId)
@@ -1092,19 +960,16 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     let dispatched = false;
     const beforeDispatch = () => {
       if (this.#providerClosed()) throw new Error("session-unavailable");
+      const commit =
+        request.operation === "send" ? this.#quota.beforeWrite(request, source) : undefined;
       beforeNativeDispatch?.();
       dispatchManagedCommand(this.host.dataDir, request.requestId);
       dispatched = true;
-      if (request.operation !== "send") return;
-      const held = this.#limits.get(request.sessionId);
-      if (held && held.continuing !== request.requestId)
-        this.#armUsageLimit(request.sessionId, null, undefined, false);
-      if (request.deviceId) this.#senders.set(request.sessionId, request.deviceId);
+      commit?.();
     };
     try {
       if (request.operation === "send") {
         const withAttachments = !!request.input?.length;
-        const continuing = this.#limits.get(request.sessionId)?.continuing;
         if (!withAttachments && typeof request.text !== "string") throw new Error("missing-text");
         await record.runner.send(
           request.text ?? "",
@@ -1121,7 +986,14 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
                   this.host.environment,
                 )
             : undefined,
-          devinWorkerPromptObserver(this.host, request, continuing === request.requestId),
+          {
+            ...devinWorkerPromptObserver(this.host, request, source === "continuation"),
+            ...(source === "continuation" && {
+              expectedAccount: this.#quota.accountForAttempt(request.sessionId, request.requestId),
+            }),
+            onPromptStarted: (turnId, account) =>
+              this.#quota.started(request.sessionId, request.requestId, turnId, account),
+          },
         );
       } else if (request.operation === "settings") {
         const { runner, workspaceId } = record;
@@ -1194,6 +1066,8 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       finishManagedCommand(this.host.dataDir, request.requestId, result);
       return result;
     } catch (error) {
+      if (dispatched && request.operation === "send")
+        this.#quota.uncertain(request.sessionId, request.requestId);
       const result = {
         accepted: false,
         completed: false,

@@ -86,3 +86,16 @@ export function projectContextUsage(raw: unknown, revision?: number): ContextUsa
       : {}),
   };
 }
+
+export function normalizeContextUsage(snapshot: {
+  usage?: unknown;
+  reason?: unknown;
+}): ContextUsage {
+  return (
+    projectContextUsage(snapshot.usage) ?? {
+      available: false,
+      state: "unavailable",
+      reason: typeof snapshot.reason === "string" ? snapshot.reason : "usage-not-reported",
+    }
+  );
+}

@@ -280,6 +280,7 @@ export class SerialSessionQueue {
       restrictNativePolicy: boolean,
       item: ClaudeHostWork,
       assertCurrent: () => void,
+      personalRetry?: true,
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
     private readonly receiptTarget = target,
@@ -345,8 +346,9 @@ export class SerialSessionQueue {
     const retry = this.#quotaRetries.get(scope.key);
     if (expected && retry !== expected) return false;
     if (!retry) return ready(live);
-    if (live.usageLimit && retry.revision === live.revision && retry.active(this.#state(scope)))
-      return ready(live, true);
+    const state = this.#state(scope);
+    if (live.usageLimit && retry.revision === live.revision && retry.retained(state))
+      return retry.active(state) && ready(live, true);
     this.#quotaRetries.delete(scope.key);
     return ready(live);
   }
@@ -550,6 +552,11 @@ export class SerialSessionQueue {
           },
         })),
     };
+  }
+
+  hasPersonalQuotaRetry(id: string): boolean {
+    const scope = this.scope(id);
+    return !!scope && this.#quotaRetries.get(scope.key)?.active(this.#state(scope)) === true;
   }
 
   hasWork(sessionId: string): boolean {
@@ -888,7 +895,11 @@ export class SerialSessionQueue {
       receipt,
     );
     if (mutated && result.accepted === true) {
-      if (request.operation === "queue-pause") this.#releasePermits(scope);
+      if (
+        request.operation === "queue-pause" ||
+        (request.operation === "queue-reorder" && this.#quotaRetries.has(scope.key))
+      )
+        this.#releasePermits(scope);
       if (addedItemId && !delegated && !report) this.#retryQuota(scope, live, addedItemId);
     }
     return result;
@@ -1157,7 +1168,10 @@ export class SerialSessionQueue {
           text: item.input,
           ...origin,
         };
-        const decision = this.queuedReports?.()?.check(database, candidate) ?? "return";
+        const decision =
+          this.queuedReports?.()?.check(database, candidate, quotaRetry ? true : undefined) ??
+          "return";
+        if (decision === "hold") throw new Error(REMOTE_ERROR_CODES.reportLeadUsageLimited);
         if (decision === "send") return item.originRequestId;
         if (decision === "return") reportToReturn = candidate;
       }
@@ -1232,6 +1246,7 @@ export class SerialSessionQueue {
           queueEditIsCrossDevice(permit.item.editedByDeviceId, request.deviceId),
         permit.item,
         assertCurrent,
+        quotaRetry ? true : undefined,
       );
       result = response && typeof response === "object" ? (response as State) : {};
     } catch (error) {
@@ -1308,9 +1323,16 @@ export class SerialSessionQueue {
       return { ...refusal(REMOTE_ERROR_CODES.accessChanged), completed: true };
     }
     // Removing an ineligible report or task above did not attempt the model.
-    // All ordinary dispatch outcomes, including a preflight failure, spend this retry.
-    if (quotaRetry && this.#quotaRetries.get(scope.key) === quotaRetry)
-      this.#quotaRetries.delete(scope.key);
+    // A confirmed refusal leaves the personal intent parked until an explicit new send.
+    // A native write or an uncertain result consumes it.
+    if (quotaRetry && this.#quotaRetries.get(scope.key) === quotaRetry) {
+      if (
+        (!dispatched || result.controlOutcome === "not-dispatched") &&
+        result.controlOutcome !== "unknown"
+      )
+        quotaRetry.suspend();
+      else this.#quotaRetries.delete(scope.key);
+    }
     let schedulePaused = false;
     if (
       !dispatched ||

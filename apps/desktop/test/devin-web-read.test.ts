@@ -31,6 +31,7 @@ import { devinAcpProcess } from "../../../packages/backend/src/agents/devin/devi
 import { DevinManagedRunner } from "../../../packages/backend/src/agents/devin/devin-managed-runner";
 import { DevinRoleLogin } from "../../../packages/backend/src/agents/devin/devin-role-login";
 import { DEVIN_USAGE_TIMEOUT_MS } from "../../../packages/backend/src/agents/devin/devin-usage";
+import * as devinUsage from "../../../packages/backend/src/agents/devin/devin-usage";
 import { DevinWorkspaceTrust } from "../../../packages/backend/src/agents/devin/devin-workspace-trust";
 import type { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
@@ -120,11 +121,13 @@ function fixture(
     catalogChanged,
     observeEvent,
     serialLeadReports,
+    usageLeadAuthority,
   }: {
     sessionGone?: (sessionId: string) => Promise<void>;
     catalogChanged?: () => void;
     observeEvent?: (event: Event) => void;
     serialLeadReports?: () => OrchestrationService["serialLeadReports"] | undefined;
+    usageLeadAuthority?: OrchestrationService["usageLeadAuthority"];
   } = {},
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-devin-web-")));
@@ -147,7 +150,9 @@ fi
 if [ "$1" = "auth" ]; then
   echo probe >> "$dir/auth.log"
   if [ -f "$dir/logged-out" ]; then echo "Not logged in."; exit 1; fi
-  echo "Logged in as tester"; exit 0
+  if [ -f "$dir/account-name" ]; then printf 'Logged in as %s\n' "$(cat "$dir/account-name")"
+  else echo "Logged in as tester"; fi
+  exit 0
 fi
 if [ "$1" = "models" ]; then echo probe >> "$dir/catalog.log"; cat "$dir/models.json"; exit; fi
 if [ "$1" = "acp" ]; then
@@ -432,6 +437,7 @@ process.on("SIGHUP", () => process.exit(0));
         deferredCodexSendResult: () => undefined,
         userDelegationPaused,
         serialLeadReports,
+        usageLeadAuthority,
       },
       undefined,
       undefined,
@@ -460,6 +466,7 @@ process.on("SIGHUP", () => process.exit(0));
     echoUserPrompts: () => writeFileSync(path.join(bin, "echo-user-prompts"), "1"),
     holdUsage: () => writeFileSync(path.join(bin, "hold-usage"), ""),
     releaseUsage: () => rmSync(path.join(bin, "hold-usage"), { force: true }),
+    accountName: (name: string) => writeFileSync(path.join(bin, "account-name"), name),
     usage,
     models,
     log,
@@ -2546,6 +2553,270 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       return live;
     }
 
+    it("keeps a new Project Agent report out of a Devin session even with an empty queue", async () => {
+      const f = fixture();
+      await reachDailyLimit(f);
+      f.turn();
+      const controls = new MessageLeadReports({
+        live: f.live,
+        queue: () => f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        control: (request, report) =>
+          f.web.managedControl(request, false, { report }) as Promise<Record<string, unknown>>,
+      });
+      await expect(controls.send(f.id, "phone", "Worker report", () => true)).rejects.toMatchObject(
+        { message: "usage-limit" },
+      );
+      expect(f.log("prompts.log")).toBe("Initial\n");
+      expect(readManagedUsageLimit(f.root, f.id)?.limit.manual).toBe("reset-unknown");
+    });
+
+    it("does not release Devin's hold when a personal recovery turn fails", async () => {
+      const f = fixture();
+      const initial = await reachDailyLimit(f);
+      f.turn({ stderr: "synthetic upstream failure", code: 1 });
+      await expect(f.send("Check quota again")).resolves.toMatchObject({ accepted: true });
+      await vi.waitFor(async () => {
+        expect((await f.live()).completedTurnId).not.toBe(initial.completedTurnId);
+      });
+      expect(readManagedUsageLimit(f.root, f.id)?.limit.manual).toBe("reset-unknown");
+      expect((await f.live()).usageLimit).toMatchObject({ manual: "reset-unknown" });
+      expect(f.log("prompts.log")).toBe("Initial\nCheck quota again\n");
+    });
+
+    function quotaProject() {
+      let orchestration: OrchestrationService;
+      const f = fixture(undefined, {
+        usageLeadAuthority: (id) => orchestration?.usageLeadAuthority(id),
+        serialLeadReports: () => orchestration?.serialLeadReports,
+      });
+      const reports = new MessageLeadReports({
+        dataDir: () => f.root,
+        receipt: leadReportReceiptReader(() => f.root),
+        live: f.live,
+        usage: (id) => f.web.leadUsage(id),
+        queue: () =>
+          f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }) as Promise<{
+            data: Record<string, unknown>[];
+          }>,
+        control: (request, report) =>
+          f.web.managedControl(request, false, { report }) as Promise<Record<string, unknown>>,
+      });
+      const live = vi.fn(f.live);
+      orchestration = new OrchestrationService(
+        f.root,
+        "quota-test-boot",
+        {
+          live,
+          control: (value) => f.web.managedControl(value),
+          events: async () => [],
+          session: (id) =>
+            id === f.id ? { agent: "devin", workspaceId: "workspace", title: null } : null,
+          managed: async () => true,
+          workspaces: () => [{ id: "workspace", name: "Fixture" }],
+          leadUsage: (id) => f.web.leadUsage(id),
+          resumeDueUsageLimit: (id) => f.web.resumeDueUsageLimit(id),
+        },
+        (id) => id === f.id,
+        (id, device, text, canSend, reportId, _timing, options) =>
+          reports.send(id, device, text, canSend, reportId, options),
+      );
+      cleanups.push(() => orchestration.close());
+      orchestration.registry.create({
+        sessionId: f.id,
+        deviceId: "phone",
+        createdAt: new Date().toISOString(),
+        paused: false,
+        reason: null,
+        scope: defaultLeadScope(["workspace"]),
+      });
+      const observe = (turnEnded: () => void = () => {}) =>
+        f.web.observeLanes({
+          waiting: vi.fn(),
+          turnEnded,
+          usageChanged: (id) => orchestration.usageChanged(id),
+          limitEnded: (id) => void orchestration.limitEnded(id),
+        });
+      const run = async (send: () => Promise<unknown>) => {
+        const ended = Promise.withResolvers<void>();
+        observe(() => ended.resolve());
+        expect(await send()).toMatchObject({ accepted: true });
+        await ended.promise;
+      };
+      observe();
+      const stage = (text: string) => {
+        const reportId = randomUUID();
+        orchestration.registry.update(f.id, (lead) => {
+          (lead.reportDeliveries ??= []).push({ reportId, text });
+        });
+        return reportId;
+      };
+      return { f, orchestration, reports, stage, observe, live, run };
+    }
+
+    it.each([
+      ["empty host queue", false, ["First report"]],
+      ["host backlog", true, []],
+      ["orchestration backlog", false, ["First report", "Second report"]],
+      ["both backlogs", true, ["First report", "Second report"]],
+      ["no subsequent reports", false, []],
+    ] as const)(
+      "keeps the Devin Project Agent recoverable with %s",
+      async (_name, serial, pending) => {
+        const { f, orchestration, stage, live, run } = quotaProject();
+        f.turn({ hold: serial, stderr: DAILY_QUOTA, code: 1 });
+        await run(async () => {
+          const result = await f.send("Initial");
+          if (serial) {
+            await f.control("queue-add", { text: "Still waiting at host" });
+            f.turn({ stderr: DAILY_QUOTA, code: 1 });
+          }
+          return result;
+        });
+        await vi.waitFor(async () => {
+          const overview = await orchestration.overview(f.id);
+          expect(overview).toMatchObject({ paused: true, reason: "usage-limit" });
+          expect(overview?.recovering).toBeUndefined();
+        });
+        expect(live).not.toHaveBeenCalled();
+        const ids = pending.map(stage);
+        await orchestration.catchUp();
+        expect(
+          orchestration.status(f.id)?.reportDeliveries?.map(({ reportId }) => reportId) ?? [],
+        ).toEqual(ids);
+        expect((await f.web.serialScheduleList())[0]?.next ?? null).toBeNull();
+        expect(f.log("prompts.log")).toBe("Initial\n");
+
+        // A bare wake and a panel resume do not supply a successful native result.
+        await orchestration.limitEnded(f.id);
+        expect(orchestration.resume(f.id, "phone").reason).toBe("usage-limit");
+        expect(f.log("prompts.log")).toBe("Initial\n");
+        f.turn();
+        if (serial) {
+          await f.control("send", { allowQueue: true, text: "My new message" });
+          await run(() => dispatchNext(f));
+          expect(f.log("prompts.log")).toBe("Initial\nStill waiting at host\n");
+          await run(() => dispatchNext(f));
+        } else {
+          await run(() => f.send("My new message"));
+        }
+        expect(orchestration.status(f.id)).toMatchObject({ paused: false, reason: null });
+        if (pending.length) {
+          // A fresh report may be owned by either stage while the pump is retiring its batch.
+          // Drain the original host items before the new report is eligible.
+          await vi.waitFor(() => {
+            expect(orchestration.status(f.id)?.reportDeliveries ?? []).toHaveLength(0);
+          });
+          for (const report of pending) {
+            let queued = false;
+            await vi.waitFor(async () => {
+              if (f.log("prompts.log").includes(report)) return;
+              expect((await f.web.serialScheduleList())[0]?.next).toBeTruthy();
+              queued = true;
+            });
+            if (queued) await run(() => dispatchNext(f));
+          }
+        }
+        const prompts = f.log("prompts.log");
+        const person = prompts.indexOf("My new message");
+        expect(person).toBeGreaterThan(0);
+        for (const report of pending) expect(prompts.indexOf(report)).toBeGreaterThan(person);
+        for (const report of pending) expect(prompts.split(report)).toHaveLength(2);
+      },
+    );
+
+    it("reconstructs a Devin lead hold after restart without opening or resending", async () => {
+      const { f, orchestration, stage, observe, run } = quotaProject();
+      f.turn({ stderr: DAILY_QUOTA, code: 1 });
+      await run(() => f.send("Initial"));
+      await f.restart();
+      observe();
+      stage("Retained report");
+      await orchestration.catchUp();
+      expect(orchestration.status(f.id)).toMatchObject({ paused: true, reason: "usage-limit" });
+      expect((await orchestration.overview(f.id))?.recovering).toBeUndefined();
+      expect(f.log("prompts.log")).toBe("Initial\n");
+    });
+
+    it("keeps the Devin lead waiting when the logged-in account changes before recovery", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      const { f, orchestration, run } = quotaProject();
+      const resetsAt = minuteAfter(60 * 60_000);
+      f.usage(usageLine("Daily", 100, resetsAt));
+      f.turn({ stderr: DAILY_QUOTA, code: 1 });
+      await run(() => f.send("Initial"));
+      await vi.waitFor(
+        async () => expect((await f.live()).usageLimit?.continueAt).toBe(resetsAt + 30_000),
+        { timeout: 10_000 },
+      );
+      f.accountName("other-account");
+      f.turn();
+      await vi.advanceTimersByTimeAsync(resetsAt + 30_000 - Date.now() + 1_000);
+      await vi.waitFor(
+        () => {
+          expect(orchestration.roles().get(f.id)).toMatchObject({
+            requiresUser: true,
+            paused: true,
+          });
+        },
+        { timeout: 5_000 },
+      );
+      expect(f.log("prompts.log")).toBe("Initial\n");
+      expect(readManagedUsageLimit(f.root, f.id)?.limit.continueAt).toBeNull();
+    });
+
+    it("does not rearm a Devin usage probe overtaken by device revocation", async () => {
+      const { f, orchestration, run } = quotaProject();
+      const panel = Promise.withResolvers<devinUsage.DevinUsageWindow[]>();
+      const started = Promise.withResolvers<void>();
+      vi.spyOn(devinUsage, "readDevinUsage").mockImplementationOnce(() => {
+        started.resolve();
+        return panel.promise;
+      });
+      f.turn({ stderr: DAILY_QUOTA, code: 1 });
+      await run(() => f.send("Initial"));
+      await started.promise;
+      orchestration.invalidateDevice("phone");
+      f.web.invalidateUsageLimitDevice("phone");
+      panel.resolve([{ label: "Daily", usedPercent: 100, resetsAt: minuteAfter(60 * 60_000) }]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(readManagedUsageLimit(f.root, f.id)?.limit.continueAt).toBeNull();
+      expect(orchestration.status(f.id)?.reason).toBe("authorization-changed");
+      expect(f.log("prompts.log")).toBe("Initial\n");
+    });
+
+    it("rejects a report if a Devin quota hit arrives after its empty queue was sampled", async () => {
+      const { f, run } = quotaProject();
+      const read = Promise.withResolvers<void>();
+      const hit = Promise.withResolvers<void>();
+      const report = new MessageLeadReports({
+        live: f.live,
+        usage: (id) => f.web.leadUsage(id),
+        queue: async () => {
+          const empty = await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id });
+          read.resolve();
+          await hit.promise;
+          return empty as { data: Record<string, unknown>[] };
+        },
+        control: (request, guard) =>
+          f.web.managedControl(request, false, { report: guard }) as Promise<
+            Record<string, unknown>
+          >,
+      });
+      const sending = report
+        .send(f.id, "phone", "Late Worker report", () => true)
+        .catch((error) => error);
+      await read.promise;
+      f.turn({ stderr: DAILY_QUOTA, code: 1 });
+      await run(() => f.send("Initial"));
+      hit.resolve();
+      expect(await sending).toMatchObject({
+        message: "usage-limit",
+        resumeWhen: expect.any(String),
+      });
+      expect(f.log("prompts.log")).toBe("Initial\n");
+    });
+
     async function limitedQueue() {
       const f = fixture();
       offerSwe21(f);
@@ -2841,12 +3112,13 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       expect(await f.control("usage-limit-continue")).toMatchObject({ accepted: true });
       expect((await f.live()).usageLimit).toMatchObject({ manual: null, autoContinues: 0 });
       expect(typeof (await f.live()).usageLimit?.continueAt).toBe("number");
-      // A message the person sends takes over; nothing is kept for a later run either.
+      // A personal send cancels the timer, with the hold retained until successful completion.
       f.turn({ sleep: 1 });
       await f.send("Carry on");
+      expect(readManagedUsageLimit(f.root, f.id)).not.toBeNull();
+      await f.ended();
       expect((await f.live()).usageLimit ?? null).toBeNull();
       expect(readManagedUsageLimit(f.root, f.id)).toBeNull();
-      await f.ended();
       expect(f.log("prompts.log")).not.toContain(AUTO_CONTINUE_TEXT.devin);
     });
 

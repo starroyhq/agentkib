@@ -1036,15 +1036,11 @@ export class TypeScriptBackend {
           },
         );
         const leadOwner = this.#claudeManaged;
-        // A lead is a Claude Code session AgentKib runs, or one connected from a terminal whose
-        // plugin can take the worker tools; a connected terminal gets its reports there.
         const claudeExecution = (id: string) => this.#claudeSessionProvider?.executionSource(id);
-        const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
-        // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
-        const dsh = (sessionId: string) => dshBridge.leadCapable(sessionId);
-        const devin = (sessionId: string) => this.#webRead?.devinLeadCapable(sessionId) === true;
-        const antigravity = (sessionId: string) =>
-          this.#webRead?.antigravityLeadCapable(sessionId) === true;
+        const codex = (id: string) => this.#webRead?.codexLeadCapable(id) === true;
+        const dsh = (id: string) => dshBridge.leadCapable(id);
+        const devin = (id: string) => this.#webRead?.devinLeadCapable(id) === true;
+        const antigravity = (id: string) => this.#webRead?.antigravityLeadCapable(id) === true;
         this.#orchestration = new OrchestrationService(
           dataDir,
           leadOwner.bootId,
@@ -1078,9 +1074,8 @@ export class TypeScriptBackend {
             return this.#webRead?.usageLimited(sessionId) === true;
           },
           () => this.#catalogChanged("orchestration"),
-          (sessionId, turnId) => this.#quitWork?.isUpgradeInterruption(sessionId, turnId) === true,
-          (sessionId, assignment) =>
-            this.#quitWork?.isUpgradeDispatching(sessionId, assignment) === true,
+          (id, turn) => this.#quitWork?.isUpgradeInterruption(id, turn) === true,
+          (id, assignment) => this.#quitWork?.isUpgradeDispatching(id, assignment) === true,
         );
         leadOwner.observeWorkers(this.#workerObserver);
         this.#dshLeads?.close();
@@ -2525,6 +2520,7 @@ export class TypeScriptBackend {
   }
 
   #codexLeadReports = new MessageLeadReports({
+    usage: (id) => this.#webRead?.leadUsage(id),
     dataDir: () => this.#dataDir,
     receipt: leadReportReceiptReader(() => this.#dataDir),
     transferReceipt: leadReportTransferReceiptReader(() => this.#dataDir),
@@ -2643,6 +2639,8 @@ export class TypeScriptBackend {
         this.#claudeBridge?.leadChanged(source);
         this.#claudeBridge?.leadChanged(target);
       },
+      leadUsage: (id) => this.#webRead?.leadUsage(id),
+      loadLeadUsage: () => (this.#webRead ? undefined : this.#withWebRead(() => undefined)),
       resumeDueUsageLimit: (id) => {
         this.#webRead?.resumeDueUsageLimit(id);
         this.#claudeBridge?.leadChanged(id);
@@ -3468,6 +3466,7 @@ export class TypeScriptBackend {
           {
             userDelegationPaused: (id) => this.#orchestration?.userDelegationPaused(id) === true,
             leadPauseReason: (id) => this.#orchestration?.leadPauseReason(id),
+            usageLeadAuthority: (id) => this.#orchestration?.usageLeadAuthority(id),
             serialLeadReports: () => this.#orchestration?.serialLeadReports,
             checkDeferredCodexSend: (owner) =>
               this.#orchestration?.checkDeferredCodexSend(owner) ?? "revoked",
@@ -3485,6 +3484,7 @@ export class TypeScriptBackend {
             waiting: this.#workerObserver.waiting,
             ownTurn: (sessionId, turnId) => void this.#leadOwnTurn(sessionId, turnId),
             limitEnded: (sessionId) => this.#orchestration?.limitEnded(sessionId),
+            usageChanged: (id) => this.#orchestration?.usageChanged(id),
           },
           results: (target, result, timing) =>
             this.#readStates?.recordTerminal(target, result, timing),

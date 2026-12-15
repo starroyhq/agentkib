@@ -9,7 +9,7 @@
 - **Claude Code**（2.1.299 起，2.1.323 实测于二进制）：被拒绝的请求变成一条 `error: "rate_limit"` 的 assistant 消息，带 `api_error: "usage_limit_reached"` 和 `api_error_params.rate_limit_info`（`resetsAt` 以秒计，`rateLimitType` 如 `five_hour`、`seven_day`、`seven_day_opus`），接着是 `is_error` 的 `result`（HTTP 429）。2.1.263 只在 `rate_limit_event` 里给出限额，AgentKib 两处都读。Claude Code 进程不退出，也不按登录失败那样换新进程。
 - **Codex**（0.167.0）：`error` 通知和失败的 `turn/completed` 带 `codexErrorInfo: "usageLimitExceeded"`，不带重置时间。AgentKib 像 Codex 桌面端一样读 `account/rateLimits/read`：用完的窗口里最晚重置的那个决定重置时间；读不到就不说时间。
 - **DSH**（0.2.2-rc.2）：一轮以错误码 `QUOTA` 或 `ACCOUNT_QUOTA` 结束（插件 0.8.1 起把错误码和原文带给 AgentKib）。DSH 自己不会重试这类错误，也没有重置时间。
-- **Devin**。AgentKib 在 `devin acp` 的轮次结束时，读取 ACP 错误正文或错误码（如 `-32011`）识别额度耗尽。ACP 的轮次结果不提供重置时间，账户的每日或每周重置时间可从交互式 CLI 的 `/usage` 面板读取。AgentKib 在后台的伪终端里启动一次交互式 `devin`（会话的工作区为当前目录，用户平常的登录），键入 `/usage` 读出面板，最多 20 秒，每次碰到上限至多一次；按原文说的窗口（daily、weekly）取重置时间，没说时取用完的窗口里最晚重置的那个。读不出就没有时间。AgentKib 不读 Devin 的登录，也不替用户回答 Devin 先问的问题。重置时间读取实现在 [Devin 的用量模块](../../packages/backend/src/agents/devin/devin-usage.ts)，会话操作见[Devin](devin.md)。
+- **Devin**。AgentKib 在 `devin acp` 的轮次结束时，读取 ACP 错误正文或错误码（如 `-32011`）识别额度耗尽。ACP 的轮次结果不提供重置时间，账户的每日或每周重置时间可从交互式 CLI 的 `/usage` 面板读取。AgentKib 在后台的伪终端里启动一次交互式 `devin`（会话的工作区为当前目录，用户平常的登录），键入 `/usage` 读出面板，最多 20 秒，每次碰到上限至多一次；按原文说的窗口（daily、weekly）取重置时间，没说时取用完的窗口里最晚重置的那个。读不出就没有时间。AgentKib 通过 CLI 登录状态核对同一账号，不读取凭据文件，也不替用户回答 Devin 先问的问题。重置时间读取实现在 [Devin 的用量模块](../../packages/backend/src/agents/devin/devin-usage.ts)，会话操作见[Devin](devin.md)。
 - **Antigravity**。ACP 返回额度耗尽或限流类错误时，AgentKib 显示 `antigravity-usage-limited` 对应的提示。当前只显示失败原因。
 
 ## 提示
@@ -38,6 +38,7 @@ Devin 会话受限时，切换模型只会更新下一轮的设置。会话空�
 - 由 AgentKib 运行的 Claude Code 项目 Agent：Worker 汇报在会话自己的队列里等，重置后按原有规则派发。
 - 连接终端的 Claude Code 项目 Agent：桥接插件 0.5.4 起在本轮以 `rate_limit` 结束时暂停领取和提交汇报。Claude Code 发出额度自动继续通知、随后一轮正常结束，或用户在终端自己发送消息时恢复。能读到已用满的额度窗口时，在最晚的重置时间后延迟 30–90 秒尝试恢复；否则在五分钟后尝试一次。待领取的汇报留在 AgentKib，新版 AgentKib 会显示限流暂停。组织策略有时会跳过插件的限流钩子，这时终端继续依赖 Claude Code 自身的处理。
 - Codex 项目 Agent：等待期间委派暂停（`usage-limit`）。自动继续成功、查活确认限额解除，或用户在这个会话里发消息后，委派继续，暂存的汇报合成一条送出。
+- Devin 项目 Agent：额度限制生效时，新的 Worker 汇报留在编排侧，已入宿主队列的项目保留原位。读不到可信的重置时间时，项目 Agent 显示「需要你处理」。等额度可用后，在该会话手动发送一条消息。若宿主队列已暂停，先恢复队列。已排期时由同一会话尝试续跑，成功后才恢复委派和投递。
 - DSH 项目 Agent：DSH 没有重置时间，暂存的汇报等用户在项目 Agent 会话里发消息，或在面板里恢复委派后再送出。
 - Worker：项目 Agent 收到限额类型和已知的重置、续跑时间。限额仍生效时，`worker_send` 返回 `worker-usage-limited`。若重置时间已过且没有安排自动续跑，`worker_send` 可以照常发送。缺少重置时间时，等会话解除限额。需要手动继续时，复用手机的“需要你处理”提醒。
 - Codex Worker：项目 Agent 发送前会重查当前账号的额度。登录信息变化也会触发核对，核对使用登录文件的元数据和 Codex 的额度接口。账号确认可用后清除旧限制并正常投递。若仍受限，返回本次查询的重置时间。暂时无法核对时保留原限制。
@@ -47,4 +48,3 @@ Devin 会话受限时，切换模型只会更新下一轮的设置。会话空�
 - 接近上限的预警（Claude Code 的 `allowed_warning`、Codex 的用量百分比）不在会话里提示，额度页面照旧显示。
 - 连接终端的 Claude Code 由原终端处理上限和自动继续。桥接插件只控制项目 Agent 汇报的领取和提交。
 - Windows 上读不出 Devin 的重置时间（没有 `script(1)`），Devin 会话只有提示。
-- Devin 的额度续跑直接发送消息。暂停 Devin 的待发队列不会停止这次续跑。

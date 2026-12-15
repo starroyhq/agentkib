@@ -7,6 +7,7 @@ import type {
   LocalAgentAccountStatus,
 } from "../local-runtime-ipc";
 import { userHome } from "../mcp-config-read";
+import { validateClaudeControl } from "./validate/claude-code";
 import { launchAccountTerminal } from "./interactive-terminal";
 import type { ProviderPolicy } from "./provider-policy";
 import {
@@ -61,6 +62,28 @@ type LegacyProviders = {
   devinSessionProvider(): SessionProviders["devin"];
   antigravitySessionProvider(): SessionProviders["antigravity"];
 };
+
+export function unavailableClaudeProvider(): SessionProviders["claude-code"] {
+  const reject = async () => {
+    throw new Error("claude-managed-unavailable");
+  };
+  return {
+    agent: "claude-code",
+    validateControl: validateClaudeControl,
+    createOperation: "create",
+    live: reject,
+    query: reject,
+    options: reject,
+    workspaceResources: reject,
+    create: reject,
+    settingsState: reject,
+    prepareSettings: reject,
+    control: reject,
+    updateSettings: reject,
+    contextUsage: reject,
+    queue: reject,
+  };
+}
 
 export function createSessionProviders(
   owner: LegacyProviders,

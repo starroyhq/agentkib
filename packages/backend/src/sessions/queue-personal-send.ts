@@ -100,6 +100,7 @@ export function appendSessionQueueInput(
 /** All eligible personal submissions before a FIFO attempt share one retry on the same revision. */
 export class PersonalQueueRetry {
   readonly #items = new Set<string>();
+  #suspended = false;
 
   constructor(readonly revision: number) {}
 
@@ -107,10 +108,21 @@ export class PersonalQueueRetry {
     // Editing can replace the origin request receipt while the queue item remains.
     const current = new Set(state.work.filter(active).map((item) => item.id));
     for (const id of this.#items) if (!current.has(id)) this.#items.delete(id);
-    if (current.has(itemId)) this.#items.add(itemId);
+    if (current.has(itemId)) {
+      this.#items.add(itemId);
+      this.#suspended = false;
+    }
+  }
+
+  suspend(): void {
+    this.#suspended = true;
   }
 
   active(state: ClaudeHostState | null): boolean {
+    return !this.#suspended && this.retained(state);
+  }
+
+  retained(state: ClaudeHostState | null): boolean {
     return (
       !!state &&
       !state.paused &&

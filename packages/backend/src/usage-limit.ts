@@ -26,6 +26,15 @@ const DURABLE_USAGE_LIMITS: Record<UsageLimitAgent, boolean> = {
 };
 
 /** `model`: a model's own limit (`scope` names it); `credits`: usage credits; `quota`: an API balance. */
+/** Private Provider evidence for the orchestration report gate. */
+export type LeadUsageState = "unrestricted" | "checking" | "scheduled" | "manual" | "cleared";
+
+export type UsageLeadAuthority = {
+  generation: string;
+  deviceId: string;
+  pauseReason: string | null;
+};
+
 export type UsageLimitKind = "five-hour" | "weekly" | "model" | "credits" | "quota";
 
 /**

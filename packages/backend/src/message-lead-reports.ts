@@ -1,3 +1,4 @@
+import type { LeadUsageState } from "./usage-limit";
 import { REMOTE_ERROR_CODES, sessionTurnInProgress } from "@agentkib/runtime-protocol";
 import { controlRequestFingerprint } from "./control-delivery-trace";
 import { recordLocalRuntimeTrace } from "./local-runtime-activity";
@@ -64,6 +65,7 @@ function ownerWaitStatus(ack: unknown) {
  */
 export type LeadMessageControls = {
   dataDir?(): string | undefined;
+  usage?(sessionId: string): LeadUsageState | undefined;
   live(sessionId: string): Promise<Record<string, unknown>>;
   control(
     value: Record<string, unknown>,
@@ -132,7 +134,12 @@ export class LeadReportUsageLimit extends LeadReportNotDispatched {
 export function leadReportUsageHold(
   limited: boolean | "manual-resume",
   allowManual: boolean | undefined,
+  provider?: LeadUsageState,
 ): LeadReportUsageLimit | undefined {
+  if (provider !== undefined)
+    return provider === "unrestricted" || provider === "cleared"
+      ? undefined
+      : new LeadReportUsageLimit("usage-limit", provider === "manual" ? "user" : "native-reset");
   if (!limited || (limited === "manual-resume" && allowManual)) return;
   return new LeadReportUsageLimit(
     "usage-limit",
@@ -317,12 +324,17 @@ export class MessageLeadReports {
     options: LeadReportOptions | undefined,
     appendAfter?: { requestId: string; reason: string },
   ): Promise<boolean> {
+    const assertUsage = () => {
+      const hold = leadReportUsageHold(false, undefined, this.controls.usage?.(sessionId));
+      if (hold) throw hold;
+    };
     const control = async (
       live: Record<string, unknown>,
       value: Record<string, unknown>,
       expectedQueuedText?: string,
     ) => {
       if (canSend && !canSend()) throw new LeadReportNotDispatched("report-authorization-changed");
+      assertUsage();
       const request = {
         sessionId,
         deviceId,
@@ -338,7 +350,10 @@ export class MessageLeadReports {
         ...(expectedQueuedText !== undefined && { expectedQueuedText }),
         beforeDispatch() {
           try {
-            if (canSend()) return;
+            if (canSend()) {
+              assertUsage();
+              return;
+            }
           } catch (error) {
             refusal = { error };
             throw error;
@@ -384,6 +399,7 @@ export class MessageLeadReports {
     const live = await this.controls.live(sessionId).catch((error: unknown) => {
       throw new LeadReportNotDispatched(String(error), { cause: error });
     });
+    assertUsage();
     // A Codex automatic continue in flight still has its live limit; a queue-add would clear it.
     if (live.executionMode === "codex-managed" && live.usageLimit != null)
       throw new LeadReportUsageLimit("usage-limit");
@@ -478,6 +494,8 @@ export class MessageLeadReports {
     if (result?.accepted !== true) {
       const reason = String(result?.reason ?? result?.error ?? "report-undelivered");
       if (result?.controlOutcome === "not-dispatched") {
+        if (reason === REMOTE_ERROR_CODES.reportLeadUsageLimited)
+          throw new LeadReportUsageLimit("usage-limit");
         if (operation === "send" && reason === REMOTE_ERROR_CODES.sessionBusy)
           return append(reason);
         const codexOccupied =

@@ -26,4 +26,5 @@ export type LaneObserver = {
   ownTurn?(sessionId: string, turnId: string): void;
   /** The session's usage limit is over: AgentKib's continue, or a later turn, went through. */
   limitEnded?(sessionId: string): void;
+  usageChanged?(sessionId: string): void;
 };

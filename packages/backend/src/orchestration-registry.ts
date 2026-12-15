@@ -513,6 +513,24 @@ export class LeadRegistry {
     return typeof row?.record === "string" ? this.#readRecord(row.record).lead : null;
   }
 
+  /** Native continuation rechecks the same registration and device after every await. */
+  usageAuthority(id: string) {
+    return (
+      withManagedLedgerReader(this.dataDir, (database) => {
+        if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
+          return;
+        const lead = this.readReportLead(database, id);
+        return lead
+          ? {
+              generation: lead.createdAt,
+              deviceId: lead.deviceId,
+              pauseReason: lead.paused ? (lead.reason ?? "paused") : null,
+            }
+          : undefined;
+      }) ?? undefined
+    );
+  }
+
   userDelegationPaused(sessionId: string): boolean {
     return this.pauseReason(sessionId) === "user-paused";
   }

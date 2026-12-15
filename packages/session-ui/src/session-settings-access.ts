@@ -78,7 +78,12 @@ export function settingsTurnLocked(
 /** Revalidate the selected settings against the host before dispatching an active turn save. */
 export async function admitSettingsTurn(
   client: WebClient,
-  request: { action: SessionAction; fields: Partial<SessionActionBody>; revision: number },
+  request: {
+    action: SessionAction;
+    fields: Partial<SessionActionBody>;
+    expectedRevision: number;
+    confirmed?: number;
+  },
   liveValue: { current: Live | undefined },
   {
     live,
@@ -104,14 +109,20 @@ export async function admitSettingsTurn(
     return false;
   const settings = await client.sessionSettings(live.sessionId, agent).catch(() => undefined);
   const current = liveValue.current;
+  // A verified local settings receipt can arrive before the state stream.
+  const revision = request.expectedRevision;
+  const checkedLive =
+    current && current.revision < revision && request.confirmed === revision
+      ? { ...current, revision }
+      : current;
   return (
     !!current &&
-    current.revision === request.revision &&
+    checkedLive?.revision === revision &&
     current.turnId === live.turnId &&
     current.runtimeBootId === live.runtimeBootId &&
     projectedExecutionMode(current) === projectedExecutionMode(live) &&
     current.connectionGeneration === live.connectionGeneration &&
     current.execution?.owner === live.execution?.owner &&
-    !settingsTurnLocked(request.action, request.fields, current, checked, settings, true)
+    !settingsTurnLocked(request.action, request.fields, checkedLive, checked, settings, true)
   );
 }

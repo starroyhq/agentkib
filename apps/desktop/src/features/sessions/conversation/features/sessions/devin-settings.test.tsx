@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -186,14 +186,19 @@ describe("permissions in an existing Devin conversation", () => {
   ] satisfies Pick<Live, "status" | "activity" | "cancelling">[])(
     "saves the next-turn permission the host makes writable during %o",
     async (activeState) => {
-      const { runSessionAction } = renderControls({
+      const { runSessionAction, sessionSettings } = renderControls({
         running: true,
         stageWhileRunning: true,
         activeState,
       });
+      await act(async () => {
+        await sessionSettings.mock.results[0]?.value;
+      });
       const user = userEvent.setup();
-      await user.click(await permissionTrigger());
-      await user.click(await screen.findByRole("menuitem", { name: /^Read only/ }));
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: /permissions.*accept edits/i })),
+      );
+      await user.click(screen.getByRole("menuitem", { name: /^Read only/ }));
       expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
         permissionMode: "auto",
       });
@@ -201,14 +206,19 @@ describe("permissions in an existing Devin conversation", () => {
   );
 
   it("browses a running session's catalog without acting on a denied setting", async () => {
-    const { runSessionAction } = renderControls({
+    const { runSessionAction, sessionSettings } = renderControls({
       running: true,
       stageWhileRunning: true,
       writable: false,
     });
+    await act(async () => {
+      await sessionSettings.mock.results[0]?.value;
+    });
     const user = userEvent.setup();
-    await user.click(await permissionTrigger());
-    const item = await screen.findByRole("menuitem", { name: /^Read only/ });
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: /permissions.*accept edits/i })),
+    );
+    const item = screen.getByRole("menuitem", { name: /^Read only/ });
     expect(item).toHaveAttribute("aria-disabled", "true");
     await user.click(item);
     expect(runSessionAction).not.toHaveBeenCalled();
@@ -220,26 +230,28 @@ describe("the model in an existing Devin conversation", () => {
     "browses the model while active with settings grant %s",
     async (granted) => {
       const provider = sessionProviderCapabilities("devin")!;
-      const { runSessionAction } = renderControls({
+      const { runSessionAction, sessionSettings } = renderControls({
         running: true,
         stageWhileRunning: granted,
         hasModel: true,
         provider: { ...provider, models: { ...provider.models, fastTierIds: ["priority"] } },
       });
+      await act(async () => {
+        await sessionSettings.mock.results[0]?.value;
+      });
       const user = userEvent.setup();
       const copy = composerModelCopy["en-US"];
-      await user.click(
-        await screen.findByRole("button", { name: `${copy.chooseEffort}: Sol · Low` }),
-      );
-      const fast = await screen.findByRole("button", { name: copy.fast });
+      await user.click(screen.getByRole("button", { name: `${copy.chooseEffort}: Sol · Low` }));
+      const fast = screen.getByRole("button", { name: copy.fast });
       await user.click(fast);
-      if (granted)
-        await waitFor(() =>
-          expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
-            serviceTierId: "priority",
-          }),
-        );
-      else {
+      if (granted) {
+        await act(async () => {
+          await runSessionAction.mock.results[0]?.value;
+        });
+        expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
+          serviceTierId: "priority",
+        });
+      } else {
         expect(fast).toBeDisabled();
         expect(runSessionAction).not.toHaveBeenCalled();
       }

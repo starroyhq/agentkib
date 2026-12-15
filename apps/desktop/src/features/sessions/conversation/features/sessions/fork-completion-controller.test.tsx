@@ -453,13 +453,15 @@ describe("settings actions and their receipts", () => {
   });
 
   it.each([
-    { writable: true, readRevision: 1, denied: false, accepted: true },
+    { writable: true, readRevision: 1, denied: false, accepted: true, boundRevision: 1 },
+    { writable: true, readRevision: 1, denied: false, accepted: false, boundRevision: 0 },
+    { writable: true, readRevision: 1, denied: false, accepted: false, boundRevision: 2 },
     { writable: false, readRevision: 1, denied: false, accepted: false },
     { writable: true, readRevision: 0, denied: false, accepted: false },
     { writable: true, readRevision: 1, denied: true, accepted: false },
   ])(
     "checks the active settings write against the current host evidence %o",
-    async ({ writable, readRevision, denied, accepted }) => {
+    async ({ writable, readRevision, denied, accepted, boundRevision }) => {
       const live = { ...baseIdle("original"), status: "running", sendEnabled: false };
       const host = baseFixture(live, "codex");
       vi.mocked(host.client.sessionCapabilities).mockResolvedValue({
@@ -493,7 +495,18 @@ describe("settings actions and their receipts", () => {
       host.request.mockImplementationOnce(async (_path, body) => ({
         ...ack((body as SessionActionBody).requestId),
       }));
-      await act(async () => result.current.runSessionAction("settings", { effort: "high" }));
+      await act(async () => {
+        if (boundRevision === undefined) {
+          await result.current.runSessionAction("settings", { effort: "high" });
+        } else {
+          const attempt = result.current.writeModelSettings(
+            { effort: "high" },
+            { detached: false, boundRevision },
+          );
+          if (accepted) await attempt;
+          else await expect(attempt).rejects.toMatchObject({ controlOutcome: "not-dispatched" });
+        }
+      });
       if (accepted) {
         expect(settings).toHaveBeenCalledExactlyOnceWith("original", "codex");
         expect(host.request).toHaveBeenCalledExactlyOnceWith(
@@ -503,6 +516,79 @@ describe("settings actions and their receipts", () => {
       } else expect(host.request).not.toHaveBeenCalled();
     },
   );
+
+  it("uses a confirmed local settings receipt only when the host read proves the newer revision", async () => {
+    const live = { ...baseIdle("original"), status: "running", sendEnabled: false };
+    const host = baseFixture(live, "codex");
+    vi.mocked(host.client.sessionCapabilities).mockResolvedValue({
+      sessionId: live.sessionId,
+      executionMode: live.executionMode!,
+      status: live.status,
+      features: {
+        fork: { available: true },
+        settings: { available: true },
+        "settings-state": { available: true },
+      },
+    });
+    const available = { available: true };
+    const unavailable = { available: false };
+    const settings: SessionSettings = {
+      sessionId: live.sessionId,
+      executionMode: live.executionMode,
+      revision: 1,
+      available: true,
+      current: { modelId: "alpha" },
+      defaults: {},
+      writable: {
+        model: available,
+        effort: available,
+        mode: unavailable,
+        policy: unavailable,
+        serviceTier: unavailable,
+        restoreDefaults: unavailable,
+      },
+      options: { models: [], policies: [], serviceTiers: [] },
+    };
+    const readSettings = vi.spyOn(host.client, "sessionSettings").mockResolvedValue(settings);
+    const { result } = await open(host);
+    host.request
+      .mockImplementationOnce(async (_path, input) => ({
+        ...ack((input as SessionActionBody).requestId),
+        appliesTo: "next-turn",
+        revision: 2,
+        settings: { model: "beta" },
+      }))
+      .mockImplementationOnce(async (_path, input) => ({
+        ...ack((input as SessionActionBody).requestId),
+        appliesTo: "next-turn",
+        revision: 3,
+        settings: { model: "gamma" },
+      }));
+    await act(async () => {
+      await result.current.writeModelSettings(
+        { model: "beta" },
+        { detached: false, boundRevision: 1 },
+      );
+    });
+
+    expect(result.current.live?.revision).toBe(1);
+    const writeAgain = () =>
+      result.current.writeModelSettings({ model: "gamma" }, { detached: false, boundRevision: 2 });
+    await act(async () => {
+      await expect(writeAgain()).rejects.toMatchObject({ controlOutcome: "not-dispatched" });
+    });
+    expect(host.request).toHaveBeenCalledTimes(1);
+
+    readSettings.mockResolvedValue({ ...settings, revision: 2, selected: { modelId: "beta" } });
+    await act(async () => {
+      await writeAgain();
+    });
+    expect(host.request).toHaveBeenNthCalledWith(
+      2,
+      "managed/action",
+      expect.objectContaining({ operation: "settings", expectedRevision: 2, model: "gamma" }),
+    );
+  });
 
   it.each([
     ["codex", "settings"],

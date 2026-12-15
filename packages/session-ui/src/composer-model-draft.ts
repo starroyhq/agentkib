@@ -9,6 +9,7 @@ import {
 } from "react";
 import {
   ApiError,
+  REMOTE_ERROR_CODES,
   type Access,
   type ControlReceipt,
   type Live,
@@ -25,9 +26,11 @@ import { sessionTurnStatus } from "./session-turn-status";
 import { forgetPending, rememberPending } from "./conversation/sessions/pending-controls";
 
 type ModelFields = { model?: string; effort?: string | null; serviceTierId?: string | null };
-type RefusedField = "model" | "effort" | "settings";
+type RefusedField = "model" | "effort" | "settings" | "conflict";
+type DraftEvidence = { revision: number; selection: SessionSettingValues };
 type Draft = {
   fields: ModelFields;
+  evidence?: DraftEvidence | null;
   failed?: "refused" | "unknown";
   failedAtRevision?: number;
   refusedFields?: ModelFields;
@@ -112,6 +115,7 @@ type ModelSettlement = { status: "accepted" | "not-dispatched"; reason?: string 
 export type DraftWrite = {
   detached: boolean;
   revision?: number;
+  boundRevision?: number;
   readRevision?: boolean;
   settled?: (result: ModelSettlement) => void;
 };
@@ -142,6 +146,7 @@ type DraftVisit = {
   draft?: Draft;
   actions: DraftActions;
   revision?: number;
+  acknowledged?: DraftEvidence;
   readRevision?: boolean;
   detached?: boolean;
   timer?: ReturnType<typeof setTimeout>;
@@ -151,9 +156,50 @@ type DraftVisit = {
 };
 type DraftActions = {
   observed?: SessionSettings;
+  bindRevision: boolean;
   submit: (fields: ModelFields, mode: DraftWrite) => Promise<unknown>;
   accept: (receipt: SettingsAck, fields: ModelFields) => void;
+  refresh: () => Promise<void>;
 };
+
+function draftEvidence({ actions, acknowledged }: DraftVisit): DraftEvidence | undefined {
+  const observed = actions.observed;
+  if (!observed) return acknowledged;
+  const selection = projectedSendSettings(observed);
+  if (!selection) return;
+  return observed.revision < (acknowledged?.revision ?? -1)
+    ? acknowledged
+    : { revision: observed.revision, selection };
+}
+
+function canApplyDraft(draft: Draft, evidence: DraftEvidence | undefined) {
+  if (draft.evidence === undefined) return true;
+  if (!draft.evidence || !evidence || evidence.revision < draft.evidence.revision) return false;
+  const before = draft.evidence.selection;
+  const now = evidence.selection;
+  const fields = draft.refusedFields ?? draft.fields;
+  return (
+    before.modelId === now.modelId &&
+    (fields.effort === undefined || before.effort === now.effort) &&
+    (fields.serviceTierId === undefined || before.serviceTierId === now.serviceTierId)
+  );
+}
+
+function acknowledgedModelFields(ack: SettingsAck, fields: ModelFields): ModelFields {
+  return {
+    model: fields.model === undefined ? undefined : (ack.settings.modelId ?? ack.settings.model),
+    effort: fields.effort === undefined ? undefined : (ack.settings.effort ?? null),
+    serviceTierId: fields.serviceTierId,
+  };
+}
+
+function settingsEvidenceConflict(reason: string | undefined) {
+  return (
+    reason === REMOTE_ERROR_CODES.staleState ||
+    reason === REMOTE_ERROR_CODES.staleClaudeRevision ||
+    reason === REMOTE_ERROR_CODES.settingsChanged
+  );
+}
 
 const savedNotices = new WeakMap<WebClient, Map<string, DraftNotice>>();
 const closeModelDrafts = new Set<() => Promise<boolean>>();
@@ -167,13 +213,14 @@ export async function flushComposerModelDrafts() {
   await Promise.allSettled([...detachedWrites, ...[...closeModelDrafts].map((flush) => flush())]);
 }
 
-function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: DraftActions) {
+function useComposerModelDraft(scope: DraftScope, actions: DraftActions) {
+  const { observed } = actions;
   const [shown, setShown] = useState<DraftNotice & { scope: DraftScope }>();
-  const current = useRef<DraftVisit>({ scope, actions: { observed, submit, accept } });
+  const current = useRef<DraftVisit>({ scope, actions });
   const renderedScope = useRef(scope);
   renderedScope.current = scope;
   useLayoutEffect(() => {
-    const visit: DraftVisit = { scope, actions: { observed, submit, accept } };
+    const visit: DraftVisit = { scope, actions };
     current.current = visit;
     const saved = savedNotices.get(scope.client)?.get(scope.key);
     if (saved) {
@@ -204,7 +251,7 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
     };
   }, [scope]);
   useLayoutEffect(() => {
-    current.current.actions = { observed, submit, accept };
+    current.current.actions = actions;
   });
 
   function publish(visit: DraftVisit, notice: DraftNotice) {
@@ -241,6 +288,12 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
     visit.flushRequested ||= immediately;
     if (visit.flight) return visit.flight;
     if (!visit.draft) return Promise.resolve(true);
+    const refuseConflict = async (target = visit) => {
+      target.draft = undefined;
+      publish(target, { refusedField: "conflict" });
+      if (!target.detached) await target.actions.refresh();
+      return false;
+    };
     const drain = async () => {
       while (
         (visit.detached || current.current === visit) &&
@@ -253,12 +306,15 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
         visit.ready = false;
         const baseline = visit.actions.observed?.revision;
         const submitted = draft.refusedFields ?? draft.fields;
+        const evidence = draftEvidence(visit);
+        if (!canApplyDraft(draft, evidence)) return refuseConflict();
         let settlement: ModelSettlement | undefined;
         let unconfirmed: Draft | undefined;
         let result = await visit.actions.submit(submitted, {
           detached: visit.detached === true,
           revision: visit.revision,
-          readRevision: visit.readRevision,
+          boundRevision: draft.evidence ? evidence?.revision : undefined,
+          readRevision: draft.evidence ? false : visit.readRevision,
           settled: (receipt) => {
             settlement = receipt;
             if (!unconfirmed) return;
@@ -269,6 +325,14 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
               savedNotices.get(scope.client)?.get(scope.key)?.draft !== unconfirmed
             )
               return;
+            if (
+              unconfirmed.evidence &&
+              receipt.status === "not-dispatched" &&
+              settingsEvidenceConflict(receipt.reason)
+            ) {
+              void refuseConflict(target);
+              return;
+            }
             target.draft =
               receipt.status === "accepted"
                 ? undefined
@@ -294,13 +358,26 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
         if (result && !(result instanceof Error)) {
           visit.revision = ack?.revision;
           visit.readRevision = !ack;
+          if (ack && evidence) {
+            visit.acknowledged = {
+              revision: ack.revision,
+              selection: {
+                ...draftModelSelection(evidence.selection, acknowledgedModelFields(ack, submitted)),
+              },
+            };
+          }
           if (ack && !visit.detached) visit.actions.accept(ack, submitted);
-        }
-        if (result && !(result instanceof Error)) {
           const fields = { ...pending.fields };
           for (const key of ["model", "effort", "serviceTierId"] as const)
             if (fields[key] === draft.fields[key]) delete fields[key];
-          visit.draft = Object.keys(fields).length ? { fields } : undefined;
+          visit.draft = Object.keys(fields).length
+            ? {
+                fields,
+                evidence:
+                  pending.evidence &&
+                  (ack ? (visit.acknowledged ?? pending.evidence) : pending.evidence),
+              }
+            : undefined;
         } else {
           const fields = { ...pending.fields };
           const refusal =
@@ -312,16 +389,22 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
             for (const key of ["model", "effort", "serviceTierId"] as const)
               if (fields[key] === draft.fields[key]) delete fields[key];
             if (Object.keys(fields).length) {
-              visit.draft = { fields };
+              visit.draft = { fields, evidence: pending.evidence };
               continue;
             }
           }
           const reason = refusal && (refusal.reason ?? refusal.code).replaceAll("_", "-");
+          if (
+            draft.evidence &&
+            settingsEvidenceConflict(refusal && (refusal.reason ?? refusal.code))
+          )
+            return refuseConflict();
           if (reason === "unsupported-model" && fields.model === draft.fields.model)
             delete fields.model;
           if (reason === "unsupported-effort" && fields.effort === draft.fields.effort)
             delete fields.effort;
           visit.draft = {
+            evidence: pending.evidence,
             fields,
             failed: refused ? "refused" : "unknown",
             failedAtRevision: baseline,
@@ -355,6 +438,12 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
   function stage(fields: ModelFields) {
     const visit = current.current;
     const draft = {
+      evidence:
+        visit.draft?.evidence !== undefined
+          ? visit.draft.evidence
+          : visit.actions.bindRevision
+            ? (draftEvidence(visit) ?? null)
+            : undefined,
       fields: { ...(visit.draft?.failed === "unknown" ? {} : visit.draft?.fields), ...fields },
     };
     visit.draft = draft;
@@ -374,6 +463,7 @@ function useComposerModelDraft(scope: DraftScope, { observed, submit, accept }: 
     return (async () => {
       if (visit.draft?.failed !== "refused" && (await flush(visit))) return true;
       if (current.current !== visit || visit.detached) return false;
+      if (!visit.draft) return false;
       if (visit.draft?.failed === "refused") await flush(visit, true);
       return (
         current.current === visit &&
@@ -420,7 +510,7 @@ export function useSessionComposerModelDraft({
   sessionId,
   historyScope,
   settingsExecutionScope,
-  runtimeBootId,
+  runtime: { bootId: runtimeBootId, turnActive },
   observed,
   ready,
   write,
@@ -435,7 +525,7 @@ export function useSessionComposerModelDraft({
   sessionId: string;
   historyScope: string;
   settingsExecutionScope: string;
-  runtimeBootId?: string;
+  runtime: { bootId?: string; turnActive: boolean };
   observed?: SessionSettings;
   ready: boolean;
   write: (fields: Partial<SessionActionBody>, mode?: DraftWrite) => Promise<unknown>;
@@ -459,6 +549,8 @@ export function useSessionComposerModelDraft({
   }, [scope, modelReceiptRevision]);
   return useComposerModelDraft(scope, {
     observed,
+    bindRevision: turnActive,
+    refresh: readSettings,
     submit: async (fields, mode) => {
       if (!ready || !Object.keys(fields).length)
         return new ApiError(409, "session-state-unavailable", "not-dispatched");
@@ -489,18 +581,16 @@ export function useSessionComposerModelDraft({
           previous.value.revision > ack.revision
         )
           return previous;
-        const model = ack.settings.modelId ?? ack.settings.model;
         return {
           ...previous,
           value: {
             ...previous.value,
             revision: ack.revision,
             applicationStatus: "pending",
-            selected: draftModelSelection(previous.value.selected, {
-              model: fields.model === undefined ? undefined : model,
-              effort: fields.effort === undefined ? undefined : (ack.settings.effort ?? null),
-              serviceTierId: fields.serviceTierId,
-            }),
+            selected: draftModelSelection(
+              { ...previous.value.current, ...previous.value.selected },
+              acknowledgedModelFields(ack, fields),
+            ),
           },
         };
       });
@@ -633,6 +723,7 @@ export async function writeDetachedModelDraft({
   agent,
   fields,
   revision,
+  boundRevision,
   readRevision,
   stillAuthorized,
   desktop,
@@ -644,6 +735,7 @@ export async function writeDetachedModelDraft({
   agent?: ManagedAgent | null;
   fields: Partial<SessionActionBody>;
   revision?: number;
+  boundRevision?: number;
   readRevision?: boolean;
   stillAuthorized: () => boolean;
   desktop: boolean;
@@ -673,7 +765,7 @@ export async function writeDetachedModelDraft({
     )
       throw new ApiError(409, "session-state-unavailable", "not-dispatched");
   }
-  const expectedRevision = updated?.revision ?? revision ?? live.revision;
+  const expectedRevision = boundRevision ?? updated?.revision ?? revision ?? live.revision;
   const body = { ...fields, sessionId, bootId: access.bootId, expectedRevision, requestId };
   try {
     rememberPending(scope, {

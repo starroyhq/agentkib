@@ -982,7 +982,7 @@ export function SessionComposerControls({
     sessionId: selected,
     historyScope,
     settingsExecutionScope,
-    runtimeBootId: live?.runtimeBootId,
+    runtime: { bootId: live?.runtimeBootId, turnActive },
     observed: scopedSettings,
     ready: full && controlReady && !settingsWriteLocked,
     write: async (fields, mode) => {

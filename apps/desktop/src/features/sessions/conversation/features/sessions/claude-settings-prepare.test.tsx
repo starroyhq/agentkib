@@ -1258,8 +1258,8 @@ it.each([
     view.rerender(<SessionComposerControls session={state} {...props} />);
     const runningTrigger = screen.getByRole("button", { name: `${title}: ${label}` });
     expect(runningTrigger).toHaveClass("text-orange-600");
-    fireEvent.click(runningTrigger);
-    const activeMenu = within(await screen.findByRole("menu", { name: title }));
+    await act(async () => fireEvent.click(runningTrigger));
+    const activeMenu = within(screen.getByRole("menu", { name: title }));
     const activeChoice = activeMenu.getByRole("menuitem", { name: label });
     expect(activeChoice).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(activeChoice);

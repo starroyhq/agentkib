@@ -357,13 +357,15 @@ describe("responsive composer behavior", () => {
     await act(async () => {});
     expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
     await userEvent.click(screen.getByRole("button", { name: /Test Model/ }));
-    const dialog = await screen.findByRole("dialog");
-    expect(await within(dialog).findByRole("slider")).toBeDisabled();
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: /Execution policy: Read Only/ }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("slider")).toBeDisabled();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: /Execution policy: Read Only/ })),
+    );
     await userEvent.click(
-      within(await screen.findByRole("menu")).getByRole("menuitem", { name: /^Workspace Write/ }),
+      within(screen.getByRole("menu")).getByRole("menuitem", { name: /^Workspace Write/ }),
     );
     expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("settings", {
       policyId: "workspace-write",
@@ -389,13 +391,15 @@ describe("responsive composer behavior", () => {
     const model = await screen.findByRole("button", {
       name: /Select reasoning effort: Test Model/,
     });
-    fireEvent.click(model);
-    expect(await screen.findByRole("slider")).toBeDisabled();
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-    fireEvent.click(screen.getByRole("button", { name: /Execution policy/ }));
-    for (const option of await screen.findAllByRole("menuitem"))
+    await act(async () => fireEvent.click(model));
+    expect(screen.getByRole("slider")).toBeDisabled();
+    await userEvent.keyboard("{Escape}");
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: /Execution policy/ })),
+    );
+    for (const option of screen.getAllByRole("menuitem"))
       expect(option).toHaveAttribute("aria-disabled", "true");
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await userEvent.keyboard("{Escape}");
     expect(state.runSessionAction).not.toHaveBeenCalled();
     state = { ...state, live: { ...state.live!, status: "idle" } };
     view.rerender(<SessionComposer />);
@@ -676,10 +680,10 @@ describe("responsive composer behavior", () => {
     });
     render(<SessionComposer />);
     const picker = await screen.findByRole("button", { name: /Test Model/ });
-    fireEvent.click(picker);
-    const model = within(await screen.findByRole("dialog"));
+    await act(async () => fireEvent.click(picker));
+    const model = within(screen.getByRole("dialog"));
     expect(model.getByRole("slider")).toBeDisabled();
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await userEvent.keyboard("{Escape}");
     fireEvent.click(screen.getByRole("button", { name: "持续目标" }));
     expect(
       screen.getByRole("button", { name: sessionCopyForSurface("zh-CN", "web").goalUpdate }),

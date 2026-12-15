@@ -156,10 +156,10 @@ describe("DeepSeek Harness controls", () => {
     });
     const user = userEvent.setup();
     await user.click(model);
-    expect(await screen.findByRole("dialog")).toBeVisible();
+    expect(screen.getByRole("dialog")).toBeVisible();
     await user.keyboard("{Escape}");
-    await user.click(permissions);
-    const readOnly = await screen.findByRole("menuitem", { name: /^Read only/i });
+    await act(async () => fireEvent.click(permissions));
+    const readOnly = screen.getByRole("menuitem", { name: /^Read only/i });
     expect(readOnly).toHaveAttribute("aria-disabled", "true");
     await user.click(readOnly);
     await user.keyboard("{Escape}");

@@ -742,8 +742,8 @@ describe("Claude settings preparation", () => {
     state.live = { ...state.live!, status: "running" };
     view.rerender(<SessionComposerControls session={state} {...props} />);
     const runningTrigger = screen.getByRole("button", { name: "Tool permissions: Auto approval" });
-    fireEvent.click(runningTrigger);
-    const activeMenu = within(await screen.findByRole("menu", { name: "Tool permissions" }));
+    await act(async () => fireEvent.click(runningTrigger));
+    const activeMenu = within(screen.getByRole("menu", { name: "Tool permissions" }));
     const manual = activeMenu.getByRole("menuitem", { name: /^Manual approval/ });
     expect(manual).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(manual);

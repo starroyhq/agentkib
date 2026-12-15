@@ -705,10 +705,12 @@ describe("Codex composer", () => {
     });
     render(<SessionComposer />);
     const trigger = await screen.findByRole("button", { name: /Model/ });
-    fireEvent.click(trigger);
-    const modelList = within(await screen.findByRole("dialog"));
-    fireEvent.click(modelList.getByRole("button", { name: "选择模型: Model" }));
-    const option = await modelList.findByRole("button", { name: "Model" });
+    await act(async () => fireEvent.click(trigger));
+    const modelList = within(screen.getByRole("dialog"));
+    await act(async () =>
+      fireEvent.click(modelList.getByRole("button", { name: "选择模型: Model" })),
+    );
+    const option = modelList.getByRole("button", { name: "Model" });
     expect(option).toBeDisabled();
     fireEvent.click(option);
     expect(state.runSessionAction).not.toHaveBeenCalled();

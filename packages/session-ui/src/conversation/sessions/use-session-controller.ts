@@ -2197,10 +2197,10 @@ export function useSessionController<Words extends ControllerWords>(
       "requestId" | "bootId" | "sessionId" | "expectedRevision"
     > = {},
     draftItems?: OutcomeDraftItems,
-    modelDraftMode?: DraftWrite,
+    draft?: DraftWrite,
   ) {
     const draftAtClick = sendDraftVersion.current?.draft;
-    const modelDraftWrite = !!modelDraftMode;
+    const modelDraftWrite = !!draft;
     const settingsAction = isSessionSettingsAction(action);
     const settingsLocked = (state: Live | undefined, grants = capabilities) =>
       settingsAction && settingsTurnLocked(action, fields, state, grants, selectedAgent);
@@ -2301,6 +2301,15 @@ export function useSessionController<Words extends ControllerWords>(
         : refresh(false, true));
     }
     const checked = queueAppend ? capabilities : await verifyCapabilities();
+    const confirmed = draft && modelRevision();
+    const expectedRevision = draft?.boundRevision ?? confirmed ?? live.revision ?? 0;
+    const settingsAdmitted =
+      !settingsAction ||
+      (await admitSettingsTurn(client, { action, fields, expectedRevision, confirmed }, liveValue, {
+        live,
+        checked,
+        session,
+      }));
     const next = liveValue.current;
     const ended = action === "steer" && turnControls.steerTurnEnded(live, next, fields.turnId);
     if (
@@ -2330,6 +2339,7 @@ export function useSessionController<Words extends ControllerWords>(
       next?.sessionId !== id ||
       (queueAppend ? !currentQueueScope() : next.status !== live.status) ||
       settingsLocked(next, checked) ||
+      (settingsAction && (!settingsAdmitted || !stillCurrent() || next.activity !== live.activity)) ||
       (dismissingOwnerWait && !canDismissOwnerWait(next)) ||
       (next.activity === "compacting" && blockedWhileCompacting(action)) ||
       !checked?.features[action]?.available ||
@@ -2374,8 +2384,6 @@ export function useSessionController<Words extends ControllerWords>(
     const perform = (body: SessionActionBody) =>
       dispatchSessionAction(client, sessionAgent, action, body);
     if (settingsContext) {
-      const expectedRevision =
-        (modelDraftWrite ? modelRevision() : undefined) ?? live.revision ?? 0;
       const entry = { requestId, sessionId: id, kind: action, expectedRevision, runtimeBootId };
       const matches = verifySettingsReadback(desktop, runtimeBootId, expectedRevision, liveValue);
       const readBack = () =>
@@ -2390,7 +2398,7 @@ export function useSessionController<Words extends ControllerWords>(
       try {
         try {
           rememberPending(scope, entry);
-          trackModelDraftReceipt(client, requestId, modelDraftMode);
+          trackModelDraftReceipt(client, requestId, draft);
           durablePending.current = readPending(scope);
         } catch {
           if (desktop || modelDraftWrite)

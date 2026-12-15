@@ -271,8 +271,8 @@ describe("Codex composer quick model settings", () => {
     render(<SessionComposerControls session={state} {...props} />);
     const trigger = await screen.findByRole("button", { name: /Select reasoning effort: Sol/ });
     expect(trigger).toHaveTextContent(/^Sol High$/);
-    fireEvent.click(trigger);
-    expect(await screen.findByRole("slider")).toBeDisabled();
+    await act(async () => fireEvent.click(trigger));
+    expect(screen.getByRole("slider")).toBeDisabled();
     expect(state.runSessionAction).not.toHaveBeenCalled();
   });
 
@@ -300,15 +300,17 @@ describe("Codex composer quick model settings", () => {
     const view = render(<SessionComposerControls session={state} {...props} />);
 
     const model = await screen.findByRole("button", { name: /Select reasoning effort: Sol/ });
-    fireEvent.click(model);
-    expect(await screen.findByRole("slider")).toBeDisabled();
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-    fireEvent.click(screen.getByRole("button", { name: /Execution policy: First policy/ }));
-    expect(await screen.findByRole("menuitem", { name: "Second policy" })).toHaveAttribute(
+    await act(async () => fireEvent.click(model));
+    expect(screen.getByRole("slider")).toBeDisabled();
+    await act(async () => fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" }));
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: /Execution policy: First policy/ })),
+    );
+    expect(screen.getByRole("menuitem", { name: "Second policy" })).toHaveAttribute(
       "aria-disabled",
       "true",
     );
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await act(async () => fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" }));
     expect(state.runSessionAction).not.toHaveBeenCalled();
     state = { ...state, live: { ...state.live!, status: "idle" } };
     view.rerender(<SessionComposerControls session={state} {...props} />);

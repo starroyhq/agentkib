@@ -57,6 +57,12 @@ function subscribeReducedMotion(onChange: () => void): () => void {
   return () => {};
 }
 
+function cancelAnimationSafely(animation: Animation | null | undefined) {
+  if (!animation) return;
+  animation.onfinish = null;
+  animation.cancel();
+}
+
 export function prefersReducedMotion(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -291,6 +297,21 @@ export function useWorkerDrawerMotion({
   const pendingHoldAnimationRef = useRef<Animation | null>(null);
   const pendingBodyHoldAnimationRef = useRef<Animation | null>(null);
 
+  const clearPendingHold = () => {
+    cancelAnimationSafely(pendingHoldAnimationRef.current);
+    pendingHoldAnimationRef.current = null;
+    cancelAnimationSafely(pendingBodyHoldAnimationRef.current);
+    pendingBodyHoldAnimationRef.current = null;
+  };
+
+  const cancelActiveAnimation = () => {
+    const active = activeAnimationRef.current;
+    if (!active) return;
+    activeAnimationRef.current = null;
+    cancelAnimationSafely(active.animation);
+    cancelAnimationSafely(active.bodyAnimation);
+  };
+
   const transitionKey = buildTransitionKey(model, expanded, showOverTenBanner, showDropBanner);
   const transitionMeta = buildTransitionMeta(model, expanded);
 
@@ -330,31 +351,6 @@ export function useWorkerDrawerMotion({
         : 0;
       const dropBannerHeight = dropBannerRef.current?.getBoundingClientRect().height ?? 0;
       return borderTop + measuredHeader + overTenHeight + dropBannerHeight;
-    };
-
-    const clearPendingHold = () => {
-      if (pendingHoldAnimationRef.current) {
-        pendingHoldAnimationRef.current.onfinish = null;
-        pendingHoldAnimationRef.current.cancel();
-        pendingHoldAnimationRef.current = null;
-      }
-      if (pendingBodyHoldAnimationRef.current) {
-        pendingBodyHoldAnimationRef.current.onfinish = null;
-        pendingBodyHoldAnimationRef.current.cancel();
-        pendingBodyHoldAnimationRef.current = null;
-      }
-    };
-
-    const cancelActiveAnimation = () => {
-      if (activeAnimationRef.current) {
-        activeAnimationRef.current.animation.onfinish = null;
-        activeAnimationRef.current.animation.cancel();
-        if (activeAnimationRef.current.bodyAnimation) {
-          activeAnimationRef.current.bodyAnimation.onfinish = null;
-          activeAnimationRef.current.bodyAnimation.cancel();
-        }
-        activeAnimationRef.current = null;
-      }
     };
 
     // Release finished hold animations once React has committed the unmount of exiting content.
@@ -566,39 +562,13 @@ export function useWorkerDrawerMotion({
 
   useEffect(() => {
     return () => {
-      if (activeAnimationRef.current) {
-        activeAnimationRef.current.animation.onfinish = null;
-        activeAnimationRef.current.animation.cancel();
-        if (activeAnimationRef.current.bodyAnimation) {
-          activeAnimationRef.current.bodyAnimation.onfinish = null;
-          activeAnimationRef.current.bodyAnimation.cancel();
-        }
-        activeAnimationRef.current = null;
-      }
-      if (pendingHoldAnimationRef.current) {
-        pendingHoldAnimationRef.current.onfinish = null;
-        pendingHoldAnimationRef.current.cancel();
-        pendingHoldAnimationRef.current = null;
-      }
-      if (pendingBodyHoldAnimationRef.current) {
-        pendingBodyHoldAnimationRef.current.onfinish = null;
-        pendingBodyHoldAnimationRef.current.cancel();
-        pendingBodyHoldAnimationRef.current = null;
-      }
+      cancelActiveAnimation();
+      clearPendingHold();
     };
   }, []);
 
   const takeOverForDrag = (): number | undefined => {
-    if (pendingHoldAnimationRef.current) {
-      pendingHoldAnimationRef.current.onfinish = null;
-      pendingHoldAnimationRef.current.cancel();
-      pendingHoldAnimationRef.current = null;
-    }
-    if (pendingBodyHoldAnimationRef.current) {
-      pendingBodyHoldAnimationRef.current.onfinish = null;
-      pendingBodyHoldAnimationRef.current.cancel();
-      pendingBodyHoldAnimationRef.current = null;
-    }
+    clearPendingHold();
     const active = activeAnimationRef.current;
     if (!active) return undefined;
     const shell = shellRef.current;
@@ -608,13 +578,7 @@ export function useWorkerDrawerMotion({
       active,
       settledHeightRef.current,
     );
-    active.animation.onfinish = null;
-    active.animation.cancel();
-    if (active.bodyAnimation) {
-      active.bodyAnimation.onfinish = null;
-      active.bodyAnimation.cancel();
-    }
-    activeAnimationRef.current = null;
+    cancelActiveAnimation();
     settledHeightRef.current = visualHeight;
     return visualHeight;
   };

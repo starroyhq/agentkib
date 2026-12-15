@@ -13,6 +13,11 @@ import { SessionDirectory } from "./SessionDirectory";
 import { useSessionHub } from "./SessionHubContext";
 import { filterSessions } from "./session-catalog";
 import { useSessionViewStore } from "./session-view-store";
+import {
+  normalizeSavedWorkerDrawerHeight,
+  resolveWorkerDrawerResizeCommit,
+  workerDrawerHeightUpperBound,
+} from "./worker-drawer-height";
 import { workerDrawerCopy } from "./worker-drawer-copy";
 
 const SPEC_PANEL_DURATION_MS = 260;
@@ -1260,6 +1265,213 @@ describe("SidebarWorkerDrawer motion & exit isolation", () => {
         clientHeightSpy.mockRestore();
       }
     } finally {
+      vi.stubGlobal("ResizeObserver", originalResizeObserver);
+    }
+  });
+
+  it("F3a / F3b / S2: shares unified bounds across drag, keyboard, and window resize while keeping >= 180px upper scrollport", () => {
+    const observers: Array<{ target: Element; callback: ResizeObserverCallback }> = [];
+    const originalResizeObserver = globalThis.ResizeObserver;
+    class FakeResizeObserver {
+      callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+      }
+      observe(target: Element) {
+        observers.push({ target, callback: this.callback });
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    let directoryHeight = 1136;
+    let headerHeight = 128;
+    const treeMarginBottom = 4;
+
+    const clientHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("session-directory")) return directoryHeight;
+        if (this.classList.contains("session-directory-header")) return headerHeight;
+        return 0;
+      });
+    const offsetHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("session-directory")) return directoryHeight;
+        if (this.classList.contains("session-directory-header")) return headerHeight;
+        return 0;
+      });
+    const baseGetComputedStyle = window.getComputedStyle.bind(window);
+    const computedStyleSpy = vi
+      .spyOn(window, "getComputedStyle")
+      .mockImplementation((element: Element, pseudo?: string | null) => {
+        const style = baseGetComputedStyle(element, pseudo);
+        if (
+          element instanceof HTMLElement &&
+          element.classList.contains("session-directory-tree")
+        ) {
+          return new Proxy(style, {
+            get(target, prop) {
+              if (prop === "marginBottom") return `${treeMarginBottom}px`;
+              const value = Reflect.get(target, prop, target);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        }
+        return style;
+      });
+
+    const notifyLayout = () => {
+      act(() => {
+        for (const entry of observers) {
+          entry.callback([], {} as ResizeObserver);
+        }
+      });
+    };
+
+    try {
+      useSessionViewStore.setState({ workerDrawerOpen: true, workerDrawerHeight: 240 });
+      const lead = makeSession({
+        id: "lead-bounds",
+        title: "统一约束主控",
+        orchestration: { role: "lead", workers: 2, paused: false },
+      });
+      const w1 = makeSession({
+        id: "w-bounds-1",
+        title: "成员 A",
+        orchestration: { role: "worker", leadId: lead.id, name: "a" },
+      });
+      const w2 = makeSession({
+        id: "w-bounds-2",
+        title: "成员 B",
+        orchestration: { role: "worker", leadId: lead.id, name: "b" },
+      });
+      hub.sessions = [lead, w1, w2];
+      hub.selected = lead;
+
+      const { container } = renderDirectory();
+      const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+      const surface = drawer.querySelector<HTMLElement>(".worker-drawer")!;
+      const separator = within(drawer).getByRole("separator", {
+        name: workerDrawerCopy["zh-CN"].resizeLabel,
+      });
+
+      // F3a: Tall window (directory 1136px, overhead 132px -> 60% cap = 681px).
+      // Dragging 240 -> 650px must NOT snap back to 600px on release.
+      expect(surface.style.height).toBe("240px");
+      fireEvent.pointerDown(separator, { button: 0, clientY: 900 });
+      fireEvent.pointerMove(window, { clientY: 490 });
+      expect(surface.style.height).toBe("650px");
+      fireEvent.pointerUp(window);
+      expect(surface.style.height).toBe("650px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(650);
+      expect(localStorage.getItem("agentkib.worker-drawer-height")).toBe("650");
+
+      // Keyboard ArrowUp across 650 -> 674 -> 681 (60% cap), then another ArrowUp is a no-op.
+      fireEvent.keyDown(separator, { key: "ArrowUp" });
+      expect(surface.style.height).toBe("674px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(674);
+      fireEvent.keyDown(separator, { key: "ArrowUp" });
+      expect(surface.style.height).toBe("681px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(681);
+      fireEvent.keyDown(separator, { key: "ArrowUp" });
+      expect(surface.style.height).toBe("681px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(681);
+
+      // S2: Standard 780px window (directory 716px, header 128 + tree marginBottom 4 = 132px).
+      // Upper scrollable tree must retain >= 180px -> max drawer height is 716 - 132 - 180 = 404px (NOT 429px!).
+      directoryHeight = 716;
+      notifyLayout();
+      expect(surface.style.height).toBe("404px");
+      expect(directoryHeight - (headerHeight + treeMarginBottom) - 404).toBe(180);
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(681);
+
+      // Drag down to 400px at 716px height -> upper tree has 184px, saved height becomes 400px.
+      fireEvent.pointerDown(separator, { button: 0, clientY: 300 });
+      fireEvent.pointerMove(window, { clientY: 304 });
+      expect(surface.style.height).toBe("400px");
+      fireEvent.pointerUp(window);
+      expect(surface.style.height).toBe("400px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(400);
+
+      // Trying to drag above 404px at 716px height clamps both preview and settled height to 404px.
+      fireEvent.pointerDown(separator, { button: 0, clientY: 300 });
+      fireEvent.pointerMove(window, { clientY: 200 });
+      expect(surface.style.height).toBe("404px");
+      fireEvent.pointerUp(window);
+      expect(surface.style.height).toBe("404px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(404);
+
+      // Reset preference back to 400px and shrink to 680px window (directory 616px).
+      useSessionViewStore.getState().setWorkerDrawerHeight(400);
+      directoryHeight = 616;
+      notifyLayout();
+      // S2: 616 - 132 - 180 = 304px (NOT 369px!). Saved preference stays 400px.
+      expect(surface.style.height).toBe("304px");
+      expect(directoryHeight - (headerHeight + treeMarginBottom) - 304).toBe(180);
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(400);
+
+      // F3b: Pressing ArrowUp at ceiling keeps display at 304px AND preserves saved 400px!
+      fireEvent.keyDown(separator, { key: "ArrowUp" });
+      expect(surface.style.height).toBe("304px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(400);
+      expect(localStorage.getItem("agentkib.worker-drawer-height")).toBe("400");
+
+      // Restoring to 716px restores full 400px preference!
+      directoryHeight = 716;
+      notifyLayout();
+      expect(surface.style.height).toBe("400px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(400);
+
+      // Shrink again to 616px (display 304px) and press ArrowDown -> actually shrinks to 280px & persists 280px.
+      directoryHeight = 616;
+      notifyLayout();
+      expect(surface.style.height).toBe("304px");
+      fireEvent.keyDown(separator, { key: "ArrowDown" });
+      expect(surface.style.height).toBe("280px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(280);
+      expect(localStorage.getItem("agentkib.worker-drawer-height")).toBe("280");
+
+      // Dynamic header growth (e.g. agent filter bar appears: 128 -> 160px) shrinks ceiling from 304 -> 272px.
+      headerHeight = 160;
+      notifyLayout();
+      expect(surface.style.height).toBe("272px");
+      expect(directoryHeight - (headerHeight + treeMarginBottom) - 272).toBe(180);
+
+      // Persistence normalization keeps tall-window preferences (>600px) intact and enforces 120px minimum.
+      expect(normalizeSavedWorkerDrawerHeight(650)).toBe(650);
+      expect(normalizeSavedWorkerDrawerHeight(681.4)).toBe(681);
+      expect(normalizeSavedWorkerDrawerHeight(80)).toBe(120);
+      expect(normalizeSavedWorkerDrawerHeight(Number.NaN)).toBeUndefined();
+      expect(workerDrawerHeightUpperBound({ containerHeight: 1136, nonScrollOverhead: 132 })).toBe(
+        681,
+      );
+      expect(workerDrawerHeightUpperBound({ containerHeight: 716, nonScrollOverhead: 132 })).toBe(
+        404,
+      );
+      expect(workerDrawerHeightUpperBound({ containerHeight: 616, nonScrollOverhead: 132 })).toBe(
+        304,
+      );
+      expect(
+        resolveWorkerDrawerResizeCommit({
+          startDisplayHeight: 304,
+          nextDisplayHeight: 304,
+          savedHeight: 400,
+        }),
+      ).toBeUndefined();
+      expect(
+        resolveWorkerDrawerResizeCommit({
+          startDisplayHeight: 304,
+          nextDisplayHeight: 280,
+          savedHeight: 400,
+        }),
+      ).toBe(280);
+    } finally {
+      computedStyleSpy.mockRestore();
+      offsetHeightSpy.mockRestore();
+      clientHeightSpy.mockRestore();
       vi.stubGlobal("ResizeObserver", originalResizeObserver);
     }
   });

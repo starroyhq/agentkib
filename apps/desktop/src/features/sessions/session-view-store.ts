@@ -4,6 +4,7 @@ import type { ConversationPanel } from "./conversation-panel-commands";
 import { sessionCollection } from "@agentkib/runtime-protocol";
 import { isSessionListed } from "./session-catalog";
 import type { HostSessionProjectAgent } from "./worker-drawer-dnd";
+import { normalizeSavedWorkerDrawerHeight } from "./worker-drawer-height";
 
 export type RequestedConversationPanel = { sessionId: string; panel: ConversationPanel };
 export type HistoryContinuationRequest = {
@@ -22,8 +23,6 @@ export type SessionRecordFilter = "current" | "archived" | "metadata" | "all";
 const SESSION_DIRECTORY_ORDER_STORAGE_KEY = "agentkib.session-directory-order";
 const RETIRED_COLLAPSED_LEADS_STORAGE_KEY = "agentkib.session-directory-collapsed-leads";
 const WORKER_DRAWER_HEIGHT_STORAGE_KEY = "agentkib.worker-drawer-height";
-const MIN_SAVED_DRAWER_HEIGHT = 120;
-const MAX_SAVED_DRAWER_HEIGHT = 600;
 
 export function normalizeDirectoryOrder(savedOrder: string[], availableIds: string[]) {
   const available = new Set(availableIds);
@@ -127,19 +126,16 @@ function initialWorkerDrawerHeight(): number | undefined {
     const value = localStorage?.getItem(WORKER_DRAWER_HEIGHT_STORAGE_KEY);
     if (!value) return undefined;
     const parsed = Number(JSON.parse(value));
-    if (!Number.isFinite(parsed)) return undefined;
-    return Math.max(MIN_SAVED_DRAWER_HEIGHT, Math.min(MAX_SAVED_DRAWER_HEIGHT, Math.round(parsed)));
+    return normalizeSavedWorkerDrawerHeight(parsed);
   } catch {
     return undefined;
   }
 }
 
 function persistWorkerDrawerHeight(height: number) {
-  const clamped = Math.max(
-    MIN_SAVED_DRAWER_HEIGHT,
-    Math.min(MAX_SAVED_DRAWER_HEIGHT, Math.round(height)),
-  );
-  storeDirectoryPreference(WORKER_DRAWER_HEIGHT_STORAGE_KEY, clamped);
+  const normalized = normalizeSavedWorkerDrawerHeight(height);
+  if (normalized === undefined) return;
+  storeDirectoryPreference(WORKER_DRAWER_HEIGHT_STORAGE_KEY, normalized);
 }
 
 // Compatibility: Remove legacy collapsed-leads preference key after P29 retired sidebar subtrees.
@@ -259,12 +255,10 @@ export const useSessionViewStore = create<{
         : state.workerDrawerFocusTick,
     })),
   setWorkerDrawerHeight: (height) => {
-    const clamped = Math.max(
-      MIN_SAVED_DRAWER_HEIGHT,
-      Math.min(MAX_SAVED_DRAWER_HEIGHT, Math.round(height)),
-    );
-    persistWorkerDrawerHeight(clamped);
-    set({ workerDrawerHeight: clamped });
+    const normalized = normalizeSavedWorkerDrawerHeight(height);
+    if (normalized === undefined) return;
+    persistWorkerDrawerHeight(normalized);
+    set({ workerDrawerHeight: normalized });
   },
   setWorkerDrawerAvailability: (next) =>
     set((state) => {

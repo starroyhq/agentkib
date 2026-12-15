@@ -38,33 +38,18 @@ import { useSessionViewStore } from "./session-view-store";
 import { useWorkerDrawerMotion, type WorkerDrawerSnapshot } from "./useWorkerDrawerMotion";
 import { workerDrawerCopy } from "./worker-drawer-copy";
 import type { DrawerProviderAccess, WorkerDrawerModel } from "./worker-drawer-dnd";
-
-const MIN_DRAWER_HEIGHT = 120;
-const MIN_UPPER_LIST_HEIGHT = 180;
-const DEFAULT_MIN_HEIGHT = 160;
-const DEFAULT_MAX_HEIGHT = 360;
-const EMPTY_DRAWER_HEIGHT = 116;
+import {
+  clampWorkerDrawerHeight,
+  measureWorkerDrawerLayout,
+  resolveWorkerDrawerHeight,
+  resolveWorkerDrawerResizeCommit,
+  UNMEASURED_WORKER_DRAWER_LAYOUT,
+  WORKER_DRAWER_EMPTY_HEIGHT,
+  WORKER_DRAWER_KEYBOARD_STEP,
+  type WorkerDrawerLayoutBounds,
+} from "./worker-drawer-height";
 
 function noop() {}
-
-function clampDrawerHeight(requested: number, containerHeight: number): number {
-  const maxByRatio = Math.floor(containerHeight * 0.6);
-  const maxByUpper = Math.max(MIN_DRAWER_HEIGHT, containerHeight - MIN_UPPER_LIST_HEIGHT);
-  const upperBound =
-    containerHeight > 0
-      ? Math.max(MIN_DRAWER_HEIGHT, Math.min(maxByRatio, maxByUpper))
-      : DEFAULT_MAX_HEIGHT;
-  return Math.max(MIN_DRAWER_HEIGHT, Math.min(upperBound, Math.round(requested)));
-}
-
-function defaultDrawerHeight(containerHeight: number): number {
-  if (containerHeight <= 0) return 220;
-  const preferred = Math.round(containerHeight * 0.36);
-  return clampDrawerHeight(
-    Math.max(DEFAULT_MIN_HEIGHT, Math.min(DEFAULT_MAX_HEIGHT, preferred)),
-    containerHeight,
-  );
-}
 
 export function SidebarWorkerDrawer({
   model,
@@ -158,7 +143,9 @@ export function SidebarWorkerDrawer({
   const [localStatusRevision, setLocalStatusRevision] = useState(0);
   const [stoppingWorkerId, setStoppingWorkerId] = useState<string>();
   const [draggingHeight, setDraggingHeight] = useState<number>();
-  const [containerHeight, setContainerHeight] = useState(0);
+  const [layoutBounds, setLayoutBounds] = useState<WorkerDrawerLayoutBounds>(
+    UNMEASURED_WORKER_DRAWER_LAYOUT,
+  );
 
   const liveOwnerLeadId =
     model.kind === "hidden" || model.kind === "disabled" ? undefined : model.ownerLead.id;
@@ -173,13 +160,20 @@ export function SidebarWorkerDrawer({
   useLayoutEffect(() => {
     if (!directoryElement) return;
     const measure = () => {
-      const next = directoryElement.clientHeight;
-      setContainerHeight((prev) => (prev === next ? prev : next));
+      const next = measureWorkerDrawerLayout(directoryElement);
+      setLayoutBounds((prev) =>
+        prev.containerHeight === next.containerHeight &&
+        prev.nonScrollOverhead === next.nonScrollOverhead
+          ? prev
+          : next,
+      );
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
     observer.observe(directoryElement);
+    const headerElement = directoryElement.querySelector<HTMLElement>(".session-directory-header");
+    if (headerElement) observer.observe(headerElement);
     return () => observer.disconnect();
   }, [directoryElement]);
 
@@ -259,12 +253,10 @@ export function SidebarWorkerDrawer({
   }, [liveCanResize, liveOwnerLeadId]);
 
   const liveExpandedHeight = liveIsEmpty
-    ? EMPTY_DRAWER_HEIGHT
+    ? WORKER_DRAWER_EMPTY_HEIGHT
     : draggingHeight !== undefined
       ? draggingHeight
-      : savedHeight !== undefined
-        ? clampDrawerHeight(savedHeight, containerHeight)
-        : defaultDrawerHeight(containerHeight);
+      : resolveWorkerDrawerHeight(savedHeight, layoutBounds);
   const liveOverTen =
     model.kind !== "hidden" &&
     model.kind !== "disabled" &&
@@ -322,24 +314,31 @@ export function SidebarWorkerDrawer({
     [dialogs, locale, onChanged, stoppingWorkerId],
   );
 
+  const readLayoutBounds = () =>
+    directoryElement ? measureWorkerDrawerLayout(directoryElement) : layoutBounds;
+
+  const syncLayoutBounds = (next: WorkerDrawerLayoutBounds) => {
+    setLayoutBounds((prev) =>
+      prev.containerHeight === next.containerHeight &&
+      prev.nonScrollOverhead === next.nonScrollOverhead
+        ? prev
+        : next,
+    );
+  };
+
   const handleResizePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || isExitingDrawer || !liveCanResize) return;
     event.preventDefault();
     activeResizeDragRef.current?.();
 
-    const readContainerHeight = () => directoryElement?.clientHeight ?? containerHeight;
-    const currentContainerHeight = readContainerHeight();
-    if (currentContainerHeight !== containerHeight) {
-      setContainerHeight(currentContainerHeight);
-    }
+    const currentBounds = readLayoutBounds();
+    syncLayoutBounds(currentBounds);
     const startY = event.clientY;
     const animatedHeight = takeOverForDrag();
     const startHeight =
       animatedHeight !== undefined
-        ? clampDrawerHeight(animatedHeight, currentContainerHeight)
-        : savedHeight !== undefined
-          ? clampDrawerHeight(savedHeight, currentContainerHeight)
-          : defaultDrawerHeight(currentContainerHeight);
+        ? clampWorkerDrawerHeight(animatedHeight, currentBounds)
+        : resolveWorkerDrawerHeight(savedHeight, currentBounds);
     let latest = startHeight;
     let hasMoved = false;
     let finished = false;
@@ -367,7 +366,7 @@ export function SidebarWorkerDrawer({
       const deltaY = startY - moveEvent.clientY;
       if (!hasMoved && Math.abs(deltaY) < 1) return;
       hasMoved = true;
-      latest = clampDrawerHeight(startHeight + deltaY, readContainerHeight());
+      latest = clampWorkerDrawerHeight(startHeight + deltaY, readLayoutBounds());
       setDraggingHeight(latest);
     };
 
@@ -379,9 +378,14 @@ export function SidebarWorkerDrawer({
         activeResizeDragRef.current = null;
       }
       setDraggingHeight(undefined);
-      // Do not overwrite saved height on zero-displacement clicks or ceiling-clamped nudges.
-      if (hasMoved && (savedHeight === undefined || latest !== startHeight)) {
-        setSavedHeight(latest);
+      if (!hasMoved) return;
+      const nextToSave = resolveWorkerDrawerResizeCommit({
+        startDisplayHeight: startHeight,
+        nextDisplayHeight: latest,
+        savedHeight,
+      });
+      if (nextToSave !== undefined) {
+        setSavedHeight(nextToSave);
       }
     };
 
@@ -396,13 +400,20 @@ export function SidebarWorkerDrawer({
     if (isExitingDrawer || !liveCanResize) return;
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
     event.preventDefault();
-    const currentContainerHeight = directoryElement?.clientHeight ?? containerHeight;
-    const current =
-      savedHeight !== undefined
-        ? clampDrawerHeight(savedHeight, currentContainerHeight)
-        : defaultDrawerHeight(currentContainerHeight);
-    const delta = event.key === "ArrowUp" ? 24 : -24;
-    setSavedHeight(clampDrawerHeight(current + delta, currentContainerHeight));
+    const currentBounds = readLayoutBounds();
+    syncLayoutBounds(currentBounds);
+    const startHeight = resolveWorkerDrawerHeight(savedHeight, currentBounds);
+    const delta =
+      event.key === "ArrowUp" ? WORKER_DRAWER_KEYBOARD_STEP : -WORKER_DRAWER_KEYBOARD_STEP;
+    const nextHeight = clampWorkerDrawerHeight(startHeight + delta, currentBounds);
+    const nextToSave = resolveWorkerDrawerResizeCommit({
+      startDisplayHeight: startHeight,
+      nextDisplayHeight: nextHeight,
+      savedHeight,
+    });
+    if (nextToSave !== undefined) {
+      setSavedHeight(nextToSave);
+    }
   };
 
   // Row E: hidden completely (0px, U140) once any exit animation finishes.

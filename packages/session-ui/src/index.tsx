@@ -239,7 +239,6 @@ export {
 export { type SendWhileRunning } from "@agentkib/web-client";
 export {
   SendWhileRunningProvider,
-  useSendWhileRunning,
   useSendWhileRunningSetting,
 } from "./conversation/preferences/send-while-running-provider";
 export {

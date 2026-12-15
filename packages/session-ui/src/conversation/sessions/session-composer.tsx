@@ -90,7 +90,7 @@ import {
   matchesAlternateFollowUpShortcut,
   runningSendAction,
 } from "../preferences/send-while-running";
-import { useSendWhileRunning } from "../preferences/send-while-running-provider";
+import { useSendWhileRunningSetting } from "../preferences/send-while-running-provider";
 import type {
   SessionComposerControlsProps,
   ComposerControlsHandle,
@@ -298,7 +298,8 @@ export function SessionComposer({
   const draftEdits = useRef(0);
   const pendingAcceptedCleanup = useRef(false);
   const lastSendAction = useRef<"send" | "steer" | "queue-add">("send");
-  const followUpPreference = useSendWhileRunning();
+  const { getMode: getFollowUpPreference } = useSendWhileRunningSetting();
+  const followUpPreference = getFollowUpPreference();
   const [error, setError] = useState("");
   const { resources, setResources } = session.resourceDraft ?? emptyResourceDraft;
   const workspaceId = current?.workspace_id;
@@ -766,6 +767,7 @@ export function SessionComposer({
       readOnlyTerminalWait ||
       (action === "queue-add" && !queueAddReady) ||
       (action === "steer" && !steerReady) ||
+      (action !== "send" && steerOffered && followUpRequired && !hasCurrentFollowUpPreference()) ||
       session.blocksOutcome?.(action) ||
       (startupGoal && action !== "send") ||
       !online ||
@@ -983,7 +985,9 @@ export function SessionComposer({
   // during preflight and the host supports semantic send admission.
   const serialTurn = serialQueue && online ? sessionTurnStatus(selected, live) : undefined;
   const followUp = running || compacting || !!serialTurn;
-  const runningAction = runningSendAction(steerOffered ? followUpPreference : "queue");
+  const hasCurrentFollowUpPreference = () =>
+    followUpPreference !== undefined && getFollowUpPreference() === followUpPreference;
+  const runningAction = runningSendAction((steerOffered && followUpPreference) || "queue");
   // The shortcut also replaces the old menu for explicitly adding to an idle serial queue.
   const alternateAction =
     followUp && steerOffered
@@ -996,7 +1000,9 @@ export function SessionComposer({
     !session.blocksOutcome?.(action) &&
     (action === "queue-add" ? queueAddReady : !compacting && steerReady);
   const followUpRequired = followUp || queueHeld || (serialQueue && !canSubmit);
-  const runningReady = !localCommandReady && followUpRequired && canFollowUp(runningAction);
+  const checkingFollowUp = followUpRequired && steerOffered && followUpPreference === undefined;
+  const runningReady =
+    !localCommandReady && followUpRequired && !checkingFollowUp && canFollowUp(runningAction);
   const directReady = localCommandReady || (!followUpRequired && canSubmit);
   const canPromptForMessage =
     resourceNeedsMessage && ready && directReady && !draftUnknown && !busy && !submitted;
@@ -1019,7 +1025,11 @@ export function SessionComposer({
     );
   // Manual compaction may have no turn to stop.
   const serialStopTarget = serialTurn?.kind === "compacting" ? !!serialTurn.turnId : !!serialTurn;
-  const stopping = !localCommandReady && !runningReady && (stopAllowed || serialStopTarget);
+  const stopping =
+    !localCommandReady &&
+    !runningReady &&
+    !(checkingFollowUp && canSendFollowUp) &&
+    (stopAllowed || serialStopTarget);
   const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
   useEffect(() => {
     const first = firstMessage.current;
@@ -1074,7 +1084,9 @@ export function SessionComposer({
   ) : (
     <ComposerPrimaryAction
       label={
-        runningReady || (queueHeld && !localCommandReady && !!draft.trim()) ? runningLabel : t.send
+        runningReady || (!checkingFollowUp && queueHeld && !localCommandReady && !!draft.trim())
+          ? runningLabel
+          : t.send
       }
       title={runningReady ? runningTitle : undefined}
       loading={waitingForSettings || showSending}

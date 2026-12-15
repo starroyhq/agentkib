@@ -411,6 +411,118 @@ describe("composer sending shortcuts", () => {
     });
   });
 
+  it.each(["queue", "steer"] as const)(
+    "keeps the draft after an invalidation read fails, then uses the new %s mode",
+    async (preference) => {
+      runningFixture();
+      const previous = preference === "queue" ? "steer" : "queue";
+      const read = vi
+        .fn<() => Promise<{ preference: SendWhileRunning }>>()
+        .mockResolvedValueOnce({ preference: previous })
+        .mockRejectedValueOnce(new Error("502"))
+        .mockResolvedValue({ preference });
+      let notify!: () => void;
+      const source = {
+        sendWhileRunningPreference: read,
+        onSendWhileRunningChanged(listener: () => void) {
+          notify = listener;
+          return () => {};
+        },
+      };
+      render(
+        <SendWhileRunningProvider source={source}>
+          <SessionComposer />
+        </SendWhileRunningProvider>,
+      );
+      const copy = sessionCopy["en-US"];
+      const input = screen.getByRole("textbox", { name: "Message" });
+      const label = preference === "queue" ? copy.queueAdd : copy.steer;
+      fireEvent.change(input, { target: { value: "Keep this draft through the failed read" } });
+      expect(
+        await screen.findByRole("button", {
+          name: previous === "queue" ? copy.queueAdd : copy.steer,
+        }),
+      ).toBeEnabled();
+
+      vi.useFakeTimers();
+      try {
+        await act(async () => {
+          notify();
+          fireEvent.keyDown(input, { key: "Enter" });
+        });
+        expect(read).toHaveBeenCalledTimes(2);
+        await act(async () => {
+          fireEvent.keyDown(input, { key: "Enter" });
+          fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+        });
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+        expect(input).toHaveValue("Keep this draft through the failed read");
+        await act(async () => vi.advanceTimersByTimeAsync(1000));
+        expect(read).toHaveBeenCalledTimes(3);
+        expect(doubles.runSessionAction).not.toHaveBeenCalled();
+        expect(screen.getByRole("button", { name: label })).toBeEnabled();
+      } finally {
+        vi.useRealTimers();
+      }
+
+      await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith(
+        preference === "queue" ? "queue-add" : "steer",
+        {
+          text: "Keep this draft through the failed read",
+          ...(preference === "steer" && { turnId: "turn" }),
+        },
+      );
+      fireEvent.change(input, { target: { value: "Reverse once" } });
+      await act(async () => fireEvent.keyDown(input, { key: "Enter", ctrlKey: true }));
+      expect(doubles.runSessionAction).toHaveBeenCalledTimes(2);
+      expect(doubles.runSessionAction).toHaveBeenLastCalledWith(
+        preference === "queue" ? "steer" : "queue-add",
+        { text: "Reverse once", ...(preference === "queue" && { turnId: "turn" }) },
+      );
+    },
+  );
+
+  it("drops the failed preference read's retry when the host scope changes", async () => {
+    runningFixture();
+    const read = vi
+      .fn<() => Promise<{ preference: SendWhileRunning }>>()
+      .mockResolvedValueOnce({ preference: "steer" })
+      .mockRejectedValueOnce(new Error("502"))
+      .mockResolvedValue({ preference: "queue" });
+    let notify!: () => void;
+    const source = {
+      sendWhileRunningPreference: read,
+      onSendWhileRunningChanged(listener: () => void) {
+        notify = listener;
+        return () => {};
+      },
+    };
+    const conversation = (scopeKey: string) => (
+      <SendWhileRunningProvider scopeKey={scopeKey} source={source}>
+        <SessionComposer />
+      </SendWhileRunningProvider>
+    );
+    const view = render(conversation("old-boot"));
+    const input = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(input, { target: { value: "Follow-up" } });
+    expect(await screen.findByRole("button", { name: sessionCopy["en-US"].steer })).toBeEnabled();
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => notify());
+      expect(read).toHaveBeenCalledTimes(2);
+      await act(async () => view.rerender(conversation("new-boot")));
+      expect(read).toHaveBeenCalledTimes(3);
+      await act(async () => vi.advanceTimersByTimeAsync(8000));
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd })).toBeEnabled();
+      expect(input).toHaveValue("Follow-up");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("updates paired Web settings from the host and saves changes there", async () => {
     localStorage.setItem(followUpStorageKey, "steer");
     let preference: SendWhileRunning = "queue";

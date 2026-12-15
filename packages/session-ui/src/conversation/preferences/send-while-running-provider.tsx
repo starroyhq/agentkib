@@ -7,6 +7,7 @@ import {
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 
 const RENDERER_KEY = "agentkib.send-while-running";
+const readRetryDelays = [500, 1000, 2000, 4000];
 
 // Compatibility: Import the old renderer choice only while the host has no saved value.
 function readRendererPreference() {
@@ -26,11 +27,18 @@ type Source = {
   onSendWhileRunningChanged(listener: () => void): () => void;
 };
 
-const initial = { mode: DEFAULT_SEND_WHILE_RUNNING, ready: false, saving: false };
+const initial = {
+  mode: DEFAULT_SEND_WHILE_RUNNING,
+  ready: false,
+  saving: false,
+  getMode: (): SendWhileRunning | undefined => DEFAULT_SEND_WHILE_RUNNING,
+};
+const checking = { ...initial, getMode: () => undefined };
 const Setting = createContext<{
   mode: SendWhileRunning;
   ready: boolean;
   saving: boolean;
+  getMode(): SendWhileRunning | undefined;
   save?: (value: SendWhileRunning) => void;
 }>(initial);
 
@@ -51,34 +59,49 @@ export function SendWhileRunningProvider({
     const { source } = authority;
     if (!source) return;
     const scope = new AbortController();
-    let readId = 0;
+    let read: AbortController | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     let saving = false;
     let mode = DEFAULT_SEND_WHILE_RUNNING;
     let ready = false;
-    const publish = () => setCurrent({ authority, mode, ready, saving, save });
-    const reload = async () => {
-      const id = ++readId;
+    const getMode = () => (ready && !scope.signal.aborted ? mode : undefined);
+    const publish = () => setCurrent({ authority, mode, ready, saving, save, getMode });
+    const reload = async (signal: AbortSignal, attempt: number) => {
+      if (signal.aborted) return;
       try {
-        let { preference } = await source.sendWhileRunningPreference(undefined, scope.signal);
-        if (scope.signal.aborted || id !== readId) return;
+        const timeout = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
+        let { preference } = await source.sendWhileRunningPreference(undefined, timeout);
+        timeout.throwIfAborted();
         const rendererPreference = preference === null && readRendererPreference();
         if (rendererPreference && !saving) {
           ({ preference } = await source.sendWhileRunningPreference(
             { preference: rendererPreference, ifUnset: true },
             scope.signal,
           ));
-          if (scope.signal.aborted || id !== readId) return;
+          if (signal.aborted) return;
         }
         mode = isSendWhileRunning(preference) ? preference : DEFAULT_SEND_WHILE_RUNNING;
         ready = true;
         publish();
       } catch {
-        // Preserve the last confirmed host value until a fresh read succeeds.
+        const delay = readRetryDelays[attempt];
+        if (!signal.aborted && delay !== undefined)
+          retry = setTimeout(() => void reload(signal, attempt + 1), delay);
       }
+    };
+    const refresh = () => {
+      read?.abort();
+      clearTimeout(retry);
+      read = new AbortController();
+      // A change notification invalidates the old mode before React can process the next input.
+      ready = false;
+      publish();
+      return reload(read.signal, 0);
     };
     const save = async (value: SendWhileRunning) => {
       if (!ready || saving || scope.signal.aborted || mode === value) return;
       saving = true;
+      ready = false;
       publish();
       try {
         await source.sendWhileRunningPreference({ preference: value }, scope.signal);
@@ -86,31 +109,31 @@ export function SendWhileRunningProvider({
         // The host may have committed before the response was lost. Read back either way.
       } finally {
         if (!scope.signal.aborted) {
-          await reload();
+          await refresh();
           if (scope.signal.aborted) return;
           saving = false;
           publish();
         }
       }
     };
-    const unsubscribe = source.onSendWhileRunningChanged(() => void reload());
-    const focus = () => void reload();
-    window.addEventListener("focus", focus);
-    void reload();
+    const onRefresh = () => {
+      if (!scope.signal.aborted) void refresh();
+    };
+    const unsubscribe = source.onSendWhileRunningChanged(onRefresh);
+    window.addEventListener("focus", onRefresh);
+    onRefresh();
     return () => {
       scope.abort();
+      read?.abort();
+      clearTimeout(retry);
       unsubscribe();
-      window.removeEventListener("focus", focus);
+      window.removeEventListener("focus", onRefresh);
     };
   }, [authority]);
-  const state = current?.authority === authority ? current : initial;
+  const state = current?.authority === authority ? current : source ? checking : initial;
   return <Setting value={state}>{children}</Setting>;
 }
 
 export function useSendWhileRunningSetting() {
   return useContext(Setting);
-}
-
-export function useSendWhileRunning(): SendWhileRunning {
-  return useSendWhileRunningSetting().mode;
 }

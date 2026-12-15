@@ -462,6 +462,8 @@ const reasons: Record<Locale, Record<string, string>> = {
     "antigravity-run-failed":
       "Antigravity 没能完成这一轮。可以稍后重试，或在 Antigravity 中查看原因。",
     "devin-run-failed": "Devin 没能完成这一轮。可以稍后重试，或在终端运行 devin 查看原因。",
+    unsupported_permission_mode: "Devin 未应用所选权限。",
+    "unsupported-service-tier": "Devin 未应用所选服务档。",
     "devin-run-stopped": "Devin CLI 的进程在这一轮完成前被结束了。可以再发送一次。",
     "devin-session-not-found": "Devin 结束了这一轮，但没有找到它保存的会话。",
     "session-open-elsewhere": "这条会话正在 Devin Desktop 或终端里打开，关掉那边后再从这里发送。",
@@ -614,6 +616,8 @@ const reasons: Record<Locale, Record<string, string>> = {
     "antigravity-run-failed":
       "Antigravity 沒能完成這一輪。可以稍後重試，或在 Antigravity 中查看原因。",
     "devin-run-failed": "Devin 沒能完成這一輪。可以稍後重試，或在終端機執行 devin 查看原因。",
+    unsupported_permission_mode: "Devin 未套用所選權限。",
+    "unsupported-service-tier": "Devin 未套用所選服務等級。",
     "devin-run-stopped": "Devin CLI 的程序在這一輪完成前被結束了。可以再傳送一次。",
     "devin-session-not-found": "Devin 結束了這一輪，但找不到它儲存的對話。",
     "session-open-elsewhere": "這個對話正在 Devin Desktop 或終端機中開啟，關閉那邊後再從這裡傳送。",
@@ -783,6 +787,8 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Antigravity could not finish this turn. Try again later, or check Antigravity for the cause.",
     "devin-run-failed":
       "Devin could not finish this turn. Try again later, or run devin in a terminal to see why.",
+    unsupported_permission_mode: "Devin did not apply the selected permissions.",
+    "unsupported-service-tier": "Devin did not apply the selected service tier.",
     "devin-run-stopped":
       "The Devin CLI process was ended before this turn finished. You can send again.",
     "devin-session-not-found": "Devin finished the turn, but the session it saved was not found.",
@@ -959,6 +965,8 @@ const reasons: Record<Locale, Record<string, string>> = {
       "Antigravity はこのターンを完了できませんでした。しばらくしてから再試行するか、Antigravity で原因を確認してください。",
     "devin-run-failed":
       "Devin はこのターンを完了できませんでした。後でもう一度試すか、ターミナルで devin を実行して原因を確認してください。",
+    unsupported_permission_mode: "Devin は選択した権限を適用できませんでした。",
+    "unsupported-service-tier": "Devin は選択したサービスレベルを適用できませんでした。",
     "devin-run-stopped":
       "このターンが終わる前に Devin CLI のプロセスが終了しました。もう一度送信できます。",
     "devin-session-not-found": "Devin はターンを終えましたが、保存したセッションが見つかりません。",

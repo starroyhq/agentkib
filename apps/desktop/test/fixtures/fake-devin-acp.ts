@@ -17,6 +17,8 @@ export function fakeDevinAcp(
     authError = null as string | null,
     strictConfig = false,
     holdSessionLock = false,
+    independentEffort = true,
+    configReplies = {} as Record<string, "omitted" | "rejected" | Record<string, string>>,
   } = {},
 ) {
   const file = path.join(root, "devin");
@@ -44,7 +46,8 @@ if (${holdSessionLock}) {
   check.unref();
   setTimeout(() => process.exit(0), 60_000).unref();
 }
-const config = { mode: "accept-edits", model: "swe-2-high", thought_level: "high", speed: "standard" };
+const config = { mode: "accept-edits", model: "swe-2-high", ...(${independentEffort} && { thought_level: "high" }), speed: "standard" };
+const configReplies = ${JSON.stringify(configReplies)};
 const allowed = ${strictConfig} ? {
   mode: ["ask", "accept-edits", "smart", "dangerous"],
   model: ["swe-2-high"],
@@ -94,13 +97,15 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     return send({ jsonrpc: "2.0", id, result: { ...(method === "session/new" ? { sessionId: session } : {}), configOptions: options() } });
   }
   if (method === "session/set_config_option") {
-    if (allowed && !allowed[params.configId]?.includes(params.value)) {
+    const reply = configReplies[params.configId];
+    if (reply === "rejected" || (allowed && !allowed[params.configId]?.includes(params.value))) {
       log("config rejected " + params.configId + "=" + params.value);
       return send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
     }
     config[params.configId] = params.value;
+    if (reply && typeof reply === "object") Object.assign(config, reply);
     log("config " + params.configId + "=" + params.value);
-    return send({ jsonrpc: "2.0", id, result: { configOptions: options() } });
+    return send({ jsonrpc: "2.0", id, result: reply === "omitted" ? {} : { configOptions: options() } });
   }
   if (method === "session/cancel") { log("cancel"); return finish({ result: { stopReason: "cancelled" } }); }
   if (method === "session/prompt") {

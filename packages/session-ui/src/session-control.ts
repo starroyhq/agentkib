@@ -145,6 +145,8 @@ type DevinRefusal =
   | "devin-cli-unavailable"
   | "devin-cli-update-required"
   | "devin-run-failed"
+  | "unsupported_permission_mode"
+  | "unsupported-service-tier"
   | "devin-session-not-found"
   | "session-open-elsewhere"
   | "attachments-unsupported";

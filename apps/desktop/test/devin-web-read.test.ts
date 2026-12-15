@@ -2655,6 +2655,29 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       return f.web.serialSchedule(await prepareNext(f));
     }
 
+    it("keeps a queued Devin message when the next turn returns the old permission", async () => {
+      const f = fixture();
+      await f.control("settings", { permissionMode: "auto" });
+      await f.control("queue-add", { text: "Use only the selected permission" });
+      const prepared = await prepareNext(f);
+      writeFileSync(path.join(f.root, "bin", "mode-confirmation"), "mismatch");
+      expect(await f.web.serialSchedule(prepared)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "unsupported_permission_mode",
+      });
+      expect(f.log("prompts.log")).toBe("");
+      expect(
+        await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+      ).toMatchObject({
+        paused: true,
+        reason: "unsupported_permission_mode",
+        data: [
+          { id: prepared.itemId, text: "Use only the selected permission", status: "pending" },
+        ],
+      });
+    });
+
     it.each([
       ["send", true],
       ["queue-add", true],

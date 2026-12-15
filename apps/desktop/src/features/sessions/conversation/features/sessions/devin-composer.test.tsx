@@ -139,6 +139,8 @@ describe("Devin composer notices", () => {
     ["unsupported-effort", "full"],
     ["unsupported_model", "full"],
     ["unsupported_effort", "full"],
+    ["unsupported_permission_mode", "full"],
+    ["unsupported-service-tier", "full"],
     ["session-open-elsewhere", "full"],
     ["unsupported-model", undefined],
   ] as const)(
@@ -160,9 +162,10 @@ describe("Devin composer notices", () => {
       fireEvent.change(input, { target: { value: "Keep this draft" } });
       state.session.notice = "notDispatched";
       state.session.noticeSource = "send";
+      const expected = reason === "unsupported_permission_mode" ? reason : reason.replace("_", "-");
       state.session.noticeReason = sessionControlRefusalReason("devin", reason);
+      expect(state.session.noticeReason).toBe(expected);
       rerender(<SessionReader />);
-      const expected = reason.replace("_", "-");
       expect(screen.getAllByText(sessionReason("en-US", expected).text)).toHaveLength(1);
       expect(input).toHaveValue("Keep this draft");
       expect(state.session.control).not.toHaveBeenCalled();

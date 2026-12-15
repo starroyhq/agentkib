@@ -21,6 +21,7 @@ import {
   SessionPlatformProvider,
   SessionDegradationSlot,
   sessionDegradationEntry,
+  sessionDegradationMemory,
   type ComposerDegradation,
   WorkerDisplayNameProvider,
   type WorkerDisplaySession,
@@ -463,10 +464,13 @@ function EmbeddedReader() {
     const initialSessions = props.readInitialCatalog?.(id)?.sessions;
     const summary = initialSessions?.find((record) => record.id === id);
     const degradation = sessionDegradationEntry(summary?.agent);
+    const evidence = sessionDegradationMemory(session.client).parked(summary);
     const state = degradation?.resolve({
       selected: id,
       current: summary,
       live: displayLive,
+      preview: true,
+      retainedWriteState: evidence?.presentation,
     });
     const card =
       degradation && state?.kind === "replacement"

@@ -33,16 +33,20 @@ export function useSessionCapabilities({
   client,
   selected,
   agent,
+  workspaceId,
   access,
   live,
   epoch,
+  revisionBound,
 }: {
   client: WebClient;
   selected: string;
   agent: string | undefined;
+  workspaceId?: string | null;
   access: Access | undefined;
   live: Live | undefined;
   epoch: number;
+  revisionBound?: boolean;
 }) {
   const owner = live?.sessionId === selected ? live.execution?.owner : undefined;
   const identity =
@@ -50,7 +54,12 @@ export function useSessionCapabilities({
       ? JSON.stringify([
           selected,
           agent,
+          workspaceId,
           capabilityAccessBinding(access),
+          access.accountLogin?.accountId,
+          access.accountLogin?.bound,
+          live?.sessionId === selected,
+          live?.runtimeBootId,
           live?.executionMode,
           live?.connectionGeneration,
           owner,
@@ -64,9 +73,11 @@ export function useSessionCapabilities({
   if (currentVisit !== visit) setVisit(currentVisit);
   const binding = identity ? JSON.stringify([identity, currentVisit.version]) : "";
   const mode = live?.sessionId === selected ? live.executionMode : undefined;
+  const runtime = live?.sessionId === selected ? live.runtimeBootId : undefined;
   const key = JSON.stringify([
     binding,
     epoch,
+    revisionBound ? live?.revision : undefined,
     live?.status,
     live?.reason,
     live?.sendEnabled,
@@ -80,6 +91,7 @@ export function useSessionCapabilities({
   }, [binding, key]);
   const [settled, setSettled] = useState<{
     binding: string;
+    key: string;
     value?: SessionCapabilities;
   }>();
   const request = useRef<
@@ -104,16 +116,17 @@ export function useSessionCapabilities({
             value.sessionId !== selected ||
             !value.features ||
             (mode && value.executionMode && mode !== value.executionMode) ||
+            (runtime && value.runtimeBootId && runtime !== value.runtimeBootId) ||
             (owner !== undefined && value.execution && owner !== value.execution.owner)
           ) {
-            setSettled({ binding });
+            setSettled({ binding, key });
             return;
           }
-          setSettled({ binding, value });
+          setSettled({ binding, key, value });
           return value;
         },
         () => {
-          if (!abort.signal.aborted && scope.current.key === key) setSettled({ binding });
+          if (!abort.signal.aborted && scope.current.key === key) setSettled({ binding, key });
           return undefined;
         },
       )
@@ -124,7 +137,7 @@ export function useSessionCapabilities({
       });
     request.current = { key, abort, promise };
     return promise;
-  }, [agent, binding, client, key, mode, owner, selected]);
+  }, [agent, binding, client, key, mode, owner, runtime, selected]);
   useEffect(() => {
     void verifyCapabilities();
     return () => {
@@ -143,6 +156,7 @@ export function useSessionCapabilities({
       capabilities,
       capabilitiesLoading: !!binding && settled?.binding !== binding,
     },
+    verifiedCapabilities: settled?.key === key ? capabilities : undefined,
     verifyCapabilities,
     clearCapabilities,
   };

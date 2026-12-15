@@ -7,6 +7,7 @@ import {
   antigravitySendOutcome,
   antigravitySettingsRefusal,
   antigravityWriteRefusal,
+  antigravityWritePresentation,
 } from "./antigravity/session-degradation";
 
 export type {
@@ -14,6 +15,7 @@ export type {
   SessionDegradationState,
   SessionDegradationCopy,
   DegradedWriteRefusal,
+  SessionWritePresentation,
 } from "./antigravity/session-degradation";
 
 const entries = {
@@ -25,6 +27,7 @@ const entries = {
     refusal: antigravityWriteRefusal,
     holdRefusal: antigravityHeldRefusal,
     clearsRefusal: antigravityClearsRefusal,
+    writePresentation: antigravityWritePresentation,
     sendOutcome: antigravitySendOutcome,
     settingsRefusal: antigravitySettingsRefusal,
   },
@@ -43,3 +46,8 @@ export function hasMetadataOnlySessionHistory(session?: {
 }): boolean {
   return session?.availability === "metadata-only" && !!sessionDegradationEntry(session.agent);
 }
+
+export {
+  sessionDegradationAuthority,
+  sessionDegradationScope,
+} from "./session-degradation-authority";

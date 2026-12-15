@@ -171,9 +171,20 @@ export {
 } from "./conversation/sessions/session-reader";
 export {
   sessionDegradationEntry,
+  sessionDegradationAuthority,
   hasMetadataOnlySessionHistory,
   type SessionDegradationDraft,
 } from "./agents/session-degradation";
+export {
+  sessionDegradationMemory,
+  clearSessionDegradationScope,
+} from "./conversation/sessions/session-control-notice";
+export {
+  consumeSessionContinuation,
+  openSessionContinuation,
+  readSessionContinuation,
+  sessionContinuationToken,
+} from "./session-continuation-drafts";
 export {
   MetadataOnlySessionHistory,
   SessionDegradationSlot,
@@ -668,7 +679,11 @@ export {
   SessionComposerInput,
 } from "./session-composer-input";
 export { SessionComposerToolbar } from "./session-composer-toolbar";
-export { createComposerAttachmentDrafts, useComposerAttachments } from "./use-composer-attachments";
+export {
+  composerAttachmentDraftKey,
+  createComposerAttachmentDrafts,
+  useComposerAttachments,
+} from "./use-composer-attachments";
 export {
   AttachmentFilename,
   AttachmentTypeIcon,

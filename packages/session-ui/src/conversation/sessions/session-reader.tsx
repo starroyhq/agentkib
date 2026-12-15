@@ -50,6 +50,7 @@ import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import {
   sessionDegradationEntry,
   type SessionDegradationDraft,
+  type SessionWritePresentation,
 } from "../../agents/session-degradation";
 import {
   SessionDegradationSlot,
@@ -127,6 +128,8 @@ type ReaderSession = ReadState["session"] &
     sendPreviewCorrelation?: History["sendPreviewCorrelation"];
     actionUnavailableReason?: string | null;
     writeRefusal?: SessionWriteRefusal;
+    retainedWriteState?: SessionWritePresentation;
+    writeEvidenceVerified?: boolean;
     readingPosition?: SessionDetailProps["readingPosition"];
   };
 

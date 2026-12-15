@@ -80,7 +80,11 @@ import type {
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
-import { useComposerAttachments } from "../../use-composer-attachments";
+import { composerAttachmentDraftKey, useComposerAttachments } from "../../use-composer-attachments";
+import {
+  readRejectedSessionDraft,
+  updateRejectedSessionDraft,
+} from "../../session-continuation-drafts";
 import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
 import type { DetachedOutcomeDraft } from "./outcome-drafts";
@@ -405,7 +409,7 @@ export function SessionComposer({
   });
   const canUploadDraft = uploadPermission && !busy && !submitted && !sendOutcomePending;
   const draftKey = (id: string, workspace: string | undefined) =>
-    JSON.stringify([id, workspace, access?.bootId, access?.device?.id]);
+    composerAttachmentDraftKey(id, workspace, access);
   const attachmentDraftKey =
     session.attachmentDrafts && current?.id === selected
       ? draftKey(selected, workspaceId)
@@ -433,6 +437,13 @@ export function SessionComposer({
     onError: setError,
     retainedDrafts: session.attachmentDrafts,
     retainedKey: attachmentDraftKey,
+    readRetainedFiles: () =>
+      current?.id === selected
+        ? readRejectedSessionDraft(client, current, access)?.files
+        : undefined,
+    onRetainedFilesChanged: (files) => {
+      if (current?.id === selected) updateRejectedSessionDraft(client, current, access, { files });
+    },
   });
   const draftUnknown = false;
   const draftReady =
@@ -694,6 +705,7 @@ export function SessionComposer({
     () =>
       registerSendDraft?.({
         hasContext: !!(uploads.length || resources.length || startupGoal),
+        peekFiles: () => snapshotSendDraft().attachmentFiles,
         take: takeSendDraft,
         restore: (context) => {
           if (!context.restore() && context.attachmentFiles.length) {

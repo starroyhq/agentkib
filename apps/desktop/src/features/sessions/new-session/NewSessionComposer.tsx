@@ -99,6 +99,7 @@ export interface NewSessionComposerProps {
   /** The workspace and Agent to start from; otherwise the ones the last new session used. */
   initial?: Partial<NewSessionTarget>;
   continuedDraft?: NewSessionDraftStore;
+  onContinuedDraftConsumed?: () => void;
   editorRef?: Ref<HTMLTextAreaElement>;
   /** Opens the new session, or reports why the wait ended. */
   onCreated: (sessionId: string) => Promise<NewSessionOpenResult | void> | void;
@@ -169,6 +170,11 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     promptAtCreate: boolean;
     target: NewSessionTarget;
   };
+  function consume(submission: Submission) {
+    submission.store.consume(submission.snapshot, submission.draft);
+    if (submission.store === continuedDraft && !submission.store.read().draft.target)
+      props.onContinuedDraftConsumed?.();
+  }
   // The composer stays busy until the new session opens.
   const handOff = async (sessionId: string, submission: Submission, active: boolean) => {
     rememberNewSessionTarget(submission.target);
@@ -177,15 +183,14 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       : offerNewSessionDraft(sessionId, submission.draft);
     if (!active) {
       keepNewSessionDraftUnsent(sessionId);
-      submission.store.consume(submission.snapshot, submission.draft);
+      consume(submission);
       return;
     }
     setSending(true);
     try {
       const timedOut = (await onCreated(sessionId)) === "timed-out";
       setSessionNotListed(timedOut);
-      if (!timedOut || !reclaimDraft?.())
-        submission.store.consume(submission.snapshot, submission.draft);
+      if (!timedOut || !reclaimDraft?.()) consume(submission);
     } finally {
       setSending(false);
     }

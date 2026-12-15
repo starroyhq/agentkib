@@ -230,6 +230,24 @@ describe("Web home in the workspace", () => {
     });
     expect(restored?.files[0]).toBe(file);
     expect(restored?.historyReferences?.[0]).toBe(reference);
+
+    // The same record can become metadata-only after its write was refused.
+    fixture.pathname = "/sessions/legacy";
+    fixture.locationState = {};
+    fixture.session.sessions = [{ ...source, availability: "metadata-only" }];
+    fixture.session.selected = "";
+    fixture.session.current = undefined;
+    fixture.renderDetail = true;
+    refreshRoute();
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    fixture.renderDetail = false;
+    fixture.pathname = "/sessions/new";
+    fixture.locationState = fixture.navigate.mock.lastCall?.[0].state;
+    refreshRoute();
+    expect(fixture.entry?.continuedDraft).toBe(staged);
+    expect(fixture.entry?.continuedDraft?.read().draft.text).toBe("Edited in new session");
+    expect(fixture.entry?.continuedDraft?.read().draft.files[0]).toBe(file);
+    expect(fixture.entry?.continuedDraft?.read().draft.historyReferences?.[0]).toBe(reference);
   });
 
   it("invalidates a staged draft on device change and refuses replay of its navigation entry", () => {

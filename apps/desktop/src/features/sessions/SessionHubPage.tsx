@@ -1,20 +1,24 @@
 import { useI18n } from "@/core/useI18n";
-import { isLiveSessionAgent, type ManagedAgent } from "@agentkib/web-client";
+import { isLiveSessionAgent } from "@agentkib/web-client";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, CircleAlert, Database, Monitor } from "lucide-react";
 import {
   MetadataOnlySessionHistory,
-  createNewSessionDraftStore,
+  composerAttachmentDraftKey,
+  consumeSessionContinuation,
+  openSessionContinuation,
+  readSessionContinuation,
+  sessionContinuationToken,
   DelayedSpinner,
   EmbeddedSessionLoading,
   hasMetadataOnlySessionHistory,
+  sessionDegradationAuthority,
   sessionDegradationEntry,
   SessionPlatformProvider,
   type SessionDegradationDraft,
-  type NewSessionDraftStore,
 } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
-import { useNavigate } from "@tanstack/react-router";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 import { getShortcutDefinition, matchesShortcut } from "@/core/keyboard-shortcuts";
 import { api } from "@/core/api";
 import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
@@ -25,6 +29,7 @@ import { useSessionHistory } from "./useSessionHistory";
 import { withAsyncCleanup } from "@/lib/utils";
 import { hasDesktopConversation } from "@/core/conversation-bridge";
 import { DesktopConversationPane } from "./DesktopConversationPane";
+import { useDesktopConversationWindow } from "./DesktopConversationWindow";
 import { NewSessionPane } from "./new-session/NewSessionPane";
 import { WorkbenchOverview } from "@/features/home/WorkbenchOverview";
 import { SessionNotice as Notice } from "./SessionNotice";
@@ -45,42 +50,38 @@ export function SessionHubPage() {
   const navigate = useNavigate();
   const entry = useDesktopNewSessionEntry(hub);
   const platform = useDesktopSessionPlatform(entry.client);
+  const windowConversation = useDesktopConversationWindow();
+  const client = windowConversation?.client ?? entry.client;
   const creating = useSessionViewStore((state) => state.creatingConversation);
   const selected = hub.selected;
-  const showNewSession = entry.state === "ready" && creating;
-  const access = entry.access;
-  const [continuedDraft, setContinuedDraft] = useState<{
-    agent: ManagedAgent;
-    scope: string;
-    store: NewSessionDraftStore;
-  }>();
+  const continuedEntry = useLocation({ select: (location) => location.state.continuation });
+  const source = continuedEntry && hub.sessions.find(({ id }) => id === continuedEntry.sourceId);
+  const access = entry.access ?? undefined;
   const continuingAgent = sessionDegradationEntry(selected?.agent)?.agent;
-  const scopedAgent = continuingAgent ?? continuedDraft?.agent;
-  const continuationScope =
-    access?.status === "approved" &&
-    access.experimentalEnabled &&
-    access.device?.manage &&
-    access.device.send &&
-    scopedAgent &&
-    !entry.disabled?.[scopedAgent] &&
-    entry.installed.has(scopedAgent)
-      ? JSON.stringify([
-          access.bootId,
-          access.device.id,
-          access.historySearch,
-          access.historySearchScope,
-        ])
+  const sourceAgent = sessionDegradationEntry(source?.agent)?.agent;
+  const mayContinue = access?.experimentalEnabled && access.device?.manage && access.device.send;
+  const continuationScope = mayContinue ? sessionDegradationAuthority(access) : undefined;
+  const continuedDraft =
+    continuationScope &&
+    continuedEntry &&
+    sourceAgent &&
+    entry.installed.has(sourceAgent) &&
+    !entry.disabled?.[sourceAgent] &&
+    hub.workspaces.some(
+      (workspace) => workspace.id === source?.workspace_id && isNewSessionWorkspace(workspace),
+    )
+      ? readSessionContinuation(client, source, access, continuedEntry.token)
       : undefined;
+  const showNewSession = entry.state === "ready" && (creating || !!continuedDraft);
   const continuationScopeRef = useRef(continuationScope);
   continuationScopeRef.current = continuationScope;
-  useEffect(() => {
-    if (!creating || continuedDraft?.scope !== continuationScope) setContinuedDraft(undefined);
-  }, [creating, continuedDraft?.scope, continuationScope]);
   const continueInNewSession =
     entry.state === "ready" &&
     continuationScope &&
     selected &&
     continuingAgent &&
+    entry.installed.has(continuingAgent) &&
+    !entry.disabled?.[continuingAgent] &&
     !selected.remote &&
     hub.workspaces.some(
       (workspace) => workspace.id === selected.workspace_id && isNewSessionWorkspace(workspace),
@@ -102,15 +103,12 @@ export function SessionHubPage() {
                 : apply();
             },
             select: () => {
-              const store = createNewSessionDraftStore();
-              store.update(() => ({
-                target: { agent: continuingAgent, workspaceId: selected.workspace_id },
-                text: draft.text,
-                files: [...draft.files],
-                historyReferences: [...draft.references],
-              }));
-              setContinuedDraft({ agent: continuingAgent, scope: continuationScope, store });
-              hub.select();
+              const store = openSessionContinuation(client, selected, access, draft);
+              if (!store) return;
+              hub.select(undefined, false, {
+                sourceId: selected.id,
+                token: sessionContinuationToken(store),
+              });
             },
           });
         }
@@ -231,8 +229,17 @@ export function SessionHubPage() {
         <NewSessionPane
           notInstalled={entry.notInstalled}
           disabled={entry.disabled}
-          continuedDraft={
-            continuedDraft?.scope === continuationScope ? continuedDraft?.store : undefined
+          continuedDraft={continuedDraft}
+          onContinuedDraftConsumed={
+            continuedDraft &&
+            source &&
+            (() => {
+              if (!consumeSessionContinuation(client, continuedDraft)) return;
+              windowConversation?.setDraft(source.id, "");
+              windowConversation?.attachmentDrafts.take(
+                composerAttachmentDraftKey(source.id, source.workspace_id, access),
+              );
+            })
           }
         />
       ) : interactive ? (

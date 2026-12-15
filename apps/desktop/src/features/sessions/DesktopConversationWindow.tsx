@@ -3,6 +3,7 @@ import {
   createComposerAttachmentDrafts,
   createSessionMenuCapabilitiesCache,
   createWarmSessionStreamPool,
+  clearSessionDegradationScope,
   warmSessionAuthority,
   type TranscriptReadingPosition,
 } from "@agentkib/session-ui";
@@ -80,6 +81,7 @@ function createWindowConversation() {
       }
     },
     clearPresentation() {
+      clearSessionDegradationScope(client);
       drafts.clear();
       transcriptPositions.clear();
       attachmentDrafts.clear();

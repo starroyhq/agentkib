@@ -1,8 +1,11 @@
 import { useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import {
-  createNewSessionDraftStore,
+  consumeSessionContinuation,
+  openSessionContinuation,
+  sessionDegradationAuthority,
   sessionDegradationEntry,
+  sessionContinuationToken,
   type NewSessionDraftStore,
   type NewSessionTarget,
   type SessionDegradationDraft,
@@ -36,28 +39,16 @@ export function useContinuedSessionDraft(
   }>();
   const canCreate = canStartSessions(access);
   const continuingAgent = sessionDegradationEntry(current?.agent)?.agent;
-  const continuationScope =
-    canCreate && access?.device?.id
-      ? JSON.stringify([
-          session.origin,
-          access.bootId,
-          access.device.id,
-          access.accountLogin?.accountId,
-          access.device.accessMode,
-          access.device.files,
-          access.device.attachments,
-          access.historySearch,
-          access.historySearchScope,
-        ])
-      : undefined;
+  const continuationScope = canCreate ? sessionDegradationAuthority(access) : undefined;
   const scopedDrafts =
     continuations &&
     continuations.scope === continuationScope &&
     continuations.client === session.client
       ? continuations.drafts
       : undefined;
-  function canKeep({ sourceId, target }: ContinuedDraft) {
+  function canKeep({ sourceId, target, store }: ContinuedDraft) {
     if (
+      !store.read().draft.target ||
       access?.disabledSessionProviders?.[target.agent] ||
       session.excludedSessionIds.has(sourceId)
     )
@@ -97,27 +88,10 @@ export function useContinuedSessionDraft(
     )
       ? (draft: SessionDegradationDraft) => {
           const target = { agent: continuingAgent, workspaceId: current.workspace_id };
-          const existing =
-            !draft.text && !draft.files.length && !draft.references.length
-              ? [...(scopedDrafts ?? [])]
-                  .reverse()
-                  .find(
-                    ([, retained]) =>
-                      retained.sourceId === current.id &&
-                      retained.target.workspaceId === target.workspaceId &&
-                      retained.target.agent === target.agent &&
-                      canKeep(retained),
-                  )
-              : undefined;
-          const continuedDraftId = existing?.[0] ?? crypto.randomUUID();
-          if (!existing) {
-            const store = createNewSessionDraftStore(undefined, { releaseTargetOnSuccess: true });
-            store.update(() => ({
-              target,
-              text: draft.text,
-              files: [...draft.files],
-              historyReferences: [...draft.references],
-            }));
+          const store = openSessionContinuation(session.client, current, access, draft);
+          if (!store) return;
+          const continuedDraftId = sessionContinuationToken(store);
+          if (!scopedDrafts?.has(continuedDraftId)) {
             setContinuations((previous) => {
               const drafts = new Map(
                 previous?.scope === continuationScope && previous.client === session.client
@@ -135,6 +109,7 @@ export function useContinuedSessionDraft(
 
   function onContinuedDraftConsumed() {
     if (!continuedDraftId || !activeContinuedDraft) return;
+    consumeSessionContinuation(session.client, activeContinuedDraft.store);
     setContinuations((previous) => {
       if (previous?.drafts.get(continuedDraftId) !== activeContinuedDraft) return previous;
       const drafts = new Map(previous.drafts);

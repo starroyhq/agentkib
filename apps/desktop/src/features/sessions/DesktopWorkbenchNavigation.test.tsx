@@ -793,7 +793,7 @@ describe("desktop workbench navigation regressions", () => {
       await router.load();
     });
     expect(await screen.findByText("Message 12")).toBeVisible();
-    expect(screen.queryByRole("textbox", { name: "Message" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     await act(async () => {
       firstLive.resolve({
         status: 200,
@@ -818,11 +818,146 @@ describe("desktop workbench navigation regressions", () => {
     await startReturn.promise;
     expect(await screen.findByText("Message 12")).toBeVisible();
     expect(screen.getByText("View only")).toBeVisible();
-    expect(screen.queryByRole("textbox", { name: "Message" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     const authorization = await respond("/access");
     pauseAccess = false;
     await act(async () => returning.resolve(authorization));
     expect(screen.getByText("View only")).toBeVisible();
+  });
+
+  it("waits for write capabilities after live reports idle and retains read-only evidence on return", async () => {
+    harness.sessions = [{ ...leadSession, agent: "antigravity" }];
+    const request = vi.mocked(harness.bridge!.request);
+    const respond = request.getMockImplementation()!;
+    const firstCapability = deferred<DesktopConversationResponse>();
+    const returnCapability = deferred<DesktopConversationResponse>();
+    const initialCheck = deferred<void>();
+    const returnCheck = deferred<void>();
+    let returning = false;
+    request.mockImplementation((path, ...args) => {
+      const pathname = new URL(path, "https://desktop.invalid/").pathname;
+      if (pathname !== "/managed/capabilities") return respond(path, ...args);
+      if (returning) {
+        returnCheck.resolve();
+        return returnCapability.promise;
+      }
+      initialCheck.resolve();
+      return firstCapability.promise;
+    });
+    const router = buildRouter("/sessions?sessionId=lead-1");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      );
+      await router.load();
+    });
+    await initialCheck.promise;
+    expect(await screen.findByText("Message 12")).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    const readOnly = {
+      status: 200,
+      body: {
+        sessionId: "lead-1",
+        status: "unsupported",
+        executionMode: "acp-managed",
+        reason: "session-read-only",
+        features: { send: { available: false, reason: "session-read-only" } },
+      },
+    };
+    await act(async () => firstCapability.resolve(readOnly));
+    expect(await screen.findByText("View only")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+    await waitForRoute(router, (path) => path === "/");
+    returning = true;
+    await act(async () => router.history.back());
+    await returnCheck.promise;
+    expect(await screen.findByText("Message 12")).toBeVisible();
+    expect(screen.getByText("View only")).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    await act(async () => returnCapability.resolve(readOnly));
+    expect(screen.getByText("View only")).toBeVisible();
+  });
+
+  it("preserves an Antigravity refusal across the workbench at the same runtime revision", async () => {
+    harness.sessions = [{ ...leadSession, agent: "antigravity" }];
+    const request = vi.mocked(harness.bridge!.request);
+    const respond = request.getMockImplementation()!;
+    const write = vi.fn(async () => ({
+      status: 409,
+      body: { error: "control_preflight_rejected", controlOutcome: "not-dispatched" },
+    }));
+    request.mockImplementation(async (path, ...args) => {
+      const url = new URL(path, "https://desktop.invalid/");
+      if (url.pathname === "/send") return write();
+      const response = await respond(path, ...args);
+      if (url.pathname === "/managed/capabilities")
+        return {
+          ...response,
+          body: {
+            sessionId: "lead-1",
+            status: "idle",
+            executionMode: "acp-managed",
+            features: { send: { available: true } },
+          },
+        };
+      return response;
+    });
+    vi.mocked(harness.bridge!.subscribe).mockImplementation(async (id) => {
+      const subscriptionId = `agy-${id}`;
+      if (!id) return { subscriptionId, events: [] };
+      const response = await respond(`/live?sessionId=${id}`);
+      return {
+        subscriptionId,
+        cursor: "cursor-0",
+        events: [
+          {
+            protocolVersion: 2 as const,
+            sessionId: id,
+            subscriptionId,
+            runtimeBootId: "runtime",
+            epoch: "epoch",
+            seq: 0,
+            cursor: "cursor-0",
+            type: "snapshot" as const,
+            payload: { live: response.body as Live },
+          },
+        ],
+      };
+    });
+    const router = buildRouter("/sessions?sessionId=lead-1");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      );
+      await router.load();
+    });
+    const input = await screen.findByRole("textbox");
+    await userEvent.type(input, "keep this draft");
+    const send = () => screen.getByRole("button", { name: "Send" });
+    expect(send()).toBeEnabled();
+    await userEvent.click(send());
+    expect(write).toHaveBeenCalledOnce();
+    await screen.findByText("Can't verify session state · Not sent");
+
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+    await waitForRoute(router, (path) => path === "/");
+    await act(async () => router.history.back());
+    expect(await screen.findByText("Message 12")).toBeVisible();
+    expect(await screen.findByText("Can't verify session state · Not sent")).toBeVisible();
+    expect(send()).toBeDisabled();
+    await userEvent.click(send());
+    expect(write).toHaveBeenCalledOnce();
   });
 
   it("shows a metadata-only Antigravity record without loading history or resuming it", async () => {

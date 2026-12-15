@@ -44,6 +44,7 @@ beforeEach(() => {
       device: { send: true },
     },
     live: { sessionId: "s", status: "idle", approvals: [], questions: [] },
+    capabilities: { sessionId: "s", status: "idle", features: { send: { available: true } } },
   } as unknown as SessionController;
 });
 afterEach(() => {
@@ -172,7 +173,11 @@ describe("Antigravity composer shortcuts", () => {
       access: { ...state.session.access!, device: { send: true, advancedControl: true } },
       capabilities: {
         sessionId: "s",
-        features: { "queue-list": { available: true }, "queue-add": { available: true } },
+        features: {
+          send: { available: true },
+          "queue-list": { available: true },
+          "queue-add": { available: true },
+        },
       },
     } as unknown as SessionController;
     render(<SessionReader />);
@@ -199,7 +204,11 @@ describe("Antigravity composer shortcuts", () => {
       access: { ...state.session.access!, device: { send: true, advancedControl: true } },
       capabilities: {
         sessionId: "s",
-        features: { "queue-list": { available: true }, "queue-add": { available: true } },
+        features: {
+          send: { available: true },
+          "queue-list": { available: true },
+          "queue-add": { available: true },
+        },
       },
     } as unknown as SessionController;
     render(<SessionReader />);
@@ -273,6 +282,7 @@ describe("Antigravity composer shortcuts", () => {
       selected: "second",
       current: { ...state.session.current!, id: "second" },
       live: { ...state.session.live!, sessionId: "second" },
+      capabilities: { ...state.session.capabilities!, sessionId: "second" },
     };
     view.rerender(<SessionReader />);
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Enter" });
@@ -339,7 +349,10 @@ it.each(["success", "failure"])(
       current: { ...state.session.current, projectAgent: { lead: true, worker: true } },
       client: { sessionSettings },
       settingsObservation: 2,
-      capabilities: { sessionId: "s", features: { "settings-state": { available: true } } },
+      capabilities: {
+        sessionId: "s",
+        features: { send: { available: true }, "settings-state": { available: true } },
+      },
       access: {
         ...state.session.access,
         bootId: "boot",

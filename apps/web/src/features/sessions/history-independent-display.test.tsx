@@ -8,9 +8,11 @@ import {
   type ConversationClientBridge,
   type ConversationEventPage,
   type Live,
+  type ResolvedHistoryReference,
   type SessionStreamHandlers,
 } from "@agentkib/web-client";
 import { duplicateConversationBlocks } from "@agentkib/conversation-state";
+import { readSessionContinuation } from "@agentkib/session-ui";
 import { useSessionController } from "@/features/conversation/web-session-controller";
 
 beforeEach(() => sessionStorage.clear());
@@ -44,7 +46,7 @@ const live = (sessionId = "first", revision = 1): Live => ({
   questions: [],
 });
 
-async function fixture(execution = false, agent = "claude-code") {
+async function fixture(execution = false, agent = "claude-code", historySearch = false) {
   const streams = new Map<string, SessionStreamHandlers>();
   const closeStream = vi.fn<(id: string) => void>();
   const bridge: ConversationClientBridge = {
@@ -59,6 +61,7 @@ async function fixture(execution = false, agent = "claude-code") {
               csrfToken: "synthetic",
               bootId: "boot",
               experimentalEnabled: true,
+              ...(historySearch && { historySearch: true, historySearchScope: "workspace" }),
               device: { id: "test", send: true, approve: true, manage: true },
             }
           : operation === "catalog"
@@ -186,7 +189,7 @@ describe("independent history display", () => {
     const host = await fixture(false, "antigravity");
     const initial = { ...live(), executionMode: "acp-managed" as const };
     vi.spyOn(host.client, "live").mockResolvedValue(initial);
-    vi.spyOn(host.client, "sessionCapabilities").mockResolvedValue({
+    const capabilities = vi.spyOn(host.client, "sessionCapabilities").mockResolvedValue({
       sessionId: "first",
       status: "idle",
       executionMode: "acp-managed",
@@ -211,9 +214,100 @@ describe("independent history display", () => {
     expect(host.result.current.writeRefusal?.reason).toBe("control_preflight_rejected");
     host.emit(1, "state", { ...initial, revision: 2, sendEnabled: false });
     expect(host.result.current.writeRefusal?.reason).toBe("control_preflight_rejected");
+    const currentCapability = deferred<Awaited<ReturnType<WebClient["sessionCapabilities"]>>>();
+    const capabilityStarted = deferred<void>();
+    capabilities.mockImplementationOnce(() => {
+      capabilityStarted.resolve();
+      return currentCapability.promise;
+    });
     host.emit(2, "state", { ...initial, revision: 3 });
+    await capabilityStarted.promise;
+    expect(host.result.current.writeRefusal?.reason).toBe("control_preflight_rejected");
+    await act(async () => host.result.current.control("send"));
+    expect(write).toHaveBeenCalledOnce();
+    await act(async () => {
+      currentCapability.resolve({
+        sessionId: "first",
+        status: "idle",
+        executionMode: "acp-managed",
+        features: { send: { available: true } },
+      });
+      await currentCapability.promise;
+    });
     expect(host.result.current.writeRefusal).toBeUndefined();
     expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("retains exact draft bytes and references before continuing after a preflight refusal", async () => {
+    const host = await fixture(false, "antigravity", true);
+    const initial = { ...live(), executionMode: "acp-managed" as const };
+    vi.spyOn(host.client, "live").mockResolvedValue(initial);
+    vi.spyOn(host.client, "sessionCapabilities").mockResolvedValue({
+      sessionId: "first",
+      status: "idle",
+      executionMode: "acp-managed",
+      features: { send: { available: true } },
+    });
+    const request = host.client.request.bind(host.client);
+    const send = vi.fn(async () => {
+      throw new ApiError(409, "control_preflight_rejected", "not-dispatched");
+    });
+    vi.spyOn(host.client, "request").mockImplementation((path, ...args) =>
+      path === "send" ? send() : request(path, ...args),
+    );
+    const create = vi.spyOn(host.client, "managedAction");
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", { live: initial });
+    host.ready(0);
+    const text = "  first line\n\tsecond line　 ";
+    const file = new File(["local bytes"], "saved.png", { type: "image/png" });
+    const quoted: ResolvedHistoryReference = {
+      agent: "antigravity",
+      title: "Quoted reply",
+      content: "Original",
+      kind: "assistant",
+      toolName: null,
+      reference: {
+        sessionId: "first",
+        recordId: "answer",
+        chunkId: "text",
+        sourceRevision: "one",
+        start: 0,
+        end: 8,
+        contentHash: "hash",
+      },
+    };
+    act(() => {
+      host.result.current.setMessage(text);
+      host.result.current.setHistoryReferences([quoted]);
+      host.result.current.registerSendDraft({
+        hasContext: true,
+        peekFiles: () => [file],
+        take: () => ({
+          attachmentNames: [file.name],
+          attachmentFiles: [file],
+          resources: [],
+          restore: () => true,
+        }),
+        restore: vi.fn(),
+        focus: vi.fn(),
+      });
+    });
+    await act(async () => host.result.current.control("send"));
+    act(() => host.result.current.leaveSession());
+    await act(async () => host.result.current.choose("first"));
+    const { current, access, message, historyReferences } = host.result.current;
+    const draft = readSessionContinuation(host.client, current, access)?.read().draft;
+    expect(message).toBe(text);
+    expect(historyReferences[0]).toBe(quoted);
+    expect(draft?.text).toBe(text);
+    expect(draft?.files[0]).toBe(file);
+    expect(draft?.historyReferences?.[0]).toBe(quoted);
+    expect(
+      readSessionContinuation(host.client, { ...current!, workspace_id: "another" }, access),
+    ).toBeUndefined();
+    expect(send).toHaveBeenCalledOnce();
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("keeps a 20 ms history display independent from a 2 s ownership check", async () => {

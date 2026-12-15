@@ -1,7 +1,6 @@
 import { useId, useState, type ReactNode } from "react";
 import { Wrench } from "lucide-react";
-import type { ConversationEvent } from "@agentkib/web-client";
-import { workerDispatchToolFailure } from "./worker-dispatch-tool";
+import { toolRawParameters } from "./agents/worker-dispatch-presentation";
 
 /*
  * Views for `tool-summary` items that carry a typed `tool` detail. The types
@@ -56,7 +55,7 @@ export interface ToolEventView {
   tool_status?: string | null;
   duration_ms?: number | null;
   tool?: ToolDetailView;
-  worker_dispatch?: ConversationEvent["worker_dispatch"];
+  [toolRawParameters]?: { label: string; tool: ToolDetailView };
   content?: string | null;
   truncated?: boolean;
   turn_meta?: { duration_ms?: number; outcome?: string };
@@ -547,7 +546,7 @@ export function ToolDetailBody({
   );
 }
 
-function WorkerDispatchRawParameters({
+function RawToolParameters({
   tool,
   label,
   locale,
@@ -602,13 +601,12 @@ export function ToolDetailRow({
     ...(mcp && { mcp }),
   };
   const failed = isFailed(event.tool_status);
-  const hasRawBody = hasBody(tool);
-  const dispatchFailure = workerDispatchToolFailure(event, tool, failed, locale);
-  const expandable = !!dispatchFailure || hasRawBody;
+  const rawParameters = event[toolRawParameters];
+  const expandable = hasBody(tool) || !!rawParameters;
   const clippedWithoutPreview =
     !expandable &&
     (tool.truncated || event.truncated || tool.content?.some((entry) => entry.truncated));
-  const [open, setOpen] = useState((failed || !!dispatchFailure) && expandable);
+  const [open, setOpen] = useState(failed && expandable);
   const bodyId = useId();
   const terminal = terminalOf(tool);
   const exitCode =
@@ -701,14 +699,14 @@ export function ToolDetailRow({
       )}
       {expandable && open && (
         <div id={bodyId} className="mb-1.5 ml-2.5 mt-1.5 border-l-2 border-border/70 pl-3">
-          {dispatchFailure ? (
+          {rawParameters ? (
             <>
-              <p className="text-xs text-foreground">{dispatchFailure.text}</p>
-              {hasRawBody && (
-                <WorkerDispatchRawParameters
-                  tool={tool}
+              <p className="text-xs text-foreground">{event.content}</p>
+              {hasBody(rawParameters.tool) && (
+                <RawToolParameters
+                  tool={rawParameters.tool}
                   locale={locale}
-                  label={dispatchFailure.raw}
+                  label={rawParameters.label}
                 />
               )}
             </>

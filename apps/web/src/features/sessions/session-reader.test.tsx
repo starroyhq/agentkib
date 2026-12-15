@@ -126,6 +126,12 @@ it("shows the current Antigravity attachment refusal ahead of earlier quota feed
     notice: "notDispatched",
     noticeSource: "send",
     noticeReason: "invalid_attachment_image",
+    capabilities: {
+      sessionId: "first",
+      status: "idle",
+      executionMode: "acp-managed",
+      features: { send: { available: true } },
+    },
     live: {
       sessionId: state.selected,
       status: "idle",
@@ -523,7 +529,10 @@ it("shows legacy tool details inline and leaves empty rows static", () => {
   expect(emptyRow?.querySelector("svg, [aria-expanded]")).toBeNull();
   fireEvent.click(button);
   expect(button).toHaveAttribute("aria-expanded", "true");
-  expect(button.nextElementSibling?.querySelector("pre")?.textContent).toBe(first.content);
+  const details = button.nextElementSibling! as HTMLElement;
+  expect(details.querySelector("pre")).toBeNull();
+  fireEvent.click(within(details).getByRole("button", { name: "原始参数" }));
+  expect(details.querySelector("pre")?.textContent).toBe(first.content);
   expect(screen.getByText("预览已截断")).toBeVisible();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(screen.queryByText(/没有可显示的详情/)).not.toBeInTheDocument();
@@ -1273,6 +1282,12 @@ describe("conversation reading position", () => {
       // Antigravity has the managed composer, whose settings controls follow the session's client.
       client: {} as never,
       current: { ...state.current!, agent: "antigravity" },
+      capabilities: {
+        sessionId: "first",
+        status: "idle",
+        executionMode: "acp-managed",
+        features: { send: { available: true } },
+      },
       access: {
         ...state.access!,
         status: "approved",

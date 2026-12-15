@@ -145,12 +145,18 @@ export type SessionDegradationState =
   | { kind: "outcome"; send: boolean }
   | { kind: "usage" };
 
+type ReadOnlyPresentation = Extract<SessionDegradationState, { kind: "replacement" }>["label"];
+export type SessionWritePresentation = "writable" | ReadOnlyPresentation;
+
 type Source = {
   selected: string;
   current?: ConversationSessionSummary;
   live?: Live;
   retainedLive?: Pick<Live, "sessionId" | "status" | "reason">;
   capabilities?: SessionCapabilities;
+  retainedWriteState?: SessionWritePresentation;
+  writeEvidenceVerified?: boolean;
+  preview?: boolean;
   notice?: string;
   noticeReason?: string;
   noticeSource?: string;
@@ -181,39 +187,47 @@ function isSend(source?: string) {
   return source === "send" || source === "steer" || source === "queue-add";
 }
 
+export function antigravityWritePresentation({
+  selected,
+  current,
+  live,
+  retainedLive,
+  capabilities,
+}: Source): SessionWritePresentation | undefined {
+  const observed = live?.sessionId === selected ? live : undefined;
+  const projection = observed ?? (retainedLive?.sessionId === selected ? retainedLive : undefined);
+  const capability = capabilities?.sessionId === selected ? capabilities : undefined;
+  const reasons = [projection?.reason, capability?.features.send?.reason, capability?.reason];
+  if (current?.availability === "metadata-only" || reasons.includes("session-read-only"))
+    return "viewOnly";
+  if (projection?.status === "unsupported" || capability?.status === "unsupported") {
+    if (reasons.includes("control-outcome-unconfirmed")) return "stopped";
+    return "unverifiedStatus";
+  }
+  if (
+    observed &&
+    capability?.features.send &&
+    (!observed.runtimeBootId ||
+      !capability.runtimeBootId ||
+      observed.runtimeBootId === capability.runtimeBootId)
+  )
+    return "writable";
+}
+
 export function antigravityDegradation(source: Source): SessionDegradationState | undefined {
-  const {
-    selected,
-    current,
-    live,
-    retainedLive,
-    capabilities,
-    notice,
-    noticeReason,
-    noticeSource,
-    writeRefusal,
-  } = source;
+  const { selected, current, live, notice, noticeReason, noticeSource, writeRefusal } = source;
   if (!current || current.id !== selected || current.agent !== "antigravity") return;
   const observed = live?.sessionId === selected ? live : undefined;
-  const retained = retainedLive?.sessionId === selected ? retainedLive : undefined;
-  const projection = observed ?? retained;
-  const capability = capabilities?.sessionId === selected ? capabilities : undefined;
-  const reason = projection?.reason || capability?.features.send?.reason || capability?.reason;
-  // Current read-only evidence wins over receipt presentation. A parked projection can
-  // preserve a read-only card before verification, but cannot open the writer.
-  if (
-    current.availability === "metadata-only" ||
-    [projection?.reason, capability?.features.send?.reason, capability?.reason].includes(
-      "session-read-only",
-    )
-  )
-    return { kind: "replacement", label: "viewOnly" };
-  if (projection?.status === "unsupported" && isWriteRefusal(reason))
-    return {
-      kind: "replacement",
-      label: reason === "control-outcome-unconfirmed" ? "stopped" : "unverifiedStatus",
-    };
-  if (!observed) return { kind: "replacement", label: "unverifiedStatus", awaitingEvidence: true };
+  const presentation = antigravityWritePresentation(source);
+  if (presentation && presentation !== "writable")
+    return { kind: "replacement", label: presentation };
+  const retained = source.retainedWriteState;
+  if (retained && retained !== "writable" && (!presentation || !source.writeEvidenceVerified))
+    return { kind: "replacement", label: retained };
+  if (!presentation || !observed) {
+    if (source.preview && retained === "writable") return;
+    return { kind: "replacement", label: "unverifiedStatus", awaitingEvidence: true };
+  }
 
   const outcome = antigravitySendOutcome(source);
   if (outcome) return outcome;

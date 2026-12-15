@@ -643,6 +643,88 @@ describe("production transcript identity", () => {
     },
   );
 
+  it.each([
+    ["dsh-tool:call", "worker_send"],
+    ["antigravity-update-4-result", "Run mcp_agentkib_workers_worker_send"],
+  ])(
+    "sanitizes an untyped Worker result from %s before opening execution details",
+    (nativeId, toolName) => {
+      const dispatch = (
+        id: string,
+        reason: string,
+        controlOutcome: "not-dispatched" | "unknown",
+        status?: "not-dispatched" | "unknown",
+      ): ConversationEvent => ({
+        ...event(id),
+        tool_name: toolName,
+        tool_status: "failed",
+        content: JSON.stringify({ accepted: false, controlOutcome, reason }),
+        ...(status && {
+          worker_dispatch: {
+            dispatchId: id,
+            direction: "sent",
+            source: "worker-send",
+            peer: { label: "fixture worker" },
+            status,
+            reason,
+          },
+        }),
+      });
+      const recorded = dispatch(
+        nativeId,
+        "control-outcome-unconfirmed",
+        "not-dispatched",
+        "unknown",
+      );
+      const preflight = dispatch(
+        nativeId.replace(/call|4/, "6"),
+        "session-unavailable",
+        "not-dispatched",
+      );
+      const { container } = render(<SessionTranscript {...props} events={[recorded, preflight]} />);
+      fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+      expect(screen.getByText("Outcome unconfirmed")).toBeVisible();
+      expect(screen.getByText("Not sent · State unverified")).toBeVisible();
+      expect(container).not.toHaveTextContent(/control-outcome-unconfirmed|session-unavailable/);
+
+      const preflightRow = container.querySelector(`[data-event-id="${preflight.id}"]`)!;
+      fireEvent.click(
+        within(preflightRow as HTMLElement).getByRole("button", { name: "Raw parameters" }),
+      );
+      expect(preflightRow).toHaveTextContent("session-unavailable");
+      expect(container).not.toHaveTextContent("control-outcome-unconfirmed");
+    },
+  );
+
+  it("shows no specific send outcome for contradictory native result representations", () => {
+    const refusal = {
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-unavailable",
+    };
+    const { container } = render(
+      <SessionTranscript
+        {...props}
+        events={[
+          {
+            ...event("antigravity-update-1-result"),
+            tool_name: "Run mcp_agentkib_workers_worker_send",
+            tool_status: "failed",
+            content: JSON.stringify({
+              rawOutput: refusal,
+              contentText: JSON.stringify({ ...refusal, controlOutcome: "unknown" }),
+            }),
+          },
+        ]}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+    expect(screen.getByRole("button", { name: "Raw parameters" })).toBeVisible();
+    expect(container).not.toHaveTextContent(
+      /Outcome unconfirmed|Not sent|session-unavailable|controlOutcome/,
+    );
+  });
+
   it("associates each process toggle with its own body across transcript instances", () => {
     const sharedTool = event("shared-tool");
     render(

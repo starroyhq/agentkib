@@ -16,8 +16,10 @@ export function NewSessionPane({
   notInstalled,
   disabled,
   continuedDraft,
+  onContinuedDraftConsumed,
 }: Pick<ReturnType<typeof useDesktopNewSessionEntry>, "notInstalled" | "disabled"> & {
   continuedDraft?: NewSessionDraftStore;
+  onContinuedDraftConsumed?: () => void;
 }) {
   const hub = useSessionHub();
   const navigate = useNavigate();
@@ -57,6 +59,7 @@ export function NewSessionPane({
           notInstalled={notInstalled}
           initial={initial}
           continuedDraft={continuedDraft}
+          onContinuedDraftConsumed={onContinuedDraftConsumed}
           editorRef={editor}
           onCreated={openWhenListed}
           onAddWorkspace={addWorkspace}

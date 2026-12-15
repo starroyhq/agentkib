@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
-import type { UploadedAttachment, WebClient } from "@agentkib/web-client";
+import type { Access, UploadedAttachment, WebClient } from "@agentkib/web-client";
 
 type ComposerAttachment = {
   key: string;
@@ -15,6 +15,14 @@ type ComposerAttachment = {
 };
 
 type RetainedAttachment = Omit<ComposerAttachment, "previewUrl">;
+
+export function composerAttachmentDraftKey(
+  sessionId: string,
+  workspaceId: string | undefined,
+  access: Access | undefined,
+) {
+  return JSON.stringify([sessionId, workspaceId, access?.bootId, access?.device?.id]);
+}
 
 export function createComposerAttachmentDrafts({ forkOnly = false } = {}) {
   const drafts = new Map<string, RetainedAttachment[]>();
@@ -75,6 +83,8 @@ export function useComposerAttachments({
   copy,
   retainedDrafts,
   retainedKey,
+  readRetainedFiles,
+  onRetainedFilesChanged,
 }: {
   client: Pick<WebClient, "uploadAttachment" | "request">;
   sessionId: string;
@@ -85,13 +95,26 @@ export function useComposerAttachments({
   copy: { limit: string; error: string };
   retainedDrafts?: ReturnType<typeof createComposerAttachmentDrafts>;
   retainedKey?: string;
+  readRetainedFiles?: () => readonly File[] | undefined;
+  onRetainedFilesChanged?: (files: File[]) => void;
 }) {
   const [uploads, publishUploads] = useState<ComposerAttachment[]>([]);
   const draftItems = useRef(uploads);
+  const readFiles = useEffectEvent(() => readRetainedFiles?.());
+  const onFilesChanged = useRef(onRetainedFilesChanged);
+  onFilesChanged.current = onRetainedFilesChanged;
   const setUploads = useCallback(
     (next: ComposerAttachment[] | ((current: ComposerAttachment[]) => ComposerAttachment[])) => {
-      draftItems.current = typeof next === "function" ? next(draftItems.current) : next;
-      publishUploads(draftItems.current);
+      const before = draftItems.current;
+      const after = typeof next === "function" ? next(before) : next;
+      draftItems.current = after;
+      publishUploads(after);
+      if (
+        before.length !== after.length ||
+        after.some((item, index) => item.file !== before[index]?.file)
+      ) {
+        onFilesChanged.current?.(after.flatMap(({ file }) => (file ? [file] : [])));
+      }
     },
     [],
   );
@@ -121,7 +144,15 @@ export function useComposerAttachments({
   );
   useLayoutEffect(() => {
     const retained = retainedKey ? retainedDrafts?.take(retainedKey) : undefined;
-    const items = (retained?.items ?? []).map((item) => {
+    const files = readFiles();
+    const available = [...(retained?.items ?? [])];
+    const drafts =
+      files?.map((file) => {
+        const index = available.findIndex((item) => item.file === file);
+        if (index !== -1) return available.splice(index, 1)[0]!;
+        return { key: crypto.randomUUID(), name: file.name, file, percent: 0, failed: true };
+      }) ?? available;
+    const items = drafts.map((item) => {
       const previewUrl = retainedPreview(item);
       if (previewUrl) previewUrls.current.set(item.key, previewUrl);
       return { ...item, previewUrl };

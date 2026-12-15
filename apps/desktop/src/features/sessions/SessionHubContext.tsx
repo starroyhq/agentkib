@@ -31,6 +31,12 @@ import {
   refreshRemoteCatalog,
 } from "@/features/remote/remote-catalog-store";
 
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    continuation?: { sourceId: string; token: string };
+  }
+}
+
 // The catalog store retains the error for the page's retry notice.
 const refreshControlledCatalog = (automatic = false) =>
   refreshConversationCatalog({ respectBackoff: automatic }).catch(() => undefined);
@@ -259,7 +265,7 @@ function useHub(active: boolean, sessionsRoute: boolean) {
   const selectionRevision = useRef(0);
   const selectionVersion = useCallback(() => selectionRevision.current, []);
   const select = useCallback(
-    (id?: string, replace = false) => {
+    (id?: string, replace = false, continuation?: { sourceId: string; token: string }) => {
       const commit = () => {
         if (id) dismissActiveOnboarding();
         selectionRevision.current += 1;
@@ -270,6 +276,7 @@ function useHub(active: boolean, sessionsRoute: boolean) {
         void navigate({
           to: "/sessions",
           replace,
+          ...(continuation && { state: { continuation } }),
           search: (current) => ({ ...current, sessionId: id }),
         });
       };

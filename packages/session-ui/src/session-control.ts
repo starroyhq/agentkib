@@ -437,6 +437,7 @@ type SendDraftContext = {
 };
 type ComposerSendDraft = {
   hasContext: boolean;
+  peekFiles?: () => File[];
   take: () => SendDraftContext;
   restore: (context: SendDraftContext) => void;
   focus: () => void;
@@ -590,6 +591,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   receipt: RefObject<LastControlReceipt | undefined>;
   verifyCapabilities: () => Promise<SessionCapabilities | undefined>;
   blocksOutcome: (sessionId: string, kind: ControlKind) => boolean;
+  hasWriteRefusal: (kind: ControlKind) => boolean;
   interactionOutcome: (
     kind: InteractionOperation,
     item: InteractionIdentity,
@@ -733,6 +735,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   receipt,
   verifyCapabilities,
   blocksOutcome,
+  hasWriteRefusal,
   interactionOutcome,
   recordInteractionOutcome,
   keepOutcomeDraft,
@@ -812,7 +815,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
           currentAccess.accountLogin?.bound !== access.accountLogin?.bound)) ||
       excludedIds.current.has(selected) ||
       selection.current !== selected ||
-      blocksOutcome(selected, kind)
+      blocksOutcome(selected, kind) ||
+      hasWriteRefusal(kind)
     )
       return;
     const command = kind === "send" ? extra?.command : undefined;
@@ -1156,6 +1160,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
         }
       }
       const attempt = async () => {
+        if (hasWriteRefusal(kind))
+          throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         if (durableReceipt) {
           try {
             if (!scope) throw new Error("missing_device_scope");

@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.39.4
+
+### English
+
+- Codex approval cards keep the full command and the available one-time choices when a proposed standing rule is too long.
+- The conversation activity panel can stay open in wide windows and remembers that preference. In narrow windows, it opens as a popover. Toolbar actions follow the right edge of the conversation, and dragging the file panel while it opens no longer makes the width jump.
+- Scroll to the top to load earlier messages while keeping your place. Project Agent and Worker assignments are still shown in the session list, with fewer labels at the top of the conversation.
+- Devin replies that were accepted now move the associated to-do to its archive. On desktop, if Devin explicitly does not trust the project folder, you can open the trust prompt from the Worker assignment dialog.
+- Before opening an official sign-in flow on desktop, AgentKib checks for affected sessions that are still running or waiting for input. For Codex, it also checks for pending native messages and turns running in other clients.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0394).
+
+### 简体中文
+
+- Codex 的长期规则提案超出长度限制时，审批卡仍显示完整命令，并保留可用的单次审批选项。
+- 会话活动栏可在宽窗常驻并记住偏好，窄窗中可临时展开。顶栏操作跟随会话区右缘，文件面板展开途中拖动不会再跳宽。
+- 向上滚到顶可加载更早消息，并保住当前阅读位置。项目 Agent 和 Worker 的指派仍可在会话列表查看，正文顶部减少重复标识。
+- Devin 已受理的回复现在会归档对应待办。桌面指派 Worker 时，如果 Devin 已明确不信任该项目目录，可以直接在指派窗口打开信任确认终端。
+- 桌面打开官方登录流程前，会检查相关会话是否仍在执行或等待输入。Codex 还会检查原生待发消息和其他客户端正在运行的轮次。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0394)。
+
+### 繁體中文
+
+- Codex 提出的長期規則超過長度限制時，審批卡仍會顯示完整指令，並保留可用的單次審批選項。
+- 對話活動面板可在寬視窗常駐並記住偏好，窄視窗中可暫時展開。頂端操作會跟隨對話區右緣，檔案面板展開途中拖曳時寬度不會再跳動。
+- 向上捲到頂端可載入更早的訊息，並保留目前閱讀位置。專案 Agent 和 Worker 的指派仍可在對話列表查看，正文頂端減少重複的標示。
+- Devin 已受理的回覆現在會將對應待辦事項封存。桌面指派 Worker 時，若 Devin 已明確表示不信任該專案目錄，可直接從指派視窗開啟信任確認終端機。
+- 桌面版在開啟官方登入流程前，會檢查相關對話是否仍在執行或等待輸入。Codex 也會檢查原生待傳送訊息與其他用戶端仍在執行的輪次。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0394)。
+
+### 日本語
+
+- Codex が提案した恒久ルールが長さの上限を超えても、承認カードにはコマンド全体と利用可能な今回限りの選択肢が表示されます。
+- 広いウィンドウでは会話アクティビティのパネルを常時表示でき、設定が保存されます。狭いウィンドウでは一時的に開けます。ツールバーの操作は会話欄の右端に追従し、ファイルパネルが開く途中でドラッグしても幅が急に変わらなくなりました。
+- 一番上までスクロールすると、閲覧位置を保ったまま以前のメッセージを読み込めます。プロジェクト Agent と Worker の割り当ては会話一覧から確認でき、会話の先頭にあった重複ラベルが減りました。
+- Devin が返信を受理した場合、対応する ToDo がアーカイブされるようになりました。デスクトップで Worker を割り当てる際、Devin が対象のプロジェクトフォルダーを信頼していないことが確認できた場合は、割り当て画面から信頼確認用のターミナルを開けます。
+- デスクトップで公式のログイン画面を開く前に、関連するセッションが実行中または入力待ちであるかを確認します。Codex では、ネイティブの送信待ちメッセージや他のクライアントで実行中のターンも確認します。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0394)をご覧ください。
+
 ## 0.39.3
 
 ### English

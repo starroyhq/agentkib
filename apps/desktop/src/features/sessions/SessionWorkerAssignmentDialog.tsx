@@ -1,6 +1,7 @@
 import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check } from "lucide-react";
+import type { LocalAgentAccountProvider } from "@agentkib/backend/local-runtime-ipc";
 import {
   DelayedSpinner,
   LoadingSkeleton,
@@ -11,6 +12,7 @@ import {
   projectAgentReasonPhrase,
   projectAgentReasonRetry,
   projectAgentRecoveryKind,
+  subscribeSessionForegroundRefresh,
   type ProjectAgentFailure,
   type ProjectAgentRecoveryKind,
 } from "@agentkib/session-ui";
@@ -35,6 +37,15 @@ import { desktopApi } from "@/core/desktop";
 import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
+import {
+  isAgentAccountProvider,
+  isPendingLoginReturnReason,
+  loginRefusalAgent,
+} from "@/features/settings/agent-account-login-reasons";
+import {
+  InlineAccountLoginButton,
+  useAgentAccountLogin,
+} from "@/features/settings/useAgentAccountLogin";
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { createWorkspaceResumeConfirmation } from "./confirm-workspace-resume";
 import { refreshConversationCatalog } from "./conversation-catalog";
@@ -254,8 +265,19 @@ function WorkerAssignmentDialog({
       revokeTrustAuthorization();
     };
   }, [revokeTrustAuthorization]);
+  const pendingLoginTargetsRef = useRef(
+    new Map<LocalAgentAccountProvider, { attemptId: number; launchedAtResponseId: number }>(),
+  );
+  const nextLoginAttemptIdRef = useRef(0);
+  const [trackedLogin, setTrackedLogin] = useState<{
+    agent: LocalAgentAccountProvider;
+    attemptId: number;
+    launchedAtResponseId: number;
+  } | null>(null);
   const closeDialog = () => {
     dialogOpenRef.current = false;
+    pendingLoginTargetsRef.current.clear();
+    setTrackedLogin(null);
     revokeTrustAuthorization();
     onClose();
   };
@@ -480,9 +502,11 @@ function WorkerAssignmentDialog({
     return () => clearTimeout(retry);
   }, [busy, previous, readFailed]);
 
-  function reload() {
+  function reload(options?: { preserveSelection?: boolean }) {
     retries.current = 0;
-    setSelected([]);
+    if (!options?.preserveSelection) {
+      setSelected([]);
+    }
     setRevision((version) => version + 1);
   }
 
@@ -494,6 +518,7 @@ function WorkerAssignmentDialog({
       ? params.workers.filter((id): id is string => typeof id === "string")
       : [];
     setActionFailure(null);
+    setTrackedLogin(null);
     setTrustFeedback(null);
     revokeTrustAuthorization();
     setBusy(true);
@@ -554,6 +579,57 @@ function WorkerAssignmentDialog({
     });
     if (confirmed) await change({ operation: "lead-worker-remove", worker: candidate.sessionId });
   }
+
+  const busyRef = useRef(busy);
+  useLayoutEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+  const currentResponseIdRef = useRef(currentResponse?.id ?? 0);
+  useLayoutEffect(() => {
+    currentResponseIdRef.current = currentResponse?.id ?? 0;
+  }, [currentResponse?.id]);
+  const trackLoginTarget = (agent: LocalAgentAccountProvider, preserveAttempt = false) => {
+    const existing = pendingLoginTargetsRef.current.get(agent);
+    const attemptId =
+      preserveAttempt && existing ? existing.attemptId : ++nextLoginAttemptIdRef.current;
+    const launchedAtResponseId = currentResponseIdRef.current;
+    pendingLoginTargetsRef.current.set(agent, { attemptId, launchedAtResponseId });
+    setTrackedLogin({ agent, attemptId, launchedAtResponseId });
+  };
+  const accountLogin = useAgentAccountLogin({
+    sessions,
+    onLaunchRequested: (agent) => {
+      trackLoginTarget(agent, false);
+    },
+    onLaunched: (agent) => {
+      trackLoginTarget(agent, true);
+    },
+    onOutcome: (agent, outcome) => {
+      if (outcome.status === "failed" || outcome.status === "blocked-running") {
+        const current = pendingLoginTargetsRef.current.get(agent);
+        pendingLoginTargetsRef.current.delete(agent);
+        if (current) {
+          setTrackedLogin((tracked) =>
+            tracked && tracked.agent === agent && tracked.attemptId === current.attemptId
+              ? null
+              : tracked,
+          );
+        }
+      }
+    },
+  });
+
+  useEffect(() => {
+    const targets = pendingLoginTargetsRef.current;
+    const stop = subscribeSessionForegroundRefresh(() => {
+      if (targets.size === 0 || busyRef.current) return;
+      reload({ preserveSelection: true });
+    });
+    return () => {
+      stop();
+      targets.clear();
+    };
+  }, []);
 
   async function openDevinLogin() {
     try {
@@ -770,12 +846,31 @@ function WorkerAssignmentDialog({
         : trustCopy.failed
       : null;
 
+  const renderInlineLoginButton = (agent: LocalAgentAccountProvider) => (
+    <InlineAccountLoginButton agent={agent} login={accountLogin} busy={busy} />
+  );
+
   const renderRecovery = (
     recovery: ProjectAgentRecoveryKind,
-    allowManualRetry = false,
-    targetLeadId?: string,
-    trustTargetSessionId?: string,
+    recoveryOptions: {
+      allowManualRetry?: boolean;
+      targetLeadId?: string;
+      trustTargetSessionId?: string;
+      loginReason?: string | null;
+      loginAgentHint?: string | null;
+    } = {},
   ) => {
+    const {
+      allowManualRetry = false,
+      targetLeadId,
+      trustTargetSessionId,
+      loginReason,
+      loginAgentHint,
+    } = recoveryOptions;
+    const loginAgent = accountLogin.available
+      ? loginRefusalAgent(loginAgentHint ?? session.agent, loginReason)
+      : undefined;
+    if (loginAgent) return renderInlineLoginButton(loginAgent);
     if (recovery === "connect-terminal" && onConnectTerminal) {
       return (
         <Button
@@ -904,189 +999,270 @@ function WorkerAssignmentDialog({
 
   // Ready or unconfirmed tools need nothing from the person (U68, U137): only a gap shows.
   const toolsNotReady = leadEligibility?.toolsReady === false;
+  const actionLoginAgentHint =
+    actionFailure && actionFailure.attemptedWorkers.length === 1
+      ? (sessions.find((row) => matchesSessionId(row, actionFailure.attemptedWorkers[0]!))?.agent ??
+        session.agent)
+      : session.agent;
+  const leadLoginRecovery = accountLogin.available
+    ? loginRefusalAgent(session.agent, leadBlockingReason)
+    : undefined;
+  const unresolvedLoginAgents = new Set<LocalAgentAccountProvider>();
+  if (
+    isAgentAccountProvider(session.agent) &&
+    isPendingLoginReturnReason(session.agent, leadBlockingReason)
+  ) {
+    unresolvedLoginAgents.add(session.agent);
+  }
+  const leadLoginAgent = loginRefusalAgent(session.agent, leadBlockingReason);
+  if (leadLoginAgent) unresolvedLoginAgents.add(leadLoginAgent);
+  for (const { row, candidate } of displayedCandidates) {
+    if (candidate?.assigned) continue;
+    const reason = candidateReasonOf(candidate);
+    if (isAgentAccountProvider(row.agent) && isPendingLoginReturnReason(row.agent, reason)) {
+      unresolvedLoginAgents.add(row.agent);
+    }
+    const candidateAgent = loginRefusalAgent(row.agent, reason);
+    if (candidateAgent) unresolvedLoginAgents.add(candidateAgent);
+  }
+  if (
+    isAgentAccountProvider(session.agent) &&
+    isPendingLoginReturnReason(session.agent, readFailure?.code)
+  ) {
+    unresolvedLoginAgents.add(session.agent);
+  }
+  const readLoginAgent = loginRefusalAgent(session.agent, readFailure?.code);
+  if (readLoginAgent) unresolvedLoginAgents.add(readLoginAgent);
+  const unresolvedLoginAgentsKey = [...unresolvedLoginAgents].sort().join(",");
+  const actionLoginFailureAgent = actionFailure
+    ? loginRefusalAgent(actionLoginAgentHint, actionFailure.failure.code)
+    : undefined;
+  const visibleActionFailure =
+    actionFailure &&
+    trackedLogin &&
+    currentResponse &&
+    currentResponse.id > trackedLogin.launchedAtResponseId &&
+    actionLoginFailureAgent === trackedLogin.agent &&
+    !unresolvedLoginAgents.has(trackedLogin.agent)
+      ? null
+      : actionFailure;
+
+  // Keep re-reading across premature foreground returns until a fresh options response confirms
+  // that the tracked login refusal cleared or its target is no longer present.
+  useEffect(() => {
+    if (!currentResponse) return;
+    const unresolved = new Set(unresolvedLoginAgentsKey ? unresolvedLoginAgentsKey.split(",") : []);
+    for (const [agent, entry] of pendingLoginTargetsRef.current) {
+      if (currentResponse.id <= entry.launchedAtResponseId) continue;
+      if (!unresolved.has(agent)) {
+        pendingLoginTargetsRef.current.delete(agent);
+      }
+    }
+  }, [currentResponse, unresolvedLoginAgentsKey]);
 
   return (
-    <Dialog open onOpenChange={(open) => !open && !busy && closeDialog()}>
-      <DialogContent className="sm:max-w-lg" initialFocus={cancel}>
-        <DialogHeader className="pr-6">
-          <DialogTitle className="flex items-center gap-2">
-            {copy.title(displaySessionTitle(session.title, tr))}
-            <DelayedSpinner
-              active={initialLoading}
-              className="size-3.5 shrink-0 text-muted-foreground"
-            />
-          </DialogTitle>
-          {(initialLoading || active) && session.orchestration?.role !== "lead" && (
-            <DialogDescription>{copy.firstAssignment}</DialogDescription>
+    <>
+      <Dialog open onOpenChange={(open) => !open && !busy && closeDialog()}>
+        <DialogContent className="sm:max-w-lg" initialFocus={cancel}>
+          <DialogHeader className="pr-6">
+            <DialogTitle className="flex items-center gap-2">
+              {copy.title(displaySessionTitle(session.title, tr))}
+              <DelayedSpinner
+                active={initialLoading}
+                className="size-3.5 shrink-0 text-muted-foreground"
+              />
+            </DialogTitle>
+            {(initialLoading || active) && session.orchestration?.role !== "lead" && (
+              <DialogDescription>{copy.firstAssignment}</DialogDescription>
+            )}
+            {(leadBlockingReason || toolsNotReady) && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                {leadBlockingReason && (
+                  <span
+                    data-lead-status-reason={leadBlockingReason}
+                    className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium leading-4 text-amber-800 dark:text-amber-300"
+                  >
+                    {projectAgentReasonPhrase(locale, leadBlockingReason)}
+                  </span>
+                )}
+                {toolsNotReady && (
+                  <span
+                    data-lead-tools-ready="not-ready"
+                    className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium leading-4 text-amber-800 dark:text-amber-300"
+                  >
+                    {management.toolsNotReady}
+                  </span>
+                )}
+              </div>
+            )}
+          </DialogHeader>
+          {visibleActionFailure && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-sm text-destructive-text"
+            >
+              <span>{projectAgentReasonPhrase(locale, visibleActionFailure.failure.code)}</span>
+              {renderRecovery(visibleActionFailure.failure.recovery, {
+                targetLeadId: actionOwnerLeadId,
+                trustTargetSessionId: actionTrustTargetId,
+                loginReason: visibleActionFailure.failure.code,
+                loginAgentHint: actionLoginAgentHint,
+              })}
+            </div>
           )}
-          {(leadBlockingReason || toolsNotReady) && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-1">
-              {leadBlockingReason && (
-                <span
-                  data-lead-status-reason={leadBlockingReason}
-                  className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium leading-4 text-amber-800 dark:text-amber-300"
-                >
-                  {projectAgentReasonPhrase(locale, leadBlockingReason)}
-                </span>
-              )}
-              {toolsNotReady && (
-                <span
-                  data-lead-tools-ready="not-ready"
-                  className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium leading-4 text-amber-800 dark:text-amber-300"
-                >
-                  {management.toolsNotReady}
-                </span>
+          {readFailed && (
+            <div
+              className={`flex flex-wrap items-start justify-between gap-2${options ? "" : " min-h-40"}`}
+            >
+              <p role="alert">
+                {readFailure
+                  ? projectAgentReasonPhrase(locale, readFailure.code)
+                  : management.failed}
+              </p>
+              {renderRecovery(readFailure?.recovery ?? "retry", {
+                allowManualRetry: true,
+                loginReason: readFailure?.code,
+                loginAgentHint: session.agent,
+              }) ?? (
+                <Button variant="outline" size="sm" onClick={() => reload()}>
+                  {management.retry}
+                </Button>
               )}
             </div>
           )}
-        </DialogHeader>
-        {actionFailure && (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-sm text-destructive-text"
-          >
-            <span>{projectAgentReasonPhrase(locale, actionFailure.failure.code)}</span>
-            {renderRecovery(
-              actionFailure.failure.recovery,
-              false,
-              actionOwnerLeadId,
-              actionTrustTargetId,
-            )}
-          </div>
-        )}
-        {readFailed && (
-          <div
-            className={`flex flex-wrap items-start justify-between gap-2${options ? "" : " min-h-40"}`}
-          >
-            <p role="alert">
-              {readFailure ? projectAgentReasonPhrase(locale, readFailure.code) : management.failed}
-            </p>
-            {renderRecovery(readFailure?.recovery ?? "retry", true) ?? (
-              <Button variant="outline" size="sm" onClick={reload}>
-                {management.retry}
-              </Button>
-            )}
-          </div>
-        )}
-        {(!readFailed || options) && (
-          <div className="min-h-40" aria-busy={initialLoading}>
-            {initialLoading && displayedCandidates.length === 0 && (
-              <LoadingSkeleton label={tr("common.loading")} />
-            )}
-            {options && !leadAvailable && displayedCandidates.length === 0 && (
-              <p className="text-muted-foreground">
-                {projectAgentReasonPhrase(locale, leadBlockingReason)}
-              </p>
-            )}
-            {leadAvailable && displayedCandidates.length === 0 && (
-              <p className="text-muted-foreground">{copy.empty}</p>
-            )}
-            {displayedCandidates.length > 0 && (
-              <div className="max-h-[50vh] space-y-1 overflow-y-auto">
-                {displayedCandidates.map(({ row, candidate }) => {
-                  const title = displaySessionTitle(row.title, tr);
-                  const checked = candidate?.assigned === true || workers.includes(row.id);
-                  const candidateReason = candidateReasonOf(candidate);
-                  const rowBlocked =
-                    !candidate?.assigned &&
-                    ((!!candidateReason && !isWorkspaceResumeRefusal(candidateReason)) ||
-                      !leadAvailable ||
-                      paused ||
-                      (!checked && remaining === 0));
-                  const statusReason =
-                    candidateReason === REMOTE_ERROR_CODES.devinWorkspaceUntrusted ||
-                    candidateReason === REMOTE_ERROR_CODES.devinWorkspaceTrustUnverified
-                      ? REMOTE_ERROR_CODES.workerNotControllable
-                      : candidateReason;
-                  const statusWord = statusReason
-                    ? projectAgentReasonPhrase(locale, statusReason)
-                    : null;
-                  const detail = row.worktree ? worktreeLabel(row.worktree, tr) : null;
-                  return (
-                    <div key={row.id} className="flex items-center gap-2">
-                      <Button
-                        variant="ghost"
-                        size="content"
-                        className="min-w-0 flex-1 justify-start gap-2.5 rounded-md px-2 py-2 text-left font-normal aria-pressed:border-primary"
-                        aria-label={title}
-                        aria-pressed={checked}
-                        disabled={!candidate || busy || rowBlocked}
-                        onClick={() => {
-                          if (!candidate) return;
-                          if (candidate.assigned) {
-                            void remove(candidate, title);
-                            return;
-                          }
-                          setSelected(
-                            checked ? workers.filter((id) => id !== row.id) : [...workers, row.id],
-                          );
-                        }}
-                      >
-                        <AgentIcon agent={row.agent} compact />
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate">{title}</span>
-                          {detail && (
-                            <span className="block truncate text-xs text-muted-foreground">
-                              {detail}
+          {(!readFailed || options) && (
+            <div className="min-h-40" aria-busy={initialLoading}>
+              {initialLoading && displayedCandidates.length === 0 && (
+                <LoadingSkeleton label={tr("common.loading")} />
+              )}
+              {options && !leadAvailable && displayedCandidates.length === 0 && (
+                <p className="text-muted-foreground">
+                  {projectAgentReasonPhrase(locale, leadBlockingReason)}
+                </p>
+              )}
+              {leadAvailable && displayedCandidates.length === 0 && (
+                <p className="text-muted-foreground">{copy.empty}</p>
+              )}
+              {displayedCandidates.length > 0 && (
+                <div className="max-h-[50vh] space-y-1 overflow-y-auto">
+                  {displayedCandidates.map(({ row, candidate }) => {
+                    const title = displaySessionTitle(row.title, tr);
+                    const checked = candidate?.assigned === true || workers.includes(row.id);
+                    const candidateReason = candidateReasonOf(candidate);
+                    const rowBlocked =
+                      !candidate?.assigned &&
+                      ((!!candidateReason && !isWorkspaceResumeRefusal(candidateReason)) ||
+                        !leadAvailable ||
+                        paused ||
+                        (!checked && remaining === 0));
+                    const statusReason =
+                      candidateReason === REMOTE_ERROR_CODES.devinWorkspaceUntrusted ||
+                      candidateReason === REMOTE_ERROR_CODES.devinWorkspaceTrustUnverified
+                        ? REMOTE_ERROR_CODES.workerNotControllable
+                        : candidateReason;
+                    const statusWord = statusReason
+                      ? projectAgentReasonPhrase(locale, statusReason)
+                      : null;
+                    const detail = row.worktree ? worktreeLabel(row.worktree, tr) : null;
+                    const candidateLoginAgent =
+                      !candidate?.assigned && accountLogin.available
+                        ? loginRefusalAgent(row.agent, candidateReason)
+                        : undefined;
+                    return (
+                      <div key={row.id} className="flex items-center gap-2">
+                        <Button
+                          variant="ghost"
+                          size="content"
+                          className="min-w-0 flex-1 justify-start gap-2.5 rounded-md px-2 py-2 text-left font-normal aria-pressed:border-primary"
+                          aria-label={title}
+                          aria-pressed={checked}
+                          disabled={!candidate || busy || rowBlocked}
+                          onClick={() => {
+                            if (!candidate) return;
+                            if (candidate.assigned) {
+                              void remove(candidate, title);
+                              return;
+                            }
+                            setSelected(
+                              checked
+                                ? workers.filter((id) => id !== row.id)
+                                : [...workers, row.id],
+                            );
+                          }}
+                        >
+                          <AgentIcon agent={row.agent} compact />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate">{title}</span>
+                            {detail && (
+                              <span className="block truncate text-xs text-muted-foreground">
+                                {detail}
+                              </span>
+                            )}
+                          </span>
+                          {statusWord && (
+                            <span
+                              data-candidate-status={candidateReason ?? undefined}
+                              className="shrink-0 rounded-full border border-border/70 bg-muted/60 px-2 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground"
+                            >
+                              {statusWord}
                             </span>
                           )}
-                        </span>
-                        {statusWord && (
-                          <span
-                            data-candidate-status={candidateReason ?? undefined}
-                            className="shrink-0 rounded-full border border-border/70 bg-muted/60 px-2 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground"
-                          >
-                            {statusWord}
-                          </span>
-                        )}
-                        {checked && <Check className="size-4 text-primary-text" aria-hidden />}
-                      </Button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-            {(initialLoading || (leadAvailable && !paused)) && (
-              <div className="mt-1 min-h-4 text-xs text-muted-foreground">
-                {options &&
-                  leadAvailable &&
-                  !paused &&
-                  (options.remaining === 0
-                    ? projectAgentReasonPhrase(locale, "worker-limit-reached")
-                    : copy.remaining(remaining))}
-              </div>
-            )}
-          </div>
-        )}
-        {activeTrustFeedback && (
-          <p role="status" className="text-xs leading-5 text-muted-foreground">
-            {activeTrustFeedback}
-          </p>
-        )}
-        <DialogFooter>
-          {leadRecovery !== "none" &&
-            renderRecovery(leadRecovery, false, leadOwnerLeadId, leadTrustTargetId)}
-          <Button ref={cancel} variant="outline" onClick={closeDialog} disabled={busy}>
-            {tr("common.cancel")}
-          </Button>
-          <Button
-            disabled={!workers.length || busy}
-            onClick={() =>
-              void change(
-                { operation: "lead-assign-workers", workers },
-                resumeCandidates
-                  .filter(({ row }) => workers.includes(row.id))
-                  .map(({ row }) => ({
-                    id: row.id,
-                    title: displaySessionTitle(row.title, tr),
-                  })),
-              )
-            }
-          >
-            {copy.assign}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+                          {checked && <Check className="size-4 text-primary-text" aria-hidden />}
+                        </Button>
+                        {candidateLoginAgent && renderInlineLoginButton(candidateLoginAgent)}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {(initialLoading || (leadAvailable && !paused)) && (
+                <div className="mt-1 min-h-4 text-xs text-muted-foreground">
+                  {options &&
+                    leadAvailable &&
+                    !paused &&
+                    (options.remaining === 0
+                      ? projectAgentReasonPhrase(locale, "worker-limit-reached")
+                      : copy.remaining(remaining))}
+                </div>
+              )}
+            </div>
+          )}
+          {activeTrustFeedback && (
+            <p role="status" className="text-xs leading-5 text-muted-foreground">
+              {activeTrustFeedback}
+            </p>
+          )}
+          <DialogFooter>
+            {(leadRecovery !== "none" || leadLoginRecovery) &&
+              renderRecovery(leadRecovery, {
+                targetLeadId: leadOwnerLeadId,
+                trustTargetSessionId: leadTrustTargetId,
+                loginReason: leadBlockingReason,
+                loginAgentHint: session.agent,
+              })}
+            <Button ref={cancel} variant="outline" onClick={closeDialog} disabled={busy}>
+              {tr("common.cancel")}
+            </Button>
+            <Button
+              disabled={!workers.length || busy}
+              onClick={() =>
+                void change(
+                  { operation: "lead-assign-workers", workers },
+                  resumeCandidates
+                    .filter(({ row }) => workers.includes(row.id))
+                    .map(({ row }) => ({
+                      id: row.id,
+                      title: displaySessionTitle(row.title, tr),
+                    })),
+                )
+              }
+            >
+              {copy.assign}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {accountLogin.dialog}
+    </>
   );
 }

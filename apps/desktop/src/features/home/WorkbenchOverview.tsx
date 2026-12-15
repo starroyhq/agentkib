@@ -243,11 +243,17 @@ export function WorkbenchOverview({ hub }: { hub?: WorkbenchOverviewHub }) {
         indexEnabled && hasDesktopConversation() ? (
           <NewSessionComposer
             workspaces={workspaces}
+            sessions={sessions}
             notInstalled={notInstalled}
             onCreated={openWhenListed}
             onAddWorkspace={addWorkspace}
-            onOpenSettings={() =>
-              void navigate({ to: "/settings", search: { settingsSection: "tools" } })
+            onOpenSettings={(target) =>
+              void navigate({
+                to: "/settings",
+                search: target
+                  ? { settingsSection: "tools", settingsTarget: target }
+                  : { settingsSection: "tools" },
+              })
             }
           />
         ) : undefined

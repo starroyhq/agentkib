@@ -50,13 +50,19 @@ export function NewSessionPane({
       <div className="w-full max-w-3xl">
         <NewSessionComposer
           workspaces={workspaces}
+          sessions={hub.sessions}
           notInstalled={notInstalled}
           initial={initial}
           editorRef={editor}
           onCreated={openWhenListed}
           onAddWorkspace={addWorkspace}
-          onOpenSettings={() =>
-            void navigate({ to: "/settings", search: { settingsSection: "tools" } })
+          onOpenSettings={(target) =>
+            void navigate({
+              to: "/settings",
+              search: target
+                ? { settingsSection: "tools", settingsTarget: target }
+                : { settingsSection: "tools" },
+            })
           }
         />
       </div>

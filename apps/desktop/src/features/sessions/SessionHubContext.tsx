@@ -19,6 +19,7 @@ import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationCon
 import { dismissActiveOnboarding } from "@/features/home/onboarding-preference";
 import { useAppStore } from "@/stores/app-store";
 import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
+import { AccountLoginScope } from "@/features/settings/agent-account-query";
 import { useSessionCatalog } from "./useSessionCatalog";
 import { catalogReadError } from "./catalog-read-error";
 import { filterSessions, isSessionListed } from "./session-catalog";
@@ -375,7 +376,11 @@ function useHub(active: boolean, sessionsRoute: boolean) {
     navigate,
     listed,
   ]);
-  return {
+  const accountScope = useMemo(
+    () => ({ sessions: localSessions, disabled }),
+    [localSessions, disabled],
+  );
+  const hub = {
     statuses: catalog.statuses,
     errors: catalog.errors,
     refreshing: catalog.refreshing || controlledCatalog.refreshing,
@@ -429,9 +434,10 @@ function useHub(active: boolean, sessionsRoute: boolean) {
     retryWorkspaces: () => void workspaceQuery.refetch(),
     retryCatalogRead: refreshControlledCatalog,
   };
+  return { hub, accountScope };
 }
 
-const SessionHubContext = createContext<ReturnType<typeof useHub> | null>(null);
+const SessionHubContext = createContext<ReturnType<typeof useHub>["hub"] | null>(null);
 
 export function SessionHubProvider({
   children,
@@ -442,9 +448,12 @@ export function SessionHubProvider({
   active?: boolean;
   sessionsRoute?: boolean;
 }) {
+  const { hub, accountScope } = useHub(active, sessionsRoute);
   return (
-    <SessionHubContext.Provider value={useHub(active, sessionsRoute)}>
-      {children}
+    <SessionHubContext.Provider value={hub}>
+      <AccountLoginScope.Provider value={active ? accountScope : undefined}>
+        {children}
+      </AccountLoginScope.Provider>
     </SessionHubContext.Provider>
   );
 }

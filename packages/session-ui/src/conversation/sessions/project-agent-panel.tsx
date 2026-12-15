@@ -37,6 +37,7 @@ import {
   type ProjectAgentRecoveryKind,
 } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
+import { quotaDelegationResumeUnavailable } from "../../session-provider";
 import { useUserTodos } from "../../user-todo/use-user-todos";
 import { userTodoCopy } from "../../user-todo/user-todo-copy";
 import { UserTodoList } from "../../user-todo/user-todo-section";
@@ -263,6 +264,7 @@ export function ProjectAgentPanel({
   formatCatalogTime,
   client,
   device,
+  executionMode,
   providerDisabled = false,
   releaseOnly = false,
   sessions,
@@ -282,6 +284,7 @@ export function ProjectAgentPanel({
   formatCatalogTime(value: string): string;
   client: ProjectAgentPanelClient;
   device?: Access["device"];
+  executionMode?: string;
   providerDisabled?: boolean;
   /** Keep only the release control for an existing Lead whose provider is unsupported on this host. */
   releaseOnly?: boolean;
@@ -456,6 +459,8 @@ export function ProjectAgentPanel({
   const mayApprove = desktop || !!device?.approve;
   // Changing settings or resuming delegation takes the same permissions as setting it up.
   const mayTakeOver = desktop || (mayLead && (!agent?.scope.approvals?.length || mayApprove));
+  const quotaResumeUnavailable =
+    agent?.sessionId === selected && quotaDelegationResumeUnavailable(agent, executionMode);
   const supportsRoleEditing =
     agent !== null &&
     (agent.roleChanges !== undefined || agent.workers.some((worker) => worker.role !== undefined));
@@ -466,7 +471,7 @@ export function ProjectAgentPanel({
   const renderFailure = (currentFailure: ProjectAgentFailure | null) => {
     if (!currentFailure) return null;
     const resumeHandler =
-      !releaseOnly && agent?.paused && (mayTakeOver || desktop)
+      !releaseOnly && !quotaResumeUnavailable && agent?.paused && mayTakeOver
         ? () => void run({ operation: "resume" })
         : undefined;
     return (
@@ -713,7 +718,9 @@ export function ProjectAgentPanel({
     ...(agent.scope.answers ? [text.answers] : []),
   ];
   const recovering = agent.paused && agent.recovering === true;
-  const mayToggle = agent.paused ? mayTakeOver : desktop || (full && !!device?.send);
+  const mayToggle = agent.paused
+    ? mayTakeOver && !quotaResumeUnavailable
+    : desktop || (full && !!device?.send);
   const mayStop = desktop || (full && !!device?.send);
   if (compactDrawerMode) {
     return (
@@ -730,6 +737,7 @@ export function ProjectAgentPanel({
         formatCatalogTime={formatCatalogTime}
         busy={busy}
         resumeBusy={resumeBusy}
+        quotaResumeUnavailable={quotaResumeUnavailable}
         showResumeSpinner={showResumeSpinner}
         providerDisabled={providerDisabled}
         mayToggle={mayToggle}
@@ -868,7 +876,7 @@ export function ProjectAgentPanel({
             }
           >
             <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
-            {agent.paused && !recovering ? (
+            {agent.paused && (!recovering || quotaResumeUnavailable) ? (
               <p className="text-amber-800 dark:text-amber-300">
                 {text.paused[agent.reason ?? "user-paused"] ?? text.paused["user-paused"]}
               </p>

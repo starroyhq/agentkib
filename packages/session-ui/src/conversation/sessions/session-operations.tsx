@@ -159,6 +159,7 @@ export function SessionOperations({
                   formatCatalogTime={session.formatCatalogTime}
                   client={projectAgentClient}
                   device={access?.device}
+                  executionMode={session.online ? currentLive?.executionMode : undefined}
                   providerDisabled={providerDisabled}
                   releaseOnly={releaseOnlyLead}
                   sessions={session.sessions}

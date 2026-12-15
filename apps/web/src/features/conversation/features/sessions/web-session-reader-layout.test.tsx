@@ -168,7 +168,14 @@ it("keeps a paused delegation's resume and failure per session, and shows only t
     ...state,
     access: {
       ...state.access!,
-      device: { id: "browser", name: "Browser", accessMode: "full", manage: true },
+      device: {
+        id: "browser",
+        name: "Browser",
+        accessMode: "full",
+        send: true,
+        manage: true,
+        advancedControl: true,
+      },
     },
     client: { manageProjectAgent },
     refresh: vi.fn(async () => undefined),
@@ -217,6 +224,60 @@ it("keeps a paused delegation's resume and failure per session, and shows only t
     vi.useRealTimers();
   }
 });
+
+it("shows the verified Devin quota pause without a resume shortcut", () => {
+  state = {
+    ...state,
+    current: {
+      id: state.selected,
+      agent: "devin",
+      orchestration: { role: "lead", workers: 1, paused: true, reason: "usage-limit" },
+    } as Session["current"],
+    live: { ...state.live!, sessionId: state.selected, executionMode: "devin-print" },
+    access: {
+      ...state.access!,
+      device: {
+        id: "browser",
+        name: "Browser",
+        accessMode: "full",
+        send: true,
+        manage: true,
+        advancedControl: true,
+      },
+    } as Session["access"],
+  };
+  reader();
+  expect(screen.getByText("Delegation paused")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Resume delegation" })).not.toBeInTheDocument();
+});
+
+it.each(["send", "advancedControl"] as const)(
+  "requires the %s grant to resume from the reader",
+  (missing) => {
+    state = {
+      ...state,
+      current: {
+        id: state.selected,
+        agent: "codex",
+        orchestration: { role: "lead", workers: 1, paused: true, reason: "user-paused" },
+      } as Session["current"],
+      access: {
+        ...state.access!,
+        device: {
+          id: "browser",
+          name: "Browser",
+          accessMode: "full",
+          send: true,
+          manage: true,
+          advancedControl: true,
+          [missing]: false,
+        },
+      } as Session["access"],
+    };
+    reader();
+    expect(screen.getByRole("button", { name: "Resume delegation" })).toBeDisabled();
+  },
+);
 
 it("shows the return-to-bottom control on Web before new output arrives", () => {
   const view = reader();

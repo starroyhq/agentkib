@@ -67,3 +67,13 @@ export function resolveSessionProvider(
     projectAgent,
   };
 }
+
+/** Devin quota recovery requires quota evidence or a personal send, even on older hosts. */
+export function quotaDelegationResumeUnavailable(
+  pause: { paused: boolean; reason?: string | null } | null | undefined,
+  executionMode?: string,
+): boolean {
+  return (
+    executionMode === "devin-print" && pause?.paused === true && pause.reason === "usage-limit"
+  );
+}

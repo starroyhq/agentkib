@@ -8,6 +8,8 @@ import {
   type SessionProviderDeclaration,
 } from "@agentkib/web-client";
 
+export { providerHandlesQuotaRecovery } from "./agents/devin/continuation";
+
 export function sessionProviderPolicyDisabled(
   access: Pick<Access, "disabledSessionProviders"> | null | undefined,
   agent: string | undefined,
@@ -71,9 +73,7 @@ export function resolveSessionProvider(
 /** Devin quota recovery requires quota evidence or a personal send, even on older hosts. */
 export function quotaDelegationResumeUnavailable(
   pause: { paused: boolean; reason?: string | null } | null | undefined,
-  executionMode?: string,
+  handledByProvider: boolean,
 ): boolean {
-  return (
-    executionMode === "devin-print" && pause?.paused === true && pause.reason === "usage-limit"
-  );
+  return handledByProvider && pause?.paused === true && pause.reason === "usage-limit";
 }

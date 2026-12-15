@@ -76,14 +76,14 @@ function DesktopPanel({
   locale = "en-US",
   sessions,
   providerDisabled,
-  executionMode,
+  providerHandlesQuota,
   compactDrawerMode,
   platformComponents,
 }: {
   locale?: string;
   sessions?: { id: string; agent: string }[];
   providerDisabled?: boolean;
-  executionMode?: string;
+  providerHandlesQuota?: boolean;
   compactDrawerMode?: boolean;
   platformComponents?: Partial<typeof components>;
 }) {
@@ -104,7 +104,7 @@ function DesktopPanel({
         formatCatalogTime={() => "2026/12/07 13:51:04"}
         client={desktopProjectAgentClient}
         providerDisabled={providerDisabled}
-        executionMode={executionMode}
+        providerHandlesQuota={providerHandlesQuota}
         compactDrawerMode={compactDrawerMode}
         sessions={sessions}
       />
@@ -433,7 +433,7 @@ it.each([false, true])(
   "shows Devin quota but no manual delegation resume in the desktop panel (compact: %s)",
   async (compactDrawerMode) => {
     request.mockResolvedValue(agent({ paused: true, reason: "usage-limit", recovering: true }));
-    render(<DesktopPanel executionMode="devin-print" compactDrawerMode={compactDrawerMode} />);
+    render(<DesktopPanel providerHandlesQuota compactDrawerMode={compactDrawerMode} />);
     expect(await screen.findByText(/usage limit/i)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
   },

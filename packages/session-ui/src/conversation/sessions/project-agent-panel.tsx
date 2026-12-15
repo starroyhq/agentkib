@@ -264,7 +264,7 @@ export function ProjectAgentPanel({
   formatCatalogTime,
   client,
   device,
-  executionMode,
+  providerHandlesQuota = false,
   providerDisabled = false,
   releaseOnly = false,
   sessions,
@@ -284,7 +284,7 @@ export function ProjectAgentPanel({
   formatCatalogTime(value: string): string;
   client: ProjectAgentPanelClient;
   device?: Access["device"];
-  executionMode?: string;
+  providerHandlesQuota?: boolean;
   providerDisabled?: boolean;
   /** Keep only the release control for an existing Lead whose provider is unsupported on this host. */
   releaseOnly?: boolean;
@@ -460,7 +460,7 @@ export function ProjectAgentPanel({
   // Changing settings or resuming delegation takes the same permissions as setting it up.
   const mayTakeOver = desktop || (mayLead && (!agent?.scope.approvals?.length || mayApprove));
   const quotaResumeUnavailable =
-    agent?.sessionId === selected && quotaDelegationResumeUnavailable(agent, executionMode);
+    agent?.sessionId === selected && quotaDelegationResumeUnavailable(agent, providerHandlesQuota);
   const supportsRoleEditing =
     agent !== null &&
     (agent.roleChanges !== undefined || agent.workers.some((worker) => worker.role !== undefined));

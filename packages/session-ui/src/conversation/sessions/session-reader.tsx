@@ -52,7 +52,11 @@ import {
 } from "../../agents/claude-code/session-reconcile";
 import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
-import { quotaDelegationResumeUnavailable, resolveSessionProvider } from "../../session-provider";
+import {
+  quotaDelegationResumeUnavailable,
+  resolveSessionProvider,
+  providerHandlesQuotaRecovery,
+} from "../../session-provider";
 import type { SessionTranscriptProps } from "../../session-transcript";
 import { WorkerDisplayNameProvider, type WorkerDisplaySession } from "../../worker-display-name";
 import type { MessageReceiptPhase } from "../../message-actions";
@@ -373,7 +377,7 @@ export function SessionReader({
   const hideDelegationResume =
     online &&
     orchestration?.role === "lead" &&
-    quotaDelegationResumeUnavailable(orchestration, selectedLive?.executionMode);
+    quotaDelegationResumeUnavailable(orchestration, providerHandlesQuotaRecovery(selectedLive));
   // The host also checks all delegation workspaces and the Lead's approval scope.
   const device = access.device;
   const mayResumeDelegation =

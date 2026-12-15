@@ -261,6 +261,32 @@ describe("trusted Claude owner boundary", () => {
     );
   });
 
+  it("does not flatten a position assignment into a regular one before v1 is available", async () => {
+    vi.mocked(deps.runtime).mockResolvedValue({
+      workspaces: [{ id: "project", name: "Project", path: "/test/project" }],
+      sessions: [
+        { id: "lead", workspace_id: "project", agent: "claude-code", availability: "readable" },
+        { id: "worker", workspace_id: "project", agent: "codex", availability: "readable" },
+      ],
+    });
+    const intent = {
+      operation: "lead-assign-workers",
+      sessionId: "lead",
+      workers: ["worker"],
+      teamPosition: { positionId: "pos-dev-1", expectedRevision: 1, expectedTeamRevision: 1 },
+    };
+    await expect(localClaudeRequest(deps, intent)).rejects.toThrow("operation_unavailable");
+    await expect(
+      localClaudeRequest(deps, {
+        operation: "codex-workspace-resume-preview",
+        sessionId: "worker",
+        intent,
+      }),
+    ).rejects.toThrow("operation_unavailable");
+    expect(deps.runtime).not.toHaveBeenCalled();
+    expect(deps.managed).not.toHaveBeenCalled();
+  });
+
   it("forwards a batch of ten Workers and rejects eleven", async () => {
     const workers = Array.from({ length: 11 }, (_, index) => `worker-${index + 1}`);
     vi.mocked(deps.runtime).mockResolvedValue({

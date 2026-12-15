@@ -1,3 +1,5 @@
+import { AUTO_STATE_LIMIT } from "./claude-bridge-schema";
+import { CLAUDE_BRIDGE_CLI_VERSION, CLAUDE_BRIDGE_COMPATIBILITY } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -86,3 +88,40 @@ export type TerminalBridgeBinding = z.infer<typeof bindingSchema>;
 export const bindingRegistrySchema = z
   .object({ version: z.literal(1), bindings: z.array(bindingSchema).max(64) })
   .strict();
+
+export function writeTerminalBridgeCredential(
+  file: string,
+  socketPath: string | undefined,
+  row: TerminalBridgeBinding,
+): void {
+  privateJson(file, {
+    protocol: 1,
+    socketPath,
+    bindingId: row.bindingId,
+    token: row.token,
+    nativeId: row.target.nativeId,
+    cwd: row.target.workspace,
+    // Installations before B2 could contain only the pinned CLI. The oldest
+    // supported plugin also checks its own version in this credential.
+    cliVersion: row.cliVersion ?? CLAUDE_BRIDGE_CLI_VERSION,
+    pluginVersion: CLAUDE_BRIDGE_COMPATIBILITY.minimumPluginVersion,
+  });
+}
+
+export function saveTerminalBridgeAutoState(
+  root: string,
+  bindings: ReadonlyMap<string, TerminalBridgeBinding>,
+  autoBindings: Set<string>,
+  disabledWorkspaces: ReadonlySet<string>,
+  declined: ReadonlySet<string>,
+): void {
+  const bound = new Set([...bindings.values()].map((row) => row.bindingId));
+  for (const id of autoBindings) if (!bound.has(id)) autoBindings.delete(id);
+  const recent = (values: ReadonlySet<string>) => [...values].slice(-AUTO_STATE_LIMIT);
+  privateJson(path.join(root, "auto-v1.json"), {
+    version: 1,
+    disabledWorkspaces: recent(disabledWorkspaces),
+    declined: recent(declined),
+    autoBindings: [...autoBindings],
+  });
+}

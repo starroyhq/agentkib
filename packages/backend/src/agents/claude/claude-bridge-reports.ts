@@ -90,6 +90,7 @@ export const reportQueueSchema = z
       id: uuid,
       text: z.string().max(MAX_REPORT_TEXT),
       offered: z.literal(true).optional(),
+      protectedOffer: z.literal(true).optional(),
       nativeReceipt: z.literal(true).optional(),
       // Compatibility: Older bridge queues strip the independent marker.
       independent: z.literal(true).optional(),
@@ -200,7 +201,8 @@ export class ClaudeBridgeReportStore {
     if (queued.length && owned) {
       const managed = owned();
       const retained = queued.filter(
-        ({ id, mergedIds }) => !managed.has(id) || mergedIds?.some((id) => !managed.has(id)),
+        ({ id, mergedIds, protectedOffer }) =>
+          protectedOffer || !managed.has(id) || mergedIds?.some((id) => !managed.has(id)),
       );
       if (retained.length !== queued.length) {
         // Managed work owns these batches even if removing the stale file copy fails.
@@ -213,12 +215,89 @@ export class ClaudeBridgeReportStore {
       }
     }
     const receipts = this.receipts(bindingId);
-    return queued.filter(({ id }) => !receipts.has(id));
+    return queued.filter(({ id, protectedOffer }) => protectedOffer || !receipts.has(id));
   }
 
   saveQueue(bindingId: string, reports: QueuedReport[]): void {
+    const protectedReports = this.queue(bindingId).filter(({ protectedOffer }) => protectedOffer);
+    for (const original of protectedReports) {
+      const index = reports.findIndex(({ id }) => id === original.id);
+      if (index === -1) reports = [...reports, original];
+      else if (reports[index] !== original)
+        reports = reports.map((report, position) => (position === index ? original : report));
+    }
+    this.#writeQueue(bindingId, reports);
+  }
+
+  #writeQueue(bindingId: string, reports: QueuedReport[]): void {
     privateJson(this.#queueFile(bindingId), reports);
     this.#queues.set(bindingId, reports);
+  }
+
+  freezeProtected(bindingId: string, report: QueuedReport, nativeReceipt: boolean) {
+    if (report.offered && !report.protectedOffer) return;
+    const queue = this.queue(bindingId);
+    if (!queue.includes(report)) return;
+    if (report.protectedOffer) return !!report.nativeReceipt === nativeReceipt ? report : undefined;
+    const original: QueuedReport = {
+      ...report,
+      offered: true,
+      protectedOffer: true,
+      ...(nativeReceipt ? { nativeReceipt: true } : {}),
+    };
+    this.#writeQueue(
+      bindingId,
+      queue.map((item) => (item === report ? original : item)),
+    );
+    return original;
+  }
+
+  persistedProtected(bindingId: string, reportId: string): QueuedReport | undefined {
+    const file = this.#queueFile(bindingId);
+    if (!existsSync(file)) return;
+    return reportQueueSchema
+      .parse(readPrivateBridgeJson(file, MAX_REPORT_FILE_BYTES))
+      .find(({ id, protectedOffer }) => id === reportId && protectedOffer);
+  }
+
+  bindProtectedReport(
+    row: { target: ClaudeBridgeTarget },
+    report: QueuedReport,
+    message: NativeTerminalReport,
+  ): boolean {
+    return (
+      !!this.dataDir &&
+      recordTerminalReportMessages(
+        this.dataDir,
+        row.target.sessionId,
+        [{ ...report, nativeReceipt: true }],
+        new Map([[report.id, message]]),
+      )
+    );
+  }
+
+  retireReports(
+    row: { bindingId: string; target: ClaudeBridgeTarget },
+    queue: QueuedReport[],
+    reports: QueuedReport[],
+    messages: ReadonlyMap<string, NativeTerminalReport>,
+  ): boolean {
+    if (!reports.length) return false;
+    const changed =
+      !!this.dataDir &&
+      recordTerminalReportMessages(this.dataDir, row.target.sessionId, reports, messages);
+    this.acknowledge(row.bindingId, reports);
+    this.remove(row.bindingId, queue, reports);
+    return changed;
+  }
+
+  retireProtected(bindingId: string, original: QueuedReport) {
+    // Existing durable receipts inherit duplicate suppression before the body disappears.
+    this.acknowledge(bindingId, [original]);
+    this.#writeQueue(
+      bindingId,
+      this.queue(bindingId).filter(({ id }) => id !== original.id),
+    );
   }
 
   saveReceipts(bindingId: string, receipts: ReadonlyMap<string, boolean>): void {
@@ -418,6 +497,13 @@ export class ClaudeBridgeReportStore {
   ): LeadReportTransferState {
     const receipts = this.receipts(bindingId);
     const ids = [reportId, ...(expected.mergedIds ?? [])];
+    if (
+      this.queue(bindingId).some(
+        ({ id, mergedIds, protectedOffer }) =>
+          protectedOffer && [id, ...(mergedIds ?? [])].some((member) => ids.includes(member)),
+      )
+    )
+      return "unknown";
     if (ids.every((id) => receipts.has(id))) return "delivered";
     if (ids.some((id) => receipts.has(id))) return "unknown";
     const queue = this.queue(bindingId);
@@ -438,7 +524,9 @@ export class ClaudeBridgeReportStore {
     nativeOffers?: Map<string, number>,
   ): Array<Pick<QueuedReport, "id" | "text" | "independent">> {
     const now = Date.now();
-    const offered = candidates.filter(({ id }) => (nativeOffers?.get(id) ?? 0) <= now).slice(0, 4);
+    const offered = candidates
+      .filter(({ id, protectedOffer }) => !protectedOffer && (nativeOffers?.get(id) ?? 0) <= now)
+      .slice(0, 4);
     if (offered.some((report) => !report.offered)) {
       const ids = new Set(offered.map(({ id }) => id));
       this.saveQueue(
@@ -459,6 +547,7 @@ export class ClaudeBridgeReportStore {
   }
 
   forget(bindingId: string): void {
+    if (this.queue(bindingId).some(({ protectedOffer }) => protectedOffer)) return;
     this.#queues.delete(bindingId);
     this.#receipts.delete(bindingId);
     for (const file of [this.#queueFile(bindingId), this.#receiptFile(bindingId)]) {
@@ -543,6 +632,36 @@ export function bindOfferedTerminalReportMessage(
     [report.id, ...(report.mergedIds ?? [])],
     terminalReportText(report.text, report.id),
   );
+}
+
+export function retireUnprotectedPolledReports(
+  queue: QueuedReport[],
+  input: {
+    takenReports?: readonly string[];
+    reportAckIds?: readonly string[];
+    reportAckMessages?: readonly { reportId: string; messageId: string }[];
+  },
+  nativeOffers: Map<string, number> | undefined,
+  taken: (reportId: string) => void,
+  retire: (reports: QueuedReport[], messages: ReadonlyMap<string, NativeTerminalReport>) => void,
+) {
+  const durable = new Set(nativeOffers ? input.reportAckIds : undefined);
+  const intake = new Set(input.takenReports);
+  for (const id of intake) taken(id);
+  if (!durable.size && !intake.size) return;
+  const messages = new Map(
+    input.reportAckMessages?.map(({ reportId, messageId }) => [reportId, { messageId }]),
+  );
+  retire(
+    queue.filter(
+      (report) =>
+        report.offered &&
+        !report.protectedOffer &&
+        (report.nativeReceipt ? durable : intake).has(report.id),
+    ),
+    messages,
+  );
+  for (const id of durable) nativeOffers?.delete(id);
 }
 
 export function recordTerminalReportMessages(
@@ -654,6 +773,7 @@ export async function reconcileTerminalReports(
     owned: () => ReadonlySet<string>;
     transcript: () => string | void;
     verifyNoOwner: () => Promise<void>;
+    verifiedExit?: () => void;
     isCurrent: () => boolean;
     restore?: (reports: readonly ReturnedTerminalReport[]) => boolean;
     unconfirmed?: (ids: string[]) => void;
@@ -664,10 +784,19 @@ export async function reconcileTerminalReports(
     ) => void;
   },
 ): Promise<void> {
+  if (options.verifiedExit) {
+    try {
+      await options.verifyNoOwner();
+      if (!options.isCurrent()) return;
+      options.verifiedExit();
+    } catch {
+      return;
+    }
+  }
   const readQueue = () => store.queue(bindingId, options.owned);
   let offered: QueuedReport[];
   try {
-    offered = readQueue().filter((report) => report.offered);
+    offered = readQueue().filter((report) => report.offered && !report.protectedOffer);
   } catch {
     return;
   }

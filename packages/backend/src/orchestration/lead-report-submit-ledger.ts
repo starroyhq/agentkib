@@ -36,7 +36,8 @@ export type LeadReportSubmitAttempt = z.infer<typeof attemptSchema>;
 
 export type LeadReportSubmitEvidence =
   | { kind: "abandoned" }
-  | { kind: "started" | "delivered"; nativeMessageId: string }
+  | { kind: "started"; nativeMessageId: string }
+  | { kind: "delivered"; nativeMessageId: string; turnId?: string }
   | { kind: "terminated"; process: z.infer<typeof processIdentity> };
 
 type GatePolicy = {
@@ -91,6 +92,14 @@ const schema = `
       AND ordinary IS 1-json_extract(context,'$.independent')),
     CHECK((phase IN ('offered','granted')) = (evidence IS NULL))
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS lead_report_submit_prior_outboxes(
+    binding_id TEXT PRIMARY KEY NOT NULL,
+    native_session_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    pending INTEGER NOT NULL CHECK(pending IN (0,1))
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS lead_report_submit_prior_native
+    ON lead_report_submit_prior_outboxes(native_session_id, pending);
   CREATE UNIQUE INDEX IF NOT EXISTS lead_report_submit_live_native
     ON lead_report_submit_attempts(native_session_id) WHERE phase='granted';
   CREATE INDEX IF NOT EXISTS lead_report_submit_session
@@ -275,8 +284,8 @@ function verifySynchronously(check: () => boolean) {
 export class LeadReportSubmitLedger {
   constructor(private readonly dataDir: string) {}
 
-  #write<T>(change: (db: DatabaseSync) => T): T {
-    const db = openManagedLedger(this.dataDir, false, 0);
+  #write<T>(change: (db: DatabaseSync) => T, create = false): T {
+    const db = openManagedLedger(this.dataDir, create, 0);
     if (!db) throw new Error("lead-report-submit-ledger-unavailable");
     try {
       beginManagedLedgerWrite(db);
@@ -300,6 +309,116 @@ export class LeadReportSubmitLedger {
 
   attempt(attemptId: string) {
     return withManagedLedgerReader(this.dataDir, (db) => readAttempt(db, attemptId), "no-wait");
+  }
+
+  trackOutbox(
+    binding: { bindingId: string; nativeSessionId: string; sessionId: string },
+    previouslyBound: boolean,
+  ): void {
+    this.#write((db) => {
+      db.exec(schema);
+      db.prepare(`
+        INSERT INTO lead_report_submit_prior_outboxes(binding_id,native_session_id,session_id,pending)
+        VALUES (?,?,?,?) ON CONFLICT(binding_id) DO NOTHING
+      `).run(
+        binding.bindingId,
+        binding.nativeSessionId,
+        binding.sessionId,
+        Number(previouslyBound),
+      );
+      const stored = db
+        .prepare(`
+        SELECT native_session_id,session_id FROM lead_report_submit_prior_outboxes WHERE binding_id=?
+      `)
+        .get(binding.bindingId);
+      if (
+        stored?.native_session_id !== binding.nativeSessionId ||
+        stored.session_id !== binding.sessionId
+      )
+        throw new Error("lead-report-submit-outbox-identity-changed");
+    }, true);
+  }
+
+  priorOutboxPending(nativeSessionId: string): boolean {
+    return (
+      withManagedLedgerReader(
+        this.dataDir,
+        (db) =>
+          !!db
+            .prepare(`
+        SELECT 1 FROM lead_report_submit_prior_outboxes WHERE native_session_id=? AND pending=1
+      `)
+            .get(nativeSessionId),
+        "no-wait",
+      ) ?? true
+    );
+  }
+
+  confirmPriorOutboxExit(nativeSessionId: string): void {
+    this.#write((db) =>
+      db
+        .prepare(`
+      UPDATE lead_report_submit_prior_outboxes SET pending=0 WHERE native_session_id=? AND pending=1
+    `)
+        .run(nativeSessionId),
+    );
+  }
+
+  activeForBinding(bindingId: string, reportId: string) {
+    return withManagedLedgerReader(
+      this.dataDir,
+      (db) => {
+        const row = db
+          .prepare(`
+        SELECT attempt_id FROM lead_report_submit_attempts
+        WHERE binding_id=? AND phase<>'abandoned' AND json_extract(context,'$.reportId')=?
+      `)
+          .get(bindingId, reportId);
+        return typeof row?.attempt_id === "string" ? readAttempt(db, row.attempt_id) : undefined;
+      },
+      "no-wait",
+    );
+  }
+
+  hasUnsettledBinding(bindingId: string): boolean {
+    return (
+      withManagedLedgerReader(
+        this.dataDir,
+        (db) =>
+          !!db
+            .prepare(`
+        SELECT 1 FROM lead_report_submit_attempts WHERE binding_id=? AND phase<>'abandoned'
+            AND json_extract(evidence,'$.retired') IS NOT 1
+        UNION ALL SELECT 1 FROM lead_report_submit_prior_outboxes WHERE binding_id=? AND pending=1
+        LIMIT 1
+      `)
+            .get(bindingId, bindingId),
+        "no-wait",
+      ) ?? true
+    );
+  }
+
+  sealUnissued(attemptId: string): boolean {
+    return this.#write(
+      (db) =>
+        db
+          .prepare(`
+      UPDATE lead_report_submit_attempts SET phase='abandoned',evidence='{"kind":"sealed-before-grant"}'
+      WHERE attempt_id=? AND phase='offered'
+    `)
+          .run(attemptId).changes === 1,
+    );
+  }
+
+  markDeliveredRetired(attemptId: string): void {
+    this.#write((db) =>
+      db
+        .prepare(`
+      UPDATE lead_report_submit_attempts SET evidence=json_set(evidence,'$.retired',1)
+      WHERE attempt_id=? AND phase='delivered'
+    `)
+        .run(attemptId),
+    );
   }
 
   /** The bridge supplies a positive outbox or process check after its boot reconciliation. */
@@ -336,7 +455,7 @@ export class LeadReportSubmitLedger {
       const counts = db
         .prepare(`
         SELECT count(*) AS total, sum(binding_id=?) AS bound
-        FROM lead_report_submit_attempts WHERE phase<>'abandoned'
+        FROM lead_report_submit_attempts WHERE phase<>'abandoned' AND json_extract(evidence,'$.retired') IS NOT 1
       `)
         .get(offer.bindingId);
       if (Number(counts?.total) >= 64 * 16 || Number(counts?.bound) >= 16) return null;
@@ -406,7 +525,12 @@ export class LeadReportSubmitLedger {
       if (!stored || !sameAttempt(stored.context, attempt)) return false;
       const record = JSON.stringify(evidence);
       if (stored.phase === evidence.kind)
-        return evidence.kind === "abandoned" || stored.evidence === record;
+        return (
+          evidence.kind === "abandoned" ||
+          (evidence.kind === "delivered"
+            ? JSON.parse(stored.evidence!).nativeMessageId === evidence.nativeMessageId
+            : stored.evidence === record)
+        );
       if (evidence.kind === "abandoned") {
         if (stored.phase !== "offered" && stored.phase !== "granted") return false;
       } else if (evidence.kind === "terminated") {

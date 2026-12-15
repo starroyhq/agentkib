@@ -1,10 +1,15 @@
-import { SessionHeaderStatus, SessionPanelsContext, SessionSendQueue } from "@agentkib/session-ui";
+import {
+  SessionHeaderStatus,
+  SessionPanelsContext,
+  SessionSendQueue,
+  sessionDegradationMemory,
+} from "@agentkib/session-ui";
 import { useState } from "react";
 import { NewSessionEntryContext } from "./new-session/new-session-pane";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConversationEvent } from "@agentkib/web-client";
+import { WebClient, type Access, type ConversationEvent } from "@agentkib/web-client";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { dictionaries } from "@/features/conversation/i18n";
 import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
@@ -122,11 +127,33 @@ it.each(["notDispatched", "uncertain"] as const)(
 it.each([false, true])(
   "keeps a known Antigravity refusal actionable after a failed capability read (pending outcome: %s)",
   (unknown) => {
+    const client = new WebClient(vi.fn());
+    const current = { ...state.current!, agent: "antigravity" as const, workspace_id: "project" };
+    const access: Access = {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      csrfToken: "fixture",
+      bootId: "boot",
+      device: { id: "browser", name: "Browser", accessMode: "full", send: true, approve: false },
+    };
+    const observed = { runtimeBootId: "runtime", revision: 1 };
+    const draft = { text: "Keep the original draft", files: [], references: [] };
+    const requestId = "confirmed-refusal";
+    const memory = sessionDegradationMemory(client);
+    memory.accept(access);
+    memory.beginInput(client, { requestId, current, access, observed, draft });
+    memory.settleInput(client, current, access, requestId, {
+      kind: "refused",
+      reason: "control_preflight_rejected",
+    });
     state = {
       ...state,
       online: true,
-      current: { ...state.current!, agent: "antigravity" },
-      message: "Keep the original draft",
+      client,
+      access,
+      current,
+      message: "Other editor content",
       historyReferences: [],
       live: {
         sessionId: state.selected,
@@ -136,7 +163,7 @@ it.each([false, true])(
         approvals: [],
       },
       capabilities: undefined,
-      writeRefusal: { reason: "control_preflight_rejected", runtime: undefined, revision: 1 },
+      writeRefusal: memory.parked(current)?.refusal,
       ...(unknown && { notice: "uncertain" as const, noticeSource: "send" as const }),
     };
     const start = vi.fn();
@@ -152,11 +179,7 @@ it.each([false, true])(
     } else {
       expect(screen.getByText("会话状态暂无法确认 · 本次未发送")).toBeVisible();
       fireEvent.click(screen.getByRole("button", { name: "开新会话继续" }));
-      expect(start).toHaveBeenCalledExactlyOnceWith({
-        text: "Keep the original draft",
-        files: [],
-        references: [],
-      });
+      expect(start).toHaveBeenCalledExactlyOnceWith(draft, requestId);
     }
   },
 );

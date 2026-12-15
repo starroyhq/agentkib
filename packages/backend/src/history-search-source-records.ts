@@ -1,8 +1,7 @@
 import {
   continuationArchiveTool,
   projectArchiveWorkerReceipts,
-  projectWorkerStatusResult,
-  readWorkerDispatchRefusal,
+  projectWorkerToolResult,
   workerControlMcpName,
   workerDispatchReceiptText,
   type HistoryRecordKind,
@@ -97,21 +96,17 @@ export function dispatchSearchText(
   if (continuationArchiveTool(toolName)) return projectArchiveWorkerReceipts(record.content);
   const operation = nativeTool?.name ?? workerControlMcpName(toolName);
   if (!operation) return;
-  const status = projectWorkerStatusResult(
-    record.content,
-    operation,
-    undefined,
-    undefined,
-    nativeTool?.replayEnvelope,
-  );
-  if (status) return status;
-  const receipt =
+  const text =
     record.toolResult === "truncated"
       ? undefined
-      : readWorkerDispatchRefusal(record.content, nativeTool?.replayEnvelope);
-  if (!receipt && !record.toolResult) return;
+      : projectWorkerToolResult(record.content, operation, { replay: nativeTool?.replayEnvelope });
   // One stable byte sequence is used for indexing, reference verification and actual input.
-  return workerDispatchReceiptText(receipt, "en-US", undefined, operation);
+  return (
+    text ??
+    (record.toolResult
+      ? workerDispatchReceiptText(undefined, "en-US", undefined, operation)
+      : undefined)
+  );
 }
 
 export async function emitMessage(

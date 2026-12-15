@@ -1,8 +1,7 @@
 import {
   continuationArchiveTool,
   projectArchiveWorkerReceipts,
-  projectWorkerStatusResult,
-  readWorkerDispatchRefusal,
+  projectWorkerToolResult,
   workerControlAgyName,
   workerControlMcpName,
   workerDispatchReceiptText,
@@ -64,23 +63,12 @@ export function projectHandoffWorkerResults(
       const call = calls.get(block.call_id);
       if (!call) return block;
 
-      let output: string | undefined;
-      if (call.archive) {
-        output = projectArchiveWorkerReceipts(block.output);
-      } else {
-        output = projectWorkerStatusResult(
-          block.output,
-          call.operation,
-          undefined,
-          undefined,
-          call.replay,
-        );
-        if (!output) {
-          const refusal = readWorkerDispatchRefusal(block.output, call.replay);
-          if (refusal || block.is_error)
-            output = workerDispatchReceiptText(refusal, undefined, undefined, call.operation);
-        }
-      }
+      const output = call.archive
+        ? projectArchiveWorkerReceipts(block.output)
+        : (projectWorkerToolResult(block.output, call.operation, { replay: call.replay }) ??
+          (block.is_error
+            ? workerDispatchReceiptText(undefined, undefined, undefined, call.operation)
+            : undefined));
 
       if (!output || output === block.output) return block;
       projectedOutputs++;

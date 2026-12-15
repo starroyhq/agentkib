@@ -49,13 +49,16 @@ import { useTranscriptPanelLinks } from "./use-transcript-panel-links";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import {
   sessionDegradationEntry,
-  type SessionDegradationDraft,
   type SessionWritePresentation,
 } from "../../agents/session-degradation";
 import {
   SessionDegradationSlot,
   type ComposerDegradation,
 } from "../../agents/session-degradation-slot";
+import {
+  readConfirmedSessionInput,
+  type ContinueInNewSession,
+} from "../../session-continuation-drafts";
 import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
 import {
   claudeComposerWriteLock,
@@ -160,7 +163,7 @@ type SessionReaderProps = {
   queue: { list?: ReactNode; action?: ReactNode };
   agentMark?: SessionTranscriptProps["agentMark"];
   onOpenSession?: SessionTranscriptProps["onOpenSession"];
-  onContinueInNewSession?: (draft: SessionDegradationDraft) => void;
+  onContinueInNewSession?: ContinueInNewSession;
   displaySessions?: readonly WorkerDisplaySession[];
   Transcript?: ComponentType<SessionTranscriptProps>;
   Operations: ComponentType<{ open: boolean; onOpenChange: (open: boolean) => void }>;
@@ -430,16 +433,26 @@ export function SessionReader({
   const degraded = degradation?.resolve(degradationInput);
   const sendOutcome = degradation?.sendOutcome(degradationInput);
   const degradationCopy = degradation?.copy[locale];
+  const rejectedRequestId = session.writeRefusal?.requestId;
+  const confirmedDraft = rejectedRequestId
+    ? readConfirmedSessionInput(client, current, access, rejectedRequestId)
+    : undefined;
+  const openNewSession = rejectedRequestId
+    ? confirmedDraft &&
+      onContinueInNewSession &&
+      (() => onContinueInNewSession(confirmedDraft, rejectedRequestId))
+    : onContinueInNewSession;
   const degradedComposer: ComposerDegradation | undefined =
     degraded && degradationCopy && (degraded.kind !== "usage" || composerSurface === "managed")
       ? {
           state: degraded,
           copy: degradationCopy,
+          confirmedDraft,
           openNewSession:
             online &&
             !sendOutcome &&
             (degraded.kind !== "replacement" || !degraded.awaitingEvidence)
-              ? onContinueInNewSession
+              ? openNewSession
               : undefined,
         }
       : undefined;
@@ -650,9 +663,11 @@ export function SessionReader({
                       composerSurface === "history" &&
                       !message &&
                       !historyReferences.length &&
-                      online
-                        ? onContinueInNewSession
+                      online &&
+                      !sendOutcome
+                        ? openNewSession
                         : undefined,
+                    confirmedDraft,
                   }}
                   label={
                     protectedHistoryMissing

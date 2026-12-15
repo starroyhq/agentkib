@@ -12,7 +12,7 @@ import { sessionBannerAtComposer, sessionConnectionBanner } from "@agentkib/sess
 import { DesktopSessionOperations } from "./desktop-session-operations";
 import { desktopProjectAgentClient } from "./project-agent-adapter";
 import { SessionComposer } from "../../desktop-session-composer";
-import { useSessionPanels, type SessionDegradationDraft } from "@agentkib/session-ui";
+import { useSessionPanels, type ContinueInNewSession } from "@agentkib/session-ui";
 import { useSession } from "../../desktop-session-context";
 import { ContextUsageGauge } from "../../context-usage";
 import { desktopSessionImages } from "../../desktop-session-images";
@@ -33,7 +33,7 @@ export function SessionReader({
   displaySessions,
 }: {
   onOpenSession?: (id: string) => void;
-  onContinueInNewSession?: (draft: SessionDegradationDraft) => void;
+  onContinueInNewSession?: ContinueInNewSession;
   displaySessions?: readonly WorkerDisplaySession[];
 } = {}) {
   const session = useSession();

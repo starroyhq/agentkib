@@ -10,6 +10,8 @@ import type {
 import {
   continuationArchiveTool,
   projectArchiveWorkerReceipts,
+  projectWorkerStatusResult,
+  workerControlMcpName,
   workerReceiptProjectionNotice,
 } from "@agentkib/runtime-protocol";
 import {
@@ -630,20 +632,48 @@ function joinedTexts(values: string[]): { text: string; truncated: boolean } | u
   const bounded = headBytes(parts.join("\n"), TOOL_DETAIL_LIMITS.textBytes);
   return { text: bounded.text, truncated: truncated || bounded.truncated };
 }
-function archiveResultPreview(values: string[], window: typeof headBytes): Bounded | undefined {
-  const projected = values.map((value) => projectArchiveWorkerReceipts(value));
-  if (!projected.some((value) => value !== undefined)) return;
-  // The note stays visible regardless of which part of the already projected preview fits.
-  const notice = workerReceiptProjectionNotice() + "\n";
-  const body = values
-    .flatMap((value, index) => {
-      const text = redactStructuredText(projected[index] ?? value);
-      return text === undefined ? [] : [text];
-    })
-    .join("\n");
+type ToolResultProjection = "archive" | "worker_list" | "worker_read";
+
+function toolResultProjection(server: string, tool: string): ToolResultProjection | undefined {
+  const mcp = { server, tool };
+  if (continuationArchiveTool(undefined, mcp)) return "archive";
+  const operation = workerControlMcpName(undefined, mcp);
+  if (operation === "worker_list" || operation === "worker_read") return operation;
+}
+
+function projectToolResult(output: unknown, projection: ToolResultProjection) {
+  return projection === "archive"
+    ? projectArchiveWorkerReceipts(output)
+    : projectWorkerStatusResult(output, projection);
+}
+
+function boundProjectedResult(
+  values: string[],
+  projection: ToolResultProjection,
+  window: typeof headBytes,
+): Bounded {
+  // The notice stays visible regardless of which part of the projected archive fits.
+  const notice = projection === "archive" ? workerReceiptProjectionNotice() + "\n" : "";
+  const body = values.flatMap((value) => redactStructuredText(value) ?? []).join("\n");
   const preview = window(body, TOOL_DETAIL_LIMITS.outputBytes - byteLength(notice));
   return { text: notice + preview.text, truncated: preview.truncated };
 }
+
+function projectedResultPreview(
+  values: string[],
+  projection: ToolResultProjection | undefined,
+  window: typeof headBytes,
+): Bounded | undefined {
+  if (!projection) return;
+  const projected = values.map((value) => projectToolResult(value, projection));
+  if (!projected.some((value) => value !== undefined)) return;
+  return boundProjectedResult(
+    values.map((value, index) => projected[index] ?? value),
+    projection,
+    window,
+  );
+}
+
 function mcpResultTexts(result: unknown): string[] {
   if (!isRecord(result)) return typeof result === "string" ? [result] : [];
   return arrayOf(result.content)
@@ -668,8 +698,12 @@ function mcpToolCall(item: JsonRecord): NormalizedToolCall {
   const structured = isRecord(result) ? result.structuredContent : undefined;
   const original = joinedTexts(texts) ?? jsonPreview(structured);
   const output =
-    (original?.truncated && continuationArchiveTool(undefined, { server, tool })
-      ? archiveResultPreview(texts.length ? texts : [JSON.stringify(structured)], headBytes)
+    (original?.truncated && typeof item.server === "string" && typeof item.tool === "string"
+      ? projectedResultPreview(
+          texts.length ? texts : [JSON.stringify(structured)],
+          toolResultProjection(item.server, item.tool),
+          headBytes,
+        )
       : undefined) ?? original;
   const failed = isRecord(result) && result.isError === true;
   return {
@@ -962,8 +996,8 @@ export function acpToolCall(
   } else {
     const original = joinedTexts(texts);
     const output =
-      (original?.truncated && mcp && continuationArchiveTool(undefined, mcp)
-        ? archiveResultPreview(texts, headBytes)
+      (original?.truncated && mcp && status !== "running"
+        ? projectedResultPreview(texts, toolResultProjection(mcp.server, mcp.tool), headBytes)
         : undefined) ?? original;
     detail.content = [
       ...textContent("input", jsonPreview(record.rawInput)),
@@ -980,8 +1014,8 @@ export interface ClaudeToolResult {
   /** Text of the tool_result content; used only by tools whose output is shown. */
   text?: string;
   textTruncated?: boolean;
-  /** Archive-specific preview computed before the output window loses transport structure. */
-  archivePreview?: Bounded;
+  /** A bounded candidate is selected only if the corresponding MCP call confirms its kind. */
+  projectedPreview?: { projection: ToolResultProjection; value: Bounded };
   /** Redacted unified diff lines from `structuredPatch`. */
   patch?: string[];
   patchAdded?: number;
@@ -1003,6 +1037,21 @@ function claudeOutputTail(value: string | null): Bounded | undefined {
     return outputTail(redactStructuredText(value) ?? null);
   return outputTail(value);
 }
+function stageClaudeProjection(raw: string): ClaudeToolResult["projectedPreview"] {
+  // A reverse history scan sees results before their calls. Keep a bounded candidate, never
+  // full raw JSON, and let the later call-ID join supply the MCP identity before display.
+  if (byteLength(raw) > RAW_LINE_BYTES || !/^\s*[[{]/.test(raw)) return;
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  for (const projection of ["worker_list", "worker_read", "archive"] as const) {
+    const output = projectToolResult(decoded, projection);
+    if (output) return { projection, value: boundProjectedResult([output], projection, tailBytes) };
+  }
+}
 /**
  * Claude Code writes the structured result (`toolUseResult`) beside the
  * tool_result block. Only stdout/stderr, the structured patch and the
@@ -1022,7 +1071,7 @@ export function claudeToolResult(
     if (tail.truncated) {
       result.textTruncated = true;
       const original = primaryTail ? primary : secondary;
-      if (original) result.archivePreview = archiveResultPreview([original], tailBytes);
+      if (original) result.projectedPreview = stageClaudeProjection(original);
     }
   }
   if (isRecord(structured)) {
@@ -1239,7 +1288,9 @@ export function claudeToolDetail(
           ...textContent("input", jsonPreview(input)),
           ...textContent(
             "output",
-            (continuationArchiveTool(undefined, mcp) ? result?.archivePreview : undefined) ??
+            (result?.projectedPreview?.projection === toolResultProjection(mcp.server, mcp.tool)
+              ? result?.projectedPreview?.value
+              : undefined) ??
               (result?.text
                 ? { text: result.text, truncated: result.textTruncated === true }
                 : undefined),

@@ -2,6 +2,7 @@ export {
   continuationArchiveTool,
   projectArchiveWorkerReceipts,
   projectClippedArchiveWorkerReceipts,
+  projectClippedWorkerStatus,
   projectWorkerStatusResult,
   readWorkerDispatchRefusal,
   unprojectedWorkerHistoryText,

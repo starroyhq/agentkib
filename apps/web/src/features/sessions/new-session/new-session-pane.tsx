@@ -3,7 +3,7 @@ import {
   catalogCopy,
   newSessionCopy,
   NEW_SESSION_AGENTS,
-  type SessionDegradationDraft,
+  type ContinueInNewSession,
   type NewSessionDraftStore,
   type NewSessionTarget,
 } from "@agentkib/session-ui";
@@ -17,7 +17,7 @@ export const NewSessionEntryContext = createContext<{
   continuedDraft?: NewSessionDraftStore;
   expiredContinuation?: boolean;
   onContinuedDraftConsumed?: () => void;
-  onContinueInNewSession?: (draft: SessionDegradationDraft) => void;
+  onContinueInNewSession?: ContinueInNewSession;
 }>({});
 
 export function newSessionEntryStatus({

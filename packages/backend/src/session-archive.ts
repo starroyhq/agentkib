@@ -1,9 +1,11 @@
+import { projectArchiveWorkerReceipts, projectWorkerToolResult } from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { isReparseOrSymlink } from "./native-files";
 import { archiveChunk, archiveManifest, sessionDocument } from "./session-model";
 import type { SessionDocument } from "./session-model";
+import { handoffWorkerCalls } from "./orchestration/worker-dispatch-handoff";
 
 const maxArchiveBytes = 256 * 1024 * 1024;
 const maxChunkBytes = 64 * 1024;
@@ -45,11 +47,14 @@ function readSafeFile(file: string, maximum: number): Buffer {
   }
 }
 
-export function validateSessionArchive(
+type ArchiveChunk = ReturnType<typeof archiveChunk.parse>;
+
+function readValidatedSessionArchive(
   dataDir: string,
   workspaceId: string,
   archiveId: string,
-): SessionArchiveBundle["manifest"] {
+  visit?: (chunk: ArchiveChunk) => void,
+) {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(archiveId))
     throw new Error("Archive ID must be a UUID");
   const directory = path.join(
@@ -81,17 +86,66 @@ export function validateSessionArchive(
     throw new Error("Session archive document hash does not match");
   if (sha256(chunksContent) !== manifest.chunks_sha256)
     throw new Error("Session archive chunks hash does not match");
-  if (sessionDocument.parse(JSON.parse(documentContent)).source.workspace_id !== workspaceId)
+  const document = sessionDocument.parse(JSON.parse(documentContent));
+  if (document.source.workspace_id !== workspaceId)
     throw new Error("Session archive document belongs to another workspace");
-  const chunks = chunksContent.split(/\r?\n/).filter((line) => line.trim());
-  for (const [index, line] of chunks.entries()) {
+  const lines = chunksContent.split(/\r?\n/).filter((line) => line.trim());
+  if (lines.length !== manifest.chunk_count)
+    throw new Error("Session archive chunk count does not match its manifest");
+  for (const [index, line] of lines.entries()) {
     if (Buffer.byteLength(line) > maxChunkBytes)
       throw new Error(`Session archive chunk ${index + 1} exceeds the 64 KiB limit`);
-    archiveChunk.parse(JSON.parse(line));
+    const chunk = archiveChunk.parse(JSON.parse(line));
+    visit?.(chunk);
   }
-  if (chunks.length !== manifest.chunk_count)
-    throw new Error("Session archive chunk count does not match its manifest");
-  return manifest;
+  return { manifest, document };
+}
+
+export function validateSessionArchive(
+  dataDir: string,
+  workspaceId: string,
+  archiveId: string,
+): SessionArchiveBundle["manifest"] {
+  return readValidatedSessionArchive(dataDir, workspaceId, archiveId).manifest;
+}
+
+function withToolResultDisplay<T extends ArchiveChunk>(document: SessionDocument, chunks: T[]) {
+  const requested = new Set(
+    chunks.filter(({ block_type }) => block_type === "tool-result").map(({ block_id }) => block_id),
+  );
+  if (!requested.size) return chunks;
+  const calls = handoffWorkerCalls(document);
+  const evidence = new Map<string, { turnId: string; raw: string[]; projected: string[] }>();
+  let blockIndex = 0;
+  for (const turn of document.turns) {
+    for (const block of turn.blocks) {
+      const id = `block-${String(++blockIndex).padStart(6, "0")}`;
+      if (block.type !== "tool-result" || !requested.has(id)) continue;
+      const call = calls.get(block.call_id);
+      const shown = call?.archive
+        ? projectArchiveWorkerReceipts(block.output)
+        : call && projectWorkerToolResult(block.output, call.operation, { replay: call.replay });
+      if (!shown) continue;
+      const raw = splitUtf8(blockPayload(block)[1]);
+      const projected = splitUtf8(shown);
+      // The final fragment also carries any final display bytes from translated status fields.
+      if (projected.length > raw.length) projected.push(projected.splice(raw.length - 1).join(""));
+      evidence.set(id, { turnId: turn.id, raw, projected });
+    }
+  }
+  return chunks.map((chunk) => {
+    if (chunk.block_type !== "tool-result") return chunk;
+    const source = evidence.get(chunk.block_id);
+    if (
+      !source ||
+      source.turnId !== chunk.turn_id ||
+      source.raw.length !== chunk.parts ||
+      source.raw[chunk.part - 1] !== chunk.content
+    )
+      return chunk;
+    // The existing content stays usable by Agents. Only human-facing consumers select this view.
+    return { ...chunk, tool_result_display: source.projected[chunk.part - 1] ?? "" };
+  });
 }
 
 export function searchSessionArchive(
@@ -103,20 +157,13 @@ export function searchSessionArchive(
 ) {
   if (Array.from(query).length > 256)
     throw new Error("Session archive query exceeds 256 characters");
-  const manifest = validateSessionArchive(dataDir, workspaceId, archiveId);
-  const bytes = readSafeFile(
-    archiveChunksPath(dataDir, workspaceId, manifest.archive_id),
-    maxArchiveBytes,
+  const chunks: ArchiveChunk[] = [];
+  const { manifest, document } = readValidatedSessionArchive(
+    dataDir,
+    workspaceId,
+    archiveId,
+    (chunk) => chunks.push(chunk),
   );
-  const chunks = bytes
-    .toString("utf8")
-    .split(/\r?\n/)
-    .filter((line) => line.trim())
-    .map((line, index) => {
-      if (Buffer.byteLength(line) > maxChunkBytes)
-        throw new Error(`Session archive chunk ${index + 1} exceeds the 64 KiB limit`);
-      return archiveChunk.parse(JSON.parse(line));
-    });
   const needle = query.toLocaleLowerCase("und");
   const hits = chunks
     .slice()
@@ -142,7 +189,11 @@ export function searchSessionArchive(
       };
     })
     .reverse();
-  return { archive_id: archiveId, chunk_count: manifest.chunk_count, hits };
+  return {
+    archive_id: archiveId,
+    chunk_count: manifest.chunk_count,
+    hits: withToolResultDisplay(document, hits),
+  };
 }
 
 export function readSessionArchiveChunk(
@@ -152,29 +203,12 @@ export function readSessionArchiveChunk(
   chunkId: string,
 ) {
   if (!/^chunk-[0-9]{6}$/.test(chunkId)) throw new Error("Invalid session archive chunk ID");
-  const manifest = validateSessionArchive(dataDir, workspaceId, archiveId);
-  const bytes = readSafeFile(
-    archiveChunksPath(dataDir, workspaceId, manifest.archive_id),
-    maxArchiveBytes,
-  );
-  for (const [index, line] of bytes.toString("utf8").split(/\r?\n/).entries()) {
-    if (!line.trim()) continue;
-    if (Buffer.byteLength(line) > maxChunkBytes)
-      throw new Error(`Session archive chunk ${index + 1} exceeds the 64 KiB limit`);
-    const chunk = archiveChunk.parse(JSON.parse(line));
-    if (chunk.chunk_id === chunkId) return chunk;
-  }
-  throw new Error("Session archive chunk was not found");
-}
-
-function archiveChunksPath(dataDir: string, workspaceId: string, archiveId: string): string {
-  return path.join(
-    dataDir,
-    "continuations",
-    sha256(workspaceId).slice(0, 32),
-    archiveId,
-    "chunks.jsonl",
-  );
+  let chunk: ArchiveChunk | undefined;
+  const { document } = readValidatedSessionArchive(dataDir, workspaceId, archiveId, (candidate) => {
+    if (!chunk && candidate.chunk_id === chunkId) chunk = candidate;
+  });
+  if (!chunk) throw new Error("Session archive chunk was not found");
+  return withToolResultDisplay(document, [chunk])[0]!;
 }
 
 function archiveSnippet(content: string, needle: string, maximum: number): string {

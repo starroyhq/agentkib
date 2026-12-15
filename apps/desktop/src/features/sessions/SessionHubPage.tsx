@@ -73,9 +73,7 @@ export function SessionHubPage() {
       ? readSessionContinuation(client, source, access, continuedEntry.token)
       : undefined;
   const showNewSession = entry.state === "ready" && (creating || !!continuedDraft);
-  const continuationScopeRef = useRef(continuationScope);
-  continuationScopeRef.current = continuationScope;
-  const continueInNewSession =
+  const continuationKey =
     entry.state === "ready" &&
     continuationScope &&
     selected &&
@@ -86,24 +84,32 @@ export function SessionHubPage() {
     hub.workspaces.some(
       (workspace) => workspace.id === selected.workspace_id && isNewSessionWorkspace(workspace),
     )
-      ? (draft: SessionDegradationDraft) => {
+      ? JSON.stringify([continuationScope, selected.id, selected.workspace_id, continuingAgent])
+      : undefined;
+  const continuationKeyRef = useRef(continuationKey);
+  continuationKeyRef.current = continuationKey;
+  const continueInNewSession =
+    selected && continuationKey
+      ? (draft: SessionDegradationDraft, rejectedRequestId?: string) => {
           const selection = hub.selectionVersion();
+          let store: ReturnType<typeof openSessionContinuation>;
           startDesktopNewSession({
             selected,
             guard: (next) => {
               const apply = () => {
                 if (
-                  hub.selectionVersion() === selection &&
-                  continuationScopeRef.current === continuationScope
+                  hub.selectionVersion() !== selection ||
+                  continuationKeyRef.current !== continuationKey
                 )
-                  next();
+                  return;
+                store = openSessionContinuation(client, selected, access, draft, rejectedRequestId);
+                if (store) next();
               };
               return appNav?.app.leaveWorkspaceIfActive
                 ? appNav.app.leaveWorkspaceIfActive(apply)
                 : apply();
             },
             select: () => {
-              const store = openSessionContinuation(client, selected, access, draft);
               if (!store) return;
               hub.select(undefined, false, {
                 sourceId: selected.id,

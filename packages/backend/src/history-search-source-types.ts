@@ -6,7 +6,7 @@ import type { SessionStore } from "./session-store";
 
 // Shared by persisted caches and source fingerprints. Bump when common redaction changes,
 // so startup rejects old text before source discovery or background rebuilding can run.
-export const HISTORY_SEARCH_SANITIZER_VERSION = "4";
+export const HISTORY_SEARCH_SANITIZER_VERSION = "5";
 
 /** A whole snapshot failed; it must not replace a previously committed generation. */
 export class HistorySourceSnapshotError extends Error {

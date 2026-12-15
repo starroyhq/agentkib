@@ -12,6 +12,7 @@ export type ComposerDegradation = {
   state: SessionDegradationState;
   copy: SessionDegradationCopy;
   openNewSession?: (draft: SessionDegradationDraft) => void;
+  confirmedDraft?: SessionDegradationDraft;
 };
 
 export function MetadataOnlySessionHistory({
@@ -49,9 +50,10 @@ export function SessionDegradationSlot({
   draft: SessionDegradationDraft;
   label?: string;
 }) {
-  const { state, copy, openNewSession } = degradation;
+  const { state, copy, openNewSession, confirmedDraft } = degradation;
   if (state.kind === "outcome") return null;
-  const saved = !!(draft.text.length || draft.files.length || draft.references.length);
+  const carried = confirmedDraft ?? draft;
+  const saved = !!(carried.text.length || carried.files.length || carried.references.length);
   const replacement = state.kind === "replacement";
   return (
     <SessionStatusSlot
@@ -67,7 +69,7 @@ export function SessionDegradationSlot({
                 id: "new-session",
                 label: saved || state.label !== "viewOnly" ? copy.continue : copy.newSession,
                 variant: "primary",
-                onClick: () => openNewSession(draft),
+                onClick: () => openNewSession(carried),
               },
             ]
           : undefined

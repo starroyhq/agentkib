@@ -10,14 +10,21 @@ import {
   type NewSessionDraftStore,
 } from "./new-session-composer-draft";
 
+export type ContinueInNewSession = (
+  draft: SessionDegradationDraft,
+  rejectedRequestId?: string,
+) => void;
+
 type Continuation = {
   store: NewSessionDraftStore;
   mirrored: ReturnType<NewSessionDraftStore["read"]>;
+  requestId?: string;
   carried?: SessionDegradationDraft;
 };
 
 type SessionDrafts = {
   rejected?: SessionDegradationDraft;
+  confirmed: Map<string, SessionDegradationDraft>;
   continuations: Map<string, Continuation>;
 };
 
@@ -95,7 +102,7 @@ function ensureDrafts(client: WebClient, scope: string, access: Access | undefin
   }
   let drafts = entry.sessions.get(scope);
   if (!drafts) {
-    drafts = { continuations: new Map() };
+    drafts = { confirmed: new Map(), continuations: new Map() };
     entry.sessions.set(scope, drafts);
   }
   return drafts;
@@ -106,24 +113,32 @@ export function openSessionContinuation(
   current: ConversationSessionSummary | undefined,
   access: Access | undefined,
   initial: SessionDegradationDraft,
+  rejectedRequestId?: string,
 ) {
   const scope = sessionDegradationScope(current, access);
   const agent = sessionDegradationEntry(current?.agent)?.agent;
   if (!current || !scope || !agent) return;
-  const drafts = ensureDrafts(client, scope, access);
+  const cached = draftsByClient.get(client);
+  if (cached && cached.authority !== sessionDegradationAuthority(access)) return;
+  const existing = cached?.sessions.get(scope);
+  const requestId = rejectedRequestId ?? (existing && [...existing.confirmed.keys()].at(-1));
+  const confirmed = requestId ? existing?.confirmed.get(requestId) : undefined;
+  // A refusal action cannot revive a stale scope or fall back to the visible editor.
+  if (requestId && !confirmed) return;
+  const drafts = existing ?? ensureDrafts(client, scope, access);
   if (!drafts) return;
-  const previous = latestContinuation(drafts);
-  if (previous && (!drafts.rejected || previous.carried === drafts.rejected)) return previous.store;
-  // The source can open its newly rejected draft while the edited continuation stays on Back/Forward.
+  const previous = [...drafts.continuations.values()].find((item) => item.requestId === requestId);
+  if (previous) return previous.store;
   const store = createNewSessionDraftStore(undefined, { releaseTargetOnSuccess: true });
   store.update(() => ({
     target: { workspaceId: current.workspace_id, agent },
-    ...storeFields(drafts.rejected ?? initial),
+    ...storeFields(confirmed ?? initial),
   }));
   drafts.continuations.set(sessionContinuationToken(store), {
     store,
     mirrored: store.read(),
-    carried: drafts.rejected,
+    requestId,
+    carried: confirmed === drafts.rejected ? confirmed : undefined,
   });
   return store;
 }
@@ -132,14 +147,31 @@ export function captureRejectedSessionDraft(
   client: WebClient,
   current: ConversationSessionSummary | undefined,
   access: Access | undefined,
-  draft: SessionDegradationDraft,
+  requestId: string,
+  submitted: SessionDegradationDraft,
+  sourceDraft?: SessionDegradationDraft,
 ) {
   const scope = sessionDegradationScope(current, access);
   if (!scope) return;
   const drafts = ensureDrafts(client, scope, access);
   if (!drafts) return;
-  mirrorRejectedDraft(drafts, draft);
-  if (!drafts.continuations.size) openSessionContinuation(client, current, access, draft);
+  drafts.confirmed.set(requestId, submitted);
+  if (sourceDraft) drafts.rejected = sourceDraft;
+  const opened = latestContinuation(drafts);
+  if (!opened || opened.requestId || opened.mirrored !== opened.store.read()) return;
+  opened.requestId = requestId;
+  opened.store.update(() => storeFields(submitted));
+  opened.mirrored = opened.store.read();
+  opened.carried = submitted === drafts.rejected ? submitted : undefined;
+}
+
+export function readConfirmedSessionInput(
+  client: WebClient,
+  current: ConversationSessionSummary | undefined,
+  access: Access | undefined,
+  requestId: string,
+) {
+  return readDrafts(client, current, access)?.confirmed.get(requestId);
 }
 
 export function readRejectedSessionDraft(
@@ -152,15 +184,6 @@ export function readRejectedSessionDraft(
 
 function storeFields(draft: SessionDegradationDraft) {
   return { text: draft.text, files: [...draft.files], historyReferences: [...draft.references] };
-}
-
-function mirrorRejectedDraft(drafts: SessionDrafts, rejected: SessionDegradationDraft) {
-  drafts.rejected = rejected;
-  const continuation = latestContinuation(drafts);
-  if (!continuation || continuation.mirrored !== continuation.store.read()) return;
-  continuation.store.update(() => storeFields(rejected));
-  continuation.mirrored = continuation.store.read();
-  continuation.carried = rejected;
 }
 
 function sameItems<T>(a: readonly T[], b: readonly T[]) {
@@ -182,7 +205,7 @@ export function updateRejectedSessionDraft(
     (!draft.references || sameItems(previous.references, draft.references))
   )
     return;
-  mirrorRejectedDraft(drafts, { ...previous, ...draft });
+  drafts.rejected = { ...previous, ...draft };
 }
 
 export function clearRejectedSessionDraft(
@@ -194,24 +217,24 @@ export function clearRejectedSessionDraft(
   const drafts = readDrafts(client, current, access);
   if (!drafts || drafts.rejected !== submitted) return;
   drafts.rejected = undefined;
-  for (const [token, continuation] of drafts.continuations) {
-    if (continuation.carried === submitted && continuation.store.read() === continuation.mirrored) {
-      drafts.continuations.delete(token);
-      discard(continuation.store);
-    }
-  }
 }
 
 export function consumeSessionContinuation(client: WebClient, store: NewSessionDraftStore) {
   const token = tokens.get(store);
   const sessions = draftsByClient.get(client)?.sessions;
   if (!token || !sessions || store.read().draft.target) return false;
-  for (const drafts of sessions.values()) {
+  for (const [scope, drafts] of sessions) {
     const consumed = drafts.continuations.get(token);
     if (!consumed) continue;
     drafts.continuations.delete(token);
-    if (drafts.rejected === consumed.carried) drafts.rejected = undefined;
-    return true;
+    if (consumed.requestId) drafts.confirmed.delete(consumed.requestId);
+    const ownsSource = consumed.requestId
+      ? !!consumed.carried && drafts.rejected === consumed.carried
+      : !drafts.rejected;
+    if (ownsSource) drafts.rejected = undefined;
+    if (!drafts.rejected && !drafts.continuations.size && !drafts.confirmed.size)
+      sessions.delete(scope);
+    return ownsSource;
   }
   return false;
 }

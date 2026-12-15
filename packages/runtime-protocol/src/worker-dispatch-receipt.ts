@@ -182,6 +182,46 @@ export function workerDispatchReceiptText(
   return detail ? `${label} · ${detail}` : label;
 }
 
+function statusReasonText(
+  reason: RemoteErrorCode,
+  locale?: string,
+  describeReason?: (reason: RemoteErrorCode) => string,
+) {
+  const copy = receiptCopy(locale ?? "en-US");
+  return (
+    describeReason?.(reason) ??
+    (reason === codes.controlOutcomeUnconfirmed ? copy.unknown : copy.unverified)
+  );
+}
+
+/** Compatibility for status detail previews clipped before the tool identity was joined.
+ * Only edit complete reason fields in a recognizable Worker status fragment.
+ */
+export function projectClippedWorkerStatus(
+  text: string,
+  operation: string,
+  locale?: string,
+  describeReason?: (reason: RemoteErrorCode) => string,
+): string | undefined {
+  if (
+    (operation !== "worker_list" && operation !== "worker_read") ||
+    text.length > maxArchiveOutputBytes ||
+    !/(?:^\s*|[{,]\s*)"worker"\s*:\s*"/m.test(text) ||
+    !/(?:^\s*|[{,]\s*)"status"\s*:\s*"/m.test(text)
+  )
+    return;
+  const shown = text.replace(
+    /(^[ \t]*|[{,]\s*)("(?:reason|repliesReason)"\s*:\s*)"([a-z0-9_-]+)"(?=\s*[,}])/gm,
+    (field, prefix: string, key: string, code: string) => {
+      const reason = parseRemoteErrorCode(code);
+      return reason
+        ? prefix + key + JSON.stringify(statusReasonText(reason, locale, describeReason))
+        : field;
+    },
+  );
+  return shown === text ? undefined : shown;
+}
+
 /** Projects only the host-owned status fields of a verified worker query. Worker titles,
  * replies, reports and notices are authored content even when they contain the same words.
  */
@@ -200,7 +240,6 @@ export function projectWorkerStatusResult(
     Object.keys(result).length === 2 &&
     Object.hasOwn(result, "rawOutput") &&
     typeof result.contentText === "string";
-  const copy = receiptCopy(locale);
 
   function project(value: Record<string, unknown> | undefined) {
     if (!value) return;
@@ -209,10 +248,7 @@ export function projectWorkerStatusResult(
       const reason = parseRemoteErrorCode(original);
       if (!reason) return original;
       changed = true;
-      return (
-        describeReason?.(reason) ??
-        (reason === codes.controlOutcomeUnconfirmed ? copy.unknown : copy.unverified)
-      );
+      return statusReasonText(reason, locale, describeReason);
     };
     const reasonFields = (fields: Record<string, unknown>) =>
       Object.hasOwn(fields, "reason") ? { ...fields, reason: reasonText(fields.reason) } : fields;
@@ -270,6 +306,25 @@ export function projectWorkerStatusResult(
     : project(result);
 }
 
+export function projectWorkerToolResult(
+  output: unknown,
+  operation: string,
+  {
+    locale,
+    describeReason,
+    replay,
+  }: {
+    locale?: string;
+    describeReason?: (reason: RemoteErrorCode) => string;
+    replay?: boolean;
+  } = {},
+): string | undefined {
+  const refusal = readWorkerDispatchRefusal(output, replay);
+  return refusal
+    ? workerDispatchReceiptText(refusal, locale, describeReason, operation)
+    : projectWorkerStatusResult(output, operation, locale, describeReason, replay);
+}
+
 export function continuationArchiveTool(
   name?: string | null,
   mcp?: { server: string; tool: string },
@@ -314,41 +369,23 @@ function archiveToolChunk(value: unknown): ArchiveChunk | undefined {
   return chunk as ArchiveChunk;
 }
 
-const dispatchTransportFields = new Set([
-  "accepted",
-  "requestId",
-  "controlOutcome",
-  "outcome",
-  "reason",
-  "operation",
-]);
-
-/** A standalone chunk carries no paired call. Its complete dispatch transport shape
- * supplies the evidence when the call is absent.
- */
-function standaloneDispatchReceipt(output: unknown) {
-  const receipt = outputObject(output);
-  if (
-    !receipt ||
-    Object.keys(receipt).some((key) => !dispatchTransportFields.has(key)) ||
-    receipt.accepted !== false ||
-    (receipt.outcome !== undefined && receipt.outcome !== "unknown") ||
-    typeof receipt.requestId !== "string" ||
-    !archiveId.test(receipt.requestId) ||
-    (receipt.operation !== "send" &&
-      receipt.operation !== "steer" &&
-      receipt.operation !== "queue-add") ||
-    !parseRemoteErrorCode(receipt.reason)
-  )
-    return;
-  return readWorkerDispatchRefusal(receipt);
-}
-
 function archiveReceipts(values: unknown[], locale: string) {
   const groups = new Map<string, ArchiveChunk[]>();
+  const revisions = new Map<ArchiveChunk, ArchiveChunk>();
   for (const value of values) {
     const chunk = archiveToolChunk(value);
     if (!chunk) continue;
+    const { tool_result_display: shown, ...rest } = chunk;
+    if (chunk.block_type === "tool-result" && typeof shown === "string") {
+      revisions.set(chunk, {
+        ...rest,
+        content: shown,
+        ...(typeof chunk.snippet === "string" && {
+          snippet: Array.from(shown).slice(0, 500).join(""),
+        }),
+      });
+      continue;
+    }
     const group = groups.get(chunk.block_id);
     if (group) group.push(chunk);
     else groups.set(chunk.block_id, [chunk]);
@@ -381,7 +418,6 @@ function archiveReceipts(values: unknown[], locale: string) {
     calls.set(id, calls.has(id) || typeof payload.name !== "string" ? null : payload.name);
   }
 
-  const revisions = new Map<ArchiveChunk, ArchiveChunk>();
   for (const { first, chunks, id, payload } of blocks) {
     if (
       first.block_type !== "tool-result" ||
@@ -389,20 +425,12 @@ function archiveReceipts(values: unknown[], locale: string) {
       !Object.hasOwn(payload, "output")
     )
       continue;
+    // An earlier archive reply may include the entire call. Its identity is required even if an
+    // unbound result is shaped exactly like an AgentKib receipt.
     const operation = workerControlMcpName(calls.get(id));
-    if (calls.has(id) && !operation) continue;
-    const refusal = operation
-      ? readWorkerDispatchRefusal(payload.output)
-      : payload.is_error
-        ? standaloneDispatchReceipt(payload.output)
-        : undefined;
-    const status = operation
-      ? projectWorkerStatusResult(payload.output, operation, locale)
-      : undefined;
-    if (!refusal && !status) continue;
-    let remaining = refusal
-      ? workerDispatchReceiptText(refusal, locale, undefined, operation)
-      : status!;
+    if (!operation) continue;
+    let remaining = projectWorkerToolResult(payload.output, operation, { locale });
+    if (remaining === undefined) continue;
     for (const [index, chunk] of chunks.entries()) {
       const content =
         index + 1 === chunks.length ? remaining : remaining.slice(0, chunk.content.length);
@@ -509,10 +537,10 @@ export function unprojectedWorkerHistoryText(
     );
   if (!operation) return;
   const replay = !!workerControlAgyName(source.toolName);
-  const status = projectWorkerStatusResult(source.content, operation, locale, undefined, replay);
-  if (status) return status;
-  const receipt = readWorkerDispatchRefusal(source.content, replay);
-  if (receipt) return workerDispatchReceiptText(receipt, locale, undefined, operation);
+  const text = projectWorkerToolResult(source.content, operation, { locale, replay });
+  if (text) return text;
+  const clippedStatus = projectClippedWorkerStatus(source.content, operation, locale);
+  if (clippedStatus) return clippedStatus;
   if (outputObject(source.content, maxArchiveOutputBytes)) return;
   // Excerpts can begin inside a JSON record. Require the full structured field so a reply,
   // title, notice or code sample does not look like a reason solely because of its text.

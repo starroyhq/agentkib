@@ -3,6 +3,7 @@ import {
   continuationArchiveTool,
   projectArchiveWorkerReceipts,
   projectClippedArchiveWorkerReceipts,
+  projectClippedWorkerStatus,
   projectWorkerStatusResult,
   readWorkerDispatchRefusal,
   workerControlAgyName,
@@ -33,8 +34,8 @@ function nativeWorkerTool(event: ConversationEvent) {
 }
 
 function eventOutput(event: ConversationEvent) {
-  if (event.ephemeral) return;
-  if (!event.tool) return { text: event.content, truncated: event.truncated };
+  if (!event.tool)
+    return event.ephemeral ? undefined : { text: event.content, truncated: event.truncated };
   const outputs = event.tool.content?.filter(
     (entry) => entry.type === "text" && entry.label === "output",
   );
@@ -78,15 +79,20 @@ export function projectWorkerDispatchTool(event: ConversationEvent, locale: stri
     ? (projectArchiveWorkerReceipts(archiveOutput, locale) ??
       (result?.truncated ? projectClippedArchiveWorkerReceipts(archiveOutput, locale) : undefined))
     : undefined;
-  const statusText = operation
-    ? projectWorkerStatusResult(
-        output,
-        operation,
-        locale,
-        (reason) => projectAgentReasonPhrase(locale, reason),
-        native?.replay,
-      )
-    : undefined;
+  const describeReason = (reason: string) => projectAgentReasonPhrase(locale, reason);
+  const statusText =
+    operation && result?.text
+      ? (projectWorkerStatusResult(
+          result.text,
+          operation,
+          locale,
+          describeReason,
+          native?.replay,
+        ) ??
+        (result.truncated
+          ? projectClippedWorkerStatus(result.text, operation, locale, describeReason)
+          : undefined))
+      : undefined;
   const evidence =
     recorded ?? (operation ? readWorkerDispatchRefusal(output, native?.replay) : undefined);
   const status = evidence?.status;
@@ -109,25 +115,21 @@ export function projectWorkerDispatchTool(event: ConversationEvent, locale: stri
         }
       : undefined);
   const { worker_dispatch, ...display } = event;
+  const truncated = !!((archiveText || statusText) && result?.truncated);
   const text =
     (archiveText ? `${workerReceiptProjectionNotice(locale)}\n${archiveText}` : undefined) ??
     statusText ??
-    workerDispatchReceiptText(
-      receipt,
-      locale,
-      (reason) => projectAgentReasonPhrase(locale, reason),
-      operation,
-    );
+    workerDispatchReceiptText(receipt, locale, describeReason, operation);
   return {
     ...display,
     tool_name: mcp || archive ? event.tool_name : operation,
     tool_status: blocked ? "failed" : event.tool_status,
     content: text,
-    truncated: !!(archiveText && result?.truncated),
+    truncated,
     tool: {
       kind: "other",
       mcp: event.tool?.mcp,
-      content: [{ type: "text", text, truncated: !!(archiveText && result?.truncated) }],
+      content: [{ type: "text", text, truncated }],
     },
     worker_dispatch:
       worker_dispatch?.direction === "sent"

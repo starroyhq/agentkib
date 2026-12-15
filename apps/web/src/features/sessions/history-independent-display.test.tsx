@@ -12,7 +12,7 @@ import {
   type SessionStreamHandlers,
 } from "@agentkib/web-client";
 import { duplicateConversationBlocks } from "@agentkib/conversation-state";
-import { readSessionContinuation } from "@agentkib/session-ui";
+import { openSessionContinuation } from "@agentkib/session-ui";
 import { useSessionController } from "@/features/conversation/web-session-controller";
 
 beforeEach(() => sessionStorage.clear());
@@ -349,7 +349,16 @@ describe("independent history display", () => {
       if (!host.result.current.selected) await reopen();
 
       const { current, access, message, historyReferences, writeRefusal } = host.result.current;
-      const draft = readSessionContinuation(host.client, current, access)?.read().draft;
+      const empty = { text: "", files: [], references: [] };
+      const draft = writeRefusal?.requestId
+        ? openSessionContinuation(
+            host.client,
+            current,
+            access,
+            empty,
+            writeRefusal.requestId,
+          )?.read().draft
+        : undefined;
       if (arrival === "unknown" || arrival === "new authority") {
         expect(draft).toBeUndefined();
         expect(writeRefusal).toBeUndefined();
@@ -358,15 +367,31 @@ describe("independent history display", () => {
         const expectedText = arrival === "after editing again" ? nextText : text;
         expect(message).toBe(expectedText);
         expect(historyReferences[0]).toBe(quoted);
-        expect(draft?.text).toBe(expectedText);
+        expect(draft?.text).toBe(text);
         expect(draft?.files[0]).toBe(file);
         expect(draft?.historyReferences?.[0]).toBe(quoted);
         expect(writeRefusal).toMatchObject({ reason: "control_preflight_rejected", revision: 1 });
         await act(async () => host.result.current.control("send"));
       }
       expect(
-        readSessionContinuation(host.client, { ...current!, workspace_id: "another" }, access),
+        openSessionContinuation(
+          host.client,
+          current,
+          access,
+          { ...empty, text: "Never fall back to a different draft" },
+          "not-the-refused-request",
+        ),
       ).toBeUndefined();
+      if (writeRefusal?.requestId)
+        expect(
+          openSessionContinuation(
+            host.client,
+            { ...current!, workspace_id: "another" },
+            access,
+            empty,
+            writeRefusal.requestId,
+          ),
+        ).toBeUndefined();
       expect(send).toHaveBeenCalledOnce();
       expect(create).not.toHaveBeenCalled();
     },

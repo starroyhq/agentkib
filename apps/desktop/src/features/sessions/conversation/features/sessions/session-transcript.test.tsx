@@ -762,14 +762,63 @@ describe("production transcript identity", () => {
     },
   );
 
+  it("keeps complete fields in an older clipped Worker list readable without exposing reason codes", () => {
+    const reason = "control-outcome-unconfirmed";
+    const authored = `Quoted worker reply: ${reason}`;
+    const text = JSON.stringify(
+      {
+        paused: false,
+        workers: [
+          {
+            worker: "Fixture",
+            agent: "antigravity",
+            session: "sample",
+            status: "unsupported",
+            reason,
+            title: authored,
+          },
+        ],
+      },
+      null,
+      2,
+    ).slice(25);
+    const tool = {
+      ...event("older-list"),
+      tool_name: "mcp__agentkib_workers__worker_list",
+      tool: {
+        kind: "other" as const,
+        content: [{ type: "text" as const, label: "output" as const, text, truncated: true }],
+      },
+    };
+    const { container } = render(<SessionTranscript {...props} events={[tool]} />);
+    fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+    fireEvent.click(screen.getByRole("button", { name: /worker_list/ }));
+    expect(container).toHaveTextContent(authored);
+    expect(container).toHaveTextContent("Outcome unconfirmed");
+    expect(container).not.toHaveTextContent(/"reason"\s*:\s*"control-outcome-unconfirmed"/);
+  });
+
   it("keeps archived tool receipts behind raw disclosure without replacing archive message text", () => {
     const reply = {
       ...event("archive-search"),
       tool_name: "mcp__agentkib__session_search",
       content: JSON.stringify({
         archive_id: "10000000-0000-4000-8000-000000000000",
-        chunk_count: 2,
+        chunk_count: 3,
         hits: [
+          {
+            chunk_id: "chunk-000003",
+            block_id: "block-000003",
+            turn_id: "turn-1",
+            role: "assistant",
+            block_type: "tool-call",
+            part: 1,
+            parts: 1,
+            content: JSON.stringify({
+              call_id: "tool-call",
+              name: "mcp__agentkib_workers__worker_send",
+            }),
+          },
           {
             chunk_id: "chunk-000001",
             block_id: "block-000001",

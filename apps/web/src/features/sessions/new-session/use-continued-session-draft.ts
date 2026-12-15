@@ -86,9 +86,15 @@ export function useContinuedSessionDraft(
       (workspace) =>
         workspace.id === current.workspace_id && !("remote" in workspace && workspace.remote),
     )
-      ? (draft: SessionDegradationDraft) => {
+      ? (draft: SessionDegradationDraft, rejectedRequestId?: string) => {
           const target = { agent: continuingAgent, workspaceId: current.workspace_id };
-          const store = openSessionContinuation(session.client, current, access, draft);
+          const store = openSessionContinuation(
+            session.client,
+            current,
+            access,
+            draft,
+            rejectedRequestId,
+          );
           if (!store) return;
           const continuedDraftId = sessionContinuationToken(store);
           if (!scopedDrafts?.has(continuedDraftId)) {

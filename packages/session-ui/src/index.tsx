@@ -184,6 +184,7 @@ export {
   openSessionContinuation,
   readSessionContinuation,
   sessionContinuationToken,
+  type ContinueInNewSession,
 } from "./session-continuation-drafts";
 export {
   MetadataOnlySessionHistory,

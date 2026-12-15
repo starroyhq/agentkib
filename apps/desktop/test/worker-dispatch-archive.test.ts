@@ -54,7 +54,7 @@ it("projects a verified receipt and preserves the adjacent text that quotes the 
     snippet: "Not sent · Continuation paused",
   });
   expect(projected.hits[2]).toMatchObject({ content: body, snippet: body });
-  expect(projectArchiveWorkerReceipts(result())).toContain("Continuation paused");
+  expect(projectArchiveWorkerReceipts(result())).toBeUndefined();
 });
 
 it("keeps ordinary split tool results and status-like user text without replacement", () => {
@@ -85,7 +85,9 @@ it("keeps a note even when its body is shaped like a receipt", () => {
 });
 
 it("projects long archive hits before producing Claude, Codex and ACP tool details", () => {
-  const input = JSON.stringify(search(chunk(1, "text", "Detailed notes. ".repeat(480)), result()));
+  const input = JSON.stringify(
+    search(chunk(3, "text", "Detailed notes. ".repeat(480)), call(), result()),
+  );
   const nativeResult = [{ type: "text", text: input }];
   const raw = claudeToolResult(undefined, nativeResult);
   const claude = claudeToolDetail(archiveTool, {}, raw);
@@ -121,7 +123,7 @@ it("projects only identifiable legacy tail records, retaining a near-match in te
   const note = "Runbook examples about " + reason + ": " + JSON.stringify(result());
   // Earlier hosts emitted a sorted, pretty-printed JSON tail without the enclosing search object.
   const report = JSON.stringify(
-    search(chunk(1, "text", "Intro"), chunk(3, "text", note), result()),
+    search(chunk(4, "text", "Intro"), chunk(3, "text", note), call(), result()),
     null,
     2,
   );
@@ -149,4 +151,91 @@ it("keeps ambiguous, unrelated and incomplete archive call identities from claim
   expect(projectArchiveWorkerReceipts(search(call(), first, second))).toContain(
     "Continuation paused",
   );
+});
+
+function workerStatus(index: number, blocked: boolean) {
+  return {
+    worker: "Fixture " + index,
+    agent: "antigravity",
+    session: "fixture-session-" + index,
+    status: blocked ? "unsupported" : "idle",
+    ...(blocked && { reason }),
+    title: "Worker title retained",
+    settings: {
+      editable: false,
+      model: null,
+      reasoningEffort: null,
+      speed: null,
+      ...(blocked && { reason }),
+    },
+    lastReport: { text: "Latest worker report", receivedAt: 2000 + index },
+  };
+}
+
+function workerToolPreviews(input: string, operation: string, server = "agentkib_workers") {
+  const nativeResult = [{ type: "text", text: input }];
+  const name = `mcp__${server}__${operation}`;
+  const results = [
+    claudeToolDetail(name, {}, claudeToolResult(undefined, nativeResult)),
+    codexItemTool({
+      type: "mcpToolCall",
+      server,
+      tool: operation,
+      status: "completed",
+      result: { content: nativeResult },
+    })?.detail,
+    acpToolCall(
+      {
+        status: "completed",
+        content: nativeResult.map((content) => ({ type: "content", content })),
+      },
+      {},
+      name,
+    ).detail,
+  ];
+  expect(nativeResult[0]?.text).toBe(input);
+  return results.map((detail) => {
+    const output = detail?.content?.find((item) => item.type === "text" && item.label === "output");
+    if (output?.type !== "text") throw new Error("worker tool preview missing");
+    return output;
+  });
+}
+
+it.each([12, 15, 16, 20, 26])(
+  "projects Worker list fields before bounding a %i-row provider preview",
+  (workerCount) => {
+    const input = JSON.stringify({
+      paused: false,
+      workers: Array.from({ length: workerCount }, (_, index) =>
+        workerStatus(index, index === 0 || index === workerCount - 1),
+      ),
+    });
+
+    for (const output of workerToolPreviews(input, "worker_list")) {
+      expect(output.truncated).toBe(true);
+      expect(output.text).not.toContain(reason);
+      expect(output.text).toContain("Outcome unconfirmed");
+      expect(output.text).toContain("Worker title retained");
+      expect(Buffer.byteLength(output.text)).toBeLessThanOrEqual(TOOL_DETAIL_LIMITS.outputBytes);
+    }
+    for (const output of workerToolPreviews(input, "worker_list", "notes")) {
+      expect(output.text).toContain(reason);
+      expect(output.text).not.toContain("Outcome unconfirmed");
+    }
+  },
+);
+
+it("projects long Worker state details and preserves replies mentioning the same reason", () => {
+  const phrase = `Worker-authored note about ${reason}.`;
+  const input = JSON.stringify({
+    ...workerStatus(1, true),
+    replies: [{ turn: null, text: phrase.repeat(160) }],
+    waitingForUser: [],
+  });
+  for (const output of workerToolPreviews(input, "worker_read")) {
+    expect(output.truncated).toBe(true);
+    expect(output.text).toContain(phrase);
+    expect(output.text).toContain("Outcome unconfirmed");
+    expect(output.text).not.toContain(`"reason": "${reason}"`);
+  }
 });

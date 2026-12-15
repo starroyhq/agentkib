@@ -1425,7 +1425,7 @@ export function SessionComposer({
         <div className={degradedReadOnly ? undefined : "absolute inset-x-0 bottom-full z-10 mb-2"}>
           <SessionDegradationSlot
             degradation={
-              uploads.some(({ file }) => !file)
+              !degradation.confirmedDraft && uploads.some(({ file }) => !file)
                 ? { ...degradation, openNewSession: undefined }
                 : degradation
             }

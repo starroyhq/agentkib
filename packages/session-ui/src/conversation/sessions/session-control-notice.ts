@@ -45,6 +45,7 @@ export type SessionControlNotice = {
 };
 
 export type SessionWriteRefusal = {
+  requestId: string;
   reason: DegradedWriteRefusal;
   runtime: string | undefined;
   revision: number;
@@ -74,7 +75,13 @@ function createSessionDegradationMemory() {
     string,
     {
       latest: string;
-      requests: Map<string, SessionInputAttempt & { submitted?: SessionDegradationDraft }>;
+      requests: Map<
+        string,
+        SessionInputAttempt & {
+          edited?: SessionDegradationDraft;
+          retainedBeforeSend?: SessionDegradationDraft;
+        }
+      >;
     }
   >();
   const listeners = new Set<() => void>();
@@ -147,7 +154,12 @@ function createSessionDegradationMemory() {
       pending.latest = requestId;
       pending.requests.set(requestId, {
         ...attempt,
-        submitted: readRejectedSessionDraft(client, current, access),
+        draft: {
+          ...attempt.draft,
+          files: [...attempt.draft.files],
+          references: [...attempt.draft.references],
+        },
+        retainedBeforeSend: readRejectedSessionDraft(client, current, access),
       });
       inputs.set(scope, pending);
     },
@@ -159,7 +171,7 @@ function createSessionDegradationMemory() {
       const scope = activeScope(current, access);
       const pending = scope ? inputs.get(scope) : undefined;
       const attempt = pending?.requests.get(pending.latest);
-      if (attempt) attempt.draft = { ...attempt.draft, ...draft };
+      if (attempt) attempt.edited = { ...(attempt.edited ?? attempt.draft), ...draft };
     },
     settleInput(
       client: WebClient,
@@ -174,16 +186,28 @@ function createSessionDegradationMemory() {
       if (!scope || !pending || !attempt) return;
       pending.requests.delete(requestId);
       if (!pending.requests.size) inputs.delete(scope);
-      if (result?.kind === "accepted" && pending.latest === requestId && attempt.submitted)
-        clearRejectedSessionDraft(client, attempt.current, attempt.access, attempt.submitted);
+      if (result?.kind === "accepted" && pending.latest === requestId && attempt.retainedBeforeSend)
+        clearRejectedSessionDraft(
+          client,
+          attempt.current,
+          attempt.access,
+          attempt.retainedBeforeSend,
+        );
       if (result?.kind !== "refused") return;
       const latest = pending.latest === requestId;
-      if (latest)
-        captureRejectedSessionDraft(client, attempt.current, attempt.access, attempt.draft);
+      captureRejectedSessionDraft(
+        client,
+        attempt.current,
+        attempt.access,
+        requestId,
+        attempt.draft,
+        latest ? (attempt.edited ?? attempt.draft) : undefined,
+      );
       const held = sessionDegradationEntry(attempt.current.agent)?.holdRefusal(result.reason);
       let refusal: SessionWriteRefusal | undefined;
       if (held) {
         refusal = {
+          requestId,
           reason: held,
           runtime: attempt.observed.runtimeBootId,
           revision: attempt.observed.revision,

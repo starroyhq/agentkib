@@ -48,6 +48,7 @@ const harness = vi.hoisted(() => ({
   notify: vi.fn(),
   bootId: "boot-1",
   sessions: [] as ConversationSessionSummary[],
+  realContinuation: false,
   workspaces: [] as WorkspaceSummary[],
   bridge: undefined as DesktopConversationBridge | undefined,
   appNav: undefined as ReturnType<typeof useAppNavigation> | undefined,
@@ -137,9 +138,17 @@ vi.mock("./conversation-catalog", () => ({
   observeConversationCatalog: () => () => {},
 }));
 
-vi.mock("./new-session/NewSessionPane", () => ({
-  NewSessionPane: () => <div data-testid="new-session-pane">New session</div>,
-}));
+vi.mock("./new-session/NewSessionPane", async (importOriginal) => {
+  const { NewSessionPane } = await importOriginal<typeof import("./new-session/NewSessionPane")>();
+  return {
+    NewSessionPane: (props: React.ComponentProps<typeof NewSessionPane>) =>
+      harness.realContinuation ? (
+        <NewSessionPane {...props} />
+      ) : (
+        <div data-testid="new-session-pane">New session</div>
+      ),
+  };
+});
 
 vi.mock("@/features/home/WorkbenchOverview", () => ({
   WorkbenchOverview: () => <div data-testid="workbench-overview">Overview</div>,
@@ -152,7 +161,12 @@ vi.mock("@/features/remote/remote-catalog-store", async (importOriginal) => ({
 }));
 
 vi.mock("./DesktopConversationPane", () => ({
-  DesktopConversationPane: ({ sessionId }: { sessionId?: string }) => {
+  DesktopConversationPane: ({
+    sessionId,
+    onContinueInNewSession,
+  }: React.ComponentProps<
+    (typeof import("./DesktopConversationPane"))["DesktopConversationPane"]
+  >) => {
     const windowConversation = useDesktopConversationWindow();
     if (!windowConversation || !sessionId) return null;
     return (
@@ -164,6 +178,7 @@ vi.mock("./DesktopConversationPane", () => ({
         observeCatalog={() => () => {}}
         sidebarSessions={harness.sessions}
         onSessionChange={() => {}}
+        onContinueInNewSession={onContinueInNewSession}
       />
     );
   },
@@ -459,6 +474,7 @@ describe("desktop workbench navigation regressions", () => {
     frameId = 0;
     positions = new WeakMap();
     harness.workspaces = [projectWorkspace];
+    harness.realContinuation = false;
     harness.sessions = [leadSession, workerSession];
     harness.bootId = "boot-1";
     harness.bridge = createBridge();
@@ -499,13 +515,15 @@ describe("desktop workbench navigation regressions", () => {
   });
 
   it.each([
-    ["first refusal before second refusal", 0, false],
-    ["first refusal before second acceptance", 0, true],
-    ["second refusal before first acceptance", 1, true],
+    ["first refusal before second refusal", 0, false, false],
+    ["first refusal before second acceptance", 0, true, false],
+    ["second refusal before first acceptance", 1, true, false],
+    ["first refusal with continuation opened while the second is in flight", 0, true, true],
   ] as const)(
     "keeps the write fence across Overview when the %s arrives",
-    async (_, rejectedAt, acceptsLast) => {
+    async (_, rejectedAt, acceptsLast, continueWhilePending) => {
       harness.sessions = [{ ...leadSession, agent: "antigravity", orchestration: undefined }];
+      harness.realContinuation = true;
       const request = vi.mocked(harness.bridge!.request);
       const respond = request.getMockImplementation()!;
       const firstWrite = deferred<void>();
@@ -526,8 +544,27 @@ describe("desktop workbench navigation regressions", () => {
         }
         if (url.pathname.startsWith("/requests/")) return { status: 200, body: { found: false } };
         const original = await respond(path, body);
-        if (url.pathname === "/access")
-          return { ...original, body: { ...(original.body as object), sendAdmissionVersion: 1 } };
+        if (url.pathname === "/access") {
+          const body = original.body as { device: object };
+          return {
+            ...original,
+            body: {
+              ...body,
+              sendAdmissionVersion: 1,
+              device: { ...body.device, accessMode: "full", attachments: true },
+            },
+          };
+        }
+        if (url.pathname === "/catalog")
+          return {
+            ...original,
+            body: { ...(original.body as object), workspaces: harness.workspaces },
+          };
+        if (url.pathname === "/managed/options")
+          return {
+            status: 200,
+            body: { available: true, models: [], permissionModes: [], workspaces: [] },
+          };
         if (url.pathname === "/live" || url.pathname === "/managed/capabilities")
           return {
             status: 200,
@@ -608,7 +645,7 @@ describe("desktop workbench navigation regressions", () => {
       const responses = [firstResponse, secondResponse];
       await act(async () => responses[rejectedAt].resolve(refusal));
 
-      await returnFromOverview();
+      if (!continueWhilePending) await returnFromOverview();
       expect(editor()).toHaveValue("newer draft");
       expect(submit()).toBeDisabled();
       fireEvent.click(submit());
@@ -617,13 +654,36 @@ describe("desktop workbench navigation regressions", () => {
         { expectedRevision: 1, text: "newer draft" },
       ]);
       expect(sends[0].requestId).not.toBe(sends[1].requestId);
+      const continueFromRefusal = async () => {
+        fireEvent.click(await screen.findByRole("button", { name: "Continue in new session" }));
+        await waitForRoute(router, (path, search) => path === "/sessions" && !search.sessionId);
+        await within(getByTestId("workbench-main")).findByRole("textbox");
+        expect(editor()).toHaveValue(rejectedAt === 0 ? "first request" : "newer draft");
+      };
+      if (continueWhilePending) await continueFromRefusal();
       await act(async () =>
         responses[1 - rejectedAt].resolve(
-          acceptsLast ? { status: 200, body: { status: "accepted" } } : refusal,
+          acceptsLast
+            ? {
+                status: 200,
+                body: {
+                  accepted: true,
+                  requestId: sends[1 - rejectedAt].requestId,
+                  sessionId: "lead-1",
+                  controlOutcome: "accepted",
+                },
+              }
+            : refusal,
         ),
       );
-      expect(editor()).toHaveValue("newer draft");
-      expect(submit()).toBeDisabled();
+      if (continueWhilePending) {
+        expect(editor()).toHaveValue("first request");
+      } else {
+        expect(editor()).toHaveValue("newer draft");
+        expect(submit()).toBeDisabled();
+        if (acceptsLast) await continueFromRefusal();
+      }
+      expect(sends).toHaveLength(2);
     },
   );
 

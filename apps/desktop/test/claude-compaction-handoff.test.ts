@@ -341,6 +341,18 @@ describe("Project Agent dispatch handoff", () => {
       });
       const hits = [envelope("000001", 2, 2, note)];
       if (containsReceipt) {
+        hits.push({
+          ...envelope(
+            "000003",
+            1,
+            1,
+            JSON.stringify({
+              call_id: "fixture-dispatch",
+              name: "mcp__agentkib_workers__worker_send",
+            }),
+          ),
+          block_type: "tool-call",
+        });
         hits.push(
           envelope(
             "000002",

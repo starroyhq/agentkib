@@ -65,17 +65,9 @@ export function useSessionCapabilities({
           owner,
         ])
       : "";
-  const [visit, setVisit] = useState({ identity, client, version: 0 });
-  const currentVisit =
-    visit.identity === identity && visit.client === client
-      ? visit
-      : { identity, client, version: visit.version + 1 };
-  if (currentVisit !== visit) setVisit(currentVisit);
-  const binding = identity ? JSON.stringify([identity, currentVisit.version]) : "";
   const mode = live?.sessionId === selected ? live.executionMode : undefined;
   const runtime = live?.sessionId === selected ? live.runtimeBootId : undefined;
-  const key = JSON.stringify([
-    binding,
+  const query = JSON.stringify([
     epoch,
     revisionBound ? live?.revision : undefined,
     live?.status,
@@ -85,6 +77,15 @@ export function useSessionCapabilities({
     live?.approvals.some((item) => item.supported),
     live?.questions?.some((item) => item.supported),
   ]);
+  const [visit, setVisit] = useState({ identity, client, query, bindingId: 0, readId: 0 });
+  const bindingChanged = visit.identity !== identity || visit.client !== client;
+  const readChanged = bindingChanged || visit.query !== query;
+  const bindingId = visit.bindingId + Number(bindingChanged);
+  const readId = visit.readId + Number(readChanged);
+  // Returning to an earlier state starts a new read even when its query is identical.
+  if (readChanged) setVisit({ identity, client, query, bindingId, readId });
+  const binding = identity ? JSON.stringify([identity, bindingId]) : "";
+  const key = JSON.stringify([binding, readId]);
   const scope = useRef({ binding, key });
   useLayoutEffect(() => {
     scope.current = { binding, key };

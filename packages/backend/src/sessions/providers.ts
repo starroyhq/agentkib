@@ -10,7 +10,7 @@ import { userHome } from "../mcp-config-read";
 import { launchAccountTerminal } from "./interactive-terminal";
 import type { ProviderPolicy } from "./provider-policy";
 import {
-  antigravityAccountLoginAvailable,
+  antigravityAccountStatus,
   launchAntigravityAccountLogin,
 } from "../agents/antigravity/account-login";
 import { isClaudeConfigDirSet, resolveClaudeConfig } from "../agents/claude/claude-config";
@@ -152,7 +152,7 @@ export function sessionProviderReaders(): readonly SessionProviderReader[] {
 type AccountContext = {
   commands: Commands;
   environment: NodeJS.ProcessEnv;
-  policy: Pick<ProviderPolicy, "isEnabled" | "launchRevision">;
+  policy: Pick<ProviderPolicy, "dataDir" | "isEnabled" | "launchRevision">;
   launchClaude(): Promise<unknown>;
 };
 type AccountAdapter = {
@@ -230,14 +230,12 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
       }),
   },
   antigravity: {
-    status: async ({ commands, environment, policy }) => ({
-      state: "unsupported",
-      loginAvailable: await antigravityAccountLoginAvailable(commands, environment, () =>
+    status: ({ commands, environment, policy }) =>
+      antigravityAccountStatus(commands, environment, policy.dataDir, () =>
         policy.launchRevision("antigravity"),
       ),
-    }),
     login: ({ commands, environment, policy }) =>
-      launchAntigravityAccountLogin(commands, environment, () =>
+      launchAntigravityAccountLogin(commands, environment, policy.dataDir, () =>
         policy.launchRevision("antigravity"),
       ),
   },

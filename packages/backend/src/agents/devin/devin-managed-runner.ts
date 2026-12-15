@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, type SessionPlanProgress } from "@agentkib/runtime-protocol";
 import { acpObject } from "../../acp-json";
 import { acpPlanUpdate } from "../../acp-plan-progress";
 import {
@@ -141,6 +141,8 @@ export interface DevinTurnEnd {
 }
 
 export interface DevinRunnerHost {
+  /** A Provider correlates its held quota with the terminal result of a recovery turn. */
+  retainUsageLimit?: true;
   launchRevision?(): number | undefined;
   readiness?: DevinRoleLogin;
   trust?: DevinWorkspaceTrust;
@@ -742,6 +744,8 @@ export class DevinManagedRunner {
       confirmPermission?: boolean;
       onNativeUserMessage?: (id: string) => boolean;
       onTaskStarted?: (turnId: string) => void;
+      onPromptStarted?: (turnId: string, account?: string) => void;
+      expectedAccount?: string;
     } = {},
   ): Promise<void> {
     if (this.#closed) throw new Error("session-runner-unavailable");
@@ -767,6 +771,8 @@ export class DevinManagedRunner {
     );
     if (ready.reason) throw new Error(ready.reason);
     const { binding, args } = ready.launch;
+    if (options.expectedAccount && ready.launch.account !== options.expectedAccount)
+      throw new Error(REMOTE_ERROR_CODES.accessChanged);
     const trustResult = await this.host.trust?.observe(
       this.workspace,
       binding.identity,
@@ -850,10 +856,11 @@ export class DevinManagedRunner {
     this.#modelControls = applied.controls;
     this.#status = "running";
     this.#reason = null;
-    this.#usageLimit = null;
+    if (!this.host.retainUsageLimit) this.#usageLimit = null;
     this.#approvals.clear();
     const turnId = randomUUID();
     this.#turnId = turnId;
+    options.onPromptStarted?.(turnId, ready.launch.account);
     this.#planProgress = null;
     this.#revision++;
     this.#publishState();
@@ -1189,7 +1196,9 @@ export class DevinManagedRunner {
     // (docs/agents/usage-limits.md).
     this.#usageLimit = limit
       ? { ...limit, agent: "devin", continueAt: null, manual: "reset-unknown", autoContinues: 0 }
-      : null;
+      : this.host.retainUsageLimit
+        ? this.#usageLimit
+        : null;
     const turnId = this.#turnId;
     this.#completedTurnId = turnId;
     this.#turnId = null;

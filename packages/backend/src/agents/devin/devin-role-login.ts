@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { REMOTE_ERROR_CODES as codes, type RemoteErrorCode } from "@agentkib/runtime-protocol";
 import { bindDevinLaunch, probeDevinLaunch } from "../acp/native-launch";
 
@@ -5,6 +6,7 @@ type Binding = ReturnType<typeof bindDevinLaunch>;
 type Launch = {
   args: string[];
   binding: Binding;
+  account?: string;
 };
 type Readiness = { launch: Launch; reason?: never } | { reason: RemoteErrorCode };
 
@@ -34,24 +36,42 @@ async function acpArguments(binding: Binding, environment: NodeJS.ProcessEnv) {
     : ({ reason: codes.devinCliUnavailable } as const);
 }
 
-async function loginRefusal(binding: Binding, environment: NodeJS.ProcessEnv) {
+async function inspectLogin(
+  binding: Binding,
+  environment: NodeJS.ProcessEnv,
+): Promise<{
+  reason?: RemoteErrorCode;
+  account?: string;
+}> {
   const login = await probeDevinLaunch(binding.ticket(), ["auth", "status"], environment);
-  if (/not (?:logged in|authenticated)/i.test(login.output)) return codes.devinLoginRequired;
+  if (/not (?:logged in|authenticated)/i.test(login.output))
+    return { reason: codes.devinLoginRequired };
   if (!login.ok || !/(?:^|\n)\s*(?:logged in\b|authenticated as\b)/i.test(login.output))
-    return codes.devinAuthProbeFailed;
+    return { reason: codes.devinAuthProbeFailed };
+  const name = /(?:^|\n)\s*(?:logged in as|authenticated as)\s+([^\r\n]+)\s*/i
+    .exec(login.output)?.[1]
+    ?.trim();
+  return name ? { account: createHash("sha256").update(name).digest("hex") } : {};
 }
 
 export async function readDevinAccountState(executable: string, environment: NodeJS.ProcessEnv) {
   const binding = bindDevinLaunch(executable);
-  const refusal = await loginRefusal(binding, devinChildEnvironment(environment));
+  const { reason } = await inspectLogin(binding, devinChildEnvironment(environment));
   binding.assertCurrent();
-  return refusal === codes.devinLoginRequired ? "signed-out" : refusal ? "unknown" : "signed-in";
+  return reason === codes.devinLoginRequired ? "signed-out" : reason ? "unknown" : "signed-in";
+}
+
+export async function readDevinAccountIdentity(executable: string, environment: NodeJS.ProcessEnv) {
+  const binding = bindDevinLaunch(executable);
+  const { account } = await inspectLogin(binding, devinChildEnvironment(environment));
+  binding.assertCurrent();
+  return account;
 }
 
 /** Coalesce passive role checks. A dispatch still asks the selected CLI for fresh login proof. */
 export class DevinRoleLogin {
   #build?: { key: string; answer: ReturnType<typeof acpArguments>; cliVersion?: string };
-  #login?: { key: string; expires: number; answer: ReturnType<typeof loginRefusal> };
+  #login?: { key: string; expires: number; answer: ReturnType<typeof inspectLogin> };
 
   /** Only reuse a version read from the executable the probe is about to run. */
   observedCliVersion(executable: string): string | undefined {
@@ -90,7 +110,7 @@ export class DevinRoleLogin {
       }
       build.cliVersion = version.cliVersion;
       if (fresh || this.#login?.key !== key || this.#login.expires <= Date.now()) {
-        const probe = { key, expires: Infinity, answer: loginRefusal(binding, environment) };
+        const probe = { key, expires: Infinity, answer: inspectLogin(binding, environment) };
         this.#login = probe;
         void probe.answer.then(
           () => {
@@ -101,9 +121,9 @@ export class DevinRoleLogin {
           },
         );
       }
-      const reason = await this.#login.answer;
+      const { reason, account } = await this.#login.answer;
       binding.assertCurrent();
-      return reason ? { reason } : { launch: { args: version.args, binding } };
+      return reason ? { reason } : { launch: { args: version.args, binding, account } };
     } catch {
       return { reason: codes.sessionUnavailable };
     }

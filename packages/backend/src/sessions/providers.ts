@@ -16,6 +16,7 @@ import {
 } from "./account-blocking";
 import { launchAccountTerminal } from "./interactive-terminal";
 import type { ProviderPolicy } from "./provider-policy";
+import { validateClaudeControl } from "./validate/claude-code";
 import {
   antigravityAccountStatus,
   launchAntigravityAccountLogin,
@@ -64,10 +65,32 @@ import type { ReadStateProvider } from "./read-state-provider";
 
 type LegacyProviders = {
   codexSessionProvider(): SessionProviders["codex"];
-  claudeSessionProvider(): SessionProviders["claude-code"];
+  claudeSessionProvider(): SessionProviders["claude-code"] | undefined;
   devinSessionProvider(): SessionProviders["devin"];
   antigravitySessionProvider(): SessionProviders["antigravity"];
 };
+
+function unavailableClaudeProvider(): SessionProviders["claude-code"] {
+  const reject = async () => {
+    throw new Error("claude-managed-unavailable");
+  };
+  return {
+    agent: "claude-code",
+    validateControl: validateClaudeControl,
+    createOperation: "create",
+    live: reject,
+    query: reject,
+    options: reject,
+    workspaceResources: reject,
+    create: reject,
+    settingsState: reject,
+    prepareSettings: reject,
+    control: reject,
+    updateSettings: reject,
+    contextUsage: reject,
+    queue: reject,
+  };
+}
 
 export function createSessionProviders(
   owner: LegacyProviders,
@@ -77,7 +100,7 @@ export function createSessionProviders(
   return new SessionProviderRegistry(
     {
       codex: owner.codexSessionProvider(),
-      "claude-code": owner.claudeSessionProvider(),
+      "claude-code": owner.claudeSessionProvider() ?? unavailableClaudeProvider(),
       "deepseek-harness": dsh,
       devin: owner.devinSessionProvider(),
       antigravity: owner.antigravitySessionProvider(),

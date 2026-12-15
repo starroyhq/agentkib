@@ -1,3 +1,4 @@
+import type { LeadUsageState } from "../usage-limit";
 import type { ProjectAgentUrgentTodo } from "@agentkib/runtime-protocol";
 import type { ProviderRoleFacts, ProviderRolePurpose } from "../agents/project-agent-role-adapters";
 import type { HostResourceSummary } from "../host-resource-summary";
@@ -46,6 +47,8 @@ export type LaneHost = {
   urgentTodo?(notice: ProjectAgentUrgentTodo): void;
   terminalLeadOwnsEndpoint?(id: string): boolean;
   resumeDueUsageLimit?(sessionId: string): void;
+  leadUsage?(sessionId: string): LeadUsageState | undefined;
+  loadLeadUsage?(): Promise<unknown> | undefined;
   workerQueueChanged?(sessionId: string): void;
   dispatchHistoryChanged?(leadId: string): void;
   projectAgentPlatform?: NodeJS.Platform;

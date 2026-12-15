@@ -91,15 +91,18 @@ export interface DevinUsageWindow {
 
 /** Sessions hitting the account limit together share one `/usage` probe. */
 export class DevinUsageReads {
-  #recent?: { at: number; read: Promise<DevinUsageWindow[] | null>; known: boolean };
+  #recent?: { at: number; key: string; read: Promise<DevinUsageWindow[] | null>; known: boolean };
 
-  read(open: () => Promise<DevinUsageWindow[] | null>): Promise<DevinUsageWindow[] | null> {
+  read(
+    open: () => Promise<DevinUsageWindow[] | null>,
+    key = "",
+  ): Promise<DevinUsageWindow[] | null> {
     const recent = this.#recent;
-    if (recent?.known && Date.now() - recent.at < 60_000) return recent.read;
+    if (recent?.known && recent.key === key && Date.now() - recent.at < 60_000) return recent.read;
     const read = Promise.resolve()
       .then(open)
       .catch(() => null);
-    const entry = { at: Date.now(), read, known: true };
+    const entry = { at: Date.now(), key, read, known: true };
     void read.then((windows) => {
       entry.known = !!windows?.length;
     });

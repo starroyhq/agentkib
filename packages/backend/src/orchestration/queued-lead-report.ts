@@ -8,6 +8,7 @@ import {
   openReportBatch,
   type QueuedReportRouting,
 } from "../report-delivery";
+import type { LeadUsageState } from "../usage-limit";
 import { hasWorkerReportRequest } from "../worker-report-ledger";
 
 export function retainedLeadGeneration(database: DatabaseSync, sessionId: string) {
@@ -42,7 +43,11 @@ export type QueuedLeadReport = {
 };
 
 export interface QueuedLeadReportAuthority {
-  check(database: DatabaseSync, report: QueuedLeadReport): "send" | "return" | "drop";
+  check(
+    database: DatabaseSync,
+    report: QueuedLeadReport,
+    personalRetry?: true,
+  ): "send" | "return" | "drop" | "hold";
   return(report: QueuedLeadReport): (() => void) | void;
 }
 
@@ -61,18 +66,29 @@ export function queuedLeadReportAuthority(options: {
   registry(id: string): LeadRegistry | undefined;
   enabled(lead: Lead, report: QueuedReportRouting & { text: string }): boolean;
   ready(id: string): boolean;
+  usage?(id: string): LeadUsageState | undefined;
   wake(id: string): void;
 }): QueuedLeadReportAuthority {
   return {
-    check(database, { sessionId, generation, deviceId, routing, text }) {
+    check(database, { sessionId, generation, deviceId, routing, text }, personalRetry) {
       const registry = options.registry(sessionId);
       if (!registry) return "return";
       const lead = registry.readReportLead(database, sessionId);
       if (!lead || lead.createdAt !== generation || lead.reason === "authorization-changed")
         return "drop";
-      return lead.deviceId === deviceId &&
-        leadReportPauseAllows(lead, routing, options.ready(sessionId)) &&
-        options.enabled(lead, { ...routing, text })
+      if (lead.deviceId !== deviceId || !options.enabled(lead, { ...routing, text }))
+        return "return";
+      const usage = options.usage?.(sessionId);
+      const limited = usage !== undefined && usage !== "cleared" && usage !== "unrestricted";
+      if (limited) {
+        if (!personalRetry) return "hold";
+        if (routing.kind === "lead-briefing" || routing.quitLaneId) return "return";
+      }
+      return leadReportPauseAllows(
+        lead,
+        routing,
+        personalRetry === true || options.ready(sessionId),
+      )
         ? "send"
         : "return";
     },

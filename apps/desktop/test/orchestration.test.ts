@@ -12106,6 +12106,86 @@ describe("a lead that waits for its usage limit to reset", () => {
     ]);
   });
 
+  it.each(["usageChanged", "limitEnded", "panel resume", "another quota hit"] as const)(
+    "backfills before sending retained reports on a provider quota clear (%s)",
+    async (signal) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(() => vi.useRealTimers());
+      const now = Date.parse("2026-01-01T12:00:00Z");
+      vi.setSystemTime(now);
+      const at = (seconds: number) => new Date(now + seconds * 1_000).toISOString();
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let limited = false;
+      const { lanes } = host({
+        leadUsage: (id) => (id === LEAD ? (limited ? "manual" : "cleared") : undefined),
+        endedTurns: async (sessionId) => {
+          started.resolve();
+          await release.promise;
+          return (sessionId === WORKER ? [2, 4, 6] : [1, 3, 5]).map((index) => ({
+            turnId: `report-${index}`,
+            outcome: "completed",
+            startedAt: at(0),
+            endedAt: at(index * 10),
+            replyText: `[result-${index}]`,
+          }));
+        },
+      });
+      const delivered = vi.fn<OrchestrationService["sendReport"]>(() => false);
+      const orchestration = service(lanes, directory(), "boot", delivered);
+      orchestration.designate(OWNER);
+      await assignWorker(orchestration);
+      const second = await assignWorker(orchestration, "codex-branch");
+      limited = true;
+      orchestration.usageChanged(LEAD);
+      vi.setSystemTime(now + 70_000);
+      await orchestration.laneTurnEnded(
+        second,
+        "report-7",
+        "failed",
+        null,
+        undefined,
+        "[result-7]",
+      );
+      vi.setSystemTime(now + 110_000);
+
+      limited = false;
+      if (signal === "usageChanged") orchestration.usageChanged(LEAD);
+      if (signal === "panel resume") orchestration.resume(LEAD, DEVICE);
+      const recovery = orchestration.limitEnded(LEAD);
+      const scan = orchestration.catchUp();
+      await started.promise;
+      const beforeBackfill = delivered.mock.calls.length;
+      if (signal === "another quota hit") {
+        limited = true;
+        orchestration.usageChanged(LEAD);
+      }
+      release.resolve();
+      await scan;
+      await recovery;
+
+      expect(beforeBackfill).toBe(0);
+      if (signal === "another quota hit") {
+        expect(delivered).not.toHaveBeenCalled();
+        expect(orchestration.status(LEAD)?.reason).toBe("usage-limit");
+        limited = false;
+        await orchestration.limitEnded(LEAD);
+      }
+      expect(delivered).toHaveBeenCalledOnce();
+      const [, , report] = delivered.mock.calls[0]!;
+      expect(report.match(/\[result-\d+\]/g)).toEqual([
+        "[result-1]",
+        "[result-2]",
+        "[result-3]",
+        "[result-4]",
+        "[result-5]",
+        "[result-6]",
+        "[result-7]",
+      ]);
+      expect(orchestration.status(LEAD)).toMatchObject({ paused: false, reason: null });
+    },
+  );
+
   it("holds the reports until the limit is over, then sends them", async () => {
     const delivered: string[] = [];
     let limited = true;

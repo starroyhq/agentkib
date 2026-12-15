@@ -30,17 +30,21 @@ afterEach(async () => {
 });
 
 type LimitSignal = OrchestrationService["leadLimited"];
+type ProviderUsage = NonNullable<LaneHost["leadUsage"]>;
 
 function harness(
-  agent: "codex" | "deepseek-harness" | "claude-code",
+  agent: "codex" | "deepseek-harness" | "claude-code" | "devin",
   initialLive: Record<string, unknown>,
   limited: LimitSignal = () => false,
   sendReport: OrchestrationService["sendReport"] = () => false,
+  leadUsage?: ProviderUsage,
 ) {
   let readLead = async () => initialLive;
   const delivered = vi.fn(sendReport);
+  const control = vi.fn(async () => ({ accepted: true }));
   const lanes: LaneHost = {
-    control: async () => ({ accepted: true }),
+    control,
+    leadUsage,
     live: async (id) =>
       id === owner.sessionId
         ? readLead()
@@ -77,6 +81,7 @@ function harness(
   return {
     open,
     delivered,
+    control,
     read: (next: () => Promise<Record<string, unknown>>) => {
       readLead = next;
     },
@@ -105,6 +110,60 @@ const armed = {
 const cleared = { ...codexIdle, usageLimit: null };
 
 describe("a Project Agent at its own usage limit", () => {
+  it.each([
+    ["send", "checking", true],
+    ["queue-add", "manual", true],
+    ["send", "manual", false],
+  ] as const)(
+    "keeps the remaining provider quota after a user's %s (%s, resumable: %s)",
+    async (operation, evidence, resumable) => {
+      let usage: ReturnType<ProviderUsage> = "unrestricted";
+      const runtime = harness("devin", { status: "idle" }, undefined, undefined, () => usage);
+      const service = runtime.open("boot");
+      await prepare(service);
+      usage = "manual";
+      service.usageChanged(owner.sessionId);
+      service.laneControlled(owner.sessionId, "stop", true);
+      if (!resumable) service.pause(owner.sessionId);
+      expect(service.status(owner.sessionId)?.reason).toBe("user-paused");
+
+      usage = evidence;
+      service.laneControlled(owner.sessionId, operation);
+      expect(
+        JSON.parse(
+          (
+            await service.call(owner.sessionId, "worker_send", {
+              worker: "worker-1",
+              text: "New work",
+            })
+          ).text,
+        ),
+      ).toMatchObject({ accepted: false, reason: "delegation-paused" });
+      expect(runtime.control).not.toHaveBeenCalled();
+      expect(service.status(owner.sessionId)).toMatchObject({
+        paused: true,
+        reason: resumable ? "usage-limit" : "user-paused",
+      });
+    },
+  );
+
+  it("settles the provider quota with no reports after the catch-up completes", async () => {
+    let usage: ReturnType<ProviderUsage> = "unrestricted";
+    const runtime = harness("devin", { status: "idle" }, undefined, undefined, () => usage);
+    const service = runtime.open("boot");
+    await prepare(service);
+    usage = "manual";
+    service.usageChanged(owner.sessionId);
+    expect(service.status(owner.sessionId)?.reason).toBe("usage-limit");
+    await service.limitEnded(owner.sessionId);
+    expect(service.status(owner.sessionId)?.reason).toBe("usage-limit");
+
+    usage = "cleared";
+    await service.limitEnded(owner.sessionId);
+    expect(service.status(owner.sessionId)).toMatchObject({ paused: false, reason: null });
+    expect(runtime.delivered).not.toHaveBeenCalled();
+  });
+
   it("keeps delegation paused until a terminal lead accepts the held reports", async () => {
     let limited = true;
     const accepted = Promise.withResolvers<boolean>();

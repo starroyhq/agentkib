@@ -42,7 +42,7 @@ import {
   sameCatalogWorkspaceRegistrations,
 } from "./catalog-checkout-work";
 import { finishCatalogReadStage, startCatalogReadStage } from "./catalog-read-trace";
-import { projectContextUsage, type ContextUsage } from "./context-usage";
+import { normalizeContextUsage } from "./context-usage";
 import type { ReadStateTarget } from "./conversation-read-state";
 import {
   readCatalogCheckoutFacts,
@@ -85,7 +85,6 @@ import {
   sessionSettingsStateSchema,
 } from "./sessions/routing";
 import { scopedCatalogWorkspaces, type CatalogSelection } from "./sessions/scoped-catalog";
-import { validateClaudeControl } from "./sessions/validate/claude-code";
 import type { BackendStore } from "./store";
 
 export type { LaneObserver } from "./sessions/lane-observer";
@@ -143,38 +142,6 @@ const sessionProviderOptionsScopeSchema = z
   .object({ workspaceId: z.string().min(1).max(256).optional() })
   .strict();
 
-function normalizeContextUsage(snapshot: { usage?: unknown; reason?: unknown }): ContextUsage {
-  return (
-    projectContextUsage(snapshot.usage) ?? {
-      available: false,
-      state: "unavailable",
-      reason: typeof snapshot.reason === "string" ? snapshot.reason : "usage-not-reported",
-    }
-  );
-}
-
-function unavailableClaudeProvider(): SessionProviders["claude-code"] {
-  const reject = async () => {
-    throw new Error("claude-managed-unavailable");
-  };
-  return {
-    agent: "claude-code",
-    validateControl: validateClaudeControl,
-    createOperation: "create",
-    live: reject,
-    query: reject,
-    options: reject,
-    workspaceResources: reject,
-    create: reject,
-    settingsState: reject,
-    prepareSettings: reject,
-    control: reject,
-    updateSettings: reject,
-    contextUsage: reject,
-    queue: reject,
-  };
-}
-
 export class WebReadRequests {
   readonly #codex: CodexSessionProvider;
   readonly sessionProviders: SessionProviderRegistry;
@@ -184,7 +151,7 @@ export class WebReadRequests {
     return this.#codex;
   }
 
-  claudeSessionProvider(): SessionProviders["claude-code"] {
+  claudeSessionProvider(): SessionProviders["claude-code"] | undefined {
     return this.claudeProvider;
   }
 
@@ -199,7 +166,7 @@ export class WebReadRequests {
       "devin-print": this.#devin,
       "antigravity-acp-managed": this.#antigravity,
     };
-    return (await providers[lease.executionMode].reconcileWorkerRestart?.(lease)) ?? false;
+    return (await providers[lease.executionMode]?.reconcileWorkerRestart?.(lease)) ?? false;
   }
 
   antigravitySessionProvider(): SessionProviders["antigravity"] {
@@ -241,7 +208,7 @@ export class WebReadRequests {
     readonly isSessionObserved?: (sessionId: string) => boolean,
     readonly sessionIndex?: SessionIndex,
     readonly catalogChanged?: () => void,
-    private readonly claudeProvider = unavailableClaudeProvider(),
+    private readonly claudeProvider?: SessionProviders["claude-code"],
     private readonly dshProvider = new DshSessionProvider(),
     personControlled?: (sessionId: string, operation: string, nativeDispatched?: boolean) => void,
     requestCodexSession?: (request: Record<string, unknown>) => Promise<unknown>,
@@ -249,7 +216,12 @@ export class WebReadRequests {
       OrchestrationService,
       "checkDeferredCodexSend" | "deferredCodexSendResult"
     > &
-      Partial<Pick<OrchestrationService, "userDelegationPaused" | "leadPauseReason">> & {
+      Partial<
+        Pick<
+          OrchestrationService,
+          "userDelegationPaused" | "leadPauseReason" | "usageLeadAuthority"
+        >
+      > & {
         serialLeadReports?: () => OrchestrationService["serialLeadReports"] | undefined;
       },
     private readonly readCatalogCheckouts: CatalogCheckoutRead = readCatalogCheckoutFacts,
@@ -346,6 +318,10 @@ export class WebReadRequests {
       taskStarted: (sessionId, requestId, turnId, continuation) =>
         this.#observeAcpTaskStart(sessionId, requestId, turnId, continuation),
       turnEnded: (...args) => this.#observeLane((observer) => observer.turnEnded(...args, true)),
+      usageLeadAuthority: deferredCodex?.usageLeadAuthority,
+      usageChanged: (id) => this.#observeLane((observer) => observer.usageChanged?.(id)),
+      queuePaused: (id) => this.#serialQueue.list(id).paused === true,
+      personalQueueRetry: (id) => this.#serialQueue.hasPersonalQuotaRetry(id),
       limitEnded: (id) => this.#observeLane((observer) => observer.limitEnded?.(id)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
@@ -394,15 +370,18 @@ export class WebReadRequests {
       this.#bootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
-      (value, beforeDispatch, restrictNativePolicy, item) =>
-        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item),
-      (id) =>
+      (value, guard, restrict, item, _check, personalRetry) =>
+        this.#dispatchSerialQueue(value, guard, restrict, item, personalRetry),
+      (id) => {
+        this.#devin.resumeDueUsageLimit(id);
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
-        }),
+        });
+      },
       (id) => this.#serialQueueTarget(id, true),
       undefined,
       deferredCodex?.serialLeadReports,
+      (id) => this.#devin.personalQuotaProof(id),
     );
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
@@ -543,6 +522,11 @@ export class WebReadRequests {
   usageLimited(sessionId: string): boolean {
     return this.#codex.usageLimited(sessionId);
   }
+  leadUsage(id: string) {
+    return this.#sessionProviderForSession(id) === this.#devin
+      ? this.#devin.leadUsage(id)
+      : undefined;
+  }
 
   resumeDueUsageLimit(sessionId: string): void {
     this.#codex.resumeDueUsageLimit(sessionId);
@@ -672,6 +656,7 @@ export class WebReadRequests {
     beforeDispatch: () => void,
     restrictNativePolicy: boolean,
     item: ClaudeHostWork,
+    personalRetry?: true,
   ) {
     return this.#runOperation(() => {
       const target =
@@ -681,7 +666,7 @@ export class WebReadRequests {
         return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy);
       if (target.agent === this.dshProvider.agent && this.#dshQueue)
         return this.#dshQueue.dispatch(value, beforeDispatch, item);
-      return this.#devin.control(value, beforeDispatch);
+      return this.#devin.control(value, beforeDispatch, personalRetry ? "personal-queue" : "queue");
     });
   }
 
@@ -860,7 +845,7 @@ export class WebReadRequests {
       const observeSettings = (reply: Promise<unknown>) =>
         operation === "settings" ? this.#serialQueue.observeSettings(sessionId, reply) : reply;
       if (provider === this.dshProvider) return observeSettings(this.dshProvider.control(value));
-      if (this.#serialQueueTarget(value.sessionId) && isSerialQueueControl(operation))
+      if (this.#serialQueueTarget(sessionId) && isSerialQueueControl(operation))
         return this.#serialQueue.control(
           value,
           delegated,
@@ -878,14 +863,25 @@ export class WebReadRequests {
           !report && !delegated,
           authority,
           provider.blocksQueueAdd?.bind(provider),
-          (direct, execute) => this.#managedControlAdmission(direct, schema, execute),
+          (direct, execute) =>
+            this.#managedControlAdmission(direct, schema, (request, fingerprint) =>
+              acp === this.#devin
+                ? acp.withPersonalQuotaSend(sessionId, () => execute(request, fingerprint))
+                : execute(request, fingerprint),
+            ),
           (direct, guard) =>
-            delegated && acp === this.#antigravity && beforeWorkerDispatch && guard
-              ? antigravityWorkerDispatch(
-                  (check) => acp.control(direct, check, restrictNativePolicy),
+            acp === this.#devin
+              ? this.#devin.control(
+                  direct,
                   guard,
+                  report ? "report" : delegated ? "delegated" : "person",
                 )
-              : acp.control(direct, guard, restrictNativePolicy),
+              : delegated && beforeWorkerDispatch && guard
+                ? antigravityWorkerDispatch(
+                    (check) => this.#antigravity.control(direct, check, restrictNativePolicy),
+                    guard,
+                  )
+                : this.#antigravity.control(direct, guard, restrictNativePolicy),
         );
       }
       if (provider === this.#antigravity)
@@ -1360,7 +1356,10 @@ export class WebReadRequests {
       ...(includeRefusal && { refusal }),
     });
     const indexed = this.store.sessions.get(sessionId);
-    const managed = claude.catalogScopes(sessionId, indexed?.agent === this.claudeProvider.agent);
+    const managed = claude.catalogScopes(
+      sessionId,
+      indexed?.agent === this.sessionProviders.registered("claude-code").agent,
+    );
     const projected = managed.find((session) => session.id === sessionId);
     if (projected) {
       const scope = catalogScopeRow(projected);

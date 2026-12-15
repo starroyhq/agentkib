@@ -74,6 +74,7 @@ type Permit = {
   expiresAt: number;
   workerTaskRequestId?: string;
   sending?: boolean;
+  quotaRetry?: PersonalQueueRetry;
 };
 
 type CodexRecovery = {
@@ -284,11 +285,13 @@ export class SerialSessionQueue {
       restrictNativePolicy: boolean,
       item: ClaudeHostWork,
       assertCurrent: () => void,
+      personalRetry?: true,
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
     private readonly receiptTarget = target,
     private readonly codex?: CodexSerialQueue,
     private readonly queuedReports?: () => QueuedLeadReportAuthority | undefined,
+    private readonly personalQuotaProof?: (id: string) => (() => boolean) | undefined,
   ) {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
@@ -336,8 +339,10 @@ export class SerialSessionQueue {
     const state = this.#state(scope);
     if (!state || state.paused || typeof live.revision !== "number") return;
     let retry = this.#quotaRetries.get(scope.key);
-    if (retry?.revision !== live.revision) {
-      retry = new PersonalQueueRetry(live.revision);
+    if (!retry || retry.revision !== live.revision || !retry.current()) {
+      const proof = this.personalQuotaProof?.(scope.sessionId);
+      if (this.personalQuotaProof && !proof) return;
+      retry = new PersonalQueueRetry(live.revision, proof);
       this.#quotaRetries.set(scope.key, retry);
     }
     retry.add(state, itemId);
@@ -349,8 +354,12 @@ export class SerialSessionQueue {
     const retry = this.#quotaRetries.get(scope.key);
     if (expected && retry !== expected) return false;
     if (!retry) return ready(live);
-    if (live.usageLimit && retry.revision === live.revision && retry.active(this.#state(scope)))
-      return ready(live, true);
+    const state = this.#state(scope);
+    if (live.usageLimit && retry.revision === live.revision && retry.current()) {
+      // A different personal item can restore the same opportunity without replacing
+      // a valid claim. A check on an expired claim must not discard that opportunity.
+      return retry.retained(state) ? retry.active(state) && ready(live, true) : ready(live);
+    }
     this.#quotaRetries.delete(scope.key);
     return ready(live);
   }
@@ -554,6 +563,13 @@ export class SerialSessionQueue {
           },
         })),
     };
+  }
+
+  hasPersonalQuotaRetry(id: string): boolean {
+    const scope = this.scope(id);
+    if (!scope) return false;
+    const retry = this.#quotaRetries.get(scope.key);
+    return !!retry && retry.current() && retry.active(this.#state(scope));
   }
 
   hasWork(sessionId: string): boolean {
@@ -892,7 +908,11 @@ export class SerialSessionQueue {
       receipt,
     );
     if (mutated && result.accepted === true) {
-      if (request.operation === "queue-pause") this.#releasePermits(scope);
+      if (
+        request.operation === "queue-pause" ||
+        (request.operation === "queue-reorder" && this.#quotaRetries.has(scope.key))
+      )
+        this.#releasePermits(scope);
       if (addedItemId && !delegated && !report) this.#retryQuota(scope, live, addedItemId);
     }
     return result;
@@ -1084,7 +1104,12 @@ export class SerialSessionQueue {
     try {
       live = await this.live(scope.sessionId);
       this.#assertLive(scope, live, request.expectedRevision);
-      if (!this.#dispatchReady(scope, live)) throw new Error("session-busy");
+      const prepared = preparedPermit();
+      if (
+        (prepared && prepared.quotaRetry !== this.#quotaRetries.get(scope.key)) ||
+        !this.#dispatchReady(scope, live, prepared?.quotaRetry)
+      )
+        throw new Error("session-busy");
     } catch (error) {
       if (request.operation === "schedule-prepare") throw error;
       const permit = preparedPermit();
@@ -1111,6 +1136,7 @@ export class SerialSessionQueue {
         revision: request.expectedRevision,
         expiresAt,
         workerTaskRequestId: this.#workerTaskRequestId(scope, item),
+        quotaRetry: this.#quotaRetries.get(scope.key),
       });
       return {
         accepted: true,
@@ -1123,7 +1149,7 @@ export class SerialSessionQueue {
     const permit = preparedPermit();
     if (!permit) throw new Error("schedule-permit-unavailable");
     permit.sending = true;
-    const quotaRetry = this.#quotaRetries.get(scope.key);
+    const { quotaRetry } = permit;
     const codex = this.codex !== undefined;
     if (codex) this.#codexDispatches.add(permit.item.requestId);
     let dispatched = false;
@@ -1161,7 +1187,10 @@ export class SerialSessionQueue {
           text: item.input,
           ...origin,
         };
-        const decision = this.queuedReports?.()?.check(database, candidate) ?? "return";
+        const decision =
+          this.queuedReports?.()?.check(database, candidate, quotaRetry ? true : undefined) ??
+          "return";
+        if (decision === "hold") throw new Error(REMOTE_ERROR_CODES.reportLeadUsageLimited);
         if (decision === "send") return item.originRequestId;
         if (decision === "return") reportToReturn = candidate;
       }
@@ -1236,6 +1265,7 @@ export class SerialSessionQueue {
           queueEditIsCrossDevice(permit.item.editedByDeviceId, request.deviceId),
         permit.item,
         assertCurrent,
+        quotaRetry ? true : undefined,
       );
       result = response && typeof response === "object" ? (response as State) : {};
     } catch (error) {
@@ -1312,9 +1342,16 @@ export class SerialSessionQueue {
       return { ...refusal(REMOTE_ERROR_CODES.accessChanged), completed: true };
     }
     // Removing an ineligible report or task above did not attempt the model.
-    // All ordinary dispatch outcomes, including a preflight failure, spend this retry.
-    if (quotaRetry && this.#quotaRetries.get(scope.key) === quotaRetry)
-      this.#quotaRetries.delete(scope.key);
+    // A confirmed refusal leaves the personal intent parked until an explicit new send.
+    // A native write or an uncertain result consumes it.
+    if (quotaRetry && this.#quotaRetries.get(scope.key) === quotaRetry) {
+      if (
+        (!dispatched || result.controlOutcome === "not-dispatched") &&
+        result.controlOutcome !== "unknown"
+      )
+        quotaRetry.suspend();
+      else this.#quotaRetries.delete(scope.key);
+    }
     let schedulePaused = false;
     if (
       !dispatched ||

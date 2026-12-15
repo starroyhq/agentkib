@@ -381,6 +381,13 @@ function acp() {
     // Antigravity has the managed composer, whose settings controls follow the session's client.
     client: {} as never,
     current: { ...state.current!, agent: "antigravity" },
+    live: { ...state.live!, executionMode: "acp-managed" },
+    capabilities: {
+      sessionId: "session",
+      executionMode: "acp-managed",
+      status: "idle",
+      features: { send: { available: true } },
+    },
     access: {
       ...state.access!,
       status: "approved",
@@ -414,11 +421,10 @@ describe("ACP disconnected draft", () => {
         disabledSessionProviders: { antigravity: "antigravity-acp-disabled" },
         device: { ...state.access!.device!, approve: true },
       },
-      live: {
-        ...state.live!,
-        executionMode: "acp-managed",
-        reason: "antigravity-acp-disabled",
-        approvals: [request],
+      live: { ...state.live!, reason: "antigravity-acp-disabled", approvals: [request] },
+      capabilities: {
+        ...state.capabilities!,
+        features: { send: { available: false, reason: "antigravity-acp-disabled" } },
       },
     };
     render(<SessionReader />);
@@ -492,6 +498,10 @@ describe("ACP disconnected draft", () => {
       ...state,
       online: false,
       access: { ...state.access!, device: { ...state.access!.device!, send: false } },
+      capabilities: {
+        ...state.capabilities!,
+        features: { send: { available: false, reason: "permission_denied" } },
+      },
     };
     render(<SessionReader />);
     // Antigravity has the managed composer: a local draft stays possible, sending does not.

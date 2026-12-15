@@ -24,7 +24,11 @@ import { initialDesktopNewSessionTarget } from "./new-session/desktop-new-sessio
 import { readRemoteHistory } from "@/features/remote/remote-catalog-store";
 
 const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }));
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => navigate }));
+vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => navigate,
+  useLocation: ({ select }: { select: (location: { state: object }) => unknown }) =>
+    select({ state: {} }),
+}));
 vi.mock("@/core/api", () => ({
   api: {
     sessionEvents: vi.fn(),

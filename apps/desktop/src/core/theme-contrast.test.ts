@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compile } from "tailwindcss";
+import { parseSync, Visitor, type ESTree } from "vite";
 import { describe, expect, it } from "vitest";
 
 type Color = [number, number, number, number];
@@ -286,6 +287,109 @@ type ColorSurface = {
   palettes: { name: string; palette: Palette }[];
 };
 
+function withoutResizeObserverBoxOptions(path: string, source: string) {
+  if (!/\.tsx?$/.test(path) || !source.includes("ResizeObserver") || !source.includes("border-box"))
+    return source;
+  const { program, errors } = parseSync(path, source);
+  if (errors.length) return source;
+
+  const observers = new Map<string, { declaredAt: number; scopeEnd: number }>();
+  const bindings: ESTree.Span[] = [];
+  const identifiers: Pick<ESTree.BindingIdentifier, "name" | "start">[] = [];
+  const calls: ESTree.CallExpression[] = [];
+  const scopes: ESTree.Span[] = [program];
+  const recordBinding = ({ type, start, end }: ESTree.Span & { type: string }) => {
+    // A typed identifier's span also contains its annotation.
+    bindings.push({ start, end: type === "Identifier" ? start + 1 : end });
+  };
+  const bindParameters = ({ params }: ESTree.Function | ESTree.ArrowFunctionExpression) => {
+    for (const param of params) recordBinding(param);
+  };
+
+  new Visitor({
+    BlockStatement: (block) => scopes.push(block),
+    "BlockStatement:exit": () => scopes.pop(),
+    FunctionDeclaration(node) {
+      if (node.id) recordBinding(node.id);
+      bindParameters(node);
+    },
+    FunctionExpression: bindParameters,
+    ArrowFunctionExpression: bindParameters,
+    CatchClause({ param }) {
+      if (param) recordBinding(param);
+    },
+    ImportSpecifier: ({ local }) => recordBinding(local),
+    ImportDefaultSpecifier: ({ local }) => recordBinding(local),
+    ImportNamespaceSpecifier: ({ local }) => recordBinding(local),
+    Identifier: (identifier) => identifiers.push(identifier),
+    VariableDeclaration({ kind, declarations }) {
+      for (const { id, init } of declarations) {
+        recordBinding(id);
+        if (kind !== "const" || id.type !== "Identifier") continue;
+        let value = init;
+        if (
+          init?.type === "ConditionalExpression" &&
+          ((init.alternate.type === "Literal" && init.alternate.value === null) ||
+            (init.alternate.type === "Identifier" && init.alternate.name === "undefined"))
+        )
+          value = init.consequent;
+        if (
+          value?.type === "NewExpression" &&
+          value.callee.type === "Identifier" &&
+          value.callee.name === "ResizeObserver"
+        )
+          observers.set(id.name, { declaredAt: id.start, scopeEnd: scopes.at(-1)!.end });
+      }
+    },
+    CallExpression: (call) => calls.push(call),
+  }).visit(program);
+
+  const boundNames = identifiers
+    .filter(({ start }) =>
+      bindings.some((binding) => binding.start <= start && start < binding.end),
+    )
+    .map(({ name }) => name);
+  if (boundNames.includes("ResizeObserver")) return source;
+
+  // Leave ambiguous bindings in the original scan, including shadowed observer names.
+  const ignored: ESTree.Span[] = [];
+  for (const { callee, arguments: args } of calls) {
+    if (
+      callee.type !== "MemberExpression" ||
+      callee.computed ||
+      callee.property.type !== "Identifier" ||
+      callee.property.name !== "observe" ||
+      callee.object.type !== "Identifier" ||
+      args[1]?.type !== "ObjectExpression"
+    )
+      continue;
+    const receiver = callee.object.name;
+    const observer = observers.get(receiver);
+    if (
+      !observer ||
+      callee.start <= observer.declaredAt ||
+      callee.end > observer.scopeEnd ||
+      boundNames.filter((name) => name === receiver).length !== 1
+    )
+      continue;
+    for (const option of args[1].properties) {
+      if (
+        option.type === "Property" &&
+        !option.computed &&
+        ((option.key.type === "Identifier" && option.key.name === "box") ||
+          (option.key.type === "Literal" && option.key.value === "box")) &&
+        option.value.type === "Literal" &&
+        option.value.value === "border-box"
+      )
+        ignored.push(option.value);
+    }
+  }
+  for (const { start, end } of ignored.sort((a, b) => b.start - a.start)) {
+    source = source.slice(0, start) + source.slice(end);
+  }
+  return source;
+}
+
 async function missingSharedColors(
   sources: { path: string; source: string }[],
   surfaces: ColorSurface[],
@@ -299,8 +403,7 @@ async function missingSharedColors(
 
   for (const { path, source } of sources) {
     for (const [, token] of source.matchAll(/(--[\w-]+)["']?\s*:/g)) localTokens.add(token);
-    // Skip the ResizeObserver option here while still checking a real border-box class.
-    const utilitySource = source.replace(/([{,]\s*box\s*:\s*)(["'`])border-box\2/g, "$1");
+    const utilitySource = withoutResizeObserverBoxOptions(path, source);
     for (const [, utility, name] of utilitySource.matchAll(namedColorUtilities)) {
       // These literals are a live event type and the empty-state copy, respectively.
       if (
@@ -419,17 +522,36 @@ it("requires a separate Tailwind color mapping on each surface", async () => {
   ]);
 });
 
-it("ignores ResizeObserver box options without exempting a border color utility", async () => {
+const resizeObservation = `
+  const resize = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncLayout) : null;
+  resize?.observe(content, { box: "border-box" });
+`;
+
+it.each([
+  resizeObservation,
+  'const resize: ResizeObserver = new ResizeObserver(syncLayout); resize.observe(content, { box: "border-box" });',
+])("ignores the box option of a ResizeObserver in %s", async (source) => {
   const desktop = { name: "desktop", theme: {}, palettes: [] };
-  const observer = 'resize.observe(content, { box: "border-box" });';
-  const source = { path: "reader.tsx", source: observer };
-  expect(await missingSharedColors([source], [desktop])).toEqual([]);
+  expect(await missingSharedColors([{ path: "reader.tsx", source }], [desktop])).toEqual([]);
+});
+
+it.each([
+  '<div className="border-box" />',
+  'const styles = { box: "border-box" }; <div className={styles.box} />;',
+  'const observer = makeClassObserver(); observer.observe(content, { box: "border-box" });',
+  'function render(resize: ClassObserver) { resize.observe(content, { box: "border-box" }); }',
+  'const target = active ? new ResizeObserver(fn) : makeObserver(); target.observe(content, { box: "border-box" });',
+])("reports a real border color candidate beside observer options: %s", async (style) => {
+  const surfaces = ["desktop", "web"].map((name) => ({ name, theme: {}, palettes: [] }));
   expect(
     await missingSharedColors(
-      [{ ...source, source: observer + '\n<div className="border-box" />' }],
-      [desktop],
+      [{ path: "reader.tsx", source: resizeObservation + style }],
+      surfaces,
     ),
-  ).toEqual(["desktop @theme is missing --color-box used in reader.tsx"]);
+  ).toEqual([
+    "desktop @theme is missing --color-box used in reader.tsx",
+    "web @theme is missing --color-box used in reader.tsx",
+  ]);
 });
 
 it("checks parentheses shorthand and direct references to Tailwind color variables", async () => {

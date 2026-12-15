@@ -148,6 +148,7 @@ export function ProjectAgentNarrowedPanel({
   mayApprove,
   mayRelease,
   todoSourceId,
+  teamSection,
   failureNotice,
   onRun,
   onOpenWorkerDrawer,
@@ -170,6 +171,7 @@ export function ProjectAgentNarrowedPanel({
   mayApprove: boolean;
   mayRelease: boolean;
   todoSourceId?: string;
+  teamSection?: ReactNode;
   failureNotice: ReactNode;
   onRun(params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean>;
   onOpenWorkerDrawer?: () => void;
@@ -325,6 +327,8 @@ export function ProjectAgentNarrowedPanel({
           <ProjectAgentNoticeRow notice={agent.notice} copy={text} clock={noticeClock} />
         )}
       </OperationGroup>
+
+      {teamSection}
 
       <OperationGroup title={text.decides}>
         {(

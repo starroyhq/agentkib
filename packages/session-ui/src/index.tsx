@@ -184,6 +184,37 @@ export {
   type ProjectAgentPanelClient,
 } from "./conversation/sessions/project-agent-panel";
 export {
+  projectAgentTeamCopy,
+  type ProjectAgentTeamCopy,
+} from "./conversation/sessions/project-agent-team-copy";
+export {
+  DEFAULT_PREVIEW_RULE_ID,
+  QUICK_TIER_ANCHORS,
+  defaultPreviewRuleId,
+  pickTemplateTier,
+  projectTeamPreview,
+  resolveTeamRoleDescription,
+  resolveTeamRoleLabel,
+  resolveTeamRuleLabel,
+  resolveTeamTemplateLabel,
+  type TeamClosingPosition,
+  type TeamDiagramStage,
+  type TeamLeadPreviewSummary,
+  type TeamPreviewInput,
+  type TeamPreviewNode,
+  type TeamPreviewPresence,
+  type TeamPreviewProjection,
+  type TeamRoleSummary,
+} from "./conversation/sessions/project-agent-team-preview-model";
+export {
+  ProjectAgentTeamDiagram,
+  TeamClosingPositionsCallout,
+} from "./conversation/sessions/project-agent-team-diagram";
+export {
+  ProjectAgentTeamPreviewDialog,
+  ProjectAgentTeamSummarySection,
+} from "./conversation/sessions/project-agent-team-preview";
+export {
   WorkerRoleEditor,
   type WorkerRoleEditorComponents,
 } from "./conversation/sessions/worker-role-editor";

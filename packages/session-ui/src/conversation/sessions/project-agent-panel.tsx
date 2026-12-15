@@ -3,6 +3,7 @@ import {
   type Access,
   type ProjectAgentLeadEligibility,
   type ProjectAgentState as ProjectAgent,
+  type ProjectAgentTeamSettings,
   type WebClient,
   type WorkerRoleInput,
 } from "@agentkib/web-client";
@@ -26,6 +27,7 @@ import { useDelayedBusy } from "../../delayed-busy";
 import {
   projectAgentCopy,
   projectAgentLocale,
+  workerModelSummary,
   type ProjectAgentCopy,
 } from "../../project-agent-copy";
 import {
@@ -51,6 +53,11 @@ import {
 } from "./operation-layout";
 import { ProjectAgentNoticeRow, type ProjectAgentNoticeClock } from "./project-agent-notice";
 import { ProjectAgentReviewLoops, projectReviewLoops } from "./project-agent-review-loops";
+import { projectAgentTeamCopy } from "./project-agent-team-copy";
+import {
+  ProjectAgentTeamPreviewDialog,
+  ProjectAgentTeamSummarySection,
+} from "./project-agent-team-preview";
 import {
   ProjectAgentWorkerRow,
   SolidActionMenu,
@@ -67,6 +74,8 @@ export type ProjectAgentPanelClient = {
     command: ProjectAgentCommand,
     tickets: WorkspaceResumeTickets,
   ): Promise<unknown>;
+  /** Read-only team template settings loader (D1 preview; invoked only when host supplies agent.team). */
+  readTeam?(sessionId: string, signal: AbortSignal): Promise<ProjectAgentTeamSettings>;
 };
 
 function projectAgentOf(value: unknown): ProjectAgent | null | undefined {
@@ -333,8 +342,102 @@ export function ProjectAgentPanel({
   // The worker, by session, whose letting go waits for a confirmation.
   const [removing, setRemoving] = useState<string | null>(null);
   const [failure, setFailure] = useState<ProjectAgentFailure | null>(null);
+  const [teamState, setTeamState] = useState<{
+    sessionId: string;
+    settings?: ProjectAgentTeamSettings;
+    open: boolean;
+    loading: boolean;
+    error?: string;
+  }>({ sessionId: selected, open: false, loading: false });
+  const teamAbortRef = useRef<AbortController | null>(null);
+  const teamSelectedRef = useRef(selected);
   const resumeBusy = !!agent?.paused && (agent.recovering === true || busyOperation === "resume");
   const showResumeSpinner = useDelayedBusy(resumeBusy);
+
+  useEffect(() => {
+    teamSelectedRef.current = selected;
+    teamAbortRef.current?.abort();
+    teamAbortRef.current = null;
+    return () => {
+      teamAbortRef.current?.abort();
+      teamAbortRef.current = null;
+    };
+  }, [selected]);
+
+  const scopedTeamState =
+    teamState.sessionId === selected
+      ? teamState
+      : { sessionId: selected, open: false, loading: false };
+  const teamSettings =
+    scopedTeamState.settings &&
+    agent?.team &&
+    (scopedTeamState.open ||
+      (scopedTeamState.settings.team.revision === agent.team.revision &&
+        scopedTeamState.settings.team.teamRevision === agent.team.teamRevision))
+      ? scopedTeamState.settings
+      : undefined;
+  const teamPreviewOpen = scopedTeamState.open && teamSettings !== undefined;
+  const teamLoading = scopedTeamState.loading;
+  const teamError = scopedTeamState.error;
+
+  const openTeamPreview = useCallback(() => {
+    const readTeam = client.readTeam;
+    if (!readTeam || !agent?.sessionId || !agent.team) return;
+    if (
+      teamSettings &&
+      teamSettings.team.revision === agent.team.revision &&
+      teamSettings.team.teamRevision === agent.team.teamRevision
+    ) {
+      setTeamState({
+        sessionId: selected,
+        settings: teamSettings,
+        open: true,
+        loading: false,
+      });
+      return;
+    }
+    teamAbortRef.current?.abort();
+    const controller = new AbortController();
+    teamAbortRef.current = controller;
+    setTeamState((previous) => ({
+      sessionId: selected,
+      settings: previous.sessionId === selected ? previous.settings : undefined,
+      open: false,
+      loading: true,
+      error: undefined,
+    }));
+    void readTeam(agent.sessionId, controller.signal).then(
+      (loaded) => {
+        if (controller.signal.aborted || teamSelectedRef.current !== selected) return;
+        setTeamState({
+          sessionId: selected,
+          settings: loaded,
+          open: true,
+          loading: false,
+        });
+      },
+      () => {
+        if (controller.signal.aborted || teamSelectedRef.current !== selected) return;
+        setTeamState((previous) => ({
+          sessionId: selected,
+          settings: previous.sessionId === selected ? previous.settings : undefined,
+          open: false,
+          loading: false,
+          error: projectAgentTeamCopy(locale).failed,
+        }));
+      },
+    );
+  }, [agent, client.readTeam, locale, selected, teamSettings]);
+
+  const workerModels = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const worker of agent?.workers ?? []) {
+      if (!worker.settings) continue;
+      const summary = workerModelSummary(locale, worker.settings);
+      if (summary) map.set(worker.sessionId, summary);
+    }
+    return map;
+  }, [agent?.workers, locale]);
 
   const agentBySessionId = useMemo(() => {
     const map = new Map<string, string>();
@@ -715,33 +818,64 @@ export function ProjectAgentPanel({
   const recovering = agent.paused && agent.recovering === true;
   const mayToggle = agent.paused ? mayTakeOver : desktop || (full && !!device?.send);
   const mayStop = desktop || (full && !!device?.send);
+  const teamSection =
+    agent.team && client.readTeam ? (
+      <ProjectAgentTeamSummarySection
+        overview={agent.team}
+        templates={teamSettings?.templates}
+        locale={locale}
+        loading={teamLoading}
+        error={teamError}
+        onOpenPreview={openTeamPreview}
+        onRetry={openTeamPreview}
+      />
+    ) : null;
+  const teamPreviewDialog =
+    teamPreviewOpen && teamSettings ? (
+      <ProjectAgentTeamPreviewDialog
+        key={`${agent.sessionId}:${teamSettings.team.revision}:${teamSettings.team.teamRevision}`}
+        settings={teamSettings}
+        locale={locale}
+        leadDisplay={todoSource?.title}
+        workerModels={workerModels}
+        onClose={() =>
+          setTeamState((previous) =>
+            previous.sessionId === selected ? { ...previous, open: false } : previous,
+          )
+        }
+      />
+    ) : null;
   if (compactDrawerMode) {
     return (
-      <ProjectAgentNarrowedPanel
-        locale={locale}
-        text={text}
-        agent={agent}
-        noticeClock={noticeClock}
-        leadEligibility={leadEligibility}
-        leadStatusBadges={
-          <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
-        }
-        choose={choose}
-        formatCatalogTime={formatCatalogTime}
-        busy={busy}
-        resumeBusy={resumeBusy}
-        showResumeSpinner={showResumeSpinner}
-        providerDisabled={providerDisabled}
-        mayToggle={mayToggle}
-        mayTakeOver={mayTakeOver}
-        mayApprove={mayApprove}
-        mayRelease={mayRelease}
-        todoSourceId={todoSource?.id}
-        failureNotice={renderFailure(failure)}
-        onRun={run}
-        onOpenWorkerDrawer={onOpenWorkerDrawer}
-        onOpenTodos={onOpenTodos ?? onBeforeOpenTodos}
-      />
+      <>
+        <ProjectAgentNarrowedPanel
+          locale={locale}
+          text={text}
+          agent={agent}
+          noticeClock={noticeClock}
+          leadEligibility={leadEligibility}
+          leadStatusBadges={
+            <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
+          }
+          choose={choose}
+          formatCatalogTime={formatCatalogTime}
+          busy={busy}
+          resumeBusy={resumeBusy}
+          showResumeSpinner={showResumeSpinner}
+          providerDisabled={providerDisabled}
+          mayToggle={mayToggle}
+          mayTakeOver={mayTakeOver}
+          mayApprove={mayApprove}
+          mayRelease={mayRelease}
+          todoSourceId={todoSource?.id}
+          teamSection={teamSection}
+          failureNotice={renderFailure(failure)}
+          onRun={run}
+          onOpenWorkerDrawer={onOpenWorkerDrawer}
+          onOpenTodos={onOpenTodos ?? onBeforeOpenTodos}
+        />
+        {teamPreviewDialog}
+      </>
     );
   }
   const roleChanges = agent.roleChanges ? [...agent.roleChanges].reverse() : [];
@@ -818,285 +952,296 @@ export function ProjectAgentPanel({
   };
 
   return (
-    <section aria-label={text.title} data-project-agent-panel="" className="grid gap-3">
-      <div className="flex min-h-8 items-center justify-between gap-2 px-0.5">
-        <div className="flex min-w-0 items-center gap-2">
-          <Network aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-          <h3 className="truncate text-[13px] leading-5 font-semibold text-foreground">
-            {text.title}
-          </h3>
-          <span
-            data-project-agent-count=""
-            className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] font-medium tabular-nums text-muted-foreground"
-          >
-            {agent.workers.length}
-          </span>
+    <>
+      <section aria-label={text.title} data-project-agent-panel="" className="grid gap-3">
+        <div className="flex min-h-8 items-center justify-between gap-2 px-0.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <Network aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+            <h3 className="truncate text-[13px] leading-5 font-semibold text-foreground">
+              {text.title}
+            </h3>
+            <span
+              data-project-agent-count=""
+              className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-muted px-1.5 text-[11px] font-medium tabular-nums text-muted-foreground"
+            >
+              {agent.workers.length}
+            </span>
+          </div>
+          {leadMenuItems.length > 0 && (
+            <SolidActionMenu
+              label={text.leadMoreActions}
+              items={leadMenuItems}
+              triggerClassName={touchTarget}
+            />
+          )}
         </div>
-        {leadMenuItems.length > 0 && (
-          <SolidActionMenu
-            label={text.leadMoreActions}
-            items={leadMenuItems}
-            triggerClassName={touchTarget}
-          />
-        )}
-      </div>
 
-      <div
-        data-operation-card=""
-        data-project-agent-summary=""
-        data-paused={agent.paused ? "true" : undefined}
-        className={mergeClassNames(
-          "overflow-hidden rounded-xl border bg-card [&>*:last-child]:border-b-0",
-          agent.paused
-            ? "border-amber-500/45 border-l-[3px] border-l-amber-500"
-            : "border-border/75",
-        )}
-      >
-        <OperationRow
-          className={mergeClassNames(
-            "min-h-14 justify-between gap-3 py-3 hover:bg-transparent",
-            agent.paused ? "bg-amber-500/[0.08] dark:bg-amber-500/[0.12]" : undefined,
-          )}
-        >
-          <OperationCopy
-            title={
-              <span className="text-[13px] font-semibold text-foreground">
-                {agent.paused
-                  ? text.pausedSummary(agent.workers.length)
-                  : text.summaryWithRunning(agent.workers.length, runningCount)}
-              </span>
-            }
-          >
-            <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
-            {agent.paused && !recovering ? (
-              <p className="text-amber-800 dark:text-amber-300">
-                {text.paused[agent.reason ?? "user-paused"] ?? text.paused["user-paused"]}
-              </p>
-            ) : summarySubtitleParts.length > 0 ? (
-              <p className="truncate" title={summarySubtitleParts.join(" · ")}>
-                {summarySubtitleParts.join(" · ")}
-              </p>
-            ) : null}
-            {!agent.paused && !recovering && !agent.workers.length && <p>{text.none}</p>}
-          </OperationCopy>
-          {mayToggle && (
-            <Button
-              type="button"
-              variant={agent.paused ? "default" : "outline"}
-              size="sm"
-              className={mergeClassNames(
-                agent.paused
-                  ? "shrink-0 border-transparent bg-amber-500 text-slate-950 hover:bg-amber-400"
-                  : "shrink-0",
-                touchTarget,
-              )}
-              disabled={busy || recovering || providerDisabled}
-              aria-busy={resumeBusy}
-              onClick={() => void run({ operation: agent.paused ? "resume" : "pause" })}
-            >
-              <span className="inline-grid place-items-center">
-                <span
-                  className={`col-start-1 row-start-1 inline-flex items-center gap-1.5${showResumeSpinner ? " opacity-0" : ""}`}
-                >
-                  {agent.paused ? (
-                    <Play aria-hidden="true" className="size-3 fill-current" />
-                  ) : (
-                    <Pause aria-hidden="true" className="size-3" />
-                  )}
-                  <span>{agent.paused ? text.resume : text.pause}</span>
-                </span>
-                {showResumeSpinner && (
-                  <span
-                    data-resume-spinner=""
-                    className="col-start-1 row-start-1 grid place-items-center"
-                    aria-hidden="true"
-                  >
-                    <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
-                  </span>
-                )}
-              </span>
-            </Button>
-          )}
-        </OperationRow>
-
-        {releasing && (
-          <div
-            data-operation-row=""
-            data-lead-release-confirm=""
-            className="grid gap-2.5 border-b border-destructive/30 bg-destructive/10 px-4 py-3 dark:bg-destructive/15"
-          >
-            <p className="text-xs leading-5 text-foreground">{text.releaseConfirm}</p>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className={touchTarget}
-                disabled={busy}
-                onClick={() => setReleasing(false)}
-              >
-                {text.cancel}
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                size="sm"
-                className={touchTarget}
-                disabled={busy}
-                onClick={() =>
-                  void run({ operation: "release" }).then((done) => done && setReleasing(false))
-                }
-              >
-                {text.release}
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {failure && (
-          <OperationRow className="min-h-0 py-2.5 hover:bg-transparent">
-            {renderFailure(failure)}
-          </OperationRow>
-        )}
-
-        {agent.notice && (
-          <ProjectAgentNoticeRow notice={agent.notice} copy={text} clock={noticeClock} />
-        )}
-
-        {leadTodos.length > 0 && (
-          <div data-operation-row="" className="border-b border-border/60">
-            <button
-              type="button"
-              data-project-agent-todos-jump=""
-              aria-expanded={inlineTodosOpen || undefined}
-              className={mergeClassNames(
-                "flex min-h-10 w-full cursor-pointer items-center justify-between gap-2 px-4 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-muted/35 focus-visible:bg-muted/50 focus-visible:outline-none",
-                touchTarget,
-              )}
-              onClick={openLeadTodos}
-            >
-              <span className="flex min-w-0 items-center gap-2">
-                <ListTodo aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                <span>{todoLabel}</span>
-                <span className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-amber-500/15 px-1.5 text-[11px] font-semibold tabular-nums text-amber-800 dark:text-amber-300">
-                  {leadTodos.length}
-                </span>
-              </span>
-              <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-            </button>
-            {inlineTodosOpen && todoSource && (
-              <div className="border-t border-border/60 px-4 py-3">
-                <section aria-label={todoLabel}>
-                  <UserTodoList
-                    locale={locale}
-                    sourceSessionId={agent.sessionId}
-                    sessions={[todoSource]}
-                    onNavigate={(id) => void choose(id)}
-                    compact
-                  />
-                </section>
-              </div>
-            )}
-          </div>
-        )}
-
-        <ProjectAgentReviewLoops loops={loops} copy={text} choose={choose} />
-      </div>
-
-      {agent.workers.length > 0 && (
-        <OperationGroup title={text.workersSectionTitle}>
-          {agent.workers.map((worker) => {
-            const reviewBadge = workerBadges.get(worker.sessionId);
-            const stopAction =
-              worker.eligibility?.actions && "stop" in worker.eligibility.actions
-                ? worker.eligibility.actions.stop
-                : undefined;
-            const showStop =
-              mayStop &&
-              (worker.stopEnabled === true ||
-                (worker.stopEnabled === undefined && stopAction !== undefined));
-            const stopDisabled =
-              busy || providerDisabled || (stopAction !== undefined && stopAction !== true);
-            const resolvedAgent =
-              workerAgent?.(worker.sessionId) ?? agentBySessionId.get(worker.sessionId);
-            return (
-              <ProjectAgentWorkerRow
-                key={worker.sessionId}
-                worker={worker}
-                agent={resolvedAgent}
-                locale={locale}
-                copy={text}
-                formatCatalogTime={formatCatalogTime}
-                reviewBadge={reviewBadge}
-                showStop={showStop}
-                stopDisabled={stopDisabled}
-                canEditRole={supportsRoleEditing && mayTakeOver}
-                roleDisabled={busy || providerDisabled}
-                canRemove={mayRelease}
-                removing={removing === worker.sessionId}
-                expanded={expandedWorkers.has(worker.sessionId)}
-                busy={busy}
-                touchTarget={touchTarget}
-                onOpen={(sessionId) => void choose(sessionId)}
-                onStop={() => void run({ operation: "stop-worker", worker: worker.sessionId })}
-                onEditRole={() => {
-                  setFailure(null);
-                  setRemoving(null);
-                  setEditingRoleWorkerId(worker.sessionId);
-                }}
-                onRequestRemove={() => setRemoving(worker.sessionId)}
-                onConfirmRemove={() =>
-                  void run({ operation: "remove-worker", worker: worker.sessionId }).then(
-                    (done) => done && setRemoving(null),
-                  )
-                }
-                onCancelRemove={() => setRemoving(null)}
-                onToggleDetails={() => toggleWorkerDetails(worker.sessionId)}
-              />
-            );
-          })}
-        </OperationGroup>
-      )}
-
-      {roleChanges.length > 0 && (
         <div
-          data-role-changes=""
           data-operation-card=""
-          className="overflow-hidden rounded-xl border border-border/75 bg-card"
+          data-project-agent-summary=""
+          data-paused={agent.paused ? "true" : undefined}
+          className={mergeClassNames(
+            "overflow-hidden rounded-xl border bg-card [&>*:last-child]:border-b-0",
+            agent.paused
+              ? "border-amber-500/45 border-l-[3px] border-l-amber-500"
+              : "border-border/75",
+          )}
         >
-          <OperationDisclosure title={text.roleChangesHeading(roleChanges.length)}>
-            <ul className="space-y-1.5 text-xs leading-5 text-muted-foreground">
-              {roleChanges.map((change, index) => {
-                const actor =
-                  change.updatedBy === "project-agent"
-                    ? text.roleActorProjectAgent
-                    : text.roleActorUser;
-                const workerName = resolveWorkerRoleChangeName(
-                  workerDisplayNames,
-                  agent.workers,
-                  change.workerSessionId,
-                  genericWorkerLabel,
-                );
-                const summary =
-                  change.roleLabel !== null
-                    ? text.roleChangedSet(actor, workerName, change.roleLabel)
-                    : text.roleChangedCleared(actor, workerName);
-                return (
-                  <li
-                    key={`${change.workerSessionId}:${change.updatedAt}:${index}`}
-                    className="flex items-baseline justify-between gap-2"
+          <OperationRow
+            className={mergeClassNames(
+              "min-h-14 justify-between gap-3 py-3 hover:bg-transparent",
+              agent.paused ? "bg-amber-500/[0.08] dark:bg-amber-500/[0.12]" : undefined,
+            )}
+          >
+            <OperationCopy
+              title={
+                <span className="text-[13px] font-semibold text-foreground">
+                  {agent.paused
+                    ? text.pausedSummary(agent.workers.length)
+                    : text.summaryWithRunning(agent.workers.length, runningCount)}
+                </span>
+              }
+            >
+              <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
+              {agent.paused && !recovering ? (
+                <p className="text-amber-800 dark:text-amber-300">
+                  {text.paused[agent.reason ?? "user-paused"] ?? text.paused["user-paused"]}
+                </p>
+              ) : summarySubtitleParts.length > 0 ? (
+                <p className="truncate" title={summarySubtitleParts.join(" · ")}>
+                  {summarySubtitleParts.join(" · ")}
+                </p>
+              ) : null}
+              {!agent.paused && !recovering && !agent.workers.length && <p>{text.none}</p>}
+            </OperationCopy>
+            {mayToggle && (
+              <Button
+                type="button"
+                variant={agent.paused ? "default" : "outline"}
+                size="sm"
+                className={mergeClassNames(
+                  agent.paused
+                    ? "shrink-0 border-transparent bg-amber-500 text-slate-950 hover:bg-amber-400"
+                    : "shrink-0",
+                  touchTarget,
+                )}
+                disabled={busy || recovering || providerDisabled}
+                aria-busy={resumeBusy}
+                onClick={() => void run({ operation: agent.paused ? "resume" : "pause" })}
+              >
+                <span className="inline-grid place-items-center">
+                  <span
+                    className={`col-start-1 row-start-1 inline-flex items-center gap-1.5${showResumeSpinner ? " opacity-0" : ""}`}
                   >
-                    <span className="min-w-0 break-words text-foreground">{summary}</span>
-                    <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">
-                      {formatCatalogTime(change.updatedAt)}
+                    {agent.paused ? (
+                      <Play aria-hidden="true" className="size-3 fill-current" />
+                    ) : (
+                      <Pause aria-hidden="true" className="size-3" />
+                    )}
+                    <span>{agent.paused ? text.resume : text.pause}</span>
+                  </span>
+                  {showResumeSpinner && (
+                    <span
+                      data-resume-spinner=""
+                      className="col-start-1 row-start-1 grid place-items-center"
+                      aria-hidden="true"
+                    >
+                      <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />
                     </span>
-                  </li>
-                );
-              })}
-            </ul>
-          </OperationDisclosure>
+                  )}
+                </span>
+              </Button>
+            )}
+          </OperationRow>
+
+          {releasing && (
+            <div
+              data-operation-row=""
+              data-lead-release-confirm=""
+              className="grid gap-2.5 border-b border-destructive/30 bg-destructive/10 px-4 py-3 dark:bg-destructive/15"
+            >
+              <p className="text-xs leading-5 text-foreground">{text.releaseConfirm}</p>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className={touchTarget}
+                  disabled={busy}
+                  onClick={() => setReleasing(false)}
+                >
+                  {text.cancel}
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  className={touchTarget}
+                  disabled={busy}
+                  onClick={() =>
+                    void run({ operation: "release" }).then((done) => done && setReleasing(false))
+                  }
+                >
+                  {text.release}
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {failure && (
+            <OperationRow className="min-h-0 py-2.5 hover:bg-transparent">
+              {renderFailure(failure)}
+            </OperationRow>
+          )}
+
+          {agent.notice && (
+            <ProjectAgentNoticeRow notice={agent.notice} copy={text} clock={noticeClock} />
+          )}
+
+          {leadTodos.length > 0 && (
+            <div data-operation-row="" className="border-b border-border/60">
+              <button
+                type="button"
+                data-project-agent-todos-jump=""
+                aria-expanded={inlineTodosOpen || undefined}
+                className={mergeClassNames(
+                  "flex min-h-10 w-full cursor-pointer items-center justify-between gap-2 px-4 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-muted/35 focus-visible:bg-muted/50 focus-visible:outline-none",
+                  touchTarget,
+                )}
+                onClick={openLeadTodos}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <ListTodo
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                  />
+                  <span>{todoLabel}</span>
+                  <span className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-amber-500/15 px-1.5 text-[11px] font-semibold tabular-nums text-amber-800 dark:text-amber-300">
+                    {leadTodos.length}
+                  </span>
+                </span>
+                <ChevronRight
+                  aria-hidden="true"
+                  className="size-4 shrink-0 text-muted-foreground"
+                />
+              </button>
+              {inlineTodosOpen && todoSource && (
+                <div className="border-t border-border/60 px-4 py-3">
+                  <section aria-label={todoLabel}>
+                    <UserTodoList
+                      locale={locale}
+                      sourceSessionId={agent.sessionId}
+                      sessions={[todoSource]}
+                      onNavigate={(id) => void choose(id)}
+                      compact
+                    />
+                  </section>
+                </div>
+              )}
+            </div>
+          )}
+
+          <ProjectAgentReviewLoops loops={loops} copy={text} choose={choose} />
         </div>
-      )}
-    </section>
+
+        {teamSection}
+
+        {agent.workers.length > 0 && (
+          <OperationGroup title={text.workersSectionTitle}>
+            {agent.workers.map((worker) => {
+              const reviewBadge = workerBadges.get(worker.sessionId);
+              const stopAction =
+                worker.eligibility?.actions && "stop" in worker.eligibility.actions
+                  ? worker.eligibility.actions.stop
+                  : undefined;
+              const showStop =
+                mayStop &&
+                (worker.stopEnabled === true ||
+                  (worker.stopEnabled === undefined && stopAction !== undefined));
+              const stopDisabled =
+                busy || providerDisabled || (stopAction !== undefined && stopAction !== true);
+              const resolvedAgent =
+                workerAgent?.(worker.sessionId) ?? agentBySessionId.get(worker.sessionId);
+              return (
+                <ProjectAgentWorkerRow
+                  key={worker.sessionId}
+                  worker={worker}
+                  agent={resolvedAgent}
+                  locale={locale}
+                  copy={text}
+                  formatCatalogTime={formatCatalogTime}
+                  reviewBadge={reviewBadge}
+                  showStop={showStop}
+                  stopDisabled={stopDisabled}
+                  canEditRole={supportsRoleEditing && mayTakeOver}
+                  roleDisabled={busy || providerDisabled}
+                  canRemove={mayRelease}
+                  removing={removing === worker.sessionId}
+                  expanded={expandedWorkers.has(worker.sessionId)}
+                  busy={busy}
+                  touchTarget={touchTarget}
+                  onOpen={(sessionId) => void choose(sessionId)}
+                  onStop={() => void run({ operation: "stop-worker", worker: worker.sessionId })}
+                  onEditRole={() => {
+                    setFailure(null);
+                    setRemoving(null);
+                    setEditingRoleWorkerId(worker.sessionId);
+                  }}
+                  onRequestRemove={() => setRemoving(worker.sessionId)}
+                  onConfirmRemove={() =>
+                    void run({ operation: "remove-worker", worker: worker.sessionId }).then(
+                      (done) => done && setRemoving(null),
+                    )
+                  }
+                  onCancelRemove={() => setRemoving(null)}
+                  onToggleDetails={() => toggleWorkerDetails(worker.sessionId)}
+                />
+              );
+            })}
+          </OperationGroup>
+        )}
+
+        {roleChanges.length > 0 && (
+          <div
+            data-role-changes=""
+            data-operation-card=""
+            className="overflow-hidden rounded-xl border border-border/75 bg-card"
+          >
+            <OperationDisclosure title={text.roleChangesHeading(roleChanges.length)}>
+              <ul className="space-y-1.5 text-xs leading-5 text-muted-foreground">
+                {roleChanges.map((change, index) => {
+                  const actor =
+                    change.updatedBy === "project-agent"
+                      ? text.roleActorProjectAgent
+                      : text.roleActorUser;
+                  const workerName = resolveWorkerRoleChangeName(
+                    workerDisplayNames,
+                    agent.workers,
+                    change.workerSessionId,
+                    genericWorkerLabel,
+                  );
+                  const summary =
+                    change.roleLabel !== null
+                      ? text.roleChangedSet(actor, workerName, change.roleLabel)
+                      : text.roleChangedCleared(actor, workerName);
+                  return (
+                    <li
+                      key={`${change.workerSessionId}:${change.updatedAt}:${index}`}
+                      className="flex items-baseline justify-between gap-2"
+                    >
+                      <span className="min-w-0 break-words text-foreground">{summary}</span>
+                      <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">
+                        {formatCatalogTime(change.updatedAt)}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </OperationDisclosure>
+          </div>
+        )}
+      </section>
+      {teamPreviewDialog}
+    </>
   );
 }

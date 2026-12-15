@@ -1,0 +1,125 @@
+/* P9 D1 Team Template 7-tier dynamic preview — U273 100% solid surfaces, U16 dimmed chips, HC borders */
+
+.team-preview-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.team-preview-segment {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.team-preview-stepper-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.team-preview-diagram {
+  display: grid;
+  gap: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background-color: var(--muted);
+  padding: 12px;
+}
+
+.team-preview-lead-card {
+  display: grid;
+  gap: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background-color: var(--card);
+  padding: 10px 12px;
+}
+
+.team-preview-parallel-group {
+  display: grid;
+  gap: 8px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background-color: var(--background);
+  padding: 8px;
+}
+
+.team-preview-seat-card {
+  display: grid;
+  gap: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background-color: var(--card);
+  padding: 10px 12px;
+  transition: border-color 140ms ease-out;
+}
+
+.team-preview-seat-card[data-seat-change="added"] {
+  border-color: var(--ring);
+}
+
+.team-preview-seat-card[data-seat-status="quota"] {
+  border-color: #d97706;
+}
+
+.team-preview-suggestion-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background-color: var(--muted);
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--foreground);
+}
+
+/* U16: unavailable suggestion dimmed in place with zero strikethrough and zero explanation prose */
+.team-preview-suggestion-chip[data-suggestion-unavailable="true"] {
+  opacity: 0.42;
+}
+
+.team-preview-closing-callout {
+  display: grid;
+  gap: 8px;
+  border-radius: 10px;
+  border: 1px solid #d97706;
+  background-color: #fffbeb;
+  padding: 10px 12px;
+  color: #92400e;
+}
+
+.dark .team-preview-closing-callout {
+  border-color: #f59e0b;
+  background-color: #271b08;
+  color: #fde68a;
+}
+
+.team-preview-closing-callout[data-has-occupied="false"] {
+  border-color: var(--border);
+  background-color: var(--card);
+  color: var(--muted-foreground);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .team-preview-seat-card {
+    transition: none;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .team-preview-diagram,
+  .team-preview-lead-card,
+  .team-preview-parallel-group,
+  .team-preview-seat-card,
+  .team-preview-suggestion-chip,
+  .team-preview-closing-callout {
+    border-width: 1.5px;
+  }
+}

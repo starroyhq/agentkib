@@ -2,6 +2,7 @@ import {
   antigravityPermissionRequiresFullAccess,
   REMOTE_ERROR_CODES,
 } from "@agentkib/runtime-protocol";
+import { antigravityControlFailure } from "./dispatch-refusal";
 import { antigravityChoices, antigravityOptionChoices } from "./antigravity-config-options";
 import {
   AntigravityLocalStore,
@@ -1174,6 +1175,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     restrictNativePolicy: boolean,
   ) {
     const runtimeBootId = this.host.runtimeBootId;
+    const started = performance.now();
     let prepared;
     try {
       prepared = await this.#prepareControl(request);
@@ -1183,12 +1185,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         completed: false,
         sessionId: request.sessionId,
         controlOutcome: "not-dispatched",
-        reason:
-          error instanceof AcpUndispatchedError
-            ? error.reason
-            : error instanceof Error
-              ? error.message
-              : "control-preflight-rejected",
+        ...antigravityControlFailure(error, request.operation, true, started),
         requestId: request.requestId,
         runtimeBootId,
       };
@@ -1434,7 +1431,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         completed: false,
         sessionId: request.sessionId,
         controlOutcome: outcomeUnknown ? "unknown" : "not-dispatched",
-        reason: error instanceof Error ? error.message : "control-preflight-rejected",
+        ...antigravityControlFailure(error, request.operation, !outcomeUnknown, started),
         requestId: request.requestId,
         runtimeBootId,
       };

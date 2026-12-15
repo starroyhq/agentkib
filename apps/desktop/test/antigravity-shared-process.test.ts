@@ -355,7 +355,8 @@ it("recovers from an unknown create only after peer work finishes and child exit
   expect(f.client.transportOpen).toBe(false);
   expect(f.trace).toEqual(["spawn"]);
   await expect(f.processOwner.create(f.target("retry"))).rejects.toMatchObject({
-    reason: "operation-busy",
+    reason: "operation_busy",
+    reasonDetail: "session-retiring",
   });
   expect(f.frames.filter(({ method }) => method === "session/new")).toHaveLength(1);
   f.exit();
@@ -380,10 +381,19 @@ it("waits for the last reference before recycling a saturated tool history", asy
 
   await b.close();
   expect(f.client.transportOpen).toBe(false);
-  await expect(f.processOwner.create(f.target("replacement"))).rejects.toMatchObject({
-    reason: "operation-busy",
+  const frames = f.frames.slice();
+  const target = { ...f.target("A"), slotId: a.lease.slotId };
+  await expect(f.processOwner.connect(target)).rejects.toMatchObject({
+    reason: "operation_busy",
+    reasonDetail: "session-retiring",
   });
-  f.exit();
+  expect(f.frames).toEqual(frames);
+  expect(f.launch.spawn).toHaveBeenCalledOnce();
+  expect(readSharedSlotLease(f.options.dataDir, f.options.authBase)).toMatchObject({
+    ...a.lease,
+    state: "active",
+  });
+  expect(f.exit()).toBe(true);
   const replacement = await f.processOwner.create(f.target("replacement"));
   expect(replacement.lease.leaseEpoch).toBe(a.lease.leaseEpoch + 1);
   await replacement.close();
@@ -612,6 +622,35 @@ it("preserves the explicit intent when the auth lock is busy", () => {
   expect(readSharedSlotLease(f.options.dataDir, prior.authBase)).toMatchObject({ state: "intent" });
 });
 
+it("preserves a held slot-lock refusal before opening any shared transport", async () => {
+  const f = fixture();
+  const prior = f.oldLease();
+  const processOwner = new AntigravitySharedProcess(
+    { ...f.options, bindingHostId: prior.bindingHostId },
+    f.launch,
+  );
+  const held = acquireAntigravityAuthOwnershipLease(f.options.authBase, f.options.dataDir);
+  vi.mocked(f.launch.lock).mockImplementationOnce(acquireAntigravityAuthOwnershipLease);
+  const target = { ...f.target("A"), slotId: prior.slotId };
+
+  try {
+    await expect(processOwner.connect(target)).rejects.toMatchObject({
+      reason: "session-managed-by-another-runtime",
+    });
+    expect(f.launch.spawn).not.toHaveBeenCalled();
+    expect(f.frames).toEqual([]);
+    expect(() =>
+      acquireAntigravityAuthOwnershipLease(f.options.authBase, f.options.dataDir),
+    ).toThrow("session-managed-by-another-runtime");
+    expect(readSharedSlotLease(f.options.dataDir, f.options.authBase)).toMatchObject({
+      ...prior,
+      state: "active",
+    });
+  } finally {
+    held.unlock();
+  }
+});
+
 it("still fences deletion and replacement if verified exit cannot commit retirement", async () => {
   const f = fixture();
   const a = await f.processOwner.connect(f.target("A"));
@@ -632,7 +671,13 @@ it("still fences deletion and replacement if verified exit cannot commit retirem
     "session-unavailable",
   );
   expect(retireBinding).not.toHaveBeenCalled();
-  await expect(f.processOwner.connect(f.target("A"))).rejects.toThrow("session-unavailable");
+  const frames = f.frames.slice();
+  const target = { ...f.target("A"), slotId: a.lease.slotId };
+  await expect(f.processOwner.connect(target)).rejects.toMatchObject({
+    reason: "session-unavailable",
+    reasonDetail: "session-retiring",
+  });
+  expect(f.frames).toEqual(frames);
   expect(f.launch.spawn).toHaveBeenCalledOnce();
   expect(readSharedSlotLease(f.options.dataDir, f.options.authBase)).toMatchObject({
     ...a.lease,

@@ -24,6 +24,7 @@ import type {
   AcpPermission,
   AntigravityAcp,
 } from "./antigravity-acp";
+import { AntigravityDispatchRefusal } from "./dispatch-refusal";
 import {
   AcpUndispatchedError,
   AntigravityAcp as AcpClient,
@@ -733,7 +734,11 @@ export class AntigravityManagedRunner {
       throw new Error("invalid Antigravity prompt");
     this.#checkRevision(expectedRevision);
     if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
-    if (!this.#idleForWrite()) throw new Error("session-busy");
+    if (!this.#idleForWrite()) {
+      if (this.#status === "waiting-approval")
+        throw new AntigravityDispatchRefusal("approval-blocked");
+      throw new Error("session-busy");
+    }
     this.#turnId = DISPATCHING_TURN_ID;
     this.#status = "running";
     this.#pendingUsage();

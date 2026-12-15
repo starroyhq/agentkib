@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { acpObject, stringifyAcpJson } from "../../acp-json";
@@ -19,6 +20,7 @@ import {
   type AntigravityAcp,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
+import { AntigravityDispatchRefusal } from "./dispatch-refusal";
 import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
@@ -499,8 +501,9 @@ export class AntigravitySharedProcess {
   }
 
   async #operation<T>(connection: Connection, run: () => Promise<T>): Promise<T> {
-    if (connection !== this.#current || connection.closing || !connection.client.transportOpen)
-      throw unavailable();
+    if (connection !== this.#current) throw unavailable();
+    if (connection.closing) throw new AntigravityDispatchRefusal("connection-closing");
+    if (!connection.client.transportOpen) throw unavailable();
     connection.operations++;
     try {
       return await run();
@@ -589,10 +592,11 @@ export class AntigravitySharedProcess {
   }
 
   async #connection(expectedSlot?: string) {
-    if (this.#stopping.signal.aborted || this.#uncertain) throw unavailable();
+    if (this.#stopping.signal.aborted) throw unavailable();
+    if (this.#uncertain) throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
     if (this.#starting) return this.#starting;
     if (this.#current) {
-      if (this.#current.closing) throw new AcpUndispatchedError("operation-busy");
+      if (this.#current.closing) throw new AntigravityDispatchRefusal("connection-closing");
       if (!this.#current.client.transportOpen) throw unavailable();
       return this.#current;
     }
@@ -648,7 +652,8 @@ export class AntigravitySharedProcess {
       }
       const reusable = reusableSharedSlot(dataDir, authBase, bindingHostId);
       if (expectedSlot !== undefined && reusable !== expectedSlot) throw unavailable();
-      if (previous?.state === "intent") throw unavailable();
+      if (previous?.state === "intent")
+        throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
       if (previous?.process) {
         const observed = this.host.inspect(previous.process.pid);
         if (observed.kind === "live" && observed.startTime === previous.process.startTime) {
@@ -658,18 +663,18 @@ export class AntigravitySharedProcess {
             observed.executable !== executable ||
             !(await this.host.terminate(previous.process, this.options))
           )
-            throw unavailable();
+            throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
         }
         if (
           observed.kind === "gone" &&
           !(await this.host.terminate(previous.process, this.options))
         )
-          throw unavailable();
+          throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
         if (
           previous.state === "active" &&
           !retireSharedSlotLease(dataDir, previous, this.host.now())
         )
-          throw unavailable();
+          throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
       }
       const lastLease = readSharedSlotLease(dataDir, authBase);
       const lastActivity = Math.max(this.#lastStart, lastLease?.recordedAt ?? -Infinity);
@@ -740,11 +745,18 @@ export class AntigravitySharedProcess {
       if (!client.supportsSharedLifecycle()) throw unavailable();
       void this.#readEvents(connection);
       return connection;
-    } catch {
+    } catch (error) {
       if (connection) this.#shutdown(connection);
       else if (!childStarted) settleExit();
       // Without positive exit evidence, this host keeps the root locked.
       else if (!exited) this.#uncertain = true;
+      if (error instanceof AntigravityDispatchRefusal) throw error;
+      if (
+        !unlock &&
+        error instanceof Error &&
+        error.message === codes.sessionManagedByAnotherRuntime
+      )
+        throw new AntigravityDispatchRefusal("slot-locked");
       throw unavailable();
     }
   }

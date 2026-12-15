@@ -67,6 +67,26 @@ it("retains only the safe session snapshot diagnostics", () => {
   expect(parseLocalRuntimeTraceRow({ ...row, session: "raw-id" })).toBeUndefined();
 });
 
+it("keeps only the bounded Antigravity dispatch refusal category", () => {
+  const row = {
+    v: 1,
+    at: 1234,
+    kind: "antigravity-worker-admission",
+    stage: "dispatch-refusal",
+    result: "slot-retirement-unconfirmed",
+    durationMs: 12,
+  };
+  expect(
+    parseLocalRuntimeTraceRow({
+      ...row,
+      sessionId: "private-session",
+      message: "private native error",
+      path: "/private/auth-root",
+    }),
+  ).toEqual(row);
+  expect(parseLocalRuntimeTraceRow({ ...row, result: "private native error" })).toBeUndefined();
+});
+
 async function fixture() {
   const root = await mkdtemp(path.join(tmpdir(), "agentkib-runtime-trace-"));
   roots.push(root);

@@ -321,6 +321,12 @@ const antigravityAdmissionResults = {
   "initial-live": ["read", "refused"],
   eligibility: ["ready", "refused"],
   "dispatch-check": ["ready", "refused", "skipped"],
+  "dispatch-refusal": [
+    "connection-closing",
+    "slot-retirement-unconfirmed",
+    "slot-locked",
+    "approval-blocked",
+  ],
   "native-list": [
     "matched",
     "not-matched",

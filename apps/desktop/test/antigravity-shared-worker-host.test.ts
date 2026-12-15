@@ -31,6 +31,8 @@ import {
 import * as processIdentity from "../../../packages/backend/src/mac-owned-process-tree";
 import { Commands } from "../../../packages/backend/src/commands";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
+import { workerControlResult } from "../../../packages/backend/src/orchestration-tool-results";
 import {
   ActiveTurnHistoryBusy,
   streamHistoryForLive,
@@ -415,6 +417,11 @@ function fixture(
         id: promptReplies.get(sessionId)?.id,
         result: { stopReason: "end_turn" },
       }),
+    beginRetirement: () => {
+      const retire = owner?.beforeLoginRetirement();
+      expect(retire).toBeTypeOf("function");
+      retire?.();
+    },
     confirmExit: () => closeOwner?.(),
     holdNextLoad: () => {
       const started = Promise.withResolvers<() => void>();
@@ -475,6 +482,8 @@ function fixture(
       nextNativeId = id;
     },
     receipt: (requestId: string) => readControlReceipt(data, { requestId, deviceId }),
+    workerResult: (request: Parameters<typeof workerControlResult>[1], reply: unknown) =>
+      workerControlResult(data, request, reply),
     done,
     live,
     reply,
@@ -1175,6 +1184,94 @@ it.each([false, true])(
   },
 );
 
+it("reports a closing shared connection through the delegated send acknowledgement", async () => {
+  const f = fixture();
+  const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  f.beginRetirement();
+  const { runtimeBootId, revision } = await f.live(sessionId);
+  const request = { operation: "send", requestId: randomUUID(), sessionId, deviceId } as const;
+  const before = f.writes.slice();
+  const revalidate = vi.fn();
+
+  try {
+    const ack = await f.web.managedControl(
+      {
+        ...request,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "private fixture prompt",
+      },
+      false,
+      { delegated: true, beforeWorkerDispatch: revalidate },
+    );
+
+    expect(ack).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      requestId: request.requestId,
+      reason: "operation_busy",
+      reasonDetail: "session-retiring",
+    });
+    expect(f.workerResult(request, ack)).toEqual({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      requestId: request.requestId,
+      reason: "operation_busy",
+      reasonDetail: "session-retiring",
+    });
+    expect(trace).toHaveBeenCalledWith({
+      kind: "antigravity-worker-admission",
+      stage: "dispatch-refusal",
+      result: "connection-closing",
+      durationMs: expect.any(Number),
+    });
+    expect(revalidate).not.toHaveBeenCalled();
+    expect(f.writes).toEqual(before);
+    expect(f.launches()).toBe(1);
+  } finally {
+    f.confirmExit();
+  }
+});
+
+it("records the pending approval that blocks a shared send before the native write", async () => {
+  const f = fixture();
+  const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+  const { sessionId } = await f.create();
+  await f.awaitApproval(sessionId, 900n);
+  const { runtimeBootId, revision } = await f.live(sessionId);
+  const request = { operation: "send", requestId: randomUUID(), sessionId, deviceId } as const;
+  const before = f.writes.slice();
+
+  await expect(
+    f.web.managedControl(
+      {
+        ...request,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "private fixture prompt",
+      },
+      false,
+      { delegated: true },
+    ),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    requestId: request.requestId,
+    reason: "session-busy",
+  });
+  expect(trace).toHaveBeenCalledWith({
+    kind: "antigravity-worker-admission",
+    stage: "dispatch-refusal",
+    result: "approval-blocked",
+    durationMs: expect.any(Number),
+  });
+  expect(f.writes).toEqual(before);
+});
+
 it("refuses a stalled replay before dispatch and never sends when it later completes", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
@@ -1204,7 +1301,7 @@ it("refuses a stalled replay before dispatch and never sends when it later compl
     await expect(pending).resolves.toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
-      reason: "operation-busy",
+      reason: "operation_busy",
     });
   } finally {
     vi.useRealTimers();

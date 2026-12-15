@@ -3360,6 +3360,40 @@ describe("Project Agent notification projection", () => {
 });
 
 describe("Worker control outcomes", () => {
+  it.each([
+    ["not-dispatched", codes.sessionRetiring, { reasonDetail: codes.sessionRetiring }],
+    ["not-dispatched", "/private/fixture/path", {}],
+    ["unknown", codes.sessionRetiring, { outcome: "unknown" }],
+  ] as const)(
+    "keeps only registered pre-write send detail (%s, %s)",
+    async (controlOutcome, reasonDetail, expectedFields) => {
+      const { lanes } = host({
+        control: async () => ({
+          accepted: false,
+          controlOutcome,
+          reason: codes.operationBusy,
+          reasonDetail,
+        }),
+      });
+      const orchestration = service(lanes);
+      await assignWorker(orchestration);
+
+      const reply = await orchestration.call(LEAD, "worker_send", {
+        worker: "worker-1",
+        text: "refused synthetic send",
+      });
+      expect(reply.isError).toBe(true);
+      expect(parse(reply)).toEqual({
+        accepted: false,
+        operation: "send",
+        requestId: expect.any(String),
+        controlOutcome,
+        reason: codes.operationBusy,
+        ...expectedFields,
+      });
+    },
+  );
+
   it.each(["eligibility", "pre-send", "native"] as const)(
     "records the Devin %s refusal evidence only in diagnostics",
     async (stage) => {

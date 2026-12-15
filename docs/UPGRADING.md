@@ -47,6 +47,14 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0394"></a>
+
+### Updating to 0.39.4
+
+Before switching Codex accounts, check that the affected turns have finished and the native queue is empty. AgentKib keeps the login entry unavailable while it finds pending work or cannot verify the queue. The entry becomes available again once it can confirm that the affected queues are empty and no turns are active.
+
+Other Codex clients can still queue work after the final check. Work submitted then, or waiting in a separate conversation store that AgentKib cannot see, can still run during the account switch and may count toward the new account’s usage.
+
 <a id="updating-to-0393"></a>
 
 ### Updating to 0.39.3
@@ -295,6 +303,14 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0394"></a>
+
+### 更新至 0.39.4
+
+切换 Codex 账号前，请先确认相关轮次已结束、原生待发队列已清空。AgentKib 检测到待发或无法核实队列时，会暂时禁用登录入口。确认相关队列为空且没有执行中的轮次后，入口恢复可用。
+
+在最后一次核对之后，其他 Codex 客户端仍可能加入任务。此时新增的任务，或位于 AgentKib 无法发现的独立会话库中的任务，仍可能在切换账号期间运行并计入新账号的用量。
 
 <a id="更新至-0393"></a>
 

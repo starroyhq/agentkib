@@ -7,6 +7,7 @@ const historyReadErrors = [
   REMOTE_ERROR_CONTRACT.transcriptUnreadable,
   REMOTE_ERROR_CONTRACT.transcriptScanStateLimit,
   REMOTE_ERROR_CONTRACT.historyReadFailed,
+  REMOTE_ERROR_CONTRACT.operationBusy,
   REMOTE_ERROR_CONTRACT.historyReadMissing,
   REMOTE_ERROR_CONTRACT.dshHistoryTimeout,
   REMOTE_ERROR_CONTRACT.dshHistoryUnavailable,

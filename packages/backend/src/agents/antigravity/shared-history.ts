@@ -1,3 +1,4 @@
+import { waitForAntigravityAttachment } from "./attachment-gate";
 import path from "node:path";
 import { userHome } from "../../mcp-config-read";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
@@ -39,6 +40,7 @@ export function sharedAntigravityHistory(
   };
   const replay = async (nativeId: string, _deadline: number, workspace?: string) => {
     if (!workspace) throw new Error("session-unavailable");
+    await waitForAntigravityAttachment(dataDir, store.id("antigravity", nativeId));
     const initial = source(nativeId, workspace);
     const revision = launchRevision?.();
     const verify = () => {

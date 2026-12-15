@@ -576,6 +576,153 @@ describe("managed Codex activity and context usage", () => {
   });
 });
 
+describe("Codex command approval with an oversized persistence rule", () => {
+  const method = "item/commandExecution/requestApproval";
+  const id = 71;
+  const params = (size: number): Record<string, unknown> => {
+    const script = "x".repeat(size - 116) + "\n".repeat(116);
+    const command = `/bin/zsh -lc '${script}'`;
+    const proposal = ["/bin/zsh", "-lc", script];
+    return {
+      threadId,
+      turnId: "turn-a",
+      itemId: "command-item",
+      cwd: "/fixture",
+      kind: "command",
+      startedAtMs: 42,
+      environmentId: "local",
+      command,
+      commandActions: [{ type: "unknown", command }],
+      proposedExecpolicyAmendment: proposal,
+      availableDecisions: [
+        "accept",
+        { acceptWithExecpolicyAmendment: { execpolicy_amendment: proposal } },
+        "cancel",
+      ],
+    };
+  };
+  function project(mode: string, details: Record<string, unknown>, controls = true) {
+    if (mode === "managed") {
+      const state = managed();
+      start(state);
+      state.apply({ id, method, params: details });
+      return (state.snapshot("boot", controls).approvals as Record<string, unknown>[])[0];
+    }
+    const state = new CodexFollowerState(threadId, "owner");
+    full(state, 1, { ...snapshot([turn()]), requests: [{ id, method, params: details }] });
+    return state.approvals(controls)[0];
+  }
+
+  describe.each(["managed", "follower"])("%s", (mode) => {
+    it.each([4096, 4097, 7043])(
+      "keeps the complete command and its offered safe choices (%s)",
+      (size) => {
+        const details = params(size);
+        const result = project(mode, details);
+        expect(result).toMatchObject({
+          requestId: id,
+          turnId: "turn-a",
+          command: details.command,
+          cwd: "/fixture",
+          supported: true,
+          availableDecisions: ["accept", "cancel"],
+        });
+        if (size === 4096) {
+          expect(result?.proposedExecpolicyAmendment).toEqual(details.proposedExecpolicyAmendment);
+          if (mode === "managed")
+            expect(result?.decisionOptions).toContainEqual(
+              expect.objectContaining({
+                label: "acceptWithExecpolicyAmendment",
+                scope: "persistent",
+              }),
+            );
+        } else {
+          expect(result?.proposedExecpolicyAmendment).toBeNull();
+          expect(result?.decisionOptions ?? []).not.toContainEqual(
+            expect.objectContaining({ scope: "persistent" }),
+          );
+          expect(result?.unsupportedMetadata).toContainEqual({
+            field: "proposedExecpolicyAmendment",
+            type: "array",
+          });
+          expect(JSON.stringify(result)).not.toContain("acceptWithExecpolicyAmendment");
+        }
+      },
+    );
+
+    it.each([
+      ["missing decisions", { availableDecisions: undefined }],
+      ["empty decisions", { availableDecisions: [] }],
+      ["wrong decision types", { availableDecisions: [["accept"], "cancel"] }],
+      ["only the persistent option", undefined],
+      [
+        "mismatched persistence option",
+        {
+          availableDecisions: [
+            "accept",
+            { acceptWithExecpolicyAmendment: { execpolicy_amendment: ["other"] } },
+          ],
+        },
+      ],
+      ["unknown top-level field", { scope: "future" }],
+      [
+        "network rule",
+        { proposedNetworkPolicyAmendments: [{ action: "deny", host: "fixture.invalid" }] },
+      ],
+      ["additional permissions", { additionalPermissions: { network: { enabled: true } } }],
+      ["grant root", { grantRoot: "/fixture" }],
+      ["relative directory", { cwd: "fixture" }],
+      ["other environment", { environmentId: "remote" }],
+      ["NUL", { command: "pwd\0" }],
+      ["overlong command", { command: "x".repeat(16_385) }],
+      ["wrong rule type", { proposedExecpolicyAmendment: ["x".repeat(4097), null] }],
+      [
+        "too many rule arguments",
+        { proposedExecpolicyAmendment: Array(101).fill("x".repeat(4097)) },
+      ],
+      [
+        "over-budget request",
+        { commandActions: [{ type: "unknown", command: "x".repeat(1_048_576) }] },
+      ],
+    ] as const)("requires intact evidence with %s", (_name, override) => {
+      const details = params(4097);
+      const availableDecisions = details.availableDecisions as unknown[];
+      expect(
+        project(
+          mode,
+          override
+            ? { ...details, ...override }
+            : { ...details, availableDecisions: [availableDecisions[1]] },
+        ),
+      ).toMatchObject({ supported: false, availableDecisions: [] });
+    });
+
+    it("uses the original JavaScript character bounds rather than UTF-8 byte count", () => {
+      const value = "東".repeat(4097);
+      const proposal = [value];
+      const details = {
+        ...params(4097),
+        command: "東".repeat(16_384),
+        commandActions: null,
+        proposedExecpolicyAmendment: proposal,
+        availableDecisions: [
+          "accept",
+          { acceptWithExecpolicyAmendment: { execpolicy_amendment: proposal } },
+        ],
+      };
+      expect(project(mode, details)).toMatchObject({ supported: true, command: details.command });
+    });
+
+    it("keeps the signed-off command bound and requires control of the current request", () => {
+      const details = { ...params(4097), command: "x".repeat(16_384), commandActions: null };
+      expect(project(mode, details)).toMatchObject({ supported: true, command: details.command });
+      expect(project(mode, details, false)?.supported).toBe(false);
+      expect(project(mode, { ...details, turnId: "different-turn" })).toBeUndefined();
+      expect(project(mode, { ...details, threadId: "different-thread" })).toBeUndefined();
+    });
+  });
+});
+
 // The order and shape of what CLI 0.163.0 sent while a local stub failed every request: each
 // retry, the thread's idle error flag, the final error, then the failed completion.
 describe("managed Codex failed turns", () => {

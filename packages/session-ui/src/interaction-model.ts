@@ -1,4 +1,4 @@
-import type { SessionApprovalKind } from "@agentkib/web-client";
+import { approvalRequiresFullCard, type SessionApprovalKind } from "@agentkib/web-client";
 import {
   namedApprovalChoices,
   nativeApprovalChoices,
@@ -43,6 +43,7 @@ export interface InteractionApproval {
   }[];
   requestContext?: Record<string, unknown>;
   proposedExecpolicyAmendment?: string[] | null;
+  unsupportedMetadata?: { field: string; type: string }[];
 }
 
 /** The fields of a question request the card reads; web-client's `UserQuestionRequest` satisfies it. */
@@ -88,6 +89,8 @@ const copy = {
     hideSecret: "隐藏内容",
     sending: "正在发送",
     commandTitle: "是否要让 {agent} 运行此命令？",
+    longRuleOnce: "命令可以执行一次。",
+    longRuleUnavailable: "规则参数过长，本次不能保存规则。",
     filesTitle: "允许 {agent} 编辑以下文件吗？",
     networkTitle: "允许 {agent} 与 {host} 建立连接？",
     permissionsTitle: "{agent} 请求权限",
@@ -169,6 +172,8 @@ const copy = {
     hideSecret: "隱藏內容",
     sending: "正在傳送",
     commandTitle: "你想要 {agent} 執行此命令嗎？",
+    longRuleOnce: "指令可以執行一次。",
+    longRuleUnavailable: "規則參數過長，這次無法儲存規則。",
     filesTitle: "是否允許 {agent} 編輯下列檔案？",
     networkTitle: "允許 {agent} 連線到 {host} 嗎？",
     permissionsTitle: "{agent} 請求權限",
@@ -250,6 +255,8 @@ const copy = {
     hideSecret: "Hide",
     sending: "Sending",
     commandTitle: "Do you want {agent} to run this command?",
+    longRuleOnce: "You can run the command once. ",
+    longRuleUnavailable: "A rule argument is too long to save the rule.",
     filesTitle: "Allow {agent} to edit the following files?",
     networkTitle: "Allow {agent} to connect to {host}?",
     permissionsTitle: "{agent} is asking for permissions",
@@ -332,6 +339,8 @@ const copy = {
     hideSecret: "非表示",
     sending: "送信中",
     commandTitle: "{agent} にこのコマンドを実行させますか？",
+    longRuleOnce: "このコマンドは一度だけ実行できます。",
+    longRuleUnavailable: "ルールの引数が長すぎるため、今回はルールを保存できません。",
     filesTitle: "{agent} に次のファイルの編集を許可しますか？",
     networkTitle: "{agent} が {host} に接続することを許可しますか？",
     permissionsTitle: "{agent} が権限を求めています",
@@ -637,6 +646,7 @@ export function approvalCardModel(
   const host = networkHost(requestContext);
   const input = object(approval.input);
   const { kind, legacy, nativeToolCall } = resolveApprovalPresentation(approval);
+  const fullCard = approvalRequiresFullCard(approval);
   const choices = approval.decisionOptions?.length
     ? nativeApprovalChoices(approval, t, context.canStop, kind)
     : basicChoices(approval, t, context.canStop, kind, legacy);
@@ -651,7 +661,10 @@ export function approvalCardModel(
   switch (kind) {
     case "network":
     case "command": {
-      const command = displayCommand(approval.command);
+      const command =
+        fullCard && typeof approval.command === "string"
+          ? approval.command
+          : displayCommand(approval.command);
       if (command) block = { label: t.terminal, lines: [command] };
       if (kind === "network" && host) {
         icon = "network";
@@ -739,6 +752,12 @@ export function approvalCardModel(
       if (!approval.availableDecisions.includes("accept")) declineOnly = t.declineOnly;
       break;
     }
+  }
+  if (fullCard) {
+    for (const choice of choices) delete choice.quick;
+    message =
+      (approval.availableDecisions.includes("accept") ? t.longRuleOnce : "") +
+      t.longRuleUnavailable;
   }
   const needs = permissionNeeds(requestContext, t);
   if (declineOnly)

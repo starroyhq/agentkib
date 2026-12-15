@@ -1,3 +1,4 @@
+import { longCommandDecisions } from "./long-command-approval";
 import { projectItem } from "./managed-codex-item";
 import { tempWriteRefusal } from "./workspace-resume";
 import { isDeepStrictEqual } from "node:util";
@@ -1037,6 +1038,7 @@ function projectApproval(
   details: JsonObject,
 ): JsonObject {
   const command = method === "item/commandExecution/requestApproval";
+  const degraded = command ? longCommandDecisions(details) : undefined;
   const permissions = method === "item/permissions/requestApproval";
   const complete = command
     ? typeof details.command === "string" &&
@@ -1117,15 +1119,14 @@ function projectApproval(
   const offered = Array.isArray(details.availableDecisions)
     ? details.availableDecisions
     : ["accept", "decline", "cancel"];
-  const decisions = offered.filter((value) =>
-    ["accept", "decline", "cancel"].includes(String(value)),
-  );
+  const decisions =
+    degraded ?? offered.filter((value) => ["accept", "decline", "cancel"].includes(String(value)));
   const basicSupported =
     ((typeof requestId === "string" && requestId.length > 0 && requestId.length <= 256) ||
       (typeof requestId === "number" && Number.isSafeInteger(requestId))) &&
     turnId !== "" &&
     (typeof details.turnId !== "string" || details.turnId === turnId) &&
-    validMetadata &&
+    (validMetadata || degraded !== undefined) &&
     validDecisions &&
     complete &&
     !permissions &&
@@ -1137,7 +1138,7 @@ function projectApproval(
       "grantRoot",
     ].every((key) => details[key] == null) &&
     decisions.length > 0;
-  const decisionOptions = nativeApprovalOptions(method, details);
+  const decisionOptions = degraded ? [] : nativeApprovalOptions(method, details);
   const extendedSupported =
     ((typeof requestId === "string" && requestId.length > 0 && requestId.length <= 256) ||
       (typeof requestId === "number" && Number.isSafeInteger(requestId))) &&
@@ -1182,10 +1183,13 @@ function projectApproval(
         : unknownMetadata.length > 0
           ? "unsupported-metadata"
           : "unsupported-approval-contract",
-    unsupportedMetadata: unknownMetadata,
+    unsupportedMetadata:
+      basicSupported && degraded
+        ? [{ field: "proposedExecpolicyAmendment", type: "array" }]
+        : unknownMetadata,
     proposedExecpolicyAmendment:
       command && validMetadata ? (details.proposedExecpolicyAmendment ?? null) : null,
-    environmentId: command && validMetadata ? (details.environmentId ?? null) : null,
+    environmentId: command && (validMetadata || degraded) ? (details.environmentId ?? null) : null,
   };
 }
 

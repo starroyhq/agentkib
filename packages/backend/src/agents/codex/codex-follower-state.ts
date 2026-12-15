@@ -1,3 +1,4 @@
+import { longCommandDecisions } from "./long-command-approval";
 import { randomUUID } from "node:crypto";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import { codexItemTool } from "../../conversation-tools";
@@ -197,9 +198,8 @@ export class CodexFollowerState {
       const method = request.method;
       const params = structuredClone(request.params);
       if (
-        !["item/commandExecution/requestApproval", "item/fileChange/requestApproval"].includes(
-          String(method),
-        ) ||
+        (method !== "item/commandExecution/requestApproval" &&
+          method !== "item/fileChange/requestApproval") ||
         params.threadId !== this.conversationId ||
         params.turnId !== turnId ||
         !validRequestId(request.id)
@@ -222,7 +222,7 @@ export class CodexFollowerState {
         projectFollowerApproval(
           request.id,
           turnId,
-          String(method),
+          method,
           params,
           controls && this.#status !== "unsupported",
         ),
@@ -968,6 +968,7 @@ function projectFollowerApproval(
   controls: boolean,
 ): JsonRecord {
   const commandRequest = method === "item/commandExecution/requestApproval";
+  const degraded = commandRequest ? longCommandDecisions(details) : undefined;
   const validMetadata =
     !commandRequest ||
     ((details.kind == null || details.kind === "command") &&
@@ -982,9 +983,10 @@ function projectFollowerApproval(
           details.proposedExecpolicyAmendment.length <= 100 &&
           details.proposedExecpolicyAmendment.every((item) => bounded(item, 4096)))));
   const complete = commandRequest
-    ? bounded(details.command, 16 * 1024) &&
-      Boolean((details.command as string).trim()) &&
-      absolutePath(details.cwd)
+    ? degraded !== undefined ||
+      (bounded(details.command, 16 * 1024) &&
+        Boolean(details.command.trim()) &&
+        absolutePath(details.cwd))
     : method === "item/fileChange/requestApproval" &&
       Array.isArray(details.changes) &&
       details.changes.length > 0 &&
@@ -1017,12 +1019,11 @@ function projectFollowerApproval(
   const offered = Array.isArray(details.availableDecisions)
     ? details.availableDecisions
     : ["accept", "decline", "cancel"];
-  const decisions = offered.filter((value) =>
-    ["accept", "decline", "cancel"].includes(String(value)),
-  );
+  const decisions =
+    degraded ?? offered.filter((value) => ["accept", "decline", "cancel"].includes(String(value)));
   const supported =
     validDecisions &&
-    validMetadata &&
+    (validMetadata || degraded !== undefined) &&
     validRequestId(requestId) &&
     controls &&
     complete &&
@@ -1052,10 +1053,14 @@ function projectFollowerApproval(
     availableDecisions: supported ? decisions : [],
     supported,
     unsupportedReason,
-    unsupportedMetadata,
+    unsupportedMetadata:
+      supported && degraded
+        ? [{ field: "proposedExecpolicyAmendment", type: "array" }]
+        : unsupportedMetadata,
     proposedExecpolicyAmendment:
       commandRequest && validMetadata ? (details.proposedExecpolicyAmendment ?? null) : null,
-    environmentId: commandRequest && validMetadata ? (details.environmentId ?? null) : null,
+    environmentId:
+      commandRequest && (validMetadata || degraded) ? (details.environmentId ?? null) : null,
   };
 }
 

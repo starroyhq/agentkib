@@ -826,6 +826,59 @@ describe("Codex session baseline through HTTP and backend RPC", () => {
       });
   });
 
+  it("only writes the exact one-time answer for an oversized optional command rule", async () => {
+    const sessionId = await create();
+    await control(sessionId, "/send", "send", { text: "Wait for approval" });
+    const script = "x".repeat(4097);
+    const command = "/bin/zsh -lc '" + script + "'";
+    const proposal = ["/bin/zsh", "-lc", script];
+    const nativeDecision = { acceptWithExecpolicyAmendment: { execpolicy_amendment: proposal } };
+    runtime.prompt(71, "item/commandExecution/requestApproval", {
+      cwd: workspace,
+      itemId: "offline-command",
+      command,
+      proposedExecpolicyAmendment: proposal,
+      availableDecisions: ["accept", nativeDecision, "cancel"],
+    });
+    await expect
+      .poll(() => live(sessionId))
+      .toMatchObject({
+        approvals: [
+          { requestId: 71, supported: true, command, availableDecisions: ["accept", "cancel"] },
+        ],
+      });
+
+    const binding = {
+      sessionId,
+      approvalId: 71,
+      turnId,
+      bootId: host.bootId,
+      expectedRevision: (await live(sessionId)).revision,
+    };
+    const responses = () => nativeCalls.filter(({ method }) => method === "response");
+    for (const fields of [
+      { decision: "acceptForSession" },
+      { decision: "acceptWithExecpolicyAmendment" },
+      { nativeDecision },
+      { decision: "decline" },
+      { approvalId: "71", decision: "accept" },
+    ]) {
+      const result = await host.http("/approve", {
+        ...binding,
+        ...fields,
+        requestId: randomUUID(),
+      });
+      expect(result.body).toMatchObject({ controlOutcome: "not-dispatched" });
+    }
+    expect(responses()).toEqual([]);
+    const request = { ...binding, decision: "accept", requestId: randomUUID() };
+    expect(await host.http("/approve", request)).toMatchObject({ status: 200 });
+    expect(await host.http("/approve", request)).toMatchObject({ status: 409 });
+    expect(responses()).toEqual([
+      { method: "response", params: { id: 71, result: { decision: "accept" } } },
+    ]);
+  });
+
   it("loads options and capability projections, then applies model and permission settings", async () => {
     const options = await host.http("/managed/options?agent=codex&workspaceId=workspace");
     expect(options, String(options.body.reason)).toMatchObject({

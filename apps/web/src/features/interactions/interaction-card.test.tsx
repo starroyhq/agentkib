@@ -1435,6 +1435,27 @@ describe("approval card model", () => {
     ]);
   });
 
+  it("shows the complete degraded command and leaves choices off the compact card", () => {
+    const original = "/bin/zsh -lc '" + "echo test\n".repeat(116) + " true  '";
+    const approval: Approval = {
+      ...command,
+      command: original,
+      decisionOptions: undefined,
+      requestContext: undefined,
+      unsupportedMetadata: [{ field: "proposedExecpolicyAmendment", type: "array" }],
+      availableDecisions: ["accept", "cancel"],
+    };
+    const card = model(approval, "zh-CN", false);
+    expect(card.block?.lines).toEqual([original]);
+    expect(card.choices.map(({ decision, quick }) => [decision, quick])).toEqual([
+      ["accept", undefined],
+      ["cancel", undefined],
+    ]);
+    expect(card.message).toBe("命令可以执行一次。规则参数过长，本次不能保存规则。");
+    const cancelOnly = model({ ...approval, availableDecisions: ["cancel"] }, "zh-CN", false);
+    expect(cancelOnly.message).toBe("规则参数过长，本次不能保存规则。");
+  });
+
   it("drops the shell wrapper Codex adds around commands", () => {
     expect(displayCommand(["/bin/zsh", "-lc", "pnpm install"])).toBe("pnpm install");
     expect(displayCommand("/bin/bash -lc 'echo '\\''hi'\\'''")).toBe("echo 'hi'");

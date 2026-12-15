@@ -431,10 +431,19 @@ it("verifies each coalesced history reader independently while a native turn blo
   const turn = await a.prompt("pending");
   const history = { ...target, slotId: a.lease.slotId };
   const verified = vi.fn();
-  const first = f.processOwner.history({ ...history, beforeDispatch: verified });
+  const beforeNative = vi.fn(async () => {});
+  const beforeDispatch = vi.fn();
+  const first = f.processOwner.history({
+    ...history,
+    beforeNative,
+    beforeDispatch,
+    verifyRead: verified,
+  });
   const revoked = f.processOwner.history({
     ...history,
-    beforeDispatch: () => {
+    beforeNative,
+    beforeDispatch,
+    verifyRead: () => {
       throw new Error("session-unavailable");
     },
   });
@@ -443,6 +452,8 @@ it("verifies each coalesced history reader independently while a native turn blo
     expect(revoked).rejects.toThrow("session-unavailable"),
   ]);
   expect(verified).toHaveBeenCalledOnce();
+  expect(beforeNative).not.toHaveBeenCalled();
+  expect(beforeDispatch).not.toHaveBeenCalled();
   expect(f.frames.map((frame) => frame.method)).not.toContain("session/close");
   f.reply(turn);
   await a.close();
@@ -472,7 +483,13 @@ it("keeps login and idle retirement fenced after a written prompt times out", as
     await f.processOwner.history({
       ...f.target("A"),
       slotId: a.lease.slotId,
-      beforeDispatch: verified,
+      verifyRead: verified,
+      beforeNative: async () => {
+        throw new Error("must not test writes for an uncertain active turn");
+      },
+      beforeDispatch: () => {
+        throw new Error("must not write when recovering live observation");
+      },
     });
     return { items: [], completeItems: true };
   };

@@ -187,7 +187,7 @@ function nullableSqliteText(value: unknown): string | null {
   return value === null ? null : sqliteText(value);
 }
 
-const SOURCE_VALIDATION_VERSION = "7";
+const SOURCE_VALIDATION_VERSION = "8";
 // Casing tables can change with the bundled Node runtime as well as this algorithm.
 const NORMALIZATION_VERSION = `1:${process.versions.unicode}`;
 const openClawBindingSchema = z.object({
@@ -282,12 +282,18 @@ export class HistorySearchStore {
           this.value("normalization_version") === NORMALIZATION_VERSION;
         if (!currentTextFormat || sourceValidationVersion !== SOURCE_VALIDATION_VERSION)
           this.transaction(() => {
-            // v6 already validates other sources. Only Devin's clipboard text changed.
-            this.db.exec(
-              currentTextFormat && sourceValidationVersion === "6"
-                ? "DELETE FROM sessions WHERE agent='devin'"
-                : "DELETE FROM sessions",
-            );
+            // Source validation version compatibility: v7 AGY could index a same-ID body
+            // from another library. Preserve generations whose validation did not change.
+            if (
+              currentTextFormat &&
+              (sourceValidationVersion === "6" || sourceValidationVersion === "7")
+            ) {
+              // Neither version proved that same-ID Antigravity content came from the bound slot.
+              this.db.exec("DELETE FROM sessions WHERE agent='antigravity'");
+              // v6 also predates the Devin clipboard ownership check.
+              if (sourceValidationVersion === "6")
+                this.db.exec("DELETE FROM sessions WHERE agent='devin'");
+            } else this.db.exec("DELETE FROM sessions");
             this.set("budgetExceeded", "false");
             this.set("sanitizer_version", HISTORY_SEARCH_SANITIZER_VERSION);
             this.set("source_validation_version", SOURCE_VALIDATION_VERSION);

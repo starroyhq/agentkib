@@ -133,6 +133,32 @@ function fixture(agent: NativeSession["agent"]) {
 }
 
 describe("history search sanitizer upgrades", () => {
+  it("withdraws previous Antigravity text while retaining other search generations", () => {
+    const agy = fixture("antigravity");
+    const codex = fixture("codex");
+    const old = open(agy.filename, true);
+    const wrongBody = "synthetic same-id body from the wrong Antigravity library";
+    agy.save(old, [{ ...agy.record, content: wrongBody }], "old-agy-revision");
+    codex.save(
+      old,
+      [{ ...codex.record, content: "Other searchable message" }],
+      codex.currentRevision,
+    );
+    const oldLocation = old.query({ query: wrongBody }, agy.allowed, () => {}).hits[0]!.location;
+    old.db.prepare("UPDATE metadata SET value='7' WHERE key='source_validation_version'").run();
+    close(old);
+
+    expect(() => open(agy.filename, false)).toThrow("Obsolete content search source validation");
+    const writer = open(agy.filename, true);
+    const reader = open(agy.filename, false);
+    for (const store of [writer, reader]) {
+      expect(store.query({ query: wrongBody }, agy.allowed, () => {}).hits).toEqual([]);
+      expect(() => store.locate(oldLocation, agy.allowed)).toThrow("history-source-stale");
+      expect(store.cachedSourceRevision(agy.session)).toBeUndefined();
+      expect(store.cachedSourceRevision(codex.session)).toBe(codex.currentRevision);
+    }
+  });
+
   it("withdraws old Devin clipboard snippets while retaining other search generations", () => {
     const devin = fixture("devin");
     const codex = fixture("codex");

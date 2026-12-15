@@ -119,7 +119,10 @@ export class AntigravityBindingCatalog {
       throw new Error("session-unavailable");
   }
 
-  sharedSource(store: Pick<SessionStore, "identitySalt" | "id" | "get">, id: string) {
+  sharedSource(
+    store: Pick<SessionStore, "identitySalt" | "id" | "get" | "workspacePath">,
+    id: string,
+  ) {
     const current = readManagedBinding(this.dataDir, { ...scope(store), sessionId: id });
     if (current.status === "missing") return;
     if (current.status !== "active" || !eligibleAntigravityBinding(current.binding))
@@ -133,10 +136,22 @@ export class AntigravityBindingCatalog {
       store.id(agent, binding.nativeId) !== binding.sessionId
     )
       throw new Error("session-unavailable");
+    const registered = store.workspacePath(binding.workspaceId);
+    const root = canonicalize(registered);
+    const cwd = canonicalize(binding.verifiedCwd);
+    if (
+      lexicalPathIdentity(root) !== lexicalPathIdentity(registered) ||
+      (binding.workspaceRoot !== null &&
+        lexicalPathIdentity(binding.workspaceRoot) !== lexicalPathIdentity(root)) ||
+      lexicalPathIdentity(cwd) !== lexicalPathIdentity(binding.verifiedCwd) ||
+      !within(cwd, root)
+    )
+      throw new Error("session-unavailable");
     const local = this.#source(binding);
     const version = local.proveSharedWorkspace(binding.nativeId, binding.verifiedCwd, "read");
     return {
       binding,
+      root,
       version,
       native: { ...projection(binding), ...summary, native_ref: binding.nativeId },
     };
@@ -244,12 +259,14 @@ export class AntigravityBindingCatalog {
         );
       })
       .map(({ row }) => row);
-    const retainedSessionIds = this.reconcile(store, workspaceId);
-    const retained = new Set(retainedSessionIds);
+    const retained = new Set([
+      ...(listing.retainedSessionIds ?? []),
+      ...this.reconcile(store, workspaceId),
+    ]);
     return {
       ...listing,
       sessions,
-      retainedSessionIds,
+      retainedSessionIds: [...retained],
       retainedMetadataIds: listing.retainedMetadataIds?.filter((id) => !retained.has(id)),
     };
   }

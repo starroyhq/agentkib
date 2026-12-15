@@ -56,6 +56,7 @@ export type AntigravitySharedProcessHost = {
     slotDir: string,
     onExit: () => boolean,
     beforeLoginRetirement: () => (() => void) | undefined,
+    checkBeforeSpawn?: () => Promise<void>,
   ): Promise<AntigravityAcp>;
   now(): number;
   wait(ms: number, signal: AbortSignal): Promise<void>;
@@ -70,6 +71,11 @@ type Attach = {
   onEvent: (event: AcpEvent) => void;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
+type HistoryChecks = {
+  verifyRead(): void;
+  beforeNative(): Promise<void>;
+  beforeDispatch(): void;
+};
 
 function historyKey(target: HistoryTarget) {
   return JSON.stringify([target.slotId, target.nativeId, target.workspace]);
@@ -91,7 +97,7 @@ type Reference = Pick<Attach, "mcpServers" | "onEvent"> & {
     value: unknown,
     configure: (key: string, value: string) => Promise<unknown>,
   ) => Promise<void>;
-  readHistory?: (verify: () => void) => Promise<Record<string, unknown>[]>;
+  readHistory?: (checks: HistoryChecks) => Promise<Record<string, unknown>[]>;
 };
 type Connection = {
   lease: SharedSlotLeaseHandle;
@@ -272,7 +278,7 @@ export class AntigravitySharedProcess {
 
   #readFlights = new Map<string, Promise<Record<string, unknown>[]>>();
 
-  history(target: HistoryTarget & { beforeDispatch: () => void }) {
+  history(target: HistoryTarget & HistoryChecks, options?: { existingConnectionOnly: true }) {
     const scoped = historyKey(target);
     const pending = this.#readFlights.get(scoped);
     // A coalesced reader must verify its own binding even when replay is
@@ -280,49 +286,93 @@ export class AntigravitySharedProcess {
     if (pending)
       return pending.then(
         (updates) => {
-          target.beforeDispatch();
+          target.verifyRead();
           return updates;
         },
         (error: unknown) => {
-          if (error instanceof ActiveTurnHistoryBusy) target.beforeDispatch();
+          if (error instanceof ActiveTurnHistoryBusy) target.verifyRead();
           throw error;
         },
       );
-    const reading = this.#readHistory(target).finally(() => this.#readFlights.delete(scoped));
+    const reading = this.#readHistory(target, options?.existingConnectionOnly).finally(() =>
+      this.#readFlights.delete(scoped),
+    );
     this.#readFlights.set(scoped, reading);
     return reading;
   }
 
-  async #readHistory(target: Parameters<AntigravitySharedProcess["history"]>[0]) {
-    const connection = await this.#connection(target.slotId);
-    if (target.slotId !== connection.lease.slotId) throw unavailable();
+  async #readHistory(target: HistoryTarget & HistoryChecks, existingConnectionOnly?: true) {
+    const { verifyRead, beforeDispatch, beforeNative } = target;
+    const beforeStart = async () => {
+      await beforeNative();
+      beforeDispatch();
+    };
+    const connection = existingConnectionOnly
+      ? this.#current
+      : await this.#connection(target.slotId, beforeStart);
+    if (!connection || target.slotId !== connection.lease.slotId) throw unavailable();
+    const checks: HistoryChecks = {
+      verifyRead,
+      beforeNative,
+      beforeDispatch: () => {
+        if (this.#current !== connection || connection.closing || !connection.client.transportOpen)
+          throw unavailable();
+        beforeDispatch();
+        this.#verifyHistoryLease(connection);
+      },
+    };
     return this.#operation(connection, async () => {
       const resident = connection.refs.get(target.nativeId);
       if (resident) {
         if (resident.workspace !== canonicalize(target.workspace) || !resident.readHistory)
           throw new AcpUndispatchedError("session-busy");
-        return resident.readHistory(target.beforeDispatch);
+        return resident.readHistory(checks);
       }
       const reference: Reference = { workspace: canonicalize(target.workspace), onEvent: () => {} };
       connection.refs.set(target.nativeId, reference);
       try {
-        return await this.#loadHistory(
-          connection,
-          target.nativeId,
-          reference,
-          target.beforeDispatch,
-        );
+        return await this.#loadHistory(connection, target.nativeId, reference, checks);
       } finally {
         this.#forget(connection, target.nativeId, reference);
       }
     });
   }
 
+  #verifyHistoryLease(connection: Connection) {
+    const { lease, client } = connection;
+    const current = readSharedSlotLease(this.options.dataDir, lease.authBase);
+    if (
+      current?.state !== "active" ||
+      current.slotId !== lease.slotId ||
+      current.leaseEpoch !== lease.leaseEpoch ||
+      current.hostInstanceId !== lease.hostInstanceId ||
+      current.bindingHostId !== lease.bindingHostId ||
+      !current.process
+    )
+      throw unavailable();
+    const { pid, pgid, startTime } = current.process;
+    const observed = this.host.inspect(pid);
+    if (
+      client.childPid !== pid ||
+      observed.kind !== "live" ||
+      observed.pid !== pid ||
+      observed.pgid !== pgid ||
+      observed.startTime !== startTime ||
+      observed.executable !== this.options.executable
+    )
+      throw unavailable();
+  }
+
+  async #historyFrame<T>(checks: HistoryChecks, send: (verify: () => void) => Promise<T>) {
+    await checks.beforeNative();
+    return send(checks.beforeDispatch);
+  }
+
   async #loadHistory(
     connection: Connection,
     id: string,
     reference: Reference,
-    verify?: () => void,
+    checks: HistoryChecks,
   ) {
     const updates: Record<string, unknown>[] = [];
     let bytes = 0;
@@ -334,10 +384,14 @@ export class AntigravitySharedProcess {
       else updates.push(event.update);
     };
     try {
-      await this.#request(connection, () =>
-        connection.client.loadSession(id, reference.workspace, [], verify),
+      await this.#historyFrame(checks, (verify) =>
+        this.#request(connection, () =>
+          connection.client.loadSession(id, reference.workspace, [], verify),
+        ),
       );
-      await this.#request(connection, () => connection.client.closeSession(id, verify));
+      await this.#historyFrame(checks, (verify) =>
+        this.#request(connection, () => connection.client.closeSession(id, verify)),
+      );
       if (rejected) throw unavailable();
       return updates;
     } finally {
@@ -386,32 +440,38 @@ export class AntigravitySharedProcess {
           changing = false;
         }
       });
-    reference.readHistory = (verify) =>
+    reference.readHistory = (checks) =>
       change(async () => {
         const prompt = reference.turnUncertain ?? connection.client.activePromptId(id);
         if (prompt !== undefined) {
-          verify();
+          checks.verifyRead();
           throw new ActiveTurnHistoryBusy(
             String(prompt),
             reference.turnUncertain !== undefined,
             reference.turnItems,
           );
         }
-        await this.#request(connection, () => connection.client.closeSession(id, verify));
+        const close = () =>
+          this.#historyFrame(checks, (verify) =>
+            this.#request(connection, () => connection.client.closeSession(id, verify)),
+          );
+        await close();
         try {
-          const updates = await this.#loadHistory(connection, id, reference, verify);
-          const configuration = await this.#resume(connection, id, reference, verify);
+          const updates = await this.#loadHistory(connection, id, reference, checks);
+          const configuration = await this.#historyFrame(checks, (verify) =>
+            this.#resume(connection, id, reference, verify),
+          );
           await reference.restored?.(configuration, (key, value) =>
-            this.#request(connection, () =>
-              connection.client.setConfigOption(id, key, value, verify),
+            this.#historyFrame(checks, (verify) =>
+              this.#request(connection, () =>
+                connection.client.setConfigOption(id, key, value, verify),
+              ),
             ),
           );
           return updates;
         } catch (error) {
-          // If the session resumed but readback failed, close the unverified attachment.
-          await this.#request(connection, () => connection.client.closeSession(id, verify)).catch(
-            () => undefined,
-          );
+          // If the session resumed but readback failed, close it only while the write proof holds.
+          await close().catch(() => undefined);
           this.#forget(connection, id, reference);
           throw error;
         }
@@ -588,7 +648,7 @@ export class AntigravitySharedProcess {
     connection.client.shutdown();
   }
 
-  async #connection(expectedSlot?: string) {
+  async #connection(expectedSlot?: string, beforeStart?: () => Promise<void>) {
     if (this.#stopping.signal.aborted || this.#uncertain) throw unavailable();
     if (this.#starting) return this.#starting;
     if (this.#current) {
@@ -596,7 +656,7 @@ export class AntigravitySharedProcess {
       if (!this.#current.client.transportOpen) throw unavailable();
       return this.#current;
     }
-    this.#starting = this.#start(expectedSlot);
+    this.#starting = this.#start(expectedSlot, beforeStart);
     try {
       return await this.#starting;
     } finally {
@@ -604,7 +664,7 @@ export class AntigravitySharedProcess {
     }
   }
 
-  async #start(expectedSlot?: string): Promise<Connection> {
+  async #start(expectedSlot?: string, beforeStart?: () => Promise<void>): Promise<Connection> {
     const { dataDir, authBase, bindingHostId, executable } = this.options;
     let unlock: (() => void) | undefined;
     let lease: SharedSlotLeaseHandle | undefined;
@@ -636,6 +696,8 @@ export class AntigravitySharedProcess {
     };
 
     try {
+      // A history reader must prove write access before process recovery or startup.
+      if (beforeStart) await beforeStart();
       const ownership = this.host.lock(authBase, dataDir);
       unlock = ownership.unlock;
       let previous: ReturnType<typeof readSharedSlotLease>;
@@ -676,6 +738,7 @@ export class AntigravitySharedProcess {
       const spacing = lastActivity + START_SPACING_MS - this.host.now();
       if (spacing > 0) await this.host.wait(spacing, this.#stopping.signal);
       this.#stopping.signal.throwIfAborted();
+      if (beforeStart) await beforeStart();
       if (ownership.ownershipExisted && !previous?.process)
         this.host.scanOwnership(authBase, executable);
       const slotId = reusable ?? randomUUID();
@@ -697,6 +760,7 @@ export class AntigravitySharedProcess {
         antigravitySharedSlotPath(dataDir, slotId),
         settleExit,
         this.beforeLoginRetirement,
+        beforeStart,
       );
       childStarted = true;
       if (exited) throw unavailable();
@@ -740,11 +804,12 @@ export class AntigravitySharedProcess {
       if (!client.supportsSharedLifecycle()) throw unavailable();
       void this.#readEvents(connection);
       return connection;
-    } catch {
+    } catch (error) {
       if (connection) this.#shutdown(connection);
       else if (!childStarted) settleExit();
       // Without positive exit evidence, this host keeps the root locked.
       else if (!exited) this.#uncertain = true;
+      if (!childStarted && error instanceof AcpUndispatchedError) throw error;
       throw unavailable();
     }
   }

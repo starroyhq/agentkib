@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -2022,6 +2024,61 @@ it.each(["missing", "present"] as const)(
       expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
       expect(prompts.map(promptText)).toEqual(["Send only after relisting"]);
       f.peer("test-worker").finish(prompts[0]!.id);
+    }
+  },
+);
+
+it.each(["matched", "metadata-only", "missing", "failed"] as const)(
+  "requires this native listing before resolving or sending to a default CLI summary (%s)",
+  async (listing) => {
+    const id = "12345678-1234-1234-1234-123456789abc";
+    const f = await fixture({ offlineLead: true, workerRef: id });
+    f.trajectory.mockRestore();
+    const root = join(f.root, ".gemini", "antigravity-cli");
+    await mkdir(join(root, "conversations"), { recursive: true });
+    const trajectory = new DatabaseSync(join(root, "conversations", id + ".db"));
+    trajectory.exec("CREATE TABLE steps(uid TEXT PRIMARY KEY)");
+    trajectory.close();
+    const summaries = new DatabaseSync(join(root, "conversation_summaries.db"));
+    try {
+      summaries.exec(
+        "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, last_modified_time TEXT, raw_summary BLOB)",
+      );
+      summaries
+        .prepare("INSERT INTO conversation_summaries VALUES(?,?,?,?,?)")
+        .run(
+          id,
+          "Local summary",
+          JSON.stringify([pathToFileURL(join(f.root, "workspace")).href]),
+          null,
+          null,
+        );
+    } finally {
+      summaries.close();
+    }
+    const { list, listing: native } = f.useNativeResolution();
+    if (listing === "metadata-only")
+      list.mockResolvedValue({
+        sessions: native.sessions.map((row) => ({ ...row, availability: "metadata-only" })),
+        incomplete: false,
+      });
+    if (listing === "missing") list.mockResolvedValue({ sessions: [], incomplete: false });
+    if (listing === "failed") list.mockRejectedValue(new Error("Synthetic list failure"));
+    const run = f.makeRuntime("default-cli-list-evidence");
+    const result = await run.direct(f.workerId!, "send", { text: "Synthetic send" }, true);
+    if (listing !== "matched") {
+      const reason = listing === "failed" ? "antigravity-acp-list" : "session-unavailable";
+      expect(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched", reason });
+      if (listing !== "metadata-only")
+        await expect(f.readers.events({ sessionId: f.workerId!, limit: 10 })).rejects.toThrow(
+          reason,
+        );
+      expect(f.peers.flatMap(({ frames }) => frames)).toEqual([]);
+    } else {
+      expect(result).toMatchObject({ accepted: true });
+      const peer = f.peer(id);
+      expect(peer.prompts()).toHaveLength(1);
+      peer.finish(peer.prompts()[0]!.id);
     }
   },
 );

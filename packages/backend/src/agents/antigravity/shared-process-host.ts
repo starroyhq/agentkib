@@ -76,7 +76,7 @@ const host: AntigravitySharedProcessHost = {
   },
   now: Date.now,
   wait: (ms, signal) => delay(ms, undefined, { signal }),
-  async spawn(options, slotDir, onExit, beforeLoginRetirement) {
+  async spawn(options, slotDir, onExit, beforeLoginRetirement, checkBeforeSpawn) {
     const { dataDir, authBase, executable, environment, launchRevision } = options;
     if (canonicalize(dataDir) !== dataDir) throw new Error("session-unavailable");
     ensurePrivateDirectory(path.join(dataDir, "antigravity"));
@@ -88,6 +88,7 @@ const host: AntigravitySharedProcessHost = {
       confirmExit = resolve;
     });
     let childIdentity: ReturnType<typeof macProcessExecutableIdentity>;
+    if (checkBeforeSpawn) await checkBeforeSpawn();
     return AntigravityAcp.spawn(
       ticket,
       ["acp", "--gemini-dir", authBase, "--app-data-dir", path.relative(authBase, slotDir)],
@@ -130,8 +131,8 @@ function childEnvironment(environment: NodeJS.ProcessEnv) {
   return inherited;
 }
 
-/** There is one in-process owner per canonical auth root across provider instances. */
-export function antigravitySharedProcess(options: AntigravitySharedProcessOptions) {
+/** Search may use the already established owner without creating a competing process. */
+export function existingAntigravitySharedProcess(options: AntigravitySharedProcessOptions) {
   if (
     process.platform !== "darwin" ||
     canonicalize(options.authBase) !== options.authBase ||
@@ -148,6 +149,12 @@ export function antigravitySharedProcess(options: AntigravitySharedProcessOption
       throw new Error("session-unavailable");
     return previous;
   }
+}
+
+/** There is one in-process owner per canonical auth root across provider instances. */
+export function antigravitySharedProcess(options: AntigravitySharedProcessOptions) {
+  const previous = existingAntigravitySharedProcess(options);
+  if (previous) return previous;
   const owner = new AntigravitySharedProcess(options, host);
   owners.set(options.authBase, owner);
   return owner;

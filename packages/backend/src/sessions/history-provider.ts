@@ -67,6 +67,8 @@ export type HistorySource = {
   native: NativeSession;
   workspace: string;
   transcript?: string;
+  /** Opaque, request-scoped evidence for a provider-bound source. */
+  proof?: string;
 };
 
 export type HistoryEventRead = HistorySource & {
@@ -81,6 +83,7 @@ export type HistoryImageRead = HistorySource & { imageId: string };
 export type HistoryDocumentRead = HistorySource & {
   summary: HistorySummary;
   options?: DocumentOptions;
+  existingSharedOwnerOnly?: true;
 };
 
 type NativeSource = {
@@ -121,7 +124,11 @@ export type SessionHistoryProvider = {
     collection: SessionCollection,
     matches?: (nativeRef: string) => boolean,
   ): NativeListing;
-  resolve?(id: string, workspace: string): Awaitable<HistorySource | undefined>;
+  resolve?(
+    id: string,
+    workspace: string,
+    cursor?: string | null,
+  ): Awaitable<HistorySource | undefined>;
   resolveCollection?(
     id: string,
     collection: SessionCollection,
@@ -129,6 +136,7 @@ export type SessionHistoryProvider = {
   events(input: HistoryEventRead): Awaitable<ConversationEventPage>;
   image?(input: HistoryImageRead): Awaitable<{ mimeType: string; base64: string }>;
   document?(input: HistoryDocumentRead): Awaitable<SessionDocument>;
+  resolveHostDocument?(id: string, workspace: string): HistorySource | undefined;
   hostDocument?(
     sessionId: string,
     summary: HistorySummary,
@@ -153,7 +161,7 @@ export type SessionHistoryProvider = {
 };
 
 export type SessionHistoryContext = {
-  store: SessionIdentity & Pick<SessionStore, "identitySalt">;
+  store: SessionIdentity & Pick<SessionStore, "identitySalt" | "workspacePath">;
   providerEnvironment?: {
     dataDir: string;
     environment: NodeJS.ProcessEnv;

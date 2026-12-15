@@ -472,6 +472,24 @@ export async function readHistorySearchSource(
         break;
       }
       case "antigravity": {
+        if (resolved.proof !== undefined) {
+          sink.fingerprint(resolved.proof);
+          const document = await readSourceSnapshot(sink, () =>
+            readers.documentFromSource(resolved, undefined, true),
+          ).catch((error: unknown) => {
+            check();
+            if (
+              error instanceof Error &&
+              ["session-read-only", "session-unavailable"].includes(error.message)
+            )
+              throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable, { cause: error });
+            throw error;
+          });
+          sink.limit("unsupported-text-content");
+          sink.limit("unsupported-tool-content");
+          await emitTurns(document.turns, sink);
+          break;
+        }
         const writer = new AntigravityWriter();
         const permit = antigravityReadPermit(input.environment, providerPolicy);
         const ref = native.native_ref;
@@ -627,7 +645,7 @@ export async function readHistorySearchSource(
       current.transcript !== transcript
     )
       throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
-    if (nativeEvidence(current.native) !== originalNative)
+    if (current.proof !== resolved.proof || nativeEvidence(current.native) !== originalNative)
       throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
     check();
     return {

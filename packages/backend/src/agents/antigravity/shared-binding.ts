@@ -31,6 +31,22 @@ export function sharedAntigravityStore(
   });
 }
 
+export function recoverableAntigravityProcess(
+  dataDir: string,
+  authBase: string,
+  pid: number,
+  executable: string,
+): boolean {
+  const lease = readSharedSlotLease(dataDir, authBase);
+  if (!lease?.process || lease.process.pid !== pid) return false;
+  const observed = macProcessExecutableIdentity(pid);
+  return (
+    observed?.startTime === lease.process.startTime &&
+    observed.pgid === lease.process.pgid &&
+    observed.executable === executable
+  );
+}
+
 export class AntigravitySharedBindings {
   constructor(
     private readonly host: {
@@ -62,14 +78,7 @@ export class AntigravitySharedBindings {
     } catch {
       return false;
     }
-    const lease = readSharedSlotLease(dataDir, authBase);
-    if (!lease?.process || lease.process.pid !== pid) return false;
-    const observed = macProcessExecutableIdentity(pid);
-    return (
-      observed?.startTime === lease.process.startTime &&
-      observed.pgid === lease.process.pgid &&
-      observed.executable === executable
-    );
+    return recoverableAntigravityProcess(dataDir, authBase, pid, executable);
   };
 
   connection(executable: string, binding?: ManagedBinding) {

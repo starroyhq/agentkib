@@ -397,6 +397,8 @@ export class AntigravityTargets {
     if (resolved.native.native_ref.startsWith("antigravity-local-v1-"))
       throw new Error("session-read-only");
     if (resolved.native.sidechain) throw new Error("auxiliary-session-not-controllable");
+    if (!read && resolved.native.availability !== "readable")
+      throw new AcpUndispatchedError("session-unavailable");
     const nativeId = resolved.native.native_ref;
     const workspace = canonicalize(resolved.workspace);
     const workspaceId = summary.workspace_id;
@@ -447,7 +449,7 @@ export class AntigravityTargets {
       return null;
     this.verifyBinding(id, resident);
     const { nativeId, workspace, binding } = resident;
-    const version = shared.source(binding)?.proveSharedWorkspace(nativeId, workspace);
+    const version = shared.source(binding)?.proveSharedWorkspace(nativeId, workspace, "read");
     if (
       !version?.cli ||
       version.cliDatabaseIdentity !== resident.idleCliVersion.cliDatabaseIdentity

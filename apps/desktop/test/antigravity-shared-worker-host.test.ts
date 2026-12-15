@@ -20,6 +20,7 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { expect, it, vi, onTestFinished } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
@@ -32,6 +33,9 @@ import {
 } from "../../../packages/backend/src/sessions/shared-slot-leases";
 import * as processIdentity from "../../../packages/backend/src/mac-owned-process-tree";
 import { Commands } from "../../../packages/backend/src/commands";
+import { readHistorySearchSource } from "../../../packages/backend/src/history-search-source";
+import { CONTENT_SEARCH_BUDGET } from "../../../packages/backend/src/history-search-store";
+import { HistorySearchWorker } from "../../../packages/backend/src/history-search-worker";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   ActiveTurnHistoryBusy,
@@ -42,6 +46,7 @@ import {
   snapshotHistoryFromPage,
 } from "../../../packages/backend/src/session-snapshot-history";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { UNRETAINED_CURSOR } from "../../../packages/backend/src/session-paging";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
@@ -49,7 +54,10 @@ import {
   readManagedBinding,
   retireManagedBinding,
 } from "../../../packages/backend/src/sessions/managed-bindings";
-import { antigravityWriterPresent } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
+import {
+  AntigravityWriter,
+  antigravityWriterPresent,
+} from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { projectSettings } from "../electron/main/web/session-projection";
@@ -162,7 +170,8 @@ function fixture(
         terminate: async () => true,
         now: () => 1_797_000_000_000,
         wait: async () => {},
-        async spawn(_options, slot, onExit) {
+        async spawn(_options, slot, onExit, _retire, beforeSpawn) {
+          if (beforeSpawn) await beforeSpawn();
           launches++;
           closeOwner = onExit;
           slotDir = slot;
@@ -325,6 +334,7 @@ function fixture(
         },
       })),
   );
+  vi.spyOn(processHost, "existingAntigravitySharedProcess").mockImplementation(() => owner);
   const web = new WebReadRequests(
     store,
     readers,
@@ -379,6 +389,62 @@ function fixture(
   const nativeId = (sessionId: string) => store.sessions.nativeRefHint(sessionId)!;
   return {
     create,
+    workspace,
+    searchInput: (sessionId: string) => ({
+      sessionId,
+      summary: store.sessions.get(sessionId)!,
+      workspacePath: workspace,
+      environment: { ...env, PATH: home },
+      providerPolicyDataDir: data,
+      identitySalt: store.sessions.identitySalt(),
+      profiles: [],
+    }),
+    searchCachePath: path.join(data, "fixture-search.sqlite"),
+    addAppSearchBody(id: string) {
+      const root = path.join(home, ".gemini", "antigravity", "conversations");
+      mkdirSync(root, { recursive: true });
+      writeFileSync(path.join(root, id + ".pb"), "Synthetic App trajectory");
+      const db = new DatabaseSync(path.join(root, "..", "conversation_summaries.db"));
+      try {
+        db.exec(`CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT,
+          workspace_uris TEXT, last_modified_time TEXT, raw_summary BLOB);
+          CREATE TABLE conversations_fts(conversation_id TEXT, chunk_index INTEGER,
+            chunk_first_step INTEGER, chunk_last_step INTEGER, user_body TEXT, agent_body TEXT,
+            user_step_byte_offsets BLOB, agent_step_byte_offsets BLOB);`);
+        db.prepare("INSERT INTO conversation_summaries VALUES(?,?,?,?,NULL)").run(
+          id,
+          "App duplicate",
+          JSON.stringify([pathToFileURL(workspace).href]),
+          "2026-12-12T00:00:00Z",
+        );
+        db.prepare("INSERT INTO conversations_fts VALUES(?,0,0,1,?,?,?,?)").run(
+          id,
+          "App question",
+          "App reply",
+          Buffer.from("[[0,0]]"),
+          Buffer.from("[[1,0]]"),
+        );
+      } finally {
+        db.close();
+      }
+    },
+    addSharedSearchBody(id: string) {
+      const db = new DatabaseSync(path.join(slotDir, "conversation_summaries.db"));
+      try {
+        db.exec(`CREATE TABLE IF NOT EXISTS conversations_fts(conversation_id TEXT, chunk_index INTEGER,
+          chunk_first_step INTEGER, chunk_last_step INTEGER, user_body TEXT, agent_body TEXT,
+          user_step_byte_offsets BLOB, agent_step_byte_offsets BLOB)`);
+        db.prepare("INSERT INTO conversations_fts VALUES(?,0,0,1,?,?,?,?)").run(
+          id,
+          "Original question",
+          "Original reply",
+          Buffer.from("[[0,0]]"),
+          Buffer.from("[[1,0]]"),
+        );
+      } finally {
+        db.close();
+      }
+    },
     tool(sessionId: string, toolCallId: string) {
       respond({
         method: "session/update",
@@ -395,6 +461,11 @@ function fixture(
       const root = path.join(home, ".gemini", "antigravity", "conversations");
       mkdirSync(root, { recursive: true });
       writeFileSync(path.join(root, id + ".pb"), "Synthetic App trajectory");
+    },
+    damageIdeTrajectory(id: string) {
+      mkdirSync(path.join(home, ".gemini", "antigravity-ide", "conversations", id + ".pb"), {
+        recursive: true,
+      });
     },
     replaceTrajectory(id: string) {
       const file = path.join(slotDir, "conversations", id + ".db");
@@ -512,35 +583,86 @@ function fixture(
   };
 }
 
-it("keeps shared history on its own source when the App has the same native ID", async () => {
+it.each([false, true])(
+  "refuses shared history management frames without write evidence (cold=%s)",
+  async (cold) => {
+    for (const conflict of ["same native ID in the App", "external writer"] as const) {
+      const f = fixture();
+      const { sessionId } = await f.create();
+      await f.finishTurn(sessionId);
+      if (cold) expect(f.confirmExit()).toBe(true);
+      const nativeId = f.nativeId(sessionId);
+      if (conflict === "same native ID in the App") f.addAppTrajectory(nativeId);
+      else
+        vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(
+          "session-open-elsewhere",
+        );
+      const start = f.writes.length;
+      await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+        conflict === "external writer" ? "session-open-elsewhere" : "session-read-only",
+      );
+      expect(f.writes.slice(start)).toEqual([]);
+    }
+  },
+);
+
+it.each([false, true])(
+  "browses the proven shared index with no native frames when the same ID is in the App (cold=%s)",
+  async (cold) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const nativeId = f.nativeId(sessionId);
+    f.addSharedSearchBody(nativeId);
+    f.addAppSearchBody(nativeId);
+    if (cold) expect(f.confirmExit()).toBe(true);
+    const probe = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+    probe.mockClear().mockResolvedValue("session-unavailable");
+    const start = f.writes.length;
+    const read = (cursor?: string) => f.readers.events({ sessionId, limit: 1, cursor });
+    const first = await read();
+    expect(first).toMatchObject({
+      events: [{ content: "Original reply" }],
+      warnings: ["history.warning.partial"],
+      next_cursor: expect.any(String),
+    });
+    await expect(read(first.next_cursor!)).resolves.toMatchObject({
+      events: [{ content: "Original question" }],
+      next_cursor: null,
+    });
+    await expect(f.readers.document(sessionId)).resolves.toMatchObject({
+      turns: [
+        { role: "user", blocks: [{ text: "Original question" }] },
+        { role: "assistant", blocks: [{ text: "Original reply" }] },
+      ],
+      losses: expect.arrayContaining([{ code: "source-content-truncated", count: 1 }]),
+    });
+    expect(probe).not.toHaveBeenCalled();
+    expect(f.writes.slice(start)).toEqual([]);
+    f.replaceTrajectory(nativeId);
+    await expect(read(first.next_cursor!)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+    expect(f.writes.slice(start)).toEqual([]);
+  },
+);
+
+it("rechecks write proof at a cold history startup before spawning ACP", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
-  const nativeId = f.nativeId(sessionId);
-  f.addAppTrajectory(nativeId);
-  await expect(f.readers.events({ sessionId, limit: 10 })).resolves.toMatchObject({
-    events: [{ content: "Stored shared reply" }],
-  });
-  const live = await f.live(sessionId);
-  const promptCount = () => f.writes.filter(({ method }) => method === "session/prompt").length;
-  const before = promptCount();
-  expect(
-    await f.web.managedControl({
-      operation: "send",
-      sessionId,
-      deviceId,
-      requestId: randomUUID(),
-      expectedRevision: live.revision,
-      runtimeBootId: live.runtimeBootId,
-      experimentalEnabled: true,
-      text: "Must not write into a conflicting route",
-    }),
-  ).toMatchObject({
-    accepted: false,
-    controlOutcome: "not-dispatched",
-    reason: "session-read-only",
-  });
-  expect(promptCount()).toBe(before);
+  expect(f.confirmExit()).toBe(true);
+  const prior = f.writes.length;
+  const probe = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+  probe
+    .mockReset()
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce(null)
+    .mockImplementationOnce(async () => {
+      f.addAppTrajectory(f.nativeId(sessionId));
+      return null;
+    });
+  await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow("session-read-only");
+  expect(f.launches()).toBe(1);
+  expect(f.writes.slice(prior)).toEqual([]);
 });
 
 it("reports a busy first turn on expiry and replay without resending when capacity returns", async () => {
@@ -895,6 +1017,24 @@ it("reads the idle session through the shared transport while leaving the runnin
   expect(f.launches()).toBe(1);
 });
 
+it.each(["events", "document"] as const)(
+  "pins the shared trajectory before %s leaves initial resolution",
+  async (method) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const before = f.writes.length;
+    const result =
+      method === "events"
+        ? f.readers.events({ sessionId, limit: 10 })
+        : f.readers.document(sessionId);
+    // Initial resolve has already verified the binding and physical DB synchronously.
+    f.replaceTrajectory(f.nativeId(sessionId));
+    await expect(result).rejects.toThrow("session-unavailable");
+    expect(f.writes.slice(before)).toEqual([]);
+  },
+);
+
 it("keeps a shared-history cursor on its original physical database", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
@@ -909,6 +1049,66 @@ it("keeps a shared-history cursor on its original physical database", async () =
   f.replaceTrajectory(f.nativeId(sessionId));
   await expect(readOlder()).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
   expect(f.writes.filter(({ method }) => method === "session/load")).toHaveLength(1);
+});
+
+it("does not resolve or replay the default source with a shared cursor after binding loss", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  f.paginateHistory();
+  const first = await f.readers.events({ sessionId, limit: 1 });
+  expect(first.events).toMatchObject([{ content: "Stored shared reply" }]);
+  expect(first.next_cursor).not.toBeNull();
+
+  const original = await f.readers.resolve(sessionId);
+  vi.spyOn(f.readers.antigravityWriter, "refusal").mockResolvedValue(null);
+  vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+    executable: "synthetic",
+    args: ["acp"],
+  });
+  const list = vi
+    .spyOn(AntigravitySessions.prototype, "list")
+    .mockResolvedValue({ sessions: [original.native], incomplete: false });
+  const replay = vi.spyOn(AntigravitySessions.prototype, "readReplay").mockResolvedValue({
+    session: {
+      id: f.nativeId(sessionId),
+      workspace: original.workspace,
+      title: null,
+      created_at: null,
+      updated_at: null,
+    },
+    updates: [
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Other source" } },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Other reply" } },
+    ],
+  });
+  const ledger = path.join(f.web.dataDir, "codex-managed", "executions.sqlite");
+  renameSync(ledger, ledger + ".held");
+  try {
+    await expect(
+      f.readers.events({ sessionId, cursor: first.next_cursor, limit: 1 }),
+    ).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+    expect(list).not.toHaveBeenCalled();
+    expect(replay).not.toHaveBeenCalled();
+  } finally {
+    renameSync(ledger + ".held", ledger);
+  }
+});
+
+it("keeps a shared cursor across background reads which retain no cursor", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  f.paginateHistory();
+  const first = await f.readers.events({ sessionId, limit: 1 });
+  expect(first.next_cursor).not.toBeNull();
+  for (let i = 0; i < 4; i++) {
+    const transient = await f.readers.events({ sessionId, limit: 1, retainCursor: false });
+    expect(transient.next_cursor).toBe(UNRETAINED_CURSOR);
+  }
+  await expect(
+    f.readers.events({ sessionId, cursor: first.next_cursor, limit: 1 }),
+  ).resolves.toMatchObject({ events: [{ content: "Stored shared question" }] });
 });
 
 it("reopens a waiting Worker with live controls when native history would interrupt its turn", async () => {
@@ -1157,6 +1357,44 @@ it("does not detach a resident idle Worker on every subscription poll and rechec
   expect(loads()).toHaveLength(2);
 });
 
+it.each(["App file", "damaged IDE file", "unknown writer"] as const)(
+  "keeps the verified subscription snapshot for a same-ID conflict or failed write probe: %s",
+  async (conflict) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const snapshot = await f.live(sessionId);
+    const provider = f.web.sessionProviders.require("antigravity");
+    const cache = new SessionSnapshotHistory();
+    const read = () =>
+      cache.read(
+        sessionId,
+        async () => provider.snapshotHistoryVersion!(sessionId, snapshot, 0n),
+        async () =>
+          snapshotHistoryFromPage(
+            await f.web.request({
+              operation: "events",
+              sessionId,
+              limit: 100,
+              retainCursor: false,
+            }),
+            f.web.dataDir,
+            sessionId,
+          ),
+      );
+    const original = await read();
+    expect(original.items).toMatchObject([{ content: "Stored shared reply" }]);
+    const start = f.writes.length;
+    if (conflict === "App file") f.addAppTrajectory(f.nativeId(sessionId));
+    if (conflict === "damaged IDE file") f.damageIdeTrajectory(f.nativeId(sessionId));
+    const probe = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+    probe.mockClear().mockResolvedValue("session-unavailable");
+    expect(await read()).toEqual(original);
+    expect(probe).not.toHaveBeenCalled();
+    expect(f.writes.slice(start)).toEqual([]);
+  },
+);
+
 it("invalidates idle history on revision, launch or database identity changes", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
@@ -1224,12 +1462,17 @@ it.each([false, true])(
       vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(
         "session-open-elsewhere",
       );
+    const afterLoad = f.writes.length;
+    const settledRead = revoked
+      ? expect(reading).rejects.toThrow("session-open-elsewhere")
+      : reading;
     release();
-    await reading;
+    await settledRead;
+    if (revoked) expect(f.writes.slice(afterLoad)).toEqual([]);
     const result = await pending;
     expect(result).toMatchObject(
       revoked
-        ? { accepted: false, controlOutcome: "not-dispatched", reason: "session-open-elsewhere" }
+        ? { accepted: false, controlOutcome: "not-dispatched", reason: "operation-busy" }
         : { accepted: true },
     );
     expect(revalidate).toHaveBeenCalledTimes(revoked ? 0 : 1);
@@ -1499,8 +1742,11 @@ it("rechecks the writer before exposing shared settings after a resident history
     options: composerChoices,
   });
   vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue("session-open-elsewhere");
+  const afterLoad = f.writes.length;
+  const refused = expect(history).rejects.toThrow("session-open-elsewhere");
   release();
-  await history;
+  await refused;
+  expect(f.writes.slice(afterLoad)).toEqual([]);
   expect(await settings).toMatchObject({ available: false, reason: "session-open-elsewhere" });
 });
 
@@ -1643,3 +1889,92 @@ it("never probes a reused native ID after losing the in-memory session registry"
   expect(result).toMatchObject({ available: false, reason: "session-unavailable" });
   expect(f.binding(original.sessionId)).toEqual(binding);
 });
+
+it.each(["original slot", "same-ID App", "owner exited"] as const)(
+  "searches shared history only through the original owner: %s",
+  async (scenario) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const id = f.nativeId(sessionId);
+    if (scenario === "same-ID App") f.addAppSearchBody(id);
+    if (scenario === "owner exited") expect(f.confirmExit()).toBe(true);
+    vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+    vi.spyOn(AntigravityWriter.prototype, "sharedRefusal").mockResolvedValue(null);
+    vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+      executable: "synthetic",
+      args: ["acp"],
+    });
+    const defaultReplay = vi.spyOn(AntigravitySessions.prototype, "readReplay").mockResolvedValue({
+      session: { id, workspace: f.workspace, title: null, created_at: null, updated_at: null },
+      updates: [
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Default reply" } },
+      ],
+    });
+    const before = f.writes.length;
+    const records: string[] = [];
+    const search = readHistorySearchSource(f.searchInput(sessionId), ({ content }) => {
+      records.push(content);
+    });
+    if (scenario === "original slot") {
+      await expect(search).resolves.toMatchObject({ recordCount: 1 });
+      expect(records).toEqual(["Stored shared reply"]);
+      expect(
+        f.writes.slice(before).filter(({ method }) => method === "session/load"),
+      ).toMatchObject([{ params: { sessionId: id } }]);
+    } else {
+      await expect(search).rejects.toThrow("history-source-unavailable");
+      expect(records).toEqual([]);
+      expect(f.writes.slice(before)).toEqual([]);
+    }
+    expect(defaultReplay).not.toHaveBeenCalled();
+    expect(f.launches()).toBe(1);
+  },
+);
+
+it.each([false, true])(
+  "the packaged search worker only indexes a verified shared text source (indexed=%s)",
+  async (indexed) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const nativeId = f.nativeId(sessionId);
+    f.addAppSearchBody(nativeId);
+    if (indexed) f.addSharedSearchBody(nativeId);
+    const worker = new HistorySearchWorker(f.searchCachePath, true, CONTENT_SEARCH_BUDGET, {
+      workerFilename: path.resolve("dist-electron/backend-history-search.cjs"),
+    });
+    onTestFinished(() => worker.close());
+    await worker.request("init", {});
+    const session = {
+      sessionId,
+      workspaceId,
+      agent: "antigravity",
+      title: "Synthetic bound session",
+      updatedAt: null,
+      archived: false,
+      ownerKey: "synthetic owner",
+    };
+    const before = f.writes.length;
+    const index = worker.request("index", { source: f.searchInput(sessionId), session });
+    if (indexed) {
+      await index;
+      await expect(
+        worker.request("query", {
+          allowedSessionIds: [sessionId],
+          owners: [session],
+          query: { query: "Original reply" },
+        }),
+      ).resolves.toMatchObject({ hits: [{ snippet: "Original reply", location: { sessionId } }] });
+    } else await expect(index).rejects.toThrow("history-source-unavailable");
+    await expect(
+      worker.request("query", {
+        allowedSessionIds: [sessionId],
+        owners: [session],
+        query: { query: "App reply" },
+      }),
+    ).resolves.toMatchObject({ hits: [] });
+    expect(f.writes.slice(before)).toEqual([]);
+    expect(f.launches()).toBe(1);
+  },
+);

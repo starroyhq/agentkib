@@ -490,6 +490,10 @@ export class SessionIndex {
           agent === "antigravity"
             ? await this.readers.list(agent, workspace, {
                 indexedSessionIds: this.store.indexedSessionIds(workspaceId, agent),
+                catalogScan: {
+                  generation: epoch,
+                  current: () => !this.#closed && epoch === this.#epoch,
+                },
               })
             : await this.readers.list(agent, workspace);
         this.#assertCurrent(epoch);

@@ -18,6 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import {
@@ -29,6 +30,7 @@ import {
   antigravityWriterPresent,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
+import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import * as resolution from "../../../packages/backend/src/command-resolution";
 import { Commands } from "../../../packages/backend/src/commands";
 import { executeHandoffRead } from "../../../packages/backend/src/handoff-read-tasks";
@@ -160,6 +162,209 @@ reply({});
   };
   return { environment, log };
 }
+
+function addDefaultCliRecords(
+  f: ReturnType<typeof fixture>,
+  rows: Array<{ id: string; workspace: string; title: string; raw?: Uint8Array }>,
+) {
+  const root = path.join(f.home, ".gemini/antigravity-cli");
+  mkdirSync(path.join(root, "conversations"), { recursive: true });
+  const summary = path.join(root, "conversation_summaries.db");
+  const db = new DatabaseSync(summary);
+  try {
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY,title TEXT,workspace_uris TEXT,last_modified_time TEXT,raw_summary BLOB)",
+    );
+    const add = db.prepare("INSERT INTO conversation_summaries VALUES(?,?,?,?,?)");
+    for (const { id, workspace, title, raw } of rows) {
+      add.run(
+        id,
+        title,
+        JSON.stringify([pathToFileURL(workspace).href]),
+        "2026-11-10T00:00:00Z",
+        raw ?? null,
+      );
+      const trajectory = new DatabaseSync(path.join(root, "conversations", id + ".db"));
+      try {
+        trajectory.exec("CREATE TABLE steps(uid TEXT PRIMARY KEY)");
+      } finally {
+        trajectory.close();
+      }
+    }
+  } finally {
+    db.close();
+  }
+  return { root, summary };
+}
+
+function useDefaultCliListing(f: ReturnType<typeof fixture>, revision = () => 1) {
+  const history = new AntigravityHistory(
+    { HOME: f.home, AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" },
+    { providerPolicy: { launchRevision: revision } },
+  );
+  return history;
+}
+
+it("attributes a damaged default CLI summary only to its verified workspace", async () => {
+  const f = fixture();
+  const other = path.join(f.home, "elsewhere");
+  mkdirSync(other);
+  addDefaultCliRecords(f, [
+    { id: ID, workspace: f.workspace, title: "Healthy CLI" },
+    { id: SECOND, workspace: other, title: "Damaged CLI", raw: Buffer.from([0x80]) },
+  ]);
+  const h = useDefaultCliListing(f);
+  const probe = vi.spyOn(h.writer, "refusal").mockResolvedValue(null);
+  const acp = vi.spyOn(AntigravitySessions.prototype, "list").mockResolvedValue({
+    sessions: [],
+    incomplete: false,
+  });
+  try {
+    const [healthy, damaged] = await Promise.all([h.list(f.workspace), h.list(other)]);
+    expect(healthy).toMatchObject({
+      sessions: [{ native_ref: ID, title: "Healthy CLI", availability: "metadata-only" }],
+      incomplete: false,
+    });
+    expect(healthy.issues).toBeUndefined();
+    expect(damaged).toMatchObject({
+      sessions: [],
+      incomplete: true,
+      issues: [{ code: "antigravity-database-record", scope: "workspace", id: SECOND }],
+    });
+  } finally {
+    await h.close();
+    probe.mockRestore();
+    acp.mockRestore();
+  }
+});
+
+it.each(["same generation", "policy changed", "refresh invalidated", "root replaced"] as const)(
+  "coalesces default CLI reads only for the same policy, scan and source: %s",
+  async (change) => {
+    const f = fixture();
+    const before = addDefaultCliRecords(f, [{ id: ID, workspace: f.workspace, title: "Before" }]);
+    let policy = 1;
+    let refresh = 1n;
+    const h = useDefaultCliListing(f, () => policy);
+    const probe = vi.spyOn(h.writer, "refusal").mockResolvedValue("session-open-elsewhere");
+    const scan = vi.spyOn(AntigravityLocalStore.prototype, "listDefaultCli");
+    try {
+      const read = () => h.list(f.workspace, undefined, undefined, () => true, refresh);
+      const first = read();
+      if (change === "root replaced") {
+        renameSync(before.root, before.root + ".previous");
+        addDefaultCliRecords(f, [{ id: ID, workspace: f.workspace, title: "After" }]);
+      } else {
+        const db = new DatabaseSync(before.summary);
+        try {
+          db.exec("UPDATE conversation_summaries SET title='After'");
+        } finally {
+          db.close();
+        }
+      }
+      if (change === "policy changed") policy++;
+      if (change === "refresh invalidated") refresh++;
+      const [old, current] = await Promise.all([first, read()]);
+      if (change === "policy changed" || change === "root replaced")
+        expect(old.sessions).toEqual([]);
+      expect(current.sessions).toMatchObject([
+        { title: change === "same generation" ? "Before" : "After" },
+      ]);
+      expect(scan).toHaveBeenCalledTimes(change === "same generation" ? 1 : 2);
+      expect((await read()).sessions).toMatchObject([{ title: "After" }]);
+    } finally {
+      await h.close();
+      probe.mockRestore();
+      scan.mockRestore();
+    }
+  },
+);
+
+it("does not publish CLI metadata after the summary file changes during native listing", async () => {
+  const f = fixture();
+  const { summary } = addDefaultCliRecords(f, [
+    { id: ID, workspace: f.workspace, title: "Before" },
+  ]);
+  const h = useDefaultCliListing(f);
+  const probe = vi.spyOn(h.writer, "refusal").mockResolvedValue(null);
+  const acp = vi.spyOn(AntigravitySessions.prototype, "list").mockImplementationOnce(async () => {
+    renameSync(summary, summary + ".previous");
+    copyFileSync(summary + ".previous", summary);
+    return { sessions: [], incomplete: false };
+  });
+  try {
+    expect(await h.list(f.workspace)).toMatchObject({
+      sessions: [],
+      incomplete: true,
+      issues: [{ code: "antigravity-database-source", scope: "source" }],
+    });
+  } finally {
+    await h.close();
+    probe.mockRestore();
+    acp.mockRestore();
+  }
+});
+
+it.each(["available", "worker request fails"] as const)(
+  "projects nonempty default CLI metadata through the packaged history worker: %s",
+  async (state) => {
+    const f = fixture();
+    f.add(ID);
+    f.chunk(ID);
+    const other = path.join(f.home, "elsewhere");
+    mkdirSync(other);
+    addDefaultCliRecords(f, [{ id: SECOND, workspace: other, title: "Separate CLI" }]);
+    const h = new AntigravityHistory(
+      { HOME: f.home, AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" },
+      {
+        workerFilename: path.resolve("dist-electron/backend-antigravity-history.cjs"),
+        providerPolicy: { launchRevision: () => 1 },
+      },
+    );
+    const probe = vi.spyOn(h.writer, "refusal").mockResolvedValue(null);
+    const acp = vi.spyOn(AntigravitySessions.prototype, "list").mockResolvedValue({
+      sessions: [],
+      incomplete: false,
+    });
+    const postMessage = Worker.prototype.postMessage;
+    const posted: string[] = [];
+    const post = vi.spyOn(Worker.prototype, "postMessage").mockImplementation(function (
+      message,
+      ...rest
+    ) {
+      posted.push(message.method);
+      if (message.method === "cliRecords" && state === "worker request fails")
+        throw new Error("Synthetic CLI worker request failure");
+      return postMessage.call(this, message, ...rest);
+    });
+    try {
+      const [app, cli] = await Promise.all([h.list(f.workspace), h.list(other)]);
+      expect(posted.filter((method) => method === "cliRecords")).toHaveLength(1);
+      expect(app.sessions).toMatchObject([
+        { native_ref: antigravityLocalRef("app", ID), availability: "readable" },
+      ]);
+      if (state === "available") {
+        expect(app.incomplete).toBe(false);
+        expect(cli).toMatchObject({
+          sessions: [{ native_ref: SECOND, title: "Separate CLI", availability: "metadata-only" }],
+          incomplete: false,
+        });
+      } else {
+        expect(app.incomplete).toBe(true);
+        expect(cli).toMatchObject({
+          sessions: [],
+          incomplete: true,
+          issues: [{ code: "antigravity-database-source", scope: "source" }],
+        });
+      }
+    } finally {
+      await h.close();
+      probe.mockRestore();
+      acp.mockRestore();
+      post.mockRestore();
+    }
+  },
+);
 
 it("discovers a previously unindexed default CLI trajectory while the writer check refuses ACP", async () => {
   const f = fixture();
@@ -512,6 +717,102 @@ function antigravityCatalogIndex(backend: BackendStore, readers: SessionReaders)
     () => true,
   );
 }
+
+it.each([
+  "App first",
+  "App first, complete listing",
+  "App first, verified ACP row",
+  "CLI first",
+] as const)(
+  "keeps one directory row when the same ID appears in default CLI and App: %s",
+  async (order) => {
+    const f = fixture();
+    const data = path.join(f.home, "data");
+    const environment = { HOME: f.home, AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" };
+    const backend = new BackendStore(path.join(data, "agentkib.db"));
+    cleanup.push(() => backend.close());
+    backend.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      "workspace",
+      f.workspace,
+      "Synthetic workspace",
+      "healthy",
+      "2026-11-20T00:00:00Z",
+    );
+    const commands = new Commands();
+    const readers = new SessionReaders(
+      backend.sessions,
+      commands,
+      environment,
+      { profiles: () => [] },
+      undefined,
+      undefined,
+      new ProviderPolicy(data, environment),
+    );
+    cleanup.push(() => {
+      readers.close();
+      commands.close();
+    });
+    const writer = vi
+      .spyOn(readers.antigravityWriter, "refusal")
+      .mockResolvedValue(order.includes(",") ? null : "session-open-elsewhere");
+    const acp = vi.spyOn(AntigravitySessions.prototype, "list").mockResolvedValue({
+      sessions: [],
+      incomplete: false,
+    });
+    cleanup.push(() => {
+      writer.mockRestore();
+      acp.mockRestore();
+    });
+    const index = antigravityCatalogIndex(backend, readers);
+    cleanup.push(() => index.close());
+    const refresh = async () =>
+      (await index.refresh({ workspaceId: "workspace", force: true })).map(
+        ({ id, availability, title }) => [backend.sessions.nativeRefHint(id), availability, title],
+      );
+    const cli = () =>
+      addDefaultCliRecords(f, [{ id: ID, workspace: f.workspace, title: "CLI title" }]);
+    const app = () => {
+      f.add(ID);
+      f.chunk(ID);
+    };
+    const alias = antigravityLocalRef("app", ID);
+    if (order !== "CLI first") {
+      app();
+      expect(await refresh()).toEqual([[alias, "readable", "Synthetic title"]]);
+      cli();
+      if (order === "App first, verified ACP row")
+        acp.mockResolvedValue({
+          sessions: [
+            {
+              agent: "antigravity",
+              native_ref: ID,
+              title: "From native ACP",
+              origin: "interactive",
+              created_at: null,
+              updated_at: null,
+              message_count: null,
+              git_branch: null,
+              archived: false,
+              sidechain: false,
+              availability: "readable",
+            },
+          ],
+          incomplete: false,
+        });
+      const trajectory = path.join(f.app, "conversations", ID + ".pb");
+      renameSync(trajectory, trajectory + ".previous");
+      expect(await refresh()).toEqual([[alias, "readable", "Synthetic title"]]);
+      renameSync(trajectory + ".previous", trajectory);
+      expect(await refresh()).toEqual([[alias, "readable", "Synthetic title"]]);
+    } else {
+      cli();
+      expect(await refresh()).toEqual([[ID, "metadata-only", "CLI title"]]);
+      app();
+      expect(await refresh()).toEqual([[ID, "readable", "Synthetic title"]]);
+    }
+  },
+);
 
 describe("offline Antigravity histories", () => {
   it("catalog and history respect the live provider toggle and retain cached entries", async () => {

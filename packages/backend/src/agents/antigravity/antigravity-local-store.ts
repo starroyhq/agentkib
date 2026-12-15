@@ -48,6 +48,7 @@ type Metadata = Omit<AntigravityLocalRecord, "surface" | "workspace" | "availabi
 };
 type Row = Record<string, unknown>;
 type RecordScope = { id?: string; workspaces: string[] };
+type DefaultCliIssue = SessionListingIssue & { workspaces?: string[] };
 const directory = (surface: AntigravityLocalSurface) =>
   surface === "app" ? "antigravity" : "antigravity-ide";
 function absent(error: unknown) {
@@ -347,7 +348,7 @@ export class AntigravityLocalStore {
     access: "read" | "write" = "write",
   ): AntigravityTrajectoryVersion {
     if (!this.storage || !UUID.test(id)) throw new Error("session-unavailable");
-    const version = this.trajectoryVersion(id);
+    const version = this.trajectoryVersion(id, true, access === "write");
     if (!version.cliDatabaseIdentity || (access === "write" && version.appIde))
       throw new Error(version.cliDatabaseIdentity ? "session-read-only" : "session-unavailable");
     const root = this.#cliRoot();
@@ -364,7 +365,10 @@ export class AntigravityLocalStore {
       if (!databaseWorkspaces(row).some((cwd) => pathIdentity(cwd) === pathIdentity(workspace)))
         throw new Error("session-unavailable");
       source.verify();
-      if (this.trajectoryVersion(id).cliDatabaseIdentity !== version.cliDatabaseIdentity)
+      if (
+        this.trajectoryVersion(id, true, access === "write").cliDatabaseIdentity !==
+        version.cliDatabaseIdentity
+      )
         throw new Error("session-unavailable");
       return version;
     } finally {
@@ -373,7 +377,11 @@ export class AntigravityLocalStore {
   }
 
   /** Stat only. SQLite's shared-memory sidecar is also touched by readers. */
-  trajectoryVersion(id: string, includeCli = true): AntigravityTrajectoryVersion {
+  trajectoryVersion(
+    id: string,
+    includeCli = true,
+    includeAppIde = true,
+  ): AntigravityTrajectoryVersion {
     if (!UUID.test(id)) throw new Error("session-unavailable");
     const stem = `conversations/${id.toLowerCase()}`;
     const identity = (root: string | null, relative: string) => {
@@ -388,21 +396,42 @@ export class AntigravityLocalStore {
     const database = identity(cliRoot, `${stem}.db`);
     const wal = identity(cliRoot, `${stem}.db-wal`);
     if (wal && !database) throw new Error("session-unavailable");
-    const app = identity(safeRoot(this.#home(), "app"), `${stem}.pb`);
-    const ide = identity(safeRoot(this.#home(), "ide"), `${stem}.pb`);
+    const app = includeAppIde ? identity(safeRoot(this.#home(), "app"), `${stem}.pb`) : null;
+    const ide = includeAppIde ? identity(safeRoot(this.#home(), "ide"), `${stem}.pb`) : null;
     return {
       cli: database && JSON.stringify([database.version, wal?.version ?? null]),
       cliDatabaseIdentity: database?.fileId ?? null,
       appIde: app || ide ? JSON.stringify([app?.version ?? null, ide?.version ?? null]) : null,
     };
   }
+  #defaultCliSource() {
+    const root = safeRoot(this.#home(), "cli");
+    if (!root) return null;
+    const directory = lstatSync(root, { bigint: true });
+    if (!directory.isDirectory()) throw new Error("Unsafe Antigravity history root");
+    const summary = safeFile(root, "conversation_summaries.db", 512 * 1024 * 1024);
+    const file = summary && lstatSync(summary, { bigint: true });
+    if (file && !file.isFile()) throw new Error("Unsafe Antigravity history file");
+    return {
+      root,
+      identity: `${directory.dev}:${directory.ino}:${file ? `${file.dev}:${file.ino}` : ""}`,
+    };
+  }
+
+  defaultCliIdentity() {
+    return this.#defaultCliSource()?.identity ?? null;
+  }
+
   /** Workspaces are filtered by the caller after taking one read-only default CLI snapshot. */
-  listDefaultCli() {
+  listDefaultCli(expected: string | null) {
     const records: Array<Omit<AntigravityLocalRecord, "surface" | "evidenceSurface">> = [];
-    const issues: SessionListingIssue[] = [];
+    const issues: DefaultCliIssue[] = [];
     try {
-      const root = safeRoot(this.#home(), "cli");
-      if (!root) return { records, issues };
+      const current = this.#defaultCliSource();
+      if ((current?.identity ?? null) !== expected)
+        throw new Error("Antigravity CLI source changed");
+      if (!current) return { records, issues };
+      const { root } = current;
       const source = openDatabase(root);
       if (!source) throw new Error("Antigravity CLI summary unavailable");
       try {
@@ -434,10 +463,18 @@ export class AntigravityLocalStore {
               break;
             }
           } catch {
-            issues.push({ scope: "source", code: REMOTE_ERROR_CODES.antigravityDatabaseRecord });
+            const { id, workspaces } = databaseRecordScope(row);
+            issues.push({
+              code: REMOTE_ERROR_CODES.antigravityDatabaseRecord,
+              scope: workspaces.length ? "workspace" : "unattributed",
+              ...(id && { id }),
+              ...(workspaces.length && { workspaces }),
+            });
           }
         }
         source.verify();
+        if (this.defaultCliIdentity() !== expected)
+          throw new Error("Antigravity CLI source changed");
       } finally {
         source.db.close();
       }
@@ -446,7 +483,7 @@ export class AntigravityLocalStore {
         records: [],
         issues: [
           { scope: "source", code: REMOTE_ERROR_CODES.antigravityDatabaseSource },
-        ] as SessionListingIssue[],
+        ] as DefaultCliIssue[],
       };
     }
     return { records, issues };
@@ -642,6 +679,59 @@ export class AntigravityLocalStore {
     }
     return { records: result, incomplete, ...(issues.length ? { issues } : {}) };
   }
+  sharedIndexedEvents(
+    id: string,
+    workspace: string,
+    expectedDatabase: string,
+    cursor: string | null,
+    limit: number,
+  ): ConversationEventPage | undefined {
+    if (!this.storage) throw new Error("session-unavailable");
+    const slot = this.#cliRoot();
+    const source = slot && openDatabase(slot);
+    if (!source) throw new Error("session-unavailable");
+    try {
+      const { db } = source;
+      if (
+        !db
+          .prepare(
+            "SELECT 1 FROM pragma_table_list WHERE schema='main' AND name='conversations_fts'",
+          )
+          .get()
+      )
+        return undefined;
+      const before = this.trajectoryVersion(id, true, false);
+      if (before.cliDatabaseIdentity !== expectedDatabase) throw new Error("session-unavailable");
+      const row = db
+        .prepare(
+          `SELECT substr(workspace_uris,1,${MAX_METADATA + 1}) AS workspace_uris
+        FROM conversation_summaries WHERE conversation_id=?`,
+        )
+        .get(id.toLowerCase());
+      if (
+        !row ||
+        !databaseWorkspaces(row).some((cwd) => pathIdentity(cwd) === pathIdentity(workspace))
+      )
+        throw new Error("session-unavailable");
+      if (!indexedAntigravityEntry(db).get(id.toLowerCase())) return undefined;
+      const prefix =
+        createHash("sha256")
+          .update(JSON.stringify([source.version, before.cli]))
+          .digest("hex") + "-";
+      const page = readIndexedAntigravityPage(
+        db,
+        { id: id.toLowerCase(), surface: "shared", prefix, cursor, limit },
+        this.observeProjectionBytes,
+      );
+      source.verify(true);
+      if (this.trajectoryVersion(id, true, false).cli !== before.cli)
+        throw new Error("session-unavailable");
+      return page;
+    } finally {
+      source.db.close();
+    }
+  }
+
   events(
     surface: AntigravityLocalSurface,
     id: string,

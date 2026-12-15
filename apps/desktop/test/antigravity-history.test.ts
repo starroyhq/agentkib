@@ -20,7 +20,13 @@ const sources = vi.hoisted(() => ({
     readDocument: vi.fn(),
     readEvents: vi.fn(),
   },
-  local: { list: vi.fn(), listDefaultCli: vi.fn(), events: vi.fn(), trajectoryVersion: vi.fn() },
+  local: {
+    list: vi.fn(),
+    defaultCliIdentity: vi.fn(),
+    listDefaultCli: vi.fn(),
+    events: vi.fn(),
+    trajectoryVersion: vi.fn(),
+  },
   runtime: { list: vi.fn(), available: vi.fn(), events: vi.fn(), construct: vi.fn() },
 }));
 vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-sessions", () => ({
@@ -36,6 +42,7 @@ vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-sessions",
 vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-local-store", () => ({
   AntigravityLocalStore: class {
     list = sources.local.list;
+    defaultCliIdentity = sources.local.defaultCliIdentity;
     listDefaultCli = sources.local.listDefaultCli;
     events = sources.local.events;
     trajectoryVersion = sources.local.trajectoryVersion;
@@ -100,6 +107,7 @@ beforeEach(() => {
   for (const group of Object.values(sources))
     for (const mock of Object.values(group)) mock.mockReset();
   sources.acp.list.mockResolvedValue({ sessions: [], incomplete: false });
+  sources.local.defaultCliIdentity.mockReturnValue(null);
   sources.local.listDefaultCli.mockReturnValue({ records: [], issues: [] });
   sources.local.trajectoryVersion.mockReturnValue({ appIde: null });
   localRecords([]);

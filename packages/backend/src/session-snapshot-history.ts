@@ -10,6 +10,7 @@ export interface SnapshotHistory {
 }
 
 const incompleteHistoryWarnings = new Set([
+  "history.warning.partial",
   "TRANSCRIPT_DAMAGED_LINES",
   "TRANSCRIPT_OVERSIZED_LINES",
   "TRANSCRIPT_ASSOCIATION_WINDOW",

@@ -24,6 +24,21 @@ import {
 
 export { antigravityLocalRef };
 
+type DefaultCliSnapshot = ReturnType<AntigravityLocalStore["listDefaultCli"]>;
+type DefaultCliFlight = {
+  source: string | null;
+  policy: number | undefined;
+  refresh: bigint | undefined;
+  promise: Promise<DefaultCliSnapshot>;
+};
+
+function defaultCliSourceUnavailable(): DefaultCliSnapshot {
+  return {
+    records: [],
+    issues: [{ code: REMOTE_ERROR_CODES.antigravityDatabaseSource, scope: "source" }],
+  };
+}
+
 export class AntigravityHistory {
   readonly writer = new AntigravityWriter();
   #acp: AntigravitySessions;
@@ -31,7 +46,7 @@ export class AntigravityHistory {
   #readPermit: () => number | undefined;
   #history: AntigravityHistoryWorker;
   #local: AntigravityLocalStore;
-  #defaultCli?: Promise<ReturnType<AntigravityLocalStore["listDefaultCli"]>>;
+  #defaultCli?: DefaultCliFlight;
   constructor(
     env: NodeJS.ProcessEnv,
     options: {
@@ -103,19 +118,17 @@ export class AntigravityHistory {
   ) {
     if (this.canReadAcp && ref.startsWith(PREFIX) && !workspace)
       throw new Error("Antigravity local history cannot be exported as complete history");
-    if (
-      this.canReadAcp &&
-      !this.isAppIdeReference(ref) &&
-      !(await this.writer.refusal(true)) &&
-      !this.isAppIdeReference(ref)
-    ) {
-      try {
-        return await this.#acp.readDocument(ref, source, workspace);
-      } catch (error) {
-        if (!workspace) throw error;
-      }
+    if (this.isAppIdeReference(ref)) return this.readLocalDocument(ref, source, workspace);
+    const refusal = await this.#defaultHistoryRefusal();
+    if (this.isAppIdeReference(ref)) return this.readLocalDocument(ref, source, workspace);
+    if (refusal) throw new Error(refusal);
+    try {
+      return await this.#acp.readDocument(ref, source, workspace);
+    } catch (error) {
+      if (error instanceof AntigravityLocalHistoryRequired)
+        return this.readLocalDocument(ref, source, workspace);
+      throw error;
     }
-    return this.readLocalDocument(ref, source, workspace);
   }
   async readLocalDocument(
     ref: string,
@@ -133,10 +146,12 @@ export class AntigravityHistory {
     matches?: (nativeRef: string) => boolean,
     resolve?: { hint: string | undefined },
     permitted: () => boolean = () => true,
+    refresh?: bigint,
+    preserveAlias?: (nativeRef: string) => string | undefined,
   ): Promise<NativeListing & { retainUnlisted?: true; noExecutable?: true; localOnly?: true }> {
     const hint = resolve?.hint;
     const policy = this.#readPermit();
-    const cliFlight = resolve ? undefined : this.#defaultCliRecords();
+    const cliFlight = resolve ? undefined : this.#defaultCliRecords(policy, refresh);
     const listing = await this.#history.read("records", [workspace]);
     const unique = new Map<string, AntigravityLocalRecord>();
     for (const record of listing.records) {
@@ -168,34 +183,75 @@ export class AntigravityHistory {
     if (
       resolve &&
       ((hint && this.isAppIdeReference(hint)) ||
-        sessions.some(
-          ({ native_ref }) => matches?.(native_ref) && this.isAppIdeReference(native_ref),
-        ))
+        sessions.some(({ native_ref }) => matches?.(native_ref)))
     )
       return { sessions, incomplete: listing.incomplete, localOnly: true };
-    const defaultCli = await (cliFlight ?? this.#defaultCliRecords());
-    if (this.#readPermit() !== policy || !permitted())
-      return { sessions, incomplete: true, retainUnlisted: true };
+    // Default CLI summaries are for directory views, never native resolution.
+    const defaultCli = await cliFlight?.promise;
+    const current = () => this.#readPermit() === policy && permitted();
+    const obsolete = () => ({
+      sessions,
+      incomplete: !permitted() || this.canReadAcp || listing.incomplete,
+      retainUnlisted: true as const,
+      ...(listing.issues.length && { issues: listing.issues }),
+    });
+    if (!current()) return obsolete();
     const cwd = pathIdentity(workspace);
-    for (const record of defaultCli.records) {
-      if (pathIdentity(record.workspace) === cwd && !unique.has(record.id))
-        sessions.push(project(record, record.id));
-    }
-    const localIssues = [...listing.issues, ...defaultCli.issues];
-    const localListing = () => {
-      // Recheck policy after the writer probe or list. Only enabled ACP owes coverage.
-      if (!this.canReadAcp)
+    const retainedAlias = (nativeId: string) =>
+      preserveAlias?.(antigravityLocalRef("app", nativeId)) ??
+      preserveAlias?.(antigravityLocalRef("ide", nativeId));
+    const directoryProjection = () => {
+      if (resolve)
         return {
           sessions,
-          incomplete: listing.incomplete || defaultCli.issues.length > 0,
+          incomplete: listing.incomplete,
+          issues: listing.issues,
+          retainedSessionIds: undefined,
+        };
+      const cli =
+        cliFlight && this.#defaultCliIdentity() === cliFlight.source && defaultCli
+          ? defaultCli
+          : defaultCliSourceUnavailable();
+      const supplemental: NativeSession[] = [];
+      const retained = new Set<string>();
+      for (const record of cli.records) {
+        if (pathIdentity(record.workspace) !== cwd || unique.has(record.id)) continue;
+        // Keep an indexed App/IDE alias through a partial scan. The CLI summary cannot
+        // make it readable or replace it with a new identity.
+        const alias = retainedAlias(record.id);
+        if (alias) retained.add(alias);
+        else supplemental.push(project(record, record.id));
+      }
+      const issues = cli.issues.flatMap(({ workspaces, ...issue }) =>
+        workspaces && !workspaces.some((directory) => pathIdentity(directory) === cwd)
+          ? []
+          : [issue],
+      );
+      return {
+        sessions: [...sessions, ...supplemental],
+        incomplete: listing.incomplete || issues.some(({ scope }) => scope !== "unattributed"),
+        issues: [...listing.issues, ...issues],
+        ...(retained.size && { retainedSessionIds: [...retained] }),
+      };
+    };
+    const localListing = () => {
+      if (!current()) return obsolete();
+      const projection = directoryProjection();
+      if (!this.canReadAcp)
+        return {
+          sessions: projection.sessions,
+          incomplete: projection.incomplete,
           retainUnlisted: true as const,
-          ...(localIssues.length ? { issues: localIssues } : {}),
+          ...(projection.retainedSessionIds && {
+            retainedSessionIds: projection.retainedSessionIds,
+          }),
+          ...(projection.issues.length && { issues: projection.issues }),
         };
       return {
-        sessions,
+        ...projection,
         incomplete: true,
         issues: [
-          ...localIssues,
+          ...projection.issues,
           { code: REMOTE_ERROR_CODES.antigravityAcpList, scope: "source" as const },
         ],
       };
@@ -211,8 +267,9 @@ export class AntigravityHistory {
       return localListing();
     }
     try {
-      const acp = await this.#acp.list(workspace, undefined, permitted);
-      if (!permitted() || this.#readPermit() !== policy) return localListing();
+      if (!current()) return obsolete();
+      const acp = await this.#acp.list(workspace, undefined, current);
+      if (!current()) return obsolete();
       if (matches)
         traceAntigravityAdmission(
           {
@@ -227,12 +284,13 @@ export class AntigravityHistory {
           },
           started,
         );
-      const issues = [...localIssues, ...(acp.issues ?? [])];
+      const projection = directoryProjection();
+      const issues = [...projection.issues, ...(acp.issues ?? [])];
       // Compatibility: prefer the existing catalog alias for a native ID also listed by ACP.
       const byId = new Map(
         acp.sessions.map((session) => [session.native_ref.toLowerCase(), session]),
       );
-      const local = sessions.filter(({ native_ref }) => {
+      const local = projection.sessions.filter(({ native_ref }) => {
         const id = native_ref.startsWith(PREFIX)
           ? parseRef(native_ref).id
           : native_ref.toLowerCase();
@@ -242,10 +300,18 @@ export class AntigravityHistory {
         byId.delete(id);
         return true;
       });
+      const retained = new Set(projection.retainedSessionIds);
+      const eligibleNative = [...byId].flatMap(([id, row]) => {
+        const alias = !unique.has(id) && !matches?.(row.native_ref) && retainedAlias(id);
+        if (!alias) return [row];
+        retained.add(alias);
+        return [];
+      });
       return {
-        sessions: [...local, ...byId.values()],
+        ...(retained.size && { retainedSessionIds: [...retained] }),
+        sessions: [...local, ...eligibleNative],
         ...(acp.noExecutable && { retainUnlisted: true as const, noExecutable: true as const }),
-        incomplete: listing.incomplete || defaultCli.issues.length > 0 || acp.incomplete,
+        incomplete: projection.incomplete || acp.incomplete,
         ...(issues.length ? { issues } : {}),
       };
     } catch {
@@ -253,16 +319,27 @@ export class AntigravityHistory {
       return localListing();
     }
   }
-  #defaultCliRecords() {
-    return (this.#defaultCli ??= this.#history
-      .read("cliRecords", [])
-      .catch(() => ({
-        records: [],
-        issues: [{ code: REMOTE_ERROR_CODES.antigravityDatabaseSource, scope: "source" as const }],
-      }))
+  #defaultCliIdentity() {
+    try {
+      return this.#local.defaultCliIdentity();
+    } catch {
+      return undefined;
+    }
+  }
+
+  #defaultCliRecords(policy: number | undefined, refresh: bigint | undefined) {
+    const source = this.#defaultCliIdentity();
+    if (source === undefined) return;
+    const current = this.#defaultCli;
+    if (current?.source === source && current.policy === policy && current.refresh === refresh)
+      return current;
+    const promise = this.#history
+      .read("cliRecords", [source])
+      .catch(defaultCliSourceUnavailable)
       .finally(() => {
-        this.#defaultCli = undefined;
-      }));
+        if (this.#defaultCli?.promise === promise) this.#defaultCli = undefined;
+      });
+    return (this.#defaultCli = { source, policy, refresh, promise });
   }
 
   #localReference(
@@ -285,23 +362,28 @@ export class AntigravityHistory {
     );
   }
   async readEvents(ref: string, cursor: string | null, limit: number, workspace?: string) {
-    if (
-      !ref.startsWith(PREFIX) &&
-      this.canReadAcp &&
-      (cursor ? !cursor.startsWith(PREFIX) : !this.isAppIdeReference(ref))
-    ) {
-      const reason = await this.writer.refusal(true);
-      if (!reason && (cursor || !this.isAppIdeReference(ref))) {
-        try {
-          return await this.#acp.readEvents(ref, cursor, limit, workspace);
-        } catch (error) {
-          if (cursor || !workspace) throw error;
-        }
-      } else if (reason && cursor) {
-        throw new Error(reason);
-      }
-    }
+    const local = () => this.#history.read("readEvents", [ref, cursor, limit, workspace, false]);
     // Compatibility: existing App/IDE aliases resolve locally across storage surfaces.
-    return this.#history.read("readEvents", [ref, cursor, limit, workspace, false]);
+    if (
+      ref.startsWith(PREFIX) ||
+      (cursor ? cursor.startsWith(PREFIX) : this.isAppIdeReference(ref))
+    )
+      return local();
+    const refusal = await this.#defaultHistoryRefusal();
+    if (!cursor && this.isAppIdeReference(ref)) return local();
+    if (refusal) throw new Error(refusal);
+    try {
+      return await this.#acp.readEvents(ref, cursor, limit, workspace);
+    } catch (error) {
+      if (!cursor && error instanceof AntigravityLocalHistoryRequired) return local();
+      throw error;
+    }
+  }
+
+  async #defaultHistoryRefusal(): Promise<string | null> {
+    if (!this.canReadAcp) return ANTIGRAVITY_ACP_DISABLED;
+    const reason = await this.writer.refusal(true);
+    if (!this.canReadAcp) return ANTIGRAVITY_ACP_DISABLED;
+    return reason;
   }
 }

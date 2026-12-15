@@ -10,7 +10,7 @@ const MAX_CHUNKS = 10_000;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 type PageRequest = {
   id: string;
-  surface: AntigravityLocalSurface;
+  surface: AntigravityLocalSurface | "shared";
   prefix: string;
   cursor: string | null;
   limit: number;

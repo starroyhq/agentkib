@@ -942,7 +942,12 @@ describe("cached directory refresh", () => {
     const result = await f.index.refresh({ workspaceId: "workspace" });
     expect(list).toHaveBeenCalledExactlyOnceWith("antigravity", "/fixture/project", {
       indexedSessionIds: [f.store.id("antigravity", "antigravity")],
+      catalogScan: { generation: f.index.generation(), current: expect.any(Function) },
     });
+    const scan = list.mock.calls[0]?.[2]?.catalogScan;
+    expect(scan?.current()).toBe(true);
+    f.index.invalidate();
+    expect(scan?.current()).toBe(false);
     expect(result).toHaveLength(SESSION_AGENTS.length);
     expect(rows).toHaveBeenCalledTimes(1);
     expect(f.index.incompleteSources(["workspace"])).toEqual([

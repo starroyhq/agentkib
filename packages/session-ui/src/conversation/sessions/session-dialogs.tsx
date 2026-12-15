@@ -5,8 +5,23 @@ import { PreferencesDialog } from "../preferences/preferences-dialog";
 
 type Preferences = ComponentProps<typeof PreferencesDialog>;
 type Metadata = ComponentProps<typeof SessionDetailsDialog>;
+type DialogSessionAccess = {
+  status?: string;
+  device?: { accessMode?: string; send?: boolean; settings?: boolean };
+};
+
+export function resolveSessionPreferencesAccessMode(
+  access?: DialogSessionAccess | null,
+): "full" | "read" {
+  if (!access?.device) return "read";
+  if (access.status !== undefined && access.status !== "approved") return "read";
+  if (access.device.send !== true) return "read";
+  if (access.device.settings === false) return "read";
+  return "full";
+}
+
 type DialogSession = Metadata["session"] & {
-  access?: { device?: { accessMode?: string; send?: boolean } } | null;
+  access?: DialogSessionAccess | null;
   modal?: "preferences" | "metadata" | Approval | UserQuestionRequest;
   setModal: (modal: undefined) => void;
   t: Preferences["labels"];
@@ -32,17 +47,13 @@ export function SessionDialogs({
     return <SessionDetailsDialog session={session} onClose={close} agentName={agentName} />;
   }
   if (modal === "preferences") {
-    const readOnlyDevice =
-      access?.device !== undefined &&
-      access.device.accessMode !== "full" &&
-      access.device.send === false;
     return (
       <PreferencesDialog
         labels={t}
         locale={locale}
         theme={theme}
         accent={accent}
-        accessMode={readOnlyDevice ? "read" : "full"}
+        accessMode={resolveSessionPreferencesAccessMode(access)}
         onLocaleChange={setLocale}
         onThemeChange={setTheme}
         onAccentChange={setAccent}

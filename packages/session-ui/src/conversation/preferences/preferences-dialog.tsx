@@ -104,6 +104,46 @@ function webSettingsTargetDomId(target: WebSettingsTargetId): string {
   return `web-settings-target-${target}`;
 }
 
+function SessionMessagingPreferencesCard({
+  labels: t,
+}: {
+  labels: Readonly<
+    Pick<
+      PreferenceLabelRecord,
+      "sessionPreferences" | "sendWhileRunning" | "sendWhileRunningSteer" | "sendWhileRunningQueue"
+    >
+  >;
+}) {
+  const {
+    components: { NativeSelect },
+  } = useSessionPlatform();
+  const sendWhileRunning = useSendWhileRunning();
+  return (
+    <fieldset
+      id={webSettingsTargetDomId("sessions-messaging")}
+      tabIndex={-1}
+      className="web-settings-card"
+    >
+      <legend className="text-sm font-semibold">{t.sessionPreferences}</legend>
+      <label className="flex items-center justify-between gap-3 text-sm">
+        {t.sendWhileRunning}
+        <NativeSelect
+          value={sendWhileRunning}
+          onChange={(event) => {
+            const mode = event.target.value;
+            if (mode === "queue" || mode === "steer") setSendWhileRunning(mode);
+          }}
+        >
+          <option value="steer">{t.sendWhileRunningSteer}</option>
+          <option value="queue">{t.sendWhileRunningQueue}</option>
+        </NativeSelect>
+      </label>
+    </fieldset>
+  );
+}
+
+type PreferenceLabelRecord = Record<PreferenceLabel, string>;
+
 export function PreferencesDialog({
   labels: t,
   locale,
@@ -115,7 +155,7 @@ export function PreferencesDialog({
   onAccentChange,
   onClose,
 }: {
-  labels: Readonly<Record<PreferenceLabel, string>>;
+  labels: Readonly<PreferenceLabelRecord>;
   locale: InteractionLocale;
   theme: string;
   accent: string;
@@ -129,7 +169,6 @@ export function PreferencesDialog({
     components: { SessionDialog, NativeSelect },
     desktop,
   } = useSessionPlatform();
-  const sendWhileRunning = useSendWhileRunning();
   const copy = webSettingsCopy[locale] ?? webSettingsCopy["en-US"];
   const showSessions = accessMode === "full";
   const visibleSections = useMemo<WebSettingsSectionId[]>(
@@ -142,7 +181,9 @@ export function PreferencesDialog({
     : visibleSections[0]!;
   const [query, setQuery] = useState("");
   const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const [highlightScrollTick, setHighlightScrollTick] = useState(0);
   const searchListId = useId();
+  const shellRef = useRef<HTMLDivElement>(null);
   const pulseRef = useRef<{ element: HTMLElement | null; timer?: ReturnType<typeof setTimeout> }>({
     element: null,
   });
@@ -155,6 +196,29 @@ export function PreferencesDialog({
       active.element?.removeAttribute("data-settings-pulse-reduced");
     };
   }, []);
+
+  useEffect(() => {
+    if (!query) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      const dialogRoot = shellRef.current?.closest('[role="dialog"]') ?? shellRef.current;
+      const target = event.target;
+      const inDialog =
+        target === window ||
+        target === document ||
+        target === document.body ||
+        target === document.documentElement ||
+        (dialogRoot !== null && target instanceof Node && dialogRoot.contains(target));
+      if (!inDialog) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      setQuery("");
+      setHighlightedIndex(0);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [query]);
 
   const jumpToTarget = useCallback((section: WebSettingsSectionId, target: WebSettingsTargetId) => {
     setActiveSection(section);
@@ -285,6 +349,15 @@ export function PreferencesDialog({
 
   const effectiveHighlight =
     searchResults.length > 0 ? Math.min(highlightedIndex, searchResults.length - 1) : -1;
+  const activeOptionId =
+    normalizedQuery && effectiveHighlight >= 0 && searchResults[effectiveHighlight]
+      ? `${searchListId}-${searchResults[effectiveHighlight]!.id}`
+      : undefined;
+
+  useEffect(() => {
+    if (!activeOptionId || highlightScrollTick === 0) return;
+    document.getElementById(activeOptionId)?.scrollIntoView?.({ block: "nearest" });
+  }, [activeOptionId, highlightScrollTick]);
 
   const handleSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape") {
@@ -300,11 +373,13 @@ export function PreferencesDialog({
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setHighlightedIndex((current) => (current + 1) % searchResults.length);
+      setHighlightScrollTick((tick) => tick + 1);
       return;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
       setHighlightedIndex((current) => (current - 1 + searchResults.length) % searchResults.length);
+      setHighlightScrollTick((tick) => tick + 1);
       return;
     }
     if (event.key === "Enter") {
@@ -330,7 +405,7 @@ export function PreferencesDialog({
       onClose={onClose}
       className="sm:max-w-[680px]"
     >
-      <div className="web-settings-shell">
+      <div ref={shellRef} className="web-settings-shell">
         <div className="web-settings-nav-pane">
           <div className="relative">
             <Search
@@ -344,14 +419,11 @@ export function PreferencesDialog({
               value={query}
               placeholder={copy.searchPlaceholder}
               aria-label={copy.searchPlaceholder}
-              aria-activedescendant={
-                normalizedQuery && effectiveHighlight >= 0 && searchResults[effectiveHighlight]
-                  ? `${searchListId}-${searchResults[effectiveHighlight]!.id}`
-                  : undefined
-              }
+              aria-activedescendant={activeOptionId}
               onChange={(event) => {
                 setQuery(event.target.value);
                 setHighlightedIndex(0);
+                setHighlightScrollTick((tick) => tick + 1);
               }}
               onKeyDown={handleSearchKeyDown}
             />
@@ -457,28 +529,7 @@ export function PreferencesDialog({
             </label>
           </section>
 
-          {showSessions && (
-            <fieldset
-              id={webSettingsTargetDomId("sessions-messaging")}
-              tabIndex={-1}
-              className="web-settings-card"
-            >
-              <legend className="text-sm font-semibold">{t.sessionPreferences}</legend>
-              <label className="flex items-center justify-between gap-3 text-sm">
-                {t.sendWhileRunning}
-                <NativeSelect
-                  value={sendWhileRunning}
-                  onChange={(event) => {
-                    const mode = event.target.value;
-                    if (mode === "queue" || mode === "steer") setSendWhileRunning(mode);
-                  }}
-                >
-                  <option value="steer">{t.sendWhileRunningSteer}</option>
-                  <option value="queue">{t.sendWhileRunningQueue}</option>
-                </NativeSelect>
-              </label>
-            </fieldset>
-          )}
+          {showSessions && <SessionMessagingPreferencesCard labels={t} />}
 
           <fieldset
             id={webSettingsTargetDomId("shortcuts-list")}

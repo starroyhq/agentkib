@@ -7,7 +7,15 @@ import {
   useSidebarWidthStore,
 } from "./sidebar-width-store";
 
-export function SidebarResizeHandle({ width, maxWidth }: { width: number; maxWidth: number }) {
+export function SidebarResizeHandle({
+  width,
+  maxWidth,
+  defaultWidth = DEFAULT_SIDEBAR_WIDTH,
+}: {
+  width: number;
+  maxWidth: number;
+  defaultWidth?: number;
+}) {
   const { tr } = useI18n();
   const state = useSidebarWidthStore();
   const gesture = useRef<{ id: number; startX: number; startWidth: number; moved: boolean } | null>(
@@ -65,7 +73,7 @@ export function SidebarResizeHandle({ width, maxWidth }: { width: number; maxWid
         update(event);
         gesture.current = null;
         if (drag.moved) {
-          void state.save(useSidebarWidthStore.getState().width);
+          void state.save(useSidebarWidthStore.getState().width, { defaultWidth });
         } else {
           state.cancelResize();
         }
@@ -74,7 +82,7 @@ export function SidebarResizeHandle({ width, maxWidth }: { width: number; maxWid
       onPointerCancel={cancel}
       onLostPointerCapture={cancel}
       onDoubleClick={() => {
-        if (!disabled) void state.save(DEFAULT_SIDEBAR_WIDTH);
+        if (!disabled) void state.save(DEFAULT_SIDEBAR_WIDTH, { defaultWidth });
       }}
       onKeyDown={(event) => {
         if (event.key === "Escape") {
@@ -94,7 +102,7 @@ export function SidebarResizeHandle({ width, maxWidth }: { width: number; maxWid
                   : undefined;
         if (next === undefined) return;
         event.preventDefault();
-        void state.save(next);
+        void state.save(next, { defaultWidth });
       }}
     />
   );

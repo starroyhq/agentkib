@@ -26,7 +26,10 @@ import { useRetainedScroll } from "@/features/app/useRetainedScroll";
 import { useSidebarLayout } from "@/features/app/useSidebarLayout";
 import { retainedScrollOffsets } from "@/features/app/retained-scroll-offsets";
 import { WindowNavigationControls } from "@/features/app/WindowNavigationControls";
-import { DEFAULT_SIDEBAR_WIDTH, useSidebarWidthStore } from "@/features/app/sidebar-width-store";
+import {
+  resolveSettingsSidebarWidth,
+  useSidebarWidthStore,
+} from "@/features/app/sidebar-width-store";
 import { WindowToolbar } from "@/components/WindowToolbar";
 import { cn } from "cn";
 import { useQuotaSnapshot } from "@/features/quota/quota-query";
@@ -96,10 +99,12 @@ function SettingsLayout() {
       catalogTarget: "mcp-network",
     });
   };
-  const settingsSidebarWidth =
-    sidebarWidth.dragging || sidebarWidth.savedWidth !== DEFAULT_SIDEBAR_WIDTH
-      ? visibleWidth
-      : Math.min(SETTINGS_SIDEBAR_DEFAULT_WIDTH, maxWidth);
+  const settingsSidebarWidth = resolveSettingsSidebarWidth(
+    sidebarWidth,
+    visibleWidth,
+    maxWidth,
+    SETTINGS_SIDEBAR_DEFAULT_WIDTH,
+  );
   const sidebar = (
     <AppSidebar
       searchOpen={searchOpen}
@@ -147,7 +152,13 @@ function SettingsLayout() {
         onOpenSearch={onOpenSearch}
       />
       {sidebar}
-      {canResize && <SidebarResizeHandle width={settingsSidebarWidth} maxWidth={maxWidth} />}
+      {canResize && (
+        <SidebarResizeHandle
+          width={settingsSidebarWidth}
+          maxWidth={maxWidth}
+          defaultWidth={SETTINGS_SIDEBAR_DEFAULT_WIDTH}
+        />
+      )}
       {sidebarWidth.error && (
         <div className="sidebar-resize-error" role="alert">
           <span>{tr("sidebar.resizeSaveFailed")}</span>

@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,10 +15,15 @@ import { useSidebarViewStore } from "@/features/app/sidebar-view-store";
 import {
   CANONICAL_SETTINGS_SECTIONS,
   resolveSettingsDestination,
+  SETTINGS_SEARCH_ENTRIES,
   SETTINGS_SIDEBAR_GROUPS,
   type SettingsSection,
   type SettingsTarget,
 } from "./settings-navigation";
+import zhCNLocale from "@/locales/zh-CN.json";
+import zhHantLocale from "@/locales/zh-Hant.json";
+import jaJPLocale from "@/locales/ja-JP.json";
+import enUSLocale from "@/locales/en-US.json";
 import { SettingsSidebar } from "./SettingsSidebar";
 import { GlobalSettings, type GlobalSettingsProps } from "./GlobalSettings";
 import { focusSettingsTarget, settingsTargetId } from "./components/SettingsLayout";
@@ -421,11 +428,13 @@ describe("P38 Slice 1: 3-group 8-page settings IA skeleton & S-V4 legacy deep-li
     }
   });
 
-  it("shows persistent bottom-bar export diagnostics with success receipt and in-place retry on failure", async () => {
+  it("shows persistent bottom-bar export diagnostics: silent on cancel/void, affirmative receipt on confirmed export, and in-place retry on failure (A2)", async () => {
     const exportReport = vi
-      .fn<() => Promise<void>>()
+      .fn<() => Promise<unknown>>()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ exported: false })
       .mockRejectedValueOnce(new Error("disk full"))
-      .mockResolvedValueOnce(undefined);
+      .mockResolvedValueOnce({ exported: true });
     vi.stubGlobal("agentkibDesktop", {
       ...window.agentkibDesktop,
       diagnostics: { exportReport },
@@ -433,8 +442,21 @@ describe("P38 Slice 1: 3-group 8-page settings IA skeleton & S-V4 legacy deep-li
 
     render(<SettingsSidebar active="appearance" onSelect={() => undefined} />);
     const exportBtn = screen.getByRole("button", { name: "导出诊断" });
-    fireEvent.click(exportBtn);
 
+    // Cancel / void return must NOT claim "已导出诊断包"
+    fireEvent.click(exportBtn);
+    await waitFor(() => expect(exportReport).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText("已导出诊断包")).toBeNull();
+
+    // Explicit non-export result must also stay silent
+    fireEvent.click(exportBtn);
+    await waitFor(() => expect(exportReport).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText("已导出诊断包")).toBeNull();
+
+    // Failure shows in-place alert with Retry; affirmative confirmation shows receipt
+    fireEvent.click(exportBtn);
     const alert = await screen.findByRole("alert");
     expect(alert).toBeInTheDocument();
     const retryBtn = screen.getByRole("button", { name: tr("sessions.retry") });
@@ -442,7 +464,162 @@ describe("P38 Slice 1: 3-group 8-page settings IA skeleton & S-V4 legacy deep-li
 
     const receipt = await screen.findByRole("status");
     expect(receipt).toHaveTextContent("已导出诊断包");
-    expect(exportReport).toHaveBeenCalledTimes(2);
+    expect(exportReport).toHaveBeenCalledTimes(4);
+  });
+
+  it("A1: binds dark-mode and high-contrast tokens to desktop [data-theme='dark'] instead of orphaned .dark selectors", () => {
+    const css = readFileSync(path.resolve(__dirname, "settings-redesign.css"), "utf8");
+    expect(css).toContain('[data-theme="dark"]');
+    expect(css).not.toMatch(/^\s*\.dark\s+/m);
+  });
+
+  it("A3: scrolls the keyboard-highlighted search item into view when ArrowUp/ArrowDown wraps across a long list", () => {
+    const onSelect = vi.fn();
+    render(<SettingsSidebar active="agents" onSelect={onSelect} />);
+    const search = screen.getByRole("searchbox", { name: tr("settings.search.placeholder") });
+    fireEvent.change(search, { target: { value: "e" } });
+
+    const nav = screen.getByRole("navigation", { name: tr("settings.navigation") });
+    const buttons = [...nav.querySelectorAll<HTMLButtonElement>("button")];
+    expect(buttons.length).toBeGreaterThan(15);
+    const spies = buttons.map((button) => {
+      const spy = vi.fn();
+      button.scrollIntoView = spy;
+      return spy;
+    });
+
+    // ArrowUp wraps from first item to the last off-screen item ("立即导出诊断")
+    fireEvent.keyDown(search, { key: "ArrowUp" });
+    expect(buttons[buttons.length - 1]).toHaveAttribute("data-search-highlighted", "true");
+    expect(spies[buttons.length - 1]).toHaveBeenCalledWith({ block: "nearest" });
+
+    // ArrowDown wraps back to the first item
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(buttons[0]).toHaveAttribute("data-search-highlighted", "true");
+    expect(spies[0]).toHaveBeenCalledWith({ block: "nearest" });
+  });
+
+  it("A4: resolves every settings search labelKey and keywordKey across all 4 locales without raw keys leaking into UI", async () => {
+    const localeMaps = {
+      "zh-CN": zhCNLocale as Record<string, string>,
+      "zh-Hant": zhHantLocale as Record<string, string>,
+      "ja-JP": jaJPLocale as Record<string, string>,
+      "en-US": enUSLocale as Record<string, string>,
+    } as const;
+
+    for (const [localeName, dict] of Object.entries(localeMaps)) {
+      for (const group of SETTINGS_SIDEBAR_GROUPS) {
+        expect(dict[group.labelKey], `${localeName} missing ${group.labelKey}`).toBeTruthy();
+        for (const section of group.sections) {
+          const sectionKey = `settings.section.${section}`;
+          expect(dict[sectionKey], `${localeName} missing ${sectionKey}`).toBeTruthy();
+        }
+      }
+      for (const entry of SETTINGS_SEARCH_ENTRIES) {
+        expect(dict[entry.labelKey], `${localeName} missing ${entry.labelKey}`).toBeTruthy();
+        expect(dict[entry.labelKey]!.endsWith("。")).toBe(false);
+        for (const key of entry.keywordKeys) {
+          expect(dict[key], `${localeName} missing ${key}`).toBeTruthy();
+        }
+      }
+    }
+
+    try {
+      for (const locale of ["zh-CN", "zh-Hant", "ja-JP", "en-US"] as const) {
+        await act(() => changeLocale(locale));
+        const view = render(<SettingsSidebar active="agents" onSelect={() => undefined} />);
+        const search = screen.getByRole("searchbox", { name: tr("settings.search.placeholder") });
+        for (const q of ["theme", "dark"]) {
+          fireEvent.change(search, { target: { value: q } });
+          const nav = screen.getByRole("navigation", { name: tr("settings.navigation") });
+          const labels = [...nav.querySelectorAll("button")].map((btn) => btn.textContent?.trim());
+          expect(labels.length).toBeGreaterThan(0);
+          for (const label of labels) {
+            expect(label).not.toMatch(/^settings\./);
+            expect(label).not.toContain("settings.appearance.");
+          }
+        }
+        view.unmount();
+      }
+    } finally {
+      await act(() => changeLocale("zh-CN"));
+    }
+  });
+
+  it("F4: matches all five full §1.2 search terms and all §1.2 alias examples to their canonical settings anchors", () => {
+    const onSelect = vi.fn();
+    const onOpenMcp = vi.fn();
+    render(<SettingsSidebar active="agents" onSelect={onSelect} onOpenMcpCatalog={onOpenMcp} />);
+    const search = screen.getByRole("searchbox", { name: tr("settings.search.placeholder") });
+
+    const cases: Array<[string, SettingsSection, SettingsTarget]> = [
+      ["会话正文搜索", "workspaces", "workspaces-search-index"],
+      ["自动允许规则", "sessions", "sessions-approvals"],
+      ["审批记录", "sessions", "sessions-approvals"],
+      ["AGY 共享连接槽", "agents", "agents-list"],
+      ["新建默认模型", "agents", "agents-list"],
+      ["默认模型", "agents", "agents-list"],
+      ["工具", "agents", "agents-list"],
+      ["更新", "agents", "agents-list"],
+      ["CLI", "agents", "agents-list"],
+      ["升级", "agents", "agents-list"],
+      ["账号", "agents", "agents-list"],
+      ["登录", "agents", "agents-list"],
+      ["额度", "agents", "agents-quota-gateways"],
+      ["AGY", "agents", "agents-list"],
+      ["Claude", "agents", "agents-list"],
+      ["Codex", "agents", "agents-list"],
+      ["Devin", "agents", "agents-list"],
+      ["DSH", "agents", "agents-list"],
+      ["网关", "agents", "agents-quota-gateways"],
+      ["排队", "sessions", "sessions-messaging"],
+      ["审批", "sessions", "sessions-approvals"],
+      ["自动允许", "sessions", "sessions-approvals"],
+      ["编排", "sessions", "sessions-messaging"],
+      ["退出恢复", "sessions", "sessions-continuation"],
+      ["网页链接", "sessions", "sessions-messaging"],
+      ["磁盘", "workspaces", "workspaces-storage"],
+      ["树图", "workspaces", "workspaces-storage"],
+      ["空间", "workspaces", "workspaces-storage"],
+      ["扫描", "workspaces", "workspaces-list"],
+      ["Obsidian", "workspaces", "workspaces-list"],
+      ["隐私", "workspaces", "workspaces-search-index"],
+      ["索引", "workspaces", "workspaces-search-index"],
+      ["正文搜索", "workspaces", "workspaces-search-index"],
+      ["健康", "diagnostics", "diagnostics-overview"],
+    ];
+
+    for (const [term, expectedSection, expectedTarget] of cases) {
+      onSelect.mockClear();
+      fireEvent.change(search, { target: { value: term } });
+      fireEvent.keyDown(search, { key: "Enter" });
+      expect(onSelect, `term "${term}" failed to hit`).toHaveBeenCalledWith(
+        expectedSection,
+        expectedTarget,
+      );
+    }
+
+    // "发现" matches both local auto-refresh and workspace discovery roots
+    onSelect.mockClear();
+    fireEvent.change(search, { target: { value: "发现" } });
+    fireEvent.click(screen.getByRole("button", { name: tr("settings.scanRoots") }));
+    expect(onSelect).toHaveBeenCalledWith("workspaces", "workspaces-list");
+
+    for (const mcpTerm of ["MCP", "端口", "本机服务"]) {
+      fireEvent.change(search, { target: { value: mcpTerm } });
+      expect(
+        screen.getByRole("button", { name: tr("settings.search.mcpCatalog") }),
+        `MCP term "${mcpTerm}" missing quick action`,
+      ).toBeInTheDocument();
+    }
+
+    for (const exportTerm of ["导出", "日志", "诊断"]) {
+      fireEvent.change(search, { target: { value: exportTerm } });
+      expect(
+        screen.getByRole("button", { name: tr("settings.search.exportNow") }),
+        `Export term "${exportTerm}" missing quick action`,
+      ).toBeInTheDocument();
+    }
   });
 
   it("exposes a visible Keyboard Shortcuts button in the 52px Activity Bar above Settings", () => {

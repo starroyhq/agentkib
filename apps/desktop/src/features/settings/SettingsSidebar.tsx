@@ -84,6 +84,21 @@ const SECTION_ICONS: Record<CanonicalSettingsSection, ComponentType<{ size?: num
 
 const EXPORT_RECEIPT_MS = 2800;
 
+function confirmedDiagnosticsExport(result: unknown): boolean {
+  return (
+    result === true ||
+    (typeof result === "object" &&
+      result !== null &&
+      "exported" in result &&
+      (result as { exported?: unknown }).exported === true)
+  );
+}
+
+function matchesSearchQuery(haystack: string, normalizedQuery: string, tokens: string[]): boolean {
+  if (haystack.includes(normalizedQuery)) return true;
+  return tokens.length > 1 && tokens.every((token) => haystack.includes(token));
+}
+
 type FlatSearchAction =
   | {
       id: string;
@@ -120,6 +135,7 @@ export function SettingsSidebar(props: {
   const query = useSidebarViewStore((state) => state.settingsQuery);
   const setQuery = useSidebarViewStore((state) => state.setSettingsQuery);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const [highlightScrollTick, setHighlightScrollTick] = useState(0);
   const [exporting, setExporting] = useState(false);
   const [exportStatus, setExportStatus] = useState<"idle" | "exported" | "failed">("idle");
   const showExportSpinner = useDelayedBusy(exporting);
@@ -144,12 +160,14 @@ export function SettingsSidebar(props: {
     setExporting(true);
     setExportStatus("idle");
     try {
-      await api.exportDiagnostics();
-      setExportStatus("exported");
-      receiptTimerRef.current = setTimeout(() => {
-        setExportStatus("idle");
-        receiptTimerRef.current = undefined;
-      }, EXPORT_RECEIPT_MS);
+      const result: unknown = await api.exportDiagnostics();
+      if (confirmedDiagnosticsExport(result)) {
+        setExportStatus("exported");
+        receiptTimerRef.current = setTimeout(() => {
+          setExportStatus("idle");
+          receiptTimerRef.current = undefined;
+        }, EXPORT_RECEIPT_MS);
+      }
     } catch {
       setExportStatus("failed");
     } finally {
@@ -174,7 +192,7 @@ export function SettingsSidebar(props: {
       ?.scrollIntoView?.({ block: "nearest" });
   }, [active]);
 
-  const normalizedQuery = query.trim().toLocaleLowerCase();
+  const normalizedQuery = query.trim().replace(/\s+/g, " ").toLocaleLowerCase();
 
   const { groupedResults, quickActions, flatResults } = useMemo(() => {
     if (!normalizedQuery) {
@@ -190,23 +208,31 @@ export function SettingsSidebar(props: {
       };
     }
 
+    const tokens = normalizedQuery.split(" ").filter(Boolean);
+    const resolveKey = (key: string) => {
+      const translated = tr(key);
+      return translated === key ? "" : translated;
+    };
+
     const matchedEntries: Array<Extract<FlatSearchAction, { kind: "section-target" }>> = [];
     for (const entry of SETTINGS_SEARCH_ENTRIES) {
+      const resolvedLabel = resolveKey(entry.labelKey);
       const haystack = [
-        tr(`settings.section.${entry.section}`),
-        tr(entry.labelKey),
-        ...entry.keywordKeys.map((key) => tr(key)),
+        resolveKey(`settings.section.${entry.section}`),
+        resolvedLabel,
+        ...entry.keywordKeys.map((key) => resolveKey(key)),
         ...entry.aliases,
       ]
+        .filter(Boolean)
         .join(" ")
         .toLocaleLowerCase();
-      if (haystack.includes(normalizedQuery)) {
+      if (matchesSearchQuery(haystack, normalizedQuery, tokens)) {
         matchedEntries.push({
           id: entry.id,
           kind: "section-target",
           section: entry.section,
           target: entry.target,
-          label: tr(entry.labelKey),
+          label: resolvedLabel || resolveKey(`settings.section.${entry.section}`),
         });
       }
     }
@@ -225,15 +251,15 @@ export function SettingsSidebar(props: {
     const actions: Array<
       Extract<FlatSearchAction, { kind: "mcp-catalog" | "export-diagnostics" }>
     > = [];
-    const mcpMatches = [
-      tr("settings.search.mcpCatalog"),
-      tr("settings.search.localService"),
+    const mcpHaystack = [
+      resolveKey("settings.search.mcpCatalog"),
+      resolveKey("settings.search.localService"),
       ...SETTINGS_MCP_SEARCH_ALIASES,
     ]
+      .filter(Boolean)
       .join(" ")
-      .toLocaleLowerCase()
-      .includes(normalizedQuery);
-    if (mcpMatches) {
+      .toLocaleLowerCase();
+    if (matchesSearchQuery(mcpHaystack, normalizedQuery, tokens)) {
       actions.push({
         id: "quick-mcp-catalog",
         kind: "mcp-catalog",
@@ -241,15 +267,15 @@ export function SettingsSidebar(props: {
       });
     }
 
-    const exportMatches = [
-      tr("settings.search.exportNow"),
-      tr("settings.diagnostics.export"),
+    const exportHaystack = [
+      resolveKey("settings.search.exportNow"),
+      resolveKey("settings.diagnostics.export"),
       ...SETTINGS_EXPORT_SEARCH_ALIASES,
     ]
+      .filter(Boolean)
       .join(" ")
-      .toLocaleLowerCase()
-      .includes(normalizedQuery);
-    if (exportMatches) {
+      .toLocaleLowerCase();
+    if (matchesSearchQuery(exportHaystack, normalizedQuery, tokens)) {
       actions.push({
         id: "quick-export-diagnostics",
         kind: "export-diagnostics",
@@ -263,6 +289,18 @@ export function SettingsSidebar(props: {
 
   const effectiveHighlight =
     flatResults.length > 0 ? Math.min(highlightedIndex, flatResults.length - 1) : -1;
+  const activeOptionId =
+    normalizedQuery && effectiveHighlight >= 0 && flatResults[effectiveHighlight]
+      ? `${searchListId}-${flatResults[effectiveHighlight]!.id}`
+      : undefined;
+
+  useEffect(() => {
+    if (!activeOptionId || highlightScrollTick === 0) return;
+    const target =
+      document.getElementById(activeOptionId) ??
+      contentRef.current?.querySelector<HTMLElement>('[data-search-highlighted="true"]');
+    target?.scrollIntoView?.({ block: "nearest" });
+  }, [activeOptionId, highlightScrollTick]);
 
   const invokeSearchAction = useCallback(
     (action: FlatSearchAction) => {
@@ -300,11 +338,13 @@ export function SettingsSidebar(props: {
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setHighlightedIndex((current) => (current + 1) % flatResults.length);
+      setHighlightScrollTick((tick) => tick + 1);
       return;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
       setHighlightedIndex((current) => (current - 1 + flatResults.length) % flatResults.length);
+      setHighlightScrollTick((tick) => tick + 1);
       return;
     }
     if (event.key === "Enter") {
@@ -313,11 +353,6 @@ export function SettingsSidebar(props: {
       if (chosen) invokeSearchAction(chosen);
     }
   };
-
-  const activeOptionId =
-    normalizedQuery && effectiveHighlight >= 0 && flatResults[effectiveHighlight]
-      ? `${searchListId}-${flatResults[effectiveHighlight]!.id}`
-      : undefined;
 
   return (
     <div className="settings-sidebar-content settings-sidebar-shell" ref={contentRef}>
@@ -338,6 +373,7 @@ export function SettingsSidebar(props: {
             onChange={(event) => {
               setQuery(event.target.value);
               setHighlightedIndex(0);
+              setHighlightScrollTick((tick) => tick + 1);
             }}
             onKeyDown={handleSearchKeyDown}
           />
@@ -472,7 +508,7 @@ export function SettingsSidebar(props: {
             )}
 
             {flatResults.length === 0 && (
-              <p className="px-3 py-6 text-center text-xs leading-relaxed text-muted-foreground">
+              <p className="settings-sidebar-empty px-3 py-6 text-center text-xs leading-relaxed">
                 {tr("settings.search.empty")}
               </p>
             )}
@@ -484,11 +520,7 @@ export function SettingsSidebar(props: {
         {exportStatus === "exported" && (
           <div className="settings-sidebar-export-receipt" role="status">
             <span className="inline-flex min-w-0 items-center gap-1.5">
-              <Check
-                size={14}
-                aria-hidden="true"
-                className="shrink-0 text-emerald-600 dark:text-emerald-400"
-              />
+              <Check size={14} aria-hidden="true" className="shrink-0 text-status-completed-text" />
               <span className="truncate">{tr("settings.diagnostics.exported")}</span>
             </span>
           </div>

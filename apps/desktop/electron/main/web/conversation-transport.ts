@@ -204,6 +204,8 @@ export function managedActionInputHash(operation: string, body: Record<string, u
     "sessionId",
     "expectedRevision",
     ...(operation === "queue-add" ? ["expectedQueueAppendScope"] : []),
+    ...(operation === "send" || operation === "queue-add" ? ["expectedSendScope"] : []),
+    ...(operation === "send" && body.expectedSendScope !== undefined ? ["allowQueue"] : []),
     "text",
     "attachmentIds",
     "resourceIds",

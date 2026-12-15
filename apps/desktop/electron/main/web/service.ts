@@ -1,4 +1,5 @@
 import { isSerialQueueMode } from "@agentkib/backend/session-control-validation";
+import { unwrapPinnedSend } from "./send-scope-admission";
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
 import { webControlLock } from "./web-control-state";
 import { InteractionDecisionEvidence } from "./interaction-decision-evidence";
@@ -34,7 +35,7 @@ import {
   requestSessionWithoutHost,
   WEB_ADMISSION_RELEASED,
 } from "./claude-dispatch";
-import { ControlReceiptObservation } from "./control-receipt-observation";
+import { ControlReceiptObservation, controlReceipt } from "./control-receipt-observation";
 import { ClaudeHostScheduler, type ScheduleInvalidationSource } from "./claude-scheduler";
 import { RemoteRateDiagnostics, remoteRateCategory } from "./rate-diagnostics";
 import { HttpError, rejectAccessRead } from "./http-error";
@@ -163,7 +164,6 @@ import {
   matchAttachmentList,
 } from "./routes/device";
 import { lanCodexScopeAllowed, historyAccessScope } from "./session-history";
-import { controlReceipt } from "./session-actions";
 import {
   shadowSessionRead,
   claimedSessionRead,
@@ -404,16 +404,32 @@ export class WebAccessService {
     approvalAudit?: SessionApprovalAuditContext,
     controls: Pick<
       HostSessionRequest["host"],
-      "claudeSendPhase" | "workspaceResume" | "standaloneDelete"
+      "claudeSendPhase" | "workspaceResume" | "standaloneDelete" | "scope"
     > = {},
   ): Promise<unknown> => {
-    if (this.options.sessionRequest)
-      return requestSessionThroughHost(this.options.sessionRequest, params, {
+    const pinned = snapshotField(params, "expectedSendScope") !== undefined;
+    if (pinned && (!controls.scope || !this.options.sessionRequest))
+      return Promise.reject(HttpError.fromContract(REMOTE_ERROR_CONTRACT.runtimeUnavailable));
+    if (this.options.sessionRequest) {
+      const boot = pinned ? this.options.scopeRuntime?.()?.boot : undefined;
+      const result = requestSessionThroughHost(this.options.sessionRequest, params, {
         target,
         restrictCodexNativePolicy,
         approvalAudit,
         ...controls,
       });
+      return pinned
+        ? result.then((reply) =>
+            unwrapPinnedSend(
+              reply,
+              params,
+              controls.scope?.expect?.workspaceId,
+              boot,
+              controls.claudeSendPhase === "wait",
+            ),
+          )
+        : result;
+    }
     if (controls.workspaceResume)
       return Promise.reject(HttpError.fromContract(REMOTE_ERROR_CONTRACT.runtimeUnavailable));
     return requestSessionWithoutHost(this.options, params, target);

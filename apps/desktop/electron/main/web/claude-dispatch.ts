@@ -180,6 +180,7 @@ export function requestSessionThroughHost(
     workspaceResume,
     claudeSendPhase,
     standaloneDelete,
+    scope,
   }: Omit<HostSessionRequest["host"], "request" | "restrictCodexNativePolicy"> & {
     restrictCodexNativePolicy: boolean;
   },
@@ -199,6 +200,7 @@ export function requestSessionThroughHost(
       ...(workspaceResume ? { workspaceResume } : {}),
       ...(claudeSendPhase ? { claudeSendPhase } : {}),
       ...(standaloneDelete ? { standaloneDelete } : {}),
+      ...(scope ? { scope } : {}),
     },
   });
 }

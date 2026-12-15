@@ -1,3 +1,4 @@
+import type { WebAccessService } from "./service";
 import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
 import { confirmsSessionDeletion } from "./deleted-session-uploads";
 
@@ -179,4 +180,23 @@ export function isFinishedReceipt(
     ack.requestId === requestId &&
     ack.sessionId === observation.sessionId
   );
+}
+
+export async function controlReceipt(
+  svc: WebAccessService,
+  requestId: string,
+  deviceId: string,
+  control: { priorUncertain: boolean },
+): Promise<Record<string, unknown> | undefined> {
+  if (svc.requests.has(requestId)) control.priorUncertain = true;
+  if (!svc.options.receiptRequest) return;
+  const alreadyUncertain = control.priorUncertain;
+  control.priorUncertain = true;
+  const prior = (await svc.options.receiptRequest({ requestId, deviceId })) as Record<
+    string,
+    unknown
+  >;
+  if (prior?.found === false && prior.requestId === requestId)
+    control.priorUncertain = alreadyUncertain;
+  return prior;
 }

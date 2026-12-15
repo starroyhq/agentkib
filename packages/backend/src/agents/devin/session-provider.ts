@@ -1093,6 +1093,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     const beforeDispatch = () => {
       if (this.#providerClosed()) throw new Error("session-unavailable");
       beforeNativeDispatch?.();
+      // A command can become unconfirmed while we look up the requested settings.
+      if (
+        request.operation === "settings" &&
+        managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId)
+      )
+        throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
       dispatchManagedCommand(this.host.dataDir, request.requestId);
       dispatched = true;
       if (request.operation !== "send") return;

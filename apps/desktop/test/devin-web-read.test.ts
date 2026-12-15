@@ -2225,6 +2225,61 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     expect(f.log("permissions.log")).toBe("auto\naccept-edits\n");
   });
 
+  it("refuses to save Devin settings when another write became unconfirmed during settings lookup", async () => {
+    const f = fixture();
+    f.models([{ slug: family, variants: [variant("low"), variant("high")] }]);
+    expect(await f.control("settings", { model: family })).toMatchObject({ accepted: true });
+    const settingsFile = path.join(f.root, "devin-session-settings.json");
+    const saved = readFileSync(settingsFile, "utf8");
+    const live = await f.live();
+    const lookupStarted = Promise.withResolvers<void>();
+    const nativeModel = Promise.withResolvers<string>();
+    vi.spyOn(f.readers, "devinSessionModel").mockImplementationOnce(() => {
+      lookupStarted.resolve();
+      return nativeModel.promise;
+    });
+
+    const otherRequest = randomUUID();
+    const options = { requestId: randomUUID(), expectedRevision: live.revision, effort: "high" };
+    const pending = f.control("settings", options);
+    try {
+      await Promise.race([
+        lookupStarted.promise,
+        pending.then(() => {
+          throw new Error("Settings did not read the native model");
+        }),
+      ]);
+      expect(managedSessionHasUnknownCommands(f.root, f.id)).toBe(false);
+      claimManagedCommand(f.root, otherRequest, f.id, "other-settings", "other-phone", {
+        operation: "settings",
+        workspaceId: live.workspaceId,
+        executionMode: live.executionMode,
+        runtimeBootId: live.runtimeBootId,
+      });
+      dispatchManagedCommand(f.root, otherRequest);
+    } finally {
+      nativeModel.resolve(variant("low").model_uid);
+    }
+    const refused = await pending;
+    expect(refused).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "control-outcome-unconfirmed",
+    });
+    expect(
+      readControlReceipt(f.root, { requestId: options.requestId, deviceId: "phone" }),
+    ).toMatchObject({
+      ack: refused,
+    });
+    expect(await f.control("settings", options)).toEqual(refused);
+    expect(readUnknownManagedCommands(f.root, f.id).map(({ requestId }) => requestId)).toEqual([
+      otherRequest,
+    ]);
+    expect(readFileSync(settingsFile, "utf8")).toBe(saved);
+    expect(f.log("prompts.log")).toBe("");
+    expect(f.log("usage.log")).toBe("");
+  });
+
   it("starts Devin with the concrete model selected by effort and tier", async () => {
     const f = fixture();
     f.models([

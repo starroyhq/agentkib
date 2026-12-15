@@ -1,3 +1,4 @@
+import { publicWorkerRetirement, workerSendCall } from "../../orchestration/worker-dispatch-public";
 import { performance } from "node:perf_hooks";
 import { AcpCompactionState } from "./antigravity-acp";
 import { acpObject, acpTimestamp, stringifyAcpJson } from "../../acp-json";
@@ -158,6 +159,15 @@ function toolContent(parsed: AntigravityReplay, value: unknown): string {
   }
   return fragments.join("\n");
 }
+function publicResult(content: string | null, name: string, complete = true): string | null {
+  if (content === null) return null;
+  const source = workerSendCall(name, "antigravity")
+    ? "worker-send"
+    : name === "tool"
+      ? "unattributed"
+      : "ordinary";
+  return publicWorkerRetirement(content, source, complete)?.text ?? content;
+}
 function updateTool(
   parsed: AntigravityReplay,
   id: string,
@@ -225,7 +235,9 @@ function updateTool(
       const content = hasOutput ? output(call) : null;
       account(parsed, "toolOutputBytes", 0, bytes(content));
       account(parsed, "toolNameBytes", 0, bytes(call.name));
-      parsed.events.push(event(id, "tool-summary", content, call.name, call.status));
+      parsed.events.push(
+        event(id, "tool-summary", publicResult(content, call.name, false), call.name, call.status),
+      );
     }
     return;
   }
@@ -236,6 +248,7 @@ function updateTool(
       result.tool_name = call.name;
     }
     result.tool_status = call.status;
+    if (nameChanged) result.content = publicResult(output(call) ?? result.content, call.name);
     return;
   }
   const content = output(call) ?? `Antigravity tool status: ${call.status}`,
@@ -251,13 +264,15 @@ function updateTool(
   };
   if (call.resultPosition !== null) {
     parsed.turns[call.resultPosition[0]]!.blocks[0] = block;
-    previous!.content = content;
+    previous!.content = publicResult(content, call.name);
     if (nameChanged) previous!.tool_name = call.name;
     previous!.tool_status = call.status;
   } else {
     call.resultPosition = [parsed.turns.length, parsed.events.length];
     const resultId = `${id}-result`;
-    parsed.events.push(event(resultId, "tool-summary", content, call.name, call.status));
+    parsed.events.push(
+      event(resultId, "tool-summary", publicResult(content, call.name), call.name, call.status),
+    );
     parsed.turns.push({ id: resultId, role: "tool", timestamp: null, blocks: [block] });
   }
 }

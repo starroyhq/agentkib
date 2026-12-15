@@ -308,6 +308,7 @@ export async function readJsonlSearchSource(
             content: compactJson(input),
             toolName: text(payload.name),
             timestamp,
+            ...(typeof payload.namespace === "string" && { toolNamespace: payload.namespace }),
           });
         } else if (
           ["function_call_output", "custom_tool_call_output"].includes(String(payload.type))

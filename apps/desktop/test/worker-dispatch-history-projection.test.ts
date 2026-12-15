@@ -3,6 +3,7 @@ import {
   claudeWorkerControlInput,
 } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { parseAntigravityReplay } from "../../../packages/backend/src/agents/antigravity/antigravity-replay";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +12,13 @@ import { expect, it } from "vitest";
 import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { LeadRegistry, type Lane } from "../../../packages/backend/src/orchestration-registry";
 import { SessionSentAttachments } from "../../../packages/backend/src/session-sent-attachments";
+import {
+  acpToolCall,
+  claudeToolDetail,
+  claudeToolResult,
+} from "../../../packages/backend/src/conversation-tools";
+import { projectWorkerDispatches } from "../../../packages/backend/src/orchestration/worker-dispatch-projection";
+import { workerDispatchProof } from "../../../packages/backend/src/orchestration/worker-dispatch-proof";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 
 const leadId = "lead";
@@ -247,4 +255,156 @@ it("evicts a dispatch card and its mapping without removing the queued work", ()
     ledger.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+it.each([false, true])(
+  "projects a Claude dispatch refusal for display with escaped fields=%s",
+  (escaped) => {
+    const receipt = {
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "operation_busy",
+      reasonDetail: "session-retiring",
+      requestId,
+      operation: "send",
+      token: "dispatch-credential-canary",
+    };
+    const output = escaped
+      ? JSON.stringify(receipt)
+          .replace("reasonDetail", "reason\\u0044etail")
+          .replace("session-retiring", "session\\u002dretiring")
+      : JSON.stringify(receipt);
+    const mcp = "mcp__agentkib-bridge__worker_send";
+    const tool = claudeToolDetail(
+      mcp,
+      {},
+      claudeToolResult(undefined, [{ type: "text", text: output }]),
+    );
+    const event = {
+      id: "synthetic-result",
+      kind: "tool-summary",
+      tool_name: mcp,
+      tool_status: "failed",
+      tool,
+    };
+    const ordinary = { id: "ordinary", kind: "user-message", content: output };
+    const page = projectWorkerDispatches(undefined, leadId, { events: [event, ordinary] });
+    const shown = JSON.stringify(page.events[0]);
+    expect(shown).toContain("Not sent");
+    expect(shown).not.toMatch(/session-retiring|reasonDetail|dispatch-credential-canary/);
+    expect(workerDispatchProof(page.events[0]!)).toEqual({ operation: "send", requestId });
+    expect(page.events[1]).toEqual(ordinary);
+    expect(JSON.parse(output)).toEqual(receipt);
+  },
+);
+
+it.each(["missing", "unreadable", "contradictory", "matching"] as const)(
+  "projects a replay envelope with a %s alternate result",
+  (alternate) => {
+    const receipt = {
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "operation_busy",
+      reasonDetail: "session-retiring",
+      requestId,
+      operation: "send",
+    };
+    const encoded = JSON.stringify(receipt).replace("session-retiring", "session\\u002dretiring");
+    const other = {
+      missing: "",
+      unreadable: '{"reasonDetail":"session-ret',
+      contradictory: JSON.stringify({ ...receipt, controlOutcome: "unknown" }),
+      matching: encoded,
+    }[alternate];
+    const { events, turns } = parseAntigravityReplay([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "synthetic-call",
+        title: "mcp_agentkib_workers_worker_send",
+        status: "in_progress",
+        rawInput: { note: "literal session-retiring in input" },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "synthetic-call",
+        status: "in_progress",
+        rawOutput: JSON.parse(encoded),
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "synthetic-call",
+        status: "failed",
+        content: [{ type: "content", content: { type: "text", text: other } }],
+      },
+    ]);
+    expect(events[0]?.content).toContain("literal session-retiring in input");
+    expect(events[1]?.content).toBe("Dispatch result unavailable.");
+    const result = events.at(-1)!;
+    if (alternate === "matching") {
+      expect(result.content).toContain("Not sent");
+      expect(JSON.parse(result.content!).requestId).toBe(requestId);
+    } else expect(result.content).toBe("Dispatch result unavailable.");
+    expect(result.content).not.toMatch(/session-retiring|reasonDetail/);
+    expect(JSON.stringify(turns.at(-1))).toContain("reasonDetail");
+  },
+);
+
+it("uses the public result for a worker MCP call with an ACP shell kind", () => {
+  const receipt = {
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "operation_busy",
+    reasonDetail: "session-retiring",
+    requestId,
+    operation: "send",
+  };
+  const output = JSON.stringify(receipt);
+  const projected = acpToolCall(
+    { kind: "execute", rawInput: { command: "echo Private" } },
+    { status: "failed", content: [{ type: "content", content: { type: "text", text: output } }] },
+    "mcp__agentkib-bridge__worker_send",
+  );
+  expect(JSON.stringify(projected)).toContain("Not sent");
+  expect(JSON.stringify(projected)).not.toMatch(/session-retiring|reasonDetail/);
+});
+
+it("hides an archived machine result in ordinary details and preserves a same-text archive note", () => {
+  const reasonDetail = "session-retiring";
+  const raw = {
+    archive_id: requestId,
+    chunk_count: 2,
+    hits: [
+      {
+        block_type: "tool-result",
+        chunk_id: "chunk-000001",
+        part: 1,
+        parts: 1,
+        content: JSON.stringify({
+          call_id: "original-call",
+          output: JSON.stringify({ reasonDetail, controlOutcome: "not-dispatched" }),
+          is_error: true,
+        }),
+        snippet: "reasonDetail",
+      },
+      {
+        block_type: "text",
+        chunk_id: "chunk-000002",
+        part: 1,
+        parts: 1,
+        content: "ordinary-note session-retiring",
+      },
+    ],
+  };
+  const original = JSON.stringify(raw);
+  const tool = claudeToolDetail(
+    "mcp__agentkib__session_search",
+    {},
+    claudeToolResult(undefined, [{ type: "text", text: original }]),
+  );
+  const output = JSON.stringify(tool);
+  expect(output).toContain("Dispatch result unavailable.");
+  expect(output).not.toContain("reasonDetail");
+  expect(output.match(/session-retiring/g)).toHaveLength(1);
+  expect(output).toContain("ordinary-note session-retiring");
+  expect(JSON.stringify(raw)).toBe(original);
 });

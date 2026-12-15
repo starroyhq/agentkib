@@ -28,7 +28,7 @@ import { userHome } from "./mcp-config-read";
 import {
   fullSessionHistory,
   planSessionWindow,
-  renderHandoff,
+  renderHandoffPreview,
   sessionImportStats,
 } from "./session-handoff";
 import type { DocumentOptions, SessionDocument } from "./session-model";
@@ -593,29 +593,22 @@ export async function prepareSessionHandoff(
     : importNotice;
   const extension = request.format === "markdown" ? "md" : "json";
   const filename = `${filenameStamp}-${source.agent}-to-${request.target_agent}.${extension}`;
+  const args = [
+    window.active_document,
+    request.target_agent,
+    request.format,
+    isoGenerated.replace(/Z$/, "+00:00"),
+    notice,
+  ] as const;
+  const { content, losses } = await readHandoff("render", [...args], () =>
+    renderHandoffPreview(...args),
+  );
   return {
     status: "ready",
     draft: {
       filename,
       format: request.format,
-      content: await readHandoff(
-        "render",
-        [
-          window.active_document,
-          request.target_agent,
-          request.format,
-          isoGenerated.replace(/Z$/, "+00:00"),
-          notice,
-        ],
-        () =>
-          renderHandoff(
-            window.active_document,
-            request.target_agent,
-            request.format,
-            isoGenerated.replace(/Z$/, "+00:00"),
-            notice,
-          ),
-      ),
+      content,
       redaction_count: document.redaction_count,
       source_fingerprint: sourceFingerprint,
       mode,
@@ -631,7 +624,7 @@ export async function prepareSessionHandoff(
       window_stats: window.stats,
       ...(archiveId ? { archive_id: archiveId } : {}),
       mcp_available: mcpAvailable,
-      losses: document.losses,
+      losses,
     },
   };
 }

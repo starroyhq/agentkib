@@ -4,9 +4,9 @@ import type { DshBridgeDocumentPage, HistoryRecordKind } from "@agentkib/runtime
 import type { CursorBridgeContext } from "./cursor-bridge";
 import type { SessionStore } from "./session-store";
 
-// Shared by persisted caches and source fingerprints. Bump when common redaction changes,
-// so startup rejects old text before source discovery or background rebuilding can run.
-export const HISTORY_SEARCH_SANITIZER_VERSION = "2";
+// Compatibility: Retire v2 search data before exposing projected dispatch refusals.
+// This version is shared by persisted caches and source fingerprints.
+export const HISTORY_SEARCH_SANITIZER_VERSION = "3";
 
 /** A whole snapshot failed; it must not replace a previously committed generation. */
 export class HistorySourceSnapshotError extends Error {
@@ -65,9 +65,15 @@ export interface HistorySourceResult {
    */
   stamp?: string;
 }
+/** Native provenance stays inside the worker and never enters the search index. */
+export type HistorySourceCandidate = Omit<HistorySourceRecord, "ordinal"> & {
+  toolNamespace?: string;
+  toolResultTruncated?: true;
+};
+
 /** Internal readers emit complete, unredacted text; the common sink sanitizes before delivery. */
 export interface HistorySourceSink {
-  emit(record: Omit<HistorySourceRecord, "ordinal">): Promise<void>;
+  emit(record: HistorySourceCandidate): Promise<void>;
   fingerprint(value: string | Uint8Array): void;
   limit(code: string): void;
   checkpoint(): void;

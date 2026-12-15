@@ -1,4 +1,20 @@
-import { validEventClock, type EventClock } from "./event-clock";
+/** Verified event time and its original precision. */
+export type EventClock = {
+  atMs: number;
+  precisionMs: 1 | 1000;
+  source: "native" | "observed";
+};
+
+function validEventClock(value: EventClock, now: number): boolean {
+  return (
+    (value.source === "native" || value.source === "observed") &&
+    (value.precisionMs === 1 || value.precisionMs === 1000) &&
+    Number.isSafeInteger(value.atMs) &&
+    value.atMs > 0 &&
+    value.atMs <= now &&
+    Number.isFinite(new Date(value.atMs).getTime())
+  );
+}
 
 /** Provider-verified canonical owner. Generation identifies creation/binding, never a lease. */
 export type ActivityIdentity = Readonly<{

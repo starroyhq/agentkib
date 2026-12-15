@@ -8,8 +8,8 @@ import {
   type ActivityIdentity,
   type ActivityStore,
   type ActivityWriter,
+  type EventClock,
 } from "../../../packages/backend/src/sessions/activity-facts";
-import type { EventClock } from "../../../packages/backend/src/sessions/event-clock";
 
 const identity = (sessionId: string): ActivityIdentity => ({
   dataDomain: "host",

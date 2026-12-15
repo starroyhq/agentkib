@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import type { JsonSchemaType, JsonSchemaValidator } from "@modelcontextprotocol/sdk/validation";
 import type { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { createLeadCallerWait, type LeadCallerWait } from "./orchestration/caller-wait";
@@ -18,6 +19,7 @@ export type LeadToolRegistration = {
   readonly url: string;
   readonly serverName: string;
   readonly toolNames: readonly string[];
+  validateToolInput?(name: string, input: Record<string, unknown>): boolean;
 };
 
 export type LeadEndpoint = LeadToolRegistration & {
@@ -68,11 +70,16 @@ export async function openLeadEndpoint(options: {
     { Server: McpServer },
     { StreamableHTTPServerTransport: McpTransport },
     { CallToolRequestSchema, ListToolsRequestSchema },
+    { AjvJsonSchemaValidator },
   ] = await Promise.all([
     import("@modelcontextprotocol/sdk/server/index.js"),
     import("@modelcontextprotocol/sdk/server/streamableHttp.js"),
     import("@modelcontextprotocol/sdk/types.js"),
+    import("@modelcontextprotocol/sdk/validation/ajv"),
   ]);
+  const schemas = new Map(options.tools.map(({ name, inputSchema }) => [name, inputSchema]));
+  const validators = new Map<string, JsonSchemaValidator<unknown>>();
+  let validator: InstanceType<typeof AjvJsonSchemaValidator> | undefined;
   const endpointPath = `/lead/${randomBytes(32).toString("hex")}`;
   const sessions = new Map<string, Connection>();
   const connections = new Set<Connection>();
@@ -220,7 +227,22 @@ export async function openLeadEndpoint(options: {
   return {
     url,
     serverName: options.serverName,
-    toolNames: Object.freeze(options.tools.map(({ name }) => name)),
+    toolNames: Object.freeze([...schemas.keys()]),
+    validateToolInput(name, input) {
+      const schema = schemas.get(name);
+      if (!schema || closed) return false;
+      try {
+        let check = validators.get(name);
+        if (!check) {
+          validator ??= new AjvJsonSchemaValidator();
+          check = validator.getValidator(schema as JsonSchemaType);
+          validators.set(name, check);
+        }
+        return check(input).valid;
+      } catch {
+        return false;
+      }
+    },
     mcpConfig: { mcpServers: { [options.serverName]: { type: "http", url } } },
     close() {
       if (closing) return closing;

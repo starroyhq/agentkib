@@ -296,7 +296,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     pending = id;
     if (read("turn-approval")) return send({ jsonrpc: "2.0", id: "devin-approval", method: "session/request_permission", params: {
       sessionId: params.sessionId,
-      toolCall: { toolCallId: "read-notes", title: "Read notes", kind: "read" },
+      toolCall: {
+        toolCallId: "read-notes", title: "Read notes", kind: "read",
+        rawInput: { path: path.join(${JSON.stringify(workspace)}, "notes.md") },
+      },
       options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }],
     } });
     return void turn();

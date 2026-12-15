@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import path from "node:path";
 import type { LocalAgentAccountStatus } from "../../local-runtime-ipc";
 import { canonicalize, pathIdentity } from "../../paths";
@@ -9,7 +10,12 @@ import { withCodexAccountServer } from "./codex-quota-reader";
 import { codexServerVersion, MINIMUM_CODEX_WRITER_VERSION } from "./codex-runtime-preflight";
 import { codexSessionHome } from "./codex-sessions";
 import type { CodexDesktopFollower } from "./desktop-follower";
-import { hasManagedCatalogWorkspace, readManagedCatalog } from "./managed-session-catalog";
+import type { ManagedCodexState } from "./managed-codex-state";
+import {
+  hasManagedCatalogWorkspace,
+  managedRecordSchema,
+  readManagedCatalog,
+} from "./managed-session-catalog";
 
 type Resident = {
   session: { connected: boolean; closed: boolean };
@@ -47,46 +53,67 @@ export function sameCodexHome(home: string, current: () => string): boolean {
 
 type QueueOwner = {
   session: CodexAppServerSession;
-  state: { nativeId: string | null };
+  state: Pick<ManagedCodexState, "nativeId" | "record">;
   retiring?: boolean;
 };
 
-async function observedQueueItem(session: CodexAppServerSession, threadId: string) {
+async function readQueueEvidence(session: CodexAppServerSession, threadId: string) {
   // Compatibility: The first supported Codex writer predates native queues.
   // Skipping this service's RPC contributes no proof about other writers.
-  if (codexServerVersion(session.userAgent) === MINIMUM_CODEX_WRITER_VERSION) return false;
+  if (codexServerVersion(session.userAgent) === MINIMUM_CODEX_WRITER_VERSION) return "unavailable";
   const page = await session.request("thread/queue/list", { threadId, limit: 1 }, undefined, 650);
   if (!page || typeof page !== "object" || !("data" in page) || !Array.isArray(page.data))
-    return false;
-  if ("nextCursor" in page && page.nextCursor != null && typeof page.nextCursor !== "string")
-    return false;
+    return "unavailable";
+  const cursor = "nextCursor" in page ? page.nextCursor : undefined;
+  if (page.data.length === 0) return cursor == null ? "empty" : "unavailable";
+  if (cursor != null && (typeof cursor !== "string" || !cursor)) return "unavailable";
   const [item] = page.data;
-  return (
-    page.data.length === 1 &&
+  return page.data.length === 1 &&
     item != null &&
     typeof item === "object" &&
     typeof item.id === "string" &&
-    item.id.length > 0
-  );
+    item.id.trim().length > 0
+    ? "pending"
+    : "unavailable";
 }
 
-export async function codexAccountBlock(
-  host: {
-    dataDir: string;
-    store: BackendStore;
-    environment: NodeJS.ProcessEnv;
-    assertOpen(): void;
-  },
+function locationStamp(file: string, trackContents = false) {
+  const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+  return [
+    pathIdentity(file),
+    stat && `${stat.dev}:${stat.ino}`,
+    trackContents && stat && `${stat.mtimeNs}:${stat.ctimeNs}`,
+  ];
+}
+
+function collectQueueTargets(
+  {
+    dataDir,
+    store,
+    environment,
+  }: { dataDir: string; store: BackendStore; environment: NodeJS.ProcessEnv },
   runners: ReadonlyMap<string, QueueOwner>,
-  follower: Pick<CodexDesktopFollower, "activeThreadIds">,
-): Promise<LocalAgentAccountStatus["blocking"]> {
-  const { dataDir, store, environment } = host;
+) {
   const catalog = readManagedCatalog(dataDir);
   if (!catalog.complete) throw new Error("account_unavailable");
-  const cold = new Set<string>();
+  const bySession = new Map(catalog.records.map((record) => [record.id, record]));
+  const cold = new Map<
+    string,
+    { sessionId: string; workspaceId: string; workspace: string; cwd?: string }
+  >();
   const archived = new Set<string>();
   const home = codexSessionHome(environment);
   if (!path.isAbsolute(home)) throw new Error("account_unavailable");
+  const sqliteHome = environment.CODEX_SQLITE_HOME;
+  if (sqliteHome !== undefined && !path.isAbsolute(sqliteHome))
+    throw new Error("account_unavailable");
+  const executable = codexExecutable(environment);
+  const configuration = [
+    locationStamp(home),
+    locationStamp(path.join(home, "config.toml"), true),
+    sqliteHome && locationStamp(sqliteHome),
+    executable && locationStamp(executable, true),
+  ];
   let unresolved = false;
   for (const record of catalog.records) {
     const id = record.native_id;
@@ -102,69 +129,146 @@ export async function codexAccountBlock(
       unresolved = true;
       continue;
     }
-    if (!id.trim() || !hasManagedCatalogWorkspace(store, record)) unresolved = true;
-    else cold.add(id);
-  }
-  const activity = async () => {
-    const excluded = new Set(archived);
-    for (const runner of runners.values()) {
-      const id = runner.state.nativeId;
-      if (id && !runner.retiring && runner.session.connected) excluded.add(id.toLowerCase());
+    if (!id.trim() || !hasManagedCatalogWorkspace(store, record) || cold.has(id)) {
+      unresolved = true;
+    } else {
+      cold.set(id, {
+        sessionId: record.id,
+        workspaceId: record.workspace_id,
+        workspace: record.workspace,
+        cwd: record.cwd,
+      });
     }
-    const active = await activeAccountThreads(home, excluded);
+  }
+  // A warm service's thread ID cannot establish that a cold read uses the same store.
+  const connected = new Map<string, { threadId: string; server: CodexAppServerSession }>();
+  for (const [sessionId, runner] of runners) {
+    const { nativeId, record } = runner.state;
+    if (runner.retiring || !runner.session.connected || !nativeId || !nativeId.trim()) {
+      unresolved = true;
+      continue;
+    }
+    const binding = managedRecordSchema.safeParse(record);
+    if (
+      !binding.success ||
+      !sameCodexHome(binding.data.home, () => home) ||
+      !hasManagedCatalogWorkspace(store, binding.data)
+    ) {
+      unresolved = true;
+      continue;
+    }
+    const expected = cold.get(nativeId);
+    const persisted = bySession.get(sessionId);
+    if (
+      persisted?.native_id !== nativeId ||
+      persisted.workspace_id !== binding.data.workspace_id ||
+      !sameCodexHome(persisted.home, () => home) ||
+      persisted.archived ||
+      persisted.released ||
+      (expected && expected.sessionId !== sessionId)
+    )
+      unresolved = true;
+    connected.set(sessionId, { threadId: nativeId, server: runner.session });
+  }
+  const fingerprint = JSON.stringify([configuration, [...archived].sort(), [...cold].sort()]);
+  return { home, archived, cold, connected, executable, unresolved, fingerprint };
+}
+
+export async function codexAccountBlock(
+  host: {
+    dataDir: string;
+    store: BackendStore;
+    environment: NodeJS.ProcessEnv;
+    assertOpen(): void;
+  },
+  runners: ReadonlyMap<string, QueueOwner>,
+  follower: Pick<CodexDesktopFollower, "activeThreadIds">,
+): Promise<LocalAgentAccountStatus["blocking"]> {
+  const readEnvironment = () => ({ ...process.env, ...host.environment });
+  const environment = readEnvironment();
+  const budgetMs = 5_000;
+  const deadline = performance.now() + budgetMs;
+  const signal = AbortSignal.timeout(budgetMs);
+  const assertCurrent = () => {
+    host.assertOpen();
+    if (signal.aborted || performance.now() >= deadline) throw new Error("account_unavailable");
+  };
+  const targets = collectQueueTargets({ ...host, environment }, runners);
+  const activity = async () => {
+    const excluded = new Set(targets.archived);
+    for (const { threadId } of targets.connected.values()) excluded.add(threadId.toLowerCase());
+    const active = await activeAccountThreads(targets.home, excluded);
     host.assertOpen();
     for (const id of follower.activeThreadIds()) {
-      if (!archived.has(id.toLowerCase())) active.add(id.toLowerCase());
+      if (!targets.archived.has(id.toLowerCase())) active.add(id.toLowerCase());
     }
     if (active.size) return { reason: "running-turn", count: active.size } as const;
   };
   const initial = await activity();
   if (initial) return initial;
-  // A warm service's thread ID cannot establish that a cold read uses the same store.
-  const connected: [string, CodexAppServerSession][] = [];
-  for (const runner of runners.values()) {
-    const id = runner.state.nativeId;
-    if (!id) continue;
-    if (runner.retiring || !runner.session.connected) unresolved = true;
-    else connected.push([id, runner.session]);
-  }
-  if (!cold.size && !connected.length) {
-    if (unresolved) throw new Error("account_unavailable");
-    return;
-  }
-
   const blocked = { reason: "codex-native-queue" } as const;
-  const signal = AbortSignal.timeout(5_000);
+  const { cold, connected, executable } = targets;
+  let unavailable = targets.unresolved;
   const inspect = async (server: CodexAppServerSession, id: string) => {
-    host.assertOpen();
-    signal.throwIfAborted();
+    assertCurrent();
     // A failed page leaves the evidence incomplete, but another target can still
     // supply a concrete refusal while the same deadline leaves time to read it.
-    return observedQueueItem(server, id).catch(() => false);
+    const evidence = await readQueueEvidence(server, id).catch(() => "unavailable");
+    if (evidence === "unavailable") unavailable = true;
+    return evidence === "pending";
   };
   const checkConnected = async () => {
-    for (const [id, server] of connected) if (await inspect(server, id)) return true;
+    for (const { threadId, server } of connected.values())
+      if (await inspect(server, threadId)) return true;
     return false;
   };
   if (await checkConnected()) return blocked;
   const checkCold = async (reader?: CodexAppServerSession) => {
-    if (reader) for (const id of cold) if (await inspect(reader, id)) return true;
+    if (reader) for (const id of cold.keys()) if (await inspect(reader, id)) return true;
     return false;
   };
   const diagnose = async (reader?: CodexAppServerSession) => {
     if (await checkCold(reader)) return true;
     // One bounded repeat can improve the refusal reason. An empty result here
     // still provides no protection against other clients during terminal handoff.
-    return connected.length + cold.size > 1 && ((await checkConnected()) || checkCold(reader));
+    return connected.size + cold.size > 1 && ((await checkConnected()) || checkCold(reader));
   };
-  const executable = cold.size ? codexExecutable(environment) : null;
-  const pending = executable
-    ? await withCodexAccountServer(executable, environment, signal, diagnose)
-    : await diagnose();
+  if (cold.size && !executable) unavailable = true;
+  const markUnavailable = () => {
+    unavailable = true;
+  };
+  const pending =
+    cold.size && executable
+      ? await withCodexAccountServer(
+          executable,
+          environment,
+          signal,
+          diagnose,
+          markUnavailable,
+        ).catch(() => {
+          markUnavailable();
+          return false;
+        })
+      : await diagnose();
   host.assertOpen();
   if (pending) return blocked;
-  signal.throwIfAborted();
+  assertCurrent();
   const latest = await activity();
   if (latest) return latest;
-  throw new Error("account_unavailable");
+  const current = collectQueueTargets({ ...host, environment: readEnvironment() }, runners);
+  if (
+    unavailable ||
+    current.unresolved ||
+    current.fingerprint !== targets.fingerprint ||
+    current.connected.size !== connected.size ||
+    [...connected].some(([id, seen]) => {
+      const owner = current.connected.get(id);
+      return owner?.server !== seen.server || owner.threadId !== seen.threadId;
+    })
+  )
+    throw new Error("account_unavailable");
+  assertCurrent();
+  // Login accepts empty queues from every observed service. In the earlier probe, an external
+  // write landed 18–31 ms before simulated terminal handoff. Undiscovered stores can also hold
+  // work. This check covers current observations within the host's local handoff gate.
 }

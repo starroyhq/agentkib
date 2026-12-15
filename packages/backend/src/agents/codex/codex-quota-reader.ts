@@ -144,6 +144,7 @@ export async function withCodexAccountServer<T>(
   environment: NodeJS.ProcessEnv,
   signal: AbortSignal,
   read: (server: CodexAppServerSession) => Promise<T>,
+  onCloseError?: (error: unknown) => void,
 ): Promise<T> {
   let directory: string | undefined;
   let server: CodexAppServerSession | undefined;
@@ -166,7 +167,7 @@ export async function withCodexAccountServer<T>(
     return await read(server);
   } finally {
     signal.removeEventListener("abort", stop);
-    await server?.close().catch(() => undefined);
+    await server?.close().catch((error: unknown) => onCloseError?.(error));
     if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
   }
 }

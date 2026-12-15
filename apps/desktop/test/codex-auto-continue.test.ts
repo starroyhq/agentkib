@@ -1505,7 +1505,8 @@ describe("Codex account launch guard", () => {
         await expect(result).resolves.toEqual({ reason: "codex-native-queue" });
         expect(reads).toHaveLength(3);
       } else {
-        await expect(result).rejects.toThrow("account_unavailable");
+        if (firstQueue === "empty") await expect(result).resolves.toBeUndefined();
+        else await expect(result).rejects.toThrow("account_unavailable");
         expect(reads).toHaveLength(4);
       }
       expect(reads[2]).toBe(first);
@@ -1540,7 +1541,7 @@ describe("Codex account launch guard", () => {
   }
 
   it.each(["observed", "missed by the last read", "empty"] as const)(
-    "refuses an unprotected account handoff when the other client's queue entry is %s",
+    "applies Codex login queue evidence when the other client's entry is %s",
     async (outcome) => {
       const f = fixture(true);
       const record = managedThread(f);
@@ -1592,16 +1593,146 @@ describe("Codex account launch guard", () => {
       } finally {
         releaseFinalRead.resolve();
       }
-      await expect
-        .soft(account)
-        .rejects.toThrow(outcome === "observed" ? "codex-native-queue" : "account_unavailable");
-      expect(launch).not.toHaveBeenCalled();
+      if (outcome === "observed") {
+        await expect(account).rejects.toThrow("codex-native-queue");
+        expect(launch).not.toHaveBeenCalled();
+      } else {
+        await expect(account).resolves.toEqual({ started: "terminal" });
+        expect(launch).toHaveBeenCalledOnce();
+      }
       expect(f.methods).not.toContain("thread/resume");
       if (outcome === "empty")
         await expect(request("status")).resolves.toEqual({
           state: "signed-in",
-          loginAvailable: false,
+          loginAvailable: true,
         });
+    },
+  );
+
+  it.each([
+    "complete empty",
+    "error",
+    "temporary error",
+    "ambiguous cursor",
+    "missing data",
+    "known pending",
+  ] as const)("uses every candidate's queue response for Codex login (%s)", async (result) => {
+    const f = fixture(true);
+    const record = managedThread(f);
+    const another = randomUUID();
+    saveManagedRecord(f.root, record);
+    saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: another });
+    f.setServerUserAgent("agentkib/0.167.0");
+    let firstRead = true;
+    f.intercept((method, params) => {
+      if (method !== "thread/queue/list") return;
+      if (params.threadId === another) {
+        if (result === "error" || result === "known pending") return new CodexAppServerTimeout();
+        if (result === "temporary error" && firstRead) {
+          firstRead = false;
+          return new CodexAppServerTimeout();
+        }
+        if (result === "ambiguous cursor") return { data: [], nextCursor: "more" };
+        if (result === "missing data") return { nextCursor: null };
+      }
+      if (result === "known pending") return { data: [{ id: "queued" }], nextCursor: null };
+      return { data: [], nextCursor: null };
+    });
+    const launch = vi.fn(async () => undefined);
+    const request = accountFixture(f, launch);
+    const login = request("login");
+    if (result === "complete empty") {
+      await expect(login).resolves.toEqual({ started: "terminal" });
+      expect(launch).toHaveBeenCalledOnce();
+    } else {
+      await expect(login).rejects.toThrow(
+        result === "known pending" ? "codex-native-queue" : "account_unavailable",
+      );
+      expect(launch).not.toHaveBeenCalled();
+    }
+    expect(f.methods).not.toContain("thread/resume");
+  });
+
+  it.each([
+    "add a target",
+    "change the profile config",
+    "change the launch executable",
+    "fail to start the reader",
+    "fail to close the reader",
+  ] as const)("refuses Codex login on a scope or reader failure (%s)", async (change) => {
+    const f = fixture(true);
+    const config = path.join(f.home, "config.toml");
+    const record = managedThread(f);
+    saveManagedRecord(f.root, record);
+    f.setServerUserAgent("agentkib/0.167.0");
+    if (change === "fail to start the reader")
+      f.start.mockRejectedValue(new Error("reader did not start"));
+    f.intercept((method, _params, server) => {
+      if (method !== "thread/queue/list") return;
+      if (change === "add a target") {
+        saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: randomUUID() });
+      } else if (change === "change the profile config") {
+        writeFileSync(config, 'sqlite_home = "reconfigured-queue"\n');
+      } else if (change === "change the launch executable") {
+        writeFileSync(
+          path.join(f.bin, process.platform === "win32" ? "codex.exe" : "codex"),
+          "changed fixture executable",
+        );
+      } else {
+        server.closeFailure = new Error("reader did not close");
+      }
+      return { data: [], nextCursor: null };
+    });
+    const launch = vi.fn(async () => undefined);
+    await expect(accountFixture(f, launch)("login")).rejects.toThrow("account_unavailable");
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "both empty",
+    "cold pending",
+    "cold failure",
+    "warm disconnected",
+    "warm CLI predates queues",
+    "binding changed",
+  ] as const)(
+    "separately verifies a warm and cold Codex target with the same native ID (%s)",
+    async (scenario) => {
+      const f = fixture(true);
+      f.setServerUserAgent("agentkib/0.167.0");
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const warm = f.servers[0]!;
+      warm.complete();
+      await f.live();
+      if (scenario === "warm CLI predates queues") warm.userAgent = "agentkib/0.147.0";
+      const reads = new Set<typeof warm>();
+      f.intercept((method, _params, server) => {
+        if (method !== "thread/queue/list") return;
+        reads.add(server);
+        if (server !== warm) {
+          if (scenario === "cold pending") return { data: [{ id: "pending" }], nextCursor: null };
+          if (scenario === "cold failure") return new CodexAppServerTimeout();
+          if (scenario === "warm disconnected") warm.connected = false;
+          if (scenario === "binding changed") {
+            const binding = readManagedRecord(f.root, f.summary.id)!;
+            saveManagedRecord(f.root, { ...binding, native_id: randomUUID() });
+          }
+        }
+        return { data: [], nextCursor: null };
+      });
+      const launch = vi.fn(async () => undefined);
+      const login = accountFixture(f, launch)("login");
+      if (scenario === "both empty") {
+        await expect(login).resolves.toEqual({ started: "terminal" });
+        expect(launch).toHaveBeenCalledOnce();
+      } else {
+        await expect(login).rejects.toThrow(
+          scenario === "cold pending" ? "codex-native-queue" : "account_unavailable",
+        );
+        expect(launch).not.toHaveBeenCalled();
+      }
+      expect(reads.size).toBe(scenario === "warm CLI predates queues" ? 1 : 2);
+      expect(reads.has(warm)).toBe(scenario !== "warm CLI predates queues");
     },
   );
 
@@ -1775,7 +1906,7 @@ describe("Codex account launch guard", () => {
     writer(f);
     externalTurn(f);
     // A managed runner's own writer lock is not evidence of a second turn.
-    await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
+    await expect(provider.accountBlock!()).resolves.toBeUndefined();
     response.nextCursor = "more";
     await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
     delete response.nextCursor;

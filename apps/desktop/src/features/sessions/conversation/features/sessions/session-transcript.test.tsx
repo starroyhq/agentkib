@@ -567,6 +567,82 @@ describe("production transcript identity", () => {
     expect(worker).toHaveAttribute("aria-expanded", "true");
   });
 
+  it.each([
+    ["zh-CN", "未发送 · 已暂停继续", "结果未确认", "未发送 · 状态未确认", "原始参数"],
+    ["zh-Hant", "未傳送 · 已暫停繼續", "結果未確認", "未傳送 · 狀態未確認", "原始參數"],
+    [
+      "en-US",
+      "Not sent · Continuation paused",
+      "Outcome unconfirmed",
+      "Not sent · State unverified",
+      "Raw parameters",
+    ],
+    ["ja-JP", "未送信 · 続行を一時停止中", "結果未確認", "未送信 · 状態未確認", "元のパラメーター"],
+  ])(
+    "keeps worker dispatch rejection codes behind a second disclosure (%s)",
+    (locale, paused, unknown, unverified, rawParameters) => {
+      const dispatch = (
+        id: string,
+        reason: string,
+        controlOutcome: "not-dispatched" | "unknown",
+        status?: "not-dispatched" | "unknown",
+      ): ConversationEvent => ({
+        ...event(id),
+        tool_name: "worker_send",
+        tool_status: "failed",
+        tool: {
+          kind: "other",
+          mcp: { server: "agentkib_workers", tool: "worker_send" },
+          content: [
+            { type: "text", label: "input", text: '{"text":"fixture task","worker":"worker-1"}' },
+            {
+              type: "text",
+              label: "output",
+              text: JSON.stringify({ accepted: false, controlOutcome, reason }),
+            },
+          ],
+        },
+        ...(status && {
+          worker_dispatch: {
+            dispatchId: id,
+            direction: "sent",
+            source: "worker-send",
+            peer: { label: "fixture worker" },
+            status,
+            reason,
+          },
+        }),
+      });
+      const { container } = render(
+        <SessionTranscript
+          {...props}
+          locale={locale}
+          events={[
+            dispatch("guard", "control-outcome-unconfirmed", "not-dispatched", "not-dispatched"),
+            dispatch("receipt", "control-outcome-unconfirmed", "not-dispatched", "unknown"),
+            dispatch("preflight", "session-unavailable", "not-dispatched"),
+            dispatch("unregistered", "control-outcome-unconfirmed", "not-dispatched"),
+          ]}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+      const pausedReceipts = screen.getAllByText(paused);
+      expect(pausedReceipts).toHaveLength(2);
+      pausedReceipts.forEach((receipt) => expect(receipt).toBeVisible());
+      expect(screen.getByText(unknown)).toBeVisible();
+      expect(screen.getByText(unverified)).toBeVisible();
+      expect(container).not.toHaveTextContent(
+        /control-outcome-unconfirmed|session-unavailable|fixture task/,
+      );
+
+      const guard = container.querySelector('[data-event-id="guard"]')!;
+      fireEvent.click(within(guard as HTMLElement).getByRole("button", { name: rawParameters }));
+      expect(guard).toHaveTextContent("control-outcome-unconfirmed");
+      expect(guard).toHaveTextContent("fixture task");
+      expect(container).not.toHaveTextContent("session-unavailable");
+    },
+  );
+
   it("associates each process toggle with its own body across transcript instances", () => {
     const sharedTool = event("shared-tool");
     render(

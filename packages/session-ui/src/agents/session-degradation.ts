@@ -1,7 +1,11 @@
 import {
+  antigravityClearsRefusal,
   antigravityDegradation,
+  antigravityHeldRefusal,
   antigravityDegradationBadge,
   antigravityDegradationCopy,
+  antigravitySendOutcome,
+  antigravitySettingsRefusal,
   antigravityWriteRefusal,
 } from "./antigravity/session-degradation";
 
@@ -19,6 +23,10 @@ const entries = {
     badge: antigravityDegradationBadge,
     copy: antigravityDegradationCopy,
     refusal: antigravityWriteRefusal,
+    holdRefusal: antigravityHeldRefusal,
+    clearsRefusal: antigravityClearsRefusal,
+    sendOutcome: antigravitySendOutcome,
+    settingsRefusal: antigravitySettingsRefusal,
   },
 } as const;
 

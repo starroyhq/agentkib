@@ -38,6 +38,7 @@ import {
   useLocalComposerAttachments,
   useNewSessionModel,
   sessionCreationDescription,
+  sessionDegradationEntry,
   isNewSessionPermissionFailure,
   useNewSessionPermission,
   newSessionPermissionFallbackTitle,
@@ -428,7 +429,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       {terminalNote && terminalNote.detail === terminalDetail && (
         <span className="mt-1 block">{terminalNote.text}</span>
       )}
-      {session.failure.detail && (
+      {session.failure.detail && !sessionDegradationEntry(agent) && (
         <Disclosure className="mt-1">
           <DisclosureSummary>{copy.details}</DisclosureSummary>
           <code className="break-all">{session.failure.detail}</code>

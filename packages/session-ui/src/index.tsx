@@ -174,7 +174,11 @@ export {
   hasMetadataOnlySessionHistory,
   type SessionDegradationDraft,
 } from "./agents/session-degradation";
-export { MetadataOnlySessionHistory } from "./agents/session-degradation-slot";
+export {
+  MetadataOnlySessionHistory,
+  SessionDegradationSlot,
+  type ComposerDegradation,
+} from "./agents/session-degradation-slot";
 export { ClaudeBackgroundSetting } from "./agents/claude-code/claude-background-setting";
 export { ClaudeBridgePanel } from "./agents/claude-code/claude-bridge-panel";
 export { DevinTurnNotice } from "./agents/devin/turn-notice";

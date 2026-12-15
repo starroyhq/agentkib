@@ -1,5 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { Wrench } from "lucide-react";
+import type { ConversationEvent } from "@agentkib/web-client";
+import { workerDispatchToolFailure } from "./worker-dispatch-tool";
 
 /*
  * Views for `tool-summary` items that carry a typed `tool` detail. The types
@@ -54,6 +56,7 @@ export interface ToolEventView {
   tool_status?: string | null;
   duration_ms?: number | null;
   tool?: ToolDetailView;
+  worker_dispatch?: ConversationEvent["worker_dispatch"];
   content?: string | null;
   truncated?: boolean;
   turn_meta?: { duration_ms?: number; outcome?: string };
@@ -544,6 +547,33 @@ export function ToolDetailBody({
   );
 }
 
+function WorkerDispatchRawParameters({
+  tool,
+  label,
+  locale,
+}: {
+  tool: ToolDetailView;
+  label: string;
+  locale: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const bodyId = useId();
+  return (
+    <div className="mt-2 space-y-2">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={bodyId}
+        className="rounded-sm text-xs text-muted-foreground underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-ring"
+        onClick={() => setOpen((value) => !value)}
+      >
+        {label}
+      </button>
+      <div id={bodyId}>{open && <ToolDetailBody tool={tool} locale={locale} />}</div>
+    </div>
+  );
+}
+
 /**
  * One tool row with an optional inline body. Failed rows with details start
  * expanded, like failed processes.
@@ -572,11 +602,13 @@ export function ToolDetailRow({
     ...(mcp && { mcp }),
   };
   const failed = isFailed(event.tool_status);
-  const expandable = hasBody(tool);
+  const hasRawBody = hasBody(tool);
+  const dispatchFailure = workerDispatchToolFailure(event, tool, failed, locale);
+  const expandable = !!dispatchFailure || hasRawBody;
   const clippedWithoutPreview =
     !expandable &&
     (tool.truncated || event.truncated || tool.content?.some((entry) => entry.truncated));
-  const [open, setOpen] = useState(failed && expandable);
+  const [open, setOpen] = useState((failed || !!dispatchFailure) && expandable);
   const bodyId = useId();
   const terminal = terminalOf(tool);
   const exitCode =
@@ -669,7 +701,20 @@ export function ToolDetailRow({
       )}
       {expandable && open && (
         <div id={bodyId} className="mb-1.5 ml-2.5 mt-1.5 border-l-2 border-border/70 pl-3">
-          <ToolDetailBody tool={tool} locale={locale} showExitCode={exitCode === undefined} />
+          {dispatchFailure ? (
+            <>
+              <p className="text-xs text-foreground">{dispatchFailure.text}</p>
+              {hasRawBody && (
+                <WorkerDispatchRawParameters
+                  tool={tool}
+                  locale={locale}
+                  label={dispatchFailure.raw}
+                />
+              )}
+            </>
+          ) : (
+            <ToolDetailBody tool={tool} locale={locale} showExitCode={exitCode === undefined} />
+          )}
         </div>
       )}
     </div>

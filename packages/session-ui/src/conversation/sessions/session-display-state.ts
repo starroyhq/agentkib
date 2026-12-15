@@ -44,6 +44,7 @@ type State = Pick<
   noticeSource?: SessionController["noticeSource"];
   settingsNotice?: Pick<NonNullable<SessionController["settingsNotice"]>, "status">;
   settingsOnlyBlocked?: boolean;
+  writeRefusal?: SessionController["writeRefusal"];
 };
 
 type DisplayState = {

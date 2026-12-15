@@ -102,6 +102,7 @@ function setup({
   codexOptions = options.codex,
   disabledSessionProviders,
   continuedDraft,
+  onContinuedDraftConsumed,
 }: {
   full?: boolean;
   attachments?: boolean;
@@ -112,6 +113,7 @@ function setup({
   codexOptions?: ManagedOptions;
   disabledSessionProviders?: Access["disabledSessionProviders"];
   continuedDraft?: NewSessionDraftStore;
+  onContinuedDraftConsumed?: () => void;
 } = {}) {
   const client = {
     managedOptions: vi.fn(
@@ -166,7 +168,12 @@ function setup({
   };
   const onCreated = vi.fn();
   const composer = (
-    <NewSessionComposer onCreated={onCreated} disabled={disabled} continuedDraft={continuedDraft} />
+    <NewSessionComposer
+      onCreated={onCreated}
+      disabled={disabled}
+      continuedDraft={continuedDraft}
+      onContinuedDraftConsumed={onContinuedDraftConsumed}
+    />
   );
   const view = render(
     onRender ? (
@@ -844,14 +851,15 @@ describe("Web NewSessionComposer", () => {
   });
 
   it("holds source files in the pinned Antigravity draft until the user removes them", async () => {
-    const continuedDraft = createNewSessionDraftStore();
+    const continuedDraft = createNewSessionDraftStore(undefined, { releaseTargetOnSuccess: true });
     const file = new File(["image data"], "fixture.png", { type: "image/png" });
     continuedDraft.update(() => ({
       text: "User's unsent text",
       files: [file],
       target: { agent: "antigravity", workspaceId: "north" },
     }));
-    const { client, onCreated } = setup({ continuedDraft });
+    const onContinuedDraftConsumed = vi.fn();
+    const { client, onCreated } = setup({ continuedDraft, onContinuedDraftConsumed });
     const separateDraft = webNewSessionDraft(
       client as unknown as import("@agentkib/web-client").WebClient,
       "browser",
@@ -879,8 +887,35 @@ describe("Web NewSessionComposer", () => {
         prompt: "User's unsent text",
       }),
     );
+    expect(onContinuedDraftConsumed).toHaveBeenCalledOnce();
+    expect(continuedDraft.read().draft.target).toBeUndefined();
     expect(separateDraft.read().draft.text).toBe("Existing draft");
   });
+
+  it.each([
+    ["session-busy", "Antigravity is busy"],
+    ["control-outcome-unconfirmed", "Outcome unconfirmed"],
+  ])(
+    "keeps the continuation draft and explains a %s without an internal detail",
+    async (reason, explanation) => {
+      const continuedDraft = createNewSessionDraftStore();
+      continuedDraft.update(() => ({
+        text: "Keep this draft",
+        target: { workspaceId: "north", agent: "antigravity" },
+      }));
+      const { client, onCreated } = setup({ continuedDraft });
+      client.managedAction.mockRejectedValue(new ApiError(409, reason, "not-dispatched"));
+      await waitFor(() => expect(send()).toBeEnabled());
+      fireEvent.click(send());
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(explanation);
+      expect(within(alert).queryByText("Details")).not.toBeInTheDocument();
+      expect(alert).not.toHaveTextContent(reason);
+      expect(message()).toHaveValue("Keep this draft");
+      expect(client.managedAction).toHaveBeenCalledOnce();
+      expect(onCreated).not.toHaveBeenCalled();
+    },
+  );
 
   it("starts Antigravity with the chosen model, thought level, mode and first message", async () => {
     const { client, onCreated } = setup({ created: "antigravity-created" });

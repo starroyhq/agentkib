@@ -3,12 +3,8 @@ import {
   homeSessionCopy,
   IconAction,
   hasMetadataOnlySessionHistory,
-  sessionDegradationEntry,
   newSessionAgentOf,
-  createNewSessionDraftStore,
   newSessionCopy,
-  type SessionDegradationDraft,
-  type NewSessionDraftStore,
   type NewSessionTarget,
   PendingCenter,
   requestReadStateRefresh,
@@ -49,6 +45,7 @@ import { HomeAttentionProvider, useHomeAttention } from "./home/home-attention";
 import { canStartSessions, HomeViewContext } from "./home/session-home";
 import { useMediaQuery } from "./home/use-media-query";
 import { NewSessionEntryContext, newSessionEntryStatus } from "./new-session/new-session-pane";
+import { useContinuedSessionDraft } from "./new-session/use-continued-session-draft";
 
 // Preserve the full toolbar hit area while centering the icon on wider screens.
 const sessionActionButtonClass =
@@ -83,7 +80,12 @@ function WorkspaceShell() {
   } = session;
   const navigate = useNavigate();
   const router = useRouter();
-  const pathname = useLocation({ select: (location) => location.pathname });
+  const { pathname, continuedDraftId } = useLocation({
+    select: (location) => ({
+      pathname: location.pathname,
+      continuedDraftId: location.state?.continuedDraftId,
+    }),
+  });
   const creating = pathname === "/sessions/new";
   const reading = !creating && pathname.startsWith("/sessions/") && pathname !== "/sessions/";
   const inDetail = creating || reading;
@@ -132,12 +134,6 @@ function WorkspaceShell() {
   // At phone width the home and the directory take turns; wider screens show both.
   const [phoneView, setPhoneView] = useState<"home" | "all">("home");
   const [newTarget, setNewTarget] = useState<Partial<NewSessionTarget>>();
-  const [continuedDraft, setContinuedDraft] = useState<{
-    agent: NonNullable<NewSessionTarget["agent"]>;
-    scope: string;
-    client: typeof session.client;
-    store: NewSessionDraftStore;
-  }>();
   const [agentFilter, setAgentFilter] = useState("all");
   const canCreate = canStartSessions(access);
   const newEntryStatus = newSessionEntryStatus(session);
@@ -145,32 +141,12 @@ function WorkspaceShell() {
   const current =
     metadataSession ??
     (currentRoute && session.current?.id === selected ? session.current : undefined);
-  const continuingAgent = sessionDegradationEntry(current?.agent)?.agent;
-  const scopedAgent = continuingAgent ?? continuedDraft?.agent;
-  const continuationScope =
-    canCreate &&
-    access?.device?.id &&
-    scopedAgent &&
-    !access.disabledSessionProviders?.[scopedAgent]
-      ? JSON.stringify([
-          access.bootId,
-          access.device.id,
-          access.historySearch,
-          access.historySearchScope,
-        ])
-      : undefined;
-  const activeContinuedDraft =
-    continuedDraft &&
-    continuedDraft.scope === continuationScope &&
-    continuedDraft.client === session.client
-      ? continuedDraft.store
-      : undefined;
-  const wasCreating = useRef(false);
-  useEffect(() => {
-    if ((wasCreating.current && !creating) || (continuedDraft && !activeContinuedDraft))
-      setContinuedDraft(undefined);
-    wasCreating.current = creating;
-  }, [creating, continuedDraft, activeContinuedDraft]);
+  const continuation = useContinuedSessionDraft(
+    session,
+    creating ? continuedDraftId : undefined,
+    current,
+    newEntryDisabled,
+  );
   const homeView = useMemo(() => ({ showAll: () => setPhoneView("all") }), []);
   // On a wide screen the home beside the directory already lists the unread results.
   const wide = useMediaQuery("(min-width: 768px)", true);
@@ -191,41 +167,10 @@ function WorkspaceShell() {
     const agent = [agentFilter, current?.agent]
       .map(newSessionAgentOf)
       .find((value) => value && !access?.disabledSessionProviders?.[value]);
-    setContinuedDraft(undefined);
     setNewTarget(remote ? undefined : { workspaceId: current?.workspace_id, agent });
     leaveSession();
     void navigate({ to: "/sessions/new" });
   }
-  const continueInNewSession =
-    !newEntryDisabled &&
-    continuationScope &&
-    current &&
-    continuingAgent &&
-    !("remote" in current && current.remote) &&
-    workspaces?.some(
-      (workspace) =>
-        workspace.id === current.workspace_id && !("remote" in workspace && workspace.remote),
-    )
-      ? (draft: SessionDegradationDraft) => {
-          const target = { agent: continuingAgent, workspaceId: current.workspace_id };
-          const store = createNewSessionDraftStore();
-          store.update(() => ({
-            target,
-            text: draft.text,
-            files: [...draft.files],
-            historyReferences: [...draft.references],
-          }));
-          setContinuedDraft({
-            agent: continuingAgent,
-            scope: continuationScope,
-            client: session.client,
-            store,
-          });
-          setNewTarget(target);
-          leaveSession();
-          void navigate({ to: "/sessions/new" });
-        }
-      : undefined;
   const metadataTitle = metadataSession ? metadataSession.title || t.untitled : undefined;
   function goHome() {
     leaveSession();
@@ -641,9 +586,8 @@ function WorkspaceShell() {
             <HomeViewContext value={homeView}>
               <NewSessionEntryContext
                 value={{
-                  initial: newTarget,
-                  continuedDraft: activeContinuedDraft,
-                  onContinueInNewSession: continueInNewSession,
+                  ...continuation,
+                  initial: continuation.initial ?? newTarget,
                 }}
               >
                 {!disabledSelection && <Outlet />}

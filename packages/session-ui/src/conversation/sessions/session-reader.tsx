@@ -71,6 +71,7 @@ import { validHistoryMessage } from "../history/history-reference-model";
 import { webLayoutCopy } from "./web-layout-copy";
 import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
 import { isSessionInputControl } from "./pending-controls";
+import type { SessionWriteRefusal } from "./session-control-notice";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
 import { InlineQueueRecoveryContext } from "./dsh-queue";
 import type { SessionComposerProps } from "./session-composer";
@@ -125,6 +126,7 @@ type ReaderSession = ReadState["session"] &
     pendingMessagePreviews?: History["pendingMessagePreviews"];
     sendPreviewCorrelation?: History["sendPreviewCorrelation"];
     actionUnavailableReason?: string | null;
+    writeRefusal?: SessionWriteRefusal;
     readingPosition?: SessionDetailProps["readingPosition"];
   };
 
@@ -414,18 +416,28 @@ export function SessionReader({
     (outcome) => outcome.sessionId === selected && isSessionInputControl(outcome.kind),
   );
   const degradation = sessionDegradationEntry(current?.agent);
-  const degraded = degradation?.resolve({
+  const degradationInput = {
     ...session,
-    waitingForSendOutcome: !!sendOutcomes?.length || session.pendingSend?.sessionId === selected,
+    retainedLive: displayLive,
+    waitingForSendOutcome:
+      !!sendOutcomes?.length ||
+      (session.pendingSend?.sessionId === selected && session.pendingSend.sending === true),
     hasSendOutcome: sendOutcomes?.some((outcome) => session.canContinueOutcome?.(outcome) === true),
-  });
+  };
+  const degraded = degradation?.resolve(degradationInput);
+  const sendOutcome = degradation?.sendOutcome(degradationInput);
   const degradationCopy = degradation?.copy[locale];
   const degradedComposer: ComposerDegradation | undefined =
     degraded && degradationCopy && (degraded.kind !== "usage" || composerSurface === "managed")
       ? {
           state: degraded,
           copy: degradationCopy,
-          openNewSession: online ? onContinueInNewSession : undefined,
+          openNewSession:
+            online &&
+            !sendOutcome &&
+            (degraded.kind !== "replacement" || !degraded.awaitingEvidence)
+              ? onContinueInNewSession
+              : undefined,
         }
       : undefined;
   const cachedHistory =
@@ -752,7 +764,7 @@ export function SessionReader({
                 }
                 hasSeparateBanner={!!banner}
               />
-              {degraded?.kind === "outcome" && degraded.send && !outcomeInThread && (
+              {sendOutcome?.send && !outcomeInThread && (
                 <p
                   role="status"
                   className="mx-auto w-full max-w-3xl rounded-lg bg-background px-3 py-2 text-xs"

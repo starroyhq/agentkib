@@ -38,6 +38,7 @@ import {
   type NewSessionTarget,
   newSessionCreateFields,
   sessionCreationDescription,
+  sessionDegradationEntry,
   useLocalComposerAttachments,
   useNewSessionModel,
   isNewSessionPermissionFailure,
@@ -109,6 +110,7 @@ export function NewSessionComposer({
   autoFocus = false,
   initial,
   continuedDraft,
+  onContinuedDraftConsumed,
   disabled = false,
 }: {
   /** Opens the new session, or reports why the wait ended. */
@@ -116,6 +118,7 @@ export function NewSessionComposer({
   autoFocus?: boolean;
   initial?: Partial<NewSessionTarget>;
   continuedDraft?: NewSessionDraftStore;
+  onContinuedDraftConsumed?: () => void;
   /** The connection is lost: the draft can be written but not sent. */
   disabled?: boolean;
 }) {
@@ -161,6 +164,11 @@ export function NewSessionComposer({
     manualScope: string;
     target: NewSessionTarget;
   };
+  function consume(submission: Submission) {
+    submission.store.consume(submission.snapshot, submission.draft);
+    if (submission.store === continuedDraft && !submission.store.read().draft.target)
+      onContinuedDraftConsumed?.();
+  }
   // The composer stays busy until the new session opens.
   const handOff = async (sessionId: string, submission: Submission, active: boolean) => {
     rememberNewSessionTarget(submission.target);
@@ -174,15 +182,14 @@ export function NewSessionComposer({
           active ? undefined : submission.manualScope,
         );
     if (!active) {
-      submission.store.consume(submission.snapshot, submission.draft);
+      consume(submission);
       return;
     }
     setSending(true);
     try {
       const timedOut = (await onCreated(sessionId)) === "timed-out";
       setSessionNotListed(timedOut);
-      if (!timedOut || !reclaimDraft?.())
-        submission.store.consume(submission.snapshot, submission.draft);
+      if (!timedOut || !reclaimDraft?.()) consume(submission);
     } finally {
       setSending(false);
     }
@@ -374,7 +381,7 @@ export function NewSessionComposer({
         : isNewSessionPermissionFailure(session.failure.detail)
           ? session.failure.reason
           : fillCopy(copy.notCreated, { reason: session.failure.reason })}
-      {session.failure.detail && (
+      {session.failure.detail && !sessionDegradationEntry(agent) && (
         <Disclosure className="mt-1">
           <DisclosureSummary>{copy.details}</DisclosureSummary>
           <code className="break-all">{session.failure.detail}</code>

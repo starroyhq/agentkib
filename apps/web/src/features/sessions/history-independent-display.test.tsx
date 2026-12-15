@@ -182,6 +182,40 @@ describe("independent history display", () => {
     expect(host.result.current.canSend).toBe(true);
   });
 
+  it("keeps the Antigravity refusal bound across edits until a newer writable state arrives", async () => {
+    const host = await fixture(false, "antigravity");
+    const initial = { ...live(), executionMode: "acp-managed" as const };
+    vi.spyOn(host.client, "live").mockResolvedValue(initial);
+    vi.spyOn(host.client, "sessionCapabilities").mockResolvedValue({
+      sessionId: "first",
+      status: "idle",
+      executionMode: "acp-managed",
+      features: { send: { available: true } },
+    });
+    const request = host.client.request.bind(host.client);
+    const write = vi.fn(async () => {
+      throw new ApiError(409, "control_preflight_rejected", "not-dispatched");
+    });
+    vi.spyOn(host.client, "request").mockImplementation((path, ...args) =>
+      path === "send" ? write() : request(path, ...args),
+    );
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", { live: initial });
+    host.ready(0);
+    act(() => host.result.current.setMessage("keep this draft"));
+    await act(async () => host.result.current.control("send"));
+    expect(write).toHaveBeenCalledOnce();
+    expect(host.result.current.writeRefusal?.reason).toBe("control_preflight_rejected");
+    act(() => host.result.current.setMessage("keep this draft!"));
+    expect(host.result.current.message).toBe("keep this draft!");
+    expect(host.result.current.writeRefusal?.reason).toBe("control_preflight_rejected");
+    host.emit(1, "state", { ...initial, revision: 2, sendEnabled: false });
+    expect(host.result.current.writeRefusal?.reason).toBe("control_preflight_rejected");
+    host.emit(2, "state", { ...initial, revision: 3 });
+    expect(host.result.current.writeRefusal).toBeUndefined();
+    expect(write).toHaveBeenCalledOnce();
+  });
+
   it("keeps a 20 ms history display independent from a 2 s ownership check", async () => {
     const host = await fixture();
     vi.useFakeTimers();

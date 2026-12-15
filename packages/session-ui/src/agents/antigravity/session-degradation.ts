@@ -5,6 +5,7 @@ import type {
   SessionCapabilities,
 } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
+import type { SessionWriteRefusal } from "../../conversation/sessions/session-control-notice";
 
 export type SessionDegradationDraft = {
   text: string;
@@ -38,6 +39,21 @@ export function antigravityWriteRefusal(
   );
 }
 
+export function antigravityHeldRefusal(reason: unknown) {
+  return isWriteRefusal(reason) ? reason : undefined;
+}
+
+export function antigravityClearsRefusal(live: Live, refusal: SessionWriteRefusal) {
+  return (
+    live.status === "idle" &&
+    live.sendEnabled &&
+    !isWriteRefusal(live.reason) &&
+    !isWriteRefusal(live.sendDisabledReason) &&
+    (live.revision > refusal.revision ||
+      (!!live.runtimeBootId && live.runtimeBootId !== refusal.runtime))
+  );
+}
+
 export const antigravityDegradationCopy = {
   "zh-CN": {
     stopped: "无法确认上次任务是否已停止 · 已暂停在此会话继续",
@@ -46,6 +62,7 @@ export const antigravityDegradationCopy = {
     external: "已在其他终端或应用中打开 · 本次未发送",
     unverified: "会话状态暂无法确认 · 本次未发送",
     unverifiedStatus: "状态未确认",
+    settingsUnverified: "会话状态暂无法确认 · 本次设置未应用",
     paused: "已暂停继续",
     outcome: "结果未确认",
     outcomeSend: "本次发送结果未确认 · 不会自动重发",
@@ -64,6 +81,7 @@ export const antigravityDegradationCopy = {
     external: "已在其他終端機或應用程式中開啟 · 本次未傳送",
     unverified: "對話狀態暫無法確認 · 本次未傳送",
     unverifiedStatus: "狀態未確認",
+    settingsUnverified: "對話狀態暫無法確認 · 本次設定未套用",
     paused: "已暫停繼續",
     outcome: "結果未確認",
     outcomeSend: "本次傳送結果未確認 · 不會自動重發",
@@ -82,6 +100,7 @@ export const antigravityDegradationCopy = {
     external: "他のターミナルまたはアプリで使用中 · 未送信",
     unverified: "会話の状態を現在確認できません · 未送信",
     unverifiedStatus: "状態未確認",
+    settingsUnverified: "会話の状態を現在確認できません · 設定は適用されていません",
     paused: "続行を一時停止中",
     outcome: "結果未確認",
     outcomeSend: "今回の送信結果は未確認 · 自動再送なし",
@@ -100,6 +119,7 @@ export const antigravityDegradationCopy = {
     external: "Open in another terminal or app · Not sent",
     unverified: "Can't verify session state · Not sent",
     unverifiedStatus: "State unverified",
+    settingsUnverified: "Can’t verify session state · Settings weren’t applied",
     paused: "Continuation paused",
     outcome: "Outcome unconfirmed",
     outcomeSend: "Send outcome unconfirmed · Won't retry",
@@ -116,7 +136,11 @@ export const antigravityDegradationCopy = {
 export type SessionDegradationCopy = (typeof antigravityDegradationCopy)["en-US"];
 
 export type SessionDegradationState =
-  | { kind: "replacement"; label: "stopped" | "viewOnly" | "unverifiedStatus" }
+  | {
+      kind: "replacement";
+      label: "stopped" | "viewOnly" | "unverifiedStatus";
+      awaitingEvidence?: true;
+    }
   | { kind: "refused"; label: "stoppedSend" | "external" | "unverified" }
   | { kind: "outcome"; send: boolean }
   | { kind: "usage" };
@@ -125,52 +149,89 @@ type Source = {
   selected: string;
   current?: ConversationSessionSummary;
   live?: Live;
+  retainedLive?: Pick<Live, "sessionId" | "status" | "reason">;
   capabilities?: SessionCapabilities;
   notice?: string;
   noticeReason?: string;
   noticeSource?: string;
   hasSendOutcome?: boolean;
   waitingForSendOutcome?: boolean;
+  writeRefusal?: SessionWriteRefusal;
 };
 
-export function antigravityDegradation({
+export function antigravitySettingsRefusal(locale: InteractionLocale, reason?: string) {
+  return isWriteRefusal(reason) ? antigravityDegradationCopy[locale].settingsUnverified : undefined;
+}
+
+export function antigravitySendOutcome({
   selected,
-  current,
   live,
-  capabilities,
   notice,
-  noticeReason,
   noticeSource,
   hasSendOutcome,
   waitingForSendOutcome,
-}: Source): SessionDegradationState | undefined {
+}: Source): Extract<SessionDegradationState, { kind: "outcome" }> | undefined {
+  if (hasSendOutcome || (isSend(noticeSource) && notice === "uncertain"))
+    return { kind: "outcome", send: true };
+  if (waitingForSendOutcome || (live?.sessionId === selected && live.status === "outcome-unknown"))
+    return { kind: "outcome", send: false };
+}
+
+function isSend(source?: string) {
+  return source === "send" || source === "steer" || source === "queue-add";
+}
+
+export function antigravityDegradation(source: Source): SessionDegradationState | undefined {
+  const {
+    selected,
+    current,
+    live,
+    retainedLive,
+    capabilities,
+    notice,
+    noticeReason,
+    noticeSource,
+    writeRefusal,
+  } = source;
   if (!current || current.id !== selected || current.agent !== "antigravity") return;
   const observed = live?.sessionId === selected ? live : undefined;
+  const retained = retainedLive?.sessionId === selected ? retainedLive : undefined;
+  const projection = observed ?? retained;
   const capability = capabilities?.sessionId === selected ? capabilities : undefined;
-  const reason = observed?.reason || capability?.features.send?.reason || capability?.reason;
-  const send = noticeSource === "send" || noticeSource === "steer" || noticeSource === "queue-add";
-  if (hasSendOutcome || (send && notice === "uncertain")) return { kind: "outcome", send: true };
-  if (waitingForSendOutcome) return { kind: "outcome", send: false };
-  if (send && notice === "notDispatched" && isWriteRefusal(noticeReason)) {
-    if (noticeReason === "session-read-only") return { kind: "replacement", label: "viewOnly" };
-    if (noticeReason === "control-outcome-unconfirmed")
+  const reason = projection?.reason || capability?.features.send?.reason || capability?.reason;
+  // Current read-only evidence wins over receipt presentation. A parked projection can
+  // preserve a read-only card before verification, but cannot open the writer.
+  if (
+    current.availability === "metadata-only" ||
+    [projection?.reason, capability?.features.send?.reason, capability?.reason].includes(
+      "session-read-only",
+    )
+  )
+    return { kind: "replacement", label: "viewOnly" };
+  if (projection?.status === "unsupported" && isWriteRefusal(reason))
+    return {
+      kind: "replacement",
+      label: reason === "control-outcome-unconfirmed" ? "stopped" : "unverifiedStatus",
+    };
+  if (!observed) return { kind: "replacement", label: "unverifiedStatus", awaitingEvidence: true };
+
+  const outcome = antigravitySendOutcome(source);
+  if (outcome) return outcome;
+  const refused = isSend(noticeSource) && notice === "notDispatched";
+  const refusalReason = writeRefusal?.reason ?? (refused ? noticeReason : undefined);
+  if (isWriteRefusal(refusalReason)) {
+    if (refusalReason === "session-read-only") return { kind: "replacement", label: "viewOnly" };
+    if (refusalReason === "control-outcome-unconfirmed")
       return { kind: "refused", label: "stoppedSend" };
     return {
       kind: "refused",
       label: current.externalTurn?.status === "running" ? "external" : "unverified",
     };
   }
-  if (observed?.status === "outcome-unknown") return { kind: "outcome", send: false };
-  // Only the unsupported projection attests a static guard. An unknown result is a receipt state.
-  if (observed?.status === "unsupported" && reason === "control-outcome-unconfirmed")
-    return { kind: "replacement", label: "stopped" };
-  if (current.availability === "metadata-only" || reason === "session-read-only")
-    return { kind: "replacement", label: "viewOnly" };
-  if (observed?.status === "unsupported" && isWriteRefusal(reason))
-    return { kind: "replacement", label: "unverifiedStatus" };
+  if (refused && noticeReason !== "antigravity-usage-limited") return undefined;
   if (
-    (send && notice === "notDispatched" && noticeReason === "antigravity-usage-limited") ||
-    (observed?.status === "idle" &&
+    (refused && noticeReason === "antigravity-usage-limited") ||
+    (observed.status === "idle" &&
       (observed.reason === "antigravity-usage-limited" ||
         observed.feedback?.some(({ code }) => code === "antigravity-usage-limited")))
   )

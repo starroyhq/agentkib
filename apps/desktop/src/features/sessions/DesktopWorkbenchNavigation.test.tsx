@@ -40,6 +40,7 @@ import type {
   DesktopConversationBridge,
   DesktopConversationResponse,
 } from "@/core/conversation-bridge";
+import type { Live } from "@agentkib/web-client";
 import { EmbeddedConversation } from "./conversation/desktop-embedded-conversation";
 
 const harness = vi.hoisted(() => ({
@@ -365,6 +366,14 @@ function WorkbenchShell() {
       </SessionHubProvider>
     </AppNavigationProvider>
   );
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
 function buildRouter(initialEntry: string) {
@@ -735,6 +744,85 @@ describe("desktop workbench navigation regressions", () => {
       creatingFrom: { workspaceId: "w1" },
     });
     expect(useWorkspaceStore.getState().selectedWorkspace).toBeUndefined();
+  });
+
+  it("keeps the Antigravity editor closed until first verification and on a read-only return", async () => {
+    harness.sessions = [{ ...leadSession, agent: "antigravity", title: "Archived Antigravity" }];
+    const firstLive = deferred<DesktopConversationResponse>();
+    const returning = deferred<DesktopConversationResponse>();
+    const request = vi.mocked(harness.bridge!.request);
+    const respond = request.getMockImplementation()!;
+    let pauseAccess = false;
+    const startReturn = deferred<void>();
+    request.mockImplementation((path, ...args) => {
+      const { pathname } = new URL(path, "https://desktop.invalid/");
+      if (pathname === "/live") return firstLive.promise;
+      if (pathname === "/access" && pauseAccess) {
+        startReturn.resolve();
+        return returning.promise;
+      }
+      return respond(path, ...args);
+    });
+    vi.mocked(harness.bridge!.subscribe).mockImplementation(async (id) => {
+      const subscriptionId = "protected-" + id;
+      if (!id) return { subscriptionId, events: [] };
+      const response = await firstLive.promise;
+      const snapshot = {
+        protocolVersion: 2 as const,
+        sessionId: id,
+        subscriptionId,
+        runtimeBootId: "runtime",
+        epoch: "epoch",
+        seq: 0,
+        cursor: "cursor-0",
+        type: "snapshot" as const,
+        payload: { live: response.body as Live },
+      };
+      return { subscriptionId, events: [snapshot], cursor: snapshot.cursor };
+    });
+    const router = buildRouter("/sessions?sessionId=lead-1");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      );
+      await router.load();
+    });
+    expect(await screen.findByText("Message 12")).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "Message" })).not.toBeInTheDocument();
+    await act(async () => {
+      firstLive.resolve({
+        status: 200,
+        body: {
+          sessionId: "lead-1",
+          status: "unsupported",
+          reason: "session-read-only",
+          revision: 1,
+          sendEnabled: false,
+          approvals: [],
+          questions: [],
+        },
+      });
+    });
+    expect(await screen.findByText("View only")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+    await waitForRoute(router, (path) => path === "/");
+    pauseAccess = true;
+    await act(async () => {
+      router.history.back();
+    });
+    await startReturn.promise;
+    expect(await screen.findByText("Message 12")).toBeVisible();
+    expect(screen.getByText("View only")).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "Message" })).not.toBeInTheDocument();
+    const authorization = await respond("/access");
+    pauseAccess = false;
+    await act(async () => returning.resolve(authorization));
+    expect(screen.getByText("View only")).toBeVisible();
   });
 
   it("shows a metadata-only Antigravity record without loading history or resuming it", async () => {

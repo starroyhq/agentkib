@@ -836,6 +836,32 @@ describe("NewSessionComposer", () => {
     expect(desktopNewSessionDraft.read().draft.text).toBe("Independent new session");
   });
 
+  it.each([
+    ["session-busy", "Antigravity is busy"],
+    ["control-outcome-unconfirmed", "Outcome unconfirmed"],
+  ])(
+    "keeps the continuation draft and explains a %s without an internal detail",
+    async (reason, explanation) => {
+      const continuedDraft = createNewSessionDraftStore();
+      continuedDraft.update(() => ({
+        text: "Keep this draft",
+        target: { workspaceId: "north", agent: "antigravity" },
+      }));
+      const { onCreated } = renderComposer({ continuedDraft });
+      const { client } = doubles;
+      client.managedAction.mockRejectedValue(new ApiError(409, reason, "not-dispatched"));
+      await waitFor(() => expect(send()).toBeEnabled());
+      fireEvent.click(send());
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(explanation);
+      expect(within(alert).queryByText("Details")).not.toBeInTheDocument();
+      expect(alert).not.toHaveTextContent(reason);
+      expect(message()).toHaveValue("Keep this draft");
+      expect(client.managedAction).toHaveBeenCalledOnce();
+      expect(onCreated).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["direct", "receipt"])("keeps a busy first turn as a draft via %s", async (via) => {
     doubles.client.managedAction.mockRejectedValue(
       via === "direct"

@@ -20,9 +20,7 @@ import {
   sessionControlRefusalReason,
   sendAfterSteerTurn,
   type ControlKind,
-  type ControlNotice,
   type SessionMutation,
-  type NotDispatchedReason,
 } from "../../session-control";
 import { warmSessionAuthority } from "../../warm-session-stream";
 import { keepVisibleHistoryEvent } from "../../history-scroll-anchor";
@@ -64,6 +62,13 @@ import {
   type MoveForkAttachments,
 } from "./continuation-draft";
 import { createComposerAttachmentDrafts } from "../../use-composer-attachments";
+import {
+  currentSessionWriteRefusal,
+  recordSessionControlNotice,
+  releaseVerifiedWriteRefusal,
+  type SessionControlNotice,
+  type SessionNoticeSetter,
+} from "./session-control-notice";
 import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
 import { historyMessageText, historyReferenceDraft } from "../history/history-reference-model";
 import {
@@ -298,12 +303,7 @@ export function useSessionController<Words extends ControllerWords>(
     [error, setError] = useState(false),
     [pairingError, setPairingError] = useState<string>(),
     [incompatible, setIncompatible] = useState(false),
-    [connectionNotice, setConnectionNotice] = useState<{
-      online: boolean;
-      notice?: ControlNotice;
-      reason?: NotDispatchedReason;
-      source?: PendingControl["kind"];
-    }>({ online: false }),
+    [connectionNotice, setConnectionNotice] = useState<SessionControlNotice>({ online: false }),
     [code, setCode] = useState(""),
     [name, setName] = useState(""),
     [message, publishMessage] = useState(""),
@@ -321,7 +321,7 @@ export function useSessionController<Words extends ControllerWords>(
       setConnectionNotice((prev) => {
         if (prev.notice !== "notDispatched" || !isDraftBoundControl(prev.source)) return prev;
         retryAction.clear();
-        return { online: prev.online };
+        return { online: prev.online, writeRefusals: prev.writeRefusals };
       });
     },
     [canRetainPage, retention, retryAction],
@@ -378,7 +378,10 @@ export function useSessionController<Words extends ControllerWords>(
         )
           next = { ...next, continuationNotice: null };
       }
-      if (!observationOnly) controlProjection.current = next;
+      if (!observationOnly) {
+        controlProjection.current = next;
+        setConnectionNotice((previous) => releaseVerifiedWriteRefusal(previous, next));
+      }
       liveValue.current = next;
       publishLive(next);
       if (!next) approvalRetry.current = undefined;
@@ -388,15 +391,13 @@ export function useSessionController<Words extends ControllerWords>(
     [client, canRetainPage, retention, sessionImages],
   );
   const { online, notice, reason: noticeReason, source: noticeSource } = connectionNotice;
-  const setNotice = useCallback(
-    (notice?: ControlNotice, reason?: NotDispatchedReason, source?: PendingControl["kind"]) => {
-      if (notice !== "notDispatched") retryAction.clear();
-      setConnectionNotice((value) => ({
-        ...value,
-        notice,
-        reason: notice === "notDispatched" ? reason : undefined,
-        source: notice ? source : undefined,
-      }));
+  const setNotice = useCallback<SessionNoticeSetter>(
+    (...notice) => {
+      if (notice[0] !== "notDispatched") retryAction.clear();
+      const current = catalogSessions.current.find((item) => item.id === selection.current);
+      const projection = controlProjection.current;
+      const next = recordSessionControlNotice(current, accessRef.current, projection, ...notice);
+      setConnectionNotice(next);
     },
     [retryAction],
   );
@@ -2922,6 +2923,7 @@ export function useSessionController<Words extends ControllerWords>(
     notice,
     noticeReason,
     noticeSource,
+    writeRefusal: currentSessionWriteRefusal(connectionNotice.writeRefusals, current, access),
     code,
     setCode,
     name,

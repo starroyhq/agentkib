@@ -88,6 +88,60 @@ it("does not turn an empty Antigravity cache projection into an empty new sessio
   expect(screen.queryByText(/暂无消息/)).toBeNull();
 });
 
+it.each(["notDispatched", "uncertain"] as const)(
+  "keeps confirmed Antigravity read-only evidence above an earlier %s receipt",
+  (notice) => {
+    state = {
+      ...state,
+      online: true,
+      current: { ...state.current!, agent: "antigravity" },
+      notice,
+      message: "original draft",
+      noticeSource: "send",
+      noticeReason: notice === "notDispatched" ? "control_preflight_rejected" : undefined,
+      live: {
+        sessionId: state.selected,
+        status: "unsupported",
+        revision: 2,
+        sendEnabled: false,
+        reason: "session-read-only",
+        approvals: [],
+      },
+    };
+    render(<SessionReader />);
+    expect(screen.getByText("仅可查看")).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    if (notice === "uncertain") {
+      expect(screen.getByText("本次发送结果未确认 · 不会自动重发")).toBeVisible();
+      expect(screen.queryByRole("button", { name: /开新会话/ })).not.toBeInTheDocument();
+    }
+  },
+);
+
+it("shows the current Antigravity attachment refusal ahead of earlier quota feedback", () => {
+  state = {
+    ...state,
+    online: true,
+    current: { ...state.current!, agent: "antigravity" },
+    notice: "notDispatched",
+    noticeSource: "send",
+    noticeReason: "invalid_attachment_image",
+    live: {
+      sessionId: state.selected,
+      status: "idle",
+      revision: 2,
+      sendEnabled: true,
+      reason: "antigravity-usage-limited",
+      approvals: [],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.queryByText("额度可用后发消息继续")).not.toBeInTheDocument();
+  expect(
+    screen.getByText(sessionReason("zh-CN", "invalid_attachment_image", "web").text),
+  ).toBeVisible();
+});
+
 it("clears a transcript line range when the file panel closes or changes scope", async () => {
   const artifact = {
     id: "report",

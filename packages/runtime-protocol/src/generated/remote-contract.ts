@@ -3715,6 +3715,7 @@ export const REMOTE_ERROR_CODES = {
   antigravitySummaryRecord: "antigravity-summary-record",
   antigravitySummarySource: "antigravity-summary-source",
   antigravityTrajectoryRecord: "antigravity-trajectory-record",
+  antigravityCapacityBusy: "antigravity-capacity-busy",
   antigravityAcpDisabled: "antigravity-acp-disabled",
   antigravityCliUnavailable: "antigravity-cli-unavailable",
   antigravityLoginRequired: "antigravity-login-required",
@@ -4545,6 +4546,19 @@ export const REMOTE_ERROR_CONTRACT = {
     retry: "after-backoff",
     ipc: {
       kind: "none",
+    },
+  },
+  antigravityCapacityBusy: {
+    code: "antigravity-capacity-busy",
+    retry: "after-user-action",
+    http: {
+      status: 409,
+      reasonFor: "control_preflight_rejected",
+    },
+    ipc: {
+      kind: "result",
+      field: "reason",
+      reason: "antigravity-capacity-busy",
     },
   },
   antigravityAcpDisabled: {

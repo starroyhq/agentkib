@@ -18,6 +18,7 @@ import { pathToFileURL } from "node:url";
 import { expect, it, vi, onTestFinished } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityCreationCapacity } from "../../../packages/backend/src/agents/antigravity/creation-capacity";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
@@ -490,85 +491,155 @@ function fixture(
   };
 }
 
-it("reports a busy first turn on expiry and replay without resending when capacity returns", async () => {
+it.each(["running", "mixed", "approval"] as const)(
+  "refuses a full shared owner before creating or sending (%s)",
+  async (occupancy) => {
+    const f = fixture();
+    const a = await f.create();
+    const b = await f.create();
+    if (occupancy !== "running") await f.awaitApproval(a.sessionId, 901n);
+    if (occupancy === "approval") await f.awaitApproval(b.sessionId, 902n);
+    const third = randomUUID();
+    f.reuseNextNativeId(third);
+    const request = { requestId: randomUUID(), deviceId, workspaceId, prompt: "Third turn" };
+    const create = () => f.web.sessionProviderCreate("antigravity", request);
+    const refusal = {
+      requestId: request.requestId,
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      reason: "antigravity-capacity-busy",
+    };
+    const start = f.writes.length;
+    expect(await create()).toMatchObject(refusal);
+    expect(f.receipt(request.requestId)).toMatchObject({
+      operation: "create",
+      status: "not-dispatched",
+      ack: refusal,
+    });
+    expect(f.writes.slice(start)).toEqual([]);
+    expect(f.hasTrajectory(third)).toBe(false);
+    await f.finishTurn(b.sessionId);
+    const afterDrain = f.writes.length;
+    expect(await create()).toMatchObject(refusal);
+    expect(f.writes.slice(afterDrain)).toEqual([]);
+    expect((await f.create()).accepted).toBe(true);
+    expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(3);
+    expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(3);
+  },
+);
+
+it("atomically holds the last shared seat across session creation and first prompt", async () => {
   const f = fixture();
-  const a = await f.create();
-  const b = await f.create();
-  const third = randomUUID();
-  f.reuseNextNativeId(third);
-  const request = { requestId: randomUUID(), deviceId, workspaceId, prompt: "Third turn" };
+  await f.create();
+  const entered = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const create = AntigravityAcp.prototype.newSession;
+  vi.spyOn(AntigravityAcp.prototype, "newSession").mockImplementationOnce(async function (
+    this: AntigravityAcp,
+    ...args
+  ) {
+    entered.resolve();
+    await proceed.promise;
+    return create.apply(this, args);
+  });
+  const first = f.create();
+  try {
+    await entered.promise;
+    const before = f.writes.length;
+    expect(await f.create()).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "antigravity-capacity-busy",
+    });
+    expect(f.writes.slice(before)).toEqual([]);
+  } finally {
+    proceed.resolve();
+    await first;
+  }
+  expect(await first).toMatchObject({ accepted: true });
+  expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(2);
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+});
+
+it("expires a reserved create before session/new and lets a fresh request take that seat", async () => {
+  const f = fixture();
+  await f.create();
+  const entered = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const create = AntigravityAcp.prototype.newSession;
+  vi.spyOn(AntigravityAcp.prototype, "newSession").mockImplementationOnce(async function (
+    this: AntigravityAcp,
+    ...args
+  ) {
+    entered.resolve();
+    await proceed.promise;
+    return create.apply(this, args);
+  });
+  const first = f.create();
+  await entered.promise;
+  const seen = f.writes.length;
+  const now = performance.now.bind(performance);
+  const late = vi.spyOn(performance, "now").mockImplementation(() => now() + 20_001);
+  try {
+    proceed.resolve();
+    expect(await first).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "operation-busy",
+    });
+    expect(f.writes.slice(seen)).toEqual([]);
+  } finally {
+    late.mockRestore();
+  }
+  expect(await f.create()).toMatchObject({ accepted: true });
+  expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(2);
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+});
+
+it("settles an expired first prompt as unsent and preserves the created session under the original request", async () => {
+  const f = fixture();
+  const nativeId = randomUUID();
+  f.reuseNextNativeId(nativeId);
+  const request = {
+    requestId: randomUUID(),
+    deviceId,
+    workspaceId,
+    prompt: "Expired first prompt",
+  };
   const create = () => f.web.sessionProviderCreate("antigravity", request);
-  const refusal = {
-    requestId: request.requestId,
+  const consume = AntigravityCreationCapacity.prototype.consumePrompt;
+  vi.spyOn(AntigravityCreationCapacity.prototype, "consumePrompt").mockImplementationOnce(function (
+    this: AntigravityCreationCapacity,
+    ticket,
+    ...rest
+  ) {
+    const elapsed = vi.spyOn(performance, "now").mockReturnValue(ticket.deadline + 1);
+    try {
+      return consume.call(this, ticket, ...rest);
+    } finally {
+      elapsed.mockRestore();
+    }
+  });
+  const outcome = await create();
+  expect(outcome).toMatchObject({
     accepted: false,
     completed: false,
     controlOutcome: "not-dispatched",
     reason: "session-busy",
-  };
-  expect(await create()).toMatchObject(refusal);
+    requestId: request.requestId,
+    sessionId: expect.any(String),
+  });
+  expect(f.nativeId(outcome.sessionId)).toBe(nativeId);
+  expect(f.binding(outcome.sessionId).status).toBe("active");
   expect(f.receipt(request.requestId)).toMatchObject({
-    operation: "create",
     status: "not-dispatched",
-    ack: refusal,
+    ack: { requestId: request.requestId, sessionId: outcome.sessionId, reason: "session-busy" },
   });
-  expect(f.writes.filter(({ method }) => method === "session/close")).toMatchObject([
-    { params: { sessionId: third } },
-  ]);
-  await f.finishTurn(a.sessionId);
-  await f.finishTurn(b.sessionId);
-  expect(await create()).toMatchObject(refusal);
-  expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(3);
-  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
-});
-
-it("admits a busy first turn when the running peer finishes beside a pending approval", async () => {
-  const f = fixture();
-  const a = await f.create();
-  const b = await f.create();
-  await f.awaitApproval(a.sessionId, 901n);
-  const queued = Promise.withResolvers<void>();
-  const prompt = AntigravityAcp.prototype.prompt;
-  vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (
-    this: AntigravityAcp,
-    ...args
-  ) {
-    const pending = prompt.apply(this, args);
-    queued.resolve();
-    return pending;
-  });
-  const third = f.create();
-  expect(await Promise.race([queued.promise, third])).toBeUndefined();
-  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
-  await f.finishTurn(b.sessionId);
-  const c = await third;
-  expect(c.accepted).toBe(true);
-  expect(
-    f.writes
-      .filter(({ method }) => method === "session/prompt")
-      .map(({ params }) => params.sessionId),
-  ).toEqual([a, b, c].map(({ sessionId }) => f.nativeId(sessionId)));
-  expect((await f.live(a.sessionId)).status).toBe("waiting-approval");
-});
-
-it("refuses a busy first turn before session/new only when every slot awaits approval", async () => {
-  const f = fixture();
-  const a = await f.create();
-  await f.awaitApproval(a.sessionId, 901n);
-  const b = await f.create();
-  expect(b.accepted).toBe(true);
-  await f.awaitApproval(b.sessionId, 902n);
-  expect(await f.create()).toMatchObject({
-    accepted: false,
-    controlOutcome: "not-dispatched",
-    reason: "session-busy",
-  });
-  expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(2);
-  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
-  expect(f.writes.some(({ method }) => method === "session/close")).toBe(false);
-  expect((await f.live(a.sessionId)).status).toBe("waiting-approval");
-  expect((await f.live(b.sessionId)).status).toBe("waiting-approval");
-  await f.finishTurn(b.sessionId);
-  expect((await f.create()).accepted).toBe(true);
+  expect(await create()).toEqual(outcome);
+  expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(1);
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(0);
+  expect(await f.create()).toMatchObject({ accepted: true });
 });
 
 it("registers both Workers before their first prompt and closes or restarts only the selected session", async () => {

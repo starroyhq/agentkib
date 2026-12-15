@@ -1,3 +1,4 @@
+import type { AntigravityCreationReservation } from "./creation-capacity";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { acpObject, stringifyAcpJson } from "../../acp-json";
@@ -129,10 +130,6 @@ export class AntigravitySharedProcess {
   get promptAttachmentSupport() {
     return this.#current?.client.promptAttachmentSupport;
   }
-  get allSlotsAwaitingApproval() {
-    return this.#current?.client.allSlotsAwaitingApproval ?? false;
-  }
-
   /** Explicit recovery only. An intent has no identity with which to prove exit. */
   abandonIntent(expected: SharedSlotLeaseHandle): boolean {
     const { dataDir, authBase } = this.options;
@@ -345,27 +342,60 @@ export class AntigravitySharedProcess {
     }
   }
 
-  async create(target: Omit<Attach, "nativeId" | "slotId">) {
+  async create(
+    target: Omit<Attach, "nativeId" | "slotId">,
+    admission?: { requestId: string; deadline: number },
+  ) {
     const connection = await this.#connection();
     return this.#operation(connection, async () => {
       const workspace = canonicalize(target.workspace);
-      const configuration = await this.#request(connection, () =>
-        connection.client.newSession(workspace, target.mcpServers, target.beforeDispatch),
-      );
-      const { sessionId } = acpObject(configuration);
-      if (typeof sessionId !== "string" || !sessionId || connection.refs.has(sessionId))
-        throw unavailable();
-      const reference = {
-        workspace,
-        mcpServers: target.mcpServers,
-        onEvent: target.onEvent,
-      };
-      connection.refs.set(sessionId, reference);
-      return this.#reference(connection, sessionId, reference, configuration);
+      const reservation =
+        admission && connection.client.reserveCreation(admission.requestId, admission.deadline);
+      try {
+        const configuration = await this.#request(connection, () =>
+          connection.client.newSession(
+            workspace,
+            target.mcpServers,
+            target.beforeDispatch,
+            reservation,
+          ),
+        );
+        const { sessionId } = acpObject(configuration);
+        if (typeof sessionId !== "string" || !sessionId || connection.refs.has(sessionId))
+          throw unavailable();
+        const reference = {
+          workspace,
+          mcpServers: target.mcpServers,
+          onEvent: target.onEvent,
+        };
+        if (reservation) {
+          try {
+            connection.client.bindCreation(reservation, sessionId);
+          } catch (error) {
+            // The create succeeded after its reservation expired. Detach only
+            // that new reference and keep the refusal distinct from capacity.
+            await this.#request(connection, () =>
+              connection.client.closeSession(sessionId, target.beforeDispatch),
+            ).catch(() => undefined);
+            throw error;
+          }
+        }
+        connection.refs.set(sessionId, reference);
+        return this.#reference(connection, sessionId, reference, configuration, reservation);
+      } catch (error) {
+        if (reservation) connection.client.releaseCreation(reservation);
+        throw error;
+      }
     });
   }
 
-  #reference(connection: Connection, id: string, reference: Reference, configuration: unknown) {
+  #reference(
+    connection: Connection,
+    id: string,
+    reference: Reference,
+    configuration: unknown,
+    firstPrompt?: AntigravityCreationReservation,
+  ) {
     const scoped = historyKey({
       nativeId: id,
       slotId: connection.lease.slotId,
@@ -442,11 +472,17 @@ export class AntigravitySharedProcess {
       get compatibility() {
         return connection.client.compatibility;
       },
-      prompt: (input: Parameters<AntigravityAcp["prompt"]>[1], verify?: () => void) =>
+      prompt: (
+        input: Parameters<AntigravityAcp["prompt"]>[1],
+        verify?: () => void,
+        requestId?: string,
+      ) =>
         this.#operation(connection, async () => {
           checked();
           if (reference.turnUncertain) throw unavailable();
-          return connection.client.prompt(id, input, verify);
+          const reservation =
+            requestId && firstPrompt?.requestId === requestId ? firstPrompt : undefined;
+          return connection.client.prompt(id, input, verify, reservation);
         }),
       cancel: (verify?: () => void) =>
         this.#operation(connection, async () => {
@@ -468,8 +504,12 @@ export class AntigravitySharedProcess {
         }),
       close: (verify?: () => void) =>
         change(async () => {
-          await this.#request(connection, () => connection.client.closeSession(id, verify));
-          this.#forget(connection, id, reference);
+          try {
+            await this.#request(connection, () => connection.client.closeSession(id, verify));
+            this.#forget(connection, id, reference);
+          } finally {
+            if (firstPrompt) connection.client.releaseCreation(firstPrompt);
+          }
         }),
       restart: (verify?: () => void) =>
         change(async () => {

@@ -1,3 +1,5 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import type { AntigravityCreationReservation } from "./creation-capacity";
 import type { ChildProcess } from "node:child_process";
 import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
 import { AcpReplayEnvelope } from "../acp/replay-envelope";
@@ -461,14 +463,6 @@ export class AntigravityAcp {
       !this.#shared || this.#shared.busy || this.#pending.size > 0 || this.#permissions.size > 0
     );
   }
-  get allSlotsAwaitingApproval(): boolean {
-    return (
-      this.#shared?.allSlotsHeldBy((id) =>
-        [...this.#permissions.values()].some((p) => p.sessionId === id),
-      ) ?? false
-    );
-  }
-  /** An unidentified native session is never adopted by retrying its create. */
   get unconfirmedCreate(): boolean {
     return this.#newUnconfirmed;
   }
@@ -551,18 +545,45 @@ export class AntigravityAcp {
       return this.#request(method, params, null, beforeDispatch);
     });
   }
+  reserveCreation(requestId: string, deadline: number) {
+    const held = this.#shared?.creation.tryReserve(requestId, deadline);
+    if (held?.status === "reserved") return held.reservation;
+    throw new AcpUndispatchedError(
+      held?.status === "full" ? REMOTE_ERROR_CODES.antigravityCapacityBusy : "operation-busy",
+    );
+  }
+
+  bindCreation(ticket: AntigravityCreationReservation, nativeId: string) {
+    const shared = this.#shared;
+    if (!shared) throw new AcpUndispatchedError("session-unavailable");
+    shared.creation.bind(ticket, nativeId, shared.generation(nativeId));
+  }
+
+  releaseCreation(ticket: AntigravityCreationReservation) {
+    this.#shared?.creation.release(ticket);
+  }
+
   newSession(
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
+    reservation?: AntigravityCreationReservation,
   ): Promise<AcpId> {
-    return this.#serialize(() => {
-      this.#ready();
-      if (this.#shared && (this.#newUnconfirmed || this.#sharedCreatePending()))
-        throw new AcpUndispatchedError("operation-busy");
-      this.#checkSharedCapacity();
-      return this.#request("session/new", { cwd: absolute(cwd), mcpServers }, null, beforeDispatch);
-    });
+    return this.#serialize(
+      () => {
+        this.#ready();
+        if (this.#shared && (this.#newUnconfirmed || this.#sharedCreatePending()))
+          throw new AcpUndispatchedError("operation-busy");
+        if (reservation) this.#shared!.creation.assertCreate(reservation);
+        this.#checkSharedCapacity();
+        return this.#request("session/new", { cwd: absolute(cwd), mcpServers }, null, () => {
+          beforeDispatch?.();
+          if (reservation) this.#shared!.creation.beginCreate(reservation);
+        });
+      },
+      null,
+      Math.min(this.#deadline(), reservation?.deadline ?? Infinity),
+    );
   }
   loadSession(
     value: string,
@@ -630,12 +651,13 @@ export class AntigravityAcp {
     value: string,
     input: string | AcpPromptBlock[],
     beforeDispatch?: () => void,
+    reservation?: AntigravityCreationReservation,
   ): Promise<AcpId> {
     const shared = this.#shared;
     if (shared && (!this.transportOpen || shared.phase(value) !== "attached"))
       return Promise.reject(new AcpUndispatchedError("session-unavailable"));
     const generation = shared?.generation(value);
-    const deadline = this.#deadline();
+    const deadline = Math.min(this.#deadline(), reservation?.deadline ?? Infinity);
     const write = () =>
       this.#serialize(
         async () => {
@@ -664,11 +686,19 @@ export class AntigravityAcp {
             )
           )
             throw new AcpUndispatchedError("attachments-unsupported");
+          const creation = reservation && shared?.creation;
           const request = await this.#request(
             "session/prompt",
             { sessionId: value, prompt },
             value,
-            beforeDispatch ?? (() => {}),
+            () => {
+              if (creation) creation.assertPrompt(reservation!, value, generation!);
+              beforeDispatch?.();
+              if (creation)
+                creation.consumePrompt(reservation!, value, generation!, () =>
+                  shared!.startingReservedPrompt(value),
+                );
+            },
           );
           this.#cancelled.delete(value);
           this.#active.set(value, request);
@@ -678,7 +708,9 @@ export class AntigravityAcp {
         value,
         deadline,
       );
-    return shared ? shared.prompt(value, deadline, write, this.#commands.count(value)) : write();
+    return shared && !reservation
+      ? shared.prompt(value, deadline, write, this.#commands.count(value))
+      : write();
   }
   #checkWritableSession(value: string) {
     if (!this.#sessions.has(value)) throw new Error("ACP session is not attached");

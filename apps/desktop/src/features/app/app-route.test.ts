@@ -71,8 +71,8 @@ describe("legacy Agent settings destination", () => {
         settingsTarget: "general-interface",
       }),
     ).toEqual({
-      settingsSection: "integrations",
-      settingsTarget: "integrations-agents",
+      settingsSection: "agents",
+      settingsTarget: "agents-list",
       settingsAgent: "claude-code",
       settingsAgentFilter: "available",
       agent: undefined,

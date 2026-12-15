@@ -10,7 +10,9 @@ import {
 export function SidebarResizeHandle({ width, maxWidth }: { width: number; maxWidth: number }) {
   const { tr } = useI18n();
   const state = useSidebarWidthStore();
-  const gesture = useRef<{ id: number; startX: number; startWidth: number } | null>(null);
+  const gesture = useRef<{ id: number; startX: number; startWidth: number; moved: boolean } | null>(
+    null,
+  );
   const cancel = () => {
     gesture.current = null;
     useSidebarWidthStore.getState().cancelResize();
@@ -27,6 +29,7 @@ export function SidebarResizeHandle({ width, maxWidth }: { width: number; maxWid
   const update = (event: PointerEvent<HTMLDivElement>) => {
     const drag = gesture.current;
     if (!drag || drag.id !== event.pointerId) return;
+    if (event.clientX !== drag.startX) drag.moved = true;
     state.preview(Math.min(maxWidth, drag.startWidth + event.clientX - drag.startX));
   };
   const disabled = !state.hydrated || state.saving;
@@ -46,15 +49,26 @@ export function SidebarResizeHandle({ width, maxWidth }: { width: number; maxWid
         if (event.button !== 0 || event.isPrimary === false || !state.beginResize()) return;
         event.preventDefault();
         event.currentTarget.focus();
-        gesture.current = { id: event.pointerId, startX: event.clientX, startWidth: width };
+        state.preview(width);
+        gesture.current = {
+          id: event.pointerId,
+          startX: event.clientX,
+          startWidth: width,
+          moved: false,
+        };
         event.currentTarget.setPointerCapture(event.pointerId);
       }}
       onPointerMove={update}
       onPointerUp={(event) => {
-        if (gesture.current?.id !== event.pointerId) return;
+        const drag = gesture.current;
+        if (!drag || drag.id !== event.pointerId) return;
         update(event);
         gesture.current = null;
-        void state.save(useSidebarWidthStore.getState().width);
+        if (drag.moved) {
+          void state.save(useSidebarWidthStore.getState().width);
+        } else {
+          state.cancelResize();
+        }
         event.currentTarget.releasePointerCapture(event.pointerId);
       }}
       onPointerCancel={cancel}

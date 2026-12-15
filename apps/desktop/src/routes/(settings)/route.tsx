@@ -1,4 +1,4 @@
-import { type CSSProperties } from "react";
+import { useEffect, type CSSProperties } from "react";
 import {
   createFileRoute,
   Outlet,
@@ -11,7 +11,12 @@ import { useI18n } from "@/core/useI18n";
 import { AppSidebar } from "@/components/AppSidebar";
 import { Button } from "@agentkib/ui/button";
 import {
+  DEFAULT_SETTINGS_SECTION,
+  resolveSettingsDestination,
+  SETTINGS_SIDEBAR_DEFAULT_WIDTH,
   SettingsSidebar,
+  type CanonicalSettingsSection,
+  type CanonicalSettingsTarget,
   type SettingsSection,
   type SettingsTarget,
 } from "@/features/settings/SettingsSidebar";
@@ -21,7 +26,7 @@ import { useRetainedScroll } from "@/features/app/useRetainedScroll";
 import { useSidebarLayout } from "@/features/app/useSidebarLayout";
 import { retainedScrollOffsets } from "@/features/app/retained-scroll-offsets";
 import { WindowNavigationControls } from "@/features/app/WindowNavigationControls";
-import { useSidebarWidthStore } from "@/features/app/sidebar-width-store";
+import { DEFAULT_SIDEBAR_WIDTH, useSidebarWidthStore } from "@/features/app/sidebar-width-store";
 import { WindowToolbar } from "@/components/WindowToolbar";
 import { cn } from "cn";
 import { useQuotaSnapshot } from "@/features/quota/quota-query";
@@ -39,14 +44,62 @@ function SettingsLayout() {
   const sidebarWidth = useSidebarWidthStore();
   const { maxWidth, visibleWidth, canResize } = useSidebarLayout();
   const scrollRef = useRetainedScroll(locationKey, retainedScrollOffsets);
-  const section = search.settingsSection ?? "general";
-  const setSettingsSection = (nextSection: SettingsSection, target?: SettingsTarget) => {
+  const resolved = resolveSettingsDestination(search.settingsSection, search.settingsTarget);
+  const section: CanonicalSettingsSection =
+    resolved.kind === "settings" ? resolved.section : DEFAULT_SETTINGS_SECTION;
+  const activeTarget = resolved.kind === "settings" ? resolved.target : undefined;
+
+  useEffect(() => {
+    if (resolved.kind === "catalog") {
+      void navigate({
+        to: "/catalog",
+        replace: true,
+        search: (current) =>
+          ({
+            ...current,
+            assetSection: resolved.assetSection,
+            catalogTarget: resolved.catalogTarget,
+          }) as never,
+      });
+      return;
+    }
+    if (
+      (search.settingsSection && search.settingsSection !== resolved.section) ||
+      (search.settingsTarget && search.settingsTarget !== resolved.target)
+    ) {
+      void navigate({
+        to: "/settings",
+        replace: true,
+        search: (current) =>
+          ({
+            ...current,
+            settingsSection: resolved.section,
+            settingsTarget: resolved.target,
+          }) as never,
+      });
+    }
+  }, [navigate, resolved, search.settingsSection, search.settingsTarget]);
+
+  const setSettingsSection = (
+    nextSection: CanonicalSettingsSection,
+    target?: CanonicalSettingsTarget,
+  ) => {
     void navigate({
       to: "/settings",
       search: (current) =>
         ({ ...current, settingsSection: nextSection, settingsTarget: target }) as never,
     });
   };
+  const openMcpCatalog = () => {
+    app.navigateGlobal("catalog", false, {
+      assetSection: "mcp",
+      catalogTarget: "mcp-network",
+    });
+  };
+  const settingsSidebarWidth =
+    sidebarWidth.dragging || sidebarWidth.savedWidth !== DEFAULT_SIDEBAR_WIDTH
+      ? visibleWidth
+      : Math.min(SETTINGS_SIDEBAR_DEFAULT_WIDTH, maxWidth);
   const sidebar = (
     <AppSidebar
       searchOpen={searchOpen}
@@ -61,8 +114,9 @@ function SettingsLayout() {
       secondary={
         <SettingsSidebar
           active={section}
-          activeTarget={search.settingsTarget}
+          activeTarget={activeTarget}
           onSelect={setSettingsSection}
+          onOpenMcpCatalog={openMcpCatalog}
         />
       }
     />
@@ -70,7 +124,7 @@ function SettingsLayout() {
 
   return (
     <div
-      style={{ "--sidebar-expanded-width": `${visibleWidth}px` } as CSSProperties}
+      style={{ "--sidebar-expanded-width": `${settingsSidebarWidth}px` } as CSSProperties}
       className={cn(
         "group app-shell app-shell-settings app-shell-headerless !grid !h-full !w-full !min-h-0 !overflow-hidden",
         // Below 1024px the docked settings sidebar keeps its icon bar on one row instead of
@@ -93,7 +147,7 @@ function SettingsLayout() {
         onOpenSearch={onOpenSearch}
       />
       {sidebar}
-      {canResize && <SidebarResizeHandle width={visibleWidth} maxWidth={maxWidth} />}
+      {canResize && <SidebarResizeHandle width={settingsSidebarWidth} maxWidth={maxWidth} />}
       {sidebarWidth.error && (
         <div className="sidebar-resize-error" role="alert">
           <span>{tr("sidebar.resizeSaveFailed")}</span>

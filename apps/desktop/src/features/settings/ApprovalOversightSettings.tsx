@@ -68,7 +68,7 @@ export function ApprovalOversightSettings({ workspaces }: { workspaces: Workspac
   const { tr } = useI18n();
   if (!hasDesktopConversation()) return null;
   return (
-    <SettingsSection title={tr("settings.approvalOversight.title")}>
+    <SettingsSection title={tr("settings.approvalOversight.title")} target="sessions-approvals">
       <OversightEntry
         icon={<ListChecks aria-hidden />}
         label={tr("settings.approvalOversight.rules")}

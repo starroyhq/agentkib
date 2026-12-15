@@ -1,13 +1,14 @@
 import type { HTMLAttributes, ReactNode } from "react";
 
 import { cn } from "cn";
-import type { SettingsTarget } from "../SettingsSidebar";
+import { resolveSettingsDestination, type SettingsTarget } from "../settings-navigation";
+import "../settings-redesign.css";
 
 export type SettingsPageVariant = "form" | "management" | "workspace";
 
 const pageWidths: Record<SettingsPageVariant, string> = {
-  form: "max-w-[920px]",
-  management: "max-w-[920px]",
+  form: "max-w-[760px]",
+  management: "max-w-[760px]",
   workspace: "max-w-[1080px]",
 };
 
@@ -61,16 +62,61 @@ export function settingsTargetId(target: SettingsTarget) {
 }
 
 export const settingsTargetRequestEvent = "agentkib:settings-target-request";
+export const SETTINGS_TARGET_PULSE_MS = 1200;
+
+let activePulseElement: HTMLElement | null = null;
+let activePulseTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearTargetPulse(element: HTMLElement | null) {
+  if (!element) return;
+  element.removeAttribute("data-settings-pulse");
+  element.removeAttribute("data-settings-pulse-reduced");
+}
+
+function triggerTargetPulse(element: HTMLElement, reduceMotion: boolean) {
+  if (activePulseTimer !== undefined) {
+    clearTimeout(activePulseTimer);
+    activePulseTimer = undefined;
+  }
+  if (activePulseElement && activePulseElement !== element) {
+    clearTargetPulse(activePulseElement);
+  }
+  // Reset first so repeated jumps to the same active target replay cleanly.
+  clearTargetPulse(element);
+  void element.offsetWidth;
+  element.setAttribute("data-settings-pulse", "active");
+  if (reduceMotion) {
+    element.setAttribute("data-settings-pulse-reduced", "true");
+  }
+  activePulseElement = element;
+  activePulseTimer = setTimeout(() => {
+    if (activePulseElement === element) {
+      clearTargetPulse(element);
+      activePulseElement = null;
+      activePulseTimer = undefined;
+    }
+  }, SETTINGS_TARGET_PULSE_MS);
+}
 
 export function focusSettingsTarget(target: SettingsTarget) {
+  const resolved = resolveSettingsDestination(undefined, target);
+  const canonicalTarget = resolved.kind === "settings" ? (resolved.target ?? target) : target;
   // Reveal the remote page's tabs and empty state before moving focus.
-  if (target === "remote-access" || target === "remote-devices")
-    window.dispatchEvent(new CustomEvent(settingsTargetRequestEvent, { detail: target }));
-  const element = document.getElementById(settingsTargetId(target));
+  if (canonicalTarget === "remote-access" || canonicalTarget === "remote-devices") {
+    window.dispatchEvent(new CustomEvent(settingsTargetRequestEvent, { detail: canonicalTarget }));
+  }
+  const element =
+    document.getElementById(settingsTargetId(target)) ??
+    (canonicalTarget !== target
+      ? document.getElementById(settingsTargetId(canonicalTarget))
+      : null);
   if (!element || element.closest("[hidden]")) return false;
-  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const reduceMotion =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   element.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
   element.focus({ preventScroll: true });
+  triggerTargetPulse(element, reduceMotion);
   return true;
 }
 

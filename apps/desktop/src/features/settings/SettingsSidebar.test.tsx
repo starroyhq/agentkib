@@ -5,70 +5,74 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { changeLocale, initializeI18n, tr } from "@/core/i18n";
 import { ShortcutHelpProvider } from "@/features/app/ShortcutHelpContext";
 import { useSidebarViewStore } from "@/features/app/sidebar-view-store";
-import { navigationStyles } from "@/components/navigationStyles";
 import { SettingsSidebar } from "./SettingsSidebar";
 import { settingsTargetId } from "./components/SettingsLayout";
 
-describe("SettingsSidebar v9 navigation", () => {
+describe("SettingsSidebar P38 3-group 8-page navigation", () => {
   beforeAll(() => initializeI18n("en-US"));
   beforeEach(() => useSidebarViewStore.setState({ settingsQuery: "" }));
   afterEach(cleanup);
 
   it("keeps the settings search when the embedded sidebar remounts", () => {
-    const view = render(<SettingsSidebar active="general" onSelect={() => undefined} />);
+    const view = render(<SettingsSidebar active="agents" onSelect={() => undefined} />);
     fireEvent.change(screen.getByRole("searchbox", { name: "Search settings…" }), {
       target: { value: "Vault" },
     });
     view.unmount();
-    render(<SettingsSidebar active="general" onSelect={() => undefined} />);
+    render(<SettingsSidebar active="agents" onSelect={() => undefined} />);
     expect(
       (screen.getByRole("searchbox", { name: "Search settings…" }) as HTMLInputElement).value,
     ).toBe("Vault");
     expect(screen.getByRole("button", { name: "Obsidian" })).toBeTruthy();
   });
 
-  it("shows twelve settings sections including Sessions, Notifications, and Disk usage without a back entry", () => {
+  it("shows 3 groups, 8 canonical settings sections, and persistent export diagnostics without a back entry", () => {
     const { container } = render(
       <ShortcutHelpProvider openShortcutHelp={() => undefined}>
-        <SettingsSidebar active="general" onSelect={() => undefined} />
+        <SettingsSidebar active="agents" onSelect={() => undefined} />
       </ShortcutHelpProvider>,
     );
 
     expect(container.querySelectorAll("kbd")).toHaveLength(0);
-    expect(screen.getByRole("button", { name: "Keyboard shortcuts" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Theme & appearance" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Tools & updates" })).toBeTruthy();
     expect(screen.getByRole("searchbox", { name: "Search settings…" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Sessions" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Accounts & Agents" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sessions & Orchestration" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Workspaces & Data" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Notifications" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Disk usage" })).toBeTruthy();
-    expect(screen.getAllByRole("button")).toHaveLength(12);
-    expect(screen.getByRole("button", { name: "Remote connections" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Remote & Devices" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "General & Appearance" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Shortcuts" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Diagnostics & About" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Export diagnostics" })).toBeTruthy();
+    const nav = screen.getByRole("navigation", { name: "Settings navigation" });
+    expect(nav.querySelectorAll("button")).toHaveLength(8);
   });
 
-  it("highlights strictly one active section without background-color transition lag", () => {
+  it("highlights strictly one active section across canonical and redirected routes", () => {
     const { container, rerender } = render(
       <SettingsSidebar active="general" onSelect={() => undefined} />,
     );
-    expect(container.querySelectorAll(".app-sidebar-item-active")).toHaveLength(1);
-    expect(container.querySelectorAll('[aria-current="page"]')).toHaveLength(1);
-    expect(navigationStyles.appSidebarItem).not.toContain("background-color");
-
-    rerender(<SettingsSidebar active="remote" onSelect={() => undefined} />);
-    expect(container.querySelectorAll(".app-sidebar-item-active")).toHaveLength(1);
+    expect(container.querySelectorAll(".settings-sidebar-item-active")).toHaveLength(1);
     expect(container.querySelectorAll('[aria-current="page"]')).toHaveLength(1);
     expect(
-      screen.getByRole("button", { name: "Remote connections" }).getAttribute("aria-current"),
+      screen.getByRole("button", { name: "General & Appearance" }).getAttribute("aria-current"),
+    ).toBe("page");
+
+    rerender(<SettingsSidebar active="remote" onSelect={() => undefined} />);
+    expect(container.querySelectorAll(".settings-sidebar-item-active")).toHaveLength(1);
+    expect(container.querySelectorAll('[aria-current="page"]')).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: "Remote & Devices" }).getAttribute("aria-current"),
     ).toBe("page");
   });
 
-  it("searches settings content and selects the matching target", () => {
+  it("searches settings content and selects the matching canonical target", () => {
     const onSelect = vi.fn();
     render(
       <ShortcutHelpProvider openShortcutHelp={() => undefined}>
-        <SettingsSidebar active="general" onSelect={onSelect} />
+        <SettingsSidebar active="agents" onSelect={onSelect} />
       </ShortcutHelpProvider>,
     );
 
@@ -76,15 +80,15 @@ describe("SettingsSidebar v9 navigation", () => {
       target: { value: "Vault" },
     });
 
-    expect(screen.queryByRole("button", { name: "General" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Accounts & Agents" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Obsidian" }));
-    expect(onSelect).toHaveBeenCalledWith("integrations", "integrations-obsidian");
+    expect(onSelect).toHaveBeenCalledWith("workspaces", "workspaces-list");
   });
 
   it("finds moved conversation settings and opens their Sessions groups", () => {
     const onSelect = vi.fn();
-    render(<SettingsSidebar active="general" onSelect={onSelect} />);
-    fireEvent.click(screen.getByRole("button", { name: "Sessions" }));
+    render(<SettingsSidebar active="agents" onSelect={onSelect} />);
+    fireEvent.click(screen.getByRole("button", { name: "Sessions & Orchestration" }));
     expect(onSelect).toHaveBeenLastCalledWith("sessions", undefined);
 
     const search = screen.getByRole("searchbox", { name: "Search settings…" });
@@ -104,28 +108,24 @@ describe("SettingsSidebar v9 navigation", () => {
 
   it("finds the quit continuation setting by an option label", () => {
     const onSelect = vi.fn();
-    render(<SettingsSidebar active="general" onSelect={onSelect} />);
+    render(<SettingsSidebar active="agents" onSelect={onSelect} />);
     fireEvent.change(screen.getByRole("searchbox", { name: "Search settings…" }), {
       target: { value: "Continue next time AgentKib opens" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Tasks in progress when quitting" }));
-    expect(onSelect).toHaveBeenCalledWith("sessions", "sessions-quit-resume");
+    expect(onSelect).toHaveBeenCalledWith("sessions", "sessions-continuation");
   });
 
-  it("scrolls to an already-active search result every time it is selected", () => {
+  it("scrolls to and pulses an already-active search result every time it is selected", () => {
     const onSelect = vi.fn();
     const view = render(
       <ShortcutHelpProvider openShortcutHelp={() => undefined}>
-        <SettingsSidebar
-          active="integrations"
-          activeTarget="integrations-obsidian"
-          onSelect={onSelect}
-        />
-        <div id={settingsTargetId("integrations-obsidian")} tabIndex={-1} />
+        <SettingsSidebar active="workspaces" activeTarget="workspaces-list" onSelect={onSelect} />
+        <div id={settingsTargetId("workspaces-list")} tabIndex={-1} />
       </ShortcutHelpProvider>,
     );
     const target = view.container.querySelector<HTMLElement>(
-      `#${settingsTargetId("integrations-obsidian")}`,
+      `#${settingsTargetId("workspaces-list")}`,
     )!;
     const scrollIntoView = vi.spyOn(target, "scrollIntoView");
     const focus = vi.spyOn(target, "focus");
@@ -144,6 +144,7 @@ describe("SettingsSidebar v9 navigation", () => {
 
       expect(scrollIntoView).toHaveBeenCalledTimes(2);
       expect(focus).toHaveBeenCalledTimes(2);
+      expect(target.getAttribute("data-settings-pulse")).toBe("active");
       expect(onSelect).not.toHaveBeenCalled();
     } finally {
       Object.defineProperty(window, "matchMedia", {
@@ -156,7 +157,7 @@ describe("SettingsSidebar v9 navigation", () => {
   it("shows an empty state and clears the search", () => {
     render(
       <ShortcutHelpProvider openShortcutHelp={() => undefined}>
-        <SettingsSidebar active="general" onSelect={() => undefined} />
+        <SettingsSidebar active="agents" onSelect={() => undefined} />
       </ShortcutHelpProvider>,
     );
 
@@ -164,34 +165,40 @@ describe("SettingsSidebar v9 navigation", () => {
     fireEvent.change(search, { target: { value: "not-a-setting" } });
     expect(screen.getByText("No matching settings")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Clear settings search" }));
-    expect(screen.getByRole("button", { name: "General" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Accounts & Agents" })).toBeTruthy();
   });
 
-  it("recomputes search matches when the locale changes", async () => {
+  it("recomputes search matches and preserves cross-language aliases when the locale changes", async () => {
     render(
       <ShortcutHelpProvider openShortcutHelp={() => undefined}>
-        <SettingsSidebar active="general" onSelect={() => undefined} />
+        <SettingsSidebar active="agents" onSelect={() => undefined} />
       </ShortcutHelpProvider>,
     );
 
-    fireEvent.change(screen.getByRole("searchbox", { name: "Search settings…" }), {
-      target: { value: "Privacy" },
+    const search = screen.getByRole("searchbox", { name: "Search settings…" });
+    fireEvent.change(search, {
+      target: { value: "Local Data" },
     });
-    expect(screen.getByRole("button", { name: "Local Data" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Disk usage" })).toBeTruthy();
 
     try {
       await act(() => changeLocale("zh-CN"));
-      expect(
-        screen.getByRole("searchbox", { name: tr("settings.search.placeholder") }),
-      ).toBeTruthy();
+      const zhSearch = screen.getByRole("searchbox", { name: tr("settings.search.placeholder") });
+      expect(zhSearch).toBeTruthy();
+      expect(screen.getByRole("button", { name: tr("settings.section.storage") })).toBeTruthy();
+
+      fireEvent.change(zhSearch, {
+        target: { value: "Continue next time AgentKib opens" },
+      });
       expect(screen.getByText("没有匹配的设置")).toBeTruthy();
     } finally {
       await act(() => changeLocale("en-US"));
     }
   });
+
   it("opens the Notifications section and searches its groups", () => {
     const onSelect = vi.fn();
-    render(<SettingsSidebar active="general" onSelect={onSelect} />);
+    render(<SettingsSidebar active="agents" onSelect={onSelect} />);
     fireEvent.click(screen.getByRole("button", { name: "Notifications" }));
     expect(onSelect).toHaveBeenLastCalledWith("notifications", undefined);
 
@@ -204,15 +211,16 @@ describe("SettingsSidebar v9 navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: tr("settings.notifications.quietHours") }));
     expect(onSelect).toHaveBeenLastCalledWith("notifications", "notifications-quiet-hours");
   });
-  it("opens the Agent tab from the renamed section and exposes the Agent search destination", () => {
+
+  it("opens Accounts & Agents and exposes the Agent search destination", () => {
     const onSelect = vi.fn();
-    render(<SettingsSidebar active="general" onSelect={onSelect} />);
-    fireEvent.click(screen.getByRole("button", { name: tr("settings.section.integrations") }));
-    expect(onSelect).toHaveBeenLastCalledWith("integrations", "integrations-agents");
+    render(<SettingsSidebar active="appearance" onSelect={onSelect} />);
+    fireEvent.click(screen.getByRole("button", { name: tr("settings.section.agents") }));
+    expect(onSelect).toHaveBeenLastCalledWith("agents", undefined);
     fireEvent.change(screen.getByRole("searchbox", { name: tr("settings.search.placeholder") }), {
       target: { value: "Agent" },
     });
-    fireEvent.click(screen.getByRole("button", { name: tr("nav.agents") }));
-    expect(onSelect).toHaveBeenLastCalledWith("integrations", "integrations-agents");
+    fireEvent.click(screen.getByRole("button", { name: tr("settings.section.agents") }));
+    expect(onSelect).toHaveBeenLastCalledWith("agents", "agents-list");
   });
 });

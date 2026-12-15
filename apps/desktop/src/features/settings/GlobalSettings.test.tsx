@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -117,7 +118,7 @@ describe("GlobalSettings session preferences", () => {
       expect(screen.queryByRole("switch", { name: autoContinueLabel })).toBeNull();
 
       view.rerender(<GlobalSettings {...baseProps} section="sessions" />);
-      expect(screen.getByRole("heading", { name: "Sessions" })).toBeTruthy();
+      expect(screen.getByRole("heading", { name: tr("settings.section.sessions") })).toBeTruthy();
       const sendMode = screen.getByRole("combobox", { name: sendLabel });
       expect(sendMode.textContent).toContain(tr("conversation.sendWhileRunningSteer"));
       const autoContinue = screen.getByRole("switch", { name: autoContinueLabel });
@@ -251,10 +252,19 @@ describe("GlobalSettings diagnostics health", () => {
       for (const locale of ["zh-CN", "zh-Hant", "ja-JP", "en-US"] as const) {
         await act(() => changeLocale(locale));
 
-        const general = render(<GlobalSettings {...baseProps} section="general" />);
+        const queryClient = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        const agents = render(
+          <QueryClientProvider client={queryClient}>
+            <AppDialogProvider>
+              <GlobalSettings {...baseProps} section="agents" />
+            </AppDialogProvider>
+          </QueryClientProvider>,
+        );
         expect(screen.getByRole("switch", { name: tr("settings.localAutoRefresh") })).toBeTruthy();
         expect(screen.getByRole("switch", { name: tr("settings.quotaAutoRefresh") })).toBeTruthy();
-        general.unmount();
+        agents.unmount();
 
         const privacy = render(
           <AppDialogProvider>
@@ -397,16 +407,20 @@ describe("GlobalSettings diagnostics health", () => {
     ).toBeTruthy();
   });
 
-  it("exposes Disk usage in Settings sidebar and renders storage overview under the storage section", async () => {
+  it("exposes Workspaces & Data in Settings sidebar and renders storage overview under the legacy storage section", async () => {
     const onSelect = vi.fn();
-    const sidebar = render(<SettingsSidebar active="general" onSelect={onSelect} />);
-    const storageNav = screen.getByRole("button", { name: tr("settings.section.storage") });
-    expect(storageNav).toBeTruthy();
-    fireEvent.click(storageNav);
-    expect(onSelect).toHaveBeenCalledWith("storage", undefined);
+    const sidebar = render(<SettingsSidebar active="agents" onSelect={onSelect} />);
+    const workspacesNav = screen.getByRole("button", { name: tr("settings.section.workspaces") });
+    expect(workspacesNav).toBeTruthy();
+    fireEvent.click(workspacesNav);
+    expect(onSelect).toHaveBeenCalledWith("workspaces", undefined);
     sidebar.unmount();
 
-    render(<GlobalSettings {...baseProps} section={"storage" as GlobalSettingsProps["section"]} />);
-    expect(screen.getByRole("heading", { name: tr("settings.section.storage") })).toBeTruthy();
+    render(
+      <AppDialogProvider>
+        <GlobalSettings {...baseProps} section={"storage" as GlobalSettingsProps["section"]} />
+      </AppDialogProvider>,
+    );
+    expect(screen.getByRole("heading", { name: tr("settings.section.workspaces") })).toBeTruthy();
   });
 });

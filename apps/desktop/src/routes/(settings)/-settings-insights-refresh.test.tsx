@@ -174,7 +174,7 @@ it("skips refresh in privacy with unread insights already loaded", async () => {
   await act(async () => {
     await renderSettings();
   });
-  expect(screen.getByRole("heading", { name: tr("settings.section.privacy") })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: tr("settings.section.workspaces") })).toBeTruthy();
   expect(api.requestRefresh).not.toHaveBeenCalled();
 });
 

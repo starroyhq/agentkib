@@ -125,6 +125,7 @@ describe("Antigravity interactive account login", () => {
             commands,
             environment,
             policy: { dataDir: root, isEnabled: () => true, launchRevision: () => 1 },
+            runtime: {},
             launchClaude: vi.fn(),
           },
         ),
@@ -167,6 +168,7 @@ describe("Antigravity interactive account login", () => {
             commands,
             environment,
             policy: { dataDir: root, isEnabled: () => true, launchRevision: () => 1 },
+            runtime: {},
             launchClaude: vi.fn(),
           },
         ),
@@ -249,7 +251,13 @@ function accountFixture() {
       { id: 42, params: { agent: "antigravity", action } },
       {
         requestAgentAccount: (input) =>
-          requestProviderAccount(input, { environment, commands, policy, launchClaude: vi.fn() }),
+          requestProviderAccount(input, {
+            environment,
+            commands,
+            policy,
+            runtime: {},
+            launchClaude: vi.fn(),
+          }),
       },
     );
   return { request, reserve, terminal, authBase, environment, policy };

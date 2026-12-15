@@ -4,6 +4,9 @@ import {
   parseRemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 
+// This label covers both paused queues and temporary preflight refusals.
+export const SCHEDULE_DISPATCH_REFUSED = "scheduled-dispatch-refused";
+
 const needsUser = new Set<string>([
   ...Object.values(REMOTE_ERROR_CONTRACT)
     .filter(({ retry }) => retry === "after-user-action")
@@ -28,5 +31,5 @@ export function scheduleRejection(reason: unknown, outcome: unknown) {
 
 export function scheduleRejectionReason(value: unknown) {
   if (typeof value === "string" && needsUser.has(value)) return value;
-  return parseRemoteErrorCode(value) ?? "scheduled-dispatch-refused";
+  return parseRemoteErrorCode(value) ?? SCHEDULE_DISPATCH_REFUSED;
 }

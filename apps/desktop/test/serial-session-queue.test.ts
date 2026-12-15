@@ -7,6 +7,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import {
   retainReturnedLeadReport,
@@ -2824,6 +2825,64 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     await expect(f.queue.schedule(retry)).resolves.toMatchObject({ accepted: true });
     expect(f.requests).toHaveLength(1);
   });
+
+  it.each(["edit", "settings"] as const)(
+    "keeps an older DSH dispatch refusal paused after %s until explicitly resumed",
+    async (change) => {
+      const f = await fixture("deepseek-harness");
+      await f.control()("queue-add", { text: "First message" });
+      await f.control()("queue-add", { text: "Second message" });
+      // Older versions persist only the generic reason, without the original refusal evidence.
+      f.queue.stateStore.pause(f.queue.scope(f.sessionId)!.key, "scheduled-dispatch-refused");
+      const restarted = f.open("next-boot");
+      const control = f.control(restarted);
+      const [first, second] = restarted.list(f.sessionId).data;
+      const scheduler = new ClaudeHostScheduler(async (operation) =>
+        operation.operation === "schedule-list"
+          ? { sessions: await restarted.scheduleList() }
+          : restarted.schedule(operation),
+      );
+      const unregister = scheduler.register({
+        owns: () => true,
+        authorize: async () => ({ restrictNativePolicy: true }),
+        reserve: () => true,
+        release: () => undefined,
+        settled: async () => undefined,
+      });
+      try {
+        if (change === "edit") {
+          await expect(
+            control("queue-update", { queuedSubmissionId: first!.id, text: "Edited" }),
+          ).resolves.toMatchObject({ accepted: true });
+        } else {
+          await restarted.observeSettings(f.sessionId, Promise.resolve({ accepted: true }));
+        }
+        expect.soft(restarted.list(f.sessionId)).toMatchObject({
+          paused: true,
+          requiresResume: true,
+          reason: "scheduled-dispatch-refused",
+          data: [
+            { id: first!.id, status: "pending" },
+            { id: second!.id, status: "pending" },
+          ],
+        });
+        expect.soft((await restarted.scheduleList())[0]?.next).toBeNull();
+        await scheduler.tick();
+        expect(f.requests).toEqual([]);
+
+        await expect(control("queue-resume")).resolves.toMatchObject({ accepted: true });
+        await scheduler.tick();
+        expect(f.requests.map(({ text }) => text)).toEqual([
+          change === "edit" ? "Edited" : "First message",
+        ]);
+        expect(restarted.list(f.sessionId).data).toMatchObject([
+          { id: second!.id, text: "Second message", status: "pending" },
+        ]);
+      } finally {
+        unregister();
+      }
+    },
+  );
 
   it.each(["edit", "settings"])(
     "holds a refused item across restart until a confirmed %s",

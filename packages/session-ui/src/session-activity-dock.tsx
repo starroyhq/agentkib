@@ -86,7 +86,8 @@ export function useActivityDock(scope: object, available: boolean) {
         };
         void motion.finished.then(release, release);
       }
-      const fits = updateEligibility(available - size, opening.current.wasEligible);
+      // Match clientWidth once the split settles, even when its percentage rounds to a fraction.
+      const fits = updateEligibility(Math.round(available - size), opening.current.wasEligible);
       setYieldFrom(fits ? undefined : available);
     },
     [updateEligibility],
@@ -239,7 +240,12 @@ function Surface({ dock, previewInset }: { dock: Dock; previewInset?: number }) 
       // A sandboxed frame's pointer events stay in its document. Once focus settles,
       // the parent can tell it entered the preview without inspecting its contents.
       previewFocus = window.setTimeout(() => {
-        if (document.activeElement?.matches("iframe[data-artifact-html-preview]")) closeFloating();
+        if (
+          document.activeElement?.matches(
+            "iframe:is([data-artifact-html-preview], [data-session-web-preview])",
+          )
+        )
+          closeFloating();
       });
     };
     window.addEventListener("blur", blur);

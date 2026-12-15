@@ -155,6 +155,7 @@ export function LivePreviewFrame({
       <iframe
         title={title}
         src={url}
+        data-session-web-preview=""
         sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
         referrerPolicy="no-referrer"
         className="min-h-0 w-full flex-1 border-0 bg-white"

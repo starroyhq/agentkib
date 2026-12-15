@@ -26,6 +26,9 @@ import { projectWorkerReports } from "./worker-report-ledger";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const MARKER_ID = /\/([a-f0-9-]{36})(?:\.[a-zA-Z0-9]{1,12})?\)$/;
+const IMAGE_MARKER_LINE =
+  /^\[Image [1-9]\d*: [^\]\r\n]+\](?:[ \t]+\[Image [1-9]\d*: [^\]\r\n]+\])*[ \t]*$/;
+const IMAGE_MARKER_TOKEN = /\[Image ([1-9]\d*): ([^\]\r\n]+)\]/g;
 const IMAGE_PREFIX = "sent-attachment-v1-";
 const MAX_INDEX_BYTES = 16 * 1024 * 1024;
 const MAX_REFERENCES = 4096;
@@ -59,8 +62,170 @@ type IndexItem = z.infer<typeof indexItem>;
 type Location = "host" | "terminal";
 type Match = { root: string; item: IndexItem; location: Location; file: SentAttachmentFile };
 type ImageReference = { match: Match; expiresAt: number };
+type ImageMarkerToken = { number: number; rawPath: string };
+type AnnotatedImageLine = {
+  raw: string;
+  lineEnding: string;
+  inFence: boolean;
+  isBlank: boolean;
+  imageMarkers: ImageMarkerToken[] | null;
+};
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
+
+function splitLinesWithEndings(text: string): Array<{ raw: string; lineEnding: string }> {
+  const lines: Array<{ raw: string; lineEnding: string }> = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    let end = cursor;
+    while (end < text.length && text[end] !== "\n" && text[end] !== "\r") {
+      end += 1;
+    }
+    let lineEnding = "";
+    if (end < text.length) {
+      if (text[end] === "\r" && text[end + 1] === "\n") {
+        lineEnding = "\r\n";
+      } else {
+        lineEnding = text[end]!;
+      }
+    }
+    lines.push({ raw: text.slice(cursor, end), lineEnding });
+    cursor = end + lineEnding.length;
+  }
+  return lines;
+}
+
+function parseImageMarkersLine(raw: string): ImageMarkerToken[] | null {
+  if (!IMAGE_MARKER_LINE.test(raw)) return null;
+  const tokens: ImageMarkerToken[] = [];
+  for (const match of raw.matchAll(IMAGE_MARKER_TOKEN)) {
+    tokens.push({ number: Number(match[1]), rawPath: match[2]! });
+  }
+  return tokens.length ? tokens : null;
+}
+
+function expectedImageMarkerPaths(file: SentAttachmentFile): Set<string> {
+  const fullPath = path.join(file.directory, file.filename);
+  const fileUrl = pathToFileURL(fullPath).href;
+  const redactedPath = sanitizeSessionText(fullPath, { value: 0 });
+  const redactedUrl = sanitizeSessionText(fileUrl, { value: 0 });
+  const candidates = new Set<string>([fullPath, fileUrl, redactedPath, redactedUrl]);
+  if (process.platform === "win32") {
+    candidates.add(fullPath.replaceAll("\\", "/"));
+    candidates.add(redactedPath.replaceAll("\\", "/"));
+  }
+  return candidates;
+}
+
+/**
+ * Strip leading/trailing `[Image N: <path>]` lines only when every boundary marker numbers
+ * `1..k` sequentially and matches the exact verified path (including upload UUID) of the
+ * corresponding image attachment projected for this event. Unverified markers remain verbatim.
+ */
+function stripVerifiedImageMarkers(text: string, projectedImages: readonly Match[]): string {
+  const rawLines = splitLinesWithEndings(text);
+  if (!rawLines.length) return text;
+
+  let activeFence: { char: "`" | "~"; length: number } | null = null;
+  const lines: AnnotatedImageLine[] = rawLines.map(({ raw, lineEnding }) => {
+    let inFence: boolean;
+    if (activeFence) {
+      inFence = true;
+      const close = new RegExp(`^ {0,3}${activeFence.char}{${activeFence.length},}[ \\t]*$`);
+      if (close.test(raw)) activeFence = null;
+    } else {
+      const open = /^ {0,3}(`{3,}|~{3,})/.exec(raw);
+      if (open) {
+        const fence = open[1]!;
+        if (fence[0] === "`" && raw.slice(open[0].length).includes("`")) {
+          inFence = false;
+        } else {
+          inFence = true;
+          activeFence = { char: fence[0] as "`" | "~", length: fence.length };
+        }
+      } else {
+        inFence = false;
+      }
+    }
+    const isBlank = /^[ \t]*$/.test(raw);
+    const imageMarkers = !inFence && !isBlank ? parseImageMarkersLine(raw) : null;
+    return { raw, lineEnding, inFence, isBlank, imageMarkers };
+  });
+
+  const hasBareCrNeighbor = (index: number) =>
+    lines[index]!.lineEnding === "\r" || (index > 0 && lines[index - 1]!.lineEnding === "\r");
+  const isStrippableMarker = (index: number) =>
+    lines[index]!.imageMarkers !== null && !hasBareCrNeighbor(index);
+  const isSkippableBlank = (index: number) => lines[index]!.isBlank && !hasBareCrNeighbor(index);
+
+  let firstBody = 0;
+  while (
+    firstBody < lines.length &&
+    (isSkippableBlank(firstBody) || isStrippableMarker(firstBody))
+  ) {
+    firstBody += 1;
+  }
+
+  let lastBody = lines.length - 1;
+  if (firstBody < lines.length) {
+    while (lastBody >= firstBody && (isSkippableBlank(lastBody) || isStrippableMarker(lastBody))) {
+      lastBody -= 1;
+    }
+  } else {
+    lastBody = -1;
+  }
+
+  const boundaryImageIndices: number[] = [];
+  const boundaryImageMarkers: ImageMarkerToken[] = [];
+  for (let index = 0; index < lines.length; index++) {
+    if (index >= firstBody && index <= lastBody) continue;
+    const line = lines[index]!;
+    if (line.imageMarkers !== null) {
+      boundaryImageIndices.push(index);
+      boundaryImageMarkers.push(...line.imageMarkers);
+    }
+  }
+
+  if (boundaryImageMarkers.length !== projectedImages.length) return text;
+  const expectedPaths = projectedImages.map((match) => expectedImageMarkerPaths(match.file));
+  const verified = boundaryImageMarkers.every(
+    (marker, index) => marker.number === index + 1 && expectedPaths[index]!.has(marker.rawPath),
+  );
+  if (!verified) return text;
+
+  const removed = new Set<number>(boundaryImageIndices);
+  let firstKeptNonBlank = -1;
+  let lastKeptNonBlank = -1;
+  for (let index = 0; index < lines.length; index++) {
+    if (removed.has(index) || lines[index]!.isBlank) continue;
+    if (firstKeptNonBlank === -1) firstKeptNonBlank = index;
+    lastKeptNonBlank = index;
+  }
+  if (firstKeptNonBlank === -1) return "";
+
+  let removedLeading = false;
+  let removedTrailing = false;
+  for (const index of removed) {
+    if (index < firstKeptNonBlank) removedLeading = true;
+    if (index > lastKeptNonBlank) removedTrailing = true;
+  }
+
+  const start = removedLeading ? firstKeptNonBlank : 0;
+  const end = removedTrailing ? lastKeptNonBlank : lines.length - 1;
+  const kept: AnnotatedImageLine[] = [];
+  for (let index = start; index <= end; index++) {
+    if (!removed.has(index)) kept.push(lines[index]!);
+  }
+  if (!kept.length) return "";
+
+  let result = "";
+  for (let index = 0; index < kept.length; index++) {
+    const line = kept[index]!;
+    const isLast = index === kept.length - 1;
+    result += isLast && removedTrailing ? line.raw : line.raw + line.lineEnding;
+  }
+  return result;
+}
 
 function hostDirectories(dataDir: string, environment: NodeJS.ProcessEnv): string[] {
   const roots = new Set([path.join(dataDir, "attachments")]);
@@ -242,6 +407,7 @@ export class SessionSentAttachments {
       )
         return event;
       const attachments: ConversationSentAttachment[] = [];
+      const projectedImages: Match[] = [];
       const content = event.content.split(/\r?\n/).filter((line) => {
         if (
           attachments.length >= SESSION_ATTACHMENT_LIMITS.count ||
@@ -266,12 +432,18 @@ export class SessionSentAttachments {
           available,
           ...(image && available && { imageId: this.#imageId(found) }),
         });
+        if (image) projectedImages.push(found);
         return false;
       });
       if (!attachments.length) return event;
+      const withoutAttachmentLines = content.join("\n").replace(/^\n+|\n+$/g, "");
+      const projectedText =
+        projectedImages.length && withoutAttachmentLines.includes("[Image ")
+          ? stripVerifiedImageMarkers(withoutAttachmentLines, projectedImages)
+          : withoutAttachmentLines;
       return {
         ...event,
-        content: content.join("\n").replace(/^\n+|\n+$/g, "") || null,
+        content: projectedText || null,
         attachment_count:
           (typeof event.attachment_count === "number" ? event.attachment_count : 0) +
           attachments.length,

@@ -133,12 +133,10 @@ describe("Codex native user message display text", () => {
   });
 });
 
-describe("Devin / ACP user message attachment annotations", () => {
+describe("Devin / ACP user message display boundary", () => {
   const devinImage = [{ id: "devin-image-1-0", mimeType: "image/png" }];
-  const oneSent = { sentImageCount: 1 };
-  const twoSent = { sentImageCount: 2 };
   const sentImage1 = {
-    name: "image.png",
+    name: "new.png",
     kind: "image" as const,
     mimeType: "image/png",
     imageId: "sent-attachment-v1-1",
@@ -149,191 +147,39 @@ describe("Devin / ACP user message attachment annotations", () => {
     mimeType: "image/webp",
     imageId: "sent-attachment-v1-2",
   };
-  const img1 =
-    "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000]";
-  const img2 =
-    "[Image 2: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440001]";
-  const file1 =
-    "User attached file [image.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000)";
+  const imgA =
+    "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-4466554400aa]";
+  const imgB =
+    "[Image 2: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-4466554400bb]";
+  const fileA =
+    "User attached file [capture.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-4466554400aa)";
+  const pdfFile =
+    "User attached file [spec.pdf](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440099)";
 
-  it("strips matching [Image N: path] lines when host attachment projection verified sent image(s)", () => {
-    // Image-only and mixed messages (leading/trailing, CRLF, multi-image)
-    expect(displayUserMessageText(img1, [], oneSent)).toBe("");
-    expect(displayUserMessageText(`${img1}\r\n`, [], oneSent)).toBe("");
-    expect(displayUserMessageText(`${img1}\n\n帮我看下这个报错`, [], oneSent)).toBe(
-      "帮我看下这个报错",
-    );
-    expect(displayUserMessageText(`帮我看下这个报错\n\n${img1}`, [], oneSent)).toBe(
-      "帮我看下这个报错",
-    );
-    expect(displayUserMessageText(`${img1} ${img2}\n\n对比两张图`, [], twoSent)).toBe("对比两张图");
-    expect(displayUserMessageText(`对比两张图\n\n${img1}\n${img2}`, [], twoSent)).toBe(
-      "对比两张图",
-    );
-    expect(displayUserMessageText(`${img1}\n${img2}\n\n对比两张图`, [], twoSent)).toBe(
-      "对比两张图",
-    );
-
-    // Works via displayUserMessageEventText when event.attachments carries projected sent image(s),
-    // even if event.images ALSO carries unnamed native images
-    expect(
-      displayUserMessageEventText({
-        content: `${img1}\n请分析这张截图`,
-        images: devinImage,
-        attachments: [sentImage1],
-      }),
-    ).toBe("请分析这张截图");
-    expect(
-      displayUserMessageEventText({
-        content: `${img1}\n${img2}\n\n对比两张图`,
-        attachments: [sentImage1, sentImage2],
-      }),
-    ).toBe("对比两张图");
-
-    // $HOME, Windows paths, terminal attachment copy paths, and preserved body indentation
-    const winImg = "[Image 1: C:\\Users\\dev\\attachments\\550e8400-e293-41d4-a716-446655440000]";
-    expect(displayUserMessageText(`${winImg}\n\n    keepIndent();  `, [], oneSent)).toBe(
-      "    keepIndent();  ",
-    );
-    const homeImg =
-      "[Image 1: $HOME/Library/Application Support/AgentKib/attachments/550e8400-e293-41d4-a716-446655440003]";
-    expect(displayUserMessageText(`${homeImg}\n\nCheck`, [], oneSent)).toBe("Check");
-    const terminalCopyImg =
-      "[Image 1: /workspace/.agentkib-attachment-550e8400-e293-41d4-a716-446655440004/550e8400-e293-41d4-a716-446655440005.PNG]";
-    expect(displayUserMessageText(`${terminalCopyImg}\n\n看图`, [], oneSent)).toBe("看图");
-  });
-
-  it("preserves pasted old attachment paths with unnamed inline images, unprojected file links, and numbering conflicts (F1-R2 & F2-R2)", () => {
-    const pdfFile =
-      "User attached file [spec.pdf](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440099)";
-    const secondBigPngFile =
-      "User attached file [second-big.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440088)";
-    const imgC2 =
-      "[Image 2: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-4466554400cc]";
-    const conflictFoo =
-      "User attached file [foo.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000)";
-    const conflictBar =
-      "User attached file [bar.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000)";
-
-    // F1-R2: unnamed inline native image (no projected event.attachments) has zero provenance
-    // for /attachments/<uuid> paths, so pasted old references and pairs must remain intact
+  it("never strips [Image N: path] or User attached file lines in the UI without host UUID proof (F1续 & F2-R2)", () => {
     for (const text of [
-      img1,
-      `${img1}\n解释首行`,
-      `${img1}\n${file1}`,
-      `${img1}\n${file1}\n解释首行`,
+      imgA,
+      `${imgA}\n解释首行`,
+      `${imgA}\n${imgB}\n对比`,
+      `${imgA}\n${fileA}`,
+      fileA,
+      `${fileA}\n提问`,
+      `看图和文档\n${pdfFile}`,
       "[Image 1: /tmp/test.png]",
       "[Image 1: /workspace/manual.py]\n请解释首行的语法",
-      `请看图和文档\n${pdfFile}`,
-      `看两张图\n${secondBigPngFile}`,
-      file1,
+      "Progress-1%\rProgress-2%",
+      `\`\`\`\n${imgA}\n${fileA}\n\`\`\``,
     ]) {
       expect(displayUserMessageText(text, devinImage)).toBe(text);
       expect(displayUserMessageEventText({ content: text, images: devinImage })).toBe(text);
-    }
-
-    // F2-R2: when host attachment projection already produced event.attachments, any remaining
-    // "User attached file" line (e.g. pasted same-name old session link) was NOT projected by this
-    // turn and must never be stripped — with or without numbering conflicts
-    for (const text of [
-      file1,
-      `${file1}\n提问`,
-      `${file1}\n${imgC2}\n提问`,
-      `${img1}\n${imgC2}\n${file1}\n提问`,
-      `[Image 1: /tmp/guide.txt]`,
-      `User attached file [image.png](file:///tmp/other.png)`,
-      `${conflictFoo}\n${conflictBar}\n说明`,
-    ]) {
-      expect(displayUserMessageText(text, [], oneSent)).toBe(text);
       expect(displayUserMessageEventText({ content: text, attachments: [sentImage1] })).toBe(text);
-    }
-
-    // F2: 1 projected big image + unprojected PDF line -> strip [Image 1], preserve PDF line
-    expect(displayUserMessageText(`${img1}\n\n看图\n\n${pdfFile}`, [], oneSent)).toBe(
-      `看图\n\n${pdfFile}`,
-    );
-    // Conflicting duplicate-UUID file lines stay preserved even if [Image 1] is stripped
-    expect(displayUserMessageText(`${img1}\n\n${conflictFoo}\n${conflictBar}`, [], oneSent)).toBe(
-      `${conflictFoo}\n${conflictBar}`,
-    );
-  });
-
-  it("rejects malformed or non-lowercase UUID glyphs (M1-M3)", () => {
-    const badIds = [
-      "550E8400-E293-41D4-A716-446655440000", // uppercase
-      "550e8400-E293-41d4-a716-446655440000", // mixed case
-      "550e8400e29341d4a716446655440000", // 32 chars without hyphens
-      "550e8400e29341d4a7164466554400001234", // 36 lowercase hex without 8-4-4-4-12 layout
-      "550e840-0e293-41d4-a716-446655440000", // 7-5-4-4-12
-      "550e8400_e293_41d4_a716_446655440000", // underscore
-      "550e8400—e293—41d4—a716—446655440000", // em dash
-      "550e8400－e293－41d4－a716－446655440000", // fullwidth hyphen
-      "550e8400--e293-41d4-a716-44665544000", // double hyphen
-      "550e8400-e293-41d4-a716-44665544000g", // non-hex
-      "550e8400-e293-41d4-a716-4466554400000", // +1 char
-      "550e8400-e293-41d4-a716-44665544000", // -1 char
-    ];
-    for (const bad of badIds) {
-      const text = `[Image 1: /Users/dev/attachments/${bad}]\n说明`;
-      expect(displayUserMessageText(text, [], oneSent)).toBe(text);
-    }
-  });
-
-  it("preserves standalone carriage returns in body prose, fenced logs, and edge boundaries (F3)", () => {
-    expect(displayUserMessageText(`${img1}\n\nProgress-1%\rProgress-2%`, [], oneSent)).toBe(
-      "Progress-1%\rProgress-2%",
-    );
-    expect(displayUserMessageText(`${img1}\nA1\rA2`, [], oneSent)).toBe("A1\rA2");
-    const fencedLog = "```\nProgress-1%\rProgress-2%\n```";
-    expect(displayUserMessageText(`${img1}\n\n${fencedLog}`, [], oneSent)).toBe(fencedLog);
-    // Standalone carriage return gluing or bordering a marker must not split/strip the line
-    for (const glued of [`Progress-1%\r${img1}`, `\r${img1}\n正文`, `正文\n${img1}\r`]) {
-      expect(displayUserMessageText(glued, [], oneSent)).toBe(glued);
-    }
-  });
-
-  it("never strips ACP notations inside fenced code blocks", () => {
-    for (const fenced of [
-      `\`\`\`\n${img1}\n\`\`\``,
-      `\`\`\`text\n${img1}\n${file1}\n\`\`\``,
-      `~~~\n${img1}\n${file1}\n~~~`,
-      `\`\`\`\n${img1}`,
-      `~~~\n${file1}`,
-      `看这段输出：\n\`\`\`\n${img1}\n${file1}\n\`\`\``,
-    ]) {
-      expect(displayUserMessageText(fenced, [], oneSent)).toBe(fenced);
-    }
-
-    // Real outer marker stripped while fenced examples stay completely intact
-    const bodyWithCodeExample = `为什么会渲染这两行：\n\`\`\`\n${img1}\n${file1}\n\`\`\``;
-    expect(displayUserMessageText(`${img1}\n\n${bodyWithCodeExample}`, [], oneSent)).toBe(
-      bodyWithCodeExample,
-    );
-  });
-
-  it("never strips when numbering is non-consecutive, count mismatches sent images, or text is ordinary prose", () => {
-    const img3 =
-      "[Image 3: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440002]";
-
-    for (const [text, opts] of [
-      // Wrong / skipped / reversed numbering
-      [`${img2}\n看图`, oneSent],
-      [`${img1}\n${img3}\n对比`, twoSent],
-      [`${img2}\n${img1}\n对比`, twoSent],
-      // Count mismatch with projected sent images
-      [`${img1}\n对比`, twoSent],
-      [`${img1}\n${img2}\n对比`, oneSent],
-      // Zero projected sent images
-      [`${img1}\n看图`, { sentImageCount: 0 }],
-      // Non-path caption, blockquote, indented code, mid-sentence, or sandwiched between paragraphs
-      ["[Image 1: login page screenshot]\n看图", oneSent],
-      [`> ${img1}`, oneSent],
-      [`    ${img1}`, oneSent],
-      [`你看 ${img1} 这张图`, oneSent],
-      [`第一段\n${img1}\n第二段`, oneSent],
-      [`第一段\n${file1}\n第二段`, oneSent],
-    ] as const) {
-      expect(displayUserMessageText(text, [], opts)).toBe(text);
+      expect(
+        displayUserMessageEventText({
+          content: text,
+          images: devinImage,
+          attachments: [sentImage1, sentImage2],
+        }),
+      ).toBe(text);
     }
   });
 });

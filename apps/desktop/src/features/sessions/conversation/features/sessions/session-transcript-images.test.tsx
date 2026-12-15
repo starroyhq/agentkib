@@ -196,7 +196,7 @@ it("removes a page-context prefix from ordinary user text without images", () =>
   expect(view.container).not.toHaveTextContent("page-1");
 });
 
-it("strips Devin/ACP transport image markers from user bubbles while rendering the thumbnail gallery", () => {
+it("renders host-projected Devin/ACP user messages cleanly for mixed and image-only events", async () => {
   const imageLoader = vi.fn().mockResolvedValue({ mimeType: "image/png", base64: "iVBORw0KGgo=" });
   const mixedEvent: ConversationEvent = {
     id: "devin-mixed",
@@ -214,11 +214,7 @@ it("strips Devin/ACP transport image markers from user bubbles while rendering t
         imageId: "sent-attachment-v1-mixed",
       },
     ],
-    content: [
-      "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000]",
-      "",
-      "请帮我看下这个报错",
-    ].join("\n"),
+    content: "请帮我看下这个报错",
   };
   const imageOnlyEvent: ConversationEvent = {
     id: "devin-image-only",
@@ -236,8 +232,6 @@ it("strips Devin/ACP transport image markers from user bubbles while rendering t
         imageId: "sent-attachment-v1-only",
       },
     ],
-    content:
-      "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440001]",
   };
 
   const view = render(
@@ -253,44 +247,11 @@ it("strips Devin/ACP transport image markers from user bubbles while rendering t
   expect(mixedRow.querySelector('[data-user-message-bubble="true"]')).toHaveTextContent(
     "请帮我看下这个报错",
   );
-  expect(mixedRow).not.toHaveTextContent("[Image 1:");
-  expect(mixedRow).not.toHaveTextContent("/Users/dev");
 
   const imageOnlyRow = view.container.querySelector('[data-event-id="devin-image-only"]')!;
   expect(imageOnlyRow.querySelector(".not-prose")).toBeInTheDocument();
   expect(imageOnlyRow.querySelector('[data-user-message-bubble="true"]')).toBeNull();
-  expect(imageOnlyRow).not.toHaveTextContent("[Image 1:");
-});
-
-it("strips ACP [Image N: path] annotations when image thumbnails come from structured attachments", () => {
-  const imageLoader = Object.assign(
-    vi.fn(() => new Promise<never>(() => {})),
-    { cacheScope: "acp-sent-attachments" },
-  );
-  const event: ConversationEvent = {
-    id: "acp-sent-image",
-    kind: "user-message",
-    content: "[Image 1: /Users/dev/attachments/550e8400-e293-41d4-a716-446655440000]\n\n帮我看图",
-    attachment_count: 1,
-    attachments: [
-      {
-        name: "image.png",
-        kind: "image",
-        mimeType: "image/png",
-        size: 720_000,
-        available: true,
-        imageId: "session-image-v1-test",
-      },
-    ],
-    truncated: false,
-  };
-
-  const view = render(<SessionTranscript {...props} events={[event]} imageLoader={imageLoader} />);
-
-  const row = view.container.querySelector('[data-event-id="acp-sent-image"]')!;
-  expect(row.querySelector('[data-user-message-bubble="true"]')).toHaveTextContent("帮我看图");
-  expect(row).not.toHaveTextContent("[Image 1:");
-  expect(row).not.toHaveTextContent("/Users/dev");
+  await screen.findAllByRole("img");
 });
 
 it("keeps local pending preview text verbatim and preserves user-authored example paths, unindexed PDF hints, and CR progress logs", () => {
@@ -346,8 +307,7 @@ it("keeps local pending preview text verbatim and preserves user-authored exampl
           imageId: "sent-attachment-v1-cr",
         },
       ],
-      content:
-        "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000]\n\nProgress-1%\rProgress-2%",
+      content: "Progress-1%\rProgress-2%",
     },
     {
       id: "reply-3",
@@ -562,4 +522,48 @@ it("F1-R2 / F2-R2 / F4: preserves pasted old attachment refs with inline images 
   expect(indexedEntries).toHaveLength(6);
   expect(indexedEntries[5]?.title).toContain(oldUuidA);
   expect(indexedEntries[5]?.title).not.toBe("capture.png");
+});
+
+it("F1续: keeps pasted old image A marker visible in bubble and index alongside projected image B thumbnail", async () => {
+  const imageLoader = vi.fn().mockResolvedValue({ mimeType: "image/png", base64: "iVBORw0KGgo=" });
+  const indexedEntries: Array<{ title: string }> = [];
+  const oldUuidA = "550e8400-e293-41d4-a716-4466554400aa";
+  const oldNumberLine = `[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/${oldUuidA}]`;
+
+  const eventWithOldAAndProjectedB: ConversationEvent = {
+    id: "f1-r3-old-a-with-projected-b",
+    kind: "user-message",
+    attachment_count: 1,
+    truncated: false,
+    attachments: [
+      {
+        name: "new.png",
+        kind: "image",
+        mimeType: "image/png",
+        size: 614_401,
+        available: true,
+        imageId: "sent-attachment-v1-b-only",
+      },
+    ],
+    content: oldNumberLine,
+  };
+
+  const view = render(
+    <SessionTranscript
+      {...props}
+      events={[eventWithOldAAndProjectedB]}
+      imageLoader={imageLoader}
+      onIndexEntries={(entries) => {
+        indexedEntries.length = 0;
+        indexedEntries.push(...entries);
+      }}
+    />,
+  );
+
+  const row = view.container.querySelector('[data-event-id="f1-r3-old-a-with-projected-b"]')!;
+  await screen.findByRole("img", { name: "new.png" });
+  expect(row.querySelector('[data-user-message-bubble="true"]')).toHaveTextContent(oldNumberLine);
+  expect(indexedEntries).toHaveLength(1);
+  expect(indexedEntries[0]?.title).toContain(oldUuidA);
+  expect(indexedEntries[0]?.title).not.toBe("new.png");
 });

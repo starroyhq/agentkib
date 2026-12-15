@@ -727,9 +727,17 @@ describe("Codex Worker terminal evidence", () => {
     },
   );
 
-  it.each(["missing", "null", "late", "conflicting"] as const)(
-    "checks the direct reply start with %s start notification",
-    async (notification) => {
+  it.each([
+    { notification: "missing", sameBatch: false },
+    { notification: "null", sameBatch: false },
+    { notification: "late", sameBatch: false },
+    { notification: "conflicting", sameBatch: false },
+    { notification: "missing", sameBatch: true },
+    { notification: "null", sameBatch: true },
+    { notification: "conflicting", sameBatch: true },
+  ])(
+    "checks the direct reply start with $notification notification (same batch: $sameBatch)",
+    async ({ notification, sameBatch }) => {
       const f = fixture();
       const start = Math.floor(Date.now() / 1000) - 2;
       for (const delta of [-1, 1]) {
@@ -750,6 +758,9 @@ describe("Codex Worker terminal evidence", () => {
         f.intercept((method, _, server) => {
           if (method !== "turn/start") return;
           if (notification !== "late") notified(server);
+          // The transport can resolve the RPC and emit its terminal frame in
+          // one stdout callback, before the send continuation observes the reply.
+          if (sameBatch) queueMicrotask(() => server.complete({ id, completedAt: start + delta }));
           return { turn: { id, status: "inProgress", startedAt: start } };
         });
         const signal = Promise.withResolvers<unknown[]>();
@@ -762,7 +773,7 @@ describe("Codex Worker terminal evidence", () => {
         expect(await f.send()).toMatchObject({ accepted: true });
         const writer = f.servers.at(-1)!;
         if (notification === "late") notified(writer);
-        writer.complete({ id, completedAt: start + delta });
+        if (!sameBatch) writer.complete({ id, completedAt: start + delta });
         expect((await signal.promise)[8]).toEqual(
           delta < 0 || notification === "conflicting"
             ? undefined

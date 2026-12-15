@@ -4918,12 +4918,18 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   assertSameTarget,
                   verify,
                 )
-              : await runner.session.request(
-                  method,
-                  params,
-                  beforeDispatch,
-                  workerRestart ? 4_000 : undefined,
-                );
+              : method === "turn/start"
+                ? await runner.bridge.requestTurnStart(
+                    params,
+                    beforeDispatch,
+                    workerRestart ? 4_000 : undefined,
+                  )
+                : await runner.session.request(
+                    method,
+                    params,
+                    beforeDispatch,
+                    workerRestart ? 4_000 : undefined,
+                  );
         } catch (error) {
           // An invalid request or parameters is an explicit refusal, unlike a lost
           // response or an internal error after execution may already have begun.

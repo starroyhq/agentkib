@@ -976,6 +976,27 @@ describe("Codex Worker terminal evidence", () => {
           { assignment: "same", notice: "late", history: "conflicting start", clock: false },
           { assignment: "same", notice: "late", history: "conflicting end", clock: false },
           { assignment: "same", notice: "late", history: "failed", clock: false },
+          {
+            assignment: "after start",
+            notice: "after neighbor",
+            history: "completed",
+            clock: false,
+          },
+          { assignment: "same", notice: "after neighbor", history: "completed", clock: true },
+          {
+            assignment: "after start",
+            notice: "before recovery",
+            history: "completed",
+            clock: false,
+          },
+          {
+            assignment: "after start",
+            notice: "after recovery",
+            history: "completed",
+            clock: false,
+          },
+          { assignment: "same", notice: "after recovery", history: "completed", clock: true },
+          { assignment: "same", notice: "before recovery", history: "completed", clock: true },
         ] as const
       ).map((entry) => ({ error, ...entry })),
     ),
@@ -1047,7 +1068,9 @@ describe("Codex Worker terminal evidence", () => {
       expect(owner).toEqual(expect.any(String));
       type End = Parameters<typeof observed.turnEnded>;
       const terminal = Promise.withResolvers<End>();
-      const turnEnded = vi.fn((...args: End) => terminal.resolve(args));
+      const turnEnded = vi.fn((...args: End) => {
+        if (args[1] === id) terminal.resolve(args);
+      });
       f.web.observeLanes({ ...observed, turnEnded });
       const notifyStarted = () =>
         writer.emit("notification", {
@@ -1060,6 +1083,8 @@ describe("Codex Worker terminal evidence", () => {
       const addition = Promise.withResolvers<unknown>();
       const response = Promise.withResolvers<unknown>();
       const recovery: string[] = [];
+      const unknownFirst = notice === "before recovery" || notice === "after recovery";
+      let historyAvailable = !unknownFirst;
       f.intercept((method, params) => {
         if (
           method === "thread/queue/add" &&
@@ -1079,6 +1104,7 @@ describe("Codex Worker terminal evidence", () => {
         }
         if (method === "thread/read" && recovery.length > 0 && params.includeTurns === true) {
           recovery.push(method);
+          if (!historyAvailable) return { thread: { id: nativeId, turns: [] } };
           return {
             thread: {
               id: nativeId,
@@ -1145,7 +1171,10 @@ describe("Codex Worker terminal evidence", () => {
           );
         else response.resolve({ turn });
       }
-      expect(await dispatch).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      expect(await dispatch).toMatchObject({
+        accepted: !unknownFirst,
+        controlOutcome: unknownFirst ? "unknown" : "accepted",
+      });
       expect(recovery).toEqual([
         "thread/queue/start",
         ...(error === "internal error" ? ["thread/queue/delete"] : []),
@@ -1154,14 +1183,37 @@ describe("Codex Worker terminal evidence", () => {
       expect(f.requests.filter(({ method }) => method === "thread/queue/add")).toMatchObject([
         { params: { clientUserMessageId: requestId } },
       ]);
+      if (notice === "after neighbor") {
+        const other = { id: "independent-turn", status: "inProgress", startedAt: completedAt };
+        f.intercept((method) => (method === "turn/start" ? { turn: other } : undefined));
+        expect(await f.send()).toMatchObject({ accepted: true });
+        writer.complete({ id: other.id, startedAt: completedAt, completedAt });
+        expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+        expect(turnEnded.mock.calls[0]?.[8]).toMatchObject({
+          turnId: other.id,
+          atMs: completedAt * 1000,
+        });
+      }
+      const reconcile = async () => {
+        historyAvailable = true;
+        await provider.ownerWaitScheduleList();
+        expect(recovery.at(-1)).toBe("thread/read");
+        expect(recovery.filter((method) => method === "thread/read")).toHaveLength(2);
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: workerId }),
+        ).toMatchObject({ data: [] });
+      };
+      if (notice === "after recovery") await reconcile();
       if (notice !== "during add") {
-        if (notice === "late") notifyStarted();
+        if (["late", "after neighbor", "before recovery", "after recovery"].includes(notice))
+          notifyStarted();
         expect(await f.live()).toMatchObject({ status: "running", turnId: id });
         writer.complete({ id, startedAt, completedAt });
       }
       const args = await terminal.promise;
       expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
-      expect(turnEnded).toHaveBeenCalledTimes(1);
+      if (notice === "before recovery") await reconcile();
+      expect(turnEnded).toHaveBeenCalledTimes(notice === "after neighbor" ? 2 : 1);
       expect(args.slice(0, 3)).toEqual([workerId, id, "completed"]);
       expect(args[8]).toEqual(
         clock
@@ -1174,6 +1226,78 @@ describe("Codex Worker terminal evidence", () => {
             }
           : undefined,
       );
+    },
+  );
+
+  it.each([
+    "same block",
+    "new end later",
+    "old start later",
+    "new start later",
+    "no replay",
+  ] as const)(
+    "preserves the next native turn's clock after a hydrated turn closes (%s)",
+    async (timing) => {
+      const f = fixture();
+      f.setServerUserAgent("agentkib/0.168.0");
+      const previous = "resumed-turn";
+      const next = "native-queue-turn";
+      const time = Math.floor(Date.now() / 1000) - 6;
+      f.setPolicyReply({
+        thread: { id: nativeId, cwd: f.workspace, status: { type: "active" }, turns: [] },
+        initialTurnsPage: {
+          data: [{ id: previous, status: "inProgress", startedAt: time, items: [] }],
+          nextCursor: "older-turns",
+        },
+      });
+      const turnEnded = vi.fn();
+      f.web.observeLanes({ terminalOwner: () => "assigned", turnEnded, waiting: () => {} });
+      expect(await f.send()).toMatchObject({
+        accepted: false,
+        error: "session-busy",
+        controlOutcome: "not-dispatched",
+      });
+      expect(await f.live()).toMatchObject({ status: "running", turnId: previous });
+      expect(
+        await f.send({ operation: "queue-add", text: "Next", turnId: previous }),
+      ).toMatchObject({
+        accepted: true,
+      });
+
+      const writer = f.servers.at(-1)!;
+      const started = (id: string, startedAt: number) =>
+        writer.emit("notification", {
+          method: "turn/started",
+          params: { threadId: nativeId, turn: { id, status: "inProgress", startedAt } },
+        });
+      writer.complete({ id: previous, startedAt: time, completedAt: time + 1 });
+      if (timing === "new start later")
+        expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+      started(next, time + 2);
+      if (timing === "old start later")
+        expect(await f.live()).toMatchObject({ status: "running", turnId: next });
+      if (timing !== "no replay") started(previous, time);
+      if (timing === "new end later")
+        expect(await f.live()).toMatchObject({ status: "running", turnId: next });
+      writer.complete({ id: next, startedAt: time + 2, completedAt: time + 3 });
+
+      expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+      expect(turnEnded.mock.calls.map((args) => [args[1], args[2], args[8]])).toEqual([
+        [previous, "completed", undefined],
+        [
+          next,
+          "completed",
+          {
+            turnId: next,
+            outcome: "completed",
+            source: "native",
+            atMs: (time + 3) * 1000,
+            precisionMs: 1000,
+          },
+        ],
+      ]);
+      expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
+      expect(f.methods).not.toContain("turn/start");
     },
   );
 

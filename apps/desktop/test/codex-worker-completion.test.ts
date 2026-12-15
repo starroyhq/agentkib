@@ -157,6 +157,112 @@ describe("Codex managed Worker completion verification", () => {
     },
   );
 
+  it.each([
+    { rolloutStart: null, usable: true },
+    { rolloutStart: terminal.startedAt, usable: true },
+    { rolloutStart: "2026-11-26T08:14:00.200Z", usable: true },
+    { rolloutStart: "2026-11-26T08:13:59.999Z", usable: false },
+    { rolloutStart: "2026-11-26T08:14:01.000Z", usable: false },
+  ])(
+    "reconciles a rollout start with the live start at their common precision: %j",
+    async ({ rolloutStart, usable }) => {
+      const worker = await workerFixture(() => "assigned");
+      worker.notify("turn/started", {
+        id: terminal.turnId,
+        status: "inProgress",
+        startedAt: Date.parse(terminal.startedAt!) / 1000,
+      });
+      await worker.bridge.flush();
+      worker.onApplied.mockClear();
+      worker.endedTurns.mockResolvedValue([{ ...terminal, startedAt: rolloutStart }]);
+
+      await verifyCodexWorkerCompletion(worker.bridge, () => true, worker.endedTurns);
+
+      expect(worker.onApplied).toHaveBeenCalledTimes(1);
+      expect(worker.onApplied.mock.calls[0]![1].terminalClock).toEqual(
+        usable
+          ? {
+              turnId: terminal.turnId,
+              outcome: "completed",
+              atMs: Date.parse(terminal.endedAt!),
+              precisionMs: 1,
+              source: "native",
+            }
+          : undefined,
+      );
+      expect(worker.bridge.state.lastTurnOutcome).toBe("completed");
+      expect(worker.request).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([true, false])(
+    "reuses only the original queued write proof on repeated same-request recovery: %s",
+    async (recorded) => {
+      const worker = await workerFixture(() => "assigned");
+      const original = "queued-request";
+      const turn = { id: "queued-turn", status: "completed", startedAt: 100, completedAt: 101 };
+      if (recorded)
+        await worker.bridge.withTurnStartEvidence(
+          async (start, add) => {
+            add();
+            start();
+          },
+          () => undefined,
+          original,
+        );
+      worker.bridge.recoverQueuedStart(original, threadId, turn);
+      worker.bridge.recoverQueuedStart(original, threadId, turn);
+      worker.notify("turn/started", { ...turn, status: "inProgress" });
+      worker.notify("turn/completed", turn);
+      await worker.bridge.flush();
+      const terminals = worker.onApplied.mock.calls.filter(
+        ([value]) => value.method === "turn/completed",
+      );
+      expect(terminals).toHaveLength(1);
+      expect(terminals[0]![1].terminalClock?.atMs).toBe(recorded ? 101_000 : undefined);
+    },
+  );
+
+  it("leaves the native clock intact when a queued rollout proof is invalidated", async () => {
+    const worker = await workerFixture(() => "assigned");
+    const persisting = Promise.withResolvers<void>();
+    const persist = Promise.withResolvers<void>();
+    worker.persist.mockImplementationOnce(() => {
+      persisting.resolve();
+      return persist.promise;
+    });
+    worker.notify("turn/started", { id: terminal.turnId, status: "inProgress", startedAt: 100 });
+    await persisting.promise;
+    let current = true;
+    const verification = worker.bridge.acceptVerifiedCompletion(
+      threadId,
+      { id: terminal.turnId, status: "completed", completedAt: 90 },
+      () => current,
+      { startedAtMs: 89_000 },
+    );
+    current = false;
+    worker.notify("turn/completed", {
+      id: terminal.turnId,
+      status: "completed",
+      startedAt: 100,
+      completedAt: 101,
+    });
+    persist.resolve();
+    await verification;
+    await worker.bridge.flush();
+    const terminals = worker.onApplied.mock.calls.filter(
+      ([value]) => value.method === "turn/completed",
+    );
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]![1].terminalClock).toEqual({
+      turnId: terminal.turnId,
+      outcome: "completed",
+      atMs: 101_000,
+      precisionMs: 1000,
+      source: "native",
+    });
+  });
+
   it("checks the assignment again after persisting a verified completion", async () => {
     let owner = "initial";
     const worker = await workerFixture(() => owner);

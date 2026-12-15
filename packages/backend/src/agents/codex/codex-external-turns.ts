@@ -127,9 +127,10 @@ type Scan = RolloutScan & {
 };
 /** Where a rollout was read up to for ended turns: the turns begun and not ended, the ended. */
 type EndedScan = RolloutScan & {
-  open: Map<string, string | null>;
+  open: Map<string, RolloutStart>;
   ended: EndedTurn[];
 };
+type RolloutStart = Pick<EndedTurn, "startedAt" | "clockConflict">;
 type Thread = { id: string; recorded: string };
 
 const codex = new CodexSessions({});
@@ -705,12 +706,29 @@ async function readRows(
   return pending && Buffer.concat(pending, lineBytes);
 }
 
+function rolloutStart(prior: RolloutStart | undefined, at: string | null): RolloutStart {
+  const startedAt = prior?.startedAt ?? at;
+  const changed =
+    startedAt !== null &&
+    at !== null &&
+    startedAt !== at &&
+    Date.parse(startedAt) !== Date.parse(at);
+  return { startedAt, ...((prior?.clockConflict || changed) && { clockConflict: true }) };
+}
+
 function recordEndedTurn(scan: EndedScan, line: Buffer): void {
   const event = turnEvent(line);
   if (event?.turnId && event.started) {
     const id = event.turnId;
-    if (!scan.open.has(id) && !scan.ended.some((turn) => turn.turnId === id)) {
-      scan.open.set(id, event.at);
+    const endedIndex = scan.ended.findIndex((turn) => turn.turnId === id);
+    const ended = scan.ended[endedIndex];
+    if (ended) {
+      // A replayed start bears only on its own turn, even when it follows the terminal.
+      scan.ended[endedIndex] = { ...ended, ...rolloutStart(ended, event.at) };
+    } else {
+      const previous = scan.open.get(id);
+      scan.open.set(id, rolloutStart(previous, event.at));
+      if (previous) return;
       if (scan.open.size > MAX_ENDED) scan.open.delete(scan.open.keys().next().value!);
       const started = event.at === null ? NaN : Date.parse(event.at);
       // Require source order and trustworthy timestamps. Old replayed starts do
@@ -724,15 +742,17 @@ function recordEndedTurn(scan: EndedScan, line: Buffer): void {
   } else if (event?.turnId) {
     const index = scan.ended.findIndex((turn) => turn.turnId === event.turnId);
     const previous = scan.ended[index];
+    const start = scan.open.get(event.turnId) ?? previous;
     const replyText = event.replyText?.trim()
       ? sanitizeSessionText(event.replyText, { value: 0 }).slice(0, MAX_ENDED_REPLY)
       : previous?.replyText;
     const turn: EndedTurn = {
       turnId: event.turnId,
       outcome: previous?.outcome === "failed" ? "failed" : event.outcome,
-      startedAt: scan.open.get(event.turnId) ?? previous?.startedAt ?? null,
+      startedAt: start?.startedAt ?? null,
       endedAt: previous?.endedAt ?? event.at,
-      ...((previous?.clockConflict ||
+      ...((start?.clockConflict ||
+        previous?.clockConflict ||
         (previous && previous.outcome !== event.outcome) ||
         (previous?.endedAt && event.at && previous.endedAt !== event.at)) && {
         clockConflict: true,

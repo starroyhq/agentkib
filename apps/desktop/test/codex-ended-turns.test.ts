@@ -144,6 +144,37 @@ describe("a Codex thread's ended turns, from its rollout", () => {
     ]);
   });
 
+  it.each([
+    { secondAfterEnd: false, offset: 61, conflict: true },
+    { secondAfterEnd: false, offset: 29, conflict: true },
+    { secondAfterEnd: true, offset: 61, conflict: true },
+    { secondAfterEnd: true, offset: 30, conflict: false },
+    { secondAfterEnd: false, offset: 30, conflict: false },
+  ])(
+    "retains contradictory starts on incremental reads: %j",
+    async ({ secondAfterEnd, offset, conflict }) => {
+      const { home, rollout } = codexHome();
+      const turns = new CodexExternalTurns(() => home);
+      const time = (seconds: number) =>
+        new Date(Date.parse("2026-11-13T10:00:00Z") + seconds * 1000).toISOString();
+      const start = row(time(30), "task_started", "result");
+      const extra = row(time(offset), "task_started", "result");
+      const end = row(time(60), "task_complete", "result");
+      appendFileSync(rollout, start + (secondAfterEnd ? end : ""));
+      await turns.endedTurns(THREAD);
+      appendFileSync(rollout, extra + (secondAfterEnd ? "" : end));
+      expect(await turns.endedTurns(THREAD)).toEqual([
+        {
+          turnId: "result",
+          outcome: "completed",
+          startedAt: time(30).replace(".000Z", "Z"),
+          endedAt: time(60).replace(".000Z", "Z"),
+          ...(conflict && { clockConflict: true }),
+        },
+      ]);
+    },
+  );
+
   it("lists the turns it ended, whoever ran them, reading only what it gained", async () => {
     const { home, rollout } = codexHome();
     appendFileSync(
@@ -186,7 +217,7 @@ describe("a Codex thread's ended turns, from its rollout", () => {
     expect(await turns.endedTurns("0199a3b4-5c6d-7e8f-9a0b-000000000000")).toEqual([]);
   });
 
-  it("marks an older completion only when a distinct later start is recorded", async () => {
+  it("marks an older completion superseded only when a distinct later start is recorded", async () => {
     const { home, rollout } = codexHome();
     const turns = new CodexExternalTurns(() => home);
     appendFileSync(
@@ -201,7 +232,9 @@ describe("a Codex thread's ended turns, from its rollout", () => {
       row("2026-11-13T10:05:00Z", "task_started", "old") +
         row("2026-11-13T09:59:00Z", "task_started", "replayed-earlier"),
     );
-    expect((await turns.endedTurns(THREAD))[0]).not.toHaveProperty("superseded");
+    const conflicting = (await turns.endedTurns(THREAD))[0];
+    expect(conflicting).not.toHaveProperty("superseded");
+    expect(conflicting).toHaveProperty("clockConflict", true);
 
     const later = row("2026-11-13T10:05:10Z", "task_started", "new");
     appendFileSync(rollout, later.slice(0, -1));
@@ -213,6 +246,7 @@ describe("a Codex thread's ended turns, from its rollout", () => {
         outcome: "completed",
         startedAt: "2026-11-13T10:00:00Z",
         endedAt: "2026-11-13T10:00:42Z",
+        clockConflict: true,
         superseded: true,
       },
     ]);

@@ -94,8 +94,11 @@ export async function verifyCodexWorkerCompletion(
       ...(completedAt >= startedAt && { durationMs: completedAt - startedAt }),
     },
     current,
-    ended.replyText,
-    clock,
+    {
+      replyText: ended.replyText,
+      clock,
+      startedAtMs: ended.startedAt === null ? undefined : startedAt,
+    },
   );
 }
 

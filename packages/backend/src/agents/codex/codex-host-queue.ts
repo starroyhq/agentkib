@@ -279,6 +279,7 @@ export class CodexHostQueue {
     currentRunner: () =>
       | {
           session: CodexAppServerSession;
+          bridge: Pick<ManagedCodexEventBridge, "recoverQueuedStart">;
           state: DispatchState & { nativeId: string | null };
           retiring?: boolean;
           leaseReleased?: boolean;
@@ -304,6 +305,12 @@ export class CodexHostQueue {
       requestId,
       () => !!ownsThread() && this.#nativeAddAttempts.get(runner.session) !== requestId,
     );
+    if (ownsThread() && proof.outcome !== "unknown")
+      runner.bridge.recoverQueuedStart(
+        requestId,
+        nativeId,
+        proof.outcome === "accepted" ? proof.turn : undefined,
+      );
     if (
       ownsThread() &&
       (proof.outcome === "not-dispatched" ||
@@ -334,7 +341,10 @@ export class CodexHostQueue {
     idle,
   }: {
     session: CodexAppServerSession;
-    bridge: Pick<ManagedCodexEventBridge, "requestTurnStart" | "withTurnStartEvidence">;
+    bridge: Pick<
+      ManagedCodexEventBridge,
+      "requestTurnStart" | "withTurnStartEvidence" | "recoverQueuedStart"
+    >;
     state: DispatchState;
     nativeId: string;
     id: string;
@@ -425,9 +435,11 @@ export class CodexHostQueue {
         outcome.outcome === "accepted"
           ? { turn: outcome.turn, evidence: outcome.evidence }
           : undefined,
+      requestId,
     );
     if (result.outcome === "accepted") return started(result.turnId, result.turn);
     if (result.outcome === "not-dispatched") {
+      bridge.recoverQueuedStart(requestId, nativeId);
       if (dispatched) state.settleTurnDispatch(requestId);
       attempt.refused();
       if (result.reason === REMOTE_ERROR_CODES.workerBusy) this.waitForIdle(id, generation);

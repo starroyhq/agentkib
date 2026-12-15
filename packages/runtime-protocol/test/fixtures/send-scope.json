@@ -1,0 +1,53 @@
+{
+  "legacy": {
+    "access": {},
+    "live": { "sessionId": "sample-session" },
+    "send": { "requestId": "old-send", "sessionId": "sample-session", "text": "Hello" },
+    "queueAdd": { "requestId": "old-queue-add", "sessionId": "sample-session", "text": "Hello" }
+  },
+  "scoped": {
+    "access": { "sendScopeVersion": 1 },
+    "live": {
+      "sessionId": "sample-session",
+      "sendScope": {
+        "workspaceId": "workspace-one",
+        "runtimeBootId": "runtime-one",
+        "bindingId": "binding-one"
+      }
+    },
+    "send": {
+      "requestId": "scoped-send",
+      "sessionId": "sample-session",
+      "text": "Hello",
+      "expectedSendScope": {
+        "workspaceId": "workspace-one",
+        "runtimeBootId": "runtime-one",
+        "bindingId": "binding-one"
+      }
+    },
+    "queueAdd": {
+      "requestId": "scoped-queue-add",
+      "sessionId": "sample-session",
+      "text": "Hello",
+      "expectedSendScope": {
+        "workspaceId": "workspace-one",
+        "runtimeBootId": "runtime-one",
+        "bindingId": "binding-one"
+      }
+    }
+  },
+  "invalid": [
+    null,
+    [],
+    "binding-one",
+    { "workspaceId": "workspace-one", "runtimeBootId": "runtime-one" },
+    { "workspaceId": "", "runtimeBootId": "runtime-one", "bindingId": "binding-one" },
+    { "workspaceId": "workspace-one", "runtimeBootId": 1, "bindingId": "binding-one" },
+    {
+      "workspaceId": "workspace-one",
+      "runtimeBootId": "runtime-one",
+      "bindingId": "binding-one",
+      "path": "/synthetic/path"
+    }
+  ]
+}

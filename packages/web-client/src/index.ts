@@ -30,6 +30,7 @@ export type {
 export type {
   ConversationCatalogSourceIssue,
   ConversationSentAttachment,
+  SendScope,
   WorkerReportKind,
   WorkerReportPart,
   WorkerReportView,
@@ -86,6 +87,7 @@ export {
   approvalRequiresFullCard,
   antigravityPermissionRequiresFullAccess,
   claudeModelDisplayName,
+  parseSendScope,
   requestClaudeUpdateSummaries,
   PROJECT_AGENT_ASSIGN_BATCH_MAX,
   PROJECT_AGENT_MAX_WORKERS,
@@ -146,6 +148,8 @@ import {
   type LiveSessionAgent,
   type ManagedAgent,
   type SessionProviderCapabilities,
+  type SendScope,
+  type SendScopeRequestFields,
   type SessionStateAccessFields,
   type SessionStateLiveFields,
 } from "@agentkib/runtime-protocol";
@@ -428,6 +432,7 @@ export interface Access extends SessionStateAccessFields {
   projectAgentTeamTemplateVersion?: typeof REMOTE_FEATURE_VERSIONS.projectAgentTeamTemplateVersion;
   sendAdmissionVersion?: number;
   sendQueueVersion?: typeof REMOTE_FEATURE_VERSIONS.sendQueueVersion;
+  sendScopeVersion?: typeof REMOTE_FEATURE_VERSIONS.sendScopeVersion;
   taskSummaryVersion?: typeof REMOTE_FEATURE_VERSIONS.taskSummaryVersion;
   /** Host-wide write restrictions. Session reads and provider declarations remain available. */
   disabledSessionProviders?: Partial<Record<ManagedAgent, string>>;
@@ -540,6 +545,8 @@ export interface UsageLimitNotice {
   autoContinues: number;
 }
 export interface Live extends SessionStateLiveFields {
+  /** Host-issued scope captured when submitting send or queue-add. */
+  sendScope?: SendScope;
   /** Managed runtime support for semantic send admission. */
   sendAdmissionVersion?: number;
   /** A native command could not write to a temporary directory outside the confirmed workspace. */
@@ -1107,7 +1114,7 @@ export interface CodexActionBody {
   intent?: "start" | "update";
   tokenBudget?: number | null;
 }
-export interface SessionActionBody extends Omit<CodexActionBody, "effort"> {
+export interface SessionActionBody extends Omit<CodexActionBody, "effort">, SendScopeRequestFields {
   effort?: string | null;
   expectedSettingsScope?: string;
   permissionMode?: string;

@@ -279,6 +279,12 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/runtime-protocol/src/worker-dispatch-receipt.ts` | `Compatibility: Earlier hosts can return unprojected search chunks.` | 旧宿主检索块未预投影时，在公开出口按来源重建并脱敏。 | 仍有未投影检索缓存的受支持宿主。 | 检索缓存全部完成 v4 重建后移除。 |
 | `packages/session-ui/src/conversation/sessions/session-reader.tsx` | `rejectedDraftFallback` | 旧拒写回执仍需从当前会话核实草稿后展示，避免内部拒因直接进入输入区。 | 仍读取旧拒写回执的桌面和 Web。 | 所有受支持回执均带可核验稿件绑定后移除回退。 |
 
+## 远程发送范围契约
+
+| 契约位置 | 标识符 | 兼容行为 | 支持版本 | 复核条件 |
+| --- | --- | --- | --- | --- |
+| `packages/runtime-protocol/remote-contract.json` | `sendScope` | `/access.sendScopeVersion`、`Live.sendScope` 和 `send`、`queue-add` 的 `expectedSendScope` 都可省略。未协商或会话未发布快照时只允许手动发送；旧客户端省略条件时保留既有受理与回执。 | 未公告 `sendScopeVersion: 1` 的宿主、未支持范围核验的桥或运行时，以及未携带条件的受支持客户端。 | 所有受支持的客户端、宿主、桥和运行时均支持，并通过混合版本和全部写入点验收后，再评估删除旧客户端的手动路径。尚未验收的执行路径继续省略公告。 |
+
 ## 已停发的错误码
 
 | 契约位置 | 错误码 | 保留原因 | 支持版本 | 删除条件 |

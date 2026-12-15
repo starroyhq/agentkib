@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { homedir, tmpdir } from "node:os";
+import os, { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
@@ -1629,6 +1629,71 @@ describe("Codex account launch guard", () => {
       expect(launch).not.toHaveBeenCalled();
     }
   });
+
+  it.each([
+    ["TOML", "~/data"],
+    ["environment", "~/data"],
+    ...(process.platform === "win32" ? ([["TOML", "~\\data"]] as const) : []),
+  ] as const)(
+    "checks the %s SQLite directory %s relative to the native user's home",
+    async (source, configured) => {
+      const f = fixture(
+        true,
+        undefined,
+        source === "environment" ? { CODEX_SQLITE_HOME: configured } : {},
+      );
+      if (process.platform === "win32")
+        vi.spyOn(os, "userInfo").mockReturnValue({ ...os.userInfo(), homedir: f.root });
+      if (source === "TOML")
+        writeFileSync(
+          path.join(f.home, "config.toml"),
+          `sqlite_home = ${JSON.stringify(configured)}\n`,
+        );
+
+      const release = writer(f);
+      externalTurn(f);
+      const rollout = path.join(f.home, "sessions", `rollout-${nativeId}.jsonl`);
+      const running = readFileSync(rollout, "utf8");
+      const idle = path.join(f.home, "sessions", "idle.jsonl");
+      writeFileSync(idle, f.history);
+      const defaultIndex = new DatabaseSync(path.join(f.home, "state_5.sqlite"));
+      try {
+        defaultIndex.prepare("UPDATE threads SET rollout_path=?").run(idle);
+      } finally {
+        defaultIndex.close();
+      }
+      const sqliteHome = path.join(f.root, "data");
+      mkdirSync(sqliteHome);
+      const index = new DatabaseSync(path.join(sqliteHome, "state_5.sqlite"));
+      try {
+        index.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)");
+        index.prepare("INSERT INTO threads VALUES(?, ?)").run(nativeId, rollout);
+      } finally {
+        index.close();
+      }
+
+      const launch = vi.fn(async () => undefined);
+      const request = accountFixture(f, launch);
+      writeFileSync(rollout, f.history);
+      expect(await request("status")).toMatchObject({ loginAvailable: true });
+      await expect(request("login")).resolves.toEqual({ started: "terminal" });
+      expect(launch).toHaveBeenCalledOnce();
+
+      launch.mockClear();
+      writeFileSync(rollout, running);
+      expect(await request("status")).toMatchObject({
+        loginAvailable: false,
+        blocking: { reason: "running-turn", count: 1 },
+      });
+      await expect(request("login")).rejects.toThrow("running-turn");
+      expect(launch).not.toHaveBeenCalled();
+
+      release();
+      expect(await request("status")).toMatchObject({ loginAvailable: true });
+      await expect(request("login")).resolves.toEqual({ started: "terminal" });
+      expect(launch).toHaveBeenCalledOnce();
+    },
+  );
 
   it("checks an external writer despite a same-thread archived record", async () => {
     const f = fixture(true);

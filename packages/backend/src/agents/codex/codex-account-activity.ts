@@ -1,4 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import type { LocalAgentAccountStatus } from "../../local-runtime-ipc";
@@ -102,6 +103,16 @@ function locationStamp(file: string, trackContents = false) {
   ];
 }
 
+function expandSqliteUserHome(value: string, environment: NodeJS.ProcessEnv) {
+  const windows = process.platform === "win32";
+  const prefix = /^~(?:\/+|$)/.exec(value) ?? (windows ? /^~\\+/.exec(value) : null);
+  if (!prefix) return value;
+  // Codex uses the service's HOME on Unix and the OS user profile on Windows.
+  const home = (!windows && environment.HOME) || os.userInfo().homedir;
+  if (!path.isAbsolute(home)) throw new Error("account_unavailable");
+  return path.resolve(home, value.slice(prefix[0].length));
+}
+
 function accountStateIndexHome(home: string, configFile: string, environment: NodeJS.ProcessEnv) {
   try {
     const config = statSync(configFile, { throwIfNoEntry: false });
@@ -111,10 +122,11 @@ function accountStateIndexHome(home: string, configFile: string, environment: No
       if (sqlite_home !== undefined) {
         if (typeof sqlite_home !== "string" || !sqlite_home.trim())
           throw new Error("account_unavailable");
-        return path.resolve(home, sqlite_home);
+        return path.resolve(home, expandSqliteUserHome(sqlite_home, environment));
       }
     }
-    const sqliteHome = environment.CODEX_SQLITE_HOME?.trim();
+    const override = environment.CODEX_SQLITE_HOME?.trim();
+    const sqliteHome = override && expandSqliteUserHome(override, environment);
     if (sqliteHome && !path.isAbsolute(sqliteHome)) throw new Error("account_unavailable");
     return sqliteHome || home;
   } catch {

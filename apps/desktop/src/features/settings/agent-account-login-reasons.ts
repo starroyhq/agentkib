@@ -127,3 +127,27 @@ export function loginRefusalAgent(
   }
   return undefined;
 }
+
+/**
+ * Whether an unavailability reason still indicates an unresolved external login flow for an
+ * already-launched target. In addition to direct login refusals, host-exclusive terminal sign-in
+ * (Antigravity) can temporarily report `session-open-elsewhere` while the user leaves `agy` open
+ * in the login terminal and switches back before exiting it.
+ */
+export function isPendingLoginReturnReason(
+  agent: string | null | undefined,
+  reason: string | null | undefined,
+): boolean {
+  if (!reason) return false;
+  if (loginRefusalAgent(agent, reason)) return true;
+  const normalized = reason.trim().toLowerCase().replaceAll("_", "-");
+  if (
+    normalized === "session-open-elsewhere" &&
+    agent &&
+    isAgentAccountProvider(agent) &&
+    AGENT_ACCOUNT_PROFILES[agent].terminalExcludesHost
+  ) {
+    return true;
+  }
+  return false;
+}

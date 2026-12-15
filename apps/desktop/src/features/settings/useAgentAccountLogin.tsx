@@ -26,8 +26,8 @@ import { homeKeys } from "@/features/home/home-query";
 import {
   AGENT_ACCOUNT_PROFILES,
   AccountLoginScope,
-  agentAccountKeys,
   invalidateAgentAccountStatuses,
+  readCachedAccountQuery,
   resolveAccountActionState,
   resolveUnavailableHintKey,
   useAgentAccountStatuses,
@@ -140,14 +140,13 @@ export function useAgentAccountLogin({
       })
     )
       return false;
-    const status = client.getQueryData<AgentAccountStatusSnapshot>(
-      agentAccountKeys.provider(agent),
-    );
+    const { status, failed } = readCachedAccountQuery(client, agent);
     const action = resolveAccountActionState({
       disabledByPolicy: !!disabled?.has(agent),
       runningCount: runningCountFor(agent),
       status,
       loading: false,
+      failed,
     });
     const installations = client.getQueryData<AgentInstallation[]>(homeKeys.installations());
     const installed = installations?.find((item) => item.agent === agent)?.installed;
@@ -169,9 +168,7 @@ export function useAgentAccountLogin({
 
   function requestLogin(agent: LocalAgentAccountProvider, options?: { trigger?: HTMLElement }) {
     if (!canLaunch(agent)) return;
-    const status = client.getQueryData<AgentAccountStatusSnapshot>(
-      agentAccountKeys.provider(agent),
-    );
+    const { status } = readCachedAccountQuery(client, agent);
     setPending({ agent, currentState: status?.state, trigger: options?.trigger });
   }
 
@@ -249,13 +246,16 @@ export function InlineAccountLoginButton({
     [refreshProvider, agent],
   );
   const entry = byAgent[agent];
+  const failed = Boolean(entry?.isError);
+  const currentStatus = failed ? undefined : entry?.data;
   const installations = client.getQueryData<AgentInstallation[]>(homeKeys.installations());
   const installed = installations?.find((item) => item.agent === agent)?.installed;
   const action = resolveAccountActionState({
     runningCount,
     disabledByPolicy,
-    status: entry?.data,
+    status: currentStatus,
     loading: !!entry?.isPending,
+    failed,
   });
   const profile = AGENT_ACCOUNT_PROFILES[agent];
   const label =
@@ -266,7 +266,7 @@ export function InlineAccountLoginButton({
   const reason = blocked
     ? blockingDescription(action.reason, action.count, tr)
     : action.kind === "unavailable"
-      ? tr(resolveUnavailableHintKey(agent, entry?.data, installed))
+      ? tr(resolveUnavailableHintKey(agent, currentStatus, installed))
       : action.kind === "disabled-policy"
         ? tr("settings.accounts.hint.disabled")
         : undefined;

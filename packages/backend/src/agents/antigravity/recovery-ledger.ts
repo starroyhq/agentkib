@@ -90,7 +90,7 @@ function readFault(database: DatabaseSync, parsed: AntigravityRecoveryFault, key
 
 function saveRecord(database: DatabaseSync, key: string, record: RecoveryRecord) {
   database
-    .prepare(`UPDATE ${recoveryTable} SET record=? WHERE fault_key=?`)
+    .prepare("UPDATE antigravity_recovery_v1 SET record=? WHERE fault_key=?")
     .run(JSON.stringify(record), key);
 }
 
@@ -280,7 +280,7 @@ export class AntigravityRecoveryLedger {
       if (existing) saveRecord(database, key, entry);
       else
         database
-          .prepare(`INSERT INTO ${recoveryTable} (${recoveryColumns}) VALUES (?,?,?,?,?)`)
+          .prepare(`INSERT INTO antigravity_recovery_v1 (${recoveryColumns}) VALUES (?,?,?,?,?)`)
           .run(
             key,
             parsed.bindingHostId,
@@ -379,7 +379,8 @@ export class AntigravityRecoveryLedger {
         if (record.attempts.some((item) => pending(item) || item.attemptedAt > now - windowMs))
           return false;
         return (
-          database.prepare(`DELETE FROM ${recoveryTable} WHERE fault_key=?`).run(key).changes === 1
+          database.prepare("DELETE FROM antigravity_recovery_v1 WHERE fault_key=?").run(key)
+            .changes === 1
         );
       }) ?? false
     );
@@ -457,7 +458,9 @@ export function recordAntigravityUpgradeHandoff(
       const prior = handoffResult(database, key, identity);
       if (prior) return prior === conclusion;
       database
-        .prepare(`INSERT INTO ${handoffTable} (work_key,identity,conclusion) VALUES (?,?,?)`)
+        .prepare(
+          "INSERT INTO antigravity_upgrade_handoffs_v1 (work_key,identity,conclusion) VALUES (?,?,?)",
+        )
         .run(key, identity, conclusion);
       return true;
     }) ?? false
@@ -491,7 +494,8 @@ export function removeAntigravityUpgradeHandoff(
     writeLedger(dataDir, false, (database) => {
       if (!handoffResult(database, key, identity)) return false;
       return (
-        database.prepare(`DELETE FROM ${handoffTable} WHERE work_key=?`).run(key).changes === 1
+        database.prepare("DELETE FROM antigravity_upgrade_handoffs_v1 WHERE work_key=?").run(key)
+          .changes === 1
       );
     }) ?? false
   );

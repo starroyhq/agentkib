@@ -41,6 +41,7 @@ import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/cla
 import { ClaudeManagedRunnerProcess } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
 import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-process-tree";
 import { ClaudeAutomaticReconciliation } from "../../../packages/backend/src/agents/claude/claude-automatic-reconciliation";
+import { ClaudeReconciliationState } from "../../../packages/backend/src/agents/claude/claude-reconciliation-state";
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { readClaudeHandoverSettings } from "../../../packages/backend/src/agents/claude/claude-terminal-handover-settings";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
@@ -4824,7 +4825,7 @@ describe.skipIf(process.platform !== "darwin")(
       expect(cli.frames().filter((entry) => entry.type === "user")).toEqual([]);
     });
 
-    it("keeps cleanup failures unconfirmed on paired live reads and the active stream", async () => {
+    it("keeps sends disabled before, during, and after an unconfirmed cleanup check", async () => {
       const cli = installScriptedCli("ak-claude-cleanup-projection-");
       cli.setPlan({ noResult: true });
       await connect({ pluginVersion: "0.5.17", handover: true });
@@ -4853,12 +4854,12 @@ describe.skipIf(process.platform !== "darwin")(
       expect(stream.status).toBe(200);
       const chunks = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
       let buffered = "";
-      async function stateFrame(status: string) {
+      async function stateFrame(matches: (payload: Record<string, unknown>) => boolean) {
         for (;;) {
           const boundary = buffered.indexOf("\n\n");
           if (boundary === -1) {
             const chunk = await chunks.read();
-            if (chunk.done) throw new Error(`Stream ended before ${status}`);
+            if (chunk.done) throw new Error("Stream ended before the expected cleanup state");
             buffered += chunk.value;
             continue;
           }
@@ -4867,9 +4868,13 @@ describe.skipIf(process.platform !== "darwin")(
           const data = frame.split("\n").find((line) => line.startsWith("data: "));
           if (!data) continue;
           const event = JSON.parse(data.slice(6)) as SessionStreamEvent;
-          if (event.type === "state" && event.payload.status === status) return event.payload;
+          if (event.type === "state" && matches(event.payload)) return event.payload;
         }
       }
+      const phaseFrame = (phase: "unconfirmed" | "reconciling") =>
+        stateFrame(
+          (payload) => (payload.reconciliation as { phase?: unknown } | null)?.phase === phase,
+        );
 
       let runner: ClaudeManagedRunnerProcess | undefined;
       const send = ClaudeManagedRunnerProcess.prototype.send;
@@ -4880,12 +4885,39 @@ describe.skipIf(process.platform !== "darwin")(
         runner = this;
         return send.apply(this, args);
       });
+
+      const checking = Promise.withResolvers<void>();
+      const releaseCheck = Promise.withResolvers<void>();
+      const checked = Promise.withResolvers<void>();
+      const automatic = ClaudeReconciliationState.prototype.automatic;
+      vi.spyOn(ClaudeReconciliationState.prototype, "automatic").mockImplementation(
+        async function (this: ClaudeReconciliationState, id, read, recover, publish) {
+          if (id !== sessionId) return automatic.call(this, id, read, recover, publish);
+          try {
+            return await automatic.call(
+              this,
+              id,
+              read,
+              async () => {
+                // The host has published reconciling by the time it starts the ownership check.
+                checking.resolve();
+                await releaseCheck.promise;
+                return recover();
+              },
+              publish,
+            );
+          } finally {
+            checked.resolve();
+          }
+        },
+      );
+      let refresh: ReturnType<typeof live> | undefined;
       try {
         expect(await control("send", { text: "Keep the synthetic writer running" })).toMatchObject({
           accepted: true,
         });
         const running = { status: "running", stopEnabled: true, reconciliation: null };
-        expect(await stateFrame("running")).toMatchObject(running);
+        expect(await stateFrame(({ status }) => status === "running")).toMatchObject(running);
         expect(await live()).toMatchObject(running);
         expect(runner?.hasWorker).toBe(true);
 
@@ -4899,10 +4931,34 @@ describe.skipIf(process.platform !== "darwin")(
           sendEnabled: false,
           reconciliation: { phase: "unconfirmed" },
         };
-        const frame = await stateFrame("outcome-unknown");
-        expect.soft(frame).toMatchObject(unconfirmed);
+        expect(await stateFrame(({ status }) => status === "outcome-unknown")).toMatchObject(
+          unconfirmed,
+        );
+
+        refresh = live();
+        await Promise.race([
+          checking.promise,
+          refresh.then(() => {
+            throw new Error("Paired live read finished before the cleanup check started");
+          }),
+        ]);
+        expect(await live()).toMatchObject({
+          ...unconfirmed,
+          reconciliation: { phase: "reconciling" },
+        });
+        await phaseFrame("reconciling");
+        expect(runner?.hasWorker).toBe(true);
+
+        releaseCheck.resolve();
+        await checked.promise;
+        await refresh;
         expect(await live()).toMatchObject(unconfirmed);
+        await phaseFrame("unconfirmed");
+        expect(runner?.hasWorker).toBe(true);
+        expect(cli.frames().filter((entry) => entry.type === "user")).toHaveLength(1);
       } finally {
+        releaseCheck.resolve();
+        await refresh?.catch(() => undefined);
         abort.abort();
         await runner?.shutdown();
       }

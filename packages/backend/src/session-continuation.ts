@@ -29,7 +29,7 @@ import { userHome } from "./mcp-config-read";
 import {
   fullSessionHistory,
   planSessionWindow,
-  renderHandoff,
+  renderHandoffPreview,
   sessionImportStats,
 } from "./session-handoff";
 import type { DocumentOptions, SessionDocument } from "./session-model";
@@ -594,33 +594,24 @@ export async function prepareSessionHandoff(
     : importNotice;
   const extension = request.format === "markdown" ? "md" : "json";
   const filename = `${filenameStamp}-${source.agent}-to-${request.target_agent}.${extension}`;
-  const workerCalls = handoffWorkerCalls(document);
+  const renderArgs = [
+    window.active_document,
+    request.target_agent,
+    request.format,
+    isoGenerated.replace(/Z$/, "+00:00"),
+    notice,
+    handoffWorkerCalls(document),
+  ] satisfies Parameters<typeof renderHandoffPreview>;
+  const preview = await readHandoff("render", renderArgs, () =>
+    renderHandoffPreview(...renderArgs),
+  );
   return {
     status: "ready",
     draft: {
       filename,
       format: request.format,
-      content: await readHandoff(
-        "render",
-        [
-          window.active_document,
-          request.target_agent,
-          request.format,
-          isoGenerated.replace(/Z$/, "+00:00"),
-          notice,
-          workerCalls,
-        ],
-        () =>
-          renderHandoff(
-            window.active_document,
-            request.target_agent,
-            request.format,
-            isoGenerated.replace(/Z$/, "+00:00"),
-            notice,
-            workerCalls,
-          ),
-      ),
-      redaction_count: document.redaction_count,
+      content: preview.content,
+      redaction_count: document.redaction_count + preview.projectedOutputs,
       source_fingerprint: sourceFingerprint,
       mode,
       native_capability: nativeCapability,

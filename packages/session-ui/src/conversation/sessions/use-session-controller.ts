@@ -492,10 +492,6 @@ export function useSessionController<Words extends ControllerWords>(
   const { pendingSend, setPendingSend } = sendPreviews;
   const { sendDraftVersion, registerSendDraft } = useSendDraftRegistration();
   const { connectionNotice, setConnectionNotice, setNotice, setOnline } = useSessionControlNotices(
-    client,
-    selection,
-    catalogSessions,
-    accessRef,
     retryAction,
     retention?.publishLive,
   );

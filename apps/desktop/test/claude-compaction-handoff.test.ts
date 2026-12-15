@@ -40,6 +40,7 @@ type Draft = {
   format: "markdown" | "json";
   content: string;
   source_fingerprint: string;
+  redaction_count: number;
   include_pre_compaction_history: boolean;
   losses: Loss[];
   native_capability: { supported: boolean; reason?: string };
@@ -196,7 +197,9 @@ function dispatchTranscript(
     questionText,
     rich = false,
     task = "Take the sample task",
-  }: { questionText: string; rich?: boolean; task?: string },
+    operation = "worker_send",
+    toolName = `mcp__agentkib_workers__${operation}`,
+  }: { questionText: string; rich?: boolean; task?: string; operation?: string; toolName?: string },
 ) {
   const question = user("question", null, questionText);
   const dispatch = assistant("dispatch", question.uuid, "");
@@ -211,7 +214,7 @@ function dispatchTranscript(
           {
             type: "tool_use",
             id: "worker-call",
-            name: "mcp__agentkib_workers__worker_send",
+            name: toolName,
             input: { worker: "synthetic", text: task },
           },
         ],
@@ -271,6 +274,122 @@ describe("Project Agent dispatch handoff", () => {
     }
     expect(readFileSync(f.transcript, "utf8")).toBe(transcript);
   });
+
+  it.each(["worker_list", "worker_read"])(
+    "projects only structured %s status reasons in public handoff copy and file export",
+    async (operation) => {
+      const f = fixture();
+      const worker = {
+        worker: "Sample",
+        agent: "antigravity",
+        status: "unavailable",
+        reason: "control-outcome-unconfirmed",
+        offline: { durationMs: 0, reason: "session-unavailable" },
+        title: "Authored: control-outcome-unconfirmed",
+      };
+      const output =
+        operation === "worker_list"
+          ? { paused: false, workers: [{ ...worker, session: "sample-worker" }] }
+          : {
+              ...worker,
+              waitingForUser: [],
+              replies: [{ turn: null, text: "Authored: session-unavailable" }],
+            };
+      const transcript = dispatchTranscript(JSON.stringify(output), {
+        questionText: "An ordinary input",
+        rich: true,
+        operation,
+      });
+      writeFileSync(f.transcript, transcript);
+
+      for (const format of ["markdown", "json"] as const) {
+        const draft = await f.prepare({ format });
+        const clipboard = sanitizeHandoffExport(draft.content, format);
+        const plan = await f.plan(draft, { format });
+        expect(
+          plan.change_set.changes.find(({ target }) => target.endsWith(draft.filename))?.after,
+        ).toBe(clipboard);
+        for (const visible of [draft.content, clipboard]) {
+          expect(visible).toContain(worker.title);
+          expect(visible).toContain("Internal dispatch details omitted.");
+          expect(visible.split("control-outcome-unconfirmed")).toHaveLength(2);
+          expect(visible.split("session-unavailable")).toHaveLength(
+            operation === "worker_read" ? 2 : 1,
+          );
+          expect(visible).not.toMatch(/Not sent|Action did not complete/);
+        }
+      }
+      expect(readFileSync(f.transcript, "utf8")).toBe(transcript);
+    },
+  );
+
+  it.each([false, true])(
+    "preserves ordinary archive chunks and discloses only actual receipt projection (%s)",
+    async (containsReceipt) => {
+      const f = fixture();
+      const note = 'Fixture note about "reason":"control-outcome-unconfirmed" and accepted false.';
+      const envelope = (id: string, part: number, parts: number, content: string) => ({
+        chunk_id: `chunk-${id}`,
+        block_id: `block-${id}`,
+        turn_id: "fixture-turn",
+        role: "tool",
+        timestamp: null,
+        block_type: "tool-result",
+        part,
+        parts,
+        content,
+      });
+      const hits = [envelope("000001", 2, 2, note)];
+      if (containsReceipt) {
+        hits.push(
+          envelope(
+            "000002",
+            1,
+            1,
+            JSON.stringify({
+              call_id: "fixture-dispatch",
+              is_error: true,
+              output: JSON.stringify({
+                accepted: false,
+                controlOutcome: "not-dispatched",
+                operation: "send",
+                requestId: "20000000-0000-4000-8000-000000000000",
+                reason: "control-outcome-unconfirmed",
+              }),
+            }),
+          ),
+        );
+      }
+      writeFileSync(
+        f.transcript,
+        dispatchTranscript(
+          JSON.stringify({
+            archive_id: "10000000-0000-4000-8000-000000000000",
+            chunk_count: hits.length,
+            hits,
+          }),
+          {
+            questionText: "An ordinary input",
+            rich: true,
+            toolName: "mcp__agentkib__session_search",
+          },
+        ),
+      );
+      for (const format of ["markdown", "json"] as const) {
+        const draft = await f.prepare({ format });
+        const copy = sanitizeHandoffExport(draft.content, format);
+        const plan = await f.plan(draft, { format });
+        const file = plan.change_set.changes.find(({ target }) => target.endsWith(draft.filename));
+        expect(file?.after).toBe(copy);
+        expect(draft.losses).toEqual([]);
+        expect(draft.redaction_count).toBe(containsReceipt ? 1 : 0);
+        expect(copy).toContain("Fixture note about");
+        expect(copy.split("control-outcome-unconfirmed")).toHaveLength(2);
+        expect(copy.includes("Internal dispatch details omitted.")).toBe(containsReceipt);
+        expect(copy).not.toContain("20000000-0000-4000-8000-000000000000");
+      }
+    },
+  );
 
   it("projects a refusal when the matching call is too large for the active window", async () => {
     const f = fixture();

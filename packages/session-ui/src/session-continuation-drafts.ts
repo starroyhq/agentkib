@@ -10,11 +10,21 @@ import {
   type NewSessionDraftStore,
 } from "./new-session-composer-draft";
 
-const continuations = new WeakMap<
-  WebClient,
-  { authority: string; stores: Map<string, NewSessionDraftStore> }
->();
+type Continuation = {
+  store: NewSessionDraftStore;
+  mirrored: ReturnType<NewSessionDraftStore["read"]>;
+  carried?: SessionDegradationDraft;
+};
 
+type SessionDrafts = {
+  rejected?: SessionDegradationDraft;
+  continuations: Map<string, Continuation>;
+};
+
+const draftsByClient = new WeakMap<
+  WebClient,
+  { authority: string; sessions: Map<string, SessionDrafts> }
+>();
 const tokens = new WeakMap<NewSessionDraftStore, string>();
 
 export function sessionContinuationToken(store: NewSessionDraftStore) {
@@ -27,9 +37,8 @@ export function sessionContinuationToken(store: NewSessionDraftStore) {
 }
 
 export function syncSessionContinuationAuthority(client: WebClient, access: Access | undefined) {
-  if (continuations.get(client)?.authority !== sessionDegradationAuthority(access)) {
+  if (draftsByClient.get(client)?.authority !== sessionDegradationAuthority(access))
     clearRejectedSessionDrafts(client);
-  }
 }
 
 function discard(store: NewSessionDraftStore) {
@@ -44,9 +53,24 @@ function discard(store: NewSessionDraftStore) {
 }
 
 export function clearRejectedSessionDrafts(client: WebClient) {
-  const stores = continuations.get(client)?.stores;
-  continuations.delete(client);
-  if (stores) for (const store of stores.values()) discard(store);
+  const entry = draftsByClient.get(client);
+  draftsByClient.delete(client);
+  if (!entry) return;
+  for (const { continuations } of entry.sessions.values())
+    for (const { store } of continuations.values()) discard(store);
+}
+
+function readDrafts(
+  client: WebClient,
+  current: ConversationSessionSummary | undefined,
+  access: Access | undefined,
+) {
+  const scope = sessionDegradationScope(current, access);
+  return scope ? draftsByClient.get(client)?.sessions.get(scope) : undefined;
+}
+
+function latestContinuation(drafts: SessionDrafts | undefined) {
+  return drafts && [...drafts.continuations.values()].at(-1);
 }
 
 export function readSessionContinuation(
@@ -55,9 +79,26 @@ export function readSessionContinuation(
   access: Access | undefined,
   token?: string,
 ) {
-  const scope = sessionDegradationScope(current, access);
-  const store = scope ? continuations.get(client)?.stores.get(scope) : undefined;
-  return store && (token === undefined || tokens.get(store) === token) ? store : undefined;
+  const drafts = readDrafts(client, current, access);
+  return (token === undefined ? latestContinuation(drafts) : drafts?.continuations.get(token))
+    ?.store;
+}
+
+function ensureDrafts(client: WebClient, scope: string, access: Access | undefined) {
+  const authority = sessionDegradationAuthority(access);
+  if (!authority) return;
+  syncSessionContinuationAuthority(client, access);
+  let entry = draftsByClient.get(client);
+  if (!entry) {
+    entry = { authority, sessions: new Map() };
+    draftsByClient.set(client, entry);
+  }
+  let drafts = entry.sessions.get(scope);
+  if (!drafts) {
+    drafts = { continuations: new Map() };
+    entry.sessions.set(scope, drafts);
+  }
+  return drafts;
 }
 
 export function openSessionContinuation(
@@ -66,27 +107,24 @@ export function openSessionContinuation(
   access: Access | undefined,
   initial: SessionDegradationDraft,
 ) {
-  const authority = sessionDegradationAuthority(access);
   const scope = sessionDegradationScope(current, access);
   const agent = sessionDegradationEntry(current?.agent)?.agent;
-  if (!current || !authority || !scope || !agent) return;
-  syncSessionContinuationAuthority(client, access);
-  let entry = continuations.get(client);
-  if (!entry) {
-    entry = { authority, stores: new Map() };
-    continuations.set(client, entry);
-  }
-  let store = entry.stores.get(scope);
-  if (!store) {
-    store = createNewSessionDraftStore(undefined, { releaseTargetOnSuccess: true });
-    store.update(() => ({
-      target: { workspaceId: current.workspace_id, agent },
-      text: initial.text,
-      files: [...initial.files],
-      historyReferences: [...initial.references],
-    }));
-    entry.stores.set(scope, store);
-  }
+  if (!current || !scope || !agent) return;
+  const drafts = ensureDrafts(client, scope, access);
+  if (!drafts) return;
+  const previous = latestContinuation(drafts);
+  if (previous && (!drafts.rejected || previous.carried === drafts.rejected)) return previous.store;
+  // The source can open its newly rejected draft while the edited continuation stays on Back/Forward.
+  const store = createNewSessionDraftStore(undefined, { releaseTargetOnSuccess: true });
+  store.update(() => ({
+    target: { workspaceId: current.workspace_id, agent },
+    ...storeFields(drafts.rejected ?? initial),
+  }));
+  drafts.continuations.set(sessionContinuationToken(store), {
+    store,
+    mirrored: store.read(),
+    carried: drafts.rejected,
+  });
   return store;
 }
 
@@ -96,24 +134,37 @@ export function captureRejectedSessionDraft(
   access: Access | undefined,
   draft: SessionDegradationDraft,
 ) {
-  openSessionContinuation(client, current, access, draft);
-  updateRejectedSessionDraft(client, current, access, draft);
+  const scope = sessionDegradationScope(current, access);
+  if (!scope) return;
+  const drafts = ensureDrafts(client, scope, access);
+  if (!drafts) return;
+  mirrorRejectedDraft(drafts, draft);
+  if (!drafts.continuations.size) openSessionContinuation(client, current, access, draft);
 }
 
 export function readRejectedSessionDraft(
   client: WebClient,
   current: ConversationSessionSummary | undefined,
   access: Access | undefined,
-): SessionDegradationDraft | undefined {
-  const snapshot = readSessionContinuation(client, current, access)?.read().draft;
-  if (snapshot) {
-    const { text, files, historyReferences = [] } = snapshot;
-    return { text, files, references: historyReferences };
-  }
+) {
+  return readDrafts(client, current, access)?.rejected;
 }
 
-function sameItems<T>(a: readonly T[] | undefined, b: readonly T[]) {
-  return (a?.length ?? 0) === b.length && b.every((item, i) => item === a?.[i]);
+function storeFields(draft: SessionDegradationDraft) {
+  return { text: draft.text, files: [...draft.files], historyReferences: [...draft.references] };
+}
+
+function mirrorRejectedDraft(drafts: SessionDrafts, rejected: SessionDegradationDraft) {
+  drafts.rejected = rejected;
+  const continuation = latestContinuation(drafts);
+  if (!continuation || continuation.mirrored !== continuation.store.read()) return;
+  continuation.store.update(() => storeFields(rejected));
+  continuation.mirrored = continuation.store.read();
+  continuation.carried = rejected;
+}
+
+function sameItems<T>(a: readonly T[], b: readonly T[]) {
+  return a.length === b.length && b.every((item, i) => item === a[i]);
 }
 
 export function updateRejectedSessionDraft(
@@ -122,36 +173,45 @@ export function updateRejectedSessionDraft(
   access: Access | undefined,
   draft: Partial<SessionDegradationDraft>,
 ) {
-  readSessionContinuation(client, current, access)?.update((previous) => ({
-    ...(draft.text !== undefined ? { text: draft.text } : {}),
-    ...(draft.files && !sameItems(previous.files, draft.files) ? { files: [...draft.files] } : {}),
-    ...(draft.references && !sameItems(previous.historyReferences, draft.references)
-      ? { historyReferences: [...draft.references] }
-      : {}),
-  }));
+  const drafts = readDrafts(client, current, access);
+  const previous = drafts?.rejected;
+  if (!drafts || !previous) return;
+  if (
+    (draft.text === undefined || draft.text === previous.text) &&
+    (!draft.files || sameItems(previous.files, draft.files)) &&
+    (!draft.references || sameItems(previous.references, draft.references))
+  )
+    return;
+  mirrorRejectedDraft(drafts, { ...previous, ...draft });
 }
 
 export function clearRejectedSessionDraft(
   client: WebClient,
   current: ConversationSessionSummary | undefined,
   access: Access | undefined,
+  submitted: SessionDegradationDraft,
 ) {
-  const scope = sessionDegradationScope(current, access);
-  const stores = continuations.get(client)?.stores;
-  const store = scope ? stores?.get(scope) : undefined;
-  if (scope && store) {
-    stores?.delete(scope);
-    discard(store);
+  const drafts = readDrafts(client, current, access);
+  if (!drafts || drafts.rejected !== submitted) return;
+  drafts.rejected = undefined;
+  for (const [token, continuation] of drafts.continuations) {
+    if (continuation.carried === submitted && continuation.store.read() === continuation.mirrored) {
+      drafts.continuations.delete(token);
+      discard(continuation.store);
+    }
   }
 }
 
 export function consumeSessionContinuation(client: WebClient, store: NewSessionDraftStore) {
-  if (store.read().draft.target) return false;
-  const stores = continuations.get(client)?.stores;
-  if (stores) {
-    for (const [scope, registered] of stores) {
-      if (registered === store) return stores.delete(scope);
-    }
+  const token = tokens.get(store);
+  const sessions = draftsByClient.get(client)?.sessions;
+  if (!token || !sessions || store.read().draft.target) return false;
+  for (const drafts of sessions.values()) {
+    const consumed = drafts.continuations.get(token);
+    if (!consumed) continue;
+    drafts.continuations.delete(token);
+    if (drafts.rejected === consumed.carried) drafts.rejected = undefined;
+    return true;
   }
   return false;
 }

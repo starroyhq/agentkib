@@ -117,7 +117,7 @@ const copies = {
     notSent: "未发送",
     paused: "已暂停继续",
     restart: "需由用户重启",
-    toolOutput: "工具输出",
+    projectionNotice: "已省略内部调度回执。",
   },
   "zh-Hant": {
     unknown: "結果未確認",
@@ -126,7 +126,7 @@ const copies = {
     notSent: "未傳送",
     paused: "已暫停繼續",
     restart: "需由使用者重新啟動",
-    toolOutput: "工具輸出",
+    projectionNotice: "已省略內部調度回執。",
   },
   "en-US": {
     unknown: "Outcome unconfirmed",
@@ -135,7 +135,7 @@ const copies = {
     notSent: "Not sent",
     paused: "Continuation paused",
     restart: "User restart required",
-    toolOutput: "Tool output",
+    projectionNotice: "Internal dispatch details omitted.",
   },
   "ja-JP": {
     unknown: "結果未確認",
@@ -144,7 +144,7 @@ const copies = {
     notSent: "未送信",
     paused: "続行を一時停止中",
     restart: "ユーザーによる再起動が必要",
-    toolOutput: "ツール出力",
+    projectionNotice: "内部の割り当て結果の詳細は省略されました。",
   },
 };
 
@@ -152,6 +152,10 @@ function receiptCopy(locale: string) {
   if (locale === "zh-Hant") return copies[locale];
   if (locale.startsWith("zh")) return copies["zh-CN"];
   return copies[locale.startsWith("ja") ? "ja-JP" : "en-US"];
+}
+
+export function workerReceiptProjectionNotice(locale = "en-US"): string {
+  return receiptCopy(locale).projectionNotice;
 }
 
 export function workerDispatchReceiptText(
@@ -178,6 +182,94 @@ export function workerDispatchReceiptText(
   return detail ? `${label} · ${detail}` : label;
 }
 
+/** Projects only the host-owned status fields of a verified worker query. Worker titles,
+ * replies, reports and notices are authored content even when they contain the same words.
+ */
+export function projectWorkerStatusResult(
+  output: unknown,
+  operation: string,
+  locale = "en-US",
+  describeReason?: (reason: RemoteErrorCode) => string,
+  replayEnvelope = false,
+): string | undefined {
+  if (operation !== "worker_list" && operation !== "worker_read") return;
+  const result = outputObject(output, maxArchiveOutputBytes);
+  const envelope =
+    replayEnvelope &&
+    result &&
+    Object.keys(result).length === 2 &&
+    Object.hasOwn(result, "rawOutput") &&
+    typeof result.contentText === "string";
+  const copy = receiptCopy(locale);
+
+  function project(value: Record<string, unknown> | undefined) {
+    if (!value) return;
+    let changed = false;
+    const reasonText = (original: unknown) => {
+      const reason = parseRemoteErrorCode(original);
+      if (!reason) return original;
+      changed = true;
+      return (
+        describeReason?.(reason) ??
+        (reason === codes.controlOutcomeUnconfirmed ? copy.unknown : copy.unverified)
+      );
+    };
+    const reasonFields = (fields: Record<string, unknown>) =>
+      Object.hasOwn(fields, "reason") ? { ...fields, reason: reasonText(fields.reason) } : fields;
+    const workerFields = (worker: Record<string, unknown>) => {
+      const { offline, settings } = worker;
+      const offlineFields = record(offline);
+      const settingsFields = record(settings);
+      return {
+        ...reasonFields(worker),
+        ...(offlineFields &&
+          typeof offlineFields.durationMs === "number" && {
+            offline: reasonFields(offlineFields),
+          }),
+        ...(settingsFields &&
+          typeof settingsFields.editable === "boolean" && {
+            settings: reasonFields(settingsFields),
+          }),
+      };
+    };
+    const workerStatus = (item: Record<string, unknown>) =>
+      typeof item.worker === "string" &&
+      typeof item.agent === "string" &&
+      typeof item.status === "string";
+
+    if (operation === "worker_read") {
+      if (
+        !workerStatus(value) ||
+        !Array.isArray(value.replies) ||
+        !Array.isArray(value.waitingForUser)
+      )
+        return;
+      const view = {
+        ...workerFields(value),
+        ...(Object.hasOwn(value, "repliesReason") && {
+          repliesReason: reasonText(value.repliesReason),
+        }),
+      };
+      return changed ? JSON.stringify(view) : undefined;
+    }
+
+    if (typeof value.paused !== "boolean" || !Array.isArray(value.workers)) return;
+    const workers = value.workers.map((item: unknown) => {
+      const worker = record(item);
+      return worker && workerStatus(worker) && typeof worker.session === "string"
+        ? workerFields(worker)
+        : item;
+    });
+    const view = { ...reasonFields(value), workers };
+    return changed ? JSON.stringify(view) : undefined;
+  }
+
+  return envelope
+    ? (project(outputObject(result.rawOutput, maxArchiveOutputBytes)) ??
+        project(outputObject(result.contentText, maxArchiveOutputBytes)))
+    : project(result);
+}
+
 export function continuationArchiveTool(
   name?: string | null,
   mcp?: { server: string; tool: string },
@@ -187,8 +279,150 @@ export function continuationArchiveTool(
   return /^mcp__agentkib__(?:session_search|session_read_chunk)$/.test(name ?? "");
 }
 
-/** A machine archive response preserves its original chunks. This projection is for human
- * transcript, search and export consumers of a recognized archive tool result.
+const archiveId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const chunkId = /^chunk-[0-9]{6}$/;
+const blockId = /^block-[0-9]{6}$/;
+
+type ArchiveChunk = Record<string, unknown> & {
+  block_id: string;
+  block_type: "tool-call" | "tool-result";
+  part: number;
+  parts: number;
+  content: string;
+};
+
+function archiveToolChunk(value: unknown): ArchiveChunk | undefined {
+  const chunk = record(value);
+  if (
+    !chunk ||
+    (chunk.block_type !== "tool-call" && chunk.block_type !== "tool-result") ||
+    typeof chunk.chunk_id !== "string" ||
+    !chunkId.test(chunk.chunk_id) ||
+    typeof chunk.block_id !== "string" ||
+    !blockId.test(chunk.block_id) ||
+    typeof chunk.turn_id !== "string" ||
+    (chunk.role !== "user" && chunk.role !== "assistant" && chunk.role !== "tool") ||
+    typeof chunk.content !== "string" ||
+    typeof chunk.part !== "number" ||
+    typeof chunk.parts !== "number" ||
+    !Number.isSafeInteger(chunk.part) ||
+    !Number.isSafeInteger(chunk.parts) ||
+    chunk.part < 1 ||
+    chunk.part > chunk.parts
+  )
+    return;
+  return chunk as ArchiveChunk;
+}
+
+const dispatchTransportFields = new Set([
+  "accepted",
+  "requestId",
+  "controlOutcome",
+  "outcome",
+  "reason",
+  "operation",
+]);
+
+/** A standalone chunk carries no paired call. Its complete dispatch transport shape
+ * supplies the evidence when the call is absent.
+ */
+function standaloneDispatchReceipt(output: unknown) {
+  const receipt = outputObject(output);
+  if (
+    !receipt ||
+    Object.keys(receipt).some((key) => !dispatchTransportFields.has(key)) ||
+    receipt.accepted !== false ||
+    (receipt.outcome !== undefined && receipt.outcome !== "unknown") ||
+    typeof receipt.requestId !== "string" ||
+    !archiveId.test(receipt.requestId) ||
+    (receipt.operation !== "send" &&
+      receipt.operation !== "steer" &&
+      receipt.operation !== "queue-add") ||
+    !parseRemoteErrorCode(receipt.reason)
+  )
+    return;
+  return readWorkerDispatchRefusal(receipt);
+}
+
+function archiveReceipts(values: unknown[], locale: string) {
+  const groups = new Map<string, ArchiveChunk[]>();
+  for (const value of values) {
+    const chunk = archiveToolChunk(value);
+    if (!chunk) continue;
+    const group = groups.get(chunk.block_id);
+    if (group) group.push(chunk);
+    else groups.set(chunk.block_id, [chunk]);
+  }
+  const blocks = [...groups.values()].flatMap((group) => {
+    const first = group[0]!;
+    if (group.length !== first.parts) return [];
+    const ordered = group.sort((a, b) => a.part - b.part);
+    if (
+      !ordered.every(
+        (chunk, index) =>
+          chunk.part === index + 1 &&
+          chunk.parts === first.parts &&
+          chunk.block_type === first.block_type &&
+          chunk.turn_id === first.turn_id,
+      )
+    )
+      return [];
+    const payload = outputObject(
+      ordered.map((chunk) => chunk.content).join(""),
+      maxArchiveOutputBytes,
+    );
+    return typeof payload?.call_id === "string" && payload.call_id
+      ? [{ first, chunks: ordered, id: payload.call_id, payload }]
+      : [];
+  });
+  const calls = new Map<string, string | null>();
+  for (const { first, id, payload } of blocks) {
+    if (first.block_type !== "tool-call") continue;
+    calls.set(id, calls.has(id) || typeof payload.name !== "string" ? null : payload.name);
+  }
+
+  const revisions = new Map<ArchiveChunk, ArchiveChunk>();
+  for (const { first, chunks, id, payload } of blocks) {
+    if (
+      first.block_type !== "tool-result" ||
+      typeof payload.is_error !== "boolean" ||
+      !Object.hasOwn(payload, "output")
+    )
+      continue;
+    const operation = workerControlMcpName(calls.get(id));
+    if (calls.has(id) && !operation) continue;
+    const refusal = operation
+      ? readWorkerDispatchRefusal(payload.output)
+      : payload.is_error
+        ? standaloneDispatchReceipt(payload.output)
+        : undefined;
+    const status = operation
+      ? projectWorkerStatusResult(payload.output, operation, locale)
+      : undefined;
+    if (!refusal && !status) continue;
+    let remaining = refusal
+      ? workerDispatchReceiptText(refusal, locale, undefined, operation)
+      : status!;
+    for (const [index, chunk] of chunks.entries()) {
+      const content =
+        index + 1 === chunks.length ? remaining : remaining.slice(0, chunk.content.length);
+      remaining = remaining.slice(content.length);
+      const snippet = Array.from(content).slice(0, 500).join("");
+      revisions.set(chunk, {
+        ...chunk,
+        content,
+        ...(typeof chunk.snippet === "string" && { snippet }),
+      });
+    }
+  }
+  return {
+    replaced: revisions.size > 0,
+    values: values.map((value) => revisions.get(value as ArchiveChunk) ?? value),
+  };
+}
+
+/** A machine archive response preserves its original chunks. Human-facing results project
+ * a receipt only after checking the archive record shape and available call provenance.
  */
 export function projectArchiveWorkerReceipts(
   output: unknown,
@@ -196,26 +430,50 @@ export function projectArchiveWorkerReceipts(
 ): string | undefined {
   const result = outputObject(output, maxArchiveOutputBytes);
   if (!result) return;
-  function projectChunk(value: unknown) {
-    const chunk = record(value);
-    if (chunk?.block_type !== "tool-result" || typeof chunk.content !== "string") return value;
-    const payload = outputObject(chunk.content);
-    const receipt =
-      typeof payload?.call_id === "string" ? readWorkerDispatchRefusal(payload.output) : undefined;
-    if (!receipt && !(typeof chunk.parts === "number" && chunk.parts > 1)) return value;
-    const text = receipt
-      ? workerDispatchReceiptText(receipt, locale)
-      : receiptCopy(locale).toolOutput;
-    return { ...chunk, content: text, ...(typeof chunk.snippet === "string" && { snippet: text }) };
+  if (
+    typeof result.archive_id === "string" &&
+    archiveId.test(result.archive_id) &&
+    typeof result.chunk_count === "number" &&
+    Number.isSafeInteger(result.chunk_count) &&
+    Array.isArray(result.hits) &&
+    result.chunk_count >= result.hits.length
+  ) {
+    const hits = archiveReceipts(result.hits, locale);
+    if (hits.replaced) return JSON.stringify({ ...result, hits: hits.values });
+    return;
   }
-  if (typeof result.archive_id === "string" && Array.isArray(result.hits)) {
-    const originals = result.hits;
-    const hits = originals.map(projectChunk);
-    if (hits.some((hit, index) => hit !== originals[index]))
-      return JSON.stringify({ ...result, hits });
+  const projected = archiveReceipts([result], locale);
+  if (projected.replaced) return JSON.stringify(projected.values[0]);
+}
+
+/** Compatibility for the pretty-printed head or tail emitted by older tool-detail hosts.
+ * Only complete archive records can establish a receipt. Keep unrelated preview bytes.
+ */
+export function projectClippedArchiveWorkerReceipts(
+  output: string,
+  locale = "en-US",
+): string | undefined {
+  if (output.length > maxArchiveOutputBytes || outputObject(output, maxArchiveOutputBytes)) return;
+  const rows = [...output.matchAll(/^    \{\r?\n([^]*?)^    \}(?=,?\r?$)/gm)]
+    .map((match) => ({
+      match,
+      chunk: archiveToolChunk(outputObject(match[0], maxArchiveOutputBytes)),
+    }))
+    .filter((entry) => entry.chunk !== undefined);
+  const projected = archiveReceipts(
+    rows.map((row) => row.chunk),
+    locale,
+  );
+  if (!projected.replaced) return;
+  let end = 0;
+  let text = "";
+  for (const [index, { match, chunk }] of rows.entries()) {
+    const next = projected.values[index];
+    if (next === chunk) continue;
+    text += output.slice(end, match.index) + JSON.stringify(next, null, 2).replace(/^/gm, "    ");
+    end = match.index + match[0].length;
   }
-  const chunk = projectChunk(result);
-  return chunk === result ? undefined : JSON.stringify(chunk);
+  return text + output.slice(end);
 }
 
 const nativeWorkerHistory: Record<
@@ -244,26 +502,23 @@ export function unprojectedWorkerHistoryText(
   const archive = continuationArchiveTool(source.toolName);
   const operation = workerHistoryToolName(source.agent, source.toolName);
   if (!archive && !operation) return;
-  if (archive) {
-    const text = projectArchiveWorkerReceipts(source.content, locale);
-    if (text || outputObject(source.content, maxArchiveOutputBytes)) return text;
-  }
-  const receipt = readWorkerDispatchRefusal(
-    source.content,
-    !!workerControlAgyName(source.toolName),
-  );
+  if (archive)
+    return (
+      projectArchiveWorkerReceipts(source.content, locale) ??
+      projectClippedArchiveWorkerReceipts(source.content, locale)
+    );
+  if (!operation) return;
+  const replay = !!workerControlAgyName(source.toolName);
+  const status = projectWorkerStatusResult(source.content, operation, locale, undefined, replay);
+  if (status) return status;
+  const receipt = readWorkerDispatchRefusal(source.content, replay);
   if (receipt) return workerDispatchReceiptText(receipt, locale, undefined, operation);
-  // Search snippets may begin and end inside the otherwise valid receipt JSON.
-  const fragment = source.content;
-  const reasonFields = fragment.matchAll(
-    /"(?:reason|reasonDetail|rpcReason)"\s*:\s*"([a-z0-9_-]+)"/g,
+  if (outputObject(source.content, maxArchiveOutputBytes)) return;
+  // Excerpts can begin inside a JSON record. Require the full structured field so a reply,
+  // title, notice or code sample does not look like a reason solely because of its text.
+  const fragments = source.content.matchAll(
+    /(?:^…?\s*|[{,]\s*)"(?:reason|repliesReason)"\s*:\s*"([a-z0-9_-]+)"(?=\s*[,}…]|$)/g,
   );
-  const clippedCodes = [...fragment.matchAll(/\b[a-z]+(?:[-_][a-z0-9]+)+\b/g)];
-  if (
-    /"accepted"\s*:\s*false|"(?:controlOutcome|outcome)"\s*:\s*"(?:not-dispatched|unknown)"/.test(
-      fragment,
-    ) ||
-    [...reasonFields, ...clippedCodes].some((match) => parseRemoteErrorCode(match[1] ?? match[0]))
-  )
-    return workerDispatchReceiptText(undefined, locale);
+  const reason = [...fragments].map((field) => parseRemoteErrorCode(field[1])).find(Boolean);
+  if (reason) return workerDispatchReceiptText(undefined, locale);
 }

@@ -58,6 +58,8 @@ export type SessionInputAttempt = {
   draft: SessionDegradationDraft;
 };
 
+type InputReceipt = { kind: "accepted" } | { kind: "refused"; reason?: NotDispatchedReason };
+
 type SessionEvidence = {
   refusal?: SessionWriteRefusal;
   recoveredInput?: string;
@@ -67,7 +69,14 @@ type SessionEvidence = {
 function createSessionDegradationMemory() {
   let authority: string | undefined;
   const entries = new Map<string, SessionEvidence>();
-  const inputs = new Map<string, SessionInputAttempt>();
+  const refusals = new Map<string, Map<string, SessionWriteRefusal>>();
+  const inputs = new Map<
+    string,
+    {
+      latest: string;
+      requests: Map<string, SessionInputAttempt & { submitted?: SessionDegradationDraft }>;
+    }
+  >();
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const listener of listeners) listener();
@@ -75,6 +84,7 @@ function createSessionDegradationMemory() {
   function clear() {
     authority = undefined;
     inputs.clear();
+    refusals.clear();
     if (entries.size) {
       entries.clear();
       notify();
@@ -111,17 +121,35 @@ function createSessionDegradationMemory() {
     read(scope: string | undefined) {
       return scope ? entries.get(scope) : undefined;
     },
-    update(
+    publishWriteEvidence(
       current: ConversationSessionSummary,
       access: Access | undefined,
-      changes: Partial<SessionEvidence>,
+      presentation: SessionWritePresentation,
+      clears: (refusal: SessionWriteRefusal) => boolean,
     ) {
       const scope = activeScope(current, access);
-      if (scope) updateScope(scope, changes);
+      if (!scope) return;
+      const unsettled = refusals.get(scope);
+      const prior = entries.get(scope)?.refusal;
+      if (unsettled) {
+        for (const [id, refusal] of unsettled) if (clears(refusal)) unsettled.delete(id);
+        if (!unsettled.size) refusals.delete(scope);
+      }
+      const refusal = unsettled && [...unsettled.values()].at(-1);
+      updateScope(scope, { presentation, refusal });
+      return refusal ? undefined : prior;
     },
-    beginInput(attempt: SessionInputAttempt) {
-      const scope = activeScope(attempt.current, attempt.access);
-      if (scope) inputs.set(scope, attempt);
+    beginInput(client: WebClient, attempt: SessionInputAttempt) {
+      const { current, access, requestId } = attempt;
+      const scope = activeScope(current, access);
+      if (!scope) return;
+      const pending = inputs.get(scope) ?? { latest: requestId, requests: new Map() };
+      pending.latest = requestId;
+      pending.requests.set(requestId, {
+        ...attempt,
+        submitted: readRejectedSessionDraft(client, current, access),
+      });
+      inputs.set(scope, pending);
     },
     editInput(
       current: ConversationSessionSummary | undefined,
@@ -129,7 +157,8 @@ function createSessionDegradationMemory() {
       draft: Partial<SessionDegradationDraft>,
     ) {
       const scope = activeScope(current, access);
-      const attempt = scope && inputs.get(scope);
+      const pending = scope ? inputs.get(scope) : undefined;
+      const attempt = pending?.requests.get(pending.latest);
       if (attempt) attempt.draft = { ...attempt.draft, ...draft };
     },
     settleInput(
@@ -137,31 +166,42 @@ function createSessionDegradationMemory() {
       current: ConversationSessionSummary | undefined,
       access: Access | undefined,
       requestId: string,
-      rejected?: { reason?: NotDispatchedReason },
+      result?: InputReceipt,
     ) {
       const scope = activeScope(current, access);
-      const attempt = scope && inputs.get(scope);
-      if (!scope || !attempt || attempt.requestId !== requestId) return false;
-      inputs.delete(scope);
-      if (!rejected) return false;
-      const held = sessionDegradationEntry(attempt.current.agent)?.holdRefusal(rejected.reason);
-      // The draft and refusal use the original request's scope and the version it tried to write.
-      captureRejectedSessionDraft(client, attempt.current, attempt.access, attempt.draft);
+      const pending = scope ? inputs.get(scope) : undefined;
+      const attempt = pending?.requests.get(requestId);
+      if (!scope || !pending || !attempt) return;
+      pending.requests.delete(requestId);
+      if (!pending.requests.size) inputs.delete(scope);
+      if (result?.kind === "accepted" && pending.latest === requestId && attempt.submitted)
+        clearRejectedSessionDraft(client, attempt.current, attempt.access, attempt.submitted);
+      if (result?.kind !== "refused") return;
+      const latest = pending.latest === requestId;
+      if (latest)
+        captureRejectedSessionDraft(client, attempt.current, attempt.access, attempt.draft);
+      const held = sessionDegradationEntry(attempt.current.agent)?.holdRefusal(result.reason);
+      let refusal: SessionWriteRefusal | undefined;
+      if (held) {
+        refusal = {
+          reason: held,
+          runtime: attempt.observed.runtimeBootId,
+          revision: attempt.observed.revision,
+        };
+        const unsettled = refusals.get(scope) ?? new Map<string, SessionWriteRefusal>();
+        unsettled.set(requestId, refusal);
+        refusals.set(scope, unsettled);
+      }
+      // Even a superseded draft can establish a write refusal.
       updateScope(scope, {
-        ...(held && {
-          refusal: {
-            reason: held,
-            runtime: attempt.observed.runtimeBootId,
-            revision: attempt.observed.revision,
-          },
-        }),
-        recoveredInput: requestId,
+        ...(refusal && { refusal }),
+        ...(latest && { recoveredInput: requestId }),
       });
-      return true;
     },
     reconcileCatalog(records: readonly ConversationSessionSummary[]) {
-      for (const [scope, attempt] of inputs) {
-        const current = records.find((item) => item.id === attempt.current.id);
+      for (const [scope, pending] of inputs) {
+        const attempt = pending.requests.values().next().value;
+        const current = records.find((item) => item.id === attempt?.current.id);
         if (scope !== scopedDegradationSession(authority, current)) inputs.delete(scope);
       }
     },
@@ -206,18 +246,18 @@ export function trackSessionInput<T>(
   if (!attempt || !sessionDegradationEntry(attempt.current.agent)) return dispatch();
   const { current, requestId } = attempt;
   const memory = sessionDegradationMemory(client);
-  const settle = (rejected?: { reason?: NotDispatchedReason }) =>
+  const settle = (result?: InputReceipt) =>
     memory.settleInput(
       client,
       catalog.current.find(({ id }) => id === current.id),
       accessRef.current,
       requestId,
-      rejected,
+      result,
     );
-  memory.beginInput(attempt);
+  memory.beginInput(client, attempt);
   return dispatch().then(
     (result) => {
-      settle();
+      settle({ kind: "accepted" });
       return result;
     },
     (error: unknown) => {
@@ -232,7 +272,7 @@ export function trackSessionInput<T>(
           error.code !== REMOTE_ERROR_CODES.accessChanged;
         settle(
           authorized
-            ? { reason: refusalReason(current.agent, error.reason, error.code) }
+            ? { kind: "refused", reason: refusalReason(current.agent, error.reason, error.code) }
             : undefined,
         );
       }
@@ -265,16 +305,7 @@ export function sessionEntryLive(
   return live;
 }
 
-type NoticeContext = {
-  current: ConversationSessionSummary | undefined;
-  access: Access | undefined;
-};
-
 export function useSessionControlNotices(
-  client: WebClient,
-  selection: RefObject<string>,
-  catalog: RefObject<ConversationSessionSummary[]>,
-  accessRef: RefObject<Access | undefined>,
   retry: { clear(): void },
   publishLive?: (live: Live | undefined) => void,
 ) {
@@ -282,12 +313,9 @@ export function useSessionControlNotices(
   const setNotice = useCallback<SessionNoticeSetter>(
     (...reported) => {
       if (reported[0] !== "notDispatched") retry.clear();
-      const current = catalog.current.find(({ id }) => id === selection.current);
-      setNoticeState(
-        recordSessionControlNotice(client, { current, access: accessRef.current }, ...reported),
-      );
+      setNoticeState(recordSessionControlNotice(...reported));
     },
-    [client, selection, catalog, accessRef, retry],
+    [retry],
   );
   const setOnline = useCallback(
     (next: SetStateAction<boolean>) => {
@@ -303,14 +331,10 @@ export function useSessionControlNotices(
 }
 
 function recordSessionControlNotice(
-  client: WebClient,
-  { current, access }: NoticeContext,
   notice?: ControlNotice,
   reason?: NotDispatchedReason,
   source?: PendingControl["kind"],
 ) {
-  if (notice === "accepted" && source && isSessionInputControl(source))
-    clearRejectedSessionDraft(client, current, access);
   return (previous: SessionControlNotice): SessionControlNotice => ({
     ...previous,
     notice,
@@ -336,24 +360,37 @@ export function useSessionDegradationEvidence(
     current && entry?.writePresentation({ selected: current.id, current, live, capabilities });
   useLayoutEffect(() => {
     if (!scope || !current || !presentation || !entry) return;
-    const refusal = memory.read(scope)?.refusal;
-    const release =
-      refusal &&
-      presentation === "writable" &&
-      live &&
-      capabilities?.features.send?.available &&
-      entry.clearsRefusal(live, refusal);
-    memory.update(current, access, { presentation, refusal: release ? undefined : refusal });
-    if (release && refusal)
+    const released = memory.publishWriteEvidence(
+      current,
+      access,
+      presentation,
+      (refusal) =>
+        presentation === "writable" &&
+        !!live &&
+        !!capabilities?.features.send?.available &&
+        entry.clearsRefusal(live, refusal),
+    );
+    if (released)
       setNotice((previous) =>
         previous.notice === "notDispatched" &&
-        previous.reason === refusal.reason &&
+        previous.reason === released.reason &&
         previous.source &&
         isSessionInputControl(previous.source)
           ? { online: previous.online }
           : previous,
       );
-  }, [access, capabilities, current, entry, live, memory, presentation, scope, setNotice]);
+  }, [
+    access,
+    capabilities,
+    current,
+    entry,
+    evidence?.refusal,
+    live,
+    memory,
+    presentation,
+    scope,
+    setNotice,
+  ]);
   const recoveredInput = evidence?.recoveredInput;
   const restored = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {

@@ -1,11 +1,14 @@
 export {
   continuationArchiveTool,
   projectArchiveWorkerReceipts,
+  projectClippedArchiveWorkerReceipts,
+  projectWorkerStatusResult,
   readWorkerDispatchRefusal,
   unprojectedWorkerHistoryText,
   workerControlAgyName,
   workerControlMcpName,
   workerDispatchReceiptText,
+  workerReceiptProjectionNotice,
 } from "@agentkib/runtime-protocol";
 import type { SessionPermissionOption } from "./session-permission-option";
 import type { SessionCapabilities } from "./session-capabilities";

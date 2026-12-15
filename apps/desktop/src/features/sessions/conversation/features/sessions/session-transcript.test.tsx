@@ -722,23 +722,71 @@ describe("production transcript identity", () => {
     expect(container).not.toHaveTextContent(/worker-restart-user-only|controlOutcome|opaque/);
   });
 
+  it.each(["worker_list", "worker_read"])(
+    "renders %s status reasons as text without changing matching Worker prose",
+    (operation) => {
+      const status = {
+        worker: "Fixture",
+        agent: "antigravity",
+        status: "unsupported",
+        reason: "control-outcome-unconfirmed",
+        offline: { durationMs: 10, reason: "session-unavailable" },
+        settings: { editable: false, reason: "worker-settings-unavailable" },
+        title: "Authored: control-outcome-unconfirmed",
+      };
+      const output =
+        operation === "worker_list"
+          ? { paused: false, workers: [{ ...status, session: "sample-worker", lastReport: null }] }
+          : {
+              ...status,
+              replies: [{ turn: null, text: "Authored: session-unavailable" }],
+              waitingForUser: [],
+            };
+      const result = {
+        ...event("query-worker-state"),
+        tool_name: `mcp__agentkib_workers__${operation}`,
+        content: JSON.stringify(output),
+      };
+      const { container } = render(<SessionTranscript {...props} events={[result]} />);
+      fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+      fireEvent.click(screen.getByRole("button", { name: new RegExp(operation) }));
+
+      expect(container).toHaveTextContent("Authored: control-outcome-unconfirmed");
+      expect(container).not.toHaveTextContent(
+        /"reason"\s*:\s*"(?:control-outcome-unconfirmed|session-unavailable|worker-settings-unavailable)"/,
+      );
+      expect(screen.queryByText(/^(?:Not sent|Action did not complete)/)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Raw parameters" })).toBeVisible();
+      if (operation === "worker_read")
+        expect(container).toHaveTextContent("Authored: session-unavailable");
+    },
+  );
+
   it("keeps archived tool receipts behind raw disclosure without replacing archive message text", () => {
     const reply = {
       ...event("archive-search"),
       tool_name: "mcp__agentkib__session_search",
       content: JSON.stringify({
-        archive_id: "fixture",
+        archive_id: "10000000-0000-4000-8000-000000000000",
+        chunk_count: 2,
         hits: [
           {
             chunk_id: "chunk-000001",
+            block_id: "block-000001",
+            turn_id: "turn-2",
+            role: "tool",
+            timestamp: null,
             block_type: "tool-result",
+            part: 1,
             parts: 1,
             content: JSON.stringify({
               call_id: "tool-call",
               output: JSON.stringify({
                 accepted: false,
+                requestId: "20000000-0000-4000-8000-000000000000",
                 controlOutcome: "unknown",
                 reason: "control-outcome-unconfirmed",
+                operation: "send",
               }),
               is_error: true,
             }),

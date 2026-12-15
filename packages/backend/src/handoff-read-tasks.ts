@@ -6,7 +6,7 @@ import { CursorIdeSessions, prepareCursorIdePayload } from "./cursor-ide-session
 import {
   fingerprintSessionDocument,
   planSessionWindow,
-  renderHandoff,
+  renderHandoffPreview,
   sanitizeHandoffExport,
   sessionImportStats,
 } from "./session-handoff";
@@ -110,7 +110,7 @@ type Tasks = DevinTasks & {
   "source-document": [Source, SessionDocument];
   fingerprint: [SessionDocument, string];
   window: [Parameters<typeof planSessionWindow>, ReturnType<typeof planSessionWindow>];
-  render: [Parameters<typeof renderHandoff>, string];
+  render: [Parameters<typeof renderHandoffPreview>, ReturnType<typeof renderHandoffPreview>];
   stats: [SessionDocument, ReturnType<typeof sessionImportStats>];
   "native-render": [Parameters<typeof renderNative>, string];
   archive: [Parameters<typeof buildSessionArchive>, ReturnType<typeof buildSessionArchive>];
@@ -334,7 +334,7 @@ export async function executeHandoffRead<K extends HandoffReadKind>(
       value = planSessionWindow(...(input as Tasks["window"][0]));
       break;
     case "render":
-      value = renderHandoff(...(input as Tasks["render"][0]));
+      value = renderHandoffPreview(...(input as Tasks["render"][0]));
       break;
     case "stats":
       value = sessionImportStats(input as SessionDocument);

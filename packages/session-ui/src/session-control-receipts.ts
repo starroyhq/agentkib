@@ -269,10 +269,12 @@ export function settleSessionInputReceipt(
     current,
     access,
     entry.requestId,
-    result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
-      !isLegacyPreparedReceipt(result, entry.requestId)
-      ? { reason: receiptRefusalReason(result, current?.agent) }
-      : undefined,
+    result.status === "accepted"
+      ? { kind: "accepted" }
+      : result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
+          !isLegacyPreparedReceipt(result, entry.requestId)
+        ? { kind: "refused", reason: receiptRefusalReason(result, current?.agent) }
+        : undefined,
   );
 }
 

@@ -712,6 +712,65 @@ describe("complete history search source extraction", () => {
     );
   });
 
+  it("indexes the human status of a Worker query and keeps the same code in authored prose", async () => {
+    const f = fixture("claude-code");
+    f.resolve();
+    const code = "control-outcome-unconfirmed";
+    const reply = `A Worker typed ${code} in a reply.`;
+    f.write([
+      {
+        type: "user",
+        uuid: "question",
+        parentUuid: null,
+        message: { role: "user", content: "Check the source" },
+      },
+      {
+        type: "assistant",
+        uuid: "check",
+        parentUuid: "question",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              name: "mcp__agentkib_workers__worker_read",
+              id: "call",
+              input: { worker: "Example" },
+            },
+          ],
+        },
+      },
+      {
+        type: "user",
+        uuid: "result",
+        parentUuid: "check",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "call",
+              content: JSON.stringify({
+                worker: "Example",
+                agent: "antigravity",
+                status: "unsupported",
+                reason: code,
+                waitingForUser: [],
+                replies: [{ turn: null, text: reply }],
+              }),
+            },
+          ],
+        },
+      },
+    ]);
+
+    const { records } = await f.read();
+    const result = records.find(({ kind }) => kind === "tool-output");
+    expect(result?.content).toContain(reply);
+    expect(result?.content).toContain('"reason":"Outcome unconfirmed"');
+    expect(result?.content.split(code)).toHaveLength(2);
+  });
+
   it("reads AgentKib's own print-mode Claude sessions only while the index keeps them", async () => {
     const f = fixture("claude-code");
     f.resolve();

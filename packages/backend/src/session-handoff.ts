@@ -1,3 +1,4 @@
+import { workerReceiptProjectionNotice } from "@agentkib/runtime-protocol";
 import { homedir } from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
@@ -331,18 +332,23 @@ export function fingerprintSessionDocument(document: SessionDocument): string {
   return createHash("sha256").update(JSON.stringify(document), "utf8").digest("hex");
 }
 
-export function renderHandoff(
+export function renderHandoffPreview(
   source: SessionDocument,
   targetAgent: string,
   format: "markdown" | "json",
   generatedAt: string,
   notice: string,
   workerCalls?: Parameters<typeof projectHandoffWorkerResults>[1],
-): string {
-  const document = projectHandoffWorkerResults(source, workerCalls);
+) {
+  const { document, projectedOutputs } = projectHandoffWorkerResults(source, workerCalls);
+  const projectionNotice = projectedOutputs ? workerReceiptProjectionNotice() : undefined;
+  const instruction = projectionNotice ? `${notice} ${projectionNotice}` : notice;
   if (format === "json")
-    return `${JSON.stringify({ generated_at: generatedAt, instruction: notice, schema_version: 1, session: document, target_agent: targetAgent }, null, 2)}\n`;
-  let output = `# AgentKib session continuation\n\n> ${notice}\n\n- Source Agent: ${document.source.agent}\n- Target Agent: ${targetAgent}\n- Generated: ${generatedAt}\n\n## Timeline\n`;
+    return {
+      content: `${JSON.stringify({ generated_at: generatedAt, instruction, schema_version: 1, session: document, target_agent: targetAgent }, null, 2)}\n`,
+      projectedOutputs,
+    };
+  let output = `# AgentKib session continuation\n\n> ${instruction}\n\n- Source Agent: ${document.source.agent}\n- Target Agent: ${targetAgent}\n- Generated: ${generatedAt}\n\n## Timeline\n`;
   for (const turn of document.turns) {
     // AgentKib's own compaction turns are stored with the user role; the heading says what they are.
     const heading =
@@ -366,5 +372,9 @@ export function renderHandoff(
     output += "\n## Import losses\n";
     for (const loss of document.losses) output += `\n- ${loss.code}: ${loss.count}\n`;
   }
-  return output;
+  return { content: output, projectedOutputs };
+}
+
+export function renderHandoff(...args: Parameters<typeof renderHandoffPreview>): string {
+  return renderHandoffPreview(...args).content;
 }

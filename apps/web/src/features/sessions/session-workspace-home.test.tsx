@@ -1,7 +1,18 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ContextType, use } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConversationSessionSummary, ResolvedHistoryReference } from "@agentkib/web-client";
+import {
+  ApiError,
+  type Access,
+  type ConversationSessionSummary,
+  type ResolvedHistoryReference,
+  type WebClient,
+} from "@agentkib/web-client";
+import {
+  acceptSessionDegradationScope,
+  trackSessionInput,
+} from "../../../../../packages/session-ui/src/conversation/sessions/session-control-notice";
+import { readRejectedSessionDraft } from "../../../../../packages/session-ui/src/session-continuation-drafts";
 import {
   homeSessionCopy,
   interactionCardCopy,
@@ -248,6 +259,99 @@ describe("Web home in the workspace", () => {
     expect(fixture.entry?.continuedDraft?.read().draft.text).toBe("Edited in new session");
     expect(fixture.entry?.continuedDraft?.read().draft.files[0]).toBe(file);
     expect(fixture.entry?.continuedDraft?.read().draft.historyReferences?.[0]).toBe(reference);
+  });
+
+  it("preserves edited continued content when a cold session's pending send is refused", async () => {
+    fixture.pathname = "/sessions/legacy";
+    fixture.renderDetail = true;
+    const original: ConversationSessionSummary = { ...session("legacy"), agent: "antigravity" };
+    const catalog = { current: [original] };
+    const { refreshRoute } = setup(undefined, { sessions: catalog.current });
+    const client = fixture.session.client as WebClient;
+    const access = fixture.session.access as Access;
+    acceptSessionDegradationScope(client, access);
+    const file = new File(["original image"], "original.png", { type: "image/png" });
+    const editedFile = new File(["new image"], "new.png", { type: "image/png" });
+    const reference: ResolvedHistoryReference = {
+      reference: {
+        sessionId: "legacy",
+        recordId: "answer",
+        chunkId: "text",
+        sourceRevision: "source",
+        start: 0,
+        end: 4,
+        contentHash: "hash",
+      },
+      title: "Quote",
+      agent: "antigravity",
+      kind: "assistant",
+      toolName: null,
+      content: "Text",
+    };
+    const submitted = { text: "  Original\nsecond line  ", files: [file], references: [reference] };
+    let reject!: (error: ApiError) => void;
+    const response = new Promise<never>((_, fail) => {
+      reject = fail;
+    });
+    const send = vi.fn(() => response);
+    const dispatch = trackSessionInput(
+      client,
+      { current: original, requestId: "old", access, draft: submitted, observed: { revision: 1 } },
+      { current: access },
+      catalog,
+      () => "control_preflight_rejected",
+      send,
+    ).catch((error: unknown) => error);
+
+    catalog.current = [{ ...original, availability: "metadata-only" }];
+    fixture.session.sessions = catalog.current;
+    refreshRoute();
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    fixture.pathname = "/sessions/new";
+    fixture.renderDetail = false;
+    const editedRoute = fixture.navigate.mock.lastCall?.[0].state;
+    fixture.locationState = editedRoute;
+    refreshRoute();
+    const continued = fixture.entry?.continuedDraft;
+    expect(continued).toBeDefined();
+    const edited = { text: "  New first line\nNew second line  ", files: [editedFile] };
+    act(() => continued?.update(() => edited));
+
+    fixture.pathname = "/sessions";
+    refreshRoute();
+    await act(async () => {
+      reject(new ApiError(409, "control_preflight_rejected", "not-dispatched"));
+      await dispatch;
+    });
+    fixture.pathname = "/sessions/new";
+    refreshRoute();
+
+    expect(fixture.entry?.continuedDraft).toBe(continued);
+    expect(continued?.read().draft).toMatchObject(edited);
+    expect(continued?.read().draft.historyReferences).toEqual([]);
+    expect(readRejectedSessionDraft(client, original, access)).toEqual(submitted);
+    expect(readRejectedSessionDraft(client, original, access)?.files[0]).toBe(file);
+
+    // The same cold source can still open the original rejected request.
+    fixture.pathname = "/sessions/legacy";
+    fixture.renderDetail = true;
+    fixture.locationState = {};
+    refreshRoute();
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    fixture.pathname = "/sessions/new";
+    fixture.renderDetail = false;
+    fixture.locationState = fixture.navigate.mock.lastCall?.[0].state;
+    refreshRoute();
+    expect(fixture.entry?.continuedDraft?.read().draft).toMatchObject({
+      text: submitted.text,
+      historyReferences: [reference],
+    });
+    expect(fixture.entry?.continuedDraft?.read().draft.files[0]).toBe(file);
+    fixture.locationState = editedRoute;
+    refreshRoute();
+    expect(fixture.entry?.continuedDraft).toBe(continued);
+    expect(continued?.read().draft.files[0]).toBe(editedFile);
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it("invalidates a staged draft on device change and refuses replay of its navigation entry", () => {

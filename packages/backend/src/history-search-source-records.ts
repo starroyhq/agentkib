@@ -1,6 +1,7 @@
 import {
   continuationArchiveTool,
   projectArchiveWorkerReceipts,
+  projectWorkerStatusResult,
   readWorkerDispatchRefusal,
   workerControlMcpName,
   workerDispatchReceiptText,
@@ -96,6 +97,14 @@ export function dispatchSearchText(
   if (continuationArchiveTool(toolName)) return projectArchiveWorkerReceipts(record.content);
   const operation = nativeTool?.name ?? workerControlMcpName(toolName);
   if (!operation) return;
+  const status = projectWorkerStatusResult(
+    record.content,
+    operation,
+    undefined,
+    undefined,
+    nativeTool?.replayEnvelope,
+  );
+  if (status) return status;
   const receipt =
     record.toolResult === "truncated"
       ? undefined

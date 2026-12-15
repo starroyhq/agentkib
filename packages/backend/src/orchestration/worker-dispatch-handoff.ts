@@ -1,6 +1,7 @@
 import {
   continuationArchiveTool,
   projectArchiveWorkerReceipts,
+  projectWorkerStatusResult,
   readWorkerDispatchRefusal,
   workerControlAgyName,
   workerControlMcpName,
@@ -53,27 +54,43 @@ export function handoffWorkerCalls(document: SessionDocument): DispatchCalls {
 export function projectHandoffWorkerResults(
   document: SessionDocument,
   calls = handoffWorkerCalls(document),
-): SessionDocument {
-  if (!calls.size) return document;
-  return {
-    ...document,
-    turns: document.turns.map((turn) => ({
-      ...turn,
-      blocks: turn.blocks.map((block) => {
-        if (block.type !== "tool-result") return block;
-        const call = calls.get(block.call_id);
-        if (!call) return block;
-        if (call.archive) {
-          const text = projectArchiveWorkerReceipts(block.output);
-          return text ? { ...block, output: text } : block;
+) {
+  let projectedOutputs = 0;
+  if (!calls.size) return { document, projectedOutputs };
+  const turns = document.turns.map((turn) => ({
+    ...turn,
+    blocks: turn.blocks.map((block) => {
+      if (block.type !== "tool-result") return block;
+      const call = calls.get(block.call_id);
+      if (!call) return block;
+
+      let output: string | undefined;
+      if (call.archive) {
+        output = projectArchiveWorkerReceipts(block.output);
+      } else {
+        output = projectWorkerStatusResult(
+          block.output,
+          call.operation,
+          undefined,
+          undefined,
+          call.replay,
+        );
+        if (!output) {
+          const refusal = readWorkerDispatchRefusal(block.output, call.replay);
+          if (refusal || block.is_error)
+            output = workerDispatchReceiptText(refusal, undefined, undefined, call.operation);
         }
-        const refusal = readWorkerDispatchRefusal(block.output, call.replay);
-        if (!refusal && !block.is_error) return block;
-        return {
-          ...block,
-          output: workerDispatchReceiptText(refusal, undefined, undefined, call.operation),
-        };
-      }),
-    })),
+      }
+
+      if (!output || output === block.output) return block;
+      projectedOutputs++;
+      return { ...block, output };
+    }),
+  }));
+  return {
+    document: projectedOutputs
+      ? { ...document, turns, redaction_count: document.redaction_count + projectedOutputs }
+      : document,
+    projectedOutputs,
   };
 }

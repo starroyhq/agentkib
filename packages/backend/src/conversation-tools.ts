@@ -8,6 +8,11 @@ import type {
   ConversationToolLocation,
 } from "@agentkib/runtime-protocol";
 import {
+  continuationArchiveTool,
+  projectArchiveWorkerReceipts,
+  workerReceiptProjectionNotice,
+} from "@agentkib/runtime-protocol";
+import {
   isSensitiveSessionKey,
   sanitizeHandoffExport,
   sanitizeSessionText,
@@ -625,6 +630,20 @@ function joinedTexts(values: string[]): { text: string; truncated: boolean } | u
   const bounded = headBytes(parts.join("\n"), TOOL_DETAIL_LIMITS.textBytes);
   return { text: bounded.text, truncated: truncated || bounded.truncated };
 }
+function archiveResultPreview(values: string[], window: typeof headBytes): Bounded | undefined {
+  const projected = values.map((value) => projectArchiveWorkerReceipts(value));
+  if (!projected.some((value) => value !== undefined)) return;
+  // The note stays visible regardless of which part of the already projected preview fits.
+  const notice = workerReceiptProjectionNotice() + "\n";
+  const body = values
+    .flatMap((value, index) => {
+      const text = redactStructuredText(projected[index] ?? value);
+      return text === undefined ? [] : [text];
+    })
+    .join("\n");
+  const preview = window(body, TOOL_DETAIL_LIMITS.outputBytes - byteLength(notice));
+  return { text: notice + preview.text, truncated: preview.truncated };
+}
 function mcpResultTexts(result: unknown): string[] {
   if (!isRecord(result)) return typeof result === "string" ? [result] : [];
   return arrayOf(result.content)
@@ -646,11 +665,12 @@ function mcpToolCall(item: JsonRecord): NormalizedToolCall {
   const error = isRecord(item.error) && visible(item.error.message) ? item.error.message : null;
   const result = item.result;
   const texts = error ? [error] : mcpResultTexts(result);
+  const structured = isRecord(result) ? result.structuredContent : undefined;
+  const original = joinedTexts(texts) ?? jsonPreview(structured);
   const output =
-    joinedTexts(texts) ??
-    (isRecord(result) && result.structuredContent != null
-      ? jsonPreview(result.structuredContent)
-      : undefined);
+    (original?.truncated && continuationArchiveTool(undefined, { server, tool })
+      ? archiveResultPreview(texts.length ? texts : [JSON.stringify(structured)], headBytes)
+      : undefined) ?? original;
   const failed = isRecord(result) && result.isError === true;
   return {
     name: tool || "mcp",
@@ -939,11 +959,17 @@ export function acpToolCall(
     if (kind === "read" && detail.locations?.length) detail.title = detail.locations[0]!.path;
     // A failed lookup shows its error; successful ones never copy what they returned.
     if (status === "failed") detail.content = textContent("output", joinedTexts(texts));
-  } else
+  } else {
+    const original = joinedTexts(texts);
+    const output =
+      (original?.truncated && mcp && continuationArchiveTool(undefined, mcp)
+        ? archiveResultPreview(texts, headBytes)
+        : undefined) ?? original;
     detail.content = [
       ...textContent("input", jsonPreview(record.rawInput)),
-      ...textContent("output", joinedTexts(texts)),
+      ...textContent("output", output),
     ];
+  }
   return { name: nameOf(name, "tool"), status, durationMs: null, detail: finalizeDetail(detail) };
 }
 
@@ -954,6 +980,8 @@ export interface ClaudeToolResult {
   /** Text of the tool_result content; used only by tools whose output is shown. */
   text?: string;
   textTruncated?: boolean;
+  /** Archive-specific preview computed before the output window loses transport structure. */
+  archivePreview?: Bounded;
   /** Redacted unified diff lines from `structuredPatch`. */
   patch?: string[];
   patchAdded?: number;
@@ -985,10 +1013,17 @@ export function claudeToolResult(
   content: unknown,
 ): ClaudeToolResult | undefined {
   const result: ClaudeToolResult = {};
-  const tail = claudeOutputTail(resultText(content)) ?? claudeOutputTail(resultText(structured));
+  const primary = resultText(content);
+  const secondary = resultText(structured);
+  const primaryTail = claudeOutputTail(primary);
+  const tail = primaryTail ?? claudeOutputTail(secondary);
   if (tail) {
     result.text = tail.text;
-    if (tail.truncated) result.textTruncated = true;
+    if (tail.truncated) {
+      result.textTruncated = true;
+      const original = primaryTail ? primary : secondary;
+      if (original) result.archivePreview = archiveResultPreview([original], tailBytes);
+    }
   }
   if (isRecord(structured)) {
     const streams = [text(structured.stdout), text(structured.stderr)].filter(visible);
@@ -1204,9 +1239,10 @@ export function claudeToolDetail(
           ...textContent("input", jsonPreview(input)),
           ...textContent(
             "output",
-            result?.text
-              ? { text: result.text, truncated: result.textTruncated === true }
-              : undefined,
+            (continuationArchiveTool(undefined, mcp) ? result?.archivePreview : undefined) ??
+              (result?.text
+                ? { text: result.text, truncated: result.textTruncated === true }
+                : undefined),
           ),
         ],
       });

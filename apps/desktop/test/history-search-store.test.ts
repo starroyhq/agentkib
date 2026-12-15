@@ -504,7 +504,7 @@ describe("committed history content cache", () => {
     publish(writer, source, [record("r", 0, "reason: control-outcome-unconfirmed", "tool-output")]);
     const query = { query: "control-outcome-unconfirmed" };
     const old = writer.query(query, ["a"], () => {}).hits[0]!.location;
-    writer.db.prepare("UPDATE metadata SET value='2' WHERE key='sanitizer_version'").run();
+    writer.db.prepare("UPDATE metadata SET value='3' WHERE key='sanitizer_version'").run();
     writer.close();
     stores.splice(stores.indexOf(writer), 1);
     expect(() => new HistorySearchStore(writer.filename, false)).toThrow("rebuild required");

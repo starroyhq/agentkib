@@ -498,6 +498,135 @@ describe("desktop workbench navigation regressions", () => {
     delete (window as { desktopConversation?: unknown }).desktopConversation;
   });
 
+  it.each([
+    ["first refusal before second refusal", 0, false],
+    ["first refusal before second acceptance", 0, true],
+    ["second refusal before first acceptance", 1, true],
+  ] as const)(
+    "keeps the write fence across Overview when the %s arrives",
+    async (_, rejectedAt, acceptsLast) => {
+      harness.sessions = [{ ...leadSession, agent: "antigravity", orchestration: undefined }];
+      const request = vi.mocked(harness.bridge!.request);
+      const respond = request.getMockImplementation()!;
+      const firstWrite = deferred<void>();
+      const secondWrite = deferred<void>();
+      const firstResponse = deferred<DesktopConversationResponse>();
+      const secondResponse = deferred<DesktopConversationResponse>();
+      const sends: { requestId: string; expectedRevision: number; text: string }[] = [];
+      request.mockImplementation(async (path, body) => {
+        const url = new URL(path, "https://desktop.invalid/");
+        if (url.pathname === "/send") {
+          sends.push(body as (typeof sends)[number]);
+          if (sends.length === 1) {
+            firstWrite.resolve();
+            return firstResponse.promise;
+          }
+          secondWrite.resolve();
+          return secondResponse.promise;
+        }
+        if (url.pathname.startsWith("/requests/")) return { status: 200, body: { found: false } };
+        const original = await respond(path, body);
+        if (url.pathname === "/access")
+          return { ...original, body: { ...(original.body as object), sendAdmissionVersion: 1 } };
+        if (url.pathname === "/live" || url.pathname === "/managed/capabilities")
+          return {
+            status: 200,
+            body: {
+              sessionId: url.searchParams.get("sessionId"),
+              workspaceId: "w1",
+              status: "idle",
+              revision: 1,
+              executionMode: "acp-managed",
+              runtimeBootId: "runtime",
+              sendAdmissionVersion: 1,
+              sendEnabled: true,
+              features: { send: { available: true } },
+              approvals: [],
+              questions: [],
+            },
+          };
+        return original;
+      });
+      vi.mocked(harness.bridge!.subscribe).mockImplementation(async (id) => {
+        const subscriptionId = `test-${id}`;
+        if (!id) return { subscriptionId, events: [] };
+        const state = await request(`/live?sessionId=${id}`);
+        return {
+          subscriptionId,
+          events: [
+            {
+              protocolVersion: 2,
+              sessionId: id,
+              subscriptionId,
+              runtimeBootId: "runtime",
+              epoch: "epoch",
+              seq: 0,
+              cursor: "initial",
+              type: "snapshot",
+              payload: { live: state.body as Live },
+            },
+          ],
+          cursor: "initial",
+        };
+      });
+      const router = buildRouter("/sessions?sessionId=lead-1");
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const { getByTestId } = render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      );
+      const editor = () => within(getByTestId("workbench-main")).getByRole("textbox");
+      const submit = () =>
+        getByTestId("workbench-main").querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      async function returnFromOverview() {
+        fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+        await waitForRoute(router, (path) => path === "/");
+        await act(async () => router.history.back());
+        await waitForRoute(router, (_, params) => params.sessionId === "lead-1");
+        await screen.findByText("Message 12");
+      }
+      await screen.findByText("Message 12");
+      fireEvent.change(editor(), { target: { value: "first request" } });
+      await act(async () => {
+        fireEvent.click(submit());
+        await firstWrite.promise;
+      });
+
+      await returnFromOverview();
+      fireEvent.change(editor(), { target: { value: "newer draft" } });
+      await act(async () => {
+        fireEvent.click(submit());
+        await secondWrite.promise;
+      });
+      const refusal = {
+        status: 409,
+        body: { error: "control_preflight_rejected", controlOutcome: "not-dispatched" },
+      };
+      const responses = [firstResponse, secondResponse];
+      await act(async () => responses[rejectedAt].resolve(refusal));
+
+      await returnFromOverview();
+      expect(editor()).toHaveValue("newer draft");
+      expect(submit()).toBeDisabled();
+      fireEvent.click(submit());
+      expect(sends).toMatchObject([
+        { expectedRevision: 1, text: "first request" },
+        { expectedRevision: 1, text: "newer draft" },
+      ]);
+      expect(sends[0].requestId).not.toBe(sends[1].requestId);
+      await act(async () =>
+        responses[1 - rejectedAt].resolve(
+          acceptsLast ? { status: 200, body: { status: "accepted" } } : refusal,
+        ),
+      );
+      expect(editor()).toHaveValue("newer draft");
+      expect(submit()).toBeDisabled();
+    },
+  );
+
   it("preserves transcript scroll position, unsent draft, directory tree node, and Worker drawer across Overview Back and Library ⌘1 returns, and clears on read-scope change", async () => {
     vi.stubGlobal(
       "requestAnimationFrame",

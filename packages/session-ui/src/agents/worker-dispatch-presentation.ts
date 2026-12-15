@@ -2,10 +2,13 @@ import {
   REMOTE_CONTROL_OUTCOMES,
   continuationArchiveTool,
   projectArchiveWorkerReceipts,
+  projectClippedArchiveWorkerReceipts,
+  projectWorkerStatusResult,
   readWorkerDispatchRefusal,
   workerControlAgyName,
   workerControlMcpName,
   workerDispatchReceiptText,
+  workerReceiptProjectionNotice,
   type ConversationEvent,
 } from "@agentkib/web-client";
 import { normalizeProjectAgentLocale, projectAgentReasonPhrase } from "../project-agent-reasons";
@@ -30,14 +33,17 @@ function nativeWorkerTool(event: ConversationEvent) {
 }
 
 function eventOutput(event: ConversationEvent) {
-  if (event.truncated || event.ephemeral) return;
-  if (!event.tool) return event.content;
-  if (event.tool.truncated) return;
+  if (event.ephemeral) return;
+  if (!event.tool) return { text: event.content, truncated: event.truncated };
   const outputs = event.tool.content?.filter(
     (entry) => entry.type === "text" && entry.label === "output",
   );
   const first = outputs?.[0];
-  if (outputs?.length === 1 && first?.type === "text" && !first.truncated) return first.text;
+  if (outputs?.length === 1 && first?.type === "text")
+    return {
+      text: first.text,
+      truncated: !!(first.truncated || event.tool.truncated || event.truncated),
+    };
 }
 
 /** The raw disclosure is local view metadata, never a field on a host event. */
@@ -65,8 +71,22 @@ export function projectWorkerDispatchTool(event: ConversationEvent, locale: stri
   // Live calls can contain input in the same field as a result. Only terminal rows may
   // contribute receipt evidence, even if an input happens to look like a receipt.
   const terminal = failedTool || event.tool_status === "completed";
-  const output = terminal ? eventOutput(event) : undefined;
-  const archiveText = archive ? projectArchiveWorkerReceipts(output, locale) : undefined;
+  const result = terminal ? eventOutput(event) : undefined;
+  const output = result?.truncated ? undefined : result?.text;
+  const archiveOutput = archive ? result?.text : undefined;
+  const archiveText = archiveOutput
+    ? (projectArchiveWorkerReceipts(archiveOutput, locale) ??
+      (result?.truncated ? projectClippedArchiveWorkerReceipts(archiveOutput, locale) : undefined))
+    : undefined;
+  const statusText = operation
+    ? projectWorkerStatusResult(
+        output,
+        operation,
+        locale,
+        (reason) => projectAgentReasonPhrase(locale, reason),
+        native?.replay,
+      )
+    : undefined;
   const evidence =
     recorded ?? (operation ? readWorkerDispatchRefusal(output, native?.replay) : undefined);
   const status = evidence?.status;
@@ -75,7 +95,9 @@ export function projectWorkerDispatchTool(event: ConversationEvent, locale: stri
       ? { ...evidence, status }
       : undefined;
   const blocked = failedTool || !!receipt;
-  if (archive ? !archiveText : !blocked && !(terminal && event.truncated && !recorded))
+  if (
+    archive ? !archiveText : !statusText && !blocked && !(terminal && event.truncated && !recorded)
+  )
     return event;
 
   const original =
@@ -88,7 +110,8 @@ export function projectWorkerDispatchTool(event: ConversationEvent, locale: stri
       : undefined);
   const { worker_dispatch, ...display } = event;
   const text =
-    archiveText ??
+    (archiveText ? `${workerReceiptProjectionNotice(locale)}\n${archiveText}` : undefined) ??
+    statusText ??
     workerDispatchReceiptText(
       receipt,
       locale,
@@ -100,8 +123,12 @@ export function projectWorkerDispatchTool(event: ConversationEvent, locale: stri
     tool_name: mcp || archive ? event.tool_name : operation,
     tool_status: blocked ? "failed" : event.tool_status,
     content: text,
-    truncated: false,
-    tool: { kind: "other", mcp: event.tool?.mcp, content: [{ type: "text", text }] },
+    truncated: !!(archiveText && result?.truncated),
+    tool: {
+      kind: "other",
+      mcp: event.tool?.mcp,
+      content: [{ type: "text", text, truncated: !!(archiveText && result?.truncated) }],
+    },
     worker_dispatch:
       worker_dispatch?.direction === "sent"
         ? { ...worker_dispatch, reason: undefined }

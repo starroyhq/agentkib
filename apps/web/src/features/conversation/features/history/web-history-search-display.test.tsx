@@ -150,6 +150,23 @@ describe("history search Web presentation", () => {
     expect(f.client.historyReferences).not.toHaveBeenCalled();
   });
 
+  it("preserves authored notes on worker tool outputs that happen to name an internal code", async () => {
+    const toolName = "mcp__agentkib_workers__worker_read";
+    const note = "Worker note: investigate control-outcome-unconfirmed after the deployment.";
+    const f = fixture({ kind: "tool-output", toolName, snippet: note });
+    vi.mocked(f.client.historyLocate).mockResolvedValue({
+      ...f.source,
+      kind: "tool-output",
+      toolName,
+      content: note,
+    });
+    render(<HistorySearchPanel {...f.props} locale="en-US" />);
+    const hit = await resultButton();
+    expect(hit).toHaveTextContent(note);
+    fireEvent.click(hit);
+    expect((await screen.findAllByText(note)).length).toBeGreaterThan(1);
+  });
+
   it.each(locales)(
     "formats message and index times in %s while retaining exact machine timestamps",
     async (locale) => {

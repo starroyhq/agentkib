@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
 
 const MAX_IN_FLIGHT = 2;
@@ -122,6 +123,8 @@ export class AcpSharedSessions {
   ): Promise<bigint | string> {
     if (queuedCount + this.queuedPrompts(id) >= ACP_SESSION_QUEUE_LIMIT)
       return Promise.reject(this.refused("operation-busy"));
+    // A response can free the slot in a different request's context.
+    const runInContext = AsyncLocalStorage.snapshot();
     return new Promise((resolve, reject) => {
       const remove = () => {
         this.#waiting.delete(waiter);
@@ -132,7 +135,7 @@ export class AcpSharedSessions {
         run: () => {
           remove();
           this.#prompts.set(id, null);
-          void write().then(resolve, (error: unknown) => {
+          void runInContext(write).then(resolve, (error: unknown) => {
             if (this.#prompts.get(id) === null) this.#prompts.delete(id);
             this.drain();
             reject(error);
@@ -209,6 +212,8 @@ export class AcpSessionCommandQueue {
   ): Promise<T> {
     if (!event && this.count(scope) + reserved >= ACP_SESSION_QUEUE_LIMIT)
       return Promise.reject(this.refused("operation-busy"));
+    // The previous command drains the queue, but the checks belong to this caller.
+    const runInContext = AsyncLocalStorage.snapshot();
     return new Promise((resolve, reject) => {
       const remove = () => {
         this.#queue.delete(command);
@@ -221,7 +226,7 @@ export class AcpSessionCommandQueue {
           try {
             // The timeout callback can itself be late after an event-loop stall.
             if (performance.now() >= deadline) throw this.refused("operation-busy");
-            resolve(await operation());
+            resolve(await runInContext(operation));
           } catch (error) {
             reject(error);
           }

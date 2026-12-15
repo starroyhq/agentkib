@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
-import { beginManagedLedgerWrite } from "../managed-ledger";
+import { beginManagedLedgerWrite, withManagedLedgerReader } from "../managed-ledger";
 import { withdrawWorkerQueue } from "../sessions/worker-queue-withdrawal";
+import type { Lane, Lead } from "../orchestration-registry";
 import type { WorkerReview } from "./model";
 
 const MAX_ACTIVE_REVIEWS = 16;
@@ -34,6 +35,38 @@ type Row = { record: string };
 
 function readReview(row: Row): WorkerReview {
   return JSON.parse(row.record) as WorkerReview;
+}
+
+/** A review may reuse its UUID after a refusal that never reached the Provider ledger. */
+export function reviewDispatchUnsettled(
+  dataDir: string,
+  lead: Lead,
+  lane: Lane,
+  requestId: string,
+): boolean {
+  try {
+    return (
+      withManagedLedgerReader(
+        dataDir,
+        (db) => {
+          if (!WorkerReviewLedger.exists(db)) return false;
+          return (
+            db
+              .prepare(`SELECT 1 FROM orchestration_worker_reviews
+        WHERE lead_id=? AND json_extract(record, '$.delivery.requestId')=?
+          AND json_extract(record, '$.delivery.deviceId')=?
+          AND json_extract(record, '$.delivery.status') IN ('dispatching','unknown')
+          AND json_extract(record, '$.participants.' || json_extract(record, '$.waitingFor') || '.laneId')=?
+        LIMIT 1`)
+              .get(lead.sessionId, requestId, lead.deviceId, lane.id) !== undefined
+          );
+        },
+        "no-wait",
+      ) ?? true
+    );
+  } catch {
+    return true;
+  }
 }
 
 /** The caller owns the managed ledger connection and initializes the lead registry. */

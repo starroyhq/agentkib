@@ -3398,6 +3398,156 @@ describe("Worker control outcomes", () => {
   );
 
   it.each([
+    { settlesAs: "accepted", queued: false },
+    { settlesAs: "accepted", queued: true },
+    { settlesAs: "not-dispatched", queued: false },
+    { settlesAs: "unknown", queued: false },
+  ] as const)(
+    "does not treat a previous review refusal as the outcome of its same-ID retry ($settlesAs, queue: $queued)",
+    async ({ settlesAs, queued }) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      cleanups.push(() => vi.useRealTimers());
+      const root = directory();
+      const entered = Promise.withResolvers<string>();
+      const release = Promise.withResolvers<void>();
+      let writes = 0;
+      const control = vi
+        .fn<LaneHost["control"]>()
+        .mockResolvedValueOnce({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "session-open-elsewhere",
+        })
+        .mockImplementationOnce(async ({ requestId, operation }) => {
+          expect(operation).toBe(queued ? "queue-add" : "send");
+          entered.resolve(String(requestId));
+          await release.promise;
+          if (settlesAs === "accepted") {
+            writes++;
+            claimManagedCommand(root, String(requestId), WORKER, "fixture", DEVICE, {
+              operation,
+              workspaceId: "w1",
+            });
+            dispatchManagedCommand(root, String(requestId));
+            finishManagedCommand(root, String(requestId), {
+              accepted: true,
+              controlOutcome: "accepted",
+            });
+          }
+          return {
+            accepted: settlesAs === "accepted",
+            controlOutcome: settlesAs,
+            ...(settlesAs === "not-dispatched" && { reason: "session-open-elsewhere" }),
+          };
+        });
+      const { lanes, lives } = host({
+        antigravityAcpEnabled: true,
+        managed: async () => true,
+        control,
+      });
+      const session = lanes.session;
+      lanes.session = (id) =>
+        id === WORKER ? { agent: "antigravity", workspaceId: "w1", title: null } : session(id);
+      const orchestration = service(lanes, root);
+      await orchestration.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+      const review = parse(
+        await orchestration.call(LEAD, "worker_review", {
+          reviewer: "worker-1",
+          author: "worker-2",
+          subject: "Synthetic review",
+          text: "Review this change",
+        }),
+      );
+      const requestId = reviewRequestId({ leadId: LEAD, exchange: review.exchange }, "reviewer", 1);
+      const receipt = async () =>
+        parse(
+          await orchestration.call(LEAD, "worker_read", {
+            worker: "worker-1",
+            requestId,
+          }),
+        ).receipt;
+      await orchestration.catchUp();
+      expect(await receipt()).toMatchObject({ requestId, controlOutcome: "not-dispatched" });
+      if (queued) lives.set(WORKER, { status: "running", queueEnabled: true, turnId: "busy" });
+      vi.setSystemTime(Date.now() + 20_000);
+      const retry = orchestration.catchUp();
+      try {
+        expect(await entered.promise).toBe(requestId);
+        expect(await receipt()).toMatchObject({ requestId, controlOutcome: "unknown" });
+      } finally {
+        release.resolve();
+        await retry;
+      }
+      expect(await receipt()).toMatchObject({ requestId, controlOutcome: settlesAs });
+      expect(control).toHaveBeenCalledTimes(2);
+      expect(writes).toBe(settlesAs === "accepted" ? 1 : 0);
+    },
+  );
+
+  it.each([
+    { recorded: "queue-add", reconciled: null, queued: false, outcome: "unknown" },
+    { recorded: "steer", reconciled: null, queued: false, outcome: "unknown" },
+    { recorded: "send", reconciled: "queue-add", queued: false, outcome: "unknown" },
+    { recorded: "send", reconciled: "send", queued: false, outcome: "accepted" },
+    { recorded: "queue-add", reconciled: null, queued: true, outcome: "accepted" },
+  ] as const)(
+    "checks receipt operation ($recorded, reconciled: $reconciled, queued: $queued)",
+    async ({ recorded, reconciled, queued, outcome }) => {
+      const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+      const root = directory();
+      const { lanes, lives } = host();
+      const orchestration = service(lanes, root);
+      await assignWorker(orchestration);
+      if (queued) lives.set(WORKER, { status: "running", queueEnabled: true, turnId: "busy" });
+      const control = vi.fn<LaneHost["control"]>(async ({ requestId, operation }) => {
+        expect(operation).toBe(queued ? "queue-add" : "send");
+        claimManagedCommand(root, String(requestId), WORKER, "fixture", DEVICE, {
+          operation: recorded,
+          workspaceId: "w1",
+        });
+        dispatchManagedCommand(root, String(requestId));
+        if (!reconciled)
+          finishManagedCommand(root, String(requestId), {
+            accepted: true,
+            controlOutcome: "accepted",
+            ...(queued && { status: "queued" }),
+          });
+        return { accepted: false, controlOutcome: "unknown" };
+      });
+      lanes.control = control;
+      if (reconciled)
+        lanes.workerReceipt = vi.fn(async (receipt) => ({
+          ...(receipt as Record<string, unknown>),
+          operation: reconciled,
+          status: "accepted",
+        }));
+      const attempted = parse(
+        await orchestration.call(LEAD, "worker_send", {
+          worker: "worker-1",
+          text: "Synthetic task",
+        }),
+      );
+      expect(attempted).toMatchObject({ controlOutcome: "unknown", requestId: expect.any(String) });
+      expect(
+        parse(
+          await orchestration.call(LEAD, "worker_read", {
+            worker: "worker-1",
+            requestId: attempted.requestId,
+          }),
+        ),
+      ).toMatchObject({ receipt: { requestId: attempted.requestId, controlOutcome: outcome } });
+      expect(trace).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stage: "worker-receipt",
+          state: outcome,
+          evidence: outcome === "unknown" ? "unverified" : reconciled ? "reconciled" : "ledger",
+        }),
+      );
+      expect(control).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
     { agent: "antigravity", occupied: false },
     { agent: "antigravity", occupied: true },
     { agent: "codex", occupied: false },

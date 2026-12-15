@@ -1195,7 +1195,7 @@ export class TypeScriptBackend {
             if (!workspace) throw new Error("workspace-not-registered");
             const id = store.sessions.id("claude-code", nativeId);
             if (!store.sessions.get(id))
-              await this.#sessionIndex?.refresh({ workspaceId: workspace.id, force: true });
+              await this.#sessionIndex?.refreshSource(workspace.id, "claude-code");
             const target = await claudeOwner
               .nativeBridgeTarget(id, nativeId, cwd, acquiring)
               .catch((error) => {

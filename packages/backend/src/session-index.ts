@@ -31,8 +31,9 @@ import {
 } from "./session-catalog-watch";
 
 interface ScanPass {
-  force: boolean;
-  codexOnly: boolean;
+  agents: Set<SessionAgent>;
+  forced: Set<SessionAgent>;
+  classificationOnly: boolean;
 }
 interface Refresh {
   epoch: bigint;
@@ -50,6 +51,28 @@ const PARTIAL_SOURCE_DETAIL =
   "Some conversation sources could not be read; previous records were retained";
 
 type IndexStatus = ReturnType<SessionStore["status"]>[number];
+
+function scanPass(agents: readonly SessionAgent[], mode: "ordinary" | "force" | "classification") {
+  return {
+    agents: new Set(agents),
+    forced: new Set(mode === "force" ? agents : []),
+    classificationOnly: mode === "classification",
+  } satisfies ScanPass;
+}
+
+function coversScanPass(active: ScanPass, requested: ScanPass): boolean {
+  return (
+    (!active.classificationOnly || requested.classificationOnly) &&
+    [...requested.agents].every((agent) => active.agents.has(agent)) &&
+    [...requested.forced].every((agent) => active.forced.has(agent))
+  );
+}
+
+function includeScanPass(target: ScanPass, requested: ScanPass): void {
+  for (const agent of requested.agents) target.agents.add(agent);
+  for (const agent of requested.forced) target.forced.add(agent);
+  target.classificationOnly &&= requested.classificationOnly;
+}
 
 function sourceIssues(status: IndexStatus | undefined): string[] {
   const detail = status?.error_detail ?? null;
@@ -187,7 +210,7 @@ export class SessionIndex {
     ) {
       const timer = setTimeout(() => {
         this.#classification.delete(workspaceId);
-        void this.#queue(workspaceId, false, true).catch(() => undefined);
+        void this.#queue(workspaceId, scanPass(["codex"], "classification")).catch(() => undefined);
       }, 0);
       timer.unref?.();
       this.#classification.set(workspaceId, timer);
@@ -255,17 +278,19 @@ export class SessionIndex {
     });
   }
   #due(workspaceId: string, pass: ScanPass): Set<SessionAgent> {
-    const agents =
-      sessionCollection(workspaceId) || pass.codexOnly ? ["codex" as const] : SESSION_AGENTS;
+    const agents = sessionCollection(workspaceId) ? ["codex" as const] : SESSION_AGENTS;
     const statuses = this.store.status(workspaceId);
     const now = Date.now();
     return new Set(
       agents.filter(
         (agent) =>
-          pass.force ||
-          (now >= (this.#sourceRetryAfter.get(`${workspaceId}:${agent}`) ?? 0) &&
-            ((agent === "codex" && this.store.codexClassificationPending(workspaceId)) ||
-              !statuses.some((status) => status.agent === agent && status.freshness === "fresh"))),
+          pass.agents.has(agent) &&
+          (pass.forced.has(agent) ||
+            (now >= (this.#sourceRetryAfter.get(`${workspaceId}:${agent}`) ?? 0) &&
+              ((agent === "codex" && this.store.codexClassificationPending(workspaceId)) ||
+                !statuses.some(
+                  (status) => status.agent === agent && status.freshness === "fresh",
+                )))),
       ),
     );
   }
@@ -277,27 +302,31 @@ export class SessionIndex {
       }),
       value,
     );
-    return this.#queue(workspaceId, force, false);
+    return this.#queue(workspaceId, scanPass(SESSION_AGENTS, force ? "force" : "ordinary"));
   }
-  #queue(workspaceId: string, force: boolean, codexOnly: boolean) {
+
+  /** A Provider lookup can bypass its own cache without touching the other sources. */
+  refreshSource(workspaceId: string, agent: SessionAgent) {
+    return this.#queue(workspaceId, scanPass([agent], "force"));
+  }
+
+  #queue(workspaceId: string, requested: ScanPass) {
     const epoch = this.#epoch;
     const previous = this.#refreshes.get(workspaceId);
     if (previous?.epoch === epoch) {
       if (!previous.started) {
-        previous.active.force ||= force;
-        previous.active.codexOnly &&= codexOnly;
-      } else if ((force && !previous.active.force) || (!codexOnly && previous.active.codexOnly)) {
-        // A force arriving during a non-force pass must inspect providers that
-        // pass may already have skipped. Coalesce all such requests into one pass.
-        previous.next ??= { force, codexOnly };
-        previous.next.force ||= force;
-        previous.next.codexOnly &&= codexOnly;
+        includeScanPass(previous.active, requested);
+      } else if (!coversScanPass(previous.active, requested)) {
+        // The active pass may already have skipped a requested source.
+        // Preserve source scope and coalesce the remaining requests in one pass.
+        if (previous.next) includeScanPass(previous.next, requested);
+        else previous.next = requested;
       }
       return previous.promise;
     }
     const refresh: Refresh = {
       epoch,
-      active: { force, codexOnly },
+      active: requested,
       started: false,
       promise: undefined!,
     };
@@ -307,13 +336,7 @@ export class SessionIndex {
       let rows: ReturnType<SessionStore["list"]> = [];
       for (;;) {
         refresh.started = true;
-        rows = await this.#scan(
-          workspaceId,
-          refresh.active.force,
-          epoch,
-          refresh.active.codexOnly,
-          refresh,
-        );
+        rows = await this.#scan(workspaceId, refresh);
         if (!refresh.next) break;
         refresh.active = refresh.next;
         refresh.next = undefined;
@@ -454,18 +477,13 @@ export class SessionIndex {
       this.#sourceRetryAfter.set(key, Date.now() + CATALOG_SWEEP_INTERVAL_MS);
     else this.#sourceRetryAfter.delete(key);
   }
-  async #scan(
-    workspaceId: string,
-    force: boolean,
-    epoch: bigint,
-    codexOnly: boolean,
-    refresh: Refresh,
-  ) {
+  async #scan(workspaceId: string, refresh: Refresh) {
+    const { active, epoch } = refresh;
     this.#assertCurrent(epoch);
     const collection = sessionCollection(workspaceId);
     const pendingClassification = this.store.codexClassificationPending(workspaceId);
-    if (codexOnly && !pendingClassification) return this.store.list(workspaceId);
-    const due = (refresh.remaining = this.#due(workspaceId, { force, codexOnly }));
+    if (active.classificationOnly && !pendingClassification) return this.store.list(workspaceId);
+    const due = (refresh.remaining = this.#due(workspaceId, active));
     if (!due.size) return this.store.list(workspaceId);
     const workspace = collection ? workspaceId : this.store.workspacePath(workspaceId);
     let normalizedOwner: ReturnType<SessionStore["owner"]> | undefined;

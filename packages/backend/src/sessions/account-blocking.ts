@@ -11,12 +11,44 @@ export class AccountLoginBlocked extends Error {
   }
 }
 
-export type AccountRuntime = Pick<SessionProvider, "runningSessionIds">;
+export type AccountRuntime = Pick<SessionProvider, "runningSessionIds" | "accountBlock">;
 type Block = LocalAgentAccountStatus["blocking"];
 
 // One runtime per provider, shared by every attached desktop window. Release
 // when control passes to the terminal. Native login locks keep their own lifetime.
 const launching = new WeakSet<AccountRuntime>();
+
+// This fence is used only for providers with a host-side handoff guard.
+const handingOff = new WeakSet<AccountRuntime>();
+const mutations = new WeakMap<AccountRuntime, number>();
+
+export async function trackAccountMutation<T>(
+  runtime: AccountRuntime,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (handingOff.has(runtime)) throw new Error("operation_busy");
+  mutations.set(runtime, (mutations.get(runtime) ?? 0) + 1);
+  try {
+    return await run();
+  } finally {
+    const outstanding = mutations.get(runtime)! - 1;
+    if (outstanding) mutations.set(runtime, outstanding);
+    else mutations.delete(runtime);
+  }
+}
+
+export async function withAccountHandoff<T>(
+  runtime: AccountRuntime,
+  handoff: () => Promise<T>,
+): Promise<T> {
+  if (mutations.has(runtime) || handingOff.has(runtime)) throw new Error("account_unavailable");
+  handingOff.add(runtime);
+  try {
+    return await handoff();
+  } finally {
+    handingOff.delete(runtime);
+  }
+}
 
 export function accountBlocking(runtime: AccountRuntime, ownLaunch = false): Block {
   if (!ownLaunch && launching.has(runtime)) return { reason: "login-in-progress" };

@@ -366,6 +366,7 @@ export async function readHistorySearchSource(
       }
     };
     const resolved = await resolveOwned();
+    const providerResolved = "providerResolved" in resolved;
     const nativeEvidence = (native: NativeSession) =>
       JSON.stringify([
         native.agent,
@@ -507,7 +508,12 @@ export async function readHistorySearchSource(
           const canReplay =
             permit() !== undefined && !appHistory() && !(await writer.refusal(true));
           const local = appHistory();
-          if (!canReplay || local || provider.optionalReadCommand() === null) {
+          const defaultReplay = canReplay && !local && provider.optionalReadCommand() !== null;
+          // The Antigravity provider resolver proves a shared-slot binding. A
+          // same-ID match in local summaries or default ACP cannot prove that source.
+          if (providerResolved && (local || defaultReplay))
+            throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
+          if (!defaultReplay) {
             await indexDocument(local);
             break;
           }
@@ -627,6 +633,8 @@ export async function readHistorySearchSource(
       current.transcript !== transcript
     )
       throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
+    if ("providerResolved" in current !== providerResolved)
+      throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
     if (nativeEvidence(current.native) !== originalNative)
       throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
     check();

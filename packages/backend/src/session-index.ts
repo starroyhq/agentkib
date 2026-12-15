@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
+  catalogSourceRetry,
   isCatalogSourceReason,
   REMOTE_ERROR_CODES,
   sessionCollection,
@@ -67,6 +68,7 @@ export class SessionIndex {
   #scanTail: Promise<void> = Promise.resolve();
   #classification = new Map<string, ReturnType<typeof setTimeout>>();
   #classificationRetryAfter = new Map<string, number>();
+  #sourceRetryAfter = new Map<string, number>();
   #reportedRecordIssues = new Set<string>();
   #changed?: ReturnType<typeof setTimeout>;
   #fullSourceChange = false;
@@ -140,6 +142,7 @@ export class SessionIndex {
     for (const timer of this.#classification.values()) clearTimeout(timer);
     this.#classification.clear();
     this.#classificationRetryAfter.clear();
+    this.#sourceRetryAfter.clear();
     if (this.#changed) clearTimeout(this.#changed);
     this.#changed = undefined;
     this.#fullSourceChange = false;
@@ -255,12 +258,14 @@ export class SessionIndex {
     const agents =
       sessionCollection(workspaceId) || pass.codexOnly ? ["codex" as const] : SESSION_AGENTS;
     const statuses = this.store.status(workspaceId);
+    const now = Date.now();
     return new Set(
       agents.filter(
         (agent) =>
           pass.force ||
-          (agent === "codex" && this.store.codexClassificationPending(workspaceId)) ||
-          !statuses.some((status) => status.agent === agent && status.freshness === "fresh"),
+          (now >= (this.#sourceRetryAfter.get(`${workspaceId}:${agent}`) ?? 0) &&
+            ((agent === "codex" && this.store.codexClassificationPending(workspaceId)) ||
+              !statuses.some((status) => status.agent === agent && status.freshness === "fresh"))),
       ),
     );
   }
@@ -444,6 +449,11 @@ export class SessionIndex {
     }, 50);
     this.#changed.unref?.();
   }
+  #deferSourceRetry(key: string, reasons: readonly string[]) {
+    if (reasons.some((reason) => catalogSourceRetry(reason) === "after-backoff"))
+      this.#sourceRetryAfter.set(key, Date.now() + CATALOG_SWEEP_INTERVAL_MS);
+    else this.#sourceRetryAfter.delete(key);
+  }
   async #scan(
     workspaceId: string,
     force: boolean,
@@ -455,29 +465,14 @@ export class SessionIndex {
     const collection = sessionCollection(workspaceId);
     const pendingClassification = this.store.codexClassificationPending(workspaceId);
     if (codexOnly && !pendingClassification) return this.store.list(workspaceId);
-    const agents = collection || codexOnly ? (["codex"] as const) : SESSION_AGENTS;
-    if (!force && !pendingClassification) {
-      const statuses = this.store.status(workspaceId);
-      if (
-        statuses.length === agents.length &&
-        statuses.every((status) => status.freshness === "fresh")
-      )
-        return this.store.list(workspaceId);
-    }
+    const due = (refresh.remaining = this.#due(workspaceId, { force, codexOnly }));
+    if (!due.size) return this.store.list(workspaceId);
     const workspace = collection ? workspaceId : this.store.workspacePath(workspaceId);
-    const statuses = new Map(
-      this.store.status(workspaceId).map((status) => [status.agent, status]),
-    );
-    refresh.remaining = this.#due(workspaceId, { force, codexOnly });
     let normalizedOwner: ReturnType<SessionStore["owner"]> | undefined;
-    for (const agent of agents) {
+    for (const agent of due) {
       this.#assertCurrent(epoch);
-      if (
-        !force &&
-        !(agent === "codex" && pendingClassification) &&
-        statuses.get(agent)?.freshness === "fresh"
-      )
-        continue;
+      const antigravity = agent === "antigravity";
+      const retryKey = `${workspaceId}:${agent}`;
       if (this.#sweepAgents.has(agent)) this.#observationGeneration = randomUUID();
       let listing: NativeListing;
       if (agent === "codex" && pendingClassification)
@@ -486,12 +481,11 @@ export class SessionIndex {
         // Explicit refreshes bypass this automatic-read interval.
         this.#classificationRetryAfter.set(workspaceId, Date.now() + 5_000);
       try {
-        listing =
-          agent === "antigravity"
-            ? await this.readers.list(agent, workspace, {
-                indexedSessionIds: this.store.indexedSessionIds(workspaceId, agent),
-              })
-            : await this.readers.list(agent, workspace);
+        listing = antigravity
+          ? await this.readers.list(agent, workspace, {
+              indexedSessionIds: this.store.indexedSessionIds(workspaceId, agent),
+            })
+          : await this.readers.list(agent, workspace);
         this.#assertCurrent(epoch);
         listing = this.readers.projectListing?.(agent, this.store, workspaceId, listing) ?? listing;
       } catch (error) {
@@ -506,7 +500,8 @@ export class SessionIndex {
           JSON.stringify([reason]),
           canRetrySessionSource(reason),
         );
-        refresh.remaining.delete(agent);
+        if (antigravity) this.#deferSourceRetry(retryKey, [reason]);
+        due.delete(agent);
         this.#sourceChanged(false);
         await new Promise<void>((resolve) => setImmediate(resolve));
         continue;
@@ -549,8 +544,11 @@ export class SessionIndex {
           JSON.stringify(failureReasons),
           failureReasons.some(canRetrySessionSource),
         );
+        if (antigravity) this.#deferSourceRetry(retryKey, failureReasons);
+      } else if (antigravity && !listing.incomplete && !listing.sourceFailed) {
+        this.#sourceRetryAfter.delete(retryKey);
       }
-      refresh.remaining.delete(agent);
+      due.delete(agent);
       // Let directory observers reconcile the committed changes. A scan can
       // finish with the same rows and coverage, including a repeated failure.
       this.#sourceChanged(false);

@@ -924,6 +924,90 @@ describe("cached directory refresh", () => {
       ),
     ).toEqual([source]);
   });
+  it("clears an old Antigravity warning only after complete coverage", async () => {
+    const agent = "antigravity";
+    const failure = REMOTE_ERROR_CODES.antigravityAcpList;
+    const previousSuccess = "2026-01-01T12:00:00Z";
+    let listing: NativeListing = {
+      sessions: [native(agent, "local")],
+      incomplete: true,
+      issues: [{ code: "antigravity-acp-disabled", scope: "source" }],
+    };
+    const f = fixture(async (source) =>
+      source === agent ? listing : { sessions: [], incomplete: false },
+    );
+    f.store.sync("workspace", agent, [native(agent, "cached")]);
+    f.store.failure("workspace", agent, JSON.stringify([failure]));
+    f.sql.run(
+      "UPDATE conversation_index_status SET last_success_at=? WHERE workspace_id=? AND agent=?",
+      previousSuccess,
+      "workspace",
+      agent,
+    );
+    // The durable binding projector can update its own row independently of native enumeration.
+    f.store.sync("workspace", agent, [native(agent, "managed")], false);
+    expect(f.store.status("workspace")).toContainEqual(
+      expect.objectContaining({ agent, last_success_at: previousSuccess }),
+    );
+
+    const rows = await f.index.refresh({ workspaceId: "workspace", force: true });
+    expect(rows.map(({ title }) => title).sort()).toEqual(["cached", "local", "managed"]);
+    expect(f.index.catalogSources(["workspace"])).toContainEqual({
+      workspaceId: "workspace",
+      agent,
+      complete: false,
+      reasons: [failure],
+    });
+
+    listing = {
+      sessions: [native(agent, "local")],
+      retainedSessionIds: [f.store.id(agent, "managed")],
+      incomplete: false,
+    };
+    const recovered = await f.index.refresh({ workspaceId: "workspace", force: true });
+    expect(recovered.map(({ title }) => title).sort()).toEqual(["local", "managed"]);
+    expect(f.index.catalogSources(["workspace"])).toContainEqual({
+      workspaceId: "workspace",
+      agent,
+      complete: true,
+    });
+  });
+
+  it("backs off the failed Antigravity source without blocking other workspaces or forced refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const agent = "antigravity";
+    const failure = REMOTE_ERROR_CODES.antigravityAcpList;
+    let ready = false;
+    const list = vi.fn(async (source: SessionAgent, workspace: string): Promise<NativeListing> =>
+      source === agent && workspace === "/fixture/project" && !ready
+        ? { sessions: [], incomplete: true, issues: [{ code: failure, scope: "source" }] }
+        : { sessions: [], incomplete: false },
+    );
+    const f = fixture(list);
+    f.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES ('other','/fixture/other','Other','healthy',?)",
+      new Date().toISOString(),
+    );
+    const scopedReads = () =>
+      list.mock.calls.filter(
+        ([source, workspace]) => source === agent && workspace === "/fixture/project",
+      );
+    await f.index.refresh({ workspaceId: "workspace" });
+    await f.index.refresh({ workspaceId: "workspace" });
+    expect(scopedReads()).toHaveLength(1);
+    expect(f.index.incompleteSources(["workspace"])).toEqual([{ workspaceId: "workspace", agent }]);
+
+    await f.index.refresh({ workspaceId: "other" });
+    expect(f.index.incompleteSources(["other"])).toEqual([]);
+    await f.index.refresh({ workspaceId: "workspace", force: true });
+    expect(scopedReads()).toHaveLength(2);
+
+    vi.setSystemTime(Date.now() + 5_000);
+    ready = true;
+    await f.index.refresh({ workspaceId: "workspace" });
+    expect(scopedReads()).toHaveLength(3);
+    expect(f.index.incompleteSources(["workspace"])).toEqual([]);
+  });
   it("checks aliases only in the due workspace and source without loading the whole catalog twice", async () => {
     const list = vi.fn(async () => ({
       sessions: [],

@@ -7,12 +7,10 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from "react";
-import { useDelayedBusy } from "./delayed-busy";
 import type { SessionIndexEntry } from "./session-index-source";
 import "./session-index-rail.css";
 
 const rowHeight = 10;
-const earlier = Symbol("earlier");
 const indexLabels: Record<string, string> = {
   "en-US": "Session index",
   "zh-CN": "会话索引",
@@ -30,9 +28,6 @@ type SessionIndexRailProps = {
   host: SessionIndexHost;
   entries: readonly SessionIndexEntry[];
   locale: string;
-  earlierLabel: string;
-  loadingEarlier: boolean;
-  onLoadEarlier?: () => void | Promise<void>;
 };
 
 export function SessionIndexRail(props: SessionIndexRailProps) {
@@ -154,20 +149,16 @@ function VisibleIndex({
   host,
   entries,
   locale,
-  earlierLabel,
-  loadingEarlier,
-  onLoadEarlier,
   height,
 }: SessionIndexRailProps & { height: number }) {
   const label = indexLabels[locale] ?? indexLabels["en-US"]!;
   const layer = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const popup = useRef<HTMLButtonElement>(null);
-  const earlierButton = useRef<HTMLButtonElement>(null);
   const buttons = useRef(new Map<string, HTMLButtonElement>());
-  const pendingFocus = useRef<string | typeof earlier | null>(null);
+  const pendingFocus = useRef<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const [focused, setFocused] = useState<string | typeof earlier>();
+  const [focused, setFocused] = useState<string>();
   const [hovered, setHovered] = useState<string>();
   const [previewId, setPreviewId] = useState<string>();
   const [popupTop, setPopupTop] = useState(16);
@@ -180,7 +171,6 @@ function VisibleIndex({
   const focusIndex = entries.findIndex((entry) => entry.id === focused);
   const rovingIndex = focusIndex < 0 ? activeIndex : focusIndex;
   const hoverIndex = entries.findIndex((entry) => entry.id === hovered);
-  const showLoading = useDelayedBusy(loadingEarlier);
   const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
 
   function measureTrack() {
@@ -212,12 +202,9 @@ function VisibleIndex({
     }
   }, [activeIndex, entries.length]);
   useLayoutEffect(() => {
-    if (focused === earlier && !onLoadEarlier) {
-      buttons.current.get(entries[activeIndex]!.id)?.focus({ preventScroll: true });
-    }
     const target = pendingFocus.current;
     if (target === null) return;
-    const button = target === earlier ? earlierButton.current : buttons.current.get(target);
+    const button = buttons.current.get(target);
     if (!button) return;
     pendingFocus.current = null;
     button.focus({ preventScroll: true });
@@ -268,24 +255,18 @@ function VisibleIndex({
       close(0);
       return;
     }
-    const index = focused === earlier ? -1 : rovingIndex;
     if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
-    if (event.key === "ArrowUp" && index === 0 && earlierButton.current) {
-      earlierButton.current.focus({ preventScroll: true });
-      close(0);
-    } else {
-      focus(
-        event.key === "Home"
-          ? 0
-          : event.key === "End"
-            ? entries.length - 1
-            : Math.min(
-                entries.length - 1,
-                Math.max(0, index + (event.key === "ArrowDown" ? 1 : -1)),
-              ),
-      );
-    }
+    focus(
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? entries.length - 1
+          : Math.min(
+              entries.length - 1,
+              Math.max(0, rovingIndex + (event.key === "ArrowDown" ? 1 : -1)),
+            ),
+    );
   }
 
   const virtual = entries.length > 200;
@@ -318,26 +299,6 @@ function VisibleIndex({
       onKeyDown={onKey}
     >
       <nav aria-label={label} className="session-index" onMouseLeave={() => close(120)}>
-        {onLoadEarlier && (
-          <button
-            ref={earlierButton}
-            type="button"
-            aria-label={earlierLabel}
-            aria-busy={loadingEarlier || undefined}
-            aria-disabled={loadingEarlier || undefined}
-            tabIndex={focused === earlier ? 0 : -1}
-            onFocus={() => setFocused(earlier)}
-            onMouseEnter={() => close(0)}
-            className={`session-index-earlier focus-visible:ring-3 focus-visible:ring-ring/50 ${showLoading ? "motion-safe:animate-pulse" : ""}`}
-            onClick={() => {
-              if (!loadingEarlier) void onLoadEarlier();
-            }}
-          >
-            <span />
-            <span />
-            <span />
-          </button>
-        )}
         <div ref={list} className="session-index-list" style={fade} onScroll={measureTrack}>
           <div className="relative w-9" style={{ height: totalHeight }}>
             {mounted.map((index) => {
@@ -354,7 +315,7 @@ function VisibleIndex({
                   className="session-index-item focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-inset"
                   aria-label={entry.title || label}
                   aria-current={activeIndex === index ? "location" : undefined}
-                  tabIndex={focused !== earlier && rovingIndex === index ? 0 : -1}
+                  tabIndex={rovingIndex === index ? 0 : -1}
                   style={{ top: index * rowHeight }}
                   onMouseEnter={() => show(entry.id, false)}
                   onFocus={(event) => {

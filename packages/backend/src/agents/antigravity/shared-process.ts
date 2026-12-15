@@ -129,6 +129,9 @@ export class AntigravitySharedProcess {
   get promptAttachmentSupport() {
     return this.#current?.client.promptAttachmentSupport;
   }
+  get allSlotsAwaitingApproval() {
+    return this.#current?.client.allSlotsAwaitingApproval ?? false;
+  }
 
   /** Explicit recovery only. An intent has no identity with which to prove exit. */
   abandonIntent(expected: SharedSlotLeaseHandle): boolean {

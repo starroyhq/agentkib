@@ -541,7 +541,17 @@ describe("offline Antigravity histories", () => {
       expect(spawn).not.toHaveBeenCalled();
 
       change(true);
+      writer.mockResolvedValueOnce("session-open-elsewhere");
       await index.refresh({ workspaceId: "workspace", force: true });
+      expect(spawn).not.toHaveBeenCalled();
+      expect(backend.sessions.get(cachedId)).toMatchObject({ agent: "antigravity" });
+      expect(index.catalogSources(["workspace"])).toContainEqual({
+        workspaceId: "workspace",
+        agent: "antigravity",
+        complete: false,
+        reasons: ["antigravity-acp-list"],
+      });
+      await index.refresh({ workspaceId: "workspace" });
       expect(spawn).toHaveBeenCalledTimes(1);
       spawn.mockClear();
       await history.readEvents(ID, null, 20, f.workspace);

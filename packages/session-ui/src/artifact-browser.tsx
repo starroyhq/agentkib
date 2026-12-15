@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentProps,
@@ -38,7 +39,7 @@ import type { Select as SelectPrimitive } from "@base-ui/react/select";
 import type { Tabs as TabsPrimitive } from "@base-ui/react/tabs";
 import { artifactCopy } from "./artifact-copy";
 import { LoadingSkeleton } from "./loading-feedback";
-import { ArtifactPanel, type ArtifactPanelProps } from "./artifact-panel";
+import { ArtifactPanel, useArtifactPanelOpen, type ArtifactPanelProps } from "./artifact-panel";
 import type { TranscriptPreviewRequest } from "./transcript-file-links";
 import type { InteractionLocale } from "./interaction-model";
 import { useSessionPlatform } from "./session-platform";
@@ -87,7 +88,7 @@ export interface ArtifactBrowserControls {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   showTrigger?: boolean;
-  alternate?: { labelledBy: string; onClose: () => void; content: ReactNode };
+  alternate?: { labelledBy: string; onClose: () => void; onExit?: () => void; content: ReactNode };
   previewOnly?: ArtifactEntry;
   reference?: { serial: number; path: string; lines?: FileReferenceLines };
   linkRequest?: TranscriptPreviewRequest;
@@ -114,14 +115,9 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
     access?.accountLogin?.bound,
     access?.accountLogin?.accountId,
   ]);
-  // Closing clears the link immediately. Keep only the key until the next open so the
-  // outgoing column can finish its exit. A scope change still unmounts it immediately.
-  const serial = controls.reference?.serial;
-  const [browserSerial, setBrowserSerial] = useState(serial);
-  if (controls.open !== false && serial !== browserSerial) setBrowserSerial(serial);
   return (
     <ArtifactBrowser
-      key={JSON.stringify([scope, browserSerial])}
+      key={scope}
       {...controls}
       session={session}
       surface={kind}
@@ -218,8 +214,13 @@ export function ArtifactBrowser({
   } = components;
   const copy = artifactCopy(locale, surface);
   const titleId = useId();
+  const panelOpen = useArtifactPanelOpen();
+  const previewExiting = !!previewOnly && !panelOpen;
   const [localOpen, setLocalOpen] = useState(false);
-  const open = (controlledOpen ?? localOpen) && Boolean(access?.device?.files);
+  const filesAllowed = Boolean(access?.device?.files);
+  const open = (controlledOpen ?? localOpen) && filesAllowed;
+  // Back changes content in place if the authorized file view still needs the column.
+  const displayedAlternate = open && alternate?.onExit ? undefined : alternate;
   const setOpen = useCallback(
     (value: boolean) => {
       setLocalOpen(value);
@@ -230,7 +231,16 @@ export function ArtifactBrowser({
   const [resolvedRoots, setRoots] = useState<Root[]>();
   const roots = resolvedRoots ?? [];
   const [browsedWorkspaceId, setWorkspaceId] = useState("");
-  const workspaceId = previewOnly ? (current?.workspace_id ?? "") : browsedWorkspaceId;
+  // Keep the column mounted across links, including a reversal during exit. A new
+  // reference must resolve its own directory before it can issue a file request.
+  const serial = reference?.serial;
+  const [browserSerial, setBrowserSerial] = useState(serial);
+  const changingFile = open && serial !== browserSerial;
+  const workspaceId = previewOnly
+    ? (current?.workspace_id ?? "")
+    : changingFile
+      ? ""
+      : browsedWorkspaceId;
   const previewAllowed = livePreview != null;
   const views = previewAllowed ? VIEWS : VIEWS.filter((view) => view !== "preview");
   const [selectedTab, setTab] = useState<(typeof VIEWS)[number]>(
@@ -288,6 +298,19 @@ export function ArtifactBrowser({
     setTextPreview(undefined);
     playback.current = { time: 0, playing: false };
   }, [stopMedia]);
+  useLayoutEffect(() => {
+    if (!changingFile) return;
+    setBrowserSerial(serial);
+    openedReference.current = false;
+    resetPreview();
+    setRoots(undefined);
+    setWorkspaceId("");
+    setTab(linkSequence !== undefined ? "preview" : "artifacts");
+    setKind("worktree");
+    setOid("");
+    setError(undefined);
+    setLoading(false);
+  }, [changingFile, serial, linkSequence, resetPreview]);
   useEffect(() => () => stopMedia(), [stopMedia]);
   useEffect(() => {
     if (!access?.device?.files) setOpen(false);
@@ -467,6 +490,7 @@ export function ArtifactBrowser({
   }, [open, workspaceId, tab, kind, selected, current?.workspace_id, load, previewOnly, reference]);
   const preview = useCallback(
     async (item: ArtifactEntry) => {
+      if (!open || previewExiting) return;
       if (item.kind === "directory") return load(item.id);
       requests.current?.abort();
       const abort = new AbortController();
@@ -484,14 +508,21 @@ export function ArtifactBrowser({
         if (g === generation.current) setLoading(false);
       }
     },
-    [load, resetPreview, readPreview, message],
+    [load, resetPreview, readPreview, message, open, previewExiting],
   );
+  useLayoutEffect(() => {
+    if (!previewExiting) return;
+    // Keep the last rendered state, including a pending spinner.
+    generation.current++;
+    requests.current?.abort();
+    media.current?.pause();
+  }, [previewExiting]);
   useEffect(() => {
-    if (open && workspaceId && previewOnly) void preview(previewOnly);
-  }, [open, workspaceId, previewOnly, preview]);
+    if (open && workspaceId && previewOnly && !previewExiting) void preview(previewOnly);
+  }, [open, workspaceId, previewOnly, previewExiting, preview]);
   // Renew only through the authenticated parent. The untrusted document never receives control credentials.
   useEffect(() => {
-    if (!open || !ticket || !entry) return;
+    if (!open || previewExiting || !ticket || !entry) return;
     const g = generation.current;
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -506,6 +537,7 @@ export function ArtifactBrowser({
       Math.max(0, ticket.expiresAt - Date.now()),
     );
     const renew = () => {
+      if (g !== generation.current || abort.signal.aborted) return;
       void client
         .request<ArtifactTicket>(
           "artifact-tickets",
@@ -542,9 +574,9 @@ export function ArtifactBrowser({
       clearTimeout(expiry);
       abort.abort();
     };
-  }, [open, ticket, entry, workspaceId, client, copy, message]);
+  }, [open, previewExiting, ticket, entry, workspaceId, client, copy, message]);
   async function downloadFile() {
-    if (!entry) return;
+    if (!open || previewExiting || !entry) return;
     const g = generation.current;
     try {
       const result = await client.request<ArtifactTicket>(
@@ -640,11 +672,11 @@ export function ArtifactBrowser({
         </div>
         <ArtifactPreview
           entry={entry}
-          ticket={ticket}
+          ticket={previewExiting && ticket?.kind === "html" ? undefined : ticket}
           {...textPreview}
           onMediaRef={setMedia}
-          onLoadedMetadata={restorePlayback}
-          onMediaError={() => setError({ text: copy.mediaError })}
+          onLoadedMetadata={previewExiting ? undefined : restorePlayback}
+          onMediaError={previewExiting ? undefined : () => setError({ text: copy.mediaError })}
           openLabel={copy.open}
         />
       </div>
@@ -673,273 +705,269 @@ export function ArtifactBrowser({
   }
   return (
     <>
-      {showTrigger && access?.device?.files && (
+      {showTrigger && filesAllowed && (
         <Button variant="ghost" className="min-h-11" onClick={() => setOpen(true)}>
           <FolderOpen size={16} />
           {copy.title}
         </Button>
       )}
-      {(access?.device?.files || alternate) && (
-        <ArtifactPanel
-          open={open || !!alternate}
-          releaseOnClose={tab === "preview" || entry?.previewKind === "html"}
-          alternate={alternate?.content}
-          labelledBy={alternate?.labelledBy ?? titleId}
-          onClose={alternate?.onClose ?? (() => setOpen(false))}
-        >
-          <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5">
-            <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <SheetTitle id={titleId} className="min-w-0 flex-1 truncate text-[13px] font-semibold">
-              {copy.title}
-            </SheetTitle>
-            <SheetClose
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-8 shrink-0 rounded-md text-muted-foreground"
-                  aria-label={copy.close}
-                  title={copy.close}
-                />
-              }
-            >
-              <X className="size-4" aria-hidden="true" />
-            </SheetClose>
-          </header>
-          <Tabs
-            value={tab}
-            onValueChange={(value) => setTab(value as typeof tab)}
-            className="min-h-0 flex-1 gap-0"
+      {/* Keep the closed panel mounted long enough to reset dock motion state.
+          A permission change still discards any retained file view immediately. */}
+      <ArtifactPanel
+        key={filesAllowed ? "files" : "activity"}
+        open={displayedAlternate ? !displayedAlternate.onExit : open}
+        releaseOnClose={tab === "preview" || entry?.previewKind === "html"}
+        alternate={displayedAlternate?.content}
+        onAlternateExit={alternate?.onExit}
+        labelledBy={displayedAlternate?.labelledBy ?? titleId}
+        onClose={displayedAlternate?.onClose ?? (() => setOpen(false))}
+      >
+        <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-border/60 px-3 py-1.5">
+          <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <SheetTitle id={titleId} className="min-w-0 flex-1 truncate text-[13px] font-semibold">
+            {copy.title}
+          </SheetTitle>
+          <SheetClose
+            render={
+              <Button
+                variant="ghost"
+                size="icon"
+                className="size-8 shrink-0 rounded-md text-muted-foreground"
+                aria-label={copy.close}
+                title={copy.close}
+              />
+            }
           >
-            <div className="shrink-0 border-b border-border/60 px-3 pt-2">
-              <div className="flex min-w-0 items-center">
-                <label className="flex min-w-0 flex-1 items-center gap-3">
-                  <span className="shrink-0 text-[11px] text-muted-foreground">
-                    {copy.directory}
-                  </span>
+            <X className="size-4" aria-hidden="true" />
+          </SheetClose>
+        </header>
+        <Tabs
+          key={browserSerial}
+          value={tab}
+          onValueChange={(value) => setTab(value as typeof tab)}
+          className="min-h-0 flex-1 gap-0"
+        >
+          <div className="shrink-0 border-b border-border/60 px-3 pt-2">
+            <div className="flex min-w-0 items-center">
+              <label className="flex min-w-0 flex-1 items-center gap-3">
+                <span className="shrink-0 text-[11px] text-muted-foreground">{copy.directory}</span>
+                <Select
+                  items={roots.map((workspace) => ({
+                    value: workspace.id,
+                    label: workspace.name,
+                  }))}
+                  value={workspaceId || null}
+                  onValueChange={(value) => value !== null && setWorkspaceId(value)}
+                >
+                  <SelectTrigger
+                    aria-label={copy.directory}
+                    className="min-w-0 flex-1 rounded-md border-border/70 bg-background px-2 text-xs shadow-none focus-visible:ring-2"
+                  >
+                    <SelectValue className="min-w-0 truncate" placeholder={copy.directory} />
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    {roots.map((workspace) => (
+                      <SelectItem key={workspace.id} value={workspace.id}>
+                        {workspace.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </label>
+            </div>
+            {!roots.length && !loading && !error && (
+              <p className="pt-2 text-xs text-muted-foreground">{copy.authorize}</p>
+            )}
+            <TabsList
+              variant="line"
+              className={`mt-2 grid h-9 w-full gap-0 p-0 ${views.length === 4 ? "grid-cols-4" : "grid-cols-3"}`}
+              aria-label={copy.views}
+            >
+              {views.map((value) => (
+                <TabsTrigger
+                  key={value}
+                  value={value}
+                  title={copy[value]}
+                  className="h-9 min-w-0 px-1 text-xs after:bg-primary group-data-horizontal/tabs:after:inset-x-3 group-data-horizontal/tabs:after:bottom-0 group-data-horizontal/tabs:after:h-px group-data-[variant=line]/tabs-list:focus-visible:bg-accent"
+                >
+                  <span className="min-w-0 truncate">{copy[value]}</span>
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </div>
+          <TabsContent
+            value={tab}
+            className={
+              tab === "preview"
+                ? "flex min-h-0 flex-1 flex-col"
+                : "min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
+            }
+          >
+            {tab === "preview" && open && livePreview}
+            {tab === "diff" && (
+              <>
+                <div className="flex items-center gap-2">
                   <Select
-                    items={roots.map((workspace) => ({
-                      value: workspace.id,
-                      label: workspace.name,
-                    }))}
-                    value={workspaceId || null}
-                    onValueChange={(value) => value !== null && setWorkspaceId(value)}
+                    items={[
+                      { value: "worktree", label: copy.worktree },
+                      { value: "staged", label: copy.staged },
+                      { value: "commit", label: copy.commit },
+                    ]}
+                    value={kind}
+                    onValueChange={(value) => value !== null && setKind(value)}
                   >
                     <SelectTrigger
-                      aria-label={copy.directory}
-                      className="min-w-0 flex-1 rounded-md border-border/70 bg-background px-2 text-xs shadow-none focus-visible:ring-2"
+                      aria-label={copy.diffKind}
+                      className="h-11 w-full bg-background text-sm sm:h-9"
                     >
-                      <SelectValue className="min-w-0 truncate" placeholder={copy.directory} />
+                      <SelectValue />
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
-                      {roots.map((workspace) => (
-                        <SelectItem key={workspace.id} value={workspace.id}>
-                          {workspace.name}
-                        </SelectItem>
-                      ))}
+                      <SelectItem value="worktree">{copy.worktree}</SelectItem>
+                      <SelectItem value="staged">{copy.staged}</SelectItem>
+                      <SelectItem value="commit">{copy.commit}</SelectItem>
                     </SelectContent>
                   </Select>
-                </label>
-              </div>
-              {!roots.length && !loading && !error && (
-                <p className="pt-2 text-xs text-muted-foreground">{copy.authorize}</p>
-              )}
-              <TabsList
-                variant="line"
-                className={`mt-2 grid h-9 w-full gap-0 p-0 ${views.length === 4 ? "grid-cols-4" : "grid-cols-3"}`}
-                aria-label={copy.views}
-              >
-                {views.map((value) => (
-                  <TabsTrigger
-                    key={value}
-                    value={value}
-                    title={copy[value]}
-                    className="h-9 min-w-0 px-1 text-xs after:bg-primary group-data-horizontal/tabs:after:inset-x-3 group-data-horizontal/tabs:after:bottom-0 group-data-horizontal/tabs:after:h-px group-data-[variant=line]/tabs-list:focus-visible:bg-accent"
-                  >
-                    <span className="min-w-0 truncate">{copy[value]}</span>
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-            </div>
-            <TabsContent
-              value={tab}
-              className={
-                tab === "preview"
-                  ? "flex min-h-0 flex-1 flex-col"
-                  : "min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
-              }
-            >
-              {tab === "preview" && open && livePreview}
-              {tab === "diff" && (
-                <>
-                  <div className="flex items-center gap-2">
-                    <Select
-                      items={[
-                        { value: "worktree", label: copy.worktree },
-                        { value: "staged", label: copy.staged },
-                        { value: "commit", label: copy.commit },
-                      ]}
-                      value={kind}
-                      onValueChange={(value) => value !== null && setKind(value)}
-                    >
-                      <SelectTrigger
-                        aria-label={copy.diffKind}
-                        className="h-11 w-full bg-background text-sm sm:h-9"
-                      >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent alignItemWithTrigger={false}>
-                        <SelectItem value="worktree">{copy.worktree}</SelectItem>
-                        <SelectItem value="staged">{copy.staged}</SelectItem>
-                        <SelectItem value="commit">{copy.commit}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  {kind === "commit" && (
-                    <label className="block space-y-2 text-sm">
-                      {copy.commitSha}
-                      <Input
-                        className="block h-11 w-full rounded-lg border bg-background px-3 text-sm sm:h-9"
-                        value={oid}
-                        onChange={(e) => setOid(e.target.value)}
-                      />
-                      <Button
-                        className="min-h-11"
-                        disabled={loading || !oid}
-                        onClick={() => void load()}
-                      >
-                        {copy.view}
-                      </Button>
-                    </label>
-                  )}
-                  {diff && (
-                    <>
-                      {(diff.binary || diff.submodule || diff.encoding_lossy || diff.truncated) && (
-                        <p className="text-sm">{copy.partial}</p>
-                      )}
-                      <pre className="max-h-[60dvh] max-w-full overflow-auto rounded border p-3 text-xs">
-                        {diff.patch || copy.noChanges}
-                      </pre>
-                    </>
-                  )}
-                  {diff === null && <p className="text-sm">{copy.noDiff}</p>}
-                </>
-              )}
-              {error && tab !== "preview" && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <p role="alert" className="break-words text-sm text-destructive-text">
-                    {error.text}
-                  </p>
-                  {error.retry && (
-                    <Button
-                      variant="outline"
-                      size="content"
-                      disabled={loading}
-                      onClick={error.retry}
-                    >
-                      {copy.retry}
-                    </Button>
-                  )}
                 </div>
-              )}
-              {loading &&
-                tab !== "preview" &&
-                (entry
-                  ? !ticket
-                  : tab === "diff"
-                    ? !diff
-                    : tab === "files"
-                      ? !listing
-                      : !artifacts.length) && (
-                  <LoadingSkeleton
-                    label={copy.loading}
-                    layout={entry || tab === "diff" ? "code" : "list"}
-                  />
-                )}
-              {fileView && !entry && (
-                <div className="min-w-0 space-y-3">
-                  {tab === "files" && listing?.parentId && (
+                {kind === "commit" && (
+                  <label className="block space-y-2 text-sm">
+                    {copy.commitSha}
+                    <Input
+                      className="block h-11 w-full rounded-lg border bg-background px-3 text-sm sm:h-9"
+                      value={oid}
+                      onChange={(e) => setOid(e.target.value)}
+                    />
                     <Button
-                      className="h-11 gap-2 px-2 text-xs text-muted-foreground sm:h-9"
-                      variant="ghost"
-                      disabled={loading}
-                      onClick={() => void load(listing.parentId)}
+                      className="min-h-11"
+                      disabled={loading || !oid}
+                      onClick={() => void load()}
                     >
-                      <ArrowLeft className="size-3.5" aria-hidden="true" />
-                      {copy.parent}
+                      {copy.view}
                     </Button>
-                  )}
-                  <ul className="min-w-0 divide-y divide-border/60">
-                    {(tab === "files" ? (listing?.entries ?? []) : artifacts).map((item) => {
-                      const Icon =
-                        item.kind === "directory"
-                          ? Folder
-                          : item.previewKind === "image"
-                            ? Image
-                            : item.previewKind === "text"
-                              ? FileText
-                              : File;
-                      return (
-                        <li key={item.id} className="min-w-0">
-                          <Button
-                            variant="ghost"
-                            size="content"
-                            disabled={loading}
-                            className="group flex min-h-14 w-full min-w-0 items-center justify-start gap-3 rounded-lg px-2 py-2.5 text-left font-normal hover:bg-muted/60"
-                            aria-label={item.name}
-                            title={item.name}
-                            onClick={() => void preview(item)}
-                          >
-                            <Icon
-                              className="size-4 shrink-0 text-muted-foreground"
-                              aria-hidden="true"
-                            />
-                            <span className="min-w-0 flex-1 truncate text-sm">{item.name}</span>
-                            {item.kind === "file" && (
-                              <span
-                                className="shrink-0 text-[11px] tabular-nums text-muted-foreground"
-                                aria-hidden="true"
-                              >
-                                {formatFileSize(item.size, locale)}
-                              </span>
-                            )}
-                            <ChevronRight
-                              className="size-3.5 shrink-0 text-muted-foreground/50 group-hover:text-foreground"
-                              aria-hidden="true"
-                            />
-                          </Button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                  {!error &&
-                    !loading &&
-                    !(tab === "files" ? listing?.entries.length : artifacts.length) && (
-                      <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed px-4 py-8 text-center text-muted-foreground">
-                        <FolderOpen className="size-5" aria-hidden="true" />
-                        <p className="text-xs">{copy.empty}</p>
-                      </div>
+                  </label>
+                )}
+                {diff && (
+                  <>
+                    {(diff.binary || diff.submodule || diff.encoding_lossy || diff.truncated) && (
+                      <p className="text-sm">{copy.partial}</p>
                     )}
-                  {tab === "artifacts" && cursor && (
-                    <div className="space-y-2 border-t pt-3">
-                      <p className="text-xs leading-5 text-muted-foreground">{copy.earlierHint}</p>
-                      <Button
-                        className="min-h-11 w-full gap-2 rounded-lg text-xs sm:min-h-9"
-                        variant="ghost"
-                        disabled={loading}
-                        onClick={() => void load(undefined, cursor)}
-                      >
-                        {copy.earlier}
-                      </Button>
+                    <pre className="max-h-[60dvh] max-w-full overflow-auto rounded border p-3 text-xs">
+                      {diff.patch || copy.noChanges}
+                    </pre>
+                  </>
+                )}
+                {diff === null && <p className="text-sm">{copy.noDiff}</p>}
+              </>
+            )}
+            {error && tab !== "preview" && (
+              <div className="flex flex-wrap items-center gap-2">
+                <p role="alert" className="break-words text-sm text-destructive-text">
+                  {error.text}
+                </p>
+                {error.retry && (
+                  <Button variant="outline" size="content" disabled={loading} onClick={error.retry}>
+                    {copy.retry}
+                  </Button>
+                )}
+              </div>
+            )}
+            {loading &&
+              tab !== "preview" &&
+              (entry
+                ? !ticket
+                : tab === "diff"
+                  ? !diff
+                  : tab === "files"
+                    ? !listing
+                    : !artifacts.length) && (
+                <LoadingSkeleton
+                  label={copy.loading}
+                  layout={entry || tab === "diff" ? "code" : "list"}
+                />
+              )}
+            {fileView && !entry && (
+              <div className="min-w-0 space-y-3">
+                {tab === "files" && listing?.parentId && (
+                  <Button
+                    className="h-11 gap-2 px-2 text-xs text-muted-foreground sm:h-9"
+                    variant="ghost"
+                    disabled={loading}
+                    onClick={() => void load(listing.parentId)}
+                  >
+                    <ArrowLeft className="size-3.5" aria-hidden="true" />
+                    {copy.parent}
+                  </Button>
+                )}
+                <ul className="min-w-0 divide-y divide-border/60">
+                  {(tab === "files" ? (listing?.entries ?? []) : artifacts).map((item) => {
+                    const Icon =
+                      item.kind === "directory"
+                        ? Folder
+                        : item.previewKind === "image"
+                          ? Image
+                          : item.previewKind === "text"
+                            ? FileText
+                            : File;
+                    return (
+                      <li key={item.id} className="min-w-0">
+                        <Button
+                          variant="ghost"
+                          size="content"
+                          disabled={loading}
+                          className="group flex min-h-14 w-full min-w-0 items-center justify-start gap-3 rounded-lg px-2 py-2.5 text-left font-normal hover:bg-muted/60"
+                          aria-label={item.name}
+                          title={item.name}
+                          onClick={() => void preview(item)}
+                        >
+                          <Icon
+                            className="size-4 shrink-0 text-muted-foreground"
+                            aria-hidden="true"
+                          />
+                          <span className="min-w-0 flex-1 truncate text-sm">{item.name}</span>
+                          {item.kind === "file" && (
+                            <span
+                              className="shrink-0 text-[11px] tabular-nums text-muted-foreground"
+                              aria-hidden="true"
+                            >
+                              {formatFileSize(item.size, locale)}
+                            </span>
+                          )}
+                          <ChevronRight
+                            className="size-3.5 shrink-0 text-muted-foreground/50 group-hover:text-foreground"
+                            aria-hidden="true"
+                          />
+                        </Button>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {!error &&
+                  !loading &&
+                  !(tab === "files" ? listing?.entries.length : artifacts.length) && (
+                    <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed px-4 py-8 text-center text-muted-foreground">
+                      <FolderOpen className="size-5" aria-hidden="true" />
+                      <p className="text-xs">{copy.empty}</p>
                     </div>
                   )}
-                </div>
-              )}
-              {fileView && previewContent(true)}
-            </TabsContent>
-          </Tabs>
-        </ArtifactPanel>
-      )}
+                {tab === "artifacts" && cursor && (
+                  <div className="space-y-2 border-t pt-3">
+                    <p className="text-xs leading-5 text-muted-foreground">{copy.earlierHint}</p>
+                    <Button
+                      className="min-h-11 w-full gap-2 rounded-lg text-xs sm:min-h-9"
+                      variant="ghost"
+                      disabled={loading}
+                      onClick={() => void load(undefined, cursor)}
+                    >
+                      {copy.earlier}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+            {fileView && previewContent(true)}
+          </TabsContent>
+        </Tabs>
+      </ArtifactPanel>
     </>
   );
 }

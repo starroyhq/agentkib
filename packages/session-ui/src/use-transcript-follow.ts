@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { nestedScrollOwnsInput } from "./transcript-scroll-target";
 
 const NEAR_END = 96;
 const INPUT_WINDOW_MS = 500;
@@ -248,23 +249,6 @@ export function useTranscriptFollow({
       previousTop = viewport.scrollTop;
       if (up && distance() >= NEAR_END) setFollowing(false);
     };
-    const nestedScroll = (target: EventTarget | null, up: boolean) => {
-      for (
-        let node = target instanceof Element ? target : null;
-        node && node !== viewport;
-        node = node.parentElement
-      ) {
-        if (!(node instanceof HTMLElement)) continue;
-        const overflow = getComputedStyle(node).overflowY;
-        if (
-          ["auto", "scroll", "overlay"].includes(overflow) &&
-          node.scrollHeight > node.clientHeight &&
-          (up ? node.scrollTop > 0 : node.scrollTop + node.clientHeight < node.scrollHeight)
-        )
-          return true;
-      }
-      return false;
-    };
     const scroll = (event: Event) => {
       if (event.target !== viewport) return;
       const top = viewport.scrollTop;
@@ -279,7 +263,8 @@ export function useTranscriptFollow({
     };
     const wheel = (event: WheelEvent) => {
       if (event.defaultPrevented || event.ctrlKey || event.deltaY === 0) return;
-      if (!nestedScroll(event.target, event.deltaY < 0)) intent(event.deltaY < 0);
+      if (!nestedScrollOwnsInput(event.target, viewport, event.deltaY < 0))
+        intent(event.deltaY < 0);
     };
     const keydown = (event: KeyboardEvent) => {
       const target = event.target;
@@ -292,7 +277,7 @@ export function useTranscriptFollow({
       const up =
         ["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey);
       const down = ["ArrowDown", "PageDown", "End", " "].includes(event.key);
-      if ((up || down) && !nestedScroll(target, up)) intent(up);
+      if ((up || down) && !nestedScrollOwnsInput(target, viewport, up)) intent(up);
     };
     const pointerdown = (event: PointerEvent) => {
       // Overlay scrollbars have no offsetWidth/clientWidth difference. Their
@@ -314,7 +299,7 @@ export function useTranscriptFollow({
     const touchmove = (event: TouchEvent) => {
       const next = event.touches[0]?.clientY;
       if (next === undefined) return;
-      touching = !nestedScroll(event.target, next > touchY);
+      touching = !nestedScrollOwnsInput(event.target, viewport, next > touchY);
       if (touching) intent(next > touchY);
       touchY = next;
     };

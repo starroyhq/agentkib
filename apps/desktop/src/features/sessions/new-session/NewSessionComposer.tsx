@@ -373,10 +373,8 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   }
 
   const terminalDetail = session.failure?.detail?.replaceAll("_", "-");
-  const terminalAction = sessionCreationDescription(agent)?.terminalAction?.(
-    terminalDetail,
-    locale,
-  );
+  const creation = sessionCreationDescription(agent);
+  const terminalAction = creation?.terminalAction?.(terminalDetail, locale);
   const openTerminal = async () => {
     if (!terminalAction || !terminalDetail || !workspace) return;
     try {
@@ -406,10 +404,12 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
         ) : undefined
       }
     >
-      {session.failure.detail === "dsh-create-model-not-applied" ||
-      isNewSessionPermissionFailure(session.failure.detail)
-        ? session.failure.reason
-        : fillCopy(copy.notCreated, { reason: session.failure.reason })}
+      {session.failure.detail === "session-busy" && creation?.busy
+        ? creation.busy[locale]
+        : session.failure.detail === "dsh-create-model-not-applied" ||
+            isNewSessionPermissionFailure(session.failure.detail)
+          ? session.failure.reason
+          : fillCopy(copy.notCreated, { reason: session.failure.reason })}
       {terminalNote && terminalNote.detail === terminalDetail && (
         <span className="mt-1 block">{terminalNote.text}</span>
       )}

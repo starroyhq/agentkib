@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FolderOpen, MoreHorizontal, SlidersHorizontal, SquarePen } from "lucide-react";
+import { FolderOpen, MoreHorizontal, RotateCcw, SlidersHorizontal, SquarePen } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "cn";
 import { api } from "@/core/api";
@@ -32,19 +32,20 @@ export function revealWorkspaceLabelKey() {
 
 export function SessionWorkspaceMenu({
   workspace,
+  localProject,
+  onResetOrder,
   open,
   onOpenChange,
   onMenuOpenChange,
 }: {
   workspace: WorkspaceSummary;
+  localProject: boolean;
+  onResetOrder?: () => void;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   onMenuOpenChange?: (open: boolean) => void;
 }) {
-  const { localizeMessage, tr } = useI18n();
-  const hub = useSessionHub();
-  const appNav = useOptionalAppNavigationContext();
-  const { state: newSessionState } = useDesktopNewSessionEntry(hub);
+  const { tr } = useI18n();
   const [localOpen, setLocalOpen] = useState(false);
   const menuOpen = open ?? localOpen;
   const setMenuOpen = (next: boolean) => {
@@ -52,7 +53,6 @@ export function SessionWorkspaceMenu({
     onOpenChange?.(next);
     onMenuOpenChange?.(next);
   };
-  const canCreate = newSessionState === "ready";
   return (
     <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
       <DropdownMenuTrigger
@@ -65,7 +65,7 @@ export function SessionWorkspaceMenu({
             title={tr("common.moreActions")}
             data-workspace-menu-trigger={workspace.id}
             className={cn(
-              "mr-1 grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 group-hover/workspace:opacity-100 group-focus-within/workspace:opacity-100",
+              "mr-1 grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 group-hover/workspace:opacity-100 group-focus-within/workspace:opacity-100 [@media(hover:none)]:opacity-100",
               menuOpen && "bg-sidebar-accent text-foreground opacity-100",
             )}
           />
@@ -74,40 +74,62 @@ export function SessionWorkspaceMenu({
         <MoreHorizontal size={15} aria-hidden="true" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-52" positionerClassName="z-80">
-        <DropdownMenuItem
-          data-sidebar-navigate=""
-          onClick={() => void appNav?.app.openWorkspace(workspace)}
-        >
-          <SlidersHorizontal size={14} aria-hidden="true" />
-          {tr("workbench.projectSettingsDiagnostics")}
-        </DropdownMenuItem>
-        <DropdownMenuItem
-          data-sidebar-navigate=""
-          disabled={!canCreate}
-          onClick={() =>
-            startDesktopNewSession({
-              selected: undefined,
-              select: hub.select,
-              workspaceId: workspace.id,
-              guard: appNav?.app.leaveWorkspaceIfActive,
-            })
-          }
-        >
-          <SquarePen size={14} aria-hidden="true" />
-          {tr("sessions.newConversation")}
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem
-          onClick={() =>
-            void api
-              .openWorkspaceStoragePath(workspace.id, "")
-              .catch((error: unknown) => toast.error(localizeMessage(error)))
-          }
-        >
-          <FolderOpen size={14} aria-hidden="true" />
-          {tr(revealWorkspaceLabelKey())}
-        </DropdownMenuItem>
+        {localProject && <ProjectActions workspace={workspace} />}
+        {onResetOrder && (
+          <>
+            {localProject && <DropdownMenuSeparator />}
+            <DropdownMenuItem onClick={onResetOrder}>
+              <RotateCcw size={14} aria-hidden="true" />
+              {tr("sessions.resetActivityOrder")}
+            </DropdownMenuItem>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
+  );
+}
+
+function ProjectActions({ workspace }: { workspace: WorkspaceSummary }) {
+  const { localizeMessage, tr } = useI18n();
+  const hub = useSessionHub();
+  const appNav = useOptionalAppNavigationContext();
+  const { state: newSessionState } = useDesktopNewSessionEntry(hub);
+  const canCreate = newSessionState === "ready";
+  return (
+    <>
+      <DropdownMenuItem
+        data-sidebar-navigate=""
+        onClick={() => void appNav?.app.openWorkspace(workspace)}
+      >
+        <SlidersHorizontal size={14} aria-hidden="true" />
+        {tr("workbench.projectSettingsDiagnostics")}
+      </DropdownMenuItem>
+      <DropdownMenuItem
+        data-sidebar-navigate=""
+        disabled={!canCreate}
+        onClick={() =>
+          startDesktopNewSession({
+            selected: undefined,
+            select: hub.select,
+            workspaceId: workspace.id,
+            guard: appNav?.app.leaveWorkspaceIfActive,
+          })
+        }
+      >
+        <SquarePen size={14} aria-hidden="true" />
+        {tr("sessions.newConversation")}
+      </DropdownMenuItem>
+      <DropdownMenuSeparator />
+      <DropdownMenuItem
+        onClick={() =>
+          void api
+            .openWorkspaceStoragePath(workspace.id, "")
+            .catch((error: unknown) => toast.error(localizeMessage(error)))
+        }
+      >
+        <FolderOpen size={14} aria-hidden="true" />
+        {tr(revealWorkspaceLabelKey())}
+      </DropdownMenuItem>
+    </>
   );
 }

@@ -189,6 +189,62 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
 
   afterEach(cleanup);
 
+  it.each(["before hover", "during hover", "after drop"])(
+    "explains a view-only candidate when the host answers %s",
+    async (when) => {
+      const lead = makeSession({ id: "lead" });
+      const ide = makeSession({ id: "ide", agent: "antigravity", title: "IDE 会话" });
+      hub.sessions = [lead, ide];
+      hub.selected = lead;
+      let answer!: () => void;
+      const reply = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+        if (params.operation !== "lead-assignment-options") return { lead: null };
+        await reply;
+        return {
+          capable: true,
+          remaining: 10,
+          candidates: [
+            {
+              sessionId: ide.id,
+              eligibility: {
+                availability: { available: false, reason: "antigravity-acp-disabled" },
+              },
+            },
+          ],
+        };
+      });
+      const { container } = renderDirectory();
+      const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+      const row = screen.getByRole("button", { name: /IDE 会话/ });
+      const dt = createDataTransfer();
+      fireEvent.dragStart(row, { dataTransfer: dt });
+      if (when === "before hover") await act(async () => answer());
+      fireEvent.dragOver(drawer, { dataTransfer: dt });
+      if (when === "during hover") {
+        await act(async () => answer());
+        expect(drawer).toHaveAttribute("data-drop-state", "invalid");
+        fireEvent.dragOver(drawer, { dataTransfer: dt });
+      }
+      if (when !== "after drop") {
+        expect(dt.dropEffect).toBe("none");
+        expect(within(drawer).getByText("仅可查看")).toBeVisible();
+        fireEvent.dragEnd(row);
+        expect(within(drawer).queryByText("仅可查看")).toBeNull();
+      } else {
+        fireEvent.drop(drawer, { dataTransfer: dt });
+        await act(async () => answer());
+        expect(screen.getByText("仅可查看")).toBeVisible();
+      }
+      expect(screen.queryByText(/审批和提问默认由你处理/)).toBeNull();
+      expect(claudeRequest).not.toHaveBeenCalledWith(
+        expect.objectContaining({ operation: "lead-assign-workers" }),
+      );
+    },
+  );
+
   it("T1 & T3 / A2: drops into empty Worker (0) with first-assignment confirmation and single-flight lock", async () => {
     const user = userEvent.setup();
     const candidateLead = makeSession({ id: "lead-candidate", title: "候选主控" });
@@ -326,7 +382,7 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
     });
     const sessionA = makeSession({ id: "s-a", title: "普通 A" });
     const sessionB = makeSession({ id: "s-b", title: "普通 B" });
-    hub.sessions = [lead, existingWorker, sessionA, sessionB];
+    hub.sessions = [lead, existingWorker, sessionB, sessionA];
     hub.selected = lead;
 
     const { container } = renderDirectory();
@@ -355,7 +411,12 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
     expect(claudeRequest).not.toHaveBeenCalledWith(
       expect.objectContaining({ operation: "lead-assign-workers" }),
     );
-    expect(useSessionViewStore.getState().sessionOrder["ws-a"]).toBeDefined();
+    expect(useSessionViewStore.getState().sessionOrder["ws-a"]).toEqual([
+      lead.id,
+      existingWorker.id,
+      sessionA.id,
+      sessionB.id,
+    ]);
 
     // Dragging into drawer assigns directly without confirmation dialog.
     const dtAssign = createDataTransfer();

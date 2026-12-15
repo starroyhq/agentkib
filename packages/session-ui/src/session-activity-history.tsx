@@ -7,10 +7,13 @@ import {
 } from "@agentkib/web-client";
 import { Button } from "@base-ui/react/button";
 import { ArrowLeft } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { InteractionLocale } from "./interaction-model";
+import { HistoryPrependAnchor } from "./history-prepend-anchor";
+import { useTopHistoryPaging } from "./use-top-history-paging";
 import { LoadingSkeleton } from "./loading-feedback";
 import { SessionTranscript } from "./session-transcript";
+import { useArtifactPanelOpen } from "./artifact-panel";
 
 const historyCopy = {
   "zh-CN": {
@@ -75,7 +78,7 @@ const historyCopy = {
   },
 } satisfies Record<InteractionLocale, Record<string, string>>;
 
-type ActivityPage = Omit<ConversationEventPage, "next_cursor"> & {
+type ActivityResponse = Omit<ConversationEventPage, "next_cursor"> & {
   version: 1;
   sessionId: string;
   subagentId: string;
@@ -83,22 +86,32 @@ type ActivityPage = Omit<ConversationEventPage, "next_cursor"> & {
   next_cursor?: string | null;
 };
 
+type ActivityPage = ActivityResponse & { pageCount: number };
+
 type HistoryScope = { client: WebClient; sessionId: string; childId: string };
-type HistoryView = HistoryScope & { page?: ActivityPage; loading?: boolean; error?: boolean };
+type HistoryView = HistoryScope & {
+  page?: ActivityPage;
+  loading?: boolean;
+  error?: boolean;
+};
 
 export function SessionActivityHeading({
   id,
   title,
   locale,
   onBack,
+  exiting = false,
 }: {
   id: string;
   title: string;
   locale: InteractionLocale;
   onBack: () => void;
+  exiting?: boolean;
 }) {
   const back = useRef<HTMLButtonElement>(null);
-  useEffect(() => back.current?.focus(), []);
+  useEffect(() => {
+    if (!exiting) back.current?.focus();
+  }, [exiting]);
   const copy = historyCopy[locale];
   return (
     <header className="sticky top-0 z-10 flex shrink-0 min-w-0 items-center gap-2 bg-background px-2 py-1">
@@ -128,6 +141,7 @@ export function SessionActivityHistory({
 }: HistoryScope & { title: string; locale: InteractionLocale }) {
   const copy = historyCopy[locale];
   const pending = useRef<AbortController | undefined>(undefined);
+  const panelOpen = useArtifactPanelOpen();
   const [view, setView] = useState<HistoryView>();
   const current =
     view?.client === client && view.sessionId === sessionId && view.childId === childId
@@ -138,7 +152,7 @@ export function SessionActivityHistory({
 
   const read = useCallback(
     async (previous?: ActivityPage) => {
-      if (pending.current) return;
+      if (!panelOpen || pending.current) return;
       const request = new AbortController();
       pending.current = request;
       const scope = { client, sessionId, childId };
@@ -152,7 +166,7 @@ export function SessionActivityHistory({
           request.signal,
           AbortSignal.timeout(client.connection.type === "lan-http" ? 15_000 : 25_000),
         ]);
-        const result = await client.request<ActivityPage>(
+        const result = await client.request<ActivityResponse>(
           `subagent/events?${query}`,
           undefined,
           signal,
@@ -176,6 +190,7 @@ export function SessionActivityHistory({
           ...scope,
           page: {
             ...result,
+            pageCount: (previous?.pageCount ?? 0) + 1,
             events: previous
               ? mergeOrderedPersistedHistory(previous.events, result.events, "older")
               : result.events,
@@ -194,19 +209,43 @@ export function SessionActivityHistory({
         if (pending.current === request) pending.current = undefined;
       }
     },
-    [client, childId, sessionId],
+    [client, childId, sessionId, panelOpen],
   );
 
-  useEffect(() => {
-    void read();
-    return () => {
+  useLayoutEffect(
+    () => () => {
       pending.current?.abort();
       pending.current = undefined;
-    };
-  }, [read]);
+    },
+    [read],
+  );
+  useEffect(() => {
+    if (panelOpen) void read();
+  }, [panelOpen, read]);
+
+  const viewportRef = useRef<HTMLElement>(null);
+  const historyScope = JSON.stringify([sessionId, childId]);
+  useTopHistoryPaging({
+    viewportRef,
+    enabled: panelOpen,
+    sessionKey: historyScope,
+    cursor: page?.next_cursor,
+    loading,
+    loadEarlier: () => (page ? read(page) : undefined),
+  });
 
   return (
-    <section aria-label={title} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+    <section
+      aria-label={title}
+      ref={viewportRef}
+      tabIndex={0}
+      className="min-h-0 min-w-0 flex-1 overflow-y-auto [overflow-anchor:none]"
+    >
+      <HistoryPrependAnchor
+        viewportRef={viewportRef}
+        scope={historyScope}
+        pageCount={page?.pageCount ?? 0}
+      />
       <div className="min-w-0 space-y-3 px-3 py-3">
         {loading && !page && <LoadingSkeleton label={copy.loading} />}
         {current?.error && (
@@ -234,7 +273,6 @@ export function SessionActivityHistory({
             hasEarlier={!!page.next_cursor}
             loadingEarlier={loading}
             earlierLabel={copy.earlier}
-            onLoadEarlier={() => read(page)}
           />
         )}
         {page && !page.events.length && !page.next_cursor && (

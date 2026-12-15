@@ -1,10 +1,12 @@
 import { WindowedSessionRows } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
 import {
+  HistoryPrependAnchor,
   DelayedSpinner,
   EmbeddedSessionLoading,
   useDelayedBusy,
   useSessionForegroundRefresh,
+  useTopHistoryPaging,
 } from "@agentkib/session-ui";
 import { Input } from "@agentkib/ui/input";
 import { Button } from "@agentkib/ui/button";
@@ -21,7 +23,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from "@agentkib/ui/dropdown-menu";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowLeft,
@@ -479,10 +481,18 @@ export function WorkspaceSessionsPage({
     void queryClient.resetQueries({ queryKey: transcriptKey });
   };
 
-  const loadEarlier = async () => {
-    if (!nextCursor || reading || loadingEarlier) return;
-    await transcriptQuery.fetchNextPage();
-  };
+  const historyViewport = useRef<HTMLDivElement>(null);
+  const historyScope = JSON.stringify([workspace.id, readableSessionId, readRevision]);
+  useTopHistoryPaging({
+    viewportRef: historyViewport,
+    enabled: enabled && !onOpenSession && !!readableSessionId,
+    sessionKey: historyScope,
+    cursor: nextCursor,
+    loading: reading || loadingEarlier,
+    loadEarlier: async () => {
+      await transcriptQuery.fetchNextPage();
+    },
+  });
   const reviewRecovery = (operation: NativeImportOperation) => {
     const source = visibleSessions.find(
       (session) =>
@@ -996,7 +1006,16 @@ export function WorkspaceSessionsPage({
                 </div>
               )}
             </header>
-            <div className="min-h-0 overflow-auto bg-muted/15">
+            <div
+              ref={historyViewport}
+              tabIndex={0}
+              className="min-h-0 overflow-auto bg-muted/15 [overflow-anchor:none]"
+            >
+              <HistoryPrependAnchor
+                viewportRef={historyViewport}
+                scope={historyScope}
+                pageCount={transcriptPages?.length ?? 0}
+              />
               {enabled && (
                 <NativeImportRecoveryPanel
                   workspaceId={workspace.id}
@@ -1053,23 +1072,18 @@ export function WorkspaceSessionsPage({
                 </div>
               )}
               {selected?.availability === "readable" && (
-                <div className="flex min-h-full flex-col gap-3 p-5">
+                <div className="relative flex min-h-full flex-col gap-3 p-5">
                   <Badge variant="outline" className="self-start">
                     {tr("sessions.historyReadonly")}
                   </Badge>
-                  {nextCursor && (
-                    <Button
-                      variant="outline"
-                      className="self-center"
-                      disabled={loadingEarlier}
-                      aria-busy={loadingEarlier}
-                      onClick={() => void loadEarlier()}
+                  {loadingEarlier && (
+                    <span
+                      role="status"
+                      aria-label={tr("conversations.loadEarlier")}
+                      className="pointer-events-none absolute inset-x-0 top-1 z-10 flex justify-center"
                     >
-                      <span className="grid size-3.5 place-items-center" aria-hidden>
-                        <DelayedSpinner active={loadingEarlier} />
-                      </span>
-                      {tr("conversations.loadEarlier")}
-                    </Button>
+                      <DelayedSpinner active />
+                    </span>
                   )}
                   {reading && <EmbeddedSessionLoading label={tr("conversations.reading")} />}
                   {!reading && !events.length && !error && (

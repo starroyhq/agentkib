@@ -225,7 +225,7 @@ describe("loaded session index", () => {
     vi.useFakeTimers();
     const { container } = detail(history);
     const rail = within(screen.getByRole("navigation", { name: label }));
-    expect(rail.getAllByRole("button")).toHaveLength(4);
+    expect(rail.getAllByRole("button")).toHaveLength(3);
     expect(container.querySelectorAll('[data-kind="report"]')).toHaveLength(1);
     expect(rail.getByRole("button", { name: "trace.json" })).toBeInTheDocument();
     const turn = rail.getByRole("button", { name: "Could you check this?" });
@@ -309,7 +309,8 @@ describe("loaded session index", () => {
     expect(container.querySelector("[data-session-index-preview]")).toBeNull();
   });
 
-  it("jumps to a loaded turn without paging and loads earlier only from that button", () => {
+  it("jumps to a loaded turn without paging or a paging button", () => {
+    vi.useFakeTimers();
     const { viewportRef } = detail(history);
     const rail = within(screen.getByRole("navigation", { name: label }));
     const firstTurn = rail.getByRole("button", { name: "Could you check this?" });
@@ -320,11 +321,12 @@ describe("loaded session index", () => {
     fireEvent.click(firstTurn);
     expect(scroll).toHaveBeenCalledWith({ top: 576, behavior: "smooth" });
     expect(firstTurn).toHaveAttribute("aria-current", "location");
-    viewport.scrollTop = 76;
+    viewport.scrollTop = 0;
     fireEvent.scroll(viewport);
     expect(earlier).not.toHaveBeenCalled();
-    fireEvent.click(rail.getByRole("button", { name: "Load earlier messages" }));
-    expect(earlier).toHaveBeenCalledOnce();
+    act(() => vi.advanceTimersByTime(180));
+    expect(earlier).not.toHaveBeenCalled();
+    expect(rail.queryByRole("button", { name: "Load earlier messages" })).toBeNull();
   });
 
   it("keeps one keyboard tab stop and a bounded window for 1,000 loaded turns", () => {
@@ -354,8 +356,6 @@ describe("loaded session index", () => {
               }}
               entries={entries}
               locale="en-US"
-              earlierLabel="Load earlier messages"
-              loadingEarlier={false}
             />
           )}
         </div>

@@ -27,6 +27,7 @@ import {
 import { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
 import { useTranscriptFollow, type TranscriptReadingPositionStore } from "./use-transcript-follow";
 import { SessionIndexRail } from "./session-index-rail";
+import { useTopHistoryPaging } from "./use-top-history-paging";
 import type { SessionIndexEntry } from "./session-index-source";
 import { useUserTodoSourceJump } from "./user-todo/use-user-todo-source-jump";
 import { useUserTodos } from "./user-todo/use-user-todos";
@@ -239,63 +240,24 @@ export function SessionDetail({
     pauseFollow: jumpFromIndex,
   });
 
-  // Auto-load one earlier history batch when the reader scrolls near the top (<= 160px).
-  const autoLoadedCursor = useRef<string | undefined>(undefined);
-  const autoLoadState = useRef({
-    cursor: page?.next_cursor ?? null,
-    loading: !!history.loadingEarlier,
-    loadEarlier,
-    sessionId,
+  useTopHistoryPaging({
+    viewportRef,
+    sessionKey: sessionId,
+    cursor: page?.next_cursor,
+    loading: history.loadingEarlier || history.paginationReady === false,
+    loadEarlier: readEarlier,
+    ignoreScroll: () =>
+      sourceJumpActive ||
+      (indexJump.current?.sessionId === sessionId && performance.now() < indexJump.current.until),
   });
-  useLayoutEffect(() => {
-    autoLoadState.current = {
-      cursor: page?.next_cursor ?? null,
-      loading: !!history.loadingEarlier,
-      loadEarlier,
-      sessionId,
-    };
-  }, [page?.next_cursor, history.loadingEarlier, loadEarlier, sessionId]);
   useEffect(() => {
     const viewport = viewportRef.current;
-    if (!viewport) return;
-    let previousScrollTop = viewport.scrollTop;
-    const onScroll = () => {
-      const top = viewport.scrollTop;
-      const movedUp = top < previousScrollTop - 0.5;
-      previousScrollTop = top;
-      const {
-        cursor,
-        loading,
-        loadEarlier: load,
-        sessionId: currentSessionId,
-      } = autoLoadState.current;
-      const jump = indexJump.current;
-      if (
-        !cursor ||
-        loading ||
-        !load ||
-        !movedUp ||
-        (jump?.sessionId === currentSessionId && performance.now() < jump.until)
-      )
-        return;
-      if (viewport.scrollHeight <= viewport.clientHeight) return;
-      if (top > 160) return;
-      const key = `${currentSessionId}:${cursor}`;
-      if (autoLoadedCursor.current === key) return;
-      autoLoadedCursor.current = key;
-      pause();
-      void load();
-    };
     const finishJump = () => {
       indexJump.current = undefined;
     };
-    viewport.addEventListener("scroll", onScroll, { passive: true });
-    viewport.addEventListener("scrollend", finishJump);
-    return () => {
-      viewport.removeEventListener("scroll", onScroll);
-      viewport.removeEventListener("scrollend", finishJump);
-    };
-  }, [pause, sessionId, viewportRef]);
+    viewport?.addEventListener("scrollend", finishJump);
+    return () => viewport?.removeEventListener("scrollend", finishJump);
+  }, [viewportRef]);
 
   const composerArea = (
     <div
@@ -363,9 +325,6 @@ export function SessionDetail({
               entries={index.entries}
               host={{ reader: viewportRef, layout, onNavigate: jumpFromIndex }}
               locale={locale}
-              earlierLabel={labels.earlier}
-              loadingEarlier={!!history.loadingEarlier}
-              onLoadEarlier={page.next_cursor ? readEarlier : undefined}
             />
           </div>
         )}

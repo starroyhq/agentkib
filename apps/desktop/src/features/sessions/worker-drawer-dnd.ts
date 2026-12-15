@@ -3,6 +3,7 @@ import {
   PROJECT_AGENT_MAX_WORKERS,
   sessionProviderDeclaration,
 } from "@agentkib/runtime-protocol";
+import { sortSessions } from "@agentkib/session-catalog";
 import { isWorkspaceResumeRefusal, sessionProviderControlsDisabled } from "@agentkib/session-ui";
 import type { Access } from "@agentkib/web-client";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
@@ -211,7 +212,7 @@ export function resolveWorkerDrawerModel({
     }
     const leadHostSupported = resolveHostProjectAgentLead(ownerLead, activeCapabilities);
     if (!leadHostSupported) return { kind: "hidden" };
-    const workers = resolveLeadWorkers(ownerLead, sessions);
+    const workers = sortSessions(resolveLeadWorkers(ownerLead, sessions));
     const readOnly = Boolean(ownerLead.remote);
     const isPaused = ownerLead.orchestration?.role === "lead" && ownerLead.orchestration.paused;
     const isAtCap = workers.length >= PROJECT_AGENT_MAX_WORKERS;
@@ -243,7 +244,7 @@ export function resolveWorkerDrawerModel({
 
   // Row A: selected session is already a Project Agent (Lead).
   if (selected.orchestration?.role === "lead") {
-    const workers = resolveLeadWorkers(selected, sessions);
+    const workers = sortSessions(resolveLeadWorkers(selected, sessions));
     const readOnly = Boolean(selected.remote);
     const isPaused = selected.orchestration.paused;
     const isAtCap = workers.length >= PROJECT_AGENT_MAX_WORKERS;

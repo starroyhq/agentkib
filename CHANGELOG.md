@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.39.3
+
+### English
+
+- Fixed a Devin issue where switching models after a usage-limit response could still fail the next send. Queued messages blocked by an earlier usage-limit state now resume in order when you send another message, and a send rejected for an unsupported model or reasoning effort explains the reason and preserves your draft.
+- A damaged or unsupported message no longer blanks the whole conversation. The affected entry falls back to plain text, or to an unavailable notice when it has no visible text, while neighboring messages and their actions remain available.
+- Session groups can be restored to activity ordering again, and rows in the Worker drawer follow each worker's own recent activity. Dragging a session back to where it already was no longer writes a frozen manual order, so newly active sessions float up as intended. Fixed incorrect session times in global search after switching accounts or devices.
+- Switching conversations no longer leaves a blank file panel column. The panel now opens and closes as one animated piece, can reverse midway, and dragging its divider starts from the current width.
+- Sessions in the Worker drawer now offer the same operations as regular sessions — rename, copy resume command, branch session, copy session ID, and open workspace — through right-click, the ⋯ button, or Shift+F10.
+- Assigning an Antigravity session that the local App or IDE already controls is now refused with a visible reason instead of registering a Worker that cannot accept tasks. Dragging a session into the drawer shows why the host refused.
+- Creating an Antigravity session while both shared slots are waiting for your approval now fails fast with a clear reason instead of hanging, and your first message is preserved as a draft.
+- After the lead role is transferred, report cards of removed Workers no longer linger in the conversation or cover current content.
+- Refreshing the session catalog no longer re-reads and re-sorts the full session list of every workspace on each pass, and an incomplete Antigravity session list now carries the correct reason.
+
+#### Known limitations
+
+- If creating an Antigravity session times out, the session may still be created in the background and occupy a shared slot. Check the session list before retrying.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0393).
+
+### 简体中文
+
+- 修复了 Devin 在额度受限后切换模型、下一次发送仍被拒绝的问题。此前因额度状态搁置的队列，在你再次发送时会按原顺序恢复；因模型或推理强度不受支持而被拒绝的发送，现在会说明原因并保留草稿。
+- 单条损坏或无法渲染的消息不再让整个会话空白。受影响的消息回退为纯文本；没有可见文本时显示不可用提示，相邻消息及其操作不受影响。
+- 会话分组可以重新恢复为活动排序，Worker 抽屉按各自最近活动排列。把会话拖回原位不再写入冻结的手排顺序，新活跃的会话可以正常上浮。修复了切换账号或设备后全局搜索中会话时间错误的问题。
+- 切换会话不再留下空白的文件面板列。面板开合现在是一个整体动画，中途可以折返，拖拽分隔线从当前宽度起算。
+- Worker 抽屉中的会话现在提供与普通会话相同的操作——重命名、复制恢复命令、分支会话、复制会话 ID、打开工作区——通过右键、⋯ 按钮或 Shift+F10 使用。
+- 指派已被本机 App 或 IDE 控制的 Antigravity 会话时，现在会拒绝并显示原因，而不是登记一个无法接收任务的 Worker。把会话拖入抽屉时会显示宿主的拒绝原因。
+- 当两个共享槽都在等待审批时，新建 Antigravity 会话会立即失败并给出明确原因，不再一直等待；首条消息保留为草稿。
+- 主控转移后，已移出 Worker 的汇报卡不再残留在会话中或遮住当前内容。
+- 会话目录刷新不再每次重复装配和排序每个工作区的完整会话列表；Antigravity 会话列表不完整时现在会标明正确的原因。
+
+#### 已知限制
+
+- 新建 Antigravity 会话超时后，该会话仍可能在后台创建并占用共享槽。重试前请先查看会话列表。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0393)。
+
+### 繁體中文
+
+- 修正了 Devin 在額度受限後切換模型、下一次傳送仍被拒絕的問題。先前因額度狀態擱置的佇列，在你再次傳送時會依照原順序恢復；因模型或推理強度不受支援而被拒絕的傳送，現在會說明原因並保留草稿。
+- 單則損壞或無法呈現的訊息不再讓整個對話空白。受影響的訊息回退為純文字；沒有可見文字時顯示無法使用的提示，相鄰訊息及其操作不受影響。
+- 對話群組可以重新恢復為活動排序，Worker 抽屜依照各自最近活動排列。把對話拖回原位不再寫入凍結的手排順序，新活躍的對話可以正常上浮。修正了切換帳號或裝置後全域搜尋中對話時間錯誤的問題。
+- 切換對話不再留下空白的檔案面板欄。面板開合現在是一個整體動畫，中途可以折返，拖曳分隔線從目前寬度起算。
+- Worker 抽屜中的對話現在提供與一般對話相同的操作——重新命名、複製恢復指令、分支對話、複製對話 ID、開啟工作區——透過右鍵、⋯ 按鈕或 Shift+F10 使用。
+- 指派已被本機 App 或 IDE 控制的 Antigravity 對話時，現在會拒絕並顯示原因，而不是登記一個無法接收任務的 Worker。把對話拖入抽屜時會顯示宿主的拒絕原因。
+- 當兩個共享槽都在等待核准時，新建 Antigravity 對話會立即失敗並給出明確原因，不再一直等待；第一則訊息保留為草稿。
+- 主控轉移後，已移出 Worker 的回報卡不再殘留在對話中或遮住目前內容。
+- 對話目錄重新整理不再每次重複裝配和排序每個工作區的完整對話清單；Antigravity 對話清單不完整時現在會標明正確的原因。
+
+#### 已知限制
+
+- 新建 Antigravity 對話逾時後，該對話仍可能在背景建立並佔用共享槽。重試前請先查看對話清單。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0393)。
+
+### 日本語
+
+- Devin で利用制限を受けた後にモデルを切り替えると、次の送信が失敗する問題を修正しました。以前の利用制限の状態で滞留していたキューは、次に送信したときに元の順序で再開されます。対応していないモデルや推論の強度で送信が拒否された場合は、理由を表示し下書きを保持します。
+- 破損した、または描画できないメッセージがあっても、会話全体が空白にならなくなりました。該当するメッセージはプレーンテキストにフォールバックし、表示できるテキストがない場合は利用不可の通知に置き換わります。前後のメッセージとその操作は影響を受けません。
+- 会話グループをアクティビティ順に戻せるようになり、Worker ドロワーの行は各 Worker 自身の最近のアクティビティで並びます。会話を元の位置にドラッグしても固定された手動順序が書き込まれなくなり、新しくアクティブになった会話が正しく上に移動します。アカウントやデバイスを切り替えた後にグローバル検索で会話の時刻が誤る問題を修正しました。
+- 会話を切り替えたときに空白のファイルパネル列が残らなくなりました。パネルの開閉はひとつの連続したアニメーションになり、途中で反転でき、分割線のドラッグは現在の幅から始まります。
+- Worker ドロワー内の会話で、通常の会話と同じ操作——名前の変更、再開コマンドのコピー、会話の分岐、会話 ID のコピー、ワークスペースを開く——を右クリック、⋯ ボタン、Shift+F10 から利用できるようになりました。
+- ローカルの App や IDE がすでに制御している Antigravity セッションを割り当てようとすると、タスクを受け取れない Worker が登録されるのではなく、理由を表示して拒否されるようになりました。セッションをドロワーにドラッグしたとき、ホストが拒否した理由が表示されます。
+- 共有スロットの両方が承認待ちのときに Antigravity セッションを作成すると、待ち続けるのではなく、明確な理由ですぐに失敗するようになりました。最初のメッセージは下書きとして保持されます。
+- リードの移譲後、削除された Worker のレポートカードが会話に残ったり、現在の内容を覆い隠したりしなくなりました。
+- セッションカタログの更新で、パスごとに各ワークスペースの全会話リストを再構築・再ソートしなくなりました。Antigravity のセッション一覧が不完全な場合、正しい理由が表示されるようになりました。
+
+#### 既知の制限
+
+- Antigravity セッションの作成がタイムアウトした場合でも、セッションがバックグラウンドで作成され、共有スロットを占有していることがあります。再試行する前にセッション一覧をご確認ください。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0393)をご覧ください。
+
 ## 0.39.2
 
 ### English

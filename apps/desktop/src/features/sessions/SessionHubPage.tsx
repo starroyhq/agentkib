@@ -149,6 +149,7 @@ export function SessionHubPage() {
         <div
           className="session-hub-body min-h-0 flex-1 overflow-auto overscroll-contain p-6 px-7 pb-8 [overflow-anchor:none] max-[600px]:p-4"
           ref={historyRef}
+          tabIndex={0}
         >
           <SessionHistoryContent
             selected={selected}

@@ -261,6 +261,7 @@
   "sessions.localHistory": "本地记录",
   "sessions.directory": "会话目录",
   "sessions.filters": "筛选",
+  "sessions.resetActivityOrder": "恢复按活动排序",
   "sessions.reorderHint": "要调整顺序，请聚焦条目并按 Alt 加上方向键上或下。",
   "sessions.search": "搜索会话或工作区",
   "sessions.allAgents": "全部 Agent",

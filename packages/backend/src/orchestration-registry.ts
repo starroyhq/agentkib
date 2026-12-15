@@ -1,4 +1,6 @@
 import { publishRoleChanges, roleSnapshot } from "./orchestration/role-changes";
+import { reconcileTransferredView } from "./worker-report-ledger";
+import { leadReportRequestId } from "./orchestration/lead-report-identities";
 import {
   bindReleasedWorkerTurn,
   forgetReleasedWorkerSession,
@@ -826,9 +828,18 @@ export class LeadRegistry {
     // A pending attempt cannot count as a refusal. After a restart or an unknown
     // result, later explicit refusals cannot establish the outcome of earlier attempts.
     if (report.attempted) return this.#refusedReports.delete(report.reportId);
-    this.update(sessionId, (lead) => {
+    this.updateReports(sessionId, (lead, _keys, database) => {
       const entry = lead.reportDeliveries?.find(({ reportId }) => reportId === report.reportId);
-      if (entry) entry.attempted = true;
+      if (entry) {
+        if (lead.transferredAt)
+          reconcileTransferredView(
+            database,
+            lead,
+            entry,
+            leadReportRequestId(entry.reportId, lead),
+          );
+        entry.attempted = true;
+      }
     });
     return true;
   }

@@ -166,6 +166,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -647,9 +648,6 @@ describe("reader follows user intent across transcript and viewport layout", () 
   it("keeps the earlier-history anchor after prepend and later layout changes", async () => {
     state = { ...state, page: { ...state.page!, next_cursor: "older" } };
     const view = reader();
-    fireEvent.wheel(view.viewport, { deltaY: -600 });
-    view.viewport.scrollTop = 0;
-    fireEvent.scroll(view.viewport);
     const loadEarlier = vi.fn(async () => {
       contentHeight += 300;
       state = {
@@ -663,7 +661,11 @@ describe("reader follows user intent across transcript and viewport layout", () 
     });
     state = { ...state, earlier: loadEarlier };
     view.update();
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: state.t.earlier })));
+    vi.useFakeTimers();
+    fireEvent.wheel(view.viewport, { deltaY: -600 });
+    view.viewport.scrollTop = 0;
+    fireEvent.scroll(view.viewport);
+    await act(async () => vi.advanceTimersByTimeAsync(180));
     resize();
     expect(loadEarlier).toHaveBeenCalledOnce();
     expect(screen.getByText("Older page")).toBeInTheDocument();
@@ -673,27 +675,82 @@ describe("reader follows user intent across transcript and viewport layout", () 
     ).toBeVisible();
   });
 
-  it("anchors to bottom synchronously on first mount and auto-loads earlier once near top", async () => {
+  it("loads one earlier page only after scrolling to the top and settling", async () => {
+    vi.useFakeTimers();
     const loadEarlier = vi.fn(async () => {});
     state = {
       ...state,
       page: { ...state.page!, next_cursor: "cursor-1" },
       earlier: loadEarlier,
     };
-    const view = render(<SessionReader />);
-    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
-    // Synchronously anchored to bottom before any animation frame fires (no top flash).
+    const view = reader();
+    const { viewport } = view;
     expect(viewport.scrollTop).toBe(600);
+    expect(screen.queryByRole("button", { name: state.t.earlier })).toBeNull();
 
+    const move = (top: number) => {
+      viewport.scrollTop = top;
+      fireEvent.scroll(viewport);
+    };
     fireEvent.wheel(viewport, { deltaY: -500 });
-    viewport.scrollTop = 120;
-    fireEvent.scroll(viewport);
-    expect(loadEarlier).toHaveBeenCalledOnce();
+    move(120);
+    act(() => vi.advanceTimersByTime(180));
+    expect(loadEarlier).not.toHaveBeenCalled();
+    move(0);
+    act(() => vi.advanceTimersByTime(120));
+    move(22);
+    act(() => vi.advanceTimersByTime(180));
+    expect(loadEarlier).not.toHaveBeenCalled();
 
-    // Subsequent scroll with the same cursor does not double-trigger.
-    viewport.scrollTop = 40;
+    move(0);
+    act(() => vi.advanceTimersByTime(120));
+    fireEvent.wheel(viewport, { deltaY: -10 });
+    act(() => vi.advanceTimersByTime(179));
+    expect(loadEarlier).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+
+    state = { ...state, page: { ...state.page!, next_cursor: "cursor-2" } };
+    view.update();
+    // Momentum, layout changes and the new cursor alone cannot request another page.
+    fireEvent.wheel(viewport, { deltaY: -10 });
     fireEvent.scroll(viewport);
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(viewport, { key: "PageUp" });
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    expect(loadEarlier).toHaveBeenCalledTimes(2);
+  });
+  it("reads from a short window after an upward touch gesture finishes", async () => {
+    vi.useFakeTimers();
+    contentHeight = viewportHeight;
+    const loadEarlier = vi.fn(async () => {});
+    state = { ...state, page: { ...state.page!, next_cursor: "older" }, earlier: loadEarlier };
+    const { viewport } = reader();
+    fireEvent.touchStart(viewport, { touches: [{ clientY: 60 }] });
+    fireEvent.touchMove(viewport, { touches: [{ clientY: 110 }] });
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    expect(loadEarlier).not.toHaveBeenCalled();
+    fireEvent.touchEnd(viewport, { touches: [] });
+    await act(async () => vi.advanceTimersByTimeAsync(180));
     expect(loadEarlier).toHaveBeenCalledOnce();
+  });
+
+  it("ignores layout scroll and cancels a pending top read when the conversation changes", async () => {
+    vi.useFakeTimers();
+    const loadEarlier = vi.fn(async () => {});
+    state = { ...state, page: { ...state.page!, next_cursor: "older" }, earlier: loadEarlier };
+    const view = reader();
+    view.viewport.scrollTop = 0;
+    fireEvent.scroll(view.viewport);
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    expect(loadEarlier).not.toHaveBeenCalled();
+
+    fireEvent.wheel(view.viewport, { deltaY: -100 });
+    state = { ...state, selected: "different", current: { ...state.current!, id: "different" } };
+    view.update();
+    await act(async () => vi.advanceTimersByTimeAsync(180));
+    expect(loadEarlier).not.toHaveBeenCalled();
   });
 });
 

@@ -25,6 +25,7 @@ export function newSessionAgentOf(value: unknown): ManagedAgent | undefined {
 }
 
 export type SessionCreationDescription = {
+  busy?: Record<InteractionLocale, string>;
   preset?: {
     text(
       preset: NonNullable<ManagedOptions["agentPresets"]>[number],
@@ -46,6 +47,18 @@ export type SessionCreationDescription = {
 };
 
 const descriptions: Partial<Record<ManagedAgent, SessionCreationDescription>> = {
+  antigravity: {
+    busy: {
+      "zh-CN":
+        "Antigravity 正忙，首条消息未发送。请先处理待审批项，等一个轮次结束后查看会话列表。若新会话已出现，请在该会话中发送。",
+      "zh-Hant":
+        "Antigravity 正忙，第一則訊息未送出。請先處理待核准的項目，等一個回合結束後查看對話列表。若新對話已出現，請在該對話中傳送。",
+      "en-US":
+        "Antigravity is busy. Your first message was not sent. Review any pending approvals and wait for a turn to finish. Check the session list. If the new session is there, send your message in it.",
+      "ja-JP":
+        "Antigravity は処理中です。最初のメッセージは送信されていません。承認待ちの項目があれば対応してください。ターンが終了したら一覧を確認し、新しい会話があればそこで送信してください。",
+    },
+  },
   "deepseek-harness": dshCreation,
   devin: devinCreation,
 };

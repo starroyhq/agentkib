@@ -2,7 +2,6 @@ import type { ConversationSessionSummary, Live } from "@agentkib/web-client";
 import type { ComposerModelLocale } from "./composer-model-copy";
 import { workspaceResumeCopy } from "./agents/codex/workspace-resume";
 import { catalogCopy } from "./catalog-copy";
-import { OrchestrationNote } from "./orchestration-note";
 import { projectAgentCopy } from "./project-agent-copy";
 import { SessionStatusSlot } from "./session-status-slot";
 import { WorktreeNote } from "./worktree-note";
@@ -57,26 +56,17 @@ export function SessionDetailHeader({
   session,
   locale,
   forkTitle,
-  sourceTitle,
   banner,
   executionMode,
   workspaceResumeRestriction,
-  delegationInStatusBar = false,
 }: {
   session?: ConversationSessionSummary;
   locale: ComposerModelLocale;
   forkTitle?: string;
-  sourceTitle: (id: string) => string | undefined;
   banner?: { title: string; body: string };
   executionMode?: Live["executionMode"];
   workspaceResumeRestriction?: Live["workspaceResumeRestriction"];
-  /** The paused delegation is already said in the page's status bar. */
-  delegationInStatusBar?: boolean;
 }) {
-  const orchestration = session?.orchestration;
-  const paused = isDelegationPaused(session);
-  const leadId = orchestration?.role === "worker" ? orchestration.leadId : undefined;
-  const leadTitle = leadId && sourceTitle(leadId);
   return (
     <>
       {banner && (
@@ -94,13 +84,6 @@ export function SessionDetailHeader({
         <p className="mx-auto mb-4 w-full max-w-3xl text-xs text-muted-foreground">
           {catalogCopy[locale].fork} {forkTitle}
         </p>
-      )}
-      {orchestration && (!leadId || leadTitle) && !(paused && delegationInStatusBar) && (
-        <OrchestrationNote
-          orchestration={orchestration}
-          leadTitle={leadTitle && leadTitle !== leadId ? leadTitle : null}
-          locale={locale}
-        />
       )}
       {session?.worktree && <WorktreeNote worktree={session.worktree} locale={locale} />}
     </>

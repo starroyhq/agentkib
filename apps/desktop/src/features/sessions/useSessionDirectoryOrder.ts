@@ -10,9 +10,8 @@ import {
 } from "./session-view-store";
 
 /** `workspaceId` names a directory group (see `SessionGroup.id`). */
-type DirectoryDragEntry =
-  | { kind: "workspace"; workspaceId: string }
-  | { kind: "session"; workspaceId: string; sessionId: string };
+type SessionDragEntry = { kind: "session"; workspaceId: string; sessionId: string };
+type DirectoryDragEntry = { kind: "workspace"; workspaceId: string } | SessionDragEntry;
 
 function moveRelative<T>(
   items: T[],
@@ -131,6 +130,29 @@ export function useSessionDirectoryOrder(hub: {
           event.currentTarget.getBoundingClientRect().height / 2,
     );
   };
+  const moveSession = (
+    { workspaceId, sessionId }: SessionDragEntry,
+    targetId: string,
+    after: boolean,
+    visibleIds: string[],
+  ) => {
+    const from = visibleIds.indexOf(sessionId);
+    const target = visibleIds.indexOf(targetId);
+    if (from < 0 || target < 0 || from === target || !samePinStatus(sessionId, targetId)) return;
+    // Filtered rows can separate visible neighbors. A no-op must not lock in the full order.
+    if (from === target + (after ? 1 : -1)) return;
+
+    const group = allGroups.find((item) => item.id === workspaceId);
+    if (!group) return;
+    const completeOrder = normalizeSessionDirectoryOrder(
+      view.sessionOrder[workspaceId] ?? [],
+      sortSessions(group.sessions).map((session) => session.id),
+    );
+    view.setSessionOrder(
+      workspaceId,
+      moveRelative(completeOrder, sessionId, targetId, after, (id) => id),
+    );
+  };
   const dropBefore = (event: DragEvent, target: DirectoryDragEntry, visibleIds?: string[]) => {
     const source = draggedEntry.current;
     if (!source || source.kind !== target.kind) return;
@@ -154,20 +176,9 @@ export function useSessionDirectoryOrder(hub: {
       source.kind === "session" &&
       target.kind === "session" &&
       source.workspaceId === target.workspaceId &&
-      visibleIds?.includes(source.sessionId) &&
-      samePinStatus(source.sessionId, target.sessionId)
+      visibleIds
     ) {
-      const group = allGroups.find((item) => item.id === source.workspaceId);
-      if (group) {
-        const completeOrder = normalizeSessionDirectoryOrder(
-          view.sessionOrder[source.workspaceId] ?? [],
-          sortSessions(group.sessions).map((session) => session.id),
-        );
-        view.setSessionOrder(
-          source.workspaceId,
-          moveRelative(completeOrder, source.sessionId, target.sessionId, dropAfter, (id) => id),
-        );
-      }
+      moveSession(source, target.sessionId, dropAfter, visibleIds);
     }
     finishDrag();
   };
@@ -194,19 +205,10 @@ export function useSessionDirectoryOrder(hub: {
       return;
     }
 
-    const allGroup = allGroups.find((group) => group.id === target.workspaceId);
-    if (!visibleIds || !allGroup) return;
+    if (!visibleIds) return;
     const index = visibleIds.indexOf(target.sessionId);
     const neighbor = index >= 0 ? visibleIds[index + (after ? 1 : -1)] : undefined;
-    if (!neighbor || !samePinStatus(target.sessionId, neighbor)) return;
-    const completeOrder = normalizeSessionDirectoryOrder(
-      view.sessionOrder[target.workspaceId] ?? [],
-      sortSessions(allGroup.sessions).map((session) => session.id),
-    );
-    view.setSessionOrder(
-      target.workspaceId,
-      moveRelative(completeOrder, target.sessionId, neighbor, after, (id) => id),
-    );
+    if (neighbor) moveSession(target, neighbor, after, visibleIds);
   };
   return {
     groups,

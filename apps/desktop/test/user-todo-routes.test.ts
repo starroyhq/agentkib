@@ -439,6 +439,21 @@ describe("user todo conversation routes", () => {
     { scenario: "waiting for the owner", ack: { status: "waiting-for-owner" } },
     { scenario: "unconfirmed delivery", ack: { status: "unknown" } },
     { scenario: "queued without a submission", ack: { status: "queued" } },
+    { scenario: "preflight refusal", ack: { error: "control-preflight-rejected" } },
+    { scenario: "native write error", ack: { status: "sent", nativeError: "turn start rejected" } },
+    { scenario: "orphaned Claude submission", ack: { recovery: "orphaned-claude-command" } },
+    { scenario: "orphaned DSH submission", ack: { recovery: "orphaned-dsh-idle-prompt" } },
+    { scenario: "legacy prepared command", ack: { recovery: "legacy-prepared" } },
+    {
+      scenario: "an ill-formed runtime that SQLite presents as replacement characters",
+      evidenceBoot: "\ud800",
+      ack: { runtimeBootId: "\ufffd\ufffd\ufffd" },
+    },
+    {
+      scenario: "matching ill-formed runtimes",
+      evidenceBoot: "\ud800",
+      ack: { runtimeBootId: "\ud800" },
+    },
   ])(
     "keeps the summary readable and the choice pending for $scenario",
     async ({ evidenceBoot = "runtime", ack }) => {

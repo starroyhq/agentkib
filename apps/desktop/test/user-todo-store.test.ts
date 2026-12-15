@@ -321,7 +321,7 @@ describe("user todo ledger", () => {
       operation: "send" as const,
     };
     const { requestId, sessionId, deviceId, operation } = binding;
-    const runtimeBootId = "fixture-runtime";
+    const runtimeBootId = "fixture-runtime-\u{1f680}";
     const ack = { accepted: true, completed: false, requestId, sessionId, runtimeBootId };
     store.write((_writes, database) =>
       prepareManagedCommandInTransaction(database, requestId, sessionId, "input", deviceId, {
@@ -351,6 +351,32 @@ describe("user todo ledger", () => {
     expect(readUserTodoDeliveryReceipt(root, binding)).toEqual({ state: "accepted" });
     finishManagedCommand(root, requestId, { ...ack, deviceId, operation, status: "sent" });
     expect(readUserTodoDeliveryReceipt(root, binding)).toEqual({ state: "accepted" });
+  });
+
+  it("requires an explicit outcome for a bound queue-add receipt without a queued submission", () => {
+    const binding = {
+      requestId: "d5d38e38-fa88-49ec-905b-7ae357ff7969",
+      sessionId: "lead",
+      deviceId: "device",
+      operation: "queue-add" as const,
+    };
+    const { requestId, sessionId, deviceId, operation } = binding;
+    const runtimeBootId = "fixture-runtime";
+    store.write((_writes, database) =>
+      prepareManagedCommandInTransaction(database, requestId, sessionId, "input", deviceId, {
+        operation,
+        runtimeBootId,
+      }),
+    );
+    finishManagedCommand(root, requestId, {
+      accepted: true,
+      completed: false,
+      requestId,
+      sessionId,
+      runtimeBootId,
+      operation,
+    });
+    expect(readUserTodoDeliveryReceipt(root, binding)).toEqual({ state: "unknown" });
   });
 
   it("counts active actions and projects source links only where they are readable", () => {

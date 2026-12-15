@@ -412,6 +412,7 @@ function withoutResizeObserverBoxOptions(path: string, source: string) {
   }
   function runtimeExpression(value: ESTree.Expression): ESTree.Expression {
     switch (value.type) {
+      case "ParenthesizedExpression":
       case "TSAsExpression":
       case "TSNonNullExpression":
       case "TSSatisfiesExpression":
@@ -448,8 +449,7 @@ function withoutResizeObserverBoxOptions(path: string, source: string) {
   }
   function isObserverReceiver(receiver: ESTree.Expression, at: Scope) {
     const value = runtimeExpression(receiver);
-    if (value.type === "NewExpression") return isNativeObserver(value, at);
-    if (value.type !== "Identifier") return false;
+    if (value.type !== "Identifier") return isNativeObserver(value, at);
     const binding = bindingOf(value.name, at);
     return !!binding && isNativeObserver(binding.init, binding.scope);
   }
@@ -667,6 +667,8 @@ it.each([
   'const target = active ? new ResizeObserver(fn) : makeObserver(); target.observe(content, { box: "border-box" });',
   'const target = active ? makeObserver() as ResizeObserver : new ResizeObserver(fn); target.observe(content, { box: "border-box" });',
   'function render(undefined: ClassObserver) { const target = active ? undefined : new ResizeObserver(fn); target.observe(content, { box: "border-box" }); }',
+  '((active ? new ResizeObserver(fn) : (makeObserver() as ResizeObserver)) satisfies ResizeObserver)?.observe(content, { box: "border-box" });',
+  'function render(undefined: ClassObserver) { ((active ? undefined : new ResizeObserver(fn)) satisfies ResizeObserver | undefined)?.observe(content, { box: "border-box" }); }',
   `function render() {
     class ResizeObserver {
       observe(_: Element, styles: { box: string }) {
@@ -707,6 +709,14 @@ it.each([
   [
     "null in the first branch",
     'const resize = unavailable ? null : new ResizeObserver(schedule); resize?.observe(scroll, { box: "border-box" });',
+  ],
+  [
+    "satisfies around a parenthesized conditional initializer",
+    'const resize = (typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(schedule)) satisfies ResizeObserver | undefined; resize?.observe(scroll, { box: "border-box" });',
+  ],
+  [
+    "satisfies around a directly observed conditional receiver",
+    '((unavailable ? (null) : new ResizeObserver(schedule)) satisfies ResizeObserver | null)?.observe(scroll, { box: "border-box" });',
   ],
   [
     "satisfies around the options",

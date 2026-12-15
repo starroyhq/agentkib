@@ -2573,7 +2573,8 @@ export class OrchestrationService {
       : desktopOwnerHandoff
         ? "desktop-owner-handoff"
         : undefined;
-    const reply = await workerControl(this.registry.dataDir, request, async () => {
+    const receiptRequest = { ...request, workspaceId: assigned.workspaceId };
+    const { raw, result } = await workerControl(this.registry.dataDir, receiptRequest, async () => {
       const remember = this.#dispatches.registerTask(
         lead,
         assigned,
@@ -2600,14 +2601,12 @@ export class OrchestrationService {
         return this.lanes.control(request, undefined, undefined, revalidate);
       return this.lanes.control(request);
     });
-    const { result } = reply;
     if (result.controlOutcome === "not-dispatched")
       preserveWorkerOutcome(() =>
         this.registry.discardUnstartedWorkerTask(lead.sessionId, lane.id, request.requestId),
       );
-    const waiting =
-      result.accepted && isObject(reply.raw) && reply.raw.status === "waiting-for-owner";
-    this.#dispatches.initial(request, result, isObject(reply.raw) ? reply.raw.status : undefined);
+    const waiting = result.accepted && isObject(raw) && raw.status === "waiting-for-owner";
+    this.#dispatches.initial(request, result, isObject(raw) ? raw.status : undefined);
     if (result.accepted && !waiting && operation === "send") this.#clearStall(lane.id, null);
     recordWorkerControl(
       this.registry,

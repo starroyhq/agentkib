@@ -27,6 +27,10 @@ import {
 import type { reportKeyWriter } from "../orchestration-report-keys";
 import type { WorkerTaskSource } from "../orchestration-turn-sources";
 import { withInternalLeadCallerWait, type LeadCallerWait } from "../orchestration/caller-wait";
+import {
+  matchesWorkerControlReceipt,
+  readRecordedWorkerDispatch,
+} from "../orchestration/worker-dispatch-ledger";
 import { recordReports, type ReportDelivery } from "../report-delivery";
 import { workerReportPart } from "../worker-report-parts";
 import {
@@ -306,16 +310,24 @@ export class WorkerReviewRuntime {
     review: WorkerReview,
     worker: ReviewParticipant,
   ): Awaited<ReturnType<ReviewDeliveryOptions["readReceipt"]>> {
-    if (!review.delivery.deviceId) return { status: "pending" };
-    const receipt = readControlReceipt(this.registry.dataDir, {
-      requestId: review.delivery.requestId,
-      deviceId: review.delivery.deviceId,
-    });
+    const { requestId, deviceId } = review.delivery;
+    if (!deviceId) return { status: "pending" };
+    const { dataDir } = this.registry;
+    const receipt = readControlReceipt(dataDir, { requestId, deviceId });
     if (!receipt.found) return { status: "missing" };
+    const dispatch = readRecordedWorkerDispatch(
+      dataDir,
+      { sessionId: review.leadId, deviceId },
+      worker,
+      requestId,
+    );
     if (
-      !("sessionId" in receipt) ||
-      receipt.sessionId !== worker.sessionId ||
-      (receipt.operation !== "send" && receipt.operation !== "queue-add")
+      !matchesWorkerControlReceipt(
+        receipt,
+        { ...worker, requestId },
+        ["send", "queue-add"],
+        dispatch,
+      )
     )
       return { status: "pending" };
     if (receipt.status === "accepted") return { status: "accepted" };

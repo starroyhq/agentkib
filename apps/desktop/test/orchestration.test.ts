@@ -2284,6 +2284,7 @@ it("projects a reconciled Claude refusal to the review query and scoped overview
       const requestId = String(value.requestId);
       claimManagedCommand(root, requestId, "claude-other", "fixture", DEVICE, {
         operation: "send",
+        workspaceId: "w1",
       });
       finishManagedCommand(root, requestId, {
         accepted: false,
@@ -3398,13 +3399,76 @@ describe("Worker control outcomes", () => {
   );
 
   it.each([
+    { conflict: null, outcome: "accepted" },
+    { conflict: null, outcome: "not-dispatched" },
+    { conflict: "workspace", outcome: "accepted" },
+    { conflict: "workspace", outcome: "not-dispatched" },
+    { conflict: "operation", outcome: "accepted" },
+    { conflict: "session", outcome: "not-dispatched" },
+    { conflict: "device", outcome: "not-dispatched" },
+  ] as const)(
+    "uses the same scope for a lost Worker reply and the original receipt ($conflict, $outcome)",
+    async ({ conflict, outcome }) => {
+      const root = directory();
+      const control = vi.fn<LaneHost["control"]>(async ({ requestId }) => {
+        const id = String(requestId);
+        claimManagedCommand(
+          root,
+          id,
+          conflict === "session" ? "another-session" : WORKER,
+          "fixture",
+          conflict === "device" ? "another-device" : DEVICE,
+          {
+            operation: conflict === "operation" ? "queue-add" : "send",
+            workspaceId: conflict === "workspace" ? "w2" : "w1",
+          },
+        );
+        dispatchManagedCommand(root, id);
+        finishManagedCommand(root, id, {
+          accepted: outcome === "accepted",
+          controlOutcome: outcome,
+        });
+        throw new Error("lost control response");
+      });
+      const { lanes } = host({ antigravityAcpEnabled: true, managed: async () => true, control });
+      const session = lanes.session;
+      lanes.session = (id) =>
+        id === WORKER ? { agent: "antigravity", workspaceId: "w1", title: null } : session(id);
+      const orchestration = service(lanes, root);
+      await assignWorker(orchestration);
+      const worker = "worker-1";
+      const attempted = parse(
+        await orchestration.call(LEAD, "worker_send", { worker, text: "Synthetic task" }),
+      );
+      const requestId = control.mock.calls[0]?.[0].requestId;
+      const expected = conflict ? "unknown" : outcome;
+      expect(control).toHaveBeenCalledTimes(1);
+      expect(attempted).toMatchObject({ requestId, controlOutcome: expected });
+      expect(parse(await orchestration.call(LEAD, "worker_read", { worker, requestId }))).toEqual({
+        worker,
+        receipt: { requestId, controlOutcome: expected },
+      });
+      const db = openManagedLedger(root)!;
+      try {
+        expect(
+          db.prepare("SELECT status FROM worker_dispatches WHERE request_id=?").get(requestId),
+        ).toEqual({ status: expected === "accepted" ? "sent" : expected });
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it.each([
     { settlesAs: "accepted", queued: false },
     { settlesAs: "accepted", queued: true },
     { settlesAs: "not-dispatched", queued: false },
     { settlesAs: "unknown", queued: false },
+    { settlesAs: "unknown", queued: true, priorOperationReceipt: true },
   ] as const)(
     "does not treat a previous review refusal as the outcome of its same-ID retry ($settlesAs, queue: $queued)",
-    async ({ settlesAs, queued }) => {
+    async (scenario) => {
+      const { settlesAs, queued } = scenario;
       vi.useFakeTimers({ toFake: ["Date"] });
       cleanups.push(() => vi.useRealTimers());
       const root = directory();
@@ -3479,6 +3543,25 @@ describe("Worker control outcomes", () => {
         await retry;
       }
       expect(await receipt()).toMatchObject({ requestId, controlOutcome: settlesAs });
+      if ("priorOperationReceipt" in scenario) {
+        claimManagedCommand(root, requestId, WORKER, "fixture", DEVICE, {
+          operation: "send",
+          workspaceId: "w1",
+        });
+        dispatchManagedCommand(root, requestId);
+        finishManagedCommand(root, requestId, {
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+        vi.setSystemTime(Date.now() + 40_000);
+        await orchestration.catchUp();
+        expect(
+          parse(await orchestration.call(LEAD, "worker_review", { exchange: review.exchange })),
+        ).toMatchObject({ status: "unknown" });
+        vi.setSystemTime(Date.now() + 80_000);
+        await orchestration.catchUp();
+        expect(await receipt()).toMatchObject({ requestId, controlOutcome: "unknown" });
+      }
       expect(control).toHaveBeenCalledTimes(2);
       expect(writes).toBe(settlesAs === "accepted" ? 1 : 0);
     },
@@ -4144,7 +4227,7 @@ describe("Worker control outcomes", () => {
               WORKER,
               "fixture",
               JSON.stringify({ accepted: true }),
-              JSON.stringify({ operation: receiptOperation }),
+              JSON.stringify({ operation: receiptOperation, workspaceId: "w1" }),
               DEVICE,
             );
           } finally {

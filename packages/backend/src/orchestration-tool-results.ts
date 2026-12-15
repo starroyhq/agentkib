@@ -19,6 +19,7 @@ import type { LaneHost } from "./orchestration-service";
 import { workerToolReadOnly } from "./orchestration-tools";
 import { isObject } from "./orchestration-worker-state";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
+import { matchesWorkerControlReceipt } from "./orchestration/worker-dispatch-ledger";
 
 type WorkerControlOutcome = "accepted" | "not-dispatched" | "unknown";
 type Response = {
@@ -29,7 +30,13 @@ type Response = {
   reason?: RemoteErrorCode;
   reasonDetail?: RemoteErrorCode;
 };
-type ControlRequest = { operation: string; sessionId: string; requestId: string; deviceId: string };
+type ControlRequest = {
+  operation: string;
+  sessionId: string;
+  requestId: string;
+  deviceId: string;
+  workspaceId?: string;
+};
 
 export type WorkerStopResult = Omit<Response, "controlOutcome"> & {
   controlOutcome?: WorkerControlOutcome;
@@ -261,10 +268,7 @@ export function workerControlResult(
         deviceId: request.deviceId,
       });
       if (
-        receipt.found &&
-        "sessionId" in receipt &&
-        receipt.sessionId === request.sessionId &&
-        receipt.operation === request.operation &&
+        matchesWorkerControlReceipt(receipt, request, [request.operation], null) &&
         (receipt.status === "accepted" ||
           receipt.status === REMOTE_CONTROL_OUTCOMES.notDispatched ||
           receipt.status === REMOTE_CONTROL_OUTCOMES.unknown) &&

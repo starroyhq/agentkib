@@ -14,6 +14,7 @@ import {
   withManagedLedgerReader,
 } from "../managed-ledger";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
+import { isObject } from "../orchestration-worker-state";
 import type { WorkerRoleDelivery } from "./worker-role-delivery";
 
 export type DispatchOperation = "send" | "steer" | "queue-add";
@@ -82,11 +83,32 @@ type StoredWorkerDispatch = RecordedWorkerDispatch & {
   device_id: string;
 };
 
+type WorkerReceiptScope = { requestId: string; sessionId: string; workspaceId?: string };
+
+/** The device must already have been checked by the device-bound receipt reader. */
+export function matchesWorkerControlReceipt(
+  receipt: unknown,
+  scope: WorkerReceiptScope,
+  operations: readonly string[],
+  dispatch: RecordedWorkerDispatch | null | undefined,
+): receipt is Record<string, unknown> & { operation: string } {
+  return (
+    isObject(receipt) &&
+    receipt.found === true &&
+    receipt.requestId === scope.requestId &&
+    receipt.sessionId === scope.sessionId &&
+    (scope.workspaceId === undefined || receipt.workspaceId === scope.workspaceId) &&
+    typeof receipt.operation === "string" &&
+    operations.includes(receipt.operation) &&
+    (dispatch === null || dispatch?.operation === receipt.operation)
+  );
+}
+
 /** The retained row attests to the dispatched operation and origin after task cleanup. */
 export function readRecordedWorkerDispatch(
   dataDir: string,
-  lead: Lead,
-  lane: Lane,
+  lead: Pick<Lead, "sessionId" | "deviceId">,
+  lane: Pick<Lane, "sessionId" | "workspaceId">,
   requestId: string,
 ): RecordedWorkerDispatch | null | undefined {
   try {

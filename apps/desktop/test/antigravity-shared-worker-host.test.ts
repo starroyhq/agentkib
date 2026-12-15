@@ -46,7 +46,12 @@ import {
   parseLocalRuntimeTraceRow,
   type AntigravityAdmissionTrace,
 } from "../../../packages/backend/src/local-runtime-trace";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import {
+  claimManagedCommand,
+  dispatchManagedCommand,
+  finishManagedCommand,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { antigravityActivityOwner } from "../../../packages/backend/src/sessions/activity-identities";
@@ -2656,6 +2661,9 @@ async function assignedWorker(
   const worker = lane!.name;
   return {
     control,
+    catchUp: () => service.catchUp(),
+    reviewStatus: async (exchange: string) =>
+      JSON.parse((await service.call(lead, "worker_review", { exchange })).text).status,
     traceId() {
       if (!traceId) throw new Error("missing worker send trace");
       return traceId;
@@ -2681,6 +2689,7 @@ async function assignedWorker(
         exchange: expect.any(String),
       });
       await service.catchUp();
+      return JSON.parse(reply.text).exchange as string;
     },
     async read(requestId: string) {
       const reply = await service.call(lead, "worker_read", { worker, requestId });
@@ -2688,6 +2697,84 @@ async function assignedWorker(
     },
   };
 }
+
+it.each([
+  { conflict: null, outcome: "accepted" },
+  { conflict: null, outcome: "not-dispatched" },
+  { conflict: "operation", outcome: "accepted" },
+  { conflict: "operation", outcome: "not-dispatched" },
+  { conflict: "workspace", outcome: "accepted" },
+  { conflict: "workspace", outcome: "not-dispatched" },
+] as const)(
+  "gates an AGY review retry on its own late receipt ($conflict, $outcome)",
+  async ({ conflict, outcome }) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { sessionId: author } = await f.create();
+    await f.finishTurn(author);
+    expect(f.launches()).toBe(1);
+    const sentBefore = f.writes.filter((frame) => frame.method === "session/prompt").length;
+    const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
+    const worker = await assignedWorker(f, sessionId, phase, undefined, author);
+    worker.control.mockResolvedValueOnce({ accepted: false, controlOutcome: "unknown" });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const exchange = await worker.review();
+      expect(worker.control).toHaveBeenCalledTimes(1);
+      const requestId = String(worker.control.mock.calls[0]?.[0].requestId);
+      expect(await worker.reviewStatus(exchange)).toBe("unknown");
+      expect(await worker.read(requestId)).toMatchObject({
+        receipt: { requestId, controlOutcome: "unknown" },
+      });
+
+      claimManagedCommand(f.data, requestId, sessionId, "fixture", deviceId, {
+        operation: conflict === "operation" ? "queue-add" : "send",
+        workspaceId: conflict === "workspace" ? "another-workspace" : workspaceId,
+      });
+      dispatchManagedCommand(f.data, requestId);
+      finishManagedCommand(f.data, requestId, {
+        accepted: outcome === "accepted",
+        controlOutcome: outcome,
+      });
+      const expected = conflict ? "unknown" : outcome;
+      expect(await worker.read(requestId)).toMatchObject({
+        receipt: { requestId, controlOutcome: expected },
+      });
+
+      vi.setSystemTime(Date.now() + 20_000);
+      await worker.catchUp();
+      expect(await worker.reviewStatus(exchange)).toBe(
+        conflict ? "unknown" : outcome === "accepted" ? "queued" : "pending",
+      );
+
+      vi.setSystemTime(Date.now() + 40_000);
+      await worker.catchUp();
+      const canRetry = !conflict && outcome === "not-dispatched";
+      const prompts = f.writes
+        .filter((frame) => frame.method === "session/prompt")
+        .slice(sentBefore);
+      expect(prompts.map((frame) => frame.params.sessionId)).toEqual(
+        canRetry ? [f.nativeId(sessionId)] : [],
+      );
+      expect(worker.control).toHaveBeenCalledTimes(canRetry ? 2 : 1);
+      if (canRetry) {
+        const newId = String(worker.control.mock.calls[1]?.[0].requestId);
+        expect(newId).not.toBe(requestId);
+        expect(await worker.read(newId)).toMatchObject({
+          receipt: { requestId: newId, controlOutcome: "accepted" },
+        });
+        await f.finishTurn(sessionId);
+      }
+      expect(await worker.read(requestId)).toMatchObject({
+        receipt: { requestId, controlOutcome: expected },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it.each([
   { review: false, cold: false, disconnect: false },

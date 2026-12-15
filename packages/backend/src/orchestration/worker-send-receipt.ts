@@ -17,9 +17,9 @@ import {
   workerToolReason,
 } from "../orchestration-tool-results";
 import { hasWorkerTasksTable } from "../orchestration-turn-sources";
-import { isObject, workerReason } from "../orchestration-worker-state";
+import { workerReason } from "../orchestration-worker-state";
 import { reviewDispatchUnsettled } from "../worker-review/ledger";
-import { readRecordedWorkerDispatch } from "./worker-dispatch-ledger";
+import { matchesWorkerControlReceipt, readRecordedWorkerDispatch } from "./worker-dispatch-ledger";
 
 type Context = Pick<OrchestrationService, "registry" | "lanes">;
 
@@ -100,28 +100,22 @@ export async function readWorkerSendReceipt(
   const { dataDir } = registry;
   const original = readControlReceipt(dataDir, { requestId, deviceId: lead.deviceId });
   const dispatch = readRecordedWorkerDispatch(dataDir, lead, lane, requestId);
+  const scope = { requestId, sessionId: lane.sessionId, workspaceId: lane.workspaceId };
   const matches = (value: unknown, recorded: typeof dispatch) =>
-    isObject(value) &&
-    value.found === true &&
-    value.requestId === requestId &&
-    value.sessionId === lane.sessionId &&
-    value.workspaceId === lane.workspaceId &&
-    (value.operation === "send" ||
-      value.operation === "queue-add" ||
-      value.operation === "steer") &&
-    (recorded === null || (recorded !== undefined && recorded.operation === value.operation));
+    matchesWorkerControlReceipt(value, scope, ["send", "queue-add", "steer"], recorded);
   const receipt =
     matches(original, dispatch) && "status" in original && original.status === "unknown"
       ? ((await lanes.workerReceipt?.(original, lead.deviceId)) ?? original)
       : original;
   const after = assignedLead();
   if (!after) return refuse(codes.workerNotAssigned);
-  const recorded =
-    receipt === original ? dispatch : readRecordedWorkerDispatch(dataDir, lead, lane, requestId);
+  const reconciled = receipt !== original;
+  const recorded = reconciled
+    ? readRecordedWorkerDispatch(dataDir, lead, lane, requestId)
+    : dispatch;
   const status =
-    isObject(receipt) &&
     matches(receipt, recorded) &&
-    (receipt === original || ("operation" in original && receipt.operation === original.operation))
+    (!reconciled || ("operation" in original && receipt.operation === original.operation))
       ? receipt.status
       : undefined;
   const reviewFingerprint = workerReviewRequestFingerprint(requestId);
@@ -145,9 +139,9 @@ export async function readWorkerSendReceipt(
     state: outcome,
     evidence:
       status !== undefined
-        ? receipt === original
-          ? "ledger"
-          : "reconciled"
+        ? reconciled
+          ? "reconciled"
+          : "ledger"
         : recordedRefusal
           ? "orchestration-refusal"
           : "unverified",

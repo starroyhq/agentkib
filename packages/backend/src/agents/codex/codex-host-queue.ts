@@ -316,7 +316,7 @@ export class CodexHostQueue {
     idle,
   }: {
     session: CodexAppServerSession;
-    bridge: Pick<ManagedCodexEventBridge, "requestTurnStart">;
+    bridge: Pick<ManagedCodexEventBridge, "requestTurnStart" | "withTurnStartEvidence">;
     nativeId: string;
     id: string;
     record: ManagedRecord;
@@ -366,19 +366,25 @@ export class CodexHostQueue {
     const generation = this.generation(id);
     const guardedSession = {
       request: async (...args: Parameters<CodexAppServerSession["request"]>) => {
-        if (args[0] !== "thread/queue/start") return session.request(...args);
-        await flush();
-        return bridge.requestTurnStart(args[0], args[1], args[2], args[3]);
+        if (args[0] === "thread/queue/start") await flush();
+        return session.request(...args);
       },
     };
-    const result = await dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {
-      beforeAdd: () => {
-        checkSettings();
-        attempt.beforeWrite();
-        this.#nativeAddAttempts.set(session, requestId);
-      },
-      beforeStart: checkSettings,
-    });
+    const result = await bridge.withTurnStartEvidence(
+      (recordWrite) =>
+        dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {
+          beforeAdd: () => {
+            checkSettings();
+            attempt.beforeWrite();
+            this.#nativeAddAttempts.set(session, requestId);
+          },
+          beforeStart: () => {
+            checkSettings();
+            recordWrite();
+          },
+        }),
+      (outcome) => (outcome.outcome === "accepted" ? outcome.turn : undefined),
+    );
     if (result.outcome === "accepted") {
       attempt.started(result.turnId);
       onTurn({ id: result.turnId, status: result.turn.status, startedAt: result.turn.startedAt });

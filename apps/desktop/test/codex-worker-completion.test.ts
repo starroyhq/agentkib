@@ -200,6 +200,72 @@ describe("Codex managed Worker completion verification", () => {
     expect(worker.bridge.state.lastTurnOutcome).toBe("completed");
   });
 
+  it.each([undefined, 100, 101])(
+    "checks the completion start %s against the unsolicited start without an RPC reply",
+    async (startedAt) => {
+      const worker = await workerFixture(() => "assigned");
+      worker.notify("turn/started", { id: "turn-one", status: "inProgress", startedAt: 100 });
+      await worker.bridge.flush();
+      worker.onApplied.mockClear();
+      worker.notify("turn/completed", {
+        id: "turn-one",
+        status: "completed",
+        startedAt,
+        completedAt: 102,
+      });
+      await worker.bridge.flush();
+      expect(worker.onApplied).toHaveBeenCalledTimes(1);
+      expect(worker.onApplied.mock.calls[0]![1].terminalClock).toEqual(
+        startedAt === 101
+          ? undefined
+          : {
+              turnId: "turn-one",
+              outcome: "completed",
+              source: "native",
+              atMs: 102_000,
+              precisionMs: 1000,
+            },
+      );
+      expect(worker.bridge.state.lastTurnOutcome).toBe("completed");
+    },
+  );
+
+  it.each(["old start", "same end", "conflicting end", "conflicting outcome"] as const)(
+    "limits a same-chunk %s to its own turn before the adjacent completion publishes",
+    async (overlap) => {
+      const worker = await workerFixture(() => "assigned");
+      const published: { id: string; atMs?: number }[] = [];
+      worker.onApplied.mockImplementation((frame, result) => {
+        if (frame.method === "turn/completed")
+          published.push({ id: frame.params.turn.id, atMs: result.terminalClock?.atMs });
+      });
+      worker.notify("turn/completed", { id: "turn-one", status: "completed", completedAt: 102 });
+      worker.notify("turn/started", { id: "turn-two", status: "inProgress", startedAt: 103 });
+      if (overlap === "old start") {
+        worker.notify("turn/started", { id: "turn-one", status: "inProgress", startedAt: 100 });
+      } else {
+        worker.notify("turn/completed", {
+          id: "turn-one",
+          status: overlap === "conflicting outcome" ? "failed" : "completed",
+          completedAt: overlap === "conflicting end" ? 101 : 102,
+        });
+      }
+      worker.notify("turn/completed", {
+        id: "turn-two",
+        status: "completed",
+        startedAt: 103,
+        completedAt: 104,
+      });
+      await worker.bridge.flush();
+      expect(published).toEqual([
+        { id: "turn-one", atMs: overlap.startsWith("conflicting") ? undefined : 102_000 },
+        { id: "turn-two", atMs: 104_000 },
+      ]);
+      expect(worker.bridge.state.lastTurnId).toBe("turn-two");
+      expect(worker.bridge.state.lastTurnOutcome).toBe("completed");
+    },
+  );
+
   it("leaves a stuck, active or unverified turn alone and spaces its read attempts", async () => {
     const worker = await workerFixture();
     worker.endedTurns

@@ -47,6 +47,8 @@ export class ManagedCodexEventBridge {
   #streamDirty = false;
   #checkpointTimer?: ReturnType<typeof setTimeout>;
   #source?: TurnSource;
+  // Intake can reach the next turn before persistence has published this one.
+  #terminalIntake = new Map<string, TurnSource>();
   #startReply?: StartReply;
 
   constructor(
@@ -136,11 +138,31 @@ export class ManagedCodexEventBridge {
     }
   }
 
-  async requestTurnStart(
+  requestTurnStart(
     method: "turn/start" | "thread/queue/start",
     params: unknown,
     beforeDispatch: (() => void) | undefined,
     timeoutMs?: number,
+  ) {
+    return this.withTurnStartEvidence(
+      (recordWrite) =>
+        this.session.request(
+          method,
+          params,
+          () => {
+            beforeDispatch?.();
+            recordWrite();
+          },
+          timeoutMs,
+        ),
+      (result) => (isObject(result) ? result.turn : undefined),
+    );
+  }
+
+  /** Keep the actual start write's assignment through RPC errors and same-request recovery. */
+  async withTurnStartEvidence<Result>(
+    dispatch: (recordWrite: () => void) => Promise<Result>,
+    confirmedTurn: (result: Result) => unknown,
   ) {
     let finishReply!: () => void;
     const received = new Promise<void>((resolve) => {
@@ -148,22 +170,16 @@ export class ManagedCodexEventBridge {
     });
     let reply: StartReply | undefined;
     try {
-      const result = await this.session.request(
-        method,
-        params,
-        () => {
-          beforeDispatch?.();
-          reply = this.#startReply = {
-            threadId: this.state.nativeId,
-            owner: this.terminalOwner(),
-            priorTurnId: this.#source?.id,
-            received,
-            pending: true,
-          };
-        },
-        timeoutMs,
-      );
-      const turn = isObject(result) ? result.turn : undefined;
+      const result = await dispatch(() => {
+        reply = this.#startReply = {
+          threadId: this.state.nativeId,
+          owner: this.terminalOwner(),
+          priorTurnId: this.#source?.id ?? this.state.lastTurnId ?? undefined,
+          received,
+          pending: true,
+        };
+      });
+      const turn = confirmedTurn(result);
       if (reply && isObject(turn) && turn.status === "inProgress" && typeof turn.id === "string")
         reply.turn = { id: turn.id, startedAt: turn.startedAt };
       return result;
@@ -202,6 +218,12 @@ export class ManagedCodexEventBridge {
   }
 
   #start(threadId: string, id: string, startedAt: unknown) {
+    const ending = this.#terminalIntake.get(id);
+    if (ending) {
+      if (ending.threadId === threadId && ending.owner === this.terminalOwner())
+        this.#recordStart(ending, startedAt);
+      return;
+    }
     if (this.state.hasClosedTurn(id)) return;
     const source = this.#source;
     if (source && source.id === id && source.threadId === threadId) {
@@ -229,50 +251,28 @@ export class ManagedCodexEventBridge {
     if (typeof threadId !== "string" || !isObject(turn) || typeof turn.id !== "string") return;
     if (value.method === "turn/started" && threadId === this.state.nativeId)
       this.#start(threadId, turn.id, turn.startedAt);
-    const source = this.#source;
+    if (value.method !== "turn/completed") return;
+    const ending = this.#terminalIntake.get(turn.id);
+    const source = ending ?? this.#source;
     if (
-      value.method !== "turn/completed" ||
       !source ||
       threadId !== source.threadId ||
       turn.id !== source.id ||
-      !source.owner ||
-      source.owner !== this.terminalOwner()
+      (!ending && this.state.hasClosedTurn(turn.id))
     )
       return;
+    // A verified history read is checked again on apply. Only native notifications
+    // can retire a turn for intake before this queued check executes.
+    const ownsIntake = !verified && !ending;
+    if (ownsIntake) this.#terminalIntake.set(source.id, source);
     const status = codexTurnMeta(turn)?.outcome;
-    if (!status) return;
     const outcome = status === "aborted" ? "cancelled" : status;
-    // Only a live transition with an assignment captured at start can supply
-    // an observation. A history read without a clock has lost its evidence.
-    let clock: TerminalClock | undefined;
-    if (verified) clock = verified.clock;
-    else if (Number.isSafeInteger(turn.completedAt))
-      clock = nativeEndClock(turn.id, outcome, turn.completedAt, turn.startedAt, "seconds");
-    else if (turn.completedAt == null && typeof source.owner === "string") {
-      const atMs = Date.now();
-      if (
-        turn.startedAt == null ||
-        (typeof turn.startedAt === "number" && turn.startedAt >= 0 && turn.startedAt <= atMs / 1000)
-      )
-        clock = { turnId: turn.id, outcome, source: "observed", atMs, precisionMs: 1 };
-    }
-    if (source.outcome && source.outcome !== outcome) source.conflict = true;
-    source.outcome = outcome;
-    if (!clock || clock.turnId !== source.id || clock.outcome !== outcome) {
-      source.conflict = true;
-      return;
-    }
-    if (source.clock?.source === "native" && clock.source === "native") {
-      const precision = Math.max(source.clock.precisionMs, clock.precisionMs);
-      if (Math.floor(source.clock.atMs / precision) !== Math.floor(clock.atMs / precision))
-        source.conflict = true;
-    }
-    if (!source.clock || clock.source === "native") source.clock = clock;
-    const reply = source.reply;
-    if (reply) this.#recordStart(source, turn.startedAt);
+    this.#recordStart(source, turn.startedAt);
+    this.#recordEnd(source, turn, outcome, verified);
     return {
-      reply,
+      reply: source.reply,
       source,
+      ownsIntake,
       read: (activeTurn: string | null) =>
         activeTurn === source.id &&
         !source.conflict &&
@@ -294,6 +294,44 @@ export class ManagedCodexEventBridge {
     };
   }
 
+  #recordEnd(
+    source: TurnSource,
+    turn: JsonObject,
+    outcome: string | undefined,
+    verified?: VerifiedEnd,
+  ) {
+    if (!outcome || !source.owner || source.owner !== this.terminalOwner()) {
+      source.conflict = true;
+      return;
+    }
+    // Only a live transition with an assignment captured at start can supply
+    // an observation. A history read without a clock has lost its evidence.
+    let clock: TerminalClock | undefined;
+    if (verified) clock = verified.clock;
+    else if (Number.isSafeInteger(turn.completedAt))
+      clock = nativeEndClock(source.id, outcome, turn.completedAt, turn.startedAt, "seconds");
+    else if (turn.completedAt == null && typeof source.owner === "string") {
+      const atMs = Date.now();
+      if (
+        turn.startedAt == null ||
+        (typeof turn.startedAt === "number" && turn.startedAt >= 0 && turn.startedAt <= atMs / 1000)
+      )
+        clock = { turnId: source.id, outcome, source: "observed", atMs, precisionMs: 1 };
+    }
+    if (source.outcome && source.outcome !== outcome) source.conflict = true;
+    source.outcome = outcome;
+    if (!clock || clock.turnId !== source.id || clock.outcome !== outcome) {
+      source.conflict = true;
+      return;
+    }
+    if (source.clock?.source === "native" && clock.source === "native") {
+      const precision = Math.max(source.clock.precisionMs, clock.precisionMs);
+      if (Math.floor(source.clock.atMs / precision) !== Math.floor(clock.atMs / precision))
+        source.conflict = true;
+    }
+    if (!source.clock || clock.source === "native") source.clock = clock;
+  }
+
   #matchingStartReply(source: TurnSource) {
     const reply = this.#startReply;
     if (
@@ -308,7 +346,10 @@ export class ManagedCodexEventBridge {
     if (this.#closed || this.ignore?.(value)) return;
     const terminal = this.#capture(value, verified);
     this.#queue(async () => {
-      if (this.ignore?.(value) || (verified && (this.#closed || !verified.current()))) return;
+      if (this.ignore?.(value) || (verified && (this.#closed || !verified.current()))) {
+        if (terminal?.ownsIntake) this.#terminalIntake.delete(terminal.source.id);
+        return;
+      }
       const activeTurn = this.state.turnId;
       const result = this.state.apply(value);
       if (result.reply) this.#reply(result.reply);
@@ -333,7 +374,15 @@ export class ManagedCodexEventBridge {
         // clock against the originating request before delivering the terminal.
         const reply = terminal?.reply;
         if (terminal && reply) {
-          if (reply.pending) await reply.received;
+          // Quota and other non-success terminals must reach the control plane
+          // even while the RPC is pending. Only a usable success clock can wait.
+          if (
+            reply.pending &&
+            terminal.source.outcome === "completed" &&
+            terminal.source.clock &&
+            !terminal.source.conflict
+          )
+            await reply.received;
           if (reply.turn?.id === terminal.source.id && reply.owner === terminal.source.owner)
             this.#recordStart(terminal.source, reply.turn.startedAt);
           else terminal.source.conflict = true;
@@ -350,6 +399,11 @@ export class ManagedCodexEventBridge {
             : observed,
           this.state,
         );
+      }
+      if (terminal) {
+        const closed = this.state.hasClosedTurn(terminal.source.id);
+        if (closed || terminal.ownsIntake) this.#terminalIntake.delete(terminal.source.id);
+        if (closed && this.#source === terminal.source) this.#source = undefined;
       }
     });
   }
@@ -381,6 +435,8 @@ export class ManagedCodexEventBridge {
     this.#pending = this.#pending.catch(async () => {
       this.#cancelCheckpoint();
       this.#streamDirty = false;
+      this.#source = undefined;
+      this.#terminalIntake.clear();
       this.state.fail("invalid-codex-event");
       try {
         await this.persist(this.state);

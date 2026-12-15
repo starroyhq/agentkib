@@ -2,6 +2,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import {
   REMOTE_ERROR_CODES,
   formatHistoryReferences,
+  projectPublicHistoryText,
   type DshBridgeDocumentPage,
   HISTORY_REFERENCE_BYTES,
   HISTORY_REFERENCE_LIMIT,
@@ -324,6 +325,8 @@ port.on(
               const record = db.locate(reference, input.allowedSessionIds as string[]);
               if (!sources[reference.sessionId])
                 throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
+              if (!projectPublicHistoryText(record).referenceable)
+                throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
               if (!snapshots.has(reference.sessionId)) {
                 const source = await validateSource(
                   sources[reference.sessionId]!,

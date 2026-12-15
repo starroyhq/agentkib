@@ -1,4 +1,10 @@
-import { REMOTE_ERROR_CODES, workerControlAgyName } from "@agentkib/runtime-protocol";
+import {
+  continuationArchiveTool,
+  protectPublicContent,
+  REMOTE_ERROR_CODES,
+  workerControlAgyName,
+  workerControlMcpName,
+} from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
@@ -7,7 +13,8 @@ import path from "node:path";
 import { Commands } from "./commands";
 import { SessionReaders } from "./session-readers";
 import { sessionIdentity, type SessionStore, type NativeSession } from "./session-store";
-import { sanitizeHandoffExport, sanitizeSessionText } from "./session-handoff";
+import { sanitizeSessionText } from "./session-handoff";
+import { homedir } from "node:os";
 import { GrokSessions } from "./grok-sessions";
 import { CodexSessions } from "./agents/codex/codex-sessions";
 import { ClaudeSessions } from "./agents/claude/claude-sessions";
@@ -38,7 +45,7 @@ import { historySourceIdentity } from "./history-search-source-identity";
 import { readJsonlSearchSource } from "./history-search-source-jsonl";
 import { readHermesSearchSource, readOpenClawSearchSource } from "./history-search-source-sql";
 import {
-  dispatchSearchText,
+  projectSearchRecord,
   emitMessage,
   object,
   readSourceSnapshot,
@@ -202,20 +209,31 @@ export async function readHistorySearchSource(
         .update(record.kind)
         .digest("hex");
       const originalHash = createHash("sha256").update(record.content).digest("hex");
-      if (seen.has(recordId)) {
-        if (seen.get(recordId) !== originalHash) limitations.add("duplicate-record-identity");
-        return;
-      }
-      seen.set(recordId, originalHash);
       const { workerTool, toolResult, ...candidate } = record;
       const call = record.recordId.replace(/:(?:input|output)$/, ""),
         name = record.toolName;
+      if (seen.has(recordId)) {
+        const prior = tools.get(call);
+        const changed = seen.get(recordId) !== originalHash || (!!name && prior?.name !== name);
+        const protectedName = (value: string | null | undefined) =>
+          workerControlMcpName(value) || continuationArchiveTool(value);
+        if (
+          changed &&
+          (workerTool || prior?.workerTool || protectedName(name) || protectedName(prior?.name))
+        )
+          // A result based on the earlier identity may already be staged. Withdraw
+          // this source rather than publish a snapshot with conflicting evidence.
+          throw new Error("history-source-redaction-failed");
+        if (changed) limitations.add("duplicate-record-identity");
+        return;
+      }
+      seen.set(recordId, originalHash);
       if (name) tools.set(call, { name, workerTool });
       const tool = tools.get(call);
       const toolName = tool?.name ?? null;
-      const content =
-        dispatchSearchText(record, toolName, tool?.workerTool) ??
-        sanitizeHistorySourceText(record.content);
+      const projection = projectSearchRecord(record, toolName, tool?.workerTool, homedir());
+      const content = projection.text;
+      if (projection.kind === "omitted") limitations.add("damaged-tool-output");
       if (!content.trim()) return;
       sink.fingerprint(
         JSON.stringify({ ...candidate, workerTool, toolResult, content: originalHash }),
@@ -685,17 +703,12 @@ export async function readHistorySearchSource(
 
 /** Reuse handoff redaction for structured tool values as well as ordinary message text. */
 export function sanitizeHistorySourceText(content: string): string {
-  if (/^\s*[[{]/.test(content)) {
-    try {
-      return sanitizeHandoffExport(content, "json").trimEnd();
-    } catch (error) {
-      // Only invalid JSON is prose. A structured-redaction failure must never fall
-      // back to the weaker text sanitizer or publish a partially protected index.
-      if (!(error instanceof SyntaxError))
-        throw new Error("history-source-redaction-failed", { cause: error });
-    }
+  try {
+    return protectPublicContent(content, { home: homedir(), indent: 2 }).text;
+  } catch (error) {
+    // An invalid structure cannot publish a partially protected index.
+    throw new Error("history-source-redaction-failed", { cause: error });
   }
-  return sanitizeSessionText(content, { value: 0 });
 }
 
 async function emitTurns(

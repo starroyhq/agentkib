@@ -1,10 +1,13 @@
-import type { Access, ConversationSessionSummary, WebClient } from "@agentkib/web-client";
+import { useSyncExternalStore } from "react";
+import type { Access, ConversationSessionSummary, Live, WebClient } from "@agentkib/web-client";
 import {
   sessionDegradationAuthority,
   sessionDegradationEntry,
   sessionDegradationScope,
   type SessionDegradationDraft,
 } from "./agents/session-degradation";
+import { scopedDegradationSession } from "./agents/session-degradation-authority";
+import type { NewSessionTarget } from "./conversation/sessions/new-session-draft";
 import {
   createNewSessionDraftStore,
   type NewSessionDraftStore,
@@ -15,18 +18,54 @@ export type ContinueInNewSession = (
   rejectedRequestId?: string,
 ) => void;
 
-type Continuation = {
-  store: NewSessionDraftStore;
-  mirrored: ReturnType<NewSessionDraftStore["read"]>;
-  requestId?: string;
-  carried?: SessionDegradationDraft;
+type Outcome = "not-dispatched" | "unknown" | "accepted";
+type AttemptOutcome = Outcome | "pending" | "conflict";
+type InputAction = "send" | "steer" | "queue-add";
+type SourceAttempt = {
+  requestId: string;
+  current: ConversationSessionSummary;
+  access: Access;
+  observed: Pick<Live, "runtimeBootId" | "revision">;
+  action?: InputAction;
+  afterAccepted?: () => void;
+  draft: SessionDegradationDraft;
 };
 
-type RejectedSessionInput = { requestId: string; draft: SessionDegradationDraft };
+type Version = {
+  input: SessionDegradationDraft;
+  referenceKey: string;
+  open: boolean;
+  requests: Map<string, AttemptOutcome>;
+};
+
+type Lineage = {
+  versions: Version[];
+};
+
+type Edit = { lineage: Lineage; version: Version };
+
+type Continuation = {
+  store: NewSessionDraftStore;
+  owner: SessionDrafts;
+  target: NewSessionTarget;
+  edit: Edit;
+  valid: boolean;
+  unsubscribe?: () => void;
+};
+
+type BoundAttempt = {
+  attempt: Omit<SourceAttempt, "draft">;
+  edit: Edit;
+};
 
 type SessionDrafts = {
-  rejected?: RejectedSessionInput;
-  confirmed: Map<string, SessionDegradationDraft>;
+  authority: string;
+  sourceId: string;
+  scope: string;
+  source?: Edit;
+  active: boolean;
+  available: boolean;
+  requests: Map<string, BoundAttempt>;
   continuations: Map<string, Continuation>;
 };
 
@@ -35,6 +74,73 @@ const draftsByClient = new WeakMap<
   { authority: string; sessions: Map<string, SessionDrafts> }
 >();
 const tokens = new WeakMap<NewSessionDraftStore, string>();
+const byStore = new WeakMap<NewSessionDraftStore, Continuation>();
+const listeners = new Set<() => void>();
+const blank: SessionDegradationDraft = { text: "", files: [], references: [] };
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function notify() {
+  for (const listener of listeners) listener();
+}
+
+function hasInput(draft: SessionDegradationDraft) {
+  return !!(draft.text || draft.files.length || draft.references.length);
+}
+
+function sameItems<T>(a: readonly T[], b: readonly T[]) {
+  return a.length === b.length && b.every((item, i) => item === a[i]);
+}
+
+function referenceKey(references: SessionDegradationDraft["references"]) {
+  return JSON.stringify(references, (_, value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)),
+        )
+      : value,
+  );
+}
+
+function matchesDraft(
+  version: Version,
+  input: SessionDegradationDraft,
+  key = referenceKey(input.references),
+) {
+  return (
+    version.input.text === input.text &&
+    sameItems(version.input.files, input.files) &&
+    version.referenceKey === key
+  );
+}
+
+function editDraft(previous: Edit | undefined, input: SessionDegradationDraft): Edit {
+  const key = referenceKey(input.references);
+  const lineage: Lineage = previous && hasInput(input) ? previous.lineage : { versions: [] };
+  const existing = lineage.versions.find((version) => matchesDraft(version, input, key));
+  if (previous && existing === previous.version) return previous;
+  const version = existing ?? {
+    input: { ...input, files: [...input.files], references: [...input.references] },
+    referenceKey: key,
+    open: false,
+    requests: new Map(),
+  };
+  if (!existing) lineage.versions.push(version);
+  return { lineage, version };
+}
+
+function canClaim({ open, requests }: Version) {
+  return !open && [...requests.values()].every((outcome) => outcome === "not-dispatched");
+}
+
+function consumed(version: Version) {
+  return [...version.requests.values()].some(
+    (outcome) => outcome === "accepted" || outcome === "conflict",
+  );
+}
 
 export function sessionContinuationToken(store: NewSessionDraftStore) {
   let token = tokens.get(store);
@@ -50,8 +156,11 @@ export function syncSessionContinuationAuthority(client: WebClient, access: Acce
     clearRejectedSessionDrafts(client);
 }
 
-function discard(store: NewSessionDraftStore) {
-  store.update(() => ({
+function discard(continuation: Continuation) {
+  continuation.valid = false;
+  continuation.unsubscribe?.();
+  byStore.delete(continuation.store);
+  continuation.store.update(() => ({
     target: undefined,
     text: "",
     files: [],
@@ -61,12 +170,40 @@ function discard(store: NewSessionDraftStore) {
   }));
 }
 
+function retire(drafts: SessionDrafts) {
+  drafts.active = false;
+  for (const continuation of drafts.continuations.values()) discard(continuation);
+  drafts.continuations.clear();
+  drafts.requests.clear();
+  drafts.source = undefined;
+}
+
 export function clearRejectedSessionDrafts(client: WebClient) {
   const entry = draftsByClient.get(client);
   draftsByClient.delete(client);
   if (!entry) return;
-  for (const { continuations } of entry.sessions.values())
-    for (const { store } of continuations.values()) discard(store);
+  for (const drafts of entry.sessions.values()) retire(drafts);
+  notify();
+}
+
+export function reconcileSessionContinuationCatalog(
+  client: WebClient,
+  records: readonly ConversationSessionSummary[],
+) {
+  const entry = draftsByClient.get(client);
+  if (!entry) return;
+  const catalog = new Map(records.map((current) => [current.id, current]));
+  for (const [scope, drafts] of entry.sessions) {
+    const current = catalog.get(drafts.sourceId);
+    if (current && scope !== scopedDegradationSession(entry.authority, current)) {
+      entry.sessions.delete(scope);
+      retire(drafts);
+      notify();
+    } else if (drafts.available !== !!current) {
+      drafts.available = !!current;
+      notify();
+    }
+  }
 }
 
 function readDrafts(
@@ -78,36 +215,85 @@ function readDrafts(
   return scope ? draftsByClient.get(client)?.sessions.get(scope) : undefined;
 }
 
-function latestContinuation(drafts: SessionDrafts | undefined) {
-  return drafts && [...drafts.continuations.values()].at(-1);
-}
-
 export function readSessionContinuation(
   client: WebClient,
   current: ConversationSessionSummary | undefined,
   access: Access | undefined,
-  token?: string,
+  token: string,
 ) {
-  const drafts = readDrafts(client, current, access);
-  return (token === undefined ? latestContinuation(drafts) : drafts?.continuations.get(token))
-    ?.store;
+  const continuation = readDrafts(client, current, access)?.continuations.get(token);
+  return continuation?.valid ? continuation.store : undefined;
 }
 
-function ensureDrafts(client: WebClient, scope: string, access: Access | undefined) {
+function ensureDrafts(
+  client: WebClient,
+  current: ConversationSessionSummary,
+  access: Access | undefined,
+) {
   const authority = sessionDegradationAuthority(access);
-  if (!authority) return;
-  syncSessionContinuationAuthority(client, access);
+  const scope = scopedDegradationSession(authority, current);
+  if (!authority || !scope) return;
   let entry = draftsByClient.get(client);
+  if (entry && entry.authority !== authority) return;
   if (!entry) {
     entry = { authority, sessions: new Map() };
     draftsByClient.set(client, entry);
   }
   let drafts = entry.sessions.get(scope);
   if (!drafts) {
-    drafts = { confirmed: new Map(), continuations: new Map() };
+    drafts = {
+      authority,
+      sourceId: current.id,
+      scope,
+      active: true,
+      available: true,
+      requests: new Map(),
+      continuations: new Map(),
+    };
     entry.sessions.set(scope, drafts);
   }
   return drafts;
+}
+
+function pruneEdits(drafts: SessionDrafts, previous: Edit | undefined) {
+  if (!previous) return;
+  const { lineage } = previous;
+  const mirrors = [...drafts.continuations.values()].map(({ edit }) => edit);
+  const lineageInUse =
+    drafts.source?.lineage === lineage || mirrors.some((edit) => edit.lineage === lineage);
+  lineage.versions = lineage.versions.filter((version) => {
+    if (
+      version.open ||
+      drafts.source?.version === version ||
+      mirrors.some((edit) => edit.version === version)
+    )
+      return true;
+    if (version.requests.size === 0) return false;
+    if (
+      lineageInUse ||
+      !consumed(version) ||
+      [...version.requests.values()].some(
+        (outcome) => outcome === "pending" || outcome === "unknown",
+      )
+    )
+      return true;
+    for (const requestId of version.requests.keys()) drafts.requests.delete(requestId);
+    return false;
+  });
+}
+
+function sourceEdit(drafts: SessionDrafts, input: SessionDegradationDraft) {
+  const previous = drafts.source;
+  drafts.source = editDraft(previous, input);
+  pruneEdits(drafts, previous);
+  return drafts.source;
+}
+
+function confirmedEdit(drafts: SessionDrafts | undefined, requestId: string) {
+  const edit = drafts?.requests.get(requestId)?.edit;
+  return edit?.version.requests.get(requestId) === "not-dispatched" && canClaim(edit.version)
+    ? edit
+    : undefined;
 }
 
 export function openSessionContinuation(
@@ -120,53 +306,30 @@ export function openSessionContinuation(
   const scope = sessionDegradationScope(current, access);
   const agent = sessionDegradationEntry(current?.agent)?.agent;
   if (!current || !scope || !agent) return;
-  const cached = draftsByClient.get(client);
-  if (cached && cached.authority !== sessionDegradationAuthority(access)) return;
-  const existing = cached?.sessions.get(scope);
-  const confirmed = requestId ? existing?.confirmed.get(requestId) : undefined;
-  // A refusal action cannot revive a stale scope or fall back to the visible editor.
-  if (requestId && !confirmed) return;
-  const drafts = existing ?? ensureDrafts(client, scope, access);
-  if (!drafts) return;
-  const payload = confirmed ?? initial;
-  const retained = drafts.rejected?.draft;
-  const carried = retained && sameDraft(retained, payload) ? retained : undefined;
-  const previous = [...drafts.continuations.values()].find((item) => item.requestId === requestId);
-  if (previous) return previous.store;
+  const drafts = ensureDrafts(client, current, access);
+  if (!drafts?.available) return;
+  const selected = requestId
+    ? confirmedEdit(drafts, requestId)
+    : hasInput(initial)
+      ? sourceEdit(drafts, initial)
+      : undefined;
+  if (requestId && !selected) return;
+  const edit = selected && canClaim(selected.version) ? selected : editDraft(undefined, blank);
   const store = createNewSessionDraftStore(undefined, { releaseTargetOnSuccess: true });
-  store.update(() => ({
-    target: { workspaceId: current.workspace_id, agent },
-    ...storeFields(payload),
-  }));
-  drafts.continuations.set(sessionContinuationToken(store), {
-    store,
-    mirrored: store.read(),
-    requestId,
-    carried,
+  const target = { workspaceId: current.workspace_id, agent };
+  const { text, files, references } = edit.version.input;
+  store.update(() => ({ target, text, files: [...files], historyReferences: [...references] }));
+  const continuation: Continuation = { store, owner: drafts, target, edit, valid: true };
+  byStore.set(store, continuation);
+  drafts.continuations.set(sessionContinuationToken(store), continuation);
+  continuation.unsubscribe = store.subscribe(() => {
+    if (!continuation.valid) return;
+    const { text, files, historyReferences } = store.read().draft;
+    const previous = continuation.edit;
+    continuation.edit = editDraft(previous, { text, files, references: historyReferences ?? [] });
+    pruneEdits(drafts, previous);
   });
   return store;
-}
-
-export function captureRejectedSessionDraft(
-  client: WebClient,
-  current: ConversationSessionSummary | undefined,
-  access: Access | undefined,
-  requestId: string,
-  submitted: SessionDegradationDraft,
-  sourceDraft?: SessionDegradationDraft,
-) {
-  const scope = sessionDegradationScope(current, access);
-  if (!scope) return;
-  const drafts = ensureDrafts(client, scope, access);
-  if (!drafts) return;
-  drafts.confirmed.set(requestId, submitted);
-  if (sourceDraft) drafts.rejected = { requestId, draft: sourceDraft };
-  const opened = latestContinuation(drafts);
-  if (!opened || opened.requestId || opened.mirrored !== opened.store.read()) return;
-  opened.requestId = requestId;
-  opened.store.update(() => storeFields(submitted));
-  opened.mirrored = opened.store.read();
-  opened.carried = submitted === drafts.rejected?.draft ? submitted : undefined;
 }
 
 export function readConfirmedSessionInput(
@@ -175,7 +338,7 @@ export function readConfirmedSessionInput(
   access: Access | undefined,
   requestId: string,
 ) {
-  return readDrafts(client, current, access)?.confirmed.get(requestId);
+  return confirmedEdit(readDrafts(client, current, access), requestId)?.version.input;
 }
 
 export function readRejectedSessionDraft(
@@ -183,27 +346,8 @@ export function readRejectedSessionDraft(
   current: ConversationSessionSummary | undefined,
   access: Access | undefined,
 ) {
-  return readRejectedSessionInput(client, current, access)?.draft;
-}
-
-export function readRejectedSessionInput(
-  client: WebClient,
-  current: ConversationSessionSummary | undefined,
-  access: Access | undefined,
-) {
-  return readDrafts(client, current, access)?.rejected;
-}
-
-function storeFields(draft: SessionDegradationDraft) {
-  return { text: draft.text, files: [...draft.files], historyReferences: [...draft.references] };
-}
-
-function sameItems<T>(a: readonly T[], b: readonly T[]) {
-  return a.length === b.length && b.every((item, i) => item === a[i]);
-}
-
-function sameDraft(a: SessionDegradationDraft, b: SessionDegradationDraft) {
-  return a.text === b.text && sameItems(a.files, b.files) && sameItems(a.references, b.references);
+  const version = readDrafts(client, current, access)?.source?.version;
+  return version && (consumed(version) ? blank : version.input);
 }
 
 export function updateRejectedSessionDraft(
@@ -212,61 +356,275 @@ export function updateRejectedSessionDraft(
   access: Access | undefined,
   draft: Partial<SessionDegradationDraft>,
 ) {
-  const drafts = readDrafts(client, current, access);
-  const retained = drafts?.rejected;
-  if (!drafts || !retained) return;
-  const previous = retained.draft;
-  if (
-    (draft.text === undefined || draft.text === previous.text) &&
-    (!draft.files || sameItems(previous.files, draft.files)) &&
-    (!draft.references || sameItems(previous.references, draft.references))
-  )
-    return;
-  drafts.rejected = { ...retained, draft: { ...previous, ...draft } };
+  if (!current || !sessionDegradationEntry(current.agent)) return;
+  const drafts = ensureDrafts(client, current, access);
+  if (drafts) sourceEdit(drafts, { ...(drafts.source?.version.input ?? blank), ...draft });
 }
 
-export function settleAcceptedSessionDraft(
+function keepUnconfirmedSessionInput(
   client: WebClient,
-  current: ConversationSessionSummary,
-  access: Access,
-  submitted: SessionDegradationDraft,
-  retained: RejectedSessionInput,
-  latest: boolean,
+  current: ConversationSessionSummary | undefined,
+  access: Access | undefined,
+  requestId: string,
+  text: string,
 ) {
-  const drafts = readDrafts(client, current, access);
-  if (!drafts) return;
-  const confirmed = drafts.confirmed.get(retained.requestId);
-  const sameRetained = sameDraft(retained.draft, submitted);
-  // Only settle the rejected request whose draft was explicitly resubmitted.
-  const retried = sameRetained && !!confirmed && sameDraft(confirmed, submitted);
-  if (retried) drafts.confirmed.delete(retained.requestId);
-  if (latest && drafts.rejected === retained) drafts.rejected = undefined;
-  if (!sameRetained) return;
-  for (const [token, opened] of drafts.continuations) {
-    const mirrorsRetry = retried && opened.requestId === retained.requestId;
-    const mirrorsRetained = opened.requestId === undefined && opened.carried === retained.draft;
-    if ((!mirrorsRetry && !mirrorsRetained) || opened.mirrored !== opened.store.read()) continue;
-    drafts.continuations.delete(token);
-    discard(opened.store);
+  if (!current || !sessionDegradationEntry(current.agent)) return;
+  const drafts = ensureDrafts(client, current, access);
+  if (!drafts || (drafts.source && hasInput(drafts.source.version.input))) return;
+  const known = drafts.requests.get(requestId)?.edit;
+  const edit = known ?? editDraft(undefined, { ...blank, text });
+  if (consumed(edit.version)) return;
+  if (!known) edit.version.requests.set(requestId, "unknown");
+  drafts.source = edit;
+  return edit.version.input.text;
+}
+
+export function restoreAbandonedSessionInput(
+  client: WebClient,
+  current: ConversationSessionSummary | undefined,
+  access: Access | undefined,
+  requestId: string,
+  restored: string | undefined,
+  editor: {
+    active: boolean;
+    text: string;
+    setMessage(text: string, edit?: boolean): void;
+    defer(text: string): void;
+  },
+) {
+  if (!restored) return;
+  if (sessionDegradationEntry(current?.agent)) {
+    const retained = keepUnconfirmedSessionInput(client, current, access, requestId, restored);
+    if (retained && editor.active) editor.setMessage(retained, false);
+    return;
   }
+  if (!editor.active) editor.defer(restored);
+  else if (editor.text !== restored)
+    editor.setMessage(editor.text ? `${editor.text}\n\n${restored}` : restored);
 }
 
 export function consumeSessionContinuation(client: WebClient, store: NewSessionDraftStore) {
-  const token = tokens.get(store);
-  const sessions = draftsByClient.get(client)?.sessions;
-  if (!token || !sessions || store.read().draft.target) return false;
-  for (const [scope, drafts] of sessions) {
-    const consumed = drafts.continuations.get(token);
-    if (!consumed) continue;
-    drafts.continuations.delete(token);
-    if (consumed.requestId) drafts.confirmed.delete(consumed.requestId);
-    const ownsSource = consumed.requestId
-      ? !!consumed.carried && drafts.rejected?.draft === consumed.carried
-      : !drafts.rejected;
-    if (ownsSource) drafts.rejected = undefined;
-    if (!drafts.rejected && !drafts.continuations.size && !drafts.confirmed.size)
-      sessions.delete(scope);
-    return ownsSource;
+  const item = byStore.get(store);
+  if (!item || store.read().draft.target) return false;
+  const { owner } = item;
+  if (draftsByClient.get(client)?.sessions.get(owner.scope) !== owner) return false;
+  owner.continuations.delete(sessionContinuationToken(store));
+  discard(item);
+  pruneEdits(owner, item.edit);
+  notify();
+  return true;
+}
+
+function settle(drafts: SessionDrafts, edit: Edit, requestId: string, result: Outcome) {
+  if (!drafts.active) return;
+  const version = edit.version;
+  const prior = version.requests.get(requestId);
+  if (!prior || prior === result || prior === "conflict") return;
+  if (result === "unknown" && prior !== "pending") return;
+  const next = prior === "pending" || prior === "unknown" ? result : "conflict";
+  version.requests.set(requestId, next);
+  if (consumed(version)) {
+    for (const [token, item] of drafts.continuations) {
+      if (item.edit.version !== version) continue;
+      drafts.continuations.delete(token);
+      discard(item);
+    }
   }
-  return false;
+  notify();
+}
+
+function claim(drafts: SessionDrafts, edit: Edit, current: () => boolean) {
+  const { version } = edit;
+  if (!drafts.active || !drafts.available || !canClaim(version)) return;
+  version.open = true;
+  notify();
+  let live = true;
+  let started = false;
+  return {
+    start(requestId: string, access: Access) {
+      if (
+        !live ||
+        !drafts.active ||
+        !drafts.available ||
+        !current() ||
+        consumed(version) ||
+        drafts.authority !== sessionDegradationAuthority(access) ||
+        !access.device?.send ||
+        version.requests.has(requestId)
+      )
+        return false;
+      started = true;
+      version.requests.set(requestId, "pending");
+      return true;
+    },
+    settle(requestId: string, result: Outcome) {
+      settle(drafts, edit, requestId, result);
+    },
+    finish() {
+      if (!live) return;
+      live = false;
+      version.open = false;
+      pruneEdits(drafts, edit);
+      notify();
+    },
+    cancelUnsent() {
+      if (!started) this.finish();
+    },
+  };
+}
+
+export type SessionContinuationClaim = {
+  start(requestId: string, access: Access): boolean;
+  settle(requestId: string, result: Outcome): void;
+  cancelUnsent(): void;
+};
+
+export function claimSessionContinuation(
+  store: NewSessionDraftStore,
+  snapshot: ReturnType<NewSessionDraftStore["read"]>,
+  target: NewSessionTarget,
+): SessionContinuationClaim | undefined {
+  const item = byStore.get(store);
+  if (
+    !item?.valid ||
+    !sameTarget(item.target, target) ||
+    !sameTarget(target, snapshot.draft.target) ||
+    snapshot !== store.read()
+  )
+    return;
+  const claimed = claim(item.owner, item.edit, () => item.valid && snapshot === store.read());
+  if (!claimed) return;
+  return {
+    start: claimed.start,
+    settle(requestId, result) {
+      claimed.settle(requestId, result);
+      claimed.finish();
+    },
+    cancelUnsent: () => claimed.cancelUnsent(),
+  };
+}
+
+function sameTarget(a: NewSessionTarget, b: NewSessionTarget | undefined) {
+  return a.workspaceId === b?.workspaceId && a.agent === b.agent;
+}
+
+export function useSourceSessionInputBlocked(
+  client: WebClient,
+  current: ConversationSessionSummary | undefined,
+  access: Access | undefined,
+  input: SessionDegradationDraft,
+) {
+  return useSyncExternalStore(subscribe, () => {
+    const source = readDrafts(client, current, access)?.source;
+    if (!source) return false;
+    const version = source.lineage.versions.find((item) => matchesDraft(item, input));
+    return !!version && !canClaim(version);
+  });
+}
+
+export function useSessionContinuationBlocked(store: NewSessionDraftStore | undefined) {
+  return useSyncExternalStore(subscribe, () => {
+    if (!store) return false;
+    const item = byStore.get(store);
+    return !item?.valid || !item.owner.available || !canClaim(item.edit.version);
+  });
+}
+
+export function claimSourceSessionInput(
+  client: WebClient,
+  current: ConversationSessionSummary,
+  access: Access,
+  input: SessionDegradationDraft,
+) {
+  if (!sessionDegradationEntry(current.agent)) return;
+  const scope = sessionDegradationScope(current, access);
+  const drafts = scope && ensureDrafts(client, current, access);
+  if (!drafts) return;
+  const edit = sourceEdit(drafts, input);
+  const claimed = claim(drafts, edit, () => drafts.source === edit);
+  if (!claimed) return;
+  return {
+    bind(attempt: SourceAttempt) {
+      if (
+        sessionDegradationScope(attempt.current, attempt.access) !== scope ||
+        !matchesDraft(edit.version, attempt.draft)
+      )
+        return false;
+      if (
+        drafts.requests.has(attempt.requestId) ||
+        !claimed.start(attempt.requestId, attempt.access)
+      )
+        return false;
+      const { draft: _frozenInput, ...binding } = attempt;
+      drafts.requests.set(attempt.requestId, { attempt: binding, edit });
+      return true;
+    },
+    ownsEditor: () => drafts.active && drafts.source === edit,
+    finish: claimed.finish,
+  };
+}
+
+export type SourceSessionInputClaim = ReturnType<typeof claimSourceSessionInput>;
+
+export function findSourceSessionInput(client: WebClient, requestId: string) {
+  const owner = draftsByClient.get(client);
+  for (const drafts of owner?.sessions.values() ?? []) {
+    const bound = drafts.requests.get(requestId);
+    if (bound) return { drafts, bound };
+  }
+}
+
+export function matchesSourceSessionInputReceipt(
+  client: WebClient,
+  current: ConversationSessionSummary | undefined,
+  access: Access | undefined,
+  requestId: string,
+  evidence: { action?: string; runtime?: string },
+) {
+  const tracked = findSourceSessionInput(client, requestId);
+  return (
+    !tracked ||
+    (tracked.drafts.active &&
+      tracked.drafts.scope === sessionDegradationScope(current, access) &&
+      matchesAttempt(tracked.bound.attempt, evidence))
+  );
+}
+
+function matchesAttempt(
+  attempt: Pick<SourceAttempt, "action" | "observed">,
+  evidence?: { action?: string; runtime?: string },
+) {
+  return (
+    (!evidence?.action || !attempt.action || evidence.action === attempt.action) &&
+    (!evidence?.runtime ||
+      !attempt.observed.runtimeBootId ||
+      evidence.runtime === attempt.observed.runtimeBootId)
+  );
+}
+
+export function settleSourceSessionInput(
+  client: WebClient,
+  current: ConversationSessionSummary | undefined,
+  access: Access | undefined,
+  requestId: string,
+  result: Outcome,
+  evidence?: { action?: string; runtime?: string },
+) {
+  const drafts = readDrafts(client, current, access);
+  const bound = drafts?.requests.get(requestId);
+  if (!drafts || !bound) return;
+  const { attempt, edit } = bound;
+  if (!matchesAttempt(attempt, evidence)) return;
+  const before = edit.version.requests.get(requestId);
+  settle(drafts, edit, requestId, result);
+  const after = edit.version.requests.get(requestId);
+  if (after === "accepted" && before !== after && drafts.source === edit) attempt.afterAccepted?.();
+  if (after === "accepted" || after === "not-dispatched" || after === "conflict")
+    attempt.afterAccepted = undefined;
+  pruneEdits(drafts, edit);
+  return {
+    attempt,
+    latest: drafts.source?.lineage === edit.lineage && !consumed(drafts.source.version),
+    refused: edit.version.requests.get(requestId) === "not-dispatched",
+  };
 }

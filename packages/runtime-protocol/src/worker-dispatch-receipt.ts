@@ -4,6 +4,7 @@ import {
   type RemoteErrorCode,
 } from "./generated/remote-contract";
 import { parseRemoteErrorCode } from "./remote-error";
+import { protectPublicContent } from "./public-content-protection";
 
 export type WorkerDispatchRefusal = {
   status: (typeof outcomes)[keyof typeof outcomes];
@@ -90,42 +91,11 @@ function refusal(output: Record<string, unknown> | undefined): WorkerDispatchRef
   if (status === outcomes.notDispatched && outcome !== "unknown") return { status, reason };
 }
 
-/** Parse only after establishing that the value is the output of an AgentKib worker tool. */
-export function readWorkerDispatchRefusal(
-  output: unknown,
-  replayEnvelope = false,
-): WorkerDispatchRefusal | undefined {
-  const result = outputObject(output);
-  if (
-    !replayEnvelope ||
-    !result ||
-    Object.keys(result).length !== 2 ||
-    !Object.hasOwn(result, "rawOutput") ||
-    typeof result.contentText !== "string"
-  )
-    return refusal(result);
-
-  const raw = outputObject(result.rawOutput);
-  const text = outputObject(result.contentText);
-  if (raw && text) {
-    for (const key of [
-      "requestId",
-      "operation",
-      "accepted",
-      "controlOutcome",
-      "outcome",
-      "reason",
-    ]) {
-      if (raw[key] !== undefined && text[key] !== undefined && raw[key] !== text[key]) return;
-    }
-  }
-  return refusal(raw) ?? refusal(text);
-}
-
 const copies = {
   "zh-CN": {
     unknown: "结果未确认",
     unverified: "状态未确认",
+    disconnected: "未连接",
     incomplete: "操作未完成",
     notSent: "未发送",
     paused: "已暂停继续",
@@ -137,6 +107,7 @@ const copies = {
   "zh-Hant": {
     unknown: "結果未確認",
     unverified: "狀態未確認",
+    disconnected: "未連線",
     incomplete: "操作未完成",
     notSent: "未傳送",
     paused: "已暫停繼續",
@@ -148,6 +119,7 @@ const copies = {
   "en-US": {
     unknown: "Outcome unconfirmed",
     unverified: "State unverified",
+    disconnected: "Disconnected",
     incomplete: "Action did not complete",
     notSent: "Not sent",
     paused: "Continuation paused",
@@ -159,6 +131,7 @@ const copies = {
   "ja-JP": {
     unknown: "結果未確認",
     unverified: "状態未確認",
+    disconnected: "未接続",
     incomplete: "操作を完了できませんでした",
     notSent: "未送信",
     paused: "続行を一時停止中",
@@ -182,7 +155,7 @@ export function workerReceiptProjectionNotice(locale = "en-US"): string {
 export function workerDispatchReceiptText(
   receipt: WorkerDispatchRefusal | undefined,
   locale = "en-US",
-  describeReason?: (reason: RemoteErrorCode) => string,
+  describeReason?: (reason: RemoteErrorCode) => string | undefined,
   operation = "worker_send",
 ): string {
   const copy = receiptCopy(locale);
@@ -206,50 +179,16 @@ export function workerDispatchReceiptText(
 function statusReasonText(
   reason: RemoteErrorCode,
   locale?: string,
-  describeReason?: (reason: RemoteErrorCode) => string,
+  describeReason?: (reason: RemoteErrorCode) => string | undefined,
 ) {
   const copy = receiptCopy(locale ?? "en-US");
   if (reason === codes.workerSettingsUnavailable) return copy.settingsUnavailable;
   if (reason === codes.codexWaitingForOwner) return copy.waitingForOwner;
+  if (reason === codes.sessionUnavailable && describeReason) return copy.disconnected;
   return (
     describeReason?.(reason) ??
     (reason === codes.controlOutcomeUnconfirmed ? copy.unknown : copy.unverified)
   );
-}
-
-/** Compatibility for status detail previews clipped before the tool identity was joined.
- * Only edit complete reason fields in a recognizable Worker status fragment.
- */
-export function projectClippedWorkerStatus(
-  text: string,
-  operation: string,
-  locale?: string,
-  describeReason?: (reason: RemoteErrorCode) => string,
-): string | undefined {
-  if (text.length > maxArchiveOutputBytes) return;
-  const review =
-    (operation === "worker_list" || operation === "worker_review") &&
-    !outputObject(text, maxArchiveOutputBytes);
-  const status =
-    (operation === "worker_list" || operation === "worker_read") &&
-    /(?:^\s*|[{,]\s*)"worker"\s*:\s*"/m.test(text) &&
-    /(?:^\s*|[{,]\s*)"status"\s*:\s*"/m.test(text);
-  if (!review && !status) return;
-  const shown = text.replace(
-    /(^…?[ \t]*|[{,]\s*)("([a-zA-Z]+)"\s*:\s*)"([a-z0-9_-]+)"(?=\s*(?:[,}…]|$))/gm,
-    (field, prefix: string, key: string, fieldName: string, code: string) => {
-      const known =
-        fieldName === "deliveryRefusalReason"
-          ? review
-          : status && (fieldName === "reason" || fieldName === "repliesReason");
-      if (!known) return field;
-      const reason = parseRemoteErrorCode(code);
-      return reason
-        ? prefix + key + JSON.stringify(statusReasonText(reason, locale, describeReason))
-        : field;
-    },
-  );
-  return shown === text ? undefined : shown;
 }
 
 function workerReviewView(value: Record<string, unknown>): boolean {
@@ -270,30 +209,32 @@ function workerReviewView(value: Record<string, unknown>): boolean {
 /** Projects only the host-owned status fields of a verified worker query. Worker titles,
  * replies, reports and notices are authored content even when they contain the same words.
  */
-export function projectWorkerStatusResult(
+function projectWorkerStatusResult(
   output: unknown,
   operation: string,
   locale = "en-US",
-  describeReason?: (reason: RemoteErrorCode) => string,
-  replayEnvelope = false,
+  describeReason?: (reason: RemoteErrorCode) => string | undefined,
 ): string | undefined {
   if (!isWorkerStatusOperation(operation)) return;
   const result = outputObject(output, maxArchiveOutputBytes);
-  const envelope =
-    replayEnvelope &&
-    result &&
-    Object.keys(result).length === 2 &&
-    Object.hasOwn(result, "rawOutput") &&
-    typeof result.contentText === "string";
 
   function project(value: Record<string, unknown> | undefined) {
     if (!value) return;
     let changed = false;
     const reasonText = (original: unknown) => {
       const reason = parseRemoteErrorCode(original);
-      if (!reason) return original;
-      changed = true;
-      return statusReasonText(reason, locale, describeReason);
+      const en = copies["en-US"];
+      const localized = receiptCopy(locale);
+      const safeStatus = (
+        ["unknown", "unverified", "disconnected", "settingsUnavailable", "waitingForOwner"] as const
+      ).find((key) => en[key] === original);
+      const text = reason
+        ? statusReasonText(reason, locale, describeReason)
+        : describeReason && safeStatus
+          ? localized[safeStatus]
+          : original;
+      changed ||= text !== original;
+      return text;
     };
     const reasonFields = (fields: Record<string, unknown>) =>
       Object.hasOwn(fields, "reason") ? { ...fields, reason: reasonText(fields.reason) } : fields;
@@ -391,29 +332,7 @@ export function projectWorkerStatusResult(
     return changed ? JSON.stringify(view) : undefined;
   }
 
-  return envelope
-    ? (project(outputObject(result.rawOutput, maxArchiveOutputBytes)) ??
-        project(outputObject(result.contentText, maxArchiveOutputBytes)))
-    : project(result);
-}
-
-export function projectWorkerToolResult(
-  output: unknown,
-  operation: string,
-  {
-    locale,
-    describeReason,
-    replay,
-  }: {
-    locale?: string;
-    describeReason?: (reason: RemoteErrorCode) => string;
-    replay?: boolean;
-  } = {},
-): string | undefined {
-  const refusal = readWorkerDispatchRefusal(output, replay);
-  return refusal
-    ? workerDispatchReceiptText(refusal, locale, describeReason, operation)
-    : projectWorkerStatusResult(output, operation, locale, describeReason, replay);
+  return project(result);
 }
 
 export function continuationArchiveTool(
@@ -460,14 +379,17 @@ function archiveToolChunk(value: unknown): ArchiveChunk | undefined {
   return chunk as ArchiveChunk;
 }
 
-function archiveReceipts(values: unknown[], locale: string) {
+function archiveReceipts(values: unknown[], locale: string, omitUnbound: boolean) {
   const groups = new Map<string, ArchiveChunk[]>();
   const revisions = new Map<ArchiveChunk, ArchiveChunk>();
+  const verified = new Set<ArchiveChunk>();
   for (const value of values) {
     const chunk = archiveToolChunk(value);
     if (!chunk) continue;
     const { tool_result_display: shown, ...rest } = chunk;
     if (chunk.block_type === "tool-result" && typeof shown === "string") {
+      verified.add(chunk);
+      if (shown === chunk.content) continue;
       revisions.set(chunk, {
         ...rest,
         content: shown,
@@ -518,10 +440,17 @@ function archiveReceipts(values: unknown[], locale: string) {
       continue;
     // An earlier archive reply may include the entire call. Its identity is required even if an
     // unbound result is shaped exactly like an AgentKib receipt.
-    const operation = workerControlMcpName(calls.get(id));
+    const name = calls.get(id);
+    if (!name) continue;
+    chunks.forEach((chunk) => verified.add(chunk));
+    const operation = workerControlMcpName(name);
     if (!operation) continue;
-    let remaining = projectWorkerToolResult(payload.output, operation, { locale });
-    if (remaining === undefined) continue;
+    const original =
+      typeof payload.output === "string" ? payload.output : JSON.stringify(payload.output);
+    if (original === undefined) continue;
+    const result = projectPublicToolOutput(original, { kind: "worker", operation }, { locale });
+    if (!result.changed) continue;
+    let remaining = result.text;
     for (const [index, chunk] of chunks.entries()) {
       const content =
         index + 1 === chunks.length ? remaining : remaining.slice(0, chunk.content.length);
@@ -531,6 +460,22 @@ function archiveReceipts(values: unknown[], locale: string) {
         ...chunk,
         content,
         ...(typeof chunk.snippet === "string" && { snippet }),
+      });
+    }
+  }
+  if (omitUnbound) {
+    const notice = workerReceiptProjectionNotice(locale);
+    for (const value of values) {
+      const chunk = archiveToolChunk(value);
+      if (chunk?.block_type !== "tool-result" || verified.has(chunk)) continue;
+      // An old archive may contain authored prose even in a tool-result block. Do
+      // not convert or hide that prose simply because its block has other parts.
+      if (!inconclusiveResult(chunk.content) && !parseRemoteErrorCode(chunk.content.trim()))
+        continue;
+      revisions.set(chunk, {
+        ...chunk,
+        content: notice,
+        ...(typeof chunk.snippet === "string" && { snippet: notice }),
       });
     }
   }
@@ -546,6 +491,7 @@ function archiveReceipts(values: unknown[], locale: string) {
 export function projectArchiveWorkerReceipts(
   output: unknown,
   locale = "en-US",
+  omitUnbound = false,
 ): string | undefined {
   const result = outputObject(output, maxArchiveOutputBytes);
   if (!result) return;
@@ -557,42 +503,33 @@ export function projectArchiveWorkerReceipts(
     Array.isArray(result.hits) &&
     result.chunk_count >= result.hits.length
   ) {
-    const hits = archiveReceipts(result.hits, locale);
+    const hits = archiveReceipts(result.hits, locale, omitUnbound);
     if (hits.replaced) return JSON.stringify({ ...result, hits: hits.values });
     return;
   }
-  const projected = archiveReceipts([result], locale);
+  const projected = archiveReceipts([result], locale, omitUnbound);
   if (projected.replaced) return JSON.stringify(projected.values[0]);
 }
 
-/** Compatibility for the pretty-printed head or tail emitted by older tool-detail hosts.
- * Only complete archive records can establish a receipt. Keep unrelated preview bytes.
- */
-export function projectClippedArchiveWorkerReceipts(
-  output: string,
-  locale = "en-US",
-): string | undefined {
-  if (output.length > maxArchiveOutputBytes || outputObject(output, maxArchiveOutputBytes)) return;
+/** Compatibility for archive details clipped before a client receives the enclosing object. */
+function publicArchiveFragment(output: string, locale: string) {
+  if (output.length > maxArchiveOutputBytes) return;
   const rows = [...output.matchAll(/^    \{\r?\n([^]*?)^    \}(?=,?\r?$)/gm)]
-    .map((match) => ({
-      match,
-      chunk: archiveToolChunk(outputObject(match[0], maxArchiveOutputBytes)),
-    }))
-    .filter((entry) => entry.chunk !== undefined);
-  const projected = archiveReceipts(
-    rows.map((row) => row.chunk),
-    locale,
-  );
-  if (!projected.replaced) return;
-  let end = 0;
-  let text = "";
-  for (const [index, { match, chunk }] of rows.entries()) {
-    const next = projected.values[index];
-    if (next === chunk) continue;
-    text += output.slice(end, match.index) + JSON.stringify(next, null, 2).replace(/^/gm, "    ");
-    end = match.index + match[0].length;
-  }
-  return text + output.slice(end);
+    .map(([text]) => outputObject(text, maxArchiveOutputBytes))
+    .filter(
+      (value) =>
+        value &&
+        (archiveToolChunk(value) ||
+          (value.block_type === "text" &&
+            typeof value.content === "string" &&
+            typeof value.chunk_id === "string" &&
+            chunkId.test(value.chunk_id) &&
+            typeof value.block_id === "string" &&
+            blockId.test(value.block_id))),
+    );
+  if (!rows.length) return;
+  const projected = archiveReceipts(rows, locale, true);
+  return JSON.stringify(projected.values, null, 2);
 }
 
 const nativeWorkerHistory: Record<
@@ -610,34 +547,215 @@ function workerHistoryToolName(agent: string, name?: string | null): string | un
   );
 }
 
-/** Compatibility: Earlier hosts can return unprojected search chunks.
- * A projected display string cannot use a range and hash for the original bytes.
- */
-export function unprojectedWorkerHistoryText(
-  source: { agent: string; kind: string; toolName: string | null; content: string },
-  locale?: string,
-): string | undefined {
-  if (source.kind !== "tool-output") return;
-  const archive = continuationArchiveTool(source.toolName);
-  const operation = workerHistoryToolName(source.agent, source.toolName);
-  if (!archive && !operation) return;
-  if (archive)
+export type PublicToolSource =
+  | { kind: "ordinary" }
+  | { kind: "worker"; operation: string; replay?: boolean }
+  | { kind: "archive" };
+
+type PublicProjectionOptions = {
+  locale?: string;
+  describeReason?: (reason: RemoteErrorCode) => string | undefined;
+  completeness?: "complete" | "fragment";
+  home?: string;
+  indent?: number;
+  requireResult?: boolean;
+  onProtectionError?: (error: unknown) => never;
+};
+
+function equalResult(left: unknown, right: unknown, depth = 0): boolean {
+  if (left === right) return true;
+  if (depth > 128) return false;
+  if (Array.isArray(left) && Array.isArray(right))
     return (
-      projectArchiveWorkerReceipts(source.content, locale) ??
-      projectClippedArchiveWorkerReceipts(source.content, locale)
+      left.length === right.length &&
+      left.every((value, i) => equalResult(value, right[i], depth + 1))
     );
-  if (!operation) return;
-  const replay = !!workerControlAgyName(source.toolName);
-  const text = projectWorkerToolResult(source.content, operation, { locale, replay });
-  if (text) return text;
-  const clippedStatus = projectClippedWorkerStatus(source.content, operation, locale);
-  if (clippedStatus) return clippedStatus;
-  if (outputObject(source.content, maxArchiveOutputBytes)) return;
-  // Excerpts can begin inside a JSON record. Require the full structured field so a reply,
-  // title, notice or code sample does not look like a reason solely because of its text.
-  const fragments = source.content.matchAll(
-    /(?:^…?\s*|[{,]\s*)"(?:reason|repliesReason)"\s*:\s*"([a-z0-9_-]+)"(?=\s*[,}…]|$)/g,
+  const a = record(left);
+  const b = record(right);
+  return (
+    !!a &&
+    !!b &&
+    Object.keys(a).length === Object.keys(b).length &&
+    Object.keys(a).every((key) => Object.hasOwn(b, key) && equalResult(a[key], b[key], depth + 1))
   );
-  const reason = [...fragments].map((field) => parseRemoteErrorCode(field[1])).find(Boolean);
-  if (reason) return workerDispatchReceiptText(undefined, locale);
+}
+
+function replayResult(raw: string) {
+  const envelope = outputObject(raw, maxArchiveOutputBytes);
+  if (!envelope || !("rawOutput" in envelope) || !("contentText" in envelope)) return { raw };
+  const structured = outputObject(envelope.rawOutput, maxArchiveOutputBytes);
+  const text = outputObject(envelope.contentText, maxArchiveOutputBytes);
+  const absent = (value: unknown) => value === null || value === undefined || value === "";
+  if (
+    (structured && text && !equalResult(structured, text)) ||
+    (!structured && !absent(envelope.rawOutput)) ||
+    (!text && !absent(envelope.contentText))
+  )
+    return { ambiguous: true };
+  const value = structured ?? text;
+  return value ? { raw: JSON.stringify(value) } : { ambiguous: true };
+}
+
+// Old index excerpts can start partway through a serialized object or its escaped inner
+// JSON. The incomplete value has no trustworthy offset or reference. Recover only a
+// complete display title, never copy the unknown remainder of the excerpt.
+function fragmentSubject(raw: string): string | undefined {
+  const field = /(?:^|[,{}]|\s)"subject"\s*:\s*("(?:[^"\\]|\\.){0,240}")/u;
+  const direct = field.exec(raw)?.[1];
+  const escaped = /(?:^|[,{}]|\s)\\"subject\\"\s*:\s*(\\"(?:[^\\"]|\\\\.){0,240}\\")/u.exec(
+    raw,
+  )?.[1];
+  try {
+    if (direct) return JSON.parse(direct);
+    if (escaped) return JSON.parse(JSON.parse('"' + escaped + '"'));
+  } catch {
+    // A clipped escape is not a complete title.
+  }
+}
+
+/** Compatibility: Earlier worker list previews can contain complete rows in a clipped result. */
+function publicWorkerListFragment(
+  output: string,
+  locale: string,
+  describeReason?: (reason: RemoteErrorCode) => string | undefined,
+) {
+  if (output.length > maxArchiveOutputBytes) return;
+  const rows = [...output.matchAll(/^([ \t]+)\{\r?\n([^]*?)^\1\}(?=,?\r?$)/gm)]
+    .map(([item]) => outputObject(item, maxArchiveOutputBytes))
+    .filter(
+      (item) =>
+        item &&
+        typeof item.worker === "string" &&
+        typeof item.agent === "string" &&
+        typeof item.status === "string" &&
+        typeof item.session === "string",
+    );
+  if (!rows.length) return;
+  const bounded = JSON.stringify({ paused: false, workers: rows });
+  const translated = projectWorkerStatusResult(bounded, "worker_list", locale, describeReason);
+  return JSON.stringify(JSON.parse(translated ?? bounded).workers);
+}
+
+function inconclusiveResult(raw: string): boolean {
+  return (
+    /^\s*\.{0,3}(?:…\s*)?[[{]/u.test(raw) ||
+    /^\s*…|…\s*$/u.test(raw) ||
+    /(?:^|[,{]|\n|…)\s*\\?"(?:accepted|reason|rawOutput|contentText|controlOutcome|deliveryRefusalReason|repliesReason|archive_id|chunk_id|output)"\s*:/u.test(
+      raw,
+    ) ||
+    /\\"(?:rawOutput|contentText|controlOutcome|deliveryRefusalReason|repliesReason|reason)\\"/u.test(
+      raw,
+    )
+  );
+}
+
+/** Publish an output once at its source boundary, before shortening it or deriving references.
+ * The supplied source identifies the actual call. Contents alone do not confer provenance.
+ */
+export function projectPublicToolOutput(
+  raw: string,
+  source: PublicToolSource,
+  {
+    locale = "en-US",
+    describeReason,
+    completeness = "complete",
+    home,
+    indent,
+    requireResult = false,
+    onProtectionError,
+  }: PublicProjectionOptions = {},
+) {
+  let kind: "structured" | "ordinary" | "omitted" = "ordinary";
+  let text = raw;
+  let receipt: WorkerDispatchRefusal | undefined;
+  function omit() {
+    const subject =
+      source.kind === "worker" &&
+      (source.operation === "worker_list" || source.operation === "worker_review")
+        ? fragmentSubject(raw)
+        : undefined;
+    const copy = receiptCopy(locale);
+    const archive = source.kind === "archive" ? publicArchiveFragment(raw, locale) : undefined;
+    const list =
+      source.kind === "worker" && source.operation === "worker_list"
+        ? publicWorkerListFragment(raw, locale, describeReason)
+        : undefined;
+    const retained = archive ?? list;
+    const safe = retained ? protectPublicContent(retained, { home, indent: 2 }).text : undefined;
+    text = [copy.projectionNotice, subject, safe].filter(Boolean).join("\n");
+    kind = "omitted";
+  }
+  try {
+    if (source.kind !== "ordinary") {
+      const replay = source.kind === "worker" && source.replay ? replayResult(raw) : { raw };
+      const valid = replay.raw !== undefined && outputObject(replay.raw, maxArchiveOutputBytes);
+      if (
+        completeness === "fragment" ||
+        replay.ambiguous ||
+        (!valid && (requireResult || inconclusiveResult(raw)))
+      ) {
+        omit();
+      } else if (replay.raw !== undefined) {
+        if (source.kind === "worker") receipt = refusal(outputObject(replay.raw));
+        const semantic =
+          source.kind === "archive"
+            ? projectArchiveWorkerReceipts(replay.raw, locale, true)
+            : receipt
+              ? workerDispatchReceiptText(receipt, locale, describeReason, source.operation)
+              : projectWorkerStatusResult(replay.raw, source.operation, locale, describeReason);
+        text = semantic ?? replay.raw;
+        if (semantic !== undefined || valid) kind = "structured";
+      }
+    }
+    const protectedOutput = protectPublicContent(text, {
+      home,
+      indent: text === raw ? indent : undefined,
+    });
+    return {
+      ...protectedOutput,
+      kind,
+      source,
+      completeness,
+      receipt,
+      changed: raw !== protectedOutput.text,
+    };
+  } catch (error) {
+    onProtectionError?.(error);
+    // A failed structure walk must never fall back to unprotected output.
+    return {
+      kind: "omitted" as const,
+      source,
+      completeness,
+      receipt: undefined,
+      changed: true,
+      redacted: true,
+      text: workerReceiptProjectionNotice(locale),
+    };
+  }
+}
+
+/** Compatibility: Earlier hosts can return unprojected search chunks. */
+export function projectPublicHistoryText(
+  source: { agent: string; kind: string; toolName: string | null; content: string },
+  options?: PublicProjectionOptions,
+) {
+  const operation =
+    source.kind === "tool-output"
+      ? workerHistoryToolName(source.agent, source.toolName)
+      : undefined;
+  const origin: PublicToolSource =
+    source.kind === "tool-output" && continuationArchiveTool(source.toolName)
+      ? { kind: "archive" }
+      : operation
+        ? { kind: "worker", operation, replay: !!workerControlAgyName(source.toolName) }
+        : { kind: "ordinary" };
+  const projected = projectPublicToolOutput(source.content, origin, options);
+  // The stored omission notice is also a projection, even when this client leaves every byte intact.
+  const omitted = Object.values(copies).some(
+    ({ projectionNotice }) =>
+      projected.text === projectionNotice || projected.text.startsWith(projectionNotice + "\n"),
+  );
+  const referenceable =
+    !projected.changed && projected.kind !== "omitted" && (origin.kind === "ordinary" || !omitted);
+  return { ...projected, referenceable };
 }

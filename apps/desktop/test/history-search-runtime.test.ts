@@ -76,7 +76,7 @@ async function fixture(
   options: {
     observeIndexCommits?: boolean;
     assistantContent?: string;
-    workerDispatchReceipt?: { output: string; literal: string };
+    workerDispatchReceipt?: { output: string; literal: string; operation?: string };
   } = {},
 ) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "history-runtime-")));
@@ -125,7 +125,7 @@ async function fixture(
               {
                 type: "tool_use",
                 id: callId,
-                name: "mcp__agentkib_workers__worker_send",
+                name: `mcp__agentkib_workers__${workerDispatchReceipt.operation ?? "worker_send"}`,
                 input: { worker: "helper", text: "fixture task" },
               },
             ]
@@ -147,7 +147,7 @@ async function fixture(
                 {
                   type: "tool_result",
                   tool_use_id: callId,
-                  is_error: true,
+                  is_error: !workerDispatchReceipt.operation,
                   content: workerDispatchReceipt.output,
                 },
               ],
@@ -480,6 +480,92 @@ describe("history search runtime lifecycle", () => {
     },
     20_000,
   );
+  it.each([false, true])(
+    "protects the complete indexed Worker settings, even when projected (%s)",
+    async (running) => {
+      const label = "Fixture ModelLabel";
+      const markers = ["FixtureMarkerForIndexPassword", "FixtureMarkerForNestedToken"];
+      const output = JSON.stringify({
+        agent: "antigravity",
+        settings: { editable: !running, ...(running && { reason: "worker-running" }) },
+        writable: { modelId: !running, reasoningEffort: false, serviceTierId: false },
+        options: {
+          models: [{ id: "fixture", label: `${label} --password=${markers[0]}` }],
+          serviceTiers: [],
+        },
+        extra: JSON.stringify({ metadata: JSON.stringify({ token: markers[1] }) }),
+      });
+      const f = await fixture(false, "claude-code", {
+        workerDispatchReceipt: {
+          operation: "worker_settings",
+          output,
+          literal: "runtime-marker-8de29",
+        },
+      });
+      const before = await fs.readFile(f.file, "utf8");
+      await f.enable();
+      const visible = await f.request<HistorySearchResult>(methods.query, { query: "ModelLabel" });
+      expect(visible.hits).toHaveLength(1);
+      const hit = visible.hits[0]!;
+      const located = await f.request<HistoryLocatedRecord>(methods.locate, {
+        location: hit.location,
+      });
+      expect(located.content).toContain(label);
+      expect(located.content).toContain("[REDACTED]");
+      expect(located.content).not.toContain("worker-running");
+      const reference = await f.request<{ references: Array<{ content: string }>; text: string }>(
+        methods.references,
+        {
+          references: [
+            {
+              ...hit.location,
+              start: 0,
+              end: located.content.length,
+              contentHash: located.contentHash,
+            },
+          ],
+        },
+      );
+      expect(reference.references[0]!.content).toEqual(located.content);
+      for (const marker of markers) {
+        const found = await f.request<HistorySearchResult>(methods.query, { query: marker });
+        expect(found.hits).toEqual([]);
+        expect(hit.snippet).not.toContain(marker);
+        expect(located.content).not.toContain(marker);
+        expect(reference.text).not.toContain(marker);
+      }
+      expect(await fs.readFile(f.file, "utf8")).toBe(before);
+    },
+    20_000,
+  );
+
+  it("locates a partially known review without letting its omission notice become a reference", async () => {
+    const subject = "Recoverable review title";
+    const reason = "control-outcome-unconfirmed";
+    const f = await fixture(false, "claude-code", {
+      workerDispatchReceipt: {
+        operation: "worker_review",
+        output: `{"subject":"${subject}","deliveryRefusalReason":"${reason}"`,
+        literal: "runtime-marker-8de29",
+      },
+    });
+    await f.enable();
+    const result = await f.request<HistorySearchResult>(methods.query, { query: subject });
+    expect(result.hits).toHaveLength(1);
+    const { location } = result.hits[0]!;
+    const located = await f.request<HistoryLocatedRecord>(methods.locate, { location });
+    expect(located.content).toContain("Internal dispatch details omitted.");
+    expect(located.content).toContain(subject);
+    expect(located.content).not.toContain(reason);
+    await expect(
+      f.request(methods.references, {
+        references: [
+          { ...location, start: 0, end: located.content.length, contentHash: located.contentHash },
+        ],
+      }),
+    ).rejects.toThrow("history-source-changed");
+  }, 20_000);
+
   it("withdraws a cached source when structured redaction fails instead of retaining searchable stale text", async () => {
     const f = await fixture();
     const initial = await f.enable();

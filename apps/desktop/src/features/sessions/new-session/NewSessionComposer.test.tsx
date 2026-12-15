@@ -10,6 +10,7 @@ import {
   sessionProviderCapabilities,
   type ManagedAgent,
   type ManagedOptions,
+  type WebClient,
 } from "@agentkib/web-client";
 import {
   composerAddCopy,
@@ -18,9 +19,11 @@ import {
   composerModelCopy,
   NEW_SESSION_AGENTS,
   newSessionCopy,
+  openSessionContinuation,
   planModeCopy,
   rememberNewSessionTarget,
   takeNewSessionDraft,
+  type SessionDegradationDraft,
 } from "@agentkib/session-ui";
 import { initializeI18n } from "@/core/i18n";
 import type { ConversationSessionSummary } from "@/core/types";
@@ -155,6 +158,26 @@ function renderComposer(
   );
   return props;
 }
+async function openContinuedDraft(draft: SessionDegradationDraft) {
+  const client = { ...doubles.client } as unknown as WebClient;
+  const access = await doubles.client.access();
+  const store = openSessionContinuation(
+    client,
+    {
+      id: "continue-source",
+      agent: "antigravity",
+      workspace_id: "north",
+      archived: false,
+      sidechain: false,
+      availability: "readable",
+    },
+    access,
+    draft,
+  );
+  if (!store) throw new Error("Missing continuation draft fixture");
+  return store;
+}
+
 const message = () => screen.getByRole("textbox", { name: "First message" });
 const send = () => screen.getByRole("button", { name: "Send" });
 const addContext = () => screen.getByRole("button", { name: "Add context" });
@@ -778,18 +801,21 @@ describe("NewSessionComposer", () => {
       historySearch: true,
       historySearchScope: "local",
     });
-    doubles.client.managedAction.mockResolvedValue({ accepted: true, sessionId: "continued" });
+    doubles.client.managedAction.mockImplementation(async (_operation, body) => ({
+      accepted: true,
+      controlOutcome: "accepted",
+      requestId: body.requestId,
+      sessionId: "continued",
+    }));
     desktopNewSessionDraft.update(() => ({
       text: "Independent new session",
       target: { workspaceId: "atlas", agent: "codex" },
     }));
-    const continuedDraft = createNewSessionDraftStore();
     const file = new File(["image data"], "fixture.png", { type: "image/png" });
-    continuedDraft.update(() => ({
+    const continuedDraft = await openContinuedDraft({
       text: "Continue in my project",
       files: [file],
-      target: { workspaceId: "north", agent: "antigravity" },
-      historyReferences: [
+      references: [
         {
           reference: {
             sessionId: "source",
@@ -807,7 +833,7 @@ describe("NewSessionComposer", () => {
           content: "Prior output",
         },
       ],
-    }));
+    });
     renderComposer({ continuedDraft });
     expect(message()).toHaveValue("Continue in my project");
     expect(screen.getByText("northstar-api")).toBeVisible();
@@ -836,17 +862,91 @@ describe("NewSessionComposer", () => {
     expect(desktopNewSessionDraft.read().draft.text).toBe("Independent new session");
   });
 
+  it.each(["accepted", "not-dispatched"])(
+    "keeps a continued create bound to its original request through an unrelated %s reply",
+    async (outcome) => {
+      const continuedDraft = await openContinuedDraft({
+        text: "Recovered unsent draft",
+        files: [],
+        references: [],
+      });
+      const { onCreated } = renderComposer({ continuedDraft });
+      const { client } = doubles;
+      if (outcome === "accepted") {
+        client.managedAction.mockResolvedValueOnce({
+          accepted: true,
+          controlOutcome: "accepted",
+          requestId: "different-request",
+          sessionId: "unrelated-session",
+        });
+      } else {
+        const error = new ApiError(409, "session-busy", "not-dispatched");
+        error.controlBinding = { requestId: "different-request" };
+        client.managedAction.mockRejectedValueOnce(error);
+      }
+      await waitFor(() => expect(send()).toBeEnabled());
+      await act(async () => fireEvent.click(send()));
+
+      expect(onCreated).not.toHaveBeenCalled();
+      expect(message()).toHaveValue("Recovered unsent draft");
+      expect(send()).toBeDisabled();
+      const requestId = client.managedAction.mock.calls[0]![1].requestId as string;
+
+      client.receipt.mockResolvedValue({
+        found: true,
+        requestId,
+        status: "not-dispatched",
+        recovery: "legacy-prepared",
+        completionObserved: false,
+      });
+      await act(async () => doubles.controlChanged?.());
+      expect(send()).toBeDisabled();
+      expect(client.managedAction).toHaveBeenCalledTimes(1);
+
+      client.receipt.mockResolvedValue({
+        found: true,
+        requestId,
+        operation: "create",
+        workspaceId: "north",
+        sessionId: `antigravity-create:${requestId}`,
+        status: "not-dispatched",
+        completionObserved: false,
+        ack: { accepted: false, requestId, controlOutcome: "not-dispatched" },
+      });
+      await act(async () => doubles.controlChanged?.());
+      expect(send()).toBeEnabled();
+      expect(message()).toHaveValue("Recovered unsent draft");
+      expect(onCreated).not.toHaveBeenCalled();
+      expect(client.managedAction).toHaveBeenCalledTimes(1);
+
+      client.managedAction.mockImplementationOnce(async (_operation, body) => ({
+        accepted: true,
+        controlOutcome: "accepted",
+        requestId: body.requestId as string,
+        sessionId: "new-session",
+      }));
+      await act(async () => fireEvent.click(send()));
+      expect(client.managedAction.mock.calls[1]![1]).toMatchObject({
+        prompt: "Recovered unsent draft",
+        agent: "antigravity",
+        workspaceId: "north",
+      });
+      expect(client.managedAction.mock.calls[1]![1].requestId).not.toBe(requestId);
+      expect(onCreated).toHaveBeenCalledExactlyOnceWith("new-session");
+    },
+  );
+
   it.each([
     ["session-busy", "Antigravity is busy"],
     ["control-outcome-unconfirmed", "Outcome unconfirmed"],
   ])(
     "keeps the continuation draft and explains a %s without an internal detail",
     async (reason, explanation) => {
-      const continuedDraft = createNewSessionDraftStore();
-      continuedDraft.update(() => ({
+      const continuedDraft = await openContinuedDraft({
         text: "Keep this draft",
-        target: { workspaceId: "north", agent: "antigravity" },
-      }));
+        files: [],
+        references: [],
+      });
       const { onCreated } = renderComposer({ continuedDraft });
       const { client } = doubles;
       client.managedAction.mockRejectedValue(new ApiError(409, reason, "not-dispatched"));

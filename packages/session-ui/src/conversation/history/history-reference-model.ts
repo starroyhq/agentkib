@@ -3,7 +3,7 @@ import type { SessionMutation } from "../../session-control";
 import type { Access } from "@agentkib/web-client";
 import {
   formatHistoryReferences,
-  unprojectedWorkerHistoryText,
+  projectPublicHistoryText,
   HISTORY_REFERENCE_BYTES,
   HISTORY_REFERENCE_LIMIT,
   type ResolvedHistoryReference,
@@ -32,7 +32,7 @@ export function validHistoryMessage(
 ): boolean {
   return (
     referencesWithinBudget(references) &&
-    !references.some((item) => unprojectedWorkerHistoryText(item)) &&
+    !references.some((item) => !projectPublicHistoryText(item).referenceable) &&
     isValidMessage(historyMessageText(message, references), attachments, limitBytes)
   );
 }
@@ -57,7 +57,7 @@ export function historyReferenceDraft({
       !targetId ||
       !accessRef.current?.device?.send ||
       !accessRef.current?.historySearch ||
-      unprojectedWorkerHistoryText(reference)
+      !projectPublicHistoryText(reference).referenceable
     )
       throw new Error("history_reference_unavailable");
     const prior = historyReferencesValue.current;

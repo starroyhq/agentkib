@@ -7,20 +7,22 @@ import {
   SESSION_OUTCOME_GRACE_MS,
   sessionProviderCapabilities,
   type Access,
+  type ManagedActionResult,
   type ManagedAgent,
   type ManagedOptions,
   type NewSessionResources,
+  type WebClient,
 } from "@agentkib/web-client";
 import {
   composerAddCopy,
   composerGoalCopy,
   composerModelCopy,
-  createNewSessionDraftStore,
   newSessionCopy,
+  openSessionContinuation,
   planModeCopy,
   pendingScope,
   takeNewSessionDraft,
-  type NewSessionDraftStore,
+  type SessionDegradationDraft,
 } from "@agentkib/session-ui";
 import { composerLayoutCopy } from "@agentkib/session-ui";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
@@ -91,6 +93,27 @@ const options: Record<ManagedAgent, ManagedOptions> = {
   },
 };
 
+type ContinuationFixture = ReturnType<typeof continuedDraftFixture>;
+function continuedDraftFixture(draft: SessionDegradationDraft, sourceId = "continue-source") {
+  return (client: WebClient, access: Access) => {
+    const store = openSessionContinuation(
+      client,
+      {
+        id: sourceId,
+        agent: "antigravity",
+        workspace_id: "north",
+        archived: false,
+        sidechain: false,
+        availability: "readable",
+      },
+      access,
+      draft,
+    );
+    if (!store) throw new Error("Missing continuation draft fixture");
+    return store;
+  };
+}
+
 let origin = 0;
 function setup({
   full = true,
@@ -101,7 +124,7 @@ function setup({
   onRender,
   codexOptions = options.codex,
   disabledSessionProviders,
-  continuedDraft,
+  continuation,
   onContinuedDraftConsumed,
 }: {
   full?: boolean;
@@ -112,7 +135,7 @@ function setup({
   onRender?: () => void;
   codexOptions?: ManagedOptions;
   disabledSessionProviders?: Access["disabledSessionProviders"];
-  continuedDraft?: NewSessionDraftStore;
+  continuation?: ContinuationFixture;
   onContinuedDraftConsumed?: () => void;
 } = {}) {
   const client = {
@@ -120,36 +143,42 @@ function setup({
       async (agent: ManagedAgent, _signal?: AbortSignal, _workspaceId?: string) =>
         agent === "codex" ? codexOptions : options[agent],
     ),
-    managedAction: vi.fn(async (_operation: string, _body: Record<string, unknown>) => ({
-      accepted: true,
-      sessionId: created,
-    })),
+    managedAction: vi.fn(
+      async (_operation: string, body: Record<string, unknown>): Promise<ManagedActionResult> => ({
+        accepted: true,
+        controlOutcome: "accepted",
+        requestId: body.requestId as string,
+        sessionId: created,
+      }),
+    ),
     newSessionResources: vi.fn(),
     receipt: vi.fn(async (requestId: string) => ({ found: false, requestId })),
   };
+  const access: Access = {
+    status: "approved",
+    csrfToken: "csrf",
+    bootId: "boot",
+    protocolVersion: 2,
+    experimentalEnabled: true,
+    disabledSessionProviders,
+    device: {
+      id: "browser",
+      name: "Browser",
+      send: true,
+      approve: true,
+      manage: true,
+      attachments,
+      advancedControl,
+      ...(full ? { accessMode: "full" } : {}),
+    },
+  };
+  const continuedDraft = continuation?.(client as unknown as WebClient, access);
   fixture.session = {
     locale: "en-US",
     // A fresh origin keeps each test's cached options and saved identities apart.
     origin: `http://127.0.0.1:${2000 + ++origin}`,
     client,
-    access: {
-      status: "approved",
-      csrfToken: "csrf",
-      bootId: "boot",
-      protocolVersion: 2,
-      experimentalEnabled: true,
-      disabledSessionProviders,
-      device: {
-        id: "browser",
-        name: "Browser",
-        send: true,
-        approve: true,
-        manage: true,
-        attachments,
-        advancedControl,
-        ...(full ? { accessMode: "full" } : {}),
-      },
-    },
+    access,
     sessions: [
       {
         id: "s1",
@@ -184,7 +213,7 @@ function setup({
       composer
     ),
   );
-  return { client, onCreated, view };
+  return { client, continuedDraft, onCreated, view, access };
 }
 const message = () => screen.getByRole("textbox", { name: "First message" });
 const send = () => screen.getByRole("button", { name: "Send" });
@@ -851,15 +880,16 @@ describe("Web NewSessionComposer", () => {
   });
 
   it("holds source files in the pinned Antigravity draft until the user removes them", async () => {
-    const continuedDraft = createNewSessionDraftStore(undefined, { releaseTargetOnSuccess: true });
     const file = new File(["image data"], "fixture.png", { type: "image/png" });
-    continuedDraft.update(() => ({
-      text: "User's unsent text",
-      files: [file],
-      target: { agent: "antigravity", workspaceId: "north" },
-    }));
     const onContinuedDraftConsumed = vi.fn();
-    const { client, onCreated } = setup({ continuedDraft, onContinuedDraftConsumed });
+    const { client, continuedDraft, onCreated } = setup({
+      continuation: continuedDraftFixture({
+        text: "User's unsent text",
+        files: [file],
+        references: [],
+      }),
+      onContinuedDraftConsumed,
+    });
     const separateDraft = webNewSessionDraft(
       client as unknown as import("@agentkib/web-client").WebClient,
       "browser",
@@ -872,7 +902,7 @@ describe("Web NewSessionComposer", () => {
     expect(screen.getByText("northstar-api")).toBeVisible();
     expect(screen.queryByRole("button", { name: /Agent:/ })).not.toBeInTheDocument();
     expect(screen.getByText("The first message supports text only")).toBeVisible();
-    expect(continuedDraft.read().draft.files[0]).toBe(file);
+    expect(continuedDraft!.read().draft.files[0]).toBe(file);
     expect(send()).toBeDisabled();
     expect(client.managedAction).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Remove fixture.png" }));
@@ -888,8 +918,123 @@ describe("Web NewSessionComposer", () => {
       }),
     );
     expect(onContinuedDraftConsumed).toHaveBeenCalledOnce();
-    expect(continuedDraft.read().draft.target).toBeUndefined();
+    expect(continuedDraft!.read().draft.target).toBeUndefined();
     expect(separateDraft.read().draft.text).toBe("Existing draft");
+  });
+
+  it.each(["accepted", "not-dispatched"])(
+    "keeps a continued create bound to its original request through an unrelated %s reply",
+    async (outcome) => {
+      const { client, onCreated } = setup({
+        continuation: continuedDraftFixture({
+          text: "Recovered unsent draft",
+          files: [],
+          references: [],
+        }),
+      });
+      if (outcome === "accepted") {
+        client.managedAction.mockResolvedValueOnce({
+          accepted: true,
+          controlOutcome: "accepted",
+          requestId: "different-request",
+          sessionId: "unrelated-session",
+        });
+      } else {
+        const error = new ApiError(409, "session-busy", "not-dispatched");
+        error.controlBinding = { requestId: "different-request" };
+        client.managedAction.mockRejectedValueOnce(error);
+      }
+      await waitFor(() => expect(send()).toBeEnabled());
+      await act(async () => fireEvent.click(send()));
+
+      expect(onCreated).not.toHaveBeenCalled();
+      expect(message()).toHaveValue("Recovered unsent draft");
+      expect(send()).toBeDisabled();
+      const requestId = client.managedAction.mock.calls[0]![1].requestId as string;
+
+      client.receipt.mockResolvedValue({
+        found: true,
+        requestId,
+        status: "not-dispatched",
+        recovery: "legacy-prepared",
+        completionObserved: false,
+      } as never);
+      await act(async () => publishSessionInvalidation(client, "", ["receipts"]));
+      expect(send()).toBeDisabled();
+      expect(client.managedAction).toHaveBeenCalledTimes(1);
+
+      client.receipt.mockResolvedValue({
+        found: true,
+        requestId,
+        operation: "create",
+        workspaceId: "north",
+        sessionId: `antigravity-create:${requestId}`,
+        status: "not-dispatched",
+        completionObserved: false,
+        ack: { accepted: false, requestId, controlOutcome: "not-dispatched" },
+      } as never);
+      await act(async () => publishSessionInvalidation(client, "", ["receipts"]));
+      expect(send()).toBeEnabled();
+      expect(message()).toHaveValue("Recovered unsent draft");
+      expect(onCreated).not.toHaveBeenCalled();
+      expect(client.managedAction).toHaveBeenCalledTimes(1);
+
+      client.managedAction.mockImplementationOnce(async (_operation, body) => ({
+        accepted: true,
+        controlOutcome: "accepted",
+        requestId: body.requestId as string,
+        sessionId: "new-session",
+      }));
+      await act(async () => fireEvent.click(send()));
+      expect(client.managedAction.mock.calls[1]![1]).toMatchObject({
+        prompt: "Recovered unsent draft",
+        agent: "antigravity",
+        workspaceId: "north",
+      });
+      expect(client.managedAction.mock.calls[1]![1].requestId).not.toBe(requestId);
+      expect(onCreated).toHaveBeenCalledExactlyOnceWith("new-session");
+    },
+  );
+
+  it("settles a late create receipt without leaving the other continued draft", async () => {
+    const {
+      client,
+      continuedDraft: originalDraft,
+      onCreated,
+      view,
+      access,
+    } = setup({
+      continuation: continuedDraftFixture({ text: "First draft", files: [], references: [] }),
+    });
+    let resolveCreate!: (result: ManagedActionResult) => void;
+    client.managedAction.mockReturnValueOnce(
+      new Promise<ManagedActionResult>((resolve) => {
+        resolveCreate = resolve;
+      }),
+    );
+    await waitFor(() => expect(send()).toBeEnabled());
+    fireEvent.click(send());
+    const requestId = client.managedAction.mock.calls[0]![1].requestId as string;
+
+    const otherDraft = continuedDraftFixture(
+      { text: "Other draft", files: [], references: [] },
+      "other-source",
+    )(client as unknown as WebClient, access);
+    view.rerender(<NewSessionComposer continuedDraft={otherDraft} onCreated={onCreated} />);
+    expect(message()).toHaveValue("Other draft");
+
+    await act(async () =>
+      resolveCreate({
+        accepted: true,
+        controlOutcome: "accepted",
+        requestId,
+        sessionId: "first-created",
+      }),
+    );
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(message()).toHaveValue("Other draft");
+    expect(originalDraft!.read().draft.target).toBeUndefined();
+    expect(client.managedAction).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -898,12 +1043,9 @@ describe("Web NewSessionComposer", () => {
   ])(
     "keeps the continuation draft and explains a %s without an internal detail",
     async (reason, explanation) => {
-      const continuedDraft = createNewSessionDraftStore();
-      continuedDraft.update(() => ({
-        text: "Keep this draft",
-        target: { workspaceId: "north", agent: "antigravity" },
-      }));
-      const { client, onCreated } = setup({ continuedDraft });
+      const { client, onCreated } = setup({
+        continuation: continuedDraftFixture({ text: "Keep this draft", files: [], references: [] }),
+      });
       client.managedAction.mockRejectedValue(new ApiError(409, reason, "not-dispatched"));
       await waitFor(() => expect(send()).toBeEnabled());
       fireEvent.click(send());
@@ -1166,7 +1308,7 @@ describe("Web NewSessionComposer", () => {
     client.managedAction.mockImplementation(async (_operation, fields) => ({
       accepted: true,
       sessionId: "created",
-      policyId: fields.policyId,
+      policyId: typeof fields.policyId === "string" ? fields.policyId : undefined,
     }));
     const provider = sessionProviderCapabilities("deepseek-harness")!;
     client.managedOptions.mockImplementation(async (agent, _signal, workspaceId) =>

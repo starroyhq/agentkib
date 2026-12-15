@@ -5,8 +5,8 @@ import { expect, it, vi } from "vitest";
 import {
   REMOTE_ERROR_CODES as codes,
   projectArchiveWorkerReceipts,
-  projectClippedArchiveWorkerReceipts,
-  unprojectedWorkerHistoryText,
+  projectPublicHistoryText,
+  projectPublicToolOutput,
 } from "@agentkib/runtime-protocol";
 import {
   TOOL_DETAIL_LIMITS,
@@ -19,7 +19,7 @@ import {
   OrchestrationService,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
-import { dispatchSearchText } from "../../../packages/backend/src/history-search-source-records";
+import { projectSearchRecord } from "../../../packages/backend/src/history-search-source-records";
 import {
   renderHandoff,
   sanitizeHandoffExport,
@@ -144,14 +144,12 @@ it("projects only identifiable legacy tail records, retaining a near-match in te
     2,
   );
   const tail = report.slice(report.indexOf('      "turn_id"'));
-  const shown = projectClippedArchiveWorkerReceipts(tail)!;
-  expect(shown).toContain("Not sent · Continuation paused");
-  expect(shown).toContain(JSON.stringify(note).slice(1, -1));
-  expect(shown).not.toContain(result().content);
-  expect(projectClippedArchiveWorkerReceipts(shown)).toBeUndefined();
-  expect(
-    projectClippedArchiveWorkerReceipts(tail.replaceAll('"tool-result"', '"text"')),
-  ).toBeUndefined();
+  const shown = projectPublicToolOutput(tail, { kind: "archive" }, { completeness: "fragment" });
+  expect(shown.kind).toBe("omitted");
+  expect(shown.text).toContain("Not sent · Continuation paused");
+  expect(shown.text).toContain(JSON.stringify(note).slice(1, -1));
+  expect(shown.text).not.toContain(result().content);
+  expect(shown.text).toContain("Internal dispatch details omitted.");
 });
 
 it("keeps ambiguous, unrelated and incomplete archive call identities from claiming a receipt", () => {
@@ -369,7 +367,7 @@ it.each(reviewCases)("projects the host-owned reason in %s (%s)", async (operati
       timestamp: null,
       content: reply.text,
     };
-    const searchable = dispatchSearchText(record, name, undefined);
+    const searchable = projectSearchRecord(record, name, undefined).text;
     expect(searchable).toBeDefined();
     const projected = JSON.parse(searchable!);
     const visibleReview = operation === "worker_list" ? projected.reviews[0] : projected;
@@ -385,7 +383,7 @@ it.each(reviewCases)("projects the host-owned reason in %s (%s)", async (operati
       expect(searchable).toContain(subject);
     }
     expect(searchable).not.toContain(code);
-    expect(dispatchSearchText(record, "mcp__notes__read", undefined)).toBeUndefined();
+    expect(projectSearchRecord(record, "mcp__notes__read", undefined).text).toContain(code);
 
     for (const output of workerToolPreviews(reply.text, operation, "agentkib_workers", true)) {
       expect(output.text).not.toContain(code);
@@ -441,7 +439,8 @@ it.each(reviewCases)("projects the host-owned reason in %s (%s)", async (operati
           ? { ...raw, reviews: [{ ...review, subject: code }] }
           : { ...raw, subject: code };
     expect(
-      dispatchSearchText({ ...record, content: JSON.stringify(messageData) }, name, undefined),
+      projectSearchRecord({ ...record, content: JSON.stringify(messageData) }, name, undefined)
+        .text,
     ).toContain(JSON.stringify(code));
     expect(JSON.parse(reply.text)).toEqual(raw);
   } finally {
@@ -471,7 +470,7 @@ it("projects a successful send waiting for the owner and preserves accepted rece
     content: input,
   };
   const sentence = "Waiting for ChatGPT to release the conversation";
-  const searchable = dispatchSearchText(record, name, undefined);
+  const searchable = projectSearchRecord(record, name, undefined).text;
   expect(searchable).toBeDefined();
   expect(JSON.parse(searchable!)).toEqual({ ...receipt, reason: sentence });
   for (const output of workerToolPreviews(input, operation, "agentkib_workers", true)) {
@@ -480,8 +479,9 @@ it("projects a successful send waiting for the owner and preserves accepted rece
   }
   const ordinaryStatus = { ...receipt, status: "ordinary-note" };
   expect(
-    dispatchSearchText({ ...record, content: JSON.stringify(ordinaryStatus) }, name, undefined),
-  ).toBeUndefined();
+    projectSearchRecord({ ...record, content: JSON.stringify(ordinaryStatus) }, name, undefined)
+      .text,
+  ).toContain(code);
 });
 
 it.each(["worker_list", "worker_review"])(
@@ -493,23 +493,89 @@ it.each(["worker_list", "worker_review"])(
       toolName: `mcp__agentkib_workers__${operation}`,
       content: `… "subject":"Review changes","deliveryRefusalReason":"${reason}"…`,
     };
-    expect(unprojectedWorkerHistoryText(source)).toBe(
-      '… "subject":"Review changes","deliveryRefusalReason":"Outcome unconfirmed"…',
+    const visible = projectPublicHistoryText(source);
+    expect(visible).toMatchObject({ kind: "omitted", changed: true, referenceable: false });
+    expect(projectPublicHistoryText({ ...source, content: visible.text })).toMatchObject({
+      changed: false,
+      referenceable: false,
+    });
+    expect(visible.text).toContain("Review changes");
+    expect(visible.text).not.toContain(reason);
+    expect(projectPublicHistoryText({ ...source, toolName: "mcp__notes__read" }).changed).toBe(
+      false,
     );
+    const authored = `Review, "deliveryRefusalReason":"${reason}"`;
+    const excerpt = projectPublicHistoryText({
+      ...source,
+      content: '… "subject":' + JSON.stringify(authored),
+    });
+    expect(excerpt.text).toContain(authored);
     expect(
-      unprojectedWorkerHistoryText({ ...source, toolName: "mcp__notes__read" }),
-    ).toBeUndefined();
-    expect(
-      unprojectedWorkerHistoryText({
-        ...source,
-        content: '… "subject":' + JSON.stringify(`Review, "deliveryRefusalReason":"${reason}"`),
-      }),
-    ).toBeUndefined();
-    expect(
-      unprojectedWorkerHistoryText({
+      projectPublicHistoryText({
         ...source,
         content: JSON.stringify({ deliveryRefusalReason: reason }),
-      }),
-    ).toBeUndefined();
+      }).changed,
+    ).toBe(false);
   },
 );
+
+it("does not prefer one conflicting ACP result or publish an intermediate Worker result", () => {
+  const tool_name = "Run mcp_agentkib_workers_worker_send";
+  const rawOutput = JSON.parse(refusal);
+  const conflict = JSON.stringify({
+    rawOutput,
+    contentText: JSON.stringify({ ...rawOutput, controlOutcome: "unknown" }),
+  });
+  const original = {
+    id: "antigravity-update-2",
+    kind: "tool-summary" as const,
+    content: conflict,
+    attachment_count: 0,
+    truncated: false,
+    tool_name,
+    tool_status: "in_progress",
+  };
+  const pending = projectWorkerDispatchTool(original, "en-US");
+  expect(pending.content).toContain("Internal dispatch details omitted.");
+  expect(pending.content).not.toContain(reason);
+  const complete = projectWorkerDispatchTool(
+    { ...original, id: "antigravity-update-3-result", tool_status: "completed" },
+    "en-US",
+  );
+  expect(complete.content).toContain("Internal dispatch details omitted.");
+  expect(complete.content).not.toContain("Outcome unconfirmed");
+  expect(complete.content).not.toContain("Not sent");
+  expect(complete.content).not.toContain(reason);
+  expect(original.content).toBe(conflict);
+});
+
+it("protects nested credentials in both public handoff formats without altering source records", () => {
+  const secret = "SyntheticNestedHandoffCredential";
+  const raw = JSON.stringify({
+    nested: JSON.stringify({ token: secret, phrase: "Keep fixture phrase" }),
+  });
+  const document: SessionDocument = {
+    schema_version: 1,
+    source: { agent: "claude-code", workspace_id: "fixture-workspace" },
+    turns: [
+      {
+        id: "fixture-turn",
+        role: "assistant",
+        blocks: [
+          { type: "tool-call", call_id: "fixture", name: "mcp__notes__read", input: raw },
+          { type: "tool-result", call_id: "fixture", output: raw, is_error: false },
+        ],
+      },
+    ],
+    losses: [],
+    redaction_count: 0,
+  };
+  const original = JSON.stringify(document);
+  for (const format of ["markdown", "json"] as const) {
+    const visible = renderHandoff(document, "codex", format, "2026-12-15", "Fixture");
+    expect(visible).not.toContain(secret);
+    expect(visible).toContain("[REDACTED]");
+    expect(visible).toContain("Keep fixture phrase");
+  }
+  expect(JSON.stringify(document)).toBe(original);
+});

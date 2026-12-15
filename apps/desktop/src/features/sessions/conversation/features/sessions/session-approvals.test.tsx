@@ -380,7 +380,7 @@ function acp() {
     ...state,
     // Antigravity has the managed composer, whose settings controls follow the session's client.
     client: {} as never,
-    current: { ...state.current!, agent: "antigravity" },
+    current: { ...state.current!, agent: "antigravity", workspace_id: "workspace" },
     live: { ...state.live!, executionMode: "acp-managed" },
     capabilities: {
       sessionId: "session",
@@ -391,6 +391,7 @@ function acp() {
     access: {
       ...state.access!,
       status: "approved",
+      bootId: "host",
       experimentalEnabled: true,
       device: {
         id: "device",

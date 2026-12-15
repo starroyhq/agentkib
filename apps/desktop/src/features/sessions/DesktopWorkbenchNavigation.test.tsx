@@ -737,6 +737,31 @@ describe("desktop workbench navigation regressions", () => {
     },
   );
 
+  it("does not carry a request still in flight when the source becomes read-only", async () => {
+    const { router, main, editor, submit, writes, responses, sends, publishLive } =
+      workbenchWrites();
+    await screen.findByText("Message 12");
+    fireEvent.change(editor(), { target: { value: "still in flight" } });
+    await act(async () => {
+      fireEvent.click(submit());
+      await writes[0].promise;
+    });
+
+    await publishLive({ status: "unsupported", revision: 0 });
+    fireEvent.click(within(main()).getByRole("button", { name: /new session/i }));
+    await waitForRoute(router, (path, search) => path === "/sessions" && !search.sessionId);
+    expect(await within(main()).findByRole("textbox")).toHaveValue("");
+    expect(submit()).toBeDisabled();
+    await act(async () =>
+      responses[0].resolve({
+        status: 409,
+        body: { error: "control_preflight_rejected", controlOutcome: "not-dispatched" },
+      }),
+    );
+    expect(editor()).toHaveValue("");
+    expect(sends).toHaveLength(1);
+  });
+
   it.each([
     { draft: "", interimTurn: false },
     { draft: "user composed now", interimTurn: false },
@@ -799,6 +824,60 @@ describe("desktop workbench navigation regressions", () => {
       expect(await within(main()).findByRole("textbox")).toHaveValue(draft);
       if (!draft) expect(submit()).toBeDisabled();
       expect(sends).toHaveLength(2);
+    },
+  );
+
+  it.each(["", "C is independent"])(
+    "retires an untouched continuation after the source is edited and reverted (%j)",
+    async (nextDraft) => {
+      const { router, main, editor, submit, writes, responses, sends, publishLive } =
+        workbenchWrites();
+      const original = "refused source draft";
+      await screen.findByText("Message 12");
+      fireEvent.change(editor(), { target: { value: original } });
+      await act(async () => {
+        fireEvent.click(submit());
+        await writes[0].promise;
+        responses[0].resolve({
+          status: 409,
+          body: { error: "control_preflight_rejected", controlOutcome: "not-dispatched" },
+        });
+      });
+
+      async function continueWith(text: string) {
+        fireEvent.click(within(main()).getByRole("button", { name: /new session/i }));
+        await waitForRoute(router, (path, search) => path === "/sessions" && !search.sessionId);
+        expect(await within(main()).findByRole("textbox")).toHaveValue(text);
+      }
+
+      await publishLive({ status: "idle", revision: 2 });
+      await publishLive({ status: "unsupported", revision: 0 });
+      await continueWith(original);
+      await publishLive({ status: "idle", revision: 3 });
+      fireEvent.click(screen.getByRole("button", { name: /Lead session/ }));
+      await waitForRoute(router, (_, params) => params.sessionId === "lead-1");
+      await screen.findByText("Message 12");
+      fireEvent.change(editor(), { target: { value: original + " edited" } });
+      fireEvent.change(editor(), { target: { value: original } });
+      await act(async () => {
+        fireEvent.click(submit());
+        await writes[1].promise;
+        responses[1].resolve({
+          status: 200,
+          body: {
+            accepted: true,
+            requestId: sends[1].requestId,
+            sessionId: "lead-1",
+            runtimeBootId: "runtime",
+            controlOutcome: "accepted",
+          },
+        });
+      });
+      expect(editor()).toHaveValue("");
+      if (nextDraft) fireEvent.change(editor(), { target: { value: nextDraft } });
+      await publishLive({ status: "unsupported", revision: 0 });
+      await continueWith(nextDraft);
+      expect(sends.map(({ text }) => text)).toEqual([original, original]);
     },
   );
 

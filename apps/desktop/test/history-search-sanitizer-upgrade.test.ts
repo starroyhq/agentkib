@@ -18,7 +18,8 @@ import {
 import { HistorySearchWorker } from "../../../packages/backend/src/history-search-worker";
 import { SESSION_AGENTS, SessionReaders } from "../../../packages/backend/src/session-readers";
 import { sessionIdentity, type NativeSession } from "../../../packages/backend/src/session-store";
-import * as handoff from "../../../packages/backend/src/session-handoff";
+import { sanitizeSessionText } from "../../../packages/backend/src/session-handoff";
+import * as sourceRecords from "../../../packages/backend/src/history-search-source-records";
 
 const roots: string[] = [];
 const stores = new Set<HistorySearchStore>();
@@ -181,7 +182,7 @@ describe("history search sanitizer upgrades", () => {
       expect(() => store.locate(oldLocation, f.allowed)).toThrow("history-source-stale");
       expect(store.status(f.allowed).coverage).toMatchObject({ ready: 0, building: 1 });
     }
-    const sanitized = handoff.sanitizeSessionText(body, { value: 0 });
+    const sanitized = sanitizeSessionText(body, { value: 0 });
     expect(sanitized).not.toContain(canary);
     f.save(writer, [{ ...f.record, content: sanitized }], f.currentRevision);
     expect(reader.query({ query: canary }, f.allowed, () => {}).hits).toEqual([]);
@@ -216,12 +217,15 @@ describe("history search sanitizer upgrades", () => {
         delete parsed.sanitizerVersion;
         return JSON.stringify(parsed);
       });
-    const sanitize = handoff.sanitizeSessionText;
+    const project = sourceRecords.projectSearchRecord;
     const oldSanitizer = vi
-      .spyOn(handoff, "sanitizeSessionText")
-      .mockImplementation((text, count) =>
-        text.includes("-----BEGIN PRIVATE KEY-----") ? text : sanitize(text, count),
-      );
+      .spyOn(sourceRecords, "projectSearchRecord")
+      .mockImplementation((...args) => {
+        const projected = project(...args);
+        return args[0].content.includes("-----BEGIN PRIVATE KEY-----")
+          ? { ...projected, text: args[0].content }
+          : projected;
+      });
     const read = async () => {
       const records: HistorySourceRecord[] = [];
       const result = await readHistorySearchSource(f.input, (record) => {

@@ -181,10 +181,13 @@ export {
   continueFromMetadataOnlyHistory,
 } from "./conversation/sessions/session-control-notice";
 export {
+  claimSessionContinuation,
   consumeSessionContinuation,
   openSessionContinuation,
   readSessionContinuation,
   sessionContinuationToken,
+  useSessionContinuationBlocked,
+  type SessionContinuationClaim,
   type ContinueInNewSession,
 } from "./session-continuation-drafts";
 export {
@@ -754,6 +757,9 @@ export {
   useNewSessionComposerDraft,
   trackNewSessionDraftReceipt,
   takeNewSessionDraftReceipt,
+  isConfirmedNewSessionCreate,
+  isConfirmedNewSessionCreateRefusal,
+  settleNewSessionCreateReceipt,
   type NewSessionComposerDraft,
   type NewSessionDraftStore,
 } from "./new-session-composer-draft";

@@ -12,6 +12,7 @@ import {
 export class ApiError extends Error {
   retryAfterMs?: number;
   unregisteredReason?: true;
+  controlBinding?: Readonly<Record<string, unknown>>;
 
   constructor(
     public status: number,
@@ -87,6 +88,13 @@ export function decodeApiError(
     (rawReason !== undefined && parsedReason === undefined)
   ) {
     error.unregisteredReason = true;
+  }
+  if (error.controlOutcome) {
+    error.controlBinding = Object.fromEntries(
+      ["requestId", "sessionId", "workspaceId", "operation", "runtimeBootId"]
+        .filter((key) => Object.hasOwn(record, key))
+        .map((key) => [key, record[key]]),
+    );
   }
   if (retryAfter != null) error.retryAfterMs = parseRetryAfter(retryAfter);
   return error;

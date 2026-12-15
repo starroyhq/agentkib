@@ -63,10 +63,26 @@ import {
   type CommittedSettings,
 } from "./composer-model-draft";
 import { correlateSendPreviews } from "./send-preview-correlation";
-import { trackSessionInput } from "./conversation/sessions/session-control-notice";
-export { trackSessionInput } from "./conversation/sessions/session-control-notice";
+import {
+  claimSourceSessionInput,
+  type SourceSessionInputClaim,
+} from "./session-continuation-drafts";
+import {
+  classifyInteractionRefusal,
+  trackSessionInput,
+  type ControlNotice,
+} from "./conversation/sessions/session-control-notice";
+export {
+  classifyInteractionRefusal,
+  clearNoticeOnHealthyRefresh,
+  retryDraftItems,
+  trackSessionInput,
+  type ControlNotice,
+  type InteractionRefusalCardState,
+} from "./conversation/sessions/session-control-notice";
 
 export interface OutcomeDraftItems {
+  continuationInput?: SourceSessionInputClaim;
   resourceSelections: readonly symbol[];
   historyReferences: readonly ResolvedHistoryReference[];
 }
@@ -94,32 +110,6 @@ export type PendingSendPreview = PendingSend & {
   nativeMessageId?: string;
 };
 
-export type ControlNotice =
-  | "accepted"
-  | "uncertain"
-  | "notDispatched"
-  | "interactionExpired"
-  | "interactionHandledElsewhere";
-/** Expected client card state for a rejected interaction submission without automatic replay. */
-export type InteractionRefusalCardState =
-  | "expired"
-  | "handled-elsewhere"
-  | "not-delivered"
-  | "checking";
-
-export function classifyInteractionRefusal(error: unknown): InteractionRefusalCardState {
-  if (error instanceof ApiError) {
-    if (error.code === REMOTE_ERROR_CODES.interactionExpired) {
-      return error.reason === REMOTE_ERROR_CODES.interactionHandledElsewhere
-        ? "handled-elsewhere"
-        : "expired";
-    }
-    if (error.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) {
-      return "not-delivered";
-    }
-  }
-  return "checking";
-}
 /** The control call a notice came from; the interaction card shows its own outcomes. */
 export type ControlKind = "send" | "stop" | "approve" | "answer";
 type ModelRefusal = "unsupported-model" | "unsupported-effort";
@@ -238,19 +228,6 @@ export function isQueuedSendAcknowledgement(
     value?.status === "waiting-for-owner" ||
     value?.reason === "codex-waiting-for-owner"
   );
-}
-
-export function clearNoticeOnHealthyRefresh<
-  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: string },
->(previous: T, live: { sessionId?: string; reason?: string } | undefined, selected: string): T {
-  const clear =
-    previous.notice === "uncertain" ||
-    (previous.notice === "notDispatched" &&
-      previous.reason === "codex-desktop-ipc-unavailable" &&
-      (!live || live.sessionId !== selected || live.reason !== "codex-desktop-ipc-unavailable"));
-  return clear
-    ? { ...previous, notice: undefined, reason: undefined, source: undefined }
-    : previous;
 }
 
 export interface SessionControlPending {
@@ -630,7 +607,12 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   setModal: (modal: undefined) => void;
   refresh: SessionRefresh;
   fail: (error: unknown, generation?: number) => void;
-  historyMessageText: (message: string, references: readonly ResolvedHistoryReference[]) => string;
+  validHistoryMessage: (
+    message: string,
+    references: readonly ResolvedHistoryReference[],
+    attachments: boolean,
+    limit: number,
+  ) => boolean;
   forgetPending: (scope: string, requestId: string) => void;
   rememberPending: (
     scope: string,
@@ -667,9 +649,14 @@ export async function sendAfterSteerTurn(
   fields: Partial<SessionActionBody>,
   draftItems: OutcomeDraftItems | undefined,
   message: string,
-  presentation: { take?: ComposerSendDraft["take"]; afterEventId?: string },
+  presentation: {
+    take?: ComposerSendDraft["take"];
+    afterEventId?: string;
+    continuationInput?: SourceSessionInputClaim;
+  },
 ): Promise<(SessionActionResult & { sentAfterSteer: true }) | undefined> {
   const sent = await control("send", undefined, undefined, undefined, undefined, {
+    continuationInput: presentation.continuationInput,
     attachmentIds: fields.attachmentIds,
     resourceIds: fields.resourceIds,
     resourceSelections: draftItems?.resourceSelections,
@@ -734,7 +721,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
   setModal,
   refresh,
   fail,
-  historyMessageText,
+  validHistoryMessage,
   forgetPending,
   rememberPending,
   readPending,
@@ -746,6 +733,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     question?: UserQuestionRequest,
     answers?: Record<string, string[]>,
     extra?: {
+      continuationInput?: SourceSessionInputClaim;
       attachmentIds?: string[];
       resourceIds?: string[];
       resourceSelections?: readonly symbol[];
@@ -828,8 +816,9 @@ export function createSessionControl<Pending extends SessionControlPending>({
             ? !isValidMessage(prompt, false, messageLimit) ||
               !!extra?.attachmentIds?.length ||
               !!extra?.resourceIds?.length
-            : !isValidMessage(
-                historyMessageText(submittedMessage, historyReferences),
+            : !validHistoryMessage(
+                submittedMessage,
+                historyReferences,
                 !!extra?.attachmentIds?.length,
                 messageLimit,
               )))
@@ -945,6 +934,23 @@ export function createSessionControl<Pending extends SessionControlPending>({
       }
       if (!stillCurrent() || !workspaceResumeTickets?.[id]) return;
     }
+    const source = catalogSessions.current.find((session) => session.id === selected);
+    const continuationInput =
+      extra?.continuationInput ??
+      (kind === "send" && !settingsRefused && source
+        ? claimSourceSessionInput(client, source, access, {
+            text: submittedMessage,
+            files: registeredDraft?.peekFiles?.() ?? [],
+            references: historyReferences,
+          })
+        : undefined);
+    if (
+      kind === "send" &&
+      !settingsRefused &&
+      sessionDegradationEntry(source?.agent) &&
+      !continuationInput
+    )
+      return;
     if (!settingsRefused) {
       mutating.current = kind === "send" ? "send" : stopWhileSending ? "send-and-stop" : true;
       setBusy(mutating.current);
@@ -1005,6 +1011,11 @@ export function createSessionControl<Pending extends SessionControlPending>({
       );
     };
     const takeContext = extra?.draft?.take ?? registeredDraft?.take;
+    const clearAcceptedEditor = () => {
+      if (selection.current !== id || generation.current !== g) return;
+      takeContext?.();
+      removeSubmittedText();
+    };
     const context = detachInput ? takeContext?.() : undefined;
     if (detachInput) removeSubmittedText();
     const refusedPreview = identifiedPreview ?? (settingsRefused && preview ? preview : undefined);
@@ -1175,9 +1186,11 @@ export function createSessionControl<Pending extends SessionControlPending>({
         enteredTransport = true;
         return trackSessionInput(
           client,
-          kind === "send" && sentSession && sessionDegradationEntry(sentSession.agent)
+          kind === "send" && source && sessionDegradationEntry(source.agent)
             ? {
-                current: sentSession,
+                current: source,
+                afterAccepted: clearAcceptedEditor,
+                action: "send",
                 access,
                 requestId,
                 observed: { revision: expectedRevision, runtimeBootId: sentState.runtimeBootId },
@@ -1222,6 +1235,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                         access.answerNotesVersion === 1 ? extra?.answerNotes : undefined,
                       )),
             }),
+          continuationInput,
         );
       };
       const sameAccess = (value: Access | undefined) =>
@@ -1396,7 +1410,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       setNotice("accepted", undefined, kind);
       if (kind === "send" && command === undefined && !detachInput) {
         settleResources(extra?.resourceSelections);
-        removeSubmittedText();
+        if (!continuationInput) removeSubmittedText();
       }
       setModal(undefined);
       await refresh();
@@ -1469,6 +1483,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
         }
       }
     } finally {
+      continuationInput?.finish();
       activeReceipts.current.delete(requestId);
       if (kind === "send" && g === generation.current) setPendingSend(undefined);
       mutating.current =

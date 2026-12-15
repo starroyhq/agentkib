@@ -46,6 +46,15 @@ export function workerDispatchOutputProof(output: unknown): WorkerDispatchProof 
   return { requestId, operation };
 }
 
+// A host-only association keeps the evidence from the complete result before it is
+// rendered for people. It is never serialized as part of a conversation tool detail.
+const normalizedProofs = new WeakMap<object, WorkerDispatchProof>();
+
+export function rememberWorkerDispatchOutput(detail: object, output: string) {
+  const proof = workerDispatchOutputProof(output);
+  if (proof) normalizedProofs.set(detail, proof);
+}
+
 export function workerDispatchProof(
   event: Record<string, unknown>,
   adapter?: WorkerDispatchAdapter,
@@ -78,5 +87,5 @@ export function workerDispatchProof(
   const [output] = outputs;
   if (outputs.length !== 1 || output?.truncated === true || typeof output?.text !== "string")
     return undefined;
-  return workerDispatchOutputProof(output.text);
+  return normalizedProofs.get(tool) ?? workerDispatchOutputProof(output.text);
 }

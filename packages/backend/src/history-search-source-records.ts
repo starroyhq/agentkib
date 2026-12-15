@@ -1,9 +1,8 @@
 import {
   continuationArchiveTool,
-  projectArchiveWorkerReceipts,
-  projectWorkerToolResult,
+  projectPublicToolOutput,
   workerControlMcpName,
-  workerDispatchReceiptText,
+  type PublicToolSource,
   type HistoryRecordKind,
 } from "@agentkib/runtime-protocol";
 import { jsonTimestamp } from "./session-history";
@@ -87,26 +86,31 @@ export function contentText(value: unknown, sink: HistorySourceSink): string {
     .join("\n");
 }
 
-export function dispatchSearchText(
+export function projectSearchRecord(
   record: HistorySourceCandidate,
   toolName: string | null,
   nativeTool: HistorySourceCandidate["workerTool"],
-): string | undefined {
-  if (record.kind !== "tool-output") return;
-  if (continuationArchiveTool(toolName)) return projectArchiveWorkerReceipts(record.content);
-  const operation = nativeTool?.name ?? workerControlMcpName(toolName);
-  if (!operation) return;
-  const text =
-    record.toolResult === "truncated"
-      ? undefined
-      : projectWorkerToolResult(record.content, operation, { replay: nativeTool?.replayEnvelope });
-  // One stable byte sequence is used for indexing, reference verification and actual input.
-  return (
-    text ??
-    (record.toolResult
-      ? workerDispatchReceiptText(undefined, "en-US", undefined, operation)
-      : undefined)
-  );
+  home?: string,
+) {
+  const operation =
+    record.kind === "tool-output"
+      ? (nativeTool?.name ?? workerControlMcpName(toolName))
+      : undefined;
+  const source: PublicToolSource =
+    record.kind === "tool-output" && continuationArchiveTool(toolName)
+      ? { kind: "archive" }
+      : operation
+        ? { kind: "worker", operation, replay: nativeTool?.replayEnvelope }
+        : { kind: "ordinary" };
+  return projectPublicToolOutput(record.content, source, {
+    home,
+    indent: 2,
+    completeness: record.toolResult === "truncated" ? "fragment" : "complete",
+    requireResult: record.toolResult === "failed",
+    onProtectionError(error) {
+      throw new Error("history-source-redaction-failed", { cause: error });
+    },
+  });
 }
 
 export async function emitMessage(

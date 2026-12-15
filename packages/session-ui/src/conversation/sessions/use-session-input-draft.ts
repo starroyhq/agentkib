@@ -17,7 +17,7 @@ import {
   type SessionDegradationDraft,
 } from "../../agents/session-degradation";
 import { updateRejectedSessionDraft } from "../../session-continuation-drafts";
-import { sessionDegradationMemory, type SessionControlNotice } from "./session-control-notice";
+import { type SessionControlNotice } from "./session-control-notice";
 import { isDraftBoundControl } from "./use-retryable-session-action";
 
 export function useSessionInputDraft({
@@ -49,8 +49,7 @@ export function useSessionInputDraft({
   const updateSourceDraft = useCallback(
     (draft: Partial<SessionDegradationDraft>, edit: boolean) => {
       const record = catalogSessions.current.find((item) => item.id === selection.current);
-      if (edit) sessionDegradationMemory(client).editInput(record, accessRef.current, draft);
-      updateRejectedSessionDraft(client, record, accessRef.current, draft);
+      if (edit) updateRejectedSessionDraft(client, record, accessRef.current, draft);
     },
     [client, catalogSessions, accessRef, selection],
   );

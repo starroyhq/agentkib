@@ -293,8 +293,8 @@ describe("complete history search source extraction", () => {
     ).toEqual([
       "Not sent · State unverified",
       "Action did not complete · State unverified",
-      "Action did not complete",
-      "Action did not complete",
+      "Internal dispatch details omitted.",
+      "Internal dispatch details omitted.",
       sanitizeHistorySourceText(text),
     ]);
   });

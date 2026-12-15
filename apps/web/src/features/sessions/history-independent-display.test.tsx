@@ -362,7 +362,16 @@ describe("independent history display", () => {
       if (arrival === "unknown" || arrival === "new authority") {
         expect(draft).toBeUndefined();
         expect(writeRefusal).toBeUndefined();
-        expect(message).toBe("");
+        expect(message).toBe(arrival === "unknown" ? text : "");
+        if (arrival === "unknown") {
+          const continuation = openSessionContinuation(host.client, current, access, {
+            text: message,
+            files: [file],
+            references: historyReferences,
+          });
+          expect(continuation?.read().draft.text).toBe("");
+          await act(async () => host.result.current.control("send"));
+        }
       } else {
         const expectedText = arrival === "after editing again" ? nextText : text;
         expect(message).toBe(expectedText);

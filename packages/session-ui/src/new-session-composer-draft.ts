@@ -1,8 +1,15 @@
 import { useSyncExternalStore } from "react";
-import type { ResolvedHistoryReference, SessionResource } from "@agentkib/web-client";
+import type {
+  ApiError,
+  ControlReceipt,
+  ManagedActionResult,
+  ResolvedHistoryReference,
+  SessionResource,
+} from "@agentkib/web-client";
 import type { NewSessionTarget } from "./conversation/sessions/new-session-draft";
 import type { NewSessionDraft, NewSessionGoalDraft } from "./new-session-draft";
 import type { InteractionLocale } from "./interaction-model";
+import type { SessionContinuationClaim } from "./session-continuation-drafts";
 
 type Additions = NewSessionTarget & {
   items: { resource: SessionResource; authority: string }[];
@@ -155,7 +162,11 @@ export function useNewSessionComposerDraft(store: NewSessionDraftStore) {
 type AcceptedDraft = (sessionId: string, active: boolean) => void | Promise<void>;
 const submissions = new Map<
   string,
-  { policyId?: string; accept: (sessionId: string) => Promise<void> }
+  {
+    policyId?: string;
+    continuation?: SessionContinuationClaim;
+    accept: (sessionId: string) => Promise<void>;
+  }
 >();
 
 export function trackNewSessionDraftReceipt(
@@ -164,9 +175,14 @@ export function trackNewSessionDraftReceipt(
   policyId: string | undefined,
   isActive: () => boolean,
   accept: AcceptedDraft,
+  continuation?: SessionContinuationClaim,
 ) {
   const key = JSON.stringify([scope, requestId]);
-  submissions.set(key, { policyId, accept: async (sessionId) => accept(sessionId, isActive()) });
+  submissions.set(key, {
+    policyId,
+    continuation,
+    accept: async (sessionId) => accept(sessionId, isActive()),
+  });
   return () => takeNewSessionDraftReceipt(scope, requestId);
 }
 
@@ -175,4 +191,85 @@ export function takeNewSessionDraftReceipt(scope: string, requestId: string) {
   const submission = submissions.get(key);
   submissions.delete(key);
   return submission;
+}
+
+export function isConfirmedNewSessionCreate(
+  result: ManagedActionResult | undefined,
+  requestId: string,
+  workspaceId: string,
+) {
+  return (
+    result?.accepted === true &&
+    result.controlOutcome === "accepted" &&
+    result.requestId === requestId &&
+    typeof result.sessionId === "string" &&
+    result.sessionId.trim().length > 0 &&
+    result.sessionId !== `antigravity-create:${requestId}` &&
+    (!("workspaceId" in result) || result.workspaceId === workspaceId) &&
+    (result.live === undefined ||
+      (result.live.sessionId === result.sessionId &&
+        (!("workspaceId" in result.live) || result.live.workspaceId === workspaceId)))
+  );
+}
+
+/** A host refusal without any binding fields still belongs to this create transport. */
+export function isConfirmedNewSessionCreateRefusal(
+  error: ApiError,
+  requestId: string,
+  workspaceId: string,
+) {
+  const binding = error.controlBinding ?? {};
+  const expected = {
+    requestId,
+    workspaceId,
+    operation: "create",
+    sessionId: `antigravity-create:${requestId}`,
+  };
+  return Object.entries(expected).every(
+    ([key, value]) => !Object.hasOwn(binding, key) || binding[key] === value,
+  );
+}
+
+export function settleNewSessionCreateReceipt(
+  scope: string,
+  requestId: string,
+  workspaceId: string | undefined,
+  receipt: ControlReceipt,
+) {
+  const continuation = submissions.get(JSON.stringify([scope, requestId]))?.continuation;
+  if (!continuation) return true;
+  // Only the original, workspace-bound evidence can release a carried draft.
+  if (
+    !receipt.found ||
+    receipt.requestId !== requestId ||
+    receipt.recovery !== undefined ||
+    receipt.operation !== "create" ||
+    !workspaceId ||
+    receipt.workspaceId !== workspaceId ||
+    receipt.ack?.requestId !== requestId ||
+    receipt.ack.recovery !== undefined ||
+    ("runtimeBootId" in receipt.ack && receipt.ack.runtimeBootId !== receipt.runtimeBootId) ||
+    !("controlOutcome" in receipt.ack)
+  )
+    return false;
+  if (
+    receipt.status === "accepted" &&
+    receipt.ack.controlOutcome === "accepted" &&
+    receipt.ack.accepted === true &&
+    receipt.sessionId &&
+    receipt.sessionId !== `antigravity-create:${requestId}` &&
+    receipt.ack.sessionId === receipt.sessionId
+  ) {
+    continuation.settle(requestId, "accepted");
+    return true;
+  }
+  if (
+    receipt.status === "not-dispatched" &&
+    receipt.ack.accepted === false &&
+    receipt.ack.controlOutcome === "not-dispatched"
+  ) {
+    continuation.settle(requestId, "not-dispatched");
+    return true;
+  }
+  return false;
 }

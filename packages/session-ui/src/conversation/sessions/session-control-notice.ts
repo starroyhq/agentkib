@@ -15,6 +15,8 @@ import {
   type Access,
   type ConversationSessionSummary,
   type Live,
+  type ResolvedHistoryReference,
+  type SessionAction,
   type SessionCapabilities,
   type WebClient,
 } from "@agentkib/web-client";
@@ -28,17 +30,57 @@ import {
 } from "../../agents/session-degradation";
 import { scopedDegradationSession } from "../../agents/session-degradation-authority";
 import {
-  captureRejectedSessionDraft,
+  claimSourceSessionInput,
   clearRejectedSessionDrafts,
   readConfirmedSessionInput,
   readRejectedSessionDraft,
-  readRejectedSessionInput,
-  settleAcceptedSessionDraft,
+  settleSourceSessionInput,
+  type SourceSessionInputClaim,
   type ContinueInNewSession,
   syncSessionContinuationAuthority,
 } from "../../session-continuation-drafts";
-import type { ControlNotice, NotDispatchedReason } from "../../session-control";
+import type { NotDispatchedReason, OutcomeDraftItems } from "../../session-control";
 import { isSessionInputControl, type PendingControl } from "./pending-controls";
+
+export type ControlNotice =
+  | "accepted"
+  | "uncertain"
+  | "notDispatched"
+  | "interactionExpired"
+  | "interactionHandledElsewhere";
+/** Expected client card state for a rejected interaction submission without automatic replay. */
+export type InteractionRefusalCardState =
+  | "expired"
+  | "handled-elsewhere"
+  | "not-delivered"
+  | "checking";
+
+export function classifyInteractionRefusal(error: unknown): InteractionRefusalCardState {
+  if (error instanceof ApiError) {
+    if (error.code === REMOTE_ERROR_CODES.interactionExpired) {
+      return error.reason === REMOTE_ERROR_CODES.interactionHandledElsewhere
+        ? "handled-elsewhere"
+        : "expired";
+    }
+    if (error.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) {
+      return "not-delivered";
+    }
+  }
+  return "checking";
+}
+
+export function clearNoticeOnHealthyRefresh<
+  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: string },
+>(previous: T, live: { sessionId?: string; reason?: string } | undefined, selected: string): T {
+  const clear =
+    previous.notice === "uncertain" ||
+    (previous.notice === "notDispatched" &&
+      previous.reason === "codex-desktop-ipc-unavailable" &&
+      (!live || live.sessionId !== selected || live.reason !== "codex-desktop-ipc-unavailable"));
+  return clear
+    ? { ...previous, notice: undefined, reason: undefined, source: undefined }
+    : previous;
+}
 
 export type SessionControlNotice = {
   online: boolean;
@@ -59,6 +101,8 @@ export type SessionInputAttempt = {
   current: ConversationSessionSummary;
   access: Access;
   observed: Pick<Live, "runtimeBootId" | "revision">;
+  action?: "send" | "steer" | "queue-add";
+  afterAccepted?: () => void;
   draft: SessionDegradationDraft;
 };
 
@@ -74,26 +118,12 @@ function createSessionDegradationMemory() {
   let authority: string | undefined;
   const entries = new Map<string, SessionEvidence>();
   const refusals = new Map<string, Map<string, SessionWriteRefusal>>();
-  const inputs = new Map<
-    string,
-    {
-      latest: string;
-      requests: Map<
-        string,
-        SessionInputAttempt & {
-          edited?: SessionDegradationDraft;
-          retainedBeforeSend?: ReturnType<typeof readRejectedSessionInput>;
-        }
-      >;
-    }
-  >();
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const listener of listeners) listener();
   };
   function clear() {
     authority = undefined;
-    inputs.clear();
     refusals.clear();
     if (entries.size) {
       entries.clear();
@@ -149,65 +179,26 @@ function createSessionDegradationMemory() {
       updateScope(scope, { presentation, refusal });
       return refusal ? undefined : prior;
     },
-    beginInput(client: WebClient, attempt: SessionInputAttempt) {
-      const { current, access, requestId } = attempt;
-      const scope = activeScope(current, access);
-      if (!scope) return;
-      const pending = inputs.get(scope) ?? { latest: requestId, requests: new Map() };
-      pending.latest = requestId;
-      pending.requests.set(requestId, {
-        ...attempt,
-        draft: {
-          ...attempt.draft,
-          files: [...attempt.draft.files],
-          references: [...attempt.draft.references],
-        },
-        retainedBeforeSend: readRejectedSessionInput(client, current, access),
-      });
-      inputs.set(scope, pending);
-    },
-    editInput(
-      current: ConversationSessionSummary | undefined,
-      access: Access | undefined,
-      draft: Partial<SessionDegradationDraft>,
-    ) {
-      const scope = activeScope(current, access);
-      const pending = scope ? inputs.get(scope) : undefined;
-      const attempt = pending?.requests.get(pending.latest);
-      if (attempt) attempt.edited = { ...(attempt.edited ?? attempt.draft), ...draft };
-    },
     settleInput(
       client: WebClient,
       current: ConversationSessionSummary | undefined,
       access: Access | undefined,
       requestId: string,
       result?: InputReceipt,
+      evidence?: { action?: string; runtime?: string },
     ) {
       const scope = activeScope(current, access);
-      const pending = scope ? inputs.get(scope) : undefined;
-      const attempt = pending?.requests.get(requestId);
-      if (!scope || !pending || !attempt) return;
-      pending.requests.delete(requestId);
-      if (!pending.requests.size) inputs.delete(scope);
-      if (result?.kind === "accepted" && attempt.retainedBeforeSend)
-        settleAcceptedSessionDraft(
-          client,
-          attempt.current,
-          attempt.access,
-          attempt.draft,
-          attempt.retainedBeforeSend,
-          pending.latest === requestId,
-        );
-      if (result?.kind !== "refused") return;
-      const latest = pending.latest === requestId;
-      captureRejectedSessionDraft(
+      if (!scope) return;
+      const settled = settleSourceSessionInput(
         client,
-        attempt.current,
-        attempt.access,
+        current,
+        access,
         requestId,
-        attempt.draft,
-        latest ? (attempt.edited ?? attempt.draft) : undefined,
+        result?.kind === "refused" ? "not-dispatched" : (result?.kind ?? "unknown"),
+        evidence,
       );
+      if (result?.kind !== "refused" || !settled?.refused) return;
+      const { attempt, latest } = settled;
       const held = sessionDegradationEntry(attempt.current.agent)?.holdRefusal(result.reason);
       let refusal: SessionWriteRefusal | undefined;
       if (held) {
@@ -226,13 +217,6 @@ function createSessionDegradationMemory() {
         ...(refusal && { refusal }),
         ...(latest && { recoveredInput: requestId }),
       });
-    },
-    reconcileCatalog(records: readonly ConversationSessionSummary[]) {
-      for (const [scope, pending] of inputs) {
-        const attempt = pending.requests.values().next().value;
-        const current = records.find((item) => item.id === attempt?.current.id);
-        if (scope !== scopedDegradationSession(authority, current)) inputs.delete(scope);
-      }
     },
     parked(current: ConversationSessionSummary | undefined) {
       const scope = scopedDegradationSession(authority, current);
@@ -274,6 +258,22 @@ export function continueFromMetadataOnlyHistory(
   else continueInNewSession({ text: "", files: [], references: [] });
 }
 
+function matchesSessionInputBinding(
+  binding: Readonly<Record<string, unknown>>,
+  attempt: SessionInputAttempt,
+) {
+  const expected = {
+    requestId: attempt.requestId,
+    sessionId: attempt.current.id,
+    workspaceId: attempt.current.workspace_id,
+    operation: attempt.action,
+    runtimeBootId: attempt.observed.runtimeBootId,
+  };
+  return Object.entries(expected).every(
+    ([field, value]) => !Object.hasOwn(binding, field) || binding[field] === value,
+  );
+}
+
 function confirmsSessionInput(result: unknown, attempt: SessionInputAttempt) {
   if (!result || typeof result !== "object") return false;
   const ack = result as Record<string, unknown>;
@@ -282,11 +282,64 @@ function confirmsSessionInput(result: unknown, attempt: SessionInputAttempt) {
     ack.requestId === attempt.requestId &&
     ack.sessionId === attempt.current.id &&
     (ack.controlOutcome === undefined || ack.controlOutcome === "accepted") &&
-    (ack.runtimeBootId === undefined || ack.runtimeBootId === attempt.observed.runtimeBootId)
+    matchesSessionInputBinding(ack, attempt)
   );
 }
 
-export function trackSessionInput<T>(
+export function retryDraftItems(items: OutcomeDraftItems | undefined) {
+  return (
+    items && {
+      historyReferences: items.historyReferences,
+      resourceSelections: items.resourceSelections,
+    }
+  );
+}
+
+export function prepareSessionActionInput(
+  {
+    client,
+    current,
+    access,
+    action,
+  }: {
+    client: WebClient;
+    current: ConversationSessionSummary | undefined;
+    access: Access;
+    action: SessionAction;
+  },
+  {
+    messageValue,
+    historyReferencesValue,
+  }: {
+    messageValue: RefObject<string>;
+    historyReferencesValue: RefObject<ResolvedHistoryReference[]>;
+  },
+  composer: { peekFiles?(): readonly File[] } | undefined,
+  items: OutcomeDraftItems | undefined,
+) {
+  if (
+    !current ||
+    !sessionDegradationEntry(current.agent) ||
+    (action !== "steer" && action !== "queue-add")
+  )
+    return;
+  const draft = {
+    text: messageValue.current,
+    files: [...(composer?.peekFiles?.() ?? [])],
+    references: historyReferencesValue.current,
+  };
+  const claim = items?.continuationInput ?? claimSourceSessionInput(client, current, access, draft);
+  return {
+    draft,
+    claim,
+    blocked: !claim,
+    attempt(requestId: string, observed: SessionInputAttempt["observed"]): SessionInputAttempt {
+      return { current, access, requestId, observed, action, draft };
+    },
+  };
+}
+
+export async function trackSessionInput<T>(
   client: WebClient,
   attempt: SessionInputAttempt | undefined,
   accessRef: RefObject<Access | undefined>,
@@ -296,43 +349,57 @@ export function trackSessionInput<T>(
     ...reasons: (string | undefined)[]
   ) => NotDispatchedReason | undefined,
   dispatch: () => Promise<T>,
+  inputClaim?: SourceSessionInputClaim,
 ) {
   if (!attempt || !sessionDegradationEntry(attempt.current.agent)) return dispatch();
   const { current, requestId } = attempt;
+  const currentRecord = catalog.current.find(({ id }) => id === current.id);
+  if (
+    sessionDegradationScope(currentRecord, accessRef.current) !==
+    sessionDegradationScope(current, attempt.access)
+  )
+    throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+  const claimedHere = inputClaim === undefined;
+  const claim =
+    inputClaim ?? claimSourceSessionInput(client, current, attempt.access, attempt.draft);
+  if (!claim?.bind({ ...attempt, access: accessRef.current! })) {
+    if (claimedHere) claim?.finish();
+    throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+  }
   const memory = sessionDegradationMemory(client);
   const settle = (result?: InputReceipt) =>
-    memory.settleInput(
-      client,
-      catalog.current.find(({ id }) => id === current.id),
-      accessRef.current,
-      requestId,
-      result,
-    );
-  memory.beginInput(client, attempt);
-  return dispatch().then(
-    (result) => {
-      settle(confirmsSessionInput(result, attempt) ? { kind: "accepted" } : undefined);
-      return result;
-    },
-    (error: unknown) => {
-      if (
-        error instanceof ApiError &&
-        error.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched
-      ) {
-        const authorized =
-          error.status !== 401 &&
-          error.status !== 403 &&
-          error.code !== REMOTE_ERROR_CODES.accessEnded &&
-          error.code !== REMOTE_ERROR_CODES.accessChanged;
-        settle(
-          authorized
-            ? { kind: "refused", reason: refusalReason(current.agent, error.reason, error.code) }
-            : undefined,
-        );
+    memory.settleInput(client, current, accessRef.current, requestId, result);
+  const unconfirmedSessionInput = () =>
+    new ApiError(409, REMOTE_ERROR_CODES.outcomeUnknown, "unknown");
+  try {
+    const result = await dispatch();
+    if (!confirmsSessionInput(result, attempt)) throw unconfirmedSessionInput();
+    settle({ kind: "accepted" });
+    return result;
+  } catch (error) {
+    if (
+      error instanceof ApiError &&
+      error.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched
+    ) {
+      if (!matchesSessionInputBinding(error.controlBinding ?? {}, attempt)) {
+        settle();
+        throw unconfirmedSessionInput();
       }
-      throw error;
-    },
-  );
+      const authorized =
+        error.status !== 401 &&
+        error.status !== 403 &&
+        error.code !== REMOTE_ERROR_CODES.accessEnded &&
+        error.code !== REMOTE_ERROR_CODES.accessChanged;
+      settle(
+        authorized
+          ? { kind: "refused", reason: refusalReason(current.agent, error.reason, error.code) }
+          : undefined,
+      );
+    } else settle();
+    throw error;
+  } finally {
+    if (claimedHere) claim.finish();
+  }
 }
 
 export function sessionEntryLive(

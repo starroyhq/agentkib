@@ -20,6 +20,7 @@ import {
   openSessionContinuation,
   readSessionContinuation,
   sessionContinuationToken,
+  sessionDegradationMemory,
   pendingScope,
   rememberPending,
   SessionPlatformProvider,
@@ -258,6 +259,11 @@ describe("Web home in the workspace", () => {
     fixture.pathname = "/sessions/new";
     fixture.locationState = fixture.navigate.mock.lastCall?.[0].state;
     refreshRoute();
+    expect(fixture.entry?.continuedDraft).not.toBe(staged);
+    expect(fixture.entry?.continuedDraft?.read().draft.text).toBe("");
+
+    fixture.locationState = historyEntry.state ?? {};
+    refreshRoute();
     expect(fixture.entry?.continuedDraft).toBe(staged);
     expect(fixture.entry?.continuedDraft?.read().draft.text).toBe("Edited in new session");
     expect(fixture.entry?.continuedDraft?.read().draft.files[0]).toBe(file);
@@ -318,8 +324,8 @@ describe("Web home in the workspace", () => {
         send,
       ).catch((error: unknown) => error);
       let accept!: () => void;
-      const secondResponse = new Promise<void>((resolve) => {
-        accept = resolve;
+      const secondResponse = new Promise((resolve) => {
+        accept = () => resolve({ accepted: true, requestId: "newer", sessionId: original.id });
       });
       const secondSend = vi.fn(() => secondResponse);
       const secondDispatch = overlap
@@ -370,7 +376,9 @@ describe("Web home in the workspace", () => {
       expect(continued?.read().draft).toMatchObject(edited);
       expect(continued?.read().draft.historyReferences).toEqual([]);
       if (overlap) {
-        expect(readRejectedSessionDraft(client, original, access)).toBeUndefined();
+        expect(readRejectedSessionDraft(client, original, access)?.text).toBe(
+          "An independent submitted message",
+        );
       } else {
         expect(readRejectedSessionDraft(client, original, access)).toEqual(submitted);
         expect(readRejectedSessionDraft(client, original, access)?.files[0]).toBe(file);
@@ -437,12 +445,24 @@ describe("Web home in the workspace", () => {
       const mirror = openSessionContinuation(client, source, access, draft, "old")!;
       const token = sessionContinuationToken(mirror);
       if (edited) mirror.update(() => ({ text: "Independent edit in the new session" }));
-      await dispatch("wrong-ack", draft, async () => ({
-        accepted: true,
-        requestId: "other",
-        sessionId: source.id,
-      }));
-      expect(openSessionContinuation(client, source, access, draft, "old")).toBe(mirror);
+      await expect(
+        dispatch("wrong-ack", draft, async () => ({
+          accepted: true,
+          requestId: "other",
+          sessionId: source.id,
+        })),
+      ).rejects.toMatchObject({ controlOutcome: "unknown" });
+      expect(readSessionContinuation(client, source, access, token)).toBe(mirror);
+      expect(openSessionContinuation(client, source, access, draft, "old")).toBeUndefined();
+      const unexpectedDispatch = vi.fn();
+      await expect(dispatch("blocked-retry", draft, unexpectedDispatch)).rejects.toBeInstanceOf(
+        ApiError,
+      );
+      expect(unexpectedDispatch).not.toHaveBeenCalled();
+      sessionDegradationMemory(client).settleInput(client, source, access, "wrong-ack", {
+        kind: "refused",
+        reason: "control_preflight_rejected",
+      });
 
       type Accepted = { accepted: true; requestId: string; sessionId: string };
       let accept!: (result: Accepted) => void;

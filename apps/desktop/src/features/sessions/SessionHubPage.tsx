@@ -4,7 +4,6 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { Bot, CircleAlert, Database, Monitor } from "lucide-react";
 import {
   MetadataOnlySessionHistory,
-  composerAttachmentDraftKey,
   consumeSessionContinuation,
   continueFromMetadataOnlyHistory,
   openSessionContinuation,
@@ -239,13 +238,8 @@ export function SessionHubPage() {
           continuedDraft={continuedDraft}
           onContinuedDraftConsumed={
             continuedDraft &&
-            source &&
             (() => {
-              if (!consumeSessionContinuation(client, continuedDraft)) return;
-              windowConversation?.setDraft(source.id, "");
-              windowConversation?.attachmentDrafts.take(
-                composerAttachmentDraftKey(source.id, source.workspace_id, access),
-              );
+              consumeSessionContinuation(client, continuedDraft);
             })
           }
         />

@@ -1,11 +1,13 @@
-import { projectArchiveWorkerReceipts, projectWorkerToolResult } from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { isReparseOrSymlink } from "./native-files";
 import { archiveChunk, archiveManifest, sessionDocument } from "./session-model";
 import type { SessionDocument } from "./session-model";
-import { handoffWorkerCalls } from "./orchestration/worker-dispatch-handoff";
+import {
+  handoffWorkerCalls,
+  projectHandoffToolOutput,
+} from "./orchestration/worker-dispatch-handoff";
 
 const maxArchiveBytes = 256 * 1024 * 1024;
 const maxChunkBytes = 64 * 1024;
@@ -122,12 +124,9 @@ function withToolResultDisplay<T extends ArchiveChunk>(document: SessionDocument
       const id = `block-${String(++blockIndex).padStart(6, "0")}`;
       if (block.type !== "tool-result" || !requested.has(id)) continue;
       const call = calls.get(block.call_id);
-      const shown = call?.archive
-        ? projectArchiveWorkerReceipts(block.output)
-        : call && projectWorkerToolResult(block.output, call.operation, { replay: call.replay });
-      if (!shown) continue;
+      const shown = projectHandoffToolOutput(block.output, block.is_error, call);
       const raw = splitUtf8(blockPayload(block)[1]);
-      const projected = splitUtf8(shown);
+      const projected = shown.changed ? splitUtf8(shown.text) : raw;
       // The final fragment also carries any final display bytes from translated status fields.
       if (projected.length > raw.length) projected.push(projected.splice(raw.length - 1).join(""));
       evidence.set(id, { turnId: turn.id, raw, projected });

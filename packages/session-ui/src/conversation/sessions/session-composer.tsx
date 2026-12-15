@@ -42,6 +42,7 @@ import {
   sessionStopCapabilityAllows,
 } from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
+import { sessionDegradationEntry } from "../../agents/session-degradation";
 import {
   SessionDegradationSlot,
   type ComposerDegradation,
@@ -82,10 +83,11 @@ import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
 import { composerAttachmentDraftKey, useComposerAttachments } from "../../use-composer-attachments";
 import {
+  claimSourceSessionInput,
   readRejectedSessionDraft,
   updateRejectedSessionDraft,
+  useSourceSessionInputBlocked,
 } from "../../session-continuation-drafts";
-import { sessionDegradationMemory } from "./session-control-notice";
 import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
 import type { DetachedOutcomeDraft } from "./outcome-drafts";
@@ -446,7 +448,6 @@ export function SessionComposer({
     recoveredInput: session.recoveredInput,
     onRetainedFilesChanged: (files) => {
       if (current?.id !== selected) return;
-      sessionDegradationMemory(client).editInput(current, access, { files });
       updateRejectedSessionDraft(client, current, access, { files });
     },
   });
@@ -727,8 +728,15 @@ export function SessionComposer({
   latestMessage.current = message;
   const draft = composerValue;
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
+  const occupiedDraft = useSourceSessionInputBlocked(client, current, access, {
+    text: message,
+    files: snapshotSendDraft().attachmentFiles,
+    references: historyReferences,
+  });
   const valid =
-    ready && validHistoryMessage(draft, historyReferences, attachmentIds.length > 0, limit);
+    ready &&
+    !occupiedDraft &&
+    validHistoryMessage(draft, historyReferences, attachmentIds.length > 0, limit);
   const queuePanel =
     current?.id === selected
       ? registeredSessionQueue(
@@ -858,9 +866,24 @@ export function SessionComposer({
     setCommandNotice(undefined);
     lastSendAction.current = action;
     const requestGeneration = generation.current;
+    const continuationInput =
+      current?.id === selected && access && !mapped
+        ? claimSourceSessionInput(client, current, access, {
+            text: message,
+            files: snapshotSendDraft().attachmentFiles,
+            references: historyReferences,
+          })
+        : undefined;
+    if (
+      current?.id === selected &&
+      sessionDegradationEntry(current.agent) &&
+      !mapped &&
+      !continuationInput
+    )
+      return;
     const draftArgs: [] | [OutcomeDraftItems] =
-      resourceIds.length || historyReferences.length
-        ? [{ resourceSelections, historyReferences }]
+      continuationInput || resourceIds.length || historyReferences.length
+        ? [{ resourceSelections, historyReferences, continuationInput }]
         : [];
     const detached = detachDirect && action === "send" && (!mapped || mapped.action === "send");
     submitPending.current = true;
@@ -933,6 +956,7 @@ export function SessionComposer({
             : action === "send"
               ? await control("send", undefined, undefined, undefined, undefined, {
                   attachmentIds,
+                  continuationInput,
                   ...resumeConsent,
                   ...sendDraft,
                   ...(startupGoal ? { requiresGoal: true } : {}),
@@ -954,7 +978,11 @@ export function SessionComposer({
       if (result && requestGeneration === generation.current) {
         pendingAcceptedCleanup.current = false;
         if (action === "send" && !mapped) confirmFirstMessage(live?.revision);
-        if (!detached && !(typeof result === "object" && "sentAfterSteer" in result)) {
+        if (
+          !detached &&
+          !(typeof result === "object" && "sentAfterSteer" in result) &&
+          (!continuationInput || continuationInput.ownsEditor())
+        ) {
           if (settings) removeUploadsByIds(attachmentIds);
           else {
             clearUploads();
@@ -966,6 +994,7 @@ export function SessionComposer({
         setSubmitted(false);
       } else if (
         !result &&
+        !continuationInput &&
         !settings &&
         !detached &&
         !resumeConsent &&
@@ -974,6 +1003,7 @@ export function SessionComposer({
         pendingAcceptedCleanup.current = true;
       }
     } finally {
+      continuationInput?.finish();
       if (requestGeneration === generation.current) {
         submitPending.current = false;
         setWaitingForSettings(false);

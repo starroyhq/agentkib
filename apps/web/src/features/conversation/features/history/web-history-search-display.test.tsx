@@ -150,6 +150,53 @@ describe("history search Web presentation", () => {
     expect(f.client.historyReferences).not.toHaveBeenCalled();
   });
 
+  it("locates an escaped legacy ACP hit without showing its raw code or original reference control", async () => {
+    const toolName = "Run mcp_agentkib_workers_worker_review";
+    const code = "control-outcome-unconfirmed";
+    const output = {
+      exchange: "x-00000001",
+      subject: "Review changes",
+      author: "Author",
+      reviewer: "Reviewer",
+      waitingFor: "Reviewer",
+      createdAt: timestamp,
+      status: "pending",
+      round: 1,
+      maxRounds: 3,
+      deliveryRefusalReason: code,
+    };
+    const envelope = JSON.stringify(
+      { contentText: JSON.stringify(output), rawOutput: output },
+      null,
+      2,
+    );
+    const kind = "tool-output" as const;
+    const agent = "antigravity" as const;
+    const f = fixture({
+      agent,
+      kind,
+      toolName,
+      snippet: envelope.slice(0, envelope.indexOf('\\"deliveryRefusalReason\\"') + 64) + "…",
+    });
+    vi.mocked(f.client.historyLocate).mockResolvedValue({
+      ...f.source,
+      agent,
+      kind,
+      toolName,
+      content: envelope,
+    });
+    const { container } = render(<HistorySearchPanel {...f.props} locale="en-US" />);
+    const hit = await resultButton();
+    expect(hit).toHaveTextContent("Review changes");
+    expect(hit).toHaveTextContent("Internal dispatch details omitted.");
+    expect(hit).not.toHaveTextContent(code);
+    fireEvent.click(hit);
+    expect(await screen.findByText(/"deliveryRefusalReason":"Outcome unconfirmed"/)).toBeVisible();
+    expect(container).not.toHaveTextContent(code);
+    expect(screen.queryByRole("button", { name: /Quote in current conversation/ })).toBeNull();
+    expect(f.client.historyReferences).not.toHaveBeenCalled();
+  });
+
   it("preserves authored notes on worker tool outputs that happen to name an internal code", async () => {
     const toolName = "mcp__agentkib_workers__worker_read";
     const note = "Worker note: investigate control-outcome-unconfirmed after the deployment.";

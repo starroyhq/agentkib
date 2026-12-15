@@ -807,9 +807,12 @@ describe("composer sending shortcuts", () => {
     expect(input).toHaveAttribute("placeholder", "Message");
   });
 
-  it.each(["devin", "antigravity"])(
+  it.each([
+    ["devin", false],
+    ["antigravity", true],
+  ] as const)(
     "only queues follow-ups for %s even with the steering preference",
-    async (agent) => {
+    async (agent, settledDraft) => {
       localStorage.setItem("agentkib.send-while-running", "steer");
       doubles.session.current = { id: "session", agent } as SessionController["current"];
       doubles.session.access = {
@@ -817,6 +820,17 @@ describe("composer sending shortcuts", () => {
         status: "approved",
         device: { ...doubles.session.access?.device, advancedControl: true },
       } as SessionController["access"];
+      if (settledDraft) {
+        doubles.session.current = { ...doubles.session.current!, workspace_id: "workspace" };
+        doubles.session.access = {
+          ...doubles.session.access!,
+          bootId: "boot",
+          device: { ...doubles.session.access!.device!, id: "device" },
+        };
+      }
+      const ledgerArguments = settledDraft
+        ? [expect.objectContaining({ continuationInput: expect.any(Object) })]
+        : [];
       doubles.session.canSend = false;
       doubles.session.live = {
         ...doubles.session.live!,
@@ -830,8 +844,8 @@ describe("composer sending shortcuts", () => {
       fireEvent.keyDown(input, { key: "Enter", metaKey: true });
       await waitFor(() => expect(input).toHaveValue(""));
       expect(doubles.runSessionAction.mock.calls).toEqual([
-        ["queue-add", { text: "Draft message" }],
-        ["queue-add", { text: "Another follow-up" }],
+        ["queue-add", { text: "Draft message" }, ...ledgerArguments],
+        ["queue-add", { text: "Another follow-up" }, ...ledgerArguments],
       ]);
       expect(doubles.control).not.toHaveBeenCalled();
     },

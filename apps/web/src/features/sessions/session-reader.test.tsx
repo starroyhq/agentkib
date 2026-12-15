@@ -1,3 +1,4 @@
+import { claimSourceSessionInput } from "../../../../../packages/session-ui/src/session-continuation-drafts";
 import {
   SessionHeaderStatus,
   SessionPanelsContext,
@@ -142,11 +143,13 @@ it.each([false, true])(
     const requestId = "confirmed-refusal";
     const memory = sessionDegradationMemory(client);
     memory.accept(access);
-    memory.beginInput(client, { requestId, current, access, observed, draft });
+    const claim = claimSourceSessionInput(client, current, access, draft)!;
+    expect(claim.bind({ requestId, current, access, observed, draft })).toBe(true);
     memory.settleInput(client, current, access, requestId, {
       kind: "refused",
       reason: "control_preflight_rejected",
     });
+    claim.finish();
     state = {
       ...state,
       online: true,

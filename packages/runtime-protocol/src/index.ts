@@ -19,6 +19,7 @@ export * from "./session-interactions";
 export * from "./session-notification-interactions";
 export * from "./project-agent-notifications";
 export * from "./worker-dispatch-receipt";
+export * from "./public-content-protection";
 export * from "./claude-commands";
 export * from "./codex-commands";
 export * from "./dsh-commands";

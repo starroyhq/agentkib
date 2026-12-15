@@ -4,7 +4,7 @@ import { LoadingSkeleton } from "../../loading-feedback";
 import {
   ApiError,
   literalHistoryMatchRanges,
-  unprojectedWorkerHistoryText,
+  projectPublicHistoryText,
   type Access,
   type ConversationSessionSummary,
   type WebClient,
@@ -214,10 +214,12 @@ export function HistorySearchPanel({
   const [result, setResult] = useState<HistorySearchResult>();
   const [locatedRecord, setLocated] = useState<HistoryLocatedRecord>();
   const located = locatedRecord && providerVisible(locatedRecord) ? locatedRecord : undefined;
-  const sourceProjection = located && unprojectedWorkerHistoryText(located, locale);
+  const sourceProjection = located && projectPublicHistoryText(located, { locale });
+  const sourceChanged = sourceProjection?.changed;
+  const referenceable = sourceProjection?.referenceable;
   const hits = result?.hits.filter(providerVisible).map((hit) => {
-    const projected = unprojectedWorkerHistoryText({ ...hit, content: hit.snippet }, locale);
-    return projected ? { ...hit, snippet: projected, matchRanges: [] } : hit;
+    const projected = projectPublicHistoryText({ ...hit, content: hit.snippet }, { locale });
+    return projected.changed ? { ...hit, snippet: projected.text, matchRanges: [] } : hit;
   });
   const [selection, setSelection] = useState<[number, number]>([0, 0]);
   const [busy, setBusy] = useState(false);
@@ -529,7 +531,7 @@ export function HistorySearchPanel({
     }
   }
   async function quote() {
-    if (!located || sourceProjection || !onReference || quoteDisabledReason || scopeInvalid.current)
+    if (!located || !referenceable || !onReference || quoteDisabledReason || scopeInvalid.current)
       return;
     const { abort, generation } = begin();
     try {
@@ -556,7 +558,8 @@ export function HistorySearchPanel({
         return;
       const resolved = value.references[0];
       if (!resolved) throw new Error("history_reference_unavailable");
-      if (unprojectedWorkerHistoryText(resolved)) throw new Error("history_source_changed");
+      if (!projectPublicHistoryText(resolved).referenceable)
+        throw new Error("history_source_changed");
       reference.onReference(resolved);
       setAdded(true);
     } catch (e) {
@@ -783,8 +786,8 @@ export function HistorySearchPanel({
             }
           >
             <HighlightedHistoryText
-              text={sourceProjection || located.content}
-              ranges={sourceProjection ? [] : literalHistoryMatchRanges(located.content, query)}
+              text={sourceProjection?.text ?? ""}
+              ranges={sourceChanged ? [] : literalHistoryMatchRanges(located.content, query)}
             />
           </pre>
           <div className="flex flex-wrap gap-2">
@@ -830,7 +833,7 @@ export function HistorySearchPanel({
               </div>
             </div>
           )}
-          {onReference && !sourceProjection && (
+          {onReference && referenceable && (
             <>
               <label className="block text-xs">
                 {c.selection}

@@ -51,6 +51,8 @@ import {
   slashCommandCopy,
   useNewSessionAdd,
   useNewSessionComposerDraft,
+  useSessionContinuationBlocked,
+  claimSessionContinuation,
   useSlashCommandMenu,
   offerNewSessionDraft,
   pendingScope,
@@ -132,6 +134,7 @@ export function NewSessionComposer({
   const conversationCopy = sessionCopyForSurface(locale, "web");
   const store = continuedDraft ?? webNewSessionDraft(client, access?.device?.id ?? "");
   const { snapshot, setText, setFiles, setPlanning } = useNewSessionComposerDraft(store);
+  const continuationBlocked = useSessionContinuationBlocked(continuedDraft);
   const [saved, setSaved] = useState(readNewSessionTarget);
   const { target, text, files, historyReferences, additions, planning = false } = snapshot.draft;
   const targets = [target, initial, saved];
@@ -197,6 +200,7 @@ export function NewSessionComposer({
   const session = useNewSession({
     agent,
     workspaceId: workspace?.id,
+    continuedDraft,
   });
   const options = session.options;
   const provider = newSessionProvider(agent, options);
@@ -281,7 +285,7 @@ export function NewSessionComposer({
   const resourceNeedsReselection = resources.some((item) => !item.available);
   const sendLabel = goal && !hasMessage ? conversationCopy.goalCreate : copy.send;
   const canSend =
-    (!continuedDraft || !!target?.agent) &&
+    (!continuedDraft || (!!target?.agent && promptAtCreate && !continuationBlocked)) &&
     !disabled &&
     sessionMessageFits(
       text.trim(),
@@ -321,8 +325,6 @@ export function NewSessionComposer({
 
   async function send() {
     if (!canSend || !workspace || !access?.device?.id) return;
-    setSending(true);
-    setSessionNotListed(false);
     const fields = newSessionCreateFields(
       {
         agent,
@@ -352,12 +354,20 @@ export function NewSessionComposer({
         ...(goal ? { goal } : {}),
       },
     };
+    const continuation = continuedDraft
+      ? claimSessionContinuation(continuedDraft, snapshot, submission.target)
+      : undefined;
+    if (continuedDraft && !continuation) return;
+    setSending(true);
+    setSessionNotListed(false);
     try {
       await session.create(
         promptAtCreate ? { ...fields, prompt: text } : fields,
         (sessionId, active) => handOff(sessionId, submission, active),
+        continuation,
       );
     } finally {
+      continuation?.cancelUnsent();
       setSending(false);
     }
   }

@@ -11,6 +11,10 @@ import {
   type SearchSession,
 } from "../../../packages/backend/src/history-search-store";
 
+import { parseAntigravityReplay } from "../../../packages/backend/src/agents/antigravity/antigravity-replay";
+import { projectSearchRecord } from "../../../packages/backend/src/history-search-source-records";
+import { projectPublicHistoryText } from "@agentkib/runtime-protocol";
+
 const roots: string[] = [];
 const stores: HistorySearchStore[] = [];
 afterEach(() => {
@@ -506,7 +510,7 @@ describe("committed history content cache", () => {
     ]);
     const query = { query: "control-outcome-unconfirmed" };
     const old = writer.query(query, ["a"], () => {}).hits[0]!.location;
-    writer.db.prepare("UPDATE metadata SET value='5' WHERE key='sanitizer_version'").run();
+    writer.db.prepare("UPDATE metadata SET value='6' WHERE key='sanitizer_version'").run();
     writer.close();
     stores.splice(stores.indexOf(writer), 1);
     expect(() => new HistorySearchStore(writer.filename, false)).toThrow("rebuild required");
@@ -840,4 +844,76 @@ describe("committed history content cache", () => {
       expect(db.sourceStamp("stamped", "rev-2")).toBe("stamp-2");
     });
   });
+});
+
+describe("Antigravity worker review search", () => {
+  const formats = ["raw", "content", "both"] as const;
+  const operations = ["worker_review", "worker_list"] as const;
+  const reasons = ["control-outcome-unconfirmed", "session-unavailable"] as const;
+  const cases = operations.flatMap((operation) =>
+    reasons.flatMap((reason) => formats.map((format) => [operation, reason, format] as const)),
+  );
+  it.each(cases)(
+    "indexes %s %s in %s ACP form with one protected byte sequence",
+    (operation, reason, format) => {
+      const review = {
+        exchange: "x-00000001",
+        subject: "Review changes",
+        author: "Fixture author",
+        reviewer: "Fixture reviewer",
+        waitingFor: "Fixture reviewer",
+        round: 1,
+        maxRounds: 3,
+        createdAt: "2026-12-15T00:00:00.000Z",
+        status: "pending",
+        deliveryRefusalReason: reason,
+      };
+      const output =
+        operation === "worker_review" ? review : { paused: false, workers: [], reviews: [review] };
+      const toolName = "Run mcp_agentkib_workers_" + operation;
+      const replay = parseAntigravityReplay([
+        {
+          sessionUpdate: "tool_call",
+          title: toolName,
+          toolCallId: "review",
+          status: "in_progress",
+        },
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "review",
+          status: "completed",
+          ...(format !== "content" && { rawOutput: output }),
+          ...(format !== "raw" && {
+            content: [{ type: "content", content: { type: "text", text: JSON.stringify(output) } }],
+          }),
+        },
+      ]);
+      const result = replay.turns
+        .flatMap((turn) => turn.blocks)
+        .find((block) => block.type === "tool-result");
+      if (!result || result.type !== "tool-result") throw new Error("Fixture did not replay");
+      const source = { ...record("review", 1, result.output, "tool-output"), toolName };
+      const published = projectSearchRecord(source, toolName, {
+        name: operation,
+        replayEnvelope: true,
+      });
+      expect(result.output).toContain(reason);
+      expect(published.kind).toBe("structured");
+      expect(published.text).toContain("Review changes");
+      expect(published.text).not.toContain(reason);
+      const db = fixture();
+      publish(db, { ...session("review"), agent: "antigravity" }, [
+        { ...source, content: published.text },
+      ]);
+      const find = (query: string) => db.query({ query }, ["review"], () => {}).hits;
+      expect(find(reason)).toEqual([]);
+      const hit = find(review.subject)[0]!;
+      expect(hit.snippet).toContain(review.subject);
+      expect(hit.snippet).not.toContain(reason);
+      const located = db.locate(hit.location, ["review"]);
+      expect(located.content).toBe(published.text);
+      expect(located.contentHash).toBe(contentHash(published.text));
+      expect(projectPublicHistoryText(located).changed).toBe(false);
+    },
+  );
 });

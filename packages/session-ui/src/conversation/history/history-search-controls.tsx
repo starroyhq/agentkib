@@ -1,6 +1,6 @@
 import { Search, X } from "lucide-react";
 import {
-  unprojectedWorkerHistoryText,
+  projectPublicHistoryText,
   type Access,
   type ConversationSessionSummary,
   type ResolvedHistoryReference,
@@ -144,13 +144,13 @@ function ReferenceChips({
     components: { Button, Disclosure, DisclosureSummary },
   } = useSessionPlatform();
   const c = historyCopy[locale];
-  const visibleReferences = references.map((item) => {
-    const text = unprojectedWorkerHistoryText(item, locale);
-    return text ? { ...item, content: text } : item;
-  });
+  const visibleReferences = references.map((item) => ({
+    ...item,
+    content: projectPublicHistoryText(item, { locale }).text,
+  }));
   return (
     <section aria-label={c.references} className="space-y-2 px-2 text-xs">
-      {references.map((item) => (
+      {visibleReferences.map((item, index) => (
         <div
           className="flex items-start gap-2 rounded border bg-muted/30 p-2"
           key={historyReferenceKey(item.reference)}
@@ -160,7 +160,7 @@ function ReferenceChips({
               {item.title || item.agent} · {c[item.kind]}
             </DisclosureSummary>
             <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-words pt-2">
-              {unprojectedWorkerHistoryText(item, locale) ?? item.content}
+              {item.content}
             </pre>
           </Disclosure>
           <Button
@@ -169,7 +169,7 @@ function ReferenceChips({
             size="icon-sm"
             aria-label={`${c.remove}: ${item.title || item.agent}`}
             disabled={disabled}
-            onClick={() => onRemove(item)}
+            onClick={() => onRemove(references[index]!)}
           >
             <X size={14} />
           </Button>

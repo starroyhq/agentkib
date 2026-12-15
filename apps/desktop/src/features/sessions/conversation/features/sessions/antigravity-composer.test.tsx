@@ -9,6 +9,7 @@ import { projectSettings } from "../../../../../../electron/main/web/session-pro
 import { SessionComposerControls } from "@agentkib/session-ui";
 import { SessionReader } from "./desktop-session-reader";
 import type { SessionController } from "../../desktop-session-controller";
+const capturedInput = expect.objectContaining({ continuationInput: expect.any(Object) });
 const state = vi.hoisted(() => ({ session: {} as SessionController, control: vi.fn() }));
 vi.mock("../../desktop-session-context", () => ({
   useSession: () => {
@@ -27,7 +28,8 @@ beforeEach(() => {
   state.control.mockReset().mockResolvedValue(true);
   state.session = {
     selected: "s",
-    current: { id: "s", agent: "antigravity" },
+    current: { id: "s", agent: "antigravity", workspace_id: "workspace" },
+    client: {},
     locale: "en-US",
     online: true,
     controlReady: true,
@@ -41,7 +43,8 @@ beforeEach(() => {
       status: "approved",
       protocolVersion: 2,
       experimentalEnabled: true,
-      device: { send: true },
+      bootId: "host",
+      device: { id: "desktop", send: true },
     },
     live: { sessionId: "s", status: "idle", approvals: [], questions: [] },
     capabilities: { sessionId: "s", status: "idle", features: { send: { available: true } } },
@@ -170,7 +173,10 @@ describe("Antigravity composer shortcuts", () => {
       canSend: false,
       canStop: true,
       live: { ...state.session.live!, status: "running" },
-      access: { ...state.session.access!, device: { send: true, advancedControl: true } },
+      access: {
+        ...state.session.access!,
+        device: { ...state.session.access!.device!, advancedControl: true },
+      },
       capabilities: {
         sessionId: "s",
         features: {
@@ -188,7 +194,11 @@ describe("Antigravity composer shortcuts", () => {
       fireEvent.click(queue);
     });
     expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
-    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", { text: "first line" });
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith(
+      "queue-add",
+      { text: "first line" },
+      capturedInput,
+    );
     expect(state.control).not.toHaveBeenCalled();
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
     expect(sessionQueue).toHaveBeenCalledWith("s", "antigravity", expect.any(AbortSignal));
@@ -201,7 +211,10 @@ describe("Antigravity composer shortcuts", () => {
       ...state.session,
       runSessionAction,
       client: { sessionQueue },
-      access: { ...state.session.access!, device: { send: true, advancedControl: true } },
+      access: {
+        ...state.session.access!,
+        device: { ...state.session.access!.device!, advancedControl: true },
+      },
       capabilities: {
         sessionId: "s",
         features: {
@@ -217,7 +230,11 @@ describe("Antigravity composer shortcuts", () => {
     await act(async () => {
       fireEvent.keyDown(input, { key: "Enter", metaKey: true });
     });
-    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", { text: "first line" });
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith(
+      "queue-add",
+      { text: "first line" },
+      capturedInput,
+    );
     expect(state.control).not.toHaveBeenCalled();
 
     fireEvent.change(input, { target: { value: "second line" } });
@@ -225,8 +242,8 @@ describe("Antigravity composer shortcuts", () => {
       fireEvent.keyDown(input, { key: "Enter" });
     });
     expect(runSessionAction.mock.calls).toEqual([
-      ["queue-add", { text: "first line" }],
-      ["queue-add", { text: "second line" }],
+      ["queue-add", { text: "first line" }, capturedInput],
+      ["queue-add", { text: "second line" }, capturedInput],
     ]);
     expect(state.control).not.toHaveBeenCalled();
     expect(input).toHaveValue("");

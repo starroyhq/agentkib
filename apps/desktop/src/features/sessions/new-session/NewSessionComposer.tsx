@@ -49,6 +49,8 @@ import {
   slashCommandCopy,
   useNewSessionAdd,
   useNewSessionComposerDraft,
+  useSessionContinuationBlocked,
+  claimSessionContinuation,
   useSlashCommandMenu,
   offerNewSessionDraft,
   keepNewSessionDraftUnsent,
@@ -125,6 +127,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     setFiles,
     setPlanning: setStartupPlanning,
   } = useNewSessionComposerDraft(store);
+  const continuationBlocked = useSessionContinuationBlocked(continuedDraft);
   const [savedTarget] = useState(readNewSessionTarget);
   const [initial] = useState(props.initial);
   const target = snapshot.draft.target;
@@ -200,6 +203,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     agent,
     workspaceId: workspace?.id,
     locale,
+    continuedDraft,
     readOptions: !agentNotInstalled,
   });
   const options = session.optionsData;
@@ -323,7 +327,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const goalNeedsMessage = !!goal && !hasMessage && planning && planField === "mode";
   const sendLabel = goal && !hasMessage ? sessionCopy[locale].goalCreate : copy.send;
   const canSend =
-    (!continuedDraft || !!target?.agent) &&
+    (!continuedDraft || (!!target?.agent && promptAtCreate && !continuationBlocked)) &&
     !agentNotInstalled &&
     sessionMessageFits(
       text.trim(),
@@ -346,8 +350,6 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
 
   async function send() {
     if (!canSend || !workspace) return;
-    setSending(true);
-    setSessionNotListed(false);
     const fields = newSessionCreateFields(
       {
         agent,
@@ -376,12 +378,20 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
         ...(goal ? { goal } : {}),
       },
     };
+    const continuation = continuedDraft
+      ? claimSessionContinuation(continuedDraft, snapshot, submission.target)
+      : undefined;
+    if (continuedDraft && !continuation) return;
+    setSending(true);
+    setSessionNotListed(false);
     try {
       await session.create(
         promptAtCreate ? { ...fields, prompt: text } : fields,
         (sessionId, active) => handOff(sessionId, submission, active),
+        continuation,
       );
     } finally {
+      continuation?.cancelUnsent();
       setSending(false);
     }
   }

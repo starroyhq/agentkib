@@ -8,10 +8,10 @@ import type {
   ConversationToolLocation,
 } from "@agentkib/runtime-protocol";
 import {
+  REMOTE_ERROR_CODES as codes,
   continuationArchiveTool,
   isWorkerStatusOperation,
-  projectArchiveWorkerReceipts,
-  projectWorkerStatusResult,
+  projectPublicToolOutput,
   workerControlMcpName,
   workerReceiptProjectionNotice,
   workerStatusOperations,
@@ -22,6 +22,7 @@ import {
   sanitizeSessionText,
 } from "./session-handoff";
 import { toolStatus, truncateUtf8 } from "./session-event-values";
+import { rememberWorkerDispatchOutput } from "./orchestration/worker-dispatch-proof";
 
 /**
  * Normalizes native tool records into the bounded `ConversationToolDetail`
@@ -403,7 +404,16 @@ function countMarked(lines: string[]): { added: number; removed: number } {
   return { added, removed };
 }
 
-function finalizeDetail(detail: ConversationToolDetail): ConversationToolDetail {
+function finalizeDetail(
+  detail: ConversationToolDetail,
+  original?: Bounded,
+): ConversationToolDetail {
+  if (
+    original &&
+    !original.truncated &&
+    workerControlMcpName(undefined, detail.mcp) === "worker_send"
+  )
+    rememberWorkerDispatchOutput(detail, original.text);
   for (const key of ["title", "locations", "content"] as const) {
     const value = detail[key];
     if (value === undefined || value === "" || (Array.isArray(value) && value.length === 0))
@@ -643,10 +653,16 @@ function toolResultProjection(server: string, tool: string): ToolResultProjectio
   if (isWorkerStatusOperation(operation)) return operation;
 }
 
-function projectToolResult(output: unknown, projection: ToolResultProjection) {
-  return projection === "archive"
-    ? projectArchiveWorkerReceipts(output)
-    : projectWorkerStatusResult(output, projection);
+function projectToolResult(raw: string, projection: ToolResultProjection) {
+  return projectPublicToolOutput(
+    raw,
+    projection === "archive" ? { kind: "archive" } : { kind: "worker", operation: projection },
+    {
+      home: homedir(),
+      describeReason: (reason) =>
+        reason === codes.sessionUnavailable ? "Disconnected" : undefined,
+    },
+  );
 }
 
 function boundProjectedResult(
@@ -668,9 +684,9 @@ function projectedResultPreview(
 ): Bounded | undefined {
   if (!projection) return;
   const projected = values.map((value) => projectToolResult(value, projection));
-  if (!projected.some((value) => value !== undefined)) return;
+  if (!projected.length) return;
   return boundProjectedResult(
-    values.map((value, index) => projected[index] ?? value),
+    projected.map((value) => value.text),
     projection,
     window,
   );
@@ -700,7 +716,7 @@ function mcpToolCall(item: JsonRecord): NormalizedToolCall {
   const structured = isRecord(result) ? result.structuredContent : undefined;
   const original = joinedTexts(texts) ?? jsonPreview(structured);
   const output =
-    (original?.truncated && typeof item.server === "string" && typeof item.tool === "string"
+    (typeof item.server === "string" && typeof item.tool === "string"
       ? projectedResultPreview(
           texts.length ? texts : [JSON.stringify(structured)],
           toolResultProjection(item.server, item.tool),
@@ -712,15 +728,18 @@ function mcpToolCall(item: JsonRecord): NormalizedToolCall {
     name: tool || "mcp",
     status: failed && statusOf(item) === "completed" ? "failed" : statusOf(item),
     durationMs: durationOf(item),
-    detail: finalizeDetail({
-      kind: "other",
-      title: [server, tool].filter(Boolean).join(" · "),
-      mcp: { server, tool },
-      content: [
-        ...textContent("input", jsonPreview(argumentsValue)),
-        ...textContent("output", output),
-      ],
-    }),
+    detail: finalizeDetail(
+      {
+        kind: "other",
+        title: [server, tool].filter(Boolean).join(" · "),
+        mcp: { server, tool },
+        content: [
+          ...textContent("input", jsonPreview(argumentsValue)),
+          ...textContent("output", output),
+        ],
+      },
+      original,
+    ),
   };
 }
 function dynamicToolCall(item: JsonRecord): NormalizedToolCall {
@@ -934,6 +953,7 @@ export function acpToolCall(
   const input = isRecord(record.rawInput) ? record.rawInput : {};
   const blocks = [...arrayOf(record.content), ...arrayOf(last.content)].filter(isRecord);
   const texts = acpTexts(blocks);
+  let originalOutput: Bounded | undefined;
   const detail: ConversationToolDetail = {
     kind,
     title: visible(record.title) ? firstLine(redactToolText(record.title)) : undefined,
@@ -996,17 +1016,22 @@ export function acpToolCall(
     // A failed lookup shows its error; successful ones never copy what they returned.
     if (status === "failed") detail.content = textContent("output", joinedTexts(texts));
   } else {
-    const original = joinedTexts(texts);
+    originalOutput = joinedTexts(texts);
     const output =
-      (original?.truncated && mcp && status !== "running"
+      (mcp && status !== "running"
         ? projectedResultPreview(texts, toolResultProjection(mcp.server, mcp.tool), headBytes)
-        : undefined) ?? original;
+        : undefined) ?? originalOutput;
     detail.content = [
       ...textContent("input", jsonPreview(record.rawInput)),
       ...textContent("output", output),
     ];
   }
-  return { name: nameOf(name, "tool"), status, durationMs: null, detail: finalizeDetail(detail) };
+  return {
+    name: nameOf(name, "tool"),
+    status,
+    durationMs: null,
+    detail: finalizeDetail(detail, originalOutput),
+  };
 }
 
 /** Bounded, redacted parts of a Claude Code tool result, kept until the call is seen. */
@@ -1017,7 +1042,7 @@ export interface ClaudeToolResult {
   text?: string;
   textTruncated?: boolean;
   /** A bounded candidate is selected only if the corresponding MCP call confirms its kind. */
-  projectedPreview?: { projection: ToolResultProjection; value: Bounded };
+  projectedPreviews?: Partial<Record<ToolResultProjection, Bounded>>;
   /** Redacted unified diff lines from `structuredPatch`. */
   patch?: string[];
   patchAdded?: number;
@@ -1039,20 +1064,24 @@ function claudeOutputTail(value: string | null): Bounded | undefined {
     return outputTail(redactStructuredText(value) ?? null);
   return outputTail(value);
 }
-function stageClaudeProjection(raw: string): ClaudeToolResult["projectedPreview"] {
-  // A reverse history scan sees results before their calls. Keep a bounded candidate, never
-  // full raw JSON, and let the later call-ID join supply the MCP identity before display.
-  if (byteLength(raw) > RAW_LINE_BYTES || !/^\s*[[{]/.test(raw)) return;
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(raw);
-  } catch {
+function stageClaudeProjections(raw: string): ClaudeToolResult["projectedPreviews"] {
+  // The reverse scan encounters the result before its call. Prepare protected candidates
+  // and select only the operation verified by the later call-ID join.
+  if (
+    byteLength(raw) > RAW_LINE_BYTES ||
+    !/^\s*[[{]/.test(raw) ||
+    !/"(?:reason|repliesReason|deliveryRefusalReason|tool_result_display|controlOutcome|block_type)"\s*:/.test(
+      raw,
+    )
+  )
     return;
-  }
+  const candidates: ClaudeToolResult["projectedPreviews"] = {};
   for (const projection of [...workerStatusOperations, "archive"] as const) {
-    const output = projectToolResult(decoded, projection);
-    if (output) return { projection, value: boundProjectedResult([output], projection, tailBytes) };
+    const output = projectToolResult(raw, projection);
+    if (output.changed && output.kind !== "ordinary")
+      candidates[projection] = boundProjectedResult([output.text], projection, tailBytes);
   }
+  return candidates;
 }
 /**
  * Claude Code writes the structured result (`toolUseResult`) beside the
@@ -1070,11 +1099,9 @@ export function claudeToolResult(
   const tail = primaryTail ?? claudeOutputTail(secondary);
   if (tail) {
     result.text = tail.text;
-    if (tail.truncated) {
-      result.textTruncated = true;
-      const original = primaryTail ? primary : secondary;
-      if (original) result.projectedPreview = stageClaudeProjection(original);
-    }
+    if (tail.truncated) result.textTruncated = true;
+    const original = primaryTail ? primary : secondary;
+    if (original) result.projectedPreviews = stageClaudeProjections(original);
   }
   if (isRecord(structured)) {
     const streams = [text(structured.stdout), text(structured.stderr)].filter(visible);
@@ -1282,23 +1309,34 @@ export function claudeToolDetail(
       if (!mcp) return undefined;
       const server = nameOf(mcp.server, "");
       const tool = nameOf(mcp.tool, "");
-      return finalizeDetail({
-        kind: "other",
-        title: [server, tool].filter(Boolean).join(" · "),
-        mcp: { server, tool },
-        content: [
-          ...textContent("input", jsonPreview(input)),
-          ...textContent(
-            "output",
-            (result?.projectedPreview?.projection === toolResultProjection(mcp.server, mcp.tool)
-              ? result?.projectedPreview?.value
-              : undefined) ??
-              (result?.text
-                ? { text: result.text, truncated: result.textTruncated === true }
-                : undefined),
-          ),
-        ],
-      });
+      const projection = toolResultProjection(mcp.server, mcp.tool);
+      return finalizeDetail(
+        {
+          kind: "other",
+          title: [server, tool].filter(Boolean).join(" · "),
+          mcp: { server, tool },
+          content: [
+            ...textContent("input", jsonPreview(input)),
+            ...textContent(
+              "output",
+              (projection ? result?.projectedPreviews?.[projection] : undefined) ??
+                (result?.text && (!projection || !result.textTruncated)
+                  ? { text: result.text, truncated: result.textTruncated === true }
+                  : projection && result?.text
+                    ? {
+                        text: projectPublicToolOutput(
+                          "",
+                          { kind: "worker", operation: tool },
+                          { completeness: "fragment" },
+                        ).text,
+                        truncated: true,
+                      }
+                    : undefined),
+            ),
+          ],
+        },
+        result?.text ? { text: result.text, truncated: result.textTruncated === true } : undefined,
+      );
     }
   }
 }

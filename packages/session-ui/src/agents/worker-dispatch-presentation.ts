@@ -1,11 +1,8 @@
 import {
   REMOTE_CONTROL_OUTCOMES,
   continuationArchiveTool,
-  projectArchiveWorkerReceipts,
-  projectClippedArchiveWorkerReceipts,
-  projectClippedWorkerStatus,
-  projectWorkerStatusResult,
-  readWorkerDispatchRefusal,
+  projectPublicToolOutput,
+  type PublicToolSource,
   workerControlAgyName,
   workerControlMcpName,
   workerDispatchReceiptText,
@@ -27,7 +24,7 @@ function nativeWorkerTool(event: ConversationEvent) {
   if (event.tool) return;
   if (event.id.startsWith("dsh-tool:") && /^worker_[a-z_]+$/.test(event.tool_name ?? ""))
     return { name: event.tool_name!, replay: false };
-  if (/^antigravity-update-\d+-result$/.test(event.id)) {
+  if (/^antigravity-update-\d+(?:-result)?$/.test(event.id)) {
     const name = workerControlAgyName(event.tool_name);
     if (name) return { name, replay: true };
   }
@@ -67,45 +64,38 @@ export function projectWorkerDispatchTool(event: ConversationEvent, locale: stri
   const mcp = workerControlMcpName(event.tool_name, event.tool?.mcp);
   const operation = mcp ?? native?.name ?? (recorded ? "worker_send" : undefined);
   const archive = continuationArchiveTool(event.tool_name, event.tool?.mcp);
-  if (!operation && !archive) return event;
+  const source: PublicToolSource = archive
+    ? { kind: "archive" }
+    : operation
+      ? { kind: "worker", operation, replay: native?.replay }
+      : { kind: "ordinary" };
   const failedTool = failed.test(event.tool_status?.trim() ?? "");
-  // Live calls can contain input in the same field as a result. Only terminal rows may
-  // contribute receipt evidence, even if an input happens to look like a receipt.
+  // Inputs and mid-flight ACP results cannot establish terminal receipt evidence.
   const terminal = failedTool || event.tool_status === "completed";
-  const result = terminal ? eventOutput(event) : undefined;
-  const output = result?.truncated ? undefined : result?.text;
-  const archiveOutput = archive ? result?.text : undefined;
-  const archiveText = archiveOutput
-    ? (projectArchiveWorkerReceipts(archiveOutput, locale) ??
-      (result?.truncated ? projectClippedArchiveWorkerReceipts(archiveOutput, locale) : undefined))
-    : undefined;
+  const result = eventOutput(event);
   const describeReason = (reason: string) => projectAgentReasonPhrase(locale, reason);
-  const statusText =
-    operation && result?.text
-      ? (projectWorkerStatusResult(
-          result.text,
-          operation,
-          locale,
-          describeReason,
-          native?.replay,
-        ) ??
-        (result.truncated
-          ? projectClippedWorkerStatus(result.text, operation, locale, describeReason)
-          : undefined))
+  const recordedReceipt =
+    recorded?.status === REMOTE_CONTROL_OUTCOMES.notDispatched ||
+    recorded?.status === REMOTE_CONTROL_OUTCOMES.unknown
+      ? { ...recorded, status: recorded.status }
       : undefined;
-  const evidence =
-    recorded ?? (operation ? readWorkerDispatchRefusal(output, native?.replay) : undefined);
-  const status = evidence?.status;
-  const receipt =
-    status === REMOTE_CONTROL_OUTCOMES.notDispatched || status === REMOTE_CONTROL_OUTCOMES.unknown
-      ? { ...evidence, status }
-      : undefined;
+  const unverified = event.ephemeral && !result;
+  const raw = result?.text ?? (unverified ? "" : (event.content ?? ""));
+  const projectionInput = recordedReceipt
+    ? workerDispatchReceiptText(recordedReceipt, locale, describeReason, operation)
+    : raw;
+  const shown = projectPublicToolOutput(projectionInput, source, {
+    locale,
+    describeReason,
+    completeness:
+      (result?.truncated || !terminal || unverified || (event.tool && !result)) && !recordedReceipt
+        ? "fragment"
+        : "complete",
+    requireResult: failedTool && !recordedReceipt,
+  });
+  const receipt = recordedReceipt ?? shown.receipt;
+  if (!shown.changed && !receipt && !shown.redacted && shown.kind !== "structured") return event;
   const blocked = failedTool || !!receipt;
-  if (
-    archive ? !archiveText : !statusText && !blocked && !(terminal && event.truncated && !recorded)
-  )
-    return event;
-
   const original =
     event.tool ??
     (event.content?.trim()
@@ -115,14 +105,15 @@ export function projectWorkerDispatchTool(event: ConversationEvent, locale: stri
         }
       : undefined);
   const { worker_dispatch, ...display } = event;
-  const truncated = !!((archiveText || statusText) && result?.truncated);
+  const truncated = shown.kind === "omitted" || !!result?.truncated;
   const text =
-    (archiveText ? `${workerReceiptProjectionNotice(locale)}\n${archiveText}` : undefined) ??
-    statusText ??
-    workerDispatchReceiptText(receipt, locale, describeReason, operation);
+    archive && shown.kind !== "omitted"
+      ? `${workerReceiptProjectionNotice(locale)}\n${shown.text}`
+      : shown.text;
+  const ordinary = source.kind === "ordinary";
   return {
     ...display,
-    tool_name: mcp || archive ? event.tool_name : operation,
+    tool_name: ordinary || mcp || archive ? event.tool_name : operation,
     tool_status: blocked ? "failed" : event.tool_status,
     content: text,
     truncated,
@@ -135,11 +126,20 @@ export function projectWorkerDispatchTool(event: ConversationEvent, locale: stri
       worker_dispatch?.direction === "sent"
         ? { ...worker_dispatch, reason: undefined }
         : worker_dispatch,
-    ...(original && {
-      [toolRawParameters]: {
-        label: rawLabels[normalizeProjectAgentLocale(locale)],
-        tool: original,
-      },
-    }),
+    ...(!ordinary &&
+      !unverified &&
+      original && {
+        [toolRawParameters]: {
+          label: rawLabels[normalizeProjectAgentLocale(locale)],
+          tool: {
+            ...original,
+            content: original.content?.map((entry) =>
+              entry.type === "text"
+                ? { ...entry, text: projectPublicToolOutput(entry.text, { kind: "ordinary" }).text }
+                : entry,
+            ),
+          },
+        },
+      }),
   };
 }

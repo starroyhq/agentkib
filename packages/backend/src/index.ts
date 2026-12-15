@@ -2688,8 +2688,8 @@ export class TypeScriptBackend {
         this.#withWebRead((owner) =>
           owner.codexSessionProvider().cancelDeferredCodexSend(binding, requestId),
         ),
-      refreshWorkerUsageLimit: (id) =>
-        this.#withWebRead((owner) => owner.refreshWorkerUsageLimit(id, session(id)?.agent)),
+      refreshWorkerUsageLimit: (id, scope) =>
+        this.#withWebRead((owner) => owner.refreshWorkerUsageLimit(id, session(id)?.agent, scope)),
       observe: async (sessionId) => {
         const bridge = dsh(sessionId);
         if (bridge) return bridge.live(sessionId, false);

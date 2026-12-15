@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -120,6 +120,41 @@ async function fixture(
 }
 
 describe("Codex quota reads after a terminal usage-limit error", () => {
+  it("requires both a fresh quota reply and a confirmed account for an empty cold lead", async () => {
+    const noAccount = await fixture(false);
+    await expect(noAccount.limits.refreshWorker("session", "cold-lead")).resolves.toBe(false);
+    const current = await fixture(true);
+    await expect(current.limits.refreshWorker("session", "cold-lead")).resolves.toBe(true);
+    expect(current.readAccount).toHaveBeenCalledTimes(1);
+    expect(current.readAccountLimit).toHaveBeenCalledTimes(1);
+    expect(current.controlSession).not.toHaveBeenCalled();
+  });
+
+  it("discards a positive cold lead read overtaken by a credential change", async () => {
+    const started = Promise.withResolvers<void>();
+    const quota = Promise.withResolvers<{ ordinaryUsageAllowed: boolean }>();
+    const current = await fixture(true, {
+      readAccountLimit: () => {
+        started.resolve();
+        return quota.promise;
+      },
+    });
+    const result = current.limits.refreshWorker("session", "cold-lead");
+    await started.promise;
+    await writeFile(path.join(current.dataDir, "auth.json"), "{}");
+    quota.resolve({ ordinaryUsageAllowed: true });
+    await expect(result).resolves.toBe(false);
+    expect(current.controlSession).not.toHaveBeenCalled();
+  });
+
+  it("keeps a cold lead paused through an incomplete or quota-blocked account response", async () => {
+    for (const quota of [{}, { ordinaryUsageAllowed: false }]) {
+      const current = await fixture(true, { readAccountLimit: async () => quota });
+      await expect(current.limits.refreshWorker("session", "cold-lead")).resolves.toBe(false);
+      expect(current.controlSession).not.toHaveBeenCalled();
+    }
+  });
+
   it("distinguishes a pending quota read from a recovered account for collaboration", async () => {
     const { limits, hit, live } = await fixture();
     const resolve = hit("first");

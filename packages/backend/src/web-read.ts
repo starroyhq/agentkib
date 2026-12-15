@@ -549,8 +549,8 @@ export class WebReadRequests {
     this.#devin.resumeDueUsageLimit(sessionId);
   }
 
-  refreshWorkerUsageLimit(sessionId: string, agent: unknown) {
-    return this.sessionProviders.get(agent)?.refreshWorkerUsageLimit?.(sessionId);
+  refreshWorkerUsageLimit(id: string, agent: unknown, scope?: "cold-lead") {
+    return this.sessionProviders.get(agent)?.refreshWorkerUsageLimit?.(id, scope);
   }
 
   managedWorkspace(sessionId: string): string | null {

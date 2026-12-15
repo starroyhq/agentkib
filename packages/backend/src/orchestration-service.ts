@@ -1,3 +1,4 @@
+import { verifyColdCodexQuota } from "./orchestration/codex-quota-recovery";
 import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
@@ -961,16 +962,11 @@ export class OrchestrationService {
       }
       return;
     }
-    // A disconnect or unavailable projection can omit the limit without clearing it.
-    if (
-      !hold ||
-      live.usageLimit !== null ||
-      live.ownershipReason != null ||
-      (live.sendEnabled !== true && live.stopEnabled !== true) ||
-      this.leadLimited(sessionId)
-    )
-      return;
-    this.#releaseUsageHold(sessionId, Date.now());
+    if (live.usageLimit !== null || live.ownershipReason != null) return;
+    if (live.sendEnabled !== true && live.stopEnabled !== true) return;
+    if (!hold && !(await verifyColdCodexQuota(this.lanes, this.registry, current))) return;
+    if (!this.#closed && !this.leadLimited(sessionId))
+      this.#releaseUsageHold(sessionId, Date.now());
   }
 
   /**

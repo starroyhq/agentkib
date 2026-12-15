@@ -122,6 +122,14 @@ export class CodexUsageLimits {
     }
   >();
   #checkRestoredAccount = false;
+  #emptyLeadChecks = new Map<
+    string,
+    {
+      version: string;
+      retryAt: number;
+      result: Promise<boolean>;
+    }
+  >();
 
   constructor(private readonly dependencies: CodexUsageLimitDependencies) {}
 
@@ -170,6 +178,7 @@ export class CodexUsageLimits {
 
   forget(sessionId: string): void {
     this.#hostQueueSenders.delete(sessionId);
+    this.#emptyLeadChecks.delete(sessionId);
     try {
       this.#restore();
       if (this.#limits.has(sessionId)) this.#arm(sessionId, null);
@@ -419,9 +428,42 @@ export class CodexUsageLimits {
     void this.#refresh(sessionId).catch(() => undefined);
   }
 
-  refreshWorker(sessionId: string): Promise<boolean> {
+  refreshWorker(sessionId: string, scope?: "cold-lead"): Promise<boolean> {
     this.#restore();
-    return this.#refresh(sessionId, sessionId);
+    return scope === "cold-lead"
+      ? this.#checkEmptyLead(sessionId)
+      : this.#refresh(sessionId, sessionId);
+  }
+
+  /** A persisted orchestration hold can outlive the provider's quota record. */
+  #checkEmptyLead(id: string): Promise<boolean> {
+    const version = this.#credentials();
+    const current = () =>
+      !this.dependencies.isShuttingDown() &&
+      !this.#targetGone(id) &&
+      !this.#limits.has(id) &&
+      this.#credentials() === version;
+    if (version === undefined || !current()) return Promise.resolve(false);
+    const previous = this.#emptyLeadChecks.get(id);
+    if (previous?.version === version && previous.retryAt > Date.now()) return previous.result;
+    const check = {
+      version,
+      retryAt: Infinity,
+      result: (async () => {
+        const [quota, key] = await Promise.all([
+          this.dependencies.readAccountLimit(id).catch(() => null),
+          this.#readAccountKey(id, version),
+        ]);
+        return !!key && isObject(quota) && quota.ordinaryUsageAllowed === true && current();
+      })().catch(() => false),
+    };
+    this.#emptyLeadChecks.set(id, check);
+    void check.result.then((matched) => {
+      if (this.#emptyLeadChecks.get(id) !== check) return;
+      if (matched) this.#emptyLeadChecks.delete(id);
+      else check.retryAt = Date.now() + 60_000;
+    });
+    return check.result;
   }
 
   #refresh(sessionId: string, workerId?: string, checkRestored = false): Promise<boolean> {

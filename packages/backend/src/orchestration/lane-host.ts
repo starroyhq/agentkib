@@ -77,7 +77,7 @@ export type LaneHost = {
   /** Only a Worker tool may wait for a cold model catalog. */
   sessionSettingsSummary?(id: string, source?: "worker"): Promise<unknown>;
   /** True if verified, false if unavailable, undefined if the provider has no refresh. */
-  refreshWorkerUsageLimit?(sessionId: string): Promise<boolean | undefined>;
+  refreshWorkerUsageLimit?(sessionId: string, scope?: "cold-lead"): Promise<boolean | undefined>;
   /** A lightweight live sample for unattended checks when the full read has extra work. */
   observe?(sessionId: string): Promise<Record<string, unknown>>;
   /** The provider must recheck delegation before committing a verified terminal handover. */

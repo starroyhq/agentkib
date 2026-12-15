@@ -3845,8 +3845,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     return this.#usageLimits.isLimited(sessionId);
   }
 
-  refreshWorkerUsageLimit(sessionId: string): Promise<boolean> {
-    return this.host.runOperation(() => this.#usageLimits.refreshWorker(sessionId));
+  refreshWorkerUsageLimit(id: string, scope?: "cold-lead"): Promise<boolean> {
+    return this.host.runOperation(() => this.#usageLimits.refreshWorker(id, scope));
   }
 
   /** A device lost access: AgentKib no longer continues in its name after a usage limit. */

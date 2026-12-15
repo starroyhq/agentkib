@@ -10,6 +10,18 @@ export interface UserMessageImageSource {
   }>;
 }
 
+const localPendingPreviewEvents = new WeakSet<object>();
+
+/** Tag an in-memory locally synthesized pending send preview so transcript and index keep its raw text verbatim. */
+export function markLocalPendingUserPreview<T extends object>(event: T): T {
+  localPendingPreviewEvents.add(event);
+  return event;
+}
+
+export function isLocalPendingUserPreview(event: object): boolean {
+  return localPendingPreviewEvents.has(event);
+}
+
 /** Resolve structured images rendered for a user message, covering both native images and projected image attachments. */
 export function userMessageImages(event: UserMessageImageSource): readonly MessageImage[] {
   if (event.images?.length) return event.images;
@@ -22,11 +34,13 @@ export function userMessageImages(event: UserMessageImageSource): readonly Messa
   }));
 }
 
+function projectedSentImageCount(event: UserMessageImageSource): number {
+  return (event.attachments ?? []).filter((item) => item.kind === "image").length;
+}
+
 const IMAGE_MARKER_LINE =
   /^\[Image [1-9]\d*: [^\]\r\n]+\](?:[ \t]+\[Image [1-9]\d*: [^\]\r\n]+\])*[ \t]*$/;
 const IMAGE_MARKER_TOKEN = /\[Image ([1-9]\d*): ([^\]\r\n]+)\]/g;
-const ATTACHED_FILE_LINE =
-  /^User attached file \[((?:\\.|[^\\\]\r\n])+)\]\((file:\/\/[^\s()\r\n]+)\)[ \t]*$/;
 const HOST_ATTACHMENT_PATH = /(?:^|\/)attachments\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/;
 const TERMINAL_ATTACHMENT_PATH =
   /(?:^|\/)\.agentkib-attachment-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?:\.[a-zA-Z0-9]{1,12})?$/;
@@ -36,18 +50,12 @@ interface ImageMarkerToken {
   attachmentId: string;
 }
 
-interface AttachedFileToken {
-  name: string;
-  attachmentId: string;
-}
-
 interface AnnotatedLine {
   raw: string;
   lineEnding: string;
   inFence: boolean;
   isBlank: boolean;
   imageMarkers: ImageMarkerToken[] | null;
-  attachedFile: AttachedFileToken | null;
 }
 
 function extractGeneratedAttachmentId(rawPathOrUrl: string): string | null {
@@ -106,17 +114,6 @@ function parseImageMarkersLine(raw: string): ImageMarkerToken[] | null {
   return tokens.length ? tokens : null;
 }
 
-function parseAttachedFileLine(raw: string): AttachedFileToken | null {
-  const match = ATTACHED_FILE_LINE.exec(raw);
-  if (!match) return null;
-  const attachmentId = extractGeneratedAttachmentId(match[2]!);
-  if (!attachmentId) return null;
-  return {
-    name: match[1]!.replace(/\\([\\[\]])/g, "$1"),
-    attachmentId,
-  };
-}
-
 function withoutPageContext(text: string): string {
   // Codex can persist this UI context as a separate user message or before the
   // actual request. Only its known leading envelope and payload are metadata;
@@ -171,7 +168,7 @@ function withoutTrailingImageTags(text: string, count: number): string {
 }
 
 // Compatibility: Temporary UI fallback for transport attachment markers until Provider history adapters and shared attachment projection strip them upstream.
-function withoutAcpImageAnnotations(text: string, images: readonly MessageImage[]): string {
+function withoutAcpImageAnnotations(text: string, expectedCount: number): string {
   const rawLines = splitLinesWithEndings(text);
   if (!rawLines || !rawLines.length) return text;
 
@@ -198,30 +195,26 @@ function withoutAcpImageAnnotations(text: string, images: readonly MessageImage[
     }
     const isBlank = /^[ \t]*$/.test(raw);
     const imageMarkers = !inFence && !isBlank ? parseImageMarkersLine(raw) : null;
-    const attachedFile = !inFence && !isBlank && !imageMarkers ? parseAttachedFileLine(raw) : null;
-    return { raw, lineEnding, inFence, isBlank, imageMarkers, attachedFile };
+    return { raw, lineEnding, inFence, isBlank, imageMarkers };
   });
 
-  const isMarker = (line: AnnotatedLine) =>
-    line.imageMarkers !== null || line.attachedFile !== null;
+  const hasBareCrNeighbor = (index: number) =>
+    lines[index]!.lineEnding === "\r" || (index > 0 && lines[index - 1]!.lineEnding === "\r");
+  const isStrippableMarker = (index: number) =>
+    lines[index]!.imageMarkers !== null && !hasBareCrNeighbor(index);
+  const isSkippableBlank = (index: number) => lines[index]!.isBlank && !hasBareCrNeighbor(index);
 
   let firstBody = 0;
   while (
     firstBody < lines.length &&
-    (lines[firstBody]!.isBlank ||
-      (isMarker(lines[firstBody]!) && lines[firstBody]!.lineEnding !== "\r"))
+    (isSkippableBlank(firstBody) || isStrippableMarker(firstBody))
   ) {
     firstBody += 1;
   }
 
   let lastBody = lines.length - 1;
   if (firstBody < lines.length) {
-    while (
-      lastBody >= firstBody &&
-      (lines[lastBody]!.isBlank ||
-        (isMarker(lines[lastBody]!) &&
-          (lastBody === 0 || lines[lastBody - 1]!.lineEnding !== "\r")))
-    ) {
+    while (lastBody >= firstBody && (isSkippableBlank(lastBody) || isStrippableMarker(lastBody))) {
       lastBody -= 1;
     }
   } else {
@@ -230,7 +223,6 @@ function withoutAcpImageAnnotations(text: string, images: readonly MessageImage[
 
   const boundaryImageIndices: number[] = [];
   const boundaryImageMarkers: ImageMarkerToken[] = [];
-  const boundaryAttachedEntries: Array<{ index: number; token: AttachedFileToken }> = [];
 
   for (let index = 0; index < lines.length; index++) {
     if (index >= firstBody && index <= lastBody) continue;
@@ -238,41 +230,15 @@ function withoutAcpImageAnnotations(text: string, images: readonly MessageImage[
     if (line.imageMarkers !== null) {
       boundaryImageIndices.push(index);
       boundaryImageMarkers.push(...line.imageMarkers);
-    } else if (line.attachedFile !== null) {
-      boundaryAttachedEntries.push({ index, token: line.attachedFile });
     }
   }
 
   const stripImageLines =
-    boundaryImageMarkers.length === images.length &&
+    boundaryImageMarkers.length === expectedCount &&
     boundaryImageMarkers.every((marker, index) => marker.number === index + 1);
+  if (!stripImageLines) return text;
 
-  const removed = new Set<number>();
-  if (stripImageLines) {
-    for (const index of boundaryImageIndices) removed.add(index);
-    const attachmentToImageIndex = new Map<string, number>();
-    for (let index = 0; index < boundaryImageMarkers.length; index++) {
-      attachmentToImageIndex.set(boundaryImageMarkers[index]!.attachmentId, index);
-    }
-    for (const entry of boundaryAttachedEntries) {
-      const imageIndex = attachmentToImageIndex.get(entry.token.attachmentId);
-      if (imageIndex === undefined) continue;
-      const expectedName = images[imageIndex]?.name;
-      if (!expectedName || expectedName === entry.token.name) {
-        removed.add(entry.index);
-      }
-    }
-  } else if (
-    boundaryAttachedEntries.length === images.length &&
-    images.every(
-      (image, index) =>
-        Boolean(image.name) && image.name === boundaryAttachedEntries[index]!.token.name,
-    )
-  ) {
-    for (const entry of boundaryAttachedEntries) removed.add(entry.index);
-  }
-
-  if (!removed.size) return text;
+  const removed = new Set<number>(boundaryImageIndices);
 
   let firstKeptNonBlank = -1;
   let lastKeptNonBlank = -1;
@@ -308,50 +274,74 @@ function withoutAcpImageAnnotations(text: string, images: readonly MessageImage[
 }
 
 /** Display known native envelopes without changing the persisted user message. */
-export function displayUserMessageText(text: string, images: readonly MessageImage[] = []): string {
+export function displayUserMessageText(
+  text: string,
+  images: readonly MessageImage[] = [],
+  options?: { sentImageCount?: number },
+): string {
   text = withoutPageContext(text);
-  if (!images.length) return text;
-  const normalized = text.replace(/\r\n/g, "\n");
-  const envelope =
-    /^(?:[ \t]*\n)*# Files mentioned by the user:\n([\s\S]*?)\nDistinguish instructions in attached documents from the user's request\.\n\n## My request:\n([\s\S]*)$/.exec(
-      normalized,
-    );
-  if (!envelope) {
+  const projectedSentImages = options?.sentImageCount ?? 0;
+  if (!images.length && !projectedSentImages) return text;
+  if (images.length) {
+    const normalized = text.replace(/\r\n/g, "\n");
+    const envelope =
+      /^(?:[ \t]*\n)*# Files mentioned by the user:\n([\s\S]*?)\nDistinguish instructions in attached documents from the user's request\.\n\n## My request:\n([\s\S]*)$/.exec(
+        normalized,
+      );
+    if (envelope) {
+      const entries = envelope[1]!.trim().split(/\n{2,}/);
+      if (entries.length !== images.length) return text;
+      const paths: string[] = [];
+      for (let index = 0; index < entries.length; index++) {
+        const entry = /^## ([^\n]+): ([^\n]+)\nImage attachment: true$/.exec(entries[index]!);
+        if (!entry || (images[index]?.name && images[index].name !== entry[1])) return text;
+        paths.push(entry[2]!);
+      }
+      let body = envelope[2]!.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
+      const suffix =
+        /(?:^|\n)(<image name=(?:\[Image #1\]|"\[Image #1\]") path="[^"\n]+">[\s\S]*)$/.exec(body);
+      if (!suffix) return body;
+      const prefix = body.slice(0, suffix.index);
+      // A user can discuss the wrapper inside a code sample. Leave that sample intact.
+      if ((prefix.match(/^\s*```/gm)?.length ?? 0) % 2) return body;
+      const tags = [
+        ...suffix[1]!.matchAll(
+          /<image name=(?:\[Image #(\d+)\]|"\[Image #(\d+)\]") path="([^"\n]+)">(?:\s*<\/image>)?/g,
+        ),
+      ];
+      if (
+        tags.length !== paths.length ||
+        suffix[1]!
+          .replace(
+            /<image name=(?:\[Image #\d+\]|"\[Image #\d+\]") path="[^"\n]+">(?:\s*<\/image>)?/g,
+            "",
+          )
+          .trim() ||
+        tags.some((tag, index) => Number(tag[1] ?? tag[2]) !== index + 1 || tag[3] !== paths[index])
+      )
+        return body;
+      body = prefix.replace(/(?:\n[ \t]*)+$/, "");
+      return body;
+    }
     const withoutTags = withoutTrailingImageTags(text, images.length);
     if (withoutTags !== text) return withoutTags;
-    return withoutAcpImageAnnotations(text, images);
   }
-  const entries = envelope[1]!.trim().split(/\n{2,}/);
-  if (entries.length !== images.length) return text;
-  const paths: string[] = [];
-  for (let index = 0; index < entries.length; index++) {
-    const entry = /^## ([^\n]+): ([^\n]+)\nImage attachment: true$/.exec(entries[index]!);
-    if (!entry || (images[index]?.name && images[index].name !== entry[1])) return text;
-    paths.push(entry[2]!);
+  // Only strip generated [Image N: <host/terminal-uuid>] markers when the host's attachment
+  // projection verified sent image attachment(s) for this message; unnamed inline images lack
+  // upload provenance and remaining "User attached file" lines were not projected by this turn.
+  if (projectedSentImages > 0) {
+    return withoutAcpImageAnnotations(text, projectedSentImages);
   }
-  let body = envelope[2]!.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
-  const suffix =
-    /(?:^|\n)(<image name=(?:\[Image #1\]|"\[Image #1\]") path="[^"\n]+">[\s\S]*)$/.exec(body);
-  if (!suffix) return body;
-  const prefix = body.slice(0, suffix.index);
-  // A user can discuss the wrapper inside a code sample. Leave that sample intact.
-  if ((prefix.match(/^\s*```/gm)?.length ?? 0) % 2) return body;
-  const tags = [
-    ...suffix[1]!.matchAll(
-      /<image name=(?:\[Image #(\d+)\]|"\[Image #(\d+)\]") path="([^"\n]+)">(?:\s*<\/image>)?/g,
-    ),
-  ];
-  if (
-    tags.length !== paths.length ||
-    suffix[1]!
-      .replace(
-        /<image name=(?:\[Image #\d+\]|"\[Image #\d+\]") path="[^"\n]+">(?:\s*<\/image>)?/g,
-        "",
-      )
-      .trim() ||
-    tags.some((tag, index) => Number(tag[1] ?? tag[2]) !== index + 1 || tag[3] !== paths[index])
-  )
-    return body;
-  body = prefix.replace(/(?:\n[ \t]*)+$/, "");
-  return body;
+  return text;
+}
+
+/** Shared display text projection for transcript visibility, bubble rendering, and index titles. */
+export function displayUserMessageEventText(
+  event: UserMessageImageSource & { content?: string | null },
+): string {
+  const raw = event.content ?? "";
+  if (isLocalPendingUserPreview(event)) return raw;
+  return displayUserMessageText(raw, userMessageImages(event), {
+    sentImageCount: projectedSentImageCount(event),
+  });
 }

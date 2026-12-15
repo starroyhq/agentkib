@@ -25,7 +25,7 @@ import {
   conversationImageCopy,
   type MessageImageLoader,
 } from "./conversation-images";
-import { displayUserMessageText, userMessageImages } from "./message-image-text";
+import { displayUserMessageEventText, markLocalPendingUserPreview } from "./message-image-text";
 import {
   ToolDetailRow,
   TurnFileChanges,
@@ -127,11 +127,7 @@ function projectMessages(events: ConversationEvent[], incomplete: boolean): Tran
       isHiddenWrapperTool(event) ||
       (event.kind === "user-message" &&
         !isWorkerReportEvent(event) &&
-        !(
-          event.ephemeral
-            ? (event.content ?? "")
-            : displayUserMessageText(event.content ?? "", userMessageImages(event))
-        ).trim() &&
+        !displayUserMessageEventText(event).trim() &&
         !event.attachment_count &&
         !event.images?.length &&
         !event.attachments?.length &&
@@ -279,9 +275,7 @@ function projectTranscript(
 function messageBody(event: ConversationEvent): string {
   if (event.questionnaire) return "";
   if (event.kind === "user-message") {
-    return event.ephemeral
-      ? (event.content ?? "")
-      : displayUserMessageText(event.content ?? "", userMessageImages(event));
+    return displayUserMessageEventText(event);
   }
   return event.content ?? "";
 }
@@ -991,17 +985,21 @@ export function SessionTranscript({
         continue;
       const id = preview.presentationId ?? preview.requestId ?? "session-pending:user";
       const attachments = pendingFileMetadata(preview);
-      projected.splice(index, 0, {
-        id,
-        kind: "user-message",
-        content: [preview.text, ...(!attachments?.length ? (preview.attachmentNames ?? []) : [])]
-          .filter(Boolean)
-          .join("\n"),
-        attachment_count: attachments?.length ?? 0,
-        attachments,
-        truncated: false,
-        ephemeral: true,
-      });
+      projected.splice(
+        index,
+        0,
+        markLocalPendingUserPreview({
+          id,
+          kind: "user-message",
+          content: [preview.text, ...(!attachments?.length ? (preview.attachmentNames ?? []) : [])]
+            .filter(Boolean)
+            .join("\n"),
+          attachment_count: attachments?.length ?? 0,
+          attachments,
+          truncated: false,
+          ephemeral: true,
+        }),
+      );
       insertedAfter.set(boundary, id);
     }
     if (streamText) {

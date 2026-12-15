@@ -204,12 +204,20 @@ it("strips Devin/ACP transport image markers from user bubbles while rendering t
     attachment_count: 1,
     truncated: false,
     images: [{ id: "devin-image-1-0", mimeType: "image/png" }],
+    attachments: [
+      {
+        name: "image.png",
+        kind: "image",
+        mimeType: "image/png",
+        size: 720_000,
+        available: true,
+        imageId: "sent-attachment-v1-mixed",
+      },
+    ],
     content: [
       "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000]",
       "",
       "请帮我看下这个报错",
-      "",
-      "User attached file [image.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000)",
     ].join("\n"),
   };
   const imageOnlyEvent: ConversationEvent = {
@@ -218,10 +226,18 @@ it("strips Devin/ACP transport image markers from user bubbles while rendering t
     attachment_count: 1,
     truncated: false,
     images: [{ id: "devin-image-2-0", mimeType: "image/png" }],
-    content: [
+    attachments: [
+      {
+        name: "image.png",
+        kind: "image",
+        mimeType: "image/png",
+        size: 720_000,
+        available: true,
+        imageId: "sent-attachment-v1-only",
+      },
+    ],
+    content:
       "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440001]",
-      "User attached file [image.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440001)",
-    ].join("\n"),
   };
 
   const view = render(
@@ -238,14 +254,12 @@ it("strips Devin/ACP transport image markers from user bubbles while rendering t
     "请帮我看下这个报错",
   );
   expect(mixedRow).not.toHaveTextContent("[Image 1:");
-  expect(mixedRow).not.toHaveTextContent("User attached file");
   expect(mixedRow).not.toHaveTextContent("/Users/dev");
 
   const imageOnlyRow = view.container.querySelector('[data-event-id="devin-image-only"]')!;
   expect(imageOnlyRow.querySelector(".not-prose")).toBeInTheDocument();
   expect(imageOnlyRow.querySelector('[data-user-message-bubble="true"]')).toBeNull();
   expect(imageOnlyRow).not.toHaveTextContent("[Image 1:");
-  expect(imageOnlyRow).not.toHaveTextContent("User attached file");
 });
 
 it("strips ACP [Image N: path] annotations when image thumbnails come from structured attachments", () => {
@@ -322,7 +336,16 @@ it("keeps local pending preview text verbatim and preserves user-authored exampl
       kind: "user-message",
       attachment_count: 1,
       truncated: false,
-      images: [{ id: "devin-image-3-0", mimeType: "image/png" }],
+      attachments: [
+        {
+          name: "image.png",
+          kind: "image",
+          mimeType: "image/png",
+          size: 720_000,
+          available: true,
+          imageId: "sent-attachment-v1-cr",
+        },
+      ],
       content:
         "[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/550e8400-e293-41d4-a716-446655440000]\n\nProgress-1%\rProgress-2%",
     },
@@ -385,4 +408,158 @@ it("keeps local pending preview text verbatim and preserves user-authored exampl
   expect(crRow).not.toHaveTextContent("[Image 1:");
   expect(indexedEntries[2]?.title).toContain("Progress-1%");
   expect(indexedEntries[2]?.title).toContain("Progress-2%");
+});
+
+it("F1-R2 / F2-R2 / F4: preserves pasted old attachment refs with inline images or projected links, keeps local real-UUID previews verbatim, and strips Codex page context from native ephemeral follower messages", () => {
+  const imageLoader = vi.fn().mockResolvedValue({ mimeType: "image/png", base64: "iVBORw0KGgo=" });
+  const indexedEntries: Array<{ title: string }> = [];
+  const captureFile = new File([new Uint8Array([137, 80, 78, 71])], "capture.png", {
+    type: "image/png",
+  });
+  const oldUuidA = "550e8400-e293-41d4-a716-4466554400aa";
+  const oldUuidC = "550e8400-e293-41d4-a716-4466554400cc";
+  const oldNumberLine = `[Image 1: /Users/dev/Library/Application Support/ai.agentkib/attachments/${oldUuidA}]`;
+  const oldFileLine = `User attached file [capture.png](file:///Users/dev/Library/Application%20Support/ai.agentkib/attachments/${oldUuidA})`;
+  const wrongNumberC = `[Image 2: /Users/dev/Library/Application Support/ai.agentkib/attachments/${oldUuidC}]`;
+  const sentCaptureAttachment = {
+    name: "capture.png",
+    kind: "image" as const,
+    mimeType: "image/png",
+    size: 614_401,
+    available: true,
+    imageId: "sent-attachment-v1-current-b",
+  };
+
+  const events: ConversationEvent[] = [
+    // F1-R2 same-session-number: pasted old [Image 1: .../A] + small inline image B (no attachments)
+    {
+      id: "f1-same-session-number",
+      kind: "user-message",
+      attachment_count: 1,
+      truncated: false,
+      images: [{ id: "devin-image-3-0", mimeType: "image/png" }],
+      content: `${oldNumberLine}\n解释首行`,
+    },
+    { id: "r1", kind: "agent-message", attachment_count: 0, truncated: false, content: "ok1" },
+    // F1-R2 old-number-only + old-pair with inline image B (no attachments)
+    {
+      id: "f1-old-pair",
+      kind: "user-message",
+      attachment_count: 1,
+      truncated: false,
+      images: [{ id: "devin-image-4-0", mimeType: "image/png" }],
+      content: `${oldNumberLine}\n${oldFileLine}`,
+    },
+    { id: "r2", kind: "agent-message", attachment_count: 0, truncated: false, content: "ok2" },
+    // F2-R2 old-link: pasted old session A file line + projected current big image B of same name
+    {
+      id: "f2-old-link",
+      kind: "user-message",
+      attachment_count: 1,
+      truncated: false,
+      attachments: [sentCaptureAttachment],
+      content: oldFileLine,
+    },
+    { id: "r3", kind: "agent-message", attachment_count: 0, truncated: false, content: "ok3" },
+    // F2-R2 collision-wrong-number: A file line + [Image 2: .../C] + question + 1 projected image B
+    {
+      id: "f2-wrong-number",
+      kind: "user-message",
+      attachment_count: 1,
+      truncated: false,
+      attachments: [sentCaptureAttachment],
+      content: `${oldFileLine}\n${wrongNumberC}\n请核对`,
+    },
+    { id: "r4", kind: "agent-message", attachment_count: 0, truncated: false, content: "ok4" },
+    // F4: native follower ephemeral user message with Codex page-context envelope + text
+    {
+      id: "f4-follower-text",
+      kind: "user-message",
+      attachment_count: 0,
+      truncated: false,
+      ephemeral: true,
+      content:
+        '<external_codex_apps_open_page>{"page_id":"page-42"}</external_codex_apps_open_page>\n用户正文',
+    },
+    { id: "r5", kind: "agent-message", attachment_count: 0, truncated: false, content: "ok5" },
+    // F4: native follower ephemeral envelope-only message must hide bubble AND not add an index entry
+    {
+      id: "f4-follower-envelope-only",
+      kind: "user-message",
+      attachment_count: 0,
+      truncated: false,
+      ephemeral: true,
+      content:
+        '<external_codex_apps_open_page>{"page_id":"page-42"}</external_codex_apps_open_page>',
+    },
+  ];
+
+  const view = render(
+    <SessionTranscript
+      {...props}
+      events={events}
+      pendingMessagePreviews={[
+        {
+          requestId: "pending-real-uuid",
+          presentationId: "pending-real-uuid",
+          afterEventId: "r5",
+          text: oldNumberLine,
+          attachmentFiles: [captureFile],
+        },
+      ]}
+      imageLoader={imageLoader}
+      onIndexEntries={(entries) => {
+        indexedEntries.length = 0;
+        indexedEntries.push(...entries);
+      }}
+    />,
+  );
+
+  // F1-R2: pasted old UUID paths alongside unnamed inline devin-image must stay intact in bubble & index
+  expect(
+    view.container.querySelector(
+      '[data-event-id="f1-same-session-number"] [data-user-message-bubble="true"]',
+    ),
+  ).toHaveTextContent(oldUuidA);
+  expect(indexedEntries[0]?.title).toContain(oldUuidA);
+
+  expect(
+    view.container.querySelector('[data-event-id="f1-old-pair"] [data-user-message-bubble="true"]'),
+  ).toHaveTextContent(oldUuidA);
+  expect(indexedEntries[1]?.title).toContain(oldUuidA);
+
+  // F2-R2: pasted old-session file link of same name must NOT be deleted when current B is projected
+  expect(
+    view.container.querySelector('[data-event-id="f2-old-link"] [data-user-message-bubble="true"]'),
+  ).toHaveTextContent("capture.png");
+  expect(indexedEntries[2]?.title).toContain("User attached file");
+
+  expect(
+    view.container.querySelector(
+      '[data-event-id="f2-wrong-number"] [data-user-message-bubble="true"]',
+    ),
+  ).toHaveTextContent("User attached file");
+  expect(
+    view.container.querySelector(
+      '[data-event-id="f2-wrong-number"] [data-user-message-bubble="true"]',
+    ),
+  ).toHaveTextContent(oldUuidC);
+
+  // F4: native follower ephemeral message strips page context; envelope-only adds neither bubble nor index entry
+  const followerTextRow = view.container.querySelector('[data-event-id="f4-follower-text"]')!;
+  expect(followerTextRow).toHaveTextContent("用户正文");
+  expect(followerTextRow).not.toHaveTextContent("external_codex_apps_open_page");
+  expect(followerTextRow).not.toHaveTextContent("page-42");
+  expect(indexedEntries[4]?.title).toBe("用户正文");
+  expect(view.container.querySelector('[data-event-id="f4-follower-envelope-only"]')).toBeNull();
+
+  // M5/M6: local pending preview with real lowercase UUID + capture.png keeps raw text in BOTH bubble & index
+  expect(
+    view.container.querySelector(
+      '[data-event-id="pending-real-uuid"] [data-user-message-bubble="true"]',
+    ),
+  ).toHaveTextContent(oldNumberLine);
+  expect(indexedEntries).toHaveLength(6);
+  expect(indexedEntries[5]?.title).toContain(oldUuidA);
+  expect(indexedEntries[5]?.title).not.toBe("capture.png");
 });

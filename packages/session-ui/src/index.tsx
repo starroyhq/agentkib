@@ -328,7 +328,7 @@ export {
   type MessageImageLoader,
   type MessageImagePreview,
 } from "./conversation-images";
-export { displayUserMessageText } from "./message-image-text";
+export { displayUserMessageEventText, displayUserMessageText } from "./message-image-text";
 
 export {
   claudeTerminalDisplay,

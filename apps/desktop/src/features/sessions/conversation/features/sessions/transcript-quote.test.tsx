@@ -1282,6 +1282,136 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
     expect(textarea.value).not.toContain("TypeScript");
   });
 
+  it("F7续: merges overlapping, adjacent, contained, duplicate, and cross-span contiguous ranges without splitting identifiers while preserving disjoint gaps", () => {
+    const view = render(
+      <DemoReader
+        initialDraft="KEEP"
+        events={[
+          {
+            id: "a-contiguous",
+            kind: "agent-message",
+            content: "```ts\nconst selectedItems = item.status;\n```",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 1280, 720);
+    const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+    const pre = bubble.querySelector<HTMLElement>("pre.session-code-block-content")!;
+    pre.style.overflowX = "auto";
+    pre.getBoundingClientRect = () => makeRect(180, 257, 766, 80);
+
+    const rect = makeRect(200, 320, 220, 20);
+    vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (this: Range) {
+      return [rect] as unknown as DOMRectList;
+    });
+
+    const identNode = findTextNode(pre, "selectedItems");
+    const identOffset = identNode.data.indexOf("selectedItems");
+    const identRectRange = (start: number, end: number) =>
+      createDomRange(identNode, identOffset + start, identNode, identOffset + end, () => rect);
+
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    const mocked = mockMultiRangeSelection([]);
+
+    const quoteRanges = (ranges: Range[], via: "button" | "shortcut" = "button") => {
+      fireEvent.change(textarea, { target: { value: "KEEP" } });
+      mocked.setRanges(ranges);
+      fireEvent.mouseUp(pre);
+      expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+      if (via === "button") {
+        fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+      } else {
+        fireEvent.keyDown(window, { key: "l", metaKey: true });
+      }
+      return textarea.value;
+    };
+
+    // 1. Firefox-normalized exact adjacent split: "select" [0,6) + "edItems" [6,13)
+    const adj1 = identRectRange(0, 6);
+    const adj2 = identRectRange(6, 13);
+    expect(quoteRanges([adj1, adj2], "button")).toBe(
+      "KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n",
+    );
+    // Live selection Range objects must never be mutated in place
+    expect(adj1.endOffset).toBe(identOffset + 6);
+    expect(quoteRanges([adj1, adj2], "shortcut")).toBe(
+      "KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n",
+    );
+
+    // 2. Partially overlapping ranges (forward and reverse drag order): "selected" [0,8) + "edItems" [6,13)
+    expect(quoteRanges([identRectRange(0, 8), identRectRange(6, 13)])).toBe(
+      "KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n",
+    );
+    expect(quoteRanges([identRectRange(6, 13), identRectRange(0, 8)])).toBe(
+      "KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n",
+    );
+
+    // 3. Duplicate identical ranges, fully contained range, and chained overlap + adjacency
+    expect(quoteRanges([identRectRange(0, 8), identRectRange(0, 8)])).toBe(
+      "KEEP\n\n> selected\n>\n> — Agent Alpha\n\n",
+    );
+    expect(quoteRanges([identRectRange(0, 13), identRectRange(2, 8)])).toBe(
+      "KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n",
+    );
+    expect(
+      quoteRanges([
+        identRectRange(0, 4),
+        identRectRange(3, 7),
+        identRectRange(7, 10),
+        identRectRange(9, 13),
+      ]),
+    ).toBe("KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n");
+
+    // 4. Adjacent across syntax-highlighted inline span boundary: "item" + "." + "status"
+    const itemNode = findTextNode(pre, "item");
+    const statusNode = findTextNode(pre, "status");
+    const dotNode = findTextNode(pre, ".");
+    const itemRange = createDomRange(
+      itemNode,
+      itemNode.data.indexOf("item"),
+      itemNode,
+      itemNode.data.indexOf("item") + 4,
+      () => rect,
+    );
+    const dotRange = createDomRange(
+      dotNode,
+      dotNode.data.indexOf("."),
+      dotNode,
+      dotNode.data.indexOf(".") + 1,
+      () => rect,
+    );
+    const statusRange = createDomRange(
+      statusNode,
+      statusNode.data.indexOf("status"),
+      statusNode,
+      statusNode.data.indexOf("status") + 6,
+      () => rect,
+    );
+    expect(quoteRanges([itemRange, dotRange, statusRange])).toBe(
+      "KEEP\n\n> item.status\n>\n> — Agent Alpha\n\n",
+    );
+
+    // 5. Disjoint ranges separated only by whitespace/unselected code must stay separated without leaking middle source
+    const constNode = findTextNode(pre, "const");
+    const constRange = createDomRange(
+      constNode,
+      constNode.data.indexOf("const"),
+      constNode,
+      constNode.data.indexOf("const") + 5,
+      () => rect,
+    );
+    expect(quoteRanges([constRange, identRectRange(0, 13)])).toBe(
+      "KEEP\n\n> const\n> selectedItems\n>\n> — Agent Alpha\n\n",
+    );
+    expect(quoteRanges([constRange, itemRange])).toBe(
+      "KEEP\n\n> const\n> item\n>\n> — Agent Alpha\n\n",
+    );
+  });
+
   it("S1: blocks underlying quote shortcut when a real ShortcutHelpDialog modal is open", () => {
     initializeI18n("zh-CN");
     function ModalHarness() {

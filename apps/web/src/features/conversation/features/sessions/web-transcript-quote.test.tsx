@@ -473,3 +473,135 @@ it("F7 multi-range: keeps Paired Web toolbar and quotes both segments when first
   expect(textarea.value).toBe("KEEP");
   expect(control).not.toHaveBeenCalled();
 });
+
+it("F7续: merges Firefox overlapping/adjacent code ranges into a single quoted line on Paired Web", () => {
+  const control = vi.fn();
+  const timestamp = "2026-12-15T07:15:00.000Z";
+  const expectedTime = new Date(timestamp).toLocaleTimeString("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+  function Harness() {
+    const [message, setMessage] = useState("KEEP");
+    vi.mocked(useSession).mockReturnValue({
+      selected: "session-web-overlap",
+      current: { id: "session-web-overlap", agent: "codex" },
+      client: {},
+      locale: "en-US",
+      t: dictionaries["en-US"],
+      access: {
+        status: "approved",
+        protocolVersion: 2,
+        experimentalEnabled: true,
+        device: { accessMode: "full", send: true, approve: true, files: false },
+      },
+      page: {
+        events: [
+          {
+            id: "a-overlap",
+            kind: "agent-message",
+            timestamp,
+            content: "```ts\nconst selectedItems = item.status;\n```",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ],
+        warnings: [],
+        next_cursor: null,
+      },
+      live: {
+        sessionId: "session-web-overlap",
+        status: "idle",
+        revision: 1,
+        sendEnabled: true,
+        approvals: [],
+      },
+      liveContentVersion: 1,
+      online: true,
+      controlReady: true,
+      busy: false,
+      canSend: true,
+      canStop: false,
+      message,
+      setMessage,
+      scroll: { current: null },
+      setModal: vi.fn(),
+      control,
+      earlier: vi.fn(),
+      historyReferences: [],
+      setHistoryReferences: vi.fn(),
+      refresh: vi.fn(),
+      sourceTitle: vi.fn(),
+      historySearchOpen: false,
+    } as unknown as Session);
+    return <SessionReader />;
+  }
+
+  const view = render(<Harness />);
+  const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+  viewport.getBoundingClientRect = () => makeRect(0, 0, 1280, 720);
+  const pre = view.container.querySelector<HTMLElement>("pre.session-code-block-content")!;
+  pre.style.overflowX = "auto";
+  pre.getBoundingClientRect = () => makeRect(180, 257, 766, 80);
+
+  const findText = (needle: string): Text => {
+    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      if (node.textContent?.includes(needle)) return node as Text;
+    }
+    throw new Error(`Missing text ${needle}`);
+  };
+  const identNode = findText("selectedItems");
+  const start = identNode.data.indexOf("selectedItems");
+  const rect = makeRect(200, 320, 120, 20);
+
+  const makeRange = (from: number, to: number) => {
+    const range = document.createRange();
+    range.setStart(identNode, start + from);
+    range.setEnd(identNode, start + to);
+    range.getBoundingClientRect = () => rect;
+    range.getClientRects = () => [rect] as unknown as DOMRectList;
+    return range;
+  };
+
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (this: Range) {
+    return [rect] as unknown as DOMRectList;
+  });
+
+  // Firefox-normalized adjacent ranges ("select" + "edItems") from overlapping drag
+  const activeRanges: Range[] = [makeRange(0, 6), makeRange(6, 13)];
+  vi.spyOn(document, "getSelection").mockReturnValue({
+    get rangeCount() {
+      return activeRanges.length;
+    },
+    get isCollapsed() {
+      return activeRanges.length === 0;
+    },
+    getRangeAt(index: number) {
+      return activeRanges[index]!;
+    },
+    removeAllRanges() {
+      activeRanges.length = 0;
+    },
+  } as unknown as Selection);
+
+  const textarea = view.container.querySelector<HTMLTextAreaElement>(
+    '[data-slot="session-composer"] > textarea[data-slot="textarea"]',
+  )!;
+
+  // Button click quotes a single unbroken identifier line
+  fireEvent.mouseUp(pre);
+  fireEvent.click(screen.getByRole("button", { name: /Quote/ }));
+  expect(textarea.value).toBe(`KEEP\n\n> selectedItems\n>\n> — Codex · ${expectedTime}\n\n`);
+  expect(control).not.toHaveBeenCalled();
+
+  // Reverse overlapping drag + Option+Shift+Q shortcut also yields one unbroken line
+  fireEvent.change(textarea, { target: { value: "KEEP" } });
+  activeRanges.splice(0, activeRanges.length, makeRange(6, 13), makeRange(0, 8));
+  fireEvent.mouseUp(pre);
+  fireEvent.keyDown(window, { key: "Œ", code: "KeyQ", altKey: true, shiftKey: true });
+  expect(textarea.value).toBe(`KEEP\n\n> selectedItems\n>\n> — Codex · ${expectedTime}\n\n`);
+  expect(control).not.toHaveBeenCalled();
+});

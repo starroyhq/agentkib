@@ -427,6 +427,41 @@ function clipRangeToBubble(range: Range, bubbleRange: Range): Range | null {
   return clipped.collapsed ? null : clipped;
 }
 
+function closestBlockElement(node: Node, boundary: HTMLElement): Element | null {
+  let current = closestElement(node);
+  while (current && current !== boundary) {
+    if (BLOCK_TAGS.has(current.tagName)) return current;
+    current = current.parentElement;
+  }
+  return null;
+}
+
+function hasVisibleGapBetween(first: Range, second: Range, boundary: HTMLElement): boolean {
+  if (second.compareBoundaryPoints(Range.END_TO_START, first) <= 0) {
+    return false;
+  }
+  const gap = document.createRange();
+  gap.setStart(first.endContainer, first.endOffset);
+  gap.setEnd(second.startContainer, second.startOffset);
+  if (gap.collapsed) return false;
+
+  if (
+    closestPreElement(first.endContainer, boundary) !==
+    closestPreElement(second.startContainer, boundary)
+  ) {
+    return true;
+  }
+  const chunks: TextChunk[] = [];
+  collectRangeNodeText(gap.commonAncestorContainer, gap, chunks, true, true);
+  if (chunks.some((chunk) => chunk.text.length > 0)) {
+    return true;
+  }
+  return (
+    closestBlockElement(first.endContainer, boundary) !==
+    closestBlockElement(second.startContainer, boundary)
+  );
+}
+
 function joinSelectedSegments(parts: readonly string[]): string {
   let combined = "";
   for (const part of parts) {
@@ -495,19 +530,20 @@ export function resolveTranscriptQuoteSelection(
   bubbleRange.selectNodeContents(firstBubble);
 
   const bubbleRanges: Range[] = [];
-  let previousRange: Range | null = null;
   for (const range of transcriptRanges) {
-    let clipped = clipRangeToBubble(range, bubbleRange);
+    const clipped = clipRangeToBubble(range, bubbleRange);
     if (!clipped) continue;
-    if (previousRange && clipped.compareBoundaryPoints(Range.END_TO_START, previousRange) < 0) {
-      if (clipped.compareBoundaryPoints(Range.END_TO_END, previousRange) <= 0) continue;
-      const trimmed = clipped === range ? clipped.cloneRange() : clipped;
-      trimmed.setStart(previousRange.endContainer, previousRange.endOffset);
-      if (trimmed.collapsed) continue;
-      clipped = trimmed;
+    if (hasIgnoredChromeAncestor(closestElement(clipped.commonAncestorContainer), firstBubble)) {
+      continue;
     }
-    bubbleRanges.push(clipped);
-    previousRange = clipped;
+    const previousRange = bubbleRanges[bubbleRanges.length - 1];
+    if (previousRange && !hasVisibleGapBetween(previousRange, clipped, firstBubble)) {
+      if (clipped.compareBoundaryPoints(Range.END_TO_END, previousRange) > 0) {
+        previousRange.setEnd(clipped.endContainer, clipped.endOffset);
+      }
+      continue;
+    }
+    bubbleRanges.push(clipped === range ? clipped.cloneRange() : clipped);
   }
   if (bubbleRanges.length === 0) return null;
 

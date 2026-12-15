@@ -88,7 +88,7 @@ function priorWork(database: DatabaseSync, host: WorkScope, binding: Binding) {
           command.releaseType IS NOT NULL AND (
             command.releaseType<>'object' OR typeof(command.originalLeadId)<>'text' OR
             typeof(command.originalLaneId)<>'text' OR typeof(command.originalLeadCreatedAt)<>'text' OR
-            command.originalTurnType IS NULL OR command.originalTurnType NOT IN ('text','null') OR
+            command.originalTurnId IS '' OR command.originalTurnType IS NULL OR command.originalTurnType NOT IN ('text','null') OR
             (task.leadId IS NOT NULL AND (
               command.originalLeadId IS NOT task.leadId OR command.originalLaneId IS NOT task.laneId
               OR command.originalLeadCreatedAt IS NOT task.leadCreatedAt)) OR
@@ -102,7 +102,7 @@ function priorWork(database: DatabaseSync, host: WorkScope, binding: Binding) {
           command.originalLeadCreatedAt,1,
           command.releaseType<>'object' OR typeof(command.originalLeadId)<>'text' OR
             typeof(command.originalLaneId)<>'text' OR typeof(command.originalLeadCreatedAt)<>'text' OR
-            command.originalTurnType IS NULL OR command.originalTurnType NOT IN ('text','null'),
+            command.originalTurnId IS '' OR command.originalTurnType IS NULL OR command.originalTurnType NOT IN ('text','null'),
           0
         FROM command
         WHERE command.releaseType IS NOT NULL AND command.sessionKey=$sessionId
@@ -166,6 +166,16 @@ function priorWork(database: DatabaseSync, host: WorkScope, binding: Binding) {
         task.leadId, task.laneId, task.leadCreatedAt,
         queued.originId AS queueOriginRequestId,
         task.conflictingAssignment OR task.missingAssignment OR
+          (cmd.operation='send' AND EXISTS (
+            SELECT 1 FROM json_each(cmd.result) field
+            WHERE field.key IN ('sessionId','requestId','runtimeBootId') AND (
+              field.type<>'text' OR field.value IS NOT CASE field.key
+                WHEN 'sessionId' THEN cmd.sessionKey
+                WHEN 'requestId' THEN cmd.requestId
+                WHEN 'runtimeBootId' THEN cmd.oldBoot
+              END
+            )
+          )) OR
           (task.turnId IS NOT NULL AND json_extract(cmd.result,'$.turnId') IS NOT NULL
             AND task.turnId<>json_extract(cmd.result,'$.turnId')) OR
           EXISTS (SELECT 1 FROM potential_queue_execution
@@ -308,7 +318,8 @@ export function antigravityWriteConflictInLedger(
     !db
       .prepare(`SELECT 1 FROM managed_commands
         WHERE request_id=$request AND session_id=$key AND fingerprint=$fingerprint
-          AND device_id=$device AND phase='dispatched' AND json_extract(evidence,'$.operation')=$operation
+          AND device_id=$device AND phase='dispatched' AND claim_version=1 AND result IS NULL
+          AND json_extract(evidence,'$.operation')=$operation
           AND json_extract(evidence,'$.runtimeBootId')=$boot
           AND json_extract(evidence,'$.workspaceId')=$workspace
           AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed'
@@ -318,7 +329,8 @@ export function antigravityWriteConflictInLedger(
           AND json_extract(evidence,'$.agySlot.bindingHostId')=$host
           AND json_extract(evidence,'$.agySlot.bindingCreatedAt')=$created
           AND json_extract(evidence,'$.agySlot.hostInstanceId')=$instance
-          AND json_extract(evidence,'$.agySlot.leaseEpoch')=$epoch`)
+          AND json_type(evidence,'$.agySlot.leaseEpoch')='integer'
+          AND json_extract(evidence,'$.agySlot.leaseEpoch')=$epoch AND $epoch > 0`)
       .get({
         request: own.requestId,
         key: own.operation === "create" ? "antigravity-create:" + own.requestId : binding.sessionId,

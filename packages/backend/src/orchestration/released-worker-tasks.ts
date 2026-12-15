@@ -97,6 +97,44 @@ export function forgetReleasedWorkerSession(db: DatabaseSync, sessionId: string)
     db.prepare("DELETE FROM orchestration_released_worker_tasks WHERE session_id=?").run(sessionId);
 }
 
+function releasedTurnEvidence(db: DatabaseSync, sessionId: string, requestId: string) {
+  if (!hasReleasedTasks(db)) return;
+  const cached = db
+    .prepare(
+      "SELECT turn_id FROM orchestration_released_worker_tasks WHERE session_id=? AND request_id=?",
+    )
+    .get(sessionId, requestId);
+  const durable = db
+    .prepare(`SELECT
+      json_extract(evidence,'$.releasedWorkerAssignment.turnId') AS turn_id,
+      json_type(evidence,'$.releasedWorkerAssignment.turnId') AS turn_type
+    FROM managed_commands WHERE session_id=? AND request_id=? AND phase IN ('dispatched','resolved')
+      AND CASE WHEN json_valid(evidence) THEN
+        json_extract(evidence,'$.executionMode')='antigravity-acp-managed'
+        AND json_extract(evidence,'$.operation') IN ('send','queue-add')
+        AND json_type(evidence,'$.releasedWorkerAssignment')='object'
+      END`)
+    .get(sessionId, requestId);
+  if (cached || durable) return { cached, durable };
+}
+
+function nextReleasedTurn(
+  evidence: NonNullable<ReturnType<typeof releasedTurnEvidence>>,
+  turnId: string,
+) {
+  const { cached, durable } = evidence;
+  if (!durable) return cached?.turn_id === null ? turnId : undefined;
+  // Keep an empty string as a durable conflict, distinct from an unobserved (null) turn.
+  const previous = durable.turn_id;
+  if (previous === "" || (durable.turn_type !== "text" && durable.turn_type !== "null")) return;
+  if (
+    (previous !== null && previous !== turnId) ||
+    (cached && cached.turn_id !== null && cached.turn_id !== turnId)
+  )
+    return "";
+  if (previous === null || cached?.turn_id === null) return turnId;
+}
+
 /** A start can reach the host after release. Match the original request on the same session. */
 export function bindReleasedWorkerTurn(
   dataDir: string,
@@ -104,28 +142,30 @@ export function bindReleasedWorkerTurn(
   requestId: string,
   turnId: string,
 ) {
-  const previous = withManagedLedgerReader(dataDir, (db) =>
-    hasReleasedTasks(db)
-      ? db
-          .prepare(
-            "SELECT turn_id FROM orchestration_released_worker_tasks WHERE session_id=? AND request_id=?",
-          )
-          .get(sessionId, requestId)
-      : undefined,
-  );
+  const read = (db: DatabaseSync) => releasedTurnEvidence(db, sessionId, requestId);
+  const previous = withManagedLedgerReader(dataDir, read);
   if (!previous) return false;
-  if (previous.turn_id === null) {
-    const db = openManagedLedger(dataDir, true)!;
-    try {
-      beginManagedLedgerWrite(db);
-      db.prepare(`UPDATE orchestration_released_worker_tasks SET turn_id=?
-        WHERE session_id=? AND request_id=? AND turn_id IS NULL`).run(turnId, sessionId, requestId);
-      db.exec("COMMIT");
-    } finally {
-      db.close();
+  if (nextReleasedTurn(previous, turnId) === undefined) return true;
+
+  const db = openManagedLedger(dataDir, true)!;
+  try {
+    beginManagedLedgerWrite(db);
+    const current = read(db);
+    const next = current && nextReleasedTurn(current, turnId);
+    if (next !== undefined && current?.durable) {
+      db.prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.releasedWorkerAssignment.turnId',?)
+        WHERE session_id=? AND request_id=?`).run(next, sessionId, requestId);
     }
+    if (next && current?.cached?.turn_id === null) {
+      db.prepare(`UPDATE orchestration_released_worker_tasks SET turn_id=?
+        WHERE session_id=? AND request_id=?`).run(next, sessionId, requestId);
+    }
+    db.exec("COMMIT");
+    // The first read recognized a released request even if a concurrent trim removed it.
+    return true;
+  } finally {
+    db.close();
   }
-  return true;
 }
 
 /** A confirmed cut can finish while the originating lead is being released. */

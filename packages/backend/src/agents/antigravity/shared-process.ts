@@ -2,7 +2,7 @@ import type { AntigravityCreationReservation } from "./creation-capacity";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { acpObject, stringifyAcpJson } from "../../acp-json";
-import { withManagedLedgerReader } from "../../managed-ledger";
+import { withManagedLedgerReader, type ManagedDispatchCheck } from "../../managed-ledger";
 import { canonicalize } from "../../paths";
 import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import {
@@ -274,9 +274,10 @@ export class AntigravitySharedProcess {
     slotId: string | undefined,
     requestId: string,
     verify: () => void,
+    authorizeStart?: ManagedDispatchCheck,
   ): Promise<AntigravityReservedSend> {
     verify();
-    const connection = await this.#connection(slotId);
+    const connection = await this.#connection(slotId, authorizeStart);
     return this.#operation(connection, async () => {
       if (slotId !== connection.lease.slotId) throw unavailable();
       verify();
@@ -888,7 +889,7 @@ export class AntigravitySharedProcess {
     connection.client.shutdown();
   }
 
-  async #connection(expectedSlot?: string) {
+  async #connection(expectedSlot?: string, authorizeStart?: ManagedDispatchCheck) {
     if (this.#stopping.signal.aborted || this.#uncertain) throw unavailable();
     if (this.#starting) return this.#starting;
     if (this.#current) {
@@ -896,7 +897,7 @@ export class AntigravitySharedProcess {
       if (!this.#current.client.transportOpen) throw unavailable();
       return this.#current;
     }
-    this.#starting = this.#start(expectedSlot);
+    this.#starting = this.#start(expectedSlot, authorizeStart);
     try {
       return await this.#starting;
     } finally {
@@ -904,7 +905,20 @@ export class AntigravitySharedProcess {
     }
   }
 
-  async #start(expectedSlot?: string): Promise<Connection> {
+  async #start(
+    expectedSlot: string | undefined,
+    authorizeStart?: ManagedDispatchCheck,
+  ): Promise<Connection> {
+    const authorize = (database?: Parameters<ManagedDispatchCheck>[0]) => {
+      try {
+        authorizeStart?.(database);
+      } catch (error) {
+        if (error instanceof AcpUndispatchedError) throw error;
+        throw new AcpUndispatchedError(
+          error instanceof Error ? error.message : "session-unavailable",
+        );
+      }
+    };
     const { dataDir, authBase, bindingHostId, executable } = this.options;
     let unlock: (() => void) | undefined;
     let lease: SharedSlotLeaseHandle | undefined;
@@ -988,6 +1002,7 @@ export class AntigravitySharedProcess {
       const spacing = lastActivity + START_SPACING_MS - this.host.now();
       if (spacing > 0) await this.host.wait(spacing, this.#stopping.signal);
       this.#stopping.signal.throwIfAborted();
+      authorize();
       if (ownership.ownershipExisted && !previous?.process)
         this.host.scanOwnership(authBase, executable);
       const slotId = reusable ?? randomUUID();
@@ -1014,6 +1029,7 @@ export class AntigravitySharedProcess {
           return new AntigravityRecoveryLedger(dataDir).submitWrite((db) => {
             if (!lease || !sharedSlotLeaseMatches(db, lease, "intent")) throw unavailable();
             assertAntigravitySlotStartup(db, this.options, slotId);
+            authorize(db);
           }, spawn);
         },
       );

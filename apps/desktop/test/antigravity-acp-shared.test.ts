@@ -4,6 +4,7 @@ import { PassThrough, Writable } from "node:stream";
 import { onTestFinished, expect, it, vi } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import {
+  AcpUndispatchedError,
   AntigravityAcp,
   type AcpId,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
@@ -1002,4 +1003,31 @@ it("signals idle recycle when preserving tool histories exhausts the connection"
   f.reply(turn, endTurn);
   expect(await f.client.nextEvent()).toMatchObject({ id: turn });
   expect(f.client.sharedWorkPending).toBe(false);
+});
+
+it("keeps the written stop and never retries an approval answer without fresh authority", async () => {
+  const f = peer();
+  await f.start("A", "B");
+  const a = await f.client.prompt("A", "A");
+  const b = await f.client.prompt("B", "B");
+  f.update("A", "tool_call", { toolCallId: "original", status: "pending" });
+  f.permission(51n, "A", "original");
+  expect(await f.client.nextEvent()).toMatchObject({ type: "session-update", sessionId: "A" });
+  expect(await f.client.nextEvent()).toMatchObject({ type: "permission", id: 51n });
+  const before = f.frames.length;
+  const authorize = vi.fn((write: () => void) => {
+    if (authorize.mock.calls.length > 1) throw new AcpUndispatchedError("access_changed");
+    write();
+  });
+  await expect(f.client.cancel("A", undefined, { submit: authorize })).resolves.toBeUndefined();
+  f.permission(52n, "A", "original");
+  f.reply(a, { stopReason: "cancelled" });
+  f.reply(b, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: a, sessionId: "A" });
+  expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: b, sessionId: "B" });
+  expect(authorize).toHaveBeenCalledTimes(3);
+  expect(f.frames.slice(before)).toEqual([
+    { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "A" } },
+  ]);
+  expect(f.client.transportOpen).toBe(true);
 });

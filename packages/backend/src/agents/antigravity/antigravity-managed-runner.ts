@@ -867,7 +867,7 @@ export class AntigravityManagedRunner {
               submit: (frame) =>
                 guard.submit(() => {
                   frame();
-                  this.#cancellingAt = Date.now();
+                  if (this.#turnId === turnId) this.#cancellingAt ??= Date.now();
                 }),
             },
           )

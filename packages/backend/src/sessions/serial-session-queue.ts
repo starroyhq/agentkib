@@ -4,6 +4,7 @@ import {
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   sessionTurnInProgress,
+  sessionProviderDeclaration,
   REMOTE_ERROR_CODES,
   queueEditIsCrossDevice,
   type RemoteErrorCode,
@@ -21,8 +22,10 @@ import {
 } from "../agents/claude/claude-schedule-recovery";
 import { withManagedLedgerReader, type ManagedDispatchCheck } from "../managed-ledger";
 import {
+  queuedWorkerAssignment,
   queuedWorkerTaskRequestId,
   registeredQueuedWorkerTask,
+  type QueuedWorkerAssignment,
 } from "../orchestration-turn-sources";
 import type { LeadReportDispatch } from "../message-lead-reports";
 import {
@@ -69,7 +72,11 @@ type Permit = {
   item: ClaudeHostWork;
   revision: number;
   expiresAt: number;
-  workerTaskRequestId?: string;
+  workerTask?: {
+    requestId: string;
+    // Missing proof on a provider that needs assignment identity cannot authorize a write.
+    assignment?: QueuedWorkerAssignment | null;
+  };
   sending?: boolean;
 };
 
@@ -317,13 +324,21 @@ export class SerialSessionQueue {
     return state && state.bootId !== this.bootId ? this.#store.read(scope.key) : state;
   }
 
-  #workerTaskRequestId(scope: QueueScope, item: ClaudeHostWork): string | undefined {
+  #workerTask(scope: QueueScope, item: ClaudeHostWork): Permit["workerTask"] {
     const origin = item.originRequestId;
     if (!origin) return;
     return (
-      withManagedLedgerReader(this.#store.dataDir, (database) =>
-        queuedWorkerTaskRequestId(database, scope.sessionId, item.id, origin),
-      ) ?? undefined
+      withManagedLedgerReader(this.#store.dataDir, (database) => {
+        const requestId = queuedWorkerTaskRequestId(database, scope.sessionId, item.id, origin);
+        if (requestId)
+          return {
+            requestId,
+            assignment:
+              sessionProviderDeclaration(scope.agent)?.connection?.kind === "acp"
+                ? (queuedWorkerAssignment(database, requestId, scope) ?? null)
+                : undefined,
+          };
+      }) ?? undefined
     );
   }
 
@@ -1110,7 +1125,7 @@ export class SerialSessionQueue {
         item,
         revision: request.expectedRevision,
         expiresAt,
-        workerTaskRequestId: this.#workerTaskRequestId(scope, item),
+        workerTask: this.#workerTask(scope, item),
       });
       return {
         accepted: true,
@@ -1133,9 +1148,23 @@ export class SerialSessionQueue {
     let reportToReturn: QueuedLeadReport | undefined;
     let holdPermitThroughWrite = false;
     const checkWorkerTask = (database: DatabaseSync) => {
+      const task = permit.workerTask;
+      if (!task) return;
+      const original = task.assignment;
+      const current = original && queuedWorkerAssignment(database, task.requestId, scope);
+      const sameAssignment =
+        current &&
+        original &&
+        current.leadId === original.leadId &&
+        current.laneId === original.laneId &&
+        current.createdAt === original.createdAt;
+      // A newer device may acquire a fresh permit for a task of this same Lead generation.
+      if (sameAssignment && current.deviceId !== original.deviceId)
+        throw new Error("schedule-permit-unavailable");
       if (
-        permit.workerTaskRequestId &&
-        !registeredQueuedWorkerTask(database, scope.sessionId, permit.workerTaskRequestId)
+        !(original === undefined
+          ? registeredQueuedWorkerTask(database, scope.sessionId, task.requestId)
+          : sameAssignment)
       ) {
         workerTaskRefused = true;
         throw new Error(REMOTE_ERROR_CODES.accessChanged);

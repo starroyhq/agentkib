@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   parseRemoteErrorCode,
+  sessionProviderDeclaration,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   type RemoteErrorCode,
@@ -12,8 +13,10 @@ import {
   observeManagedCommandResolutions,
   openManagedLedger,
   withManagedLedgerReader,
+  type ManagedDispatchCheck,
 } from "../managed-ledger";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
+import { hasUnstartedWorkerSend } from "../orchestration-turn-sources";
 import type { WorkerRoleDelivery } from "./worker-role-delivery";
 
 export type DispatchOperation = "send" | "steer" | "queue-add";
@@ -209,6 +212,27 @@ export class WorkerDispatchLedger {
       changedListeners.set(dataDir, listeners);
     }
     this.reconcile();
+  }
+
+  sendAuthority(
+    lane: Lane,
+    task: { requestId: string; review: boolean; leadId: string },
+    revalidate: ManagedDispatchCheck,
+  ): ManagedDispatchCheck {
+    if (sessionProviderDeclaration(lane.agent)?.connection?.kind !== "acp") return revalidate;
+    const source = task.review ? "host-forwarded" : "worker-send";
+    const check = (database: DatabaseSync) => {
+      revalidate(database);
+      return hasUnstartedWorkerSend(database, task.leadId, lane.id, task.requestId, source);
+    };
+    return (database) => {
+      if (
+        !(database
+          ? check(database)
+          : withManagedLedgerReader(this.registry.dataDir, check, "no-wait"))
+      )
+        throw new Error(REMOTE_ERROR_CODES.accessChanged);
+    };
   }
 
   registerTask(

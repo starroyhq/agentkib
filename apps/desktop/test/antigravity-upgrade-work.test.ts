@@ -296,3 +296,133 @@ it("keeps a queued origin protected when its observed turn contradicts a not-dis
   f.prove();
   expect(f.blocked()).toBe(true);
 });
+
+it.each([false, true])(
+  "rejects explicit execution receipt identity conflicts but accepts omitted legacy fields (queued=%s)",
+  (queued) => {
+    const f = fixture(queued);
+    f.release();
+    f.prove();
+    const base = { accepted: true, controlOutcome: "accepted", turnId: f.original.turnId };
+    finishManagedCommand(f.dataDir, f.original.requestId, base);
+    expect(f.blocked()).toBe(false);
+    const matching = {
+      ...base,
+      requestId: f.original.requestId,
+      sessionId: f.original.sessionId,
+      runtimeBootId,
+    };
+    finishManagedCommand(f.dataDir, f.original.requestId, matching);
+    expect(f.blocked()).toBe(false);
+    for (const key of ["requestId", "sessionId", "runtimeBootId"] as const) {
+      for (const value of ["unrelated", null, true]) {
+        finishManagedCommand(f.dataDir, f.original.requestId, { ...matching, [key]: value });
+        expect(f.blocked(), `${key}=${String(value)}`).toBe(true);
+      }
+    }
+  },
+);
+
+it.each([
+  [false, false],
+  [true, false],
+  [false, true],
+  [true, true],
+])(
+  "keeps late release evidence after real cache retention (queued=%s, conflict before trim=%s)",
+  (queued, conflictBeforeTrim) => {
+    const f = fixture(queued, false);
+    f.release();
+    const id = f.original.sessionId;
+    const turnId = f.original.requestId;
+    f.prove();
+    expect(f.blocked()).toBe(false);
+    f.registry.taskStarted(id, requestId, turnId);
+    f.registry.taskStarted(id, requestId, turnId);
+    expect(f.blocked()).toBe(true);
+    if (conflictBeforeTrim) {
+      f.prove({ turnId });
+      expect(f.blocked()).toBe(false);
+      expect(f.registry.taskStarted(id, requestId, "conflicting-turn")).toBe(false);
+      expect(f.blocked()).toBe(true);
+    }
+    const laneId = "temporary-lane";
+    f.registry.registerWorkers(leadId, () => [{ ...f.lane, id: laneId }], null);
+    f.registry.updateReports(leadId, (_lead, _keys, db) => {
+      const task = db.prepare(
+        "INSERT INTO orchestration_worker_tasks(lead_id,lane_id,request_id,source) VALUES(?,?,?,'worker-send')",
+      );
+      const receipt = db.prepare(
+        "INSERT INTO managed_commands(request_id,session_id,phase,device_id,fingerprint,evidence,result) VALUES(?,?,'resolved',?,?,?,?)",
+      );
+      for (let index = 0; index < 200; index++) {
+        const nextRequest = `replacement-${index}`;
+        task.run(leadId, laneId, nextRequest);
+        receipt.run(
+          nextRequest,
+          id,
+          deviceId,
+          nextRequest,
+          JSON.stringify({
+            runtimeBootId,
+            workspaceId: f.original.workspaceId,
+            executionMode: "antigravity-acp-managed",
+            operation: "queue-add",
+          }),
+          JSON.stringify({
+            accepted: true,
+            controlOutcome: "accepted",
+            sessionId: id,
+            requestId: nextRequest,
+            runtimeBootId,
+            queuedSubmission: {
+              id: nextRequest,
+              requestId: `later-${index}`,
+              clientUserMessageId: nextRequest,
+            },
+          }),
+        );
+      }
+      // Select the actual oldest cache row without relying on a timestamp difference.
+      db.prepare(
+        "UPDATE orchestration_released_worker_tasks SET released_at=0 WHERE session_id=? AND request_id=?",
+      ).run(id, requestId);
+    });
+    f.release();
+    const db = openManagedLedger(f.dataDir, true)!;
+    try {
+      const cache = db
+        .prepare(
+          "SELECT count(*) AS size, sum(request_id=?) AS old FROM orchestration_released_worker_tasks WHERE session_id=?",
+        )
+        .get(requestId, id);
+      expect(cache).toEqual({ size: 200, old: 0 });
+    } finally {
+      db.close();
+    }
+    expect(f.blocked()).toBe(true);
+    f.prove({ turnId });
+    expect(f.blocked()).toBe(conflictBeforeTrim);
+    // A duplicate start after eviction still targets the original released request.
+    expect(f.registry.taskStarted(id, requestId, "conflicting-turn")).toBe(false);
+    expect(f.blocked()).toBe(true);
+    expect(f.registry.taskStarted(id, requestId, turnId)).toBe(false);
+    expect(f.blocked()).toBe(true);
+  },
+);
+
+it("honors the verified cached turn from a receipt written before durable late binding", () => {
+  const f = fixture(true, false);
+  f.release();
+  const { sessionId, requestId: turnId } = f.original;
+  const db = openManagedLedger(f.dataDir, true)!;
+  try {
+    db.prepare(
+      "UPDATE orchestration_released_worker_tasks SET turn_id=? WHERE session_id=? AND request_id=?",
+    ).run(turnId, sessionId, requestId);
+  } finally {
+    db.close();
+  }
+  f.prove({ turnId });
+  expect(f.blocked()).toBe(false);
+});

@@ -202,6 +202,7 @@ import {
   awakeMs,
   codexExternalTurn,
   dateField,
+  deferredCodexSend,
   elapsed,
   stringField,
   isObject,
@@ -319,20 +320,6 @@ const CODEX_OWNER_WAIT_REASON = "codex-waiting-for-owner";
 const LONG_COMMAND_FACTOR = 6;
 /** Pauses that end when the person sends the lead a message (`userSpoke`). */
 const RESUMED_BY_MESSAGE = new Set(["auto-turn-limit", "auto-turn-runaway", "usage-limit"]);
-
-function deferredCodexSend(
-  lane: Lane,
-  live: Record<string, unknown> | null,
-): { requestId: string; status: "waiting-for-owner" | "paused" } | null {
-  const wait = live?.ownerWait;
-  return isObject(wait) &&
-    wait.source === "worker" &&
-    wait.laneId === lane.id &&
-    typeof wait.requestId === "string" &&
-    (wait.status === "waiting-for-owner" || wait.status === "paused")
-    ? { requestId: wait.requestId, status: wait.status }
-    : null;
-}
 
 const text = (value: unknown) => ({ text: JSON.stringify(value) });
 /** What decides which tools a lead has: whether it may decide approvals, and which, or answers. */
@@ -2595,8 +2582,11 @@ export class OrchestrationService {
             : []),
         );
       if (intent) return this.lanes.control(request, intent);
-      if (operation === "send" && queuesFollowupsOnly)
-        return this.lanes.control(request, undefined, undefined, revalidate);
+      if (operation === "send" && queuesFollowupsOnly) {
+        const proof = { leadId: lead.sessionId, requestId, review: !!review };
+        const check = this.#dispatches.sendAuthority(lane, proof, revalidate);
+        return this.lanes.control(request, undefined, undefined, check);
+      }
       return this.lanes.control(request);
     });
     const { result } = reply;
@@ -2770,16 +2760,21 @@ export class OrchestrationService {
     const request = {
       operation: "settings",
       ...session,
-      sessionId: lane.sessionId,
       ...patch,
       requestId: randomUUID(),
       deviceId: lead.deviceId,
       expectedRevision: revision,
       experimentalEnabled: true,
-      ...(runtimeBootId ? { runtimeBootId } : {}),
-      ...(writeScope ? { expectedSettingsScope: writeScope } : {}),
+      ...(runtimeBootId && { runtimeBootId }),
+      ...(writeScope && { expectedSettingsScope: writeScope }),
     };
-    const { result } = await workerControl(this.registry.dataDir, request, () => route(request));
+    const { result } = await workerControl(this.registry.dataDir, request, () =>
+      latest.executionMode === "acp-managed"
+        ? this.lanes.control(request, undefined, undefined, (db) =>
+            this.#currentAssignment(lead, lane, true, false, db),
+          )
+        : route(request),
+    );
     this.#settingsReads.invalidate(lane.sessionId);
     return workerControlText(result);
   }
@@ -3136,8 +3131,12 @@ export class OrchestrationService {
       experimentalEnabled: true,
       turnId: live.turnId,
     };
+    const authorize =
+      delegated && live.executionMode === "acp-managed"
+        ? (db?: DatabaseSync) => this.#currentAssignment(lead, lane, true, false, db)
+        : undefined;
     const { raw, result } = await workerControl(this.registry.dataDir, request, () =>
-      this.lanes.control(request),
+      this.lanes.control(request, undefined, undefined, authorize),
     );
     recordWorkerControl(
       this.registry,

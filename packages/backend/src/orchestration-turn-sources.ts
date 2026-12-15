@@ -85,6 +85,23 @@ export function hasUnsettledWorkerContinuationClaim(
   return task !== undefined && task.refused !== 1;
 }
 
+/** The original send itself must still be registered and have no native start. */
+export function hasUnstartedWorkerSend(
+  database: DatabaseSync,
+  leadId: string,
+  laneId: string,
+  requestId: string,
+  source: "worker-send" | "host-forwarded",
+): boolean {
+  return (
+    hasWorkerTasksTable(database) &&
+    database
+      .prepare(`SELECT 1 FROM orchestration_worker_tasks
+        WHERE lead_id=? AND lane_id=? AND request_id=? AND source=? AND turn_id IS NULL`)
+      .get(leadId, laneId, requestId, source) !== undefined
+  );
+}
+
 export function bindWorkerTaskStart(
   database: DatabaseSync,
   leadId: string,
@@ -230,6 +247,49 @@ export function registeredQueuedWorkerTask(
       `)
       .get(requestId, sessionId) !== undefined
   );
+}
+
+export type QueuedWorkerAssignment = {
+  leadId: string;
+  laneId: string;
+  createdAt: string;
+  deviceId: string;
+};
+
+/** Assignment facts a queued send must keep from preparation until its native write. */
+export function queuedWorkerAssignment(
+  database: DatabaseSync,
+  requestId: string,
+  scope: { sessionId: string; workspaceId: string; agent: string },
+): QueuedWorkerAssignment | undefined {
+  if (!hasWorkerTasksTable(database)) return;
+  const rows = database
+    .prepare(`
+      SELECT task.lead_id AS leadId, task.lane_id AS laneId,
+        json_extract(lead.record, '$.createdAt') AS createdAt,
+        json_extract(lead.record, '$.deviceId') AS deviceId
+      FROM orchestration_worker_tasks task
+      JOIN orchestration_leads lead ON lead.session_id=task.lead_id
+      JOIN json_each(lead.record, '$.lanes') lane ON lane.type='object'
+      WHERE task.request_id=? AND task.source='worker-send' AND task.turn_id IS NULL
+        AND json_extract(lane.value, '$.id')=task.lane_id
+        AND json_extract(lane.value, '$.sessionId')=?
+        AND json_extract(lane.value, '$.workspaceId')=?
+        AND json_extract(lane.value, '$.agent')=?
+      LIMIT 2
+    `)
+    .all(requestId, scope.sessionId, scope.workspaceId, scope.agent);
+  if (rows.length !== 1) return;
+  const { leadId, laneId, createdAt, deviceId } = rows[0]!;
+  if (
+    typeof leadId === "string" &&
+    typeof laneId === "string" &&
+    typeof createdAt === "string" &&
+    createdAt &&
+    typeof deviceId === "string" &&
+    deviceId
+  )
+    return { leadId, laneId, createdAt, deviceId };
 }
 
 export function discardUnstartedWorkerTask(

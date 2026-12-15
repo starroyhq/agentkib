@@ -1,4 +1,5 @@
 import { parseRemoteErrorCode, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { withWorkerReviewSendTrace } from "../control-delivery-trace";
 import { reportRetryDelay } from "../report-delivery";
 import type { WorkerReviewLedger } from "./ledger";
 import {
@@ -89,7 +90,11 @@ export class WorkerReviewDeliveryPump {
   }
 
   async #drain() {
-    for (const review of this.store.active()) await this.#advance(review);
+    for (const review of this.store.active()) {
+      if (review.delivery.status === "pending")
+        await withWorkerReviewSendTrace(review.delivery.requestId, () => this.#advance(review));
+      else await this.#advance(review);
+    }
     for (const review of this.store.unreported()) {
       const report = review.terminalReport;
       if (!report || report.delivered) continue;

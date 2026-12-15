@@ -1,6 +1,11 @@
 import { z } from "zod";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
-import { controlDeliveryTrace } from "../control-delivery-trace";
+import {
+  controlDeliveryTrace,
+  controlRequestFingerprint,
+  projectControlDeliveryTrace,
+  workerReviewRequestFingerprint,
+} from "../control-delivery-trace";
 import { readControlReceipt } from "../control-receipt";
 import { recordLocalRuntimeTrace } from "../local-runtime-activity";
 import { withManagedLedgerReader } from "../managed-ledger";
@@ -13,6 +18,7 @@ import {
 } from "../orchestration-tool-results";
 import { hasWorkerTasksTable } from "../orchestration-turn-sources";
 import { isObject, workerReason } from "../orchestration-worker-state";
+import { hasForwardedWorkerDispatch } from "./worker-dispatch-ledger";
 
 type Context = Pick<OrchestrationService, "registry" | "lanes">;
 
@@ -110,7 +116,12 @@ export async function readWorkerSendReceipt(
       : recordedRefusal && !original.found
         ? "not-dispatched"
         : "unknown";
-  const trace = controlDeliveryTrace(requestId, {
+  const reviewFingerprint = workerReviewRequestFingerprint(requestId);
+  const trace = projectControlDeliveryTrace({
+    requestFingerprint:
+      reviewFingerprint && hasForwardedWorkerDispatch(registry.dataDir, lead, lane, requestId)
+        ? reviewFingerprint
+        : controlRequestFingerprint(requestId),
     stage: "worker-receipt",
     state: outcome,
     evidence:

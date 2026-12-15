@@ -936,12 +936,18 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const baseline = resident.idleCliVersion;
     if (!resident.runner.snapshot().sendEnabled) return baseline;
     try {
-      const version = this.#dispatchStore.version(resident.nativeId, false, resident.binding);
+      const version = this.#dispatchStore.version(
+        resident.nativeId,
+        false,
+        resident.binding,
+        "dispatch-check",
+      );
       if (
         version.cliDatabaseIdentity === baseline.cliDatabaseIdentity &&
         version.cli === baseline.cli
       )
         return version;
+      traceAntigravityStoreCheck(baseline, version, "dispatch-check");
     } catch {
       // Without the resident's file evidence, resolve the target through the native list again.
     }

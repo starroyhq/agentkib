@@ -9,6 +9,7 @@ import {
   antigravitySettingsInOrder,
 } from "./antigravity-config-options";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
+import { traceAntigravityFrame } from "./admission-trace";
 import { safeWebField, projectPermissionToolCall, visible } from "./runner-permission";
 import { AntigravityRunnerUpdates } from "./runner-updates";
 import type { AntigravitySharedProcess } from "./shared-process";
@@ -201,6 +202,7 @@ export class AntigravityManagedRunner {
       env,
       {
         timeout: ATTACH_TIMEOUT_MS,
+        traceRequest: traceAntigravityFrame,
         version: "0.15.1",
         beforeLoginRetirement: () => retire?.(),
         afterExit: options.lease?.release,

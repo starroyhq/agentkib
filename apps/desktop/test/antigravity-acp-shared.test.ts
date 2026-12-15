@@ -10,6 +10,7 @@ import { performance } from "node:perf_hooks";
 import { PassThrough, Writable } from "node:stream";
 import { onTestFinished, expect, it, vi } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
+import { traceAntigravityFrame } from "../../../packages/backend/src/agents/antigravity/admission-trace";
 import {
   AntigravityAcp,
   type AcpId,
@@ -32,6 +33,7 @@ function peer(
   const client = new AntigravityAcp(reader, output, {
     timeout: shared.timeout ?? 1000,
     sharedSessions: shared.useDefault ? undefined : { promptTimeout: shared.promptTimeout },
+    traceRequest: traceAntigravityFrame,
   });
   onTestFinished(() => client.shutdown());
   const send = (frame: Record<string, unknown>) =>

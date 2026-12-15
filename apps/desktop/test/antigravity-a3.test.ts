@@ -2128,7 +2128,7 @@ it.each([
   ["catalog classification", "session-unavailable"],
   ["CLI database identity", "session-open-elsewhere"],
   ["policy", "stale-or-disabled-control"],
-  ["App trajectory", "request_failed"],
+  ["App trajectory", "antigravity-acp-disabled"],
 ] as const)(
   "checks %s locally after resume and before accepting the runner",
   async (change, reason) => {
@@ -2680,7 +2680,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(list).toHaveBeenCalledOnce();
   });
 
-  it("falls back to a fresh list if the registered runner was replaced during the check", async () => {
+  it("keeps the initial-read phase when a replaced runner requires a fresh list", async () => {
     const f = await fixture();
     const { list } = f.useNativeResolution();
     const run = f.makeRuntime("resident-replaced");
@@ -2696,23 +2696,35 @@ describe("Antigravity A3 over isolated ACP", () => {
       },
     );
     cleanups.push(() => oldClient.shutdown());
+    const diagnostics = startLocalRuntimeDiagnostics(f.root);
     const checked = Promise.withResolvers<string | null>();
     f.outsideWriter.mockReturnValueOnce(checked.promise);
-    const read = provider.live(f.workerId);
+    const read = run.web.projectAgentWorkerSendLive(f.workerId);
     try {
-      f.updateCliVersion("replacement", "replacement-database");
-      const second = await settings();
-      expect(second.settingsScope).not.toBe(first.settingsScope);
-      expect(oldClient.transportOpen).toBe(true);
-      list.mockClear().mockResolvedValue({ sessions: [], incomplete: false });
+      try {
+        f.updateCliVersion("replacement", "replacement-database");
+        const second = await settings();
+        expect(second.settingsScope).not.toBe(first.settingsScope);
+        expect(oldClient.transportOpen).toBe(true);
+        list.mockClear().mockResolvedValue({ sessions: [], incomplete: false });
+      } finally {
+        checked.resolve(null);
+      }
+      await expect(read).resolves.toMatchObject({
+        status: "unsupported",
+        reason: "session-unavailable",
+      });
+      expect(list).toHaveBeenCalledOnce();
     } finally {
-      checked.resolve(null);
+      await diagnostics.close();
     }
-    await expect(read).resolves.toMatchObject({
-      status: "unsupported",
-      reason: "session-unavailable",
-    });
-    expect(list).toHaveBeenCalledOnce();
+    const { recentAntigravityAdmissions } = await readRuntimeDiagnostics(f.root);
+    expect(recentAntigravityAdmissions.slice(0, 4)).toMatchObject([
+      { stage: "initial-live", result: "refused" },
+      { stage: "native-list", result: "not-matched" },
+      { stage: "binding-evidence", check: "initial-live", result: "missing" },
+      { stage: "target-scope", check: "initial-live", result: "default" },
+    ]);
   });
 
   it("lists before the cold settings read and before replacing its runner after a database change", async () => {

@@ -1,4 +1,3 @@
-import { traceAntigravityFrame } from "./admission-trace";
 import type { ChildProcess } from "node:child_process";
 import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
 import { AcpReplayEnvelope } from "../acp/replay-envelope";
@@ -235,6 +234,10 @@ export class AcpCompactionState {
     this.#records.set(id, record);
   }
 }
+type AcpRequestTrace = (
+  result: "not-written" | "possibly-written" | "acknowledged" | "unconfirmed",
+) => void;
+
 type AcpTransportOptions = {
   timeout?: number;
   deadline?: number;
@@ -244,6 +247,7 @@ type AcpTransportOptions = {
   allowLargeReplayImages?: boolean;
   /** The caller reads history from its store, independently of the load handshake. */
   isolateReplayUpdates?: boolean;
+  traceRequest?(method: string): AcpRequestTrace | undefined;
   stopChild?(pid: number): void;
 };
 
@@ -252,7 +256,7 @@ type PendingRequest = {
   sessionId: string | null;
   generation: number;
   expiresAt: number;
-  trace?: ReturnType<typeof traceAntigravityFrame>;
+  trace?: AcpRequestTrace;
   toolProgress?: Map<string, { rank: number; output: number }>;
 };
 
@@ -1087,7 +1091,7 @@ export class AntigravityAcp {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
     if (request === 9223372036854775807n) throw new Error("ACP request id exhausted");
-    const trace = traceAntigravityFrame(method);
+    const trace = this.options.traceRequest?.(method);
     const pending = () => ({
       method,
       trace,
@@ -1181,7 +1185,7 @@ export class AntigravityAcp {
   async #write(
     value: unknown,
     beforeDispatch?: () => void,
-    trace?: ReturnType<typeof traceAntigravityFrame>,
+    trace?: AcpRequestTrace,
   ): Promise<void> {
     let bytes: Buffer;
     let remaining: number;

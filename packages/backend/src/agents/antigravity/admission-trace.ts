@@ -5,6 +5,7 @@ import {
 } from "../../control-delivery-trace";
 import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
 import type { AntigravityAdmissionResult } from "../../local-runtime-trace";
+import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 
 export type AntigravityAdmissionCheck = NonNullable<AntigravityAdmissionResult["check"]>;
@@ -116,13 +117,17 @@ export async function antigravityWorkerDispatch(
       checked = true;
       traceAntigravityAdmission({ stage: "dispatch-check", result: "ready" }, started);
     });
+    if (typeof reply !== "object" || reply === null || !("accepted" in reply)) return reply;
+    if (reply.accepted === true) result = "skipped";
+    // The worker tool already uses this registered reason for a read-only AGY session.
     if (
-      typeof reply === "object" &&
-      reply !== null &&
-      "accepted" in reply &&
-      reply.accepted === true
+      reply.accepted === false &&
+      "controlOutcome" in reply &&
+      reply.controlOutcome === "not-dispatched" &&
+      "reason" in reply &&
+      reply.reason === "session-read-only"
     )
-      result = "skipped";
+      return { ...reply, reason: ANTIGRAVITY_ACP_DISABLED };
     return reply;
   } finally {
     if (!checked) traceAntigravityAdmission({ stage: "dispatch-check", result }, started);

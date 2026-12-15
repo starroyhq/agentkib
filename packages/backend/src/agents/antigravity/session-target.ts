@@ -382,10 +382,14 @@ export class AntigravityTargets {
         resident.binding,
         "dispatch-check",
       );
-      return (
-        current.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity &&
-        current.cli === resident.idleCliVersion.cli
-      );
+      const baseline = resident.idleCliVersion;
+      if (
+        current.cliDatabaseIdentity === baseline.cliDatabaseIdentity &&
+        current.cli === baseline.cli
+      )
+        return true;
+      traceAntigravityStoreCheck(baseline, current, "dispatch-check");
+      return false;
     } catch {
       return false;
     }
@@ -394,9 +398,9 @@ export class AntigravityTargets {
   async lookup(
     sessionId: string,
     allowActiveRunner = false,
-    purpose: "read" | "send" | "send-reload" | "control" = "control",
+    purpose: "read" | "read-refresh" | "send" | "send-reload" | "control" = "control",
   ): Promise<LookupTarget> {
-    const read = purpose === "read";
+    const read = purpose === "read" || purpose === "read-refresh";
     if (!this.checks.enabled()) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (
       process.platform !== "darwin" &&
@@ -457,7 +461,7 @@ export class AntigravityTargets {
       return { ...resident, residentSend: resident };
     }
     if (
-      read &&
+      purpose === "read" &&
       resident?.runner.connected &&
       resident.runner.client.transportOpen &&
       resident.runner.snapshot().status !== "failed" &&
@@ -627,10 +631,12 @@ export class AntigravityTargets {
           : resident.launchRevision !== this.host.launchRevision?.() ||
             this.host.store.sessions.nativeRefHint(sessionId) !== target.nativeId) ||
         !within(target.workspace, canonicalize(this.host.store.workspacePath(target.workspaceId)))
-      )
-        target = await this.lookup(sessionId);
+      ) {
+        // Use fresh directory evidence after invalidating a resident read.
+        target = await this.lookup(sessionId, false, "read-refresh");
+      }
     }
-    if (target.binding) this.verifyBinding(sessionId, target);
+    if (target.binding) this.verifyBinding(sessionId, target, "initial-live");
     return use(target);
   }
 }

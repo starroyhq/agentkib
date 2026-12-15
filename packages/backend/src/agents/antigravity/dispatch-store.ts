@@ -34,7 +34,18 @@ export class AntigravityDispatchStore {
     } catch {
       throw unavailable();
     }
-    if (version.appIde !== null) throw new AcpUndispatchedError("session-read-only");
+    if (version.appIde !== null) {
+      if (check)
+        traceAntigravityAdmission(
+          {
+            stage: "store-evidence",
+            result: version.cli === null ? "read-only" : "source-conflict",
+            check,
+          },
+          performance.now(),
+        );
+      throw new AcpUndispatchedError("session-read-only");
+    }
     if (version.cli === null && !creating) throw unavailable();
     return version;
   }

@@ -27,6 +27,7 @@ export { antigravityLocalRef };
 
 export class AntigravityHistory {
   recoverColdHistory?: ColdHistoryRecovery;
+  recoveryBootId?: string;
   checkHistoryReplay?: (binding: ManagedBinding) => void;
   readonly writer = new AntigravityWriter();
   #acp: AntigravitySessions;

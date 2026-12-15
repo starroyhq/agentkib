@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { managedSessionHasPendingCommands } from "../../managed-ledger";
+import type { DatabaseSync } from "node:sqlite";
+import { managedSessionHasPendingCommands, type ManagedDispatchCheck } from "../../managed-ledger";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityAttachOptions } from "./antigravity-managed-runner";
@@ -16,6 +17,7 @@ import {
 } from "./recovery-attachment";
 import {
   antigravitySettingsAttachGuard,
+  antigravityWriteGuard,
   type AntigravityRecoveryContinuation,
   withRecordedAntigravityRecovery,
 } from "./recovery-progress";
@@ -39,7 +41,7 @@ export type ControlAttachment = {
   target: LookupTarget;
   expectedRevision: number;
   scopedSettings: boolean;
-  authorize?: () => void;
+  authorize?: ManagedDispatchCheck;
   reservation?: AntigravityReservedSend;
   opened?: AntigravityRunnerRecord;
 };
@@ -183,13 +185,13 @@ export class AntigravityAttachmentLifecycle {
       if (current.status !== "idle" || (sameDatabase && !reloadForTurn)) return cached;
     }
     if (this.state.deleting(sessionId)) throw new AcpUndispatchedError("session-busy");
-    const authorize =
+    const authorize: ManagedDispatchCheck | undefined =
       operation === "settings"
         ? antigravitySettingsAttachGuard(this.host, target, attachment?.authorize)
         : attachment &&
-          (() => {
+          ((database) => {
             attachment.reservation?.assertHeld();
-            attachment.authorize?.();
+            attachment.authorize?.(database);
           });
     if (operation === "settings") authorize?.();
     const pending = this.#runnerFlights.get(sessionId);
@@ -205,7 +207,7 @@ export class AntigravityAttachmentLifecycle {
           const shared = target.binding?.storageScope === "shared-slot";
           const next = await prepareAntigravityReattachment(cached, target, {
             writable: () => this.state.checkWritable(true, shared),
-            verify: (lease, observeOnly) => {
+            verify: (lease, observeOnly, database) => {
               this.state.targets.verifyBinding(sessionId, target);
               if (
                 !this.state.canOpenForWrite() ||
@@ -214,7 +216,7 @@ export class AntigravityAttachmentLifecycle {
                 this.host.launchRevision?.() !== launchRevision
               )
                 throw new AcpUndispatchedError("stale-or-disabled-control");
-              if (!observeOnly) authorize?.();
+              if (!observeOnly) authorize?.(database);
               assertReattachmentLease(this.host.dataDir, lease);
               return this.state.trajectoryVersion(nativeId, false, target.binding);
             },
@@ -265,7 +267,7 @@ export class AntigravityAttachmentLifecycle {
     target: ReattachmentTarget,
     initialRevision: number,
     leadTools: LeadToolRegistration | null,
-    authorize?: () => void,
+    authorize?: ManagedDispatchCheck,
     recovery?: {
       continuation: AntigravityRecoveryContinuation;
       markResume(): void;
@@ -282,8 +284,8 @@ export class AntigravityAttachmentLifecycle {
       () => this.state.trajectoryVersion(nativeId, false, binding),
     );
     assertAttachmentVersion(target, version);
-    const verifyAttachment = () => {
-      if (shared) authorize?.();
+    const verifyAttachment = (database?: DatabaseSync) => {
+      if (shared) authorize?.(database);
       this.state.targets.verifyBinding(sessionId, target);
       assertReattachmentLease(this.host.dataDir, target.closedLease);
       if (!this.state.canOpenForWrite() || this.host.launchRevision?.() !== launchRevision)
@@ -294,29 +296,28 @@ export class AntigravityAttachmentLifecycle {
         throw new AcpUndispatchedError("session-open-elsewhere");
       return current;
     };
-    const recoveryWrite: AntigravityAttachOptions["recoveryWrite"] =
-      target.closedLease && recovery
-        ? (operation, lease) => {
-            if (lease !== target.closedLease) throw new AcpUndispatchedError("session-unavailable");
-            const guard = recovery.continuation(
-              lease,
-              () => {
-                verifyAttachment();
-                if (operation === "attach") verify();
-              },
-              recovery.deadline,
-            );
-            if (operation !== "attach") return guard;
-            return {
-              ...guard,
-              submit: (write) =>
-                guard.submit(() => {
-                  write();
-                  recovery.markResume();
-                }),
-            };
-          }
-        : undefined;
+    const recoveryWrite: AntigravityAttachOptions["recoveryWrite"] = shared
+      ? (operation, lease) => {
+          if (target.closedLease && lease !== target.closedLease)
+            throw new AcpUndispatchedError("session-unavailable");
+          const verifyWrite: ManagedDispatchCheck = (database) => {
+            verifyAttachment(database);
+            if (operation === "attach") verify();
+          };
+          const guard = recovery
+            ? recovery.continuation(lease, verifyWrite, recovery.deadline)
+            : antigravityWriteGuard(this.host, binding, lease, verifyWrite);
+          if (!recovery || operation !== "attach") return guard;
+          return {
+            ...guard,
+            submit: (write) =>
+              guard.submit(() => {
+                write();
+                recovery.markResume();
+              }),
+          };
+        }
+      : undefined;
     let record: AntigravityRunnerRecord | undefined;
     const { runner, lease } = await connectAntigravityWithLease(
       this.host.dataDir,

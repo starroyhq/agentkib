@@ -200,7 +200,7 @@ export class AntigravityAcp {
   #permissions = new Map<AcpId, AcpPermission>();
   #sessions = new Set<string>();
   #active = new Map<string, AcpId>();
-  #cancelled = new Set<string>();
+  #cancelled = new Map<string, AcpWriteGuard | undefined>();
   #tail: Promise<unknown> = Promise.resolve();
   #queued = 0;
   #operationDeadline = Infinity;
@@ -684,26 +684,41 @@ export class AntigravityAcp {
       throw new AcpUndispatchedError("operation-busy");
   }
 
-  cancel(value: string, beforeDispatch?: () => void): Promise<void> {
+  cancel(value: string, beforeDispatch?: () => void, guard?: AcpWriteGuard): Promise<void> {
     return this.#serialize(async () => {
       this.#ready();
       if (!this.#active.has(value) || this.#cancelled.has(value))
         throw new AcpUndispatchedError("session-not-running");
       beforeDispatch?.();
-      await this.#write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: value } });
-      this.#cancelled.add(value);
+      await this.#write(
+        { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: value } },
+        undefined,
+        undefined,
+        guard,
+      );
+      this.#cancelled.set(value, guard);
       await this.#cancelPermissions(value);
     }, value);
   }
   async #cancelPermissions(session: string) {
-    for (const [id, permission] of this.#permissions)
-      if (permission.sessionId === session) await this.#respondPermission(id, null);
+    const guard = this.#cancelled.get(session);
+    for (const [id, permission] of this.#permissions) {
+      if (permission.sessionId !== session) continue;
+      try {
+        await this.#respondPermission(id, null, undefined, guard);
+      } catch (error) {
+        if (!guard || !(error instanceof AcpUndispatchedError) || !this.transportOpen) throw error;
+        // The stop was already sent. Retire the local approval so no later event retries the answer.
+        this.#forgetPermission(id, session);
+      }
+    }
   }
   respondPermission(
     value: AcpId,
     option: string | null,
     beforeDispatch?: () => void,
     session?: string,
+    guard?: AcpWriteGuard,
   ): Promise<void> {
     const permission = this.#permissions.get(value);
     return this.#serialize(() => {
@@ -712,13 +727,14 @@ export class AntigravityAcp {
         (this.#shared && this.#permissions.get(value) !== permission)
       )
         throw new AcpUndispatchedError("approval-not-waiting");
-      return this.#respondPermission(value, option, beforeDispatch);
+      return this.#respondPermission(value, option, beforeDispatch, guard);
     }, permission?.sessionId ?? null);
   }
   async #respondPermission(
     value: AcpId,
     option: string | null,
     beforeDispatch?: () => void,
+    guard?: AcpWriteGuard,
   ): Promise<void> {
     this.#ready();
     const permission = this.#permissions.get(value);
@@ -730,17 +746,25 @@ export class AntigravityAcp {
     )
       throw new AcpUndispatchedError("approval-not-waiting");
     beforeDispatch?.();
-    await this.#write({
-      jsonrpc: "2.0",
-      id: value,
-      result: {
-        outcome:
-          option === null ? { outcome: "cancelled" } : { outcome: "selected", optionId: option },
+    await this.#write(
+      {
+        jsonrpc: "2.0",
+        id: value,
+        result: {
+          outcome:
+            option === null ? { outcome: "cancelled" } : { outcome: "selected", optionId: option },
+        },
       },
-    });
+      undefined,
+      undefined,
+      guard,
+    );
+    this.#forgetPermission(value, permission.sessionId);
+  }
+
+  #forgetPermission(value: AcpId, session: string) {
     this.#permissions.delete(value);
-    // Only the last answer for this turn starts another native response window.
-    const session = permission.sessionId;
+    // The last retired approval hands the turn back to the native response window.
     if (this.#shared && ![...this.#permissions.values()].some((p) => p.sessionId === session)) {
       const prompt = this.#activePrompt(session);
       if (prompt) {
@@ -1086,11 +1110,17 @@ export class AntigravityAcp {
       this.#cancelled.has(fields.sessionId) ||
       (this.#shared && !this.#shared.isCurrentTool(fields.sessionId, toolCall.toolCallId))
     ) {
-      await this.#write({
-        jsonrpc: "2.0",
-        id: requestId,
-        result: { outcome: { outcome: "cancelled" } },
-      });
+      const guard = this.#cancelled.get(fields.sessionId);
+      try {
+        await this.#write(
+          { jsonrpc: "2.0", id: requestId, result: { outcome: { outcome: "cancelled" } } },
+          undefined,
+          undefined,
+          guard,
+        );
+      } catch (error) {
+        if (!guard || !(error instanceof AcpUndispatchedError) || !this.transportOpen) throw error;
+      }
       if (this.#shared) return;
       return { type: "permission-cancelled", id: requestId, sessionId: fields.sessionId };
     }

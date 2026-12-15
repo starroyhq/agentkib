@@ -1,3 +1,4 @@
+import type { ManagedDispatchCheck } from "../../managed-ledger";
 import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
 import type { AntigravityAdmissionResult } from "../../local-runtime-trace";
 
@@ -73,15 +74,15 @@ export function traceAntigravityListCheck<T>(
 }
 
 export async function antigravityWorkerDispatch(
-  dispatch: (check: () => void) => Promise<unknown>,
-  checkAssignment: () => void,
+  dispatch: (check: ManagedDispatchCheck) => Promise<unknown>,
+  checkAssignment: ManagedDispatchCheck,
 ): Promise<unknown> {
   const started = performance.now();
   let checked = false;
   let result: "refused" | "skipped" = "refused";
   try {
-    const reply = await dispatch(() => {
-      checkAssignment();
+    const reply = await dispatch((database) => {
+      checkAssignment(database);
       if (checked) return;
       checked = true;
       traceAntigravityAdmission({ stage: "dispatch-check", result: "ready" }, started);

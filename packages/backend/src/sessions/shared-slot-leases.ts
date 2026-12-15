@@ -398,13 +398,17 @@ export function retireSharedSlotLease(
   );
 }
 
-/** Check in the binding write transaction, before reading or installing any binding. */
-export function sharedSlotLeaseMatches(database: DatabaseSync, expected: SharedSlotLeaseHandle) {
+/** Check the exact lease as part of the transaction that authorizes the next write. */
+export function sharedSlotLeaseMatches(
+  database: DatabaseSync,
+  expected: SharedSlotLeaseHandle,
+  state: "active" | "intent" = "active",
+) {
   const lease = handleSchema.parse(expected);
   assertCanonicalAuthBase(lease.authBase);
   const current = readLease(database, lease.authBase);
   return (
-    current?.state === "active" &&
+    current?.state === state &&
     current.leaseEpoch === lease.leaseEpoch &&
     current.hostInstanceId === lease.hostInstanceId &&
     current.bindingHostId === lease.bindingHostId &&

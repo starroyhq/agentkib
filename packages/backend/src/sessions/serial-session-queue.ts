@@ -4,6 +4,7 @@ import {
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
   sessionTurnInProgress,
+  sessionProviderDeclaration,
   REMOTE_ERROR_CODES,
   queueEditIsCrossDevice,
   type RemoteErrorCode,
@@ -19,10 +20,12 @@ import {
   active as isPendingWork,
   activeWorkStatuses,
 } from "../agents/claude/claude-schedule-recovery";
-import { withManagedLedgerReader } from "../managed-ledger";
+import { withManagedLedgerReader, type ManagedDispatchCheck } from "../managed-ledger";
 import {
+  queuedWorkerAssignment,
   queuedWorkerTaskRequestId,
   registeredQueuedWorkerTask,
+  type QueuedWorkerAssignment,
 } from "../orchestration-turn-sources";
 import type { LeadReportDispatch } from "../message-lead-reports";
 import {
@@ -62,13 +65,18 @@ export type SerialQueueTarget = {
 };
 
 type QueueScope = SerialQueueTarget & { sessionId: string; key: string };
+export type SerialDispatchAuthority = ManagedDispatchCheck & { holdPermitThroughWrite?(): void };
 type State = Record<string, unknown>;
 type Permit = {
   scope: QueueScope;
   item: ClaudeHostWork;
   revision: number;
   expiresAt: number;
-  workerTaskRequestId?: string;
+  workerTask?: {
+    requestId: string;
+    // Missing proof on a provider that needs assignment identity cannot authorize a write.
+    assignment?: QueuedWorkerAssignment | null;
+  };
   sending?: boolean;
 };
 
@@ -279,7 +287,7 @@ export class SerialSessionQueue {
       beforeNativeDispatch: () => void,
       restrictNativePolicy: boolean,
       item: ClaudeHostWork,
-      assertCurrent: () => void,
+      assertCurrent: SerialDispatchAuthority,
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
     private readonly receiptTarget = target,
@@ -316,13 +324,21 @@ export class SerialSessionQueue {
     return state && state.bootId !== this.bootId ? this.#store.read(scope.key) : state;
   }
 
-  #workerTaskRequestId(scope: QueueScope, item: ClaudeHostWork): string | undefined {
+  #workerTask(scope: QueueScope, item: ClaudeHostWork): Permit["workerTask"] {
     const origin = item.originRequestId;
     if (!origin) return;
     return (
-      withManagedLedgerReader(this.#store.dataDir, (database) =>
-        queuedWorkerTaskRequestId(database, scope.sessionId, item.id, origin),
-      ) ?? undefined
+      withManagedLedgerReader(this.#store.dataDir, (database) => {
+        const requestId = queuedWorkerTaskRequestId(database, scope.sessionId, item.id, origin);
+        if (requestId)
+          return {
+            requestId,
+            assignment:
+              sessionProviderDeclaration(scope.agent)?.connection?.kind === "acp"
+                ? (queuedWorkerAssignment(database, requestId, scope) ?? null)
+                : undefined,
+          };
+      }) ?? undefined
     );
   }
 
@@ -557,16 +573,19 @@ export class SerialSessionQueue {
     return !!(scope && this.#state(scope)?.work.some(isPendingWork));
   }
 
-  acpWorkerAdmission(sessionId: string) {
+  acpWorkerAdmission(sessionId: string, database?: DatabaseSync) {
     const scope = this.scope(sessionId);
     if (!scope) return;
-    const state = this.#state(scope);
+    const state = database ? this.#store.peek(scope.key, database) : this.#state(scope);
+    if (database && state && state.bootId !== this.bootId) return;
     const work = state?.work.filter(isPendingWork) ?? [];
     const backlog =
       work.length > 0 &&
-      withManagedLedgerReader(this.#store.dataDir, (database) =>
-        hasEligibleQueueWork(database, sessionId, work),
-      ) !== false;
+      (database
+        ? hasEligibleQueueWork(database, sessionId, work)
+        : withManagedLedgerReader(this.#store.dataDir, (db) =>
+            hasEligibleQueueWork(db, sessionId, work),
+          ) !== false);
     return {
       workerQueueBacklog: backlog,
       ...(state?.paused && {
@@ -1106,7 +1125,7 @@ export class SerialSessionQueue {
         item,
         revision: request.expectedRevision,
         expiresAt,
-        workerTaskRequestId: this.#workerTaskRequestId(scope, item),
+        workerTask: this.#workerTask(scope, item),
       });
       return {
         accepted: true,
@@ -1127,10 +1146,25 @@ export class SerialSessionQueue {
     let workerTaskRefused = false;
     let reportRefused = false;
     let reportToReturn: QueuedLeadReport | undefined;
+    let holdPermitThroughWrite = false;
     const checkWorkerTask = (database: DatabaseSync) => {
+      const task = permit.workerTask;
+      if (!task) return;
+      const original = task.assignment;
+      const current = original && queuedWorkerAssignment(database, task.requestId, scope);
+      const sameAssignment =
+        current &&
+        original &&
+        current.leadId === original.leadId &&
+        current.laneId === original.laneId &&
+        current.createdAt === original.createdAt;
+      // A newer device may acquire a fresh permit for a task of this same Lead generation.
+      if (sameAssignment && current.deviceId !== original.deviceId)
+        throw new Error("schedule-permit-unavailable");
       if (
-        permit.workerTaskRequestId &&
-        !registeredQueuedWorkerTask(database, scope.sessionId, permit.workerTaskRequestId)
+        !(original === undefined
+          ? registeredQueuedWorkerTask(database, scope.sessionId, task.requestId)
+          : sameAssignment)
       ) {
         workerTaskRefused = true;
         throw new Error(REMOTE_ERROR_CODES.accessChanged);
@@ -1164,7 +1198,16 @@ export class SerialSessionQueue {
       reportRefused = true;
       throw new Error(REMOTE_ERROR_CODES.accessChanged);
     };
-    const assertCurrent = () => {
+    const assertQueueAuthority = (database: DatabaseSync) => {
+      if (this.#store.isWorkerItemHeld(database, scope.key, permit.item)) {
+        heldByLead = true;
+        throw new Error(REMOTE_ERROR_CODES.delegationPaused);
+      }
+      checkWorkerTask(database);
+      if (codex || dispatched) checkReport(database, permit.item);
+      return true;
+    };
+    const assertCurrent: SerialDispatchAuthority = (database) => {
       if (codex && this.#state(scope)?.paused) throw new Error("schedule-paused");
       if (
         this.#permits.get(request.permitId) !== permit ||
@@ -1172,18 +1215,30 @@ export class SerialSessionQueue {
         this.scope(scope.sessionId)?.key !== scope.key
       )
         throw new Error("schedule-permit-unavailable");
+      if (!database) {
+        if (!withManagedLedgerReader(this.#store.dataDir, assertQueueAuthority))
+          throw new Error(REMOTE_ERROR_CODES.receiptUnavailable);
+        return;
+      }
+      assertQueueAuthority(database);
+      const state = this.#store.peek(scope.key, database);
+      const liveWork = state?.work.find(({ id }) => id === permit.item.id);
       if (
-        !withManagedLedgerReader(this.#store.dataDir, (database) => {
-          if (this.#store.isWorkerItemHeld(database, scope.key, permit.item)) {
-            heldByLead = true;
-            throw new Error(REMOTE_ERROR_CODES.delegationPaused);
-          }
-          checkWorkerTask(database);
-          if (codex) checkReport(database, permit.item);
-          return true;
-        })
+        state?.bootId !== this.bootId ||
+        state.paused ||
+        !liveWork ||
+        liveWork.status !== (dispatched ? "dispatched" : "claimed") ||
+        liveWork.requestId !== permit.item.requestId ||
+        liveWork.originRequestId !== permit.item.originRequestId ||
+        liveWork.deviceId !== permit.item.deviceId ||
+        liveWork.editedByDeviceId !== permit.item.editedByDeviceId ||
+        liveWork.withdrawnBy ||
+        liveWork.requiresUpgradeResume
       )
-        throw new Error(REMOTE_ERROR_CODES.receiptUnavailable);
+        throw new Error("schedule-permit-unavailable");
+    };
+    assertCurrent.holdPermitThroughWrite = () => {
+      holdPermitThroughWrite = true;
     };
     const beforeNativeDispatch = () => {
       assertCurrent();
@@ -1208,7 +1263,7 @@ export class SerialSessionQueue {
           error instanceof Error && error.message === REMOTE_ERROR_CODES.delegationPaused;
         throw error;
       }
-      if (!codex) this.#permits.delete(request.permitId);
+      if (!codex && !holdPermitThroughWrite) this.#permits.delete(request.permitId);
       dispatched = true;
     };
     let result: State;

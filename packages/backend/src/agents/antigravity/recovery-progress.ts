@@ -1,9 +1,6 @@
+import type { ManagedDispatchCheck } from "../../managed-ledger";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import {
-  managedSessionHasPendingCommands,
-  managedSessionHasPendingCommandsInLedger,
-} from "../../managed-ledger";
 import { userHome } from "../../mcp-config-read";
 import { canonicalize } from "../../paths";
 import {
@@ -16,8 +13,11 @@ import { AcpUndispatchedError, type AcpId, type AcpWriteGuard } from "./antigrav
 import { AntigravityRecoveryLedger } from "./recovery-ledger";
 import type { AntigravityRunnerRecord, AntigravityTarget } from "./session-target";
 import {
+  AntigravityReadmissionPending,
   hasUnaccountedAntigravityWork,
-  hasUnaccountedAntigravityWorkInLedger,
+  antigravityWriteConflictInLedger,
+  hasAntigravityWriteConflict,
+  type AntigravityWriteClaim,
 } from "./upgrade-work";
 
 type RecoveryHost = {
@@ -70,12 +70,12 @@ export function hasPendingAntigravityRecovery(
 export function antigravitySettingsAttachGuard(
   host: RecoveryHost,
   target: AntigravityTarget,
-  authorize?: () => void,
-) {
-  return () => {
+  authorize?: ManagedDispatchCheck,
+): ManagedDispatchCheck {
+  return (database) => {
     if (hasPendingAntigravityRecovery(host, target))
       throw new AcpUndispatchedError("control-outcome-unconfirmed");
-    authorize?.();
+    authorize?.(database);
   };
 }
 
@@ -84,11 +84,11 @@ export function antigravityWriteGuard(
   host: RecoveryHost,
   binding: ManagedBinding,
   lease: SharedSlotLeaseHandle,
-  verify: () => void,
+  verify: ManagedDispatchCheck,
   options: {
     deadline?: number;
     attempt?: RecoveryAttempt;
-    ownCommand?: Parameters<typeof managedSessionHasPendingCommandsInLedger>[2];
+    ownCommand?: AntigravityWriteClaim;
   } = {},
 ): AcpWriteGuard {
   return {
@@ -102,21 +102,24 @@ export function antigravityWriteGuard(
             if (binding.slotId !== lease.slotId || !sharedSlotLeaseMatches(db, lease))
               throw new AcpUndispatchedError("session-unavailable");
             if (
-              managedSessionHasPendingCommandsInLedger(db, binding.sessionId, options.ownCommand) ||
-              hasUnaccountedAntigravityWorkInLedger(db, host, binding) ||
-              ledger.pendingForBinding(scopeFor(binding, lease.authBase), options.attempt, db)
+              antigravityWriteConflictInLedger(db, host, binding, {
+                pending: true,
+                own: options.ownCommand,
+              })
             )
+              throw new AntigravityReadmissionPending();
+            if (ledger.pendingForBinding(scopeFor(binding, lease.authBase), options.attempt, db))
               throw new AcpUndispatchedError("control-outcome-unconfirmed");
-          },
-          () => {
             try {
-              verify();
+              verify(db);
             } catch (error) {
               if (error instanceof AcpUndispatchedError) throw error;
               throw new AcpUndispatchedError(
                 error instanceof Error ? error.message : "session-unavailable",
               );
             }
+          },
+          () => {
             write();
             submitted = true;
           },
@@ -131,7 +134,7 @@ export function antigravityWriteGuard(
 
 export type AntigravityRecoveryContinuation = (
   lease: SharedSlotLeaseHandle,
-  verify: () => void,
+  verify: ManagedDispatchCheck,
   deadline?: number,
 ) => AcpWriteGuard;
 
@@ -194,7 +197,7 @@ export async function withRecordedAntigravityRecovery<T>(
         });
       };
     },
-    continuation(lease: SharedSlotLeaseHandle, verify: () => void, deadline?: number) {
+    continuation(lease: SharedSlotLeaseHandle, verify: ManagedDispatchCheck, deadline?: number) {
       const binding = cached?.binding;
       if (!binding || !closed || !attempt) throw unknown();
       return antigravityWriteGuard(host, binding, lease, verify, { attempt, deadline });
@@ -249,14 +252,13 @@ export async function withRecordedAntigravityRecovery<T>(
 }
 
 function verifyAntigravityRecoveryWrite(host: RecoveryHost, binding: ManagedBinding) {
-  if (
-    managedSessionHasPendingCommands(host.dataDir, binding.sessionId) ||
-    hasPendingAntigravityRecovery(host, { binding })
-  )
+  if (hasAntigravityWriteConflict(host, { binding }, binding.sessionId, { pending: true }))
+    throw new AntigravityReadmissionPending();
+  if (hasPendingAntigravityMaintenance(host, binding))
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }
 
-export type ReservedAntigravityClose = (verify: () => void, submit: () => void) => void;
+export type ReservedAntigravityClose = (verify: ManagedDispatchCheck, submit: () => void) => void;
 
 export type ColdHistoryRecovery = {
   check(binding: ManagedBinding): void;

@@ -579,9 +579,9 @@ export class ClaudeHostStateStore {
   }
 
   /** Catalog readers must not take over another process's recovery generation. */
-  peek(sessionId: string): ClaudeHostState | null {
-    return withManagedLedgerReader(this.dataDir, (database) => {
-      const state = peekClaudeHostState(database, sessionId);
+  peek(sessionId: string, database?: DatabaseSync): ClaudeHostState | null {
+    const read = (db: DatabaseSync) => {
+      const state = peekClaudeHostState(db, sessionId);
       if (state) {
         retireLegacyArchive(state);
         normalizeClaudeScheduleStop(
@@ -591,7 +591,8 @@ export class ClaudeHostStateStore {
         );
       }
       return state;
-    });
+    };
+    return database ? read(database) : withManagedLedgerReader(this.dataDir, read);
   }
 
   observeTaskStart(sessionId: string, requestId: string, notify?: TaskStartObserver): void {

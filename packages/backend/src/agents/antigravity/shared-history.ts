@@ -54,6 +54,7 @@ export function sharedAntigravityHistory(
     const executable = antigravity.controlExecutable();
     const owner = antigravitySharedProcess({
       authBase,
+      runtimeBootId: antigravity.recoveryBootId,
       dataDir: canonicalize(dataDir),
       executable,
       bindingHostId: managedBindingHostId(store.identitySalt()),

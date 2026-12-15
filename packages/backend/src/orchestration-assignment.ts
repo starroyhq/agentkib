@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import {
   PROJECT_AGENT_ASSIGN_BATCH_MAX,
   PROJECT_AGENT_MAX_WORKERS,
@@ -8,9 +9,15 @@ import {
   type ProjectAgentLeadEligibility,
   type ProjectAgentWorkerEligibility,
 } from "@agentkib/runtime-protocol";
-import { effectiveLeadScope, type Lead } from "./orchestration-registry";
+import {
+  effectiveLeadScope,
+  type Lane,
+  type Lead,
+  type LeadRegistry,
+} from "./orchestration-registry";
 import { leadDesignationWireReason } from "./project-agent-refusal";
 import type { AssignmentProject } from "./orchestration-assignment-project";
+import { reviewLeadPause } from "./worker-review/model";
 import type { LaneHost } from "./orchestration-service";
 
 /** A device revocation invalidates its in-flight assignments even before it owns a lead. */
@@ -34,6 +41,37 @@ export class ActiveAssignmentAdmissions {
     for (const controller of this.#devices.get(deviceId) ?? [])
       controller.abort(new Error(codes.accessChanged));
   }
+}
+
+/** A user may replace or revoke an assignment while its native state is being read. */
+export function currentWorkerAssignment(
+  registry: LeadRegistry,
+  lead: Lead,
+  lane: Lane,
+  delegated: boolean,
+  review: boolean,
+  database: DatabaseSync | undefined,
+  verifyWorkspace: () => void,
+): Lead {
+  const current = database
+    ? registry.readLead(database, lead.sessionId)
+    : registry.get(lead.sessionId);
+  const assigned = current?.lanes.find((worker) => worker.id === lane.id);
+  if (
+    current?.createdAt !== lead.createdAt ||
+    assigned?.sessionId !== lane.sessionId ||
+    assigned.workspaceId !== lane.workspaceId ||
+    assigned.agent !== lane.agent
+  )
+    throw new Error(codes.workerNotAssigned);
+  verifyWorkspace();
+  if (
+    delegated &&
+    ((current.paused && (!review || reviewLeadPause(current) !== undefined)) ||
+      current.deviceId !== lead.deviceId)
+  )
+    throw new Error(codes.delegationPaused);
+  return current;
 }
 
 type WorkspaceOf = (sessionId: string) => string | undefined;

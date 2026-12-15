@@ -1,13 +1,18 @@
 import {
   beginManagedLedgerWrite,
-  dispatchManagedCommand,
+  claimManagedCommand,
   openManagedLedger,
   withManagedLedgerReader,
+  notifyManagedCommandResolution,
+  prepareManagedCommandInTransaction,
+  replayManagedCommandInTransaction,
+  resolvePreparedManagedCommand,
 } from "../../managed-ledger";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import type { AntigravityRunnerRecord } from "./session-target";
 import { recordAntigravityUpgradeHandoff } from "./recovery-ledger";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import { isRecord } from "./antigravity-frame-value";
 import { originalAntigravityWorkIdentity } from "./upgrade-work";
 export { hasUnaccountedAntigravityWork } from "./upgrade-work";
 
@@ -28,71 +33,195 @@ export function antigravityWorkSlot(record: AntigravityRunnerRecord) {
           bindingCreatedAt: record.binding.createdAt,
           bindingHostId: lease.bindingHostId,
           slotId: lease.slotId,
+          nativeId: record.binding.nativeId,
         },
       }
     : {};
 }
 
-/** Preserve the create replay key and bind its first possible write to the real session. */
-export function dispatchAntigravityFirstPrompt(
+const commandKeySql = `request_id=$requestId AND session_id=$claimId
+  AND device_id=$deviceId AND fingerprint=$fingerprint AND claim_version=1`;
+const commandIdentitySql = `${commandKeySql} AND evidence=$evidence`;
+
+// Withdrawal can append the released assignment between a send's write and its receipt.
+// All original claim evidence stays fixed, and malformed release evidence stays unresolved.
+const settlementIdentitySql = `${commandKeySql} AND (
+  evidence=$evidence OR CASE WHEN json_valid(evidence) THEN
+    json_extract(evidence,'$.operation')='send'
+    AND json_type(evidence,'$.releasedWorkerAssignment')='object'
+    AND json_type(evidence,'$.releasedWorkerAssignment.leadId')='text'
+    AND json_type(evidence,'$.releasedWorkerAssignment.leadCreatedAt')='text'
+    AND json_type(evidence,'$.releasedWorkerAssignment.laneId')='text'
+    AND json_type(evidence,'$.releasedWorkerAssignment.turnId') IN ('text','null')
+    AND json_remove(evidence,'$.releasedWorkerAssignment')=$evidence
+  END)`;
+
+export class AntigravityCommandClaim {
+  #dispatched = false;
+
+  constructor(
+    private readonly host: Host,
+    private readonly request: { requestId: string; deviceId?: string },
+    private readonly claimId: string,
+    private readonly fingerprint: string,
+    private evidence: Record<string, unknown>,
+  ) {}
+
+  get #identity() {
+    return {
+      requestId: this.request.requestId,
+      deviceId: this.request.deviceId ?? "",
+      claimId: this.claimId,
+      fingerprint: this.fingerprint,
+      evidence: JSON.stringify(this.evidence),
+    };
+  }
+
+  claim() {
+    return claimManagedCommand(
+      this.host.dataDir,
+      this.request.requestId,
+      this.claimId,
+      this.fingerprint,
+      this.request.deviceId ?? null,
+      this.evidence,
+    );
+  }
+
+  /** The create replay key stays synthetic; the first prompt names its physical binding. */
+  dispatch(record?: AntigravityRunnerRecord) {
+    if (this.#dispatched) return;
+    const refusal = () => new AcpUndispatchedError("control-outcome-unconfirmed");
+    const binding = record?.binding;
+    const database = openManagedLedger(this.host.dataDir, false, 0);
+    if (!database) throw refusal();
+    try {
+      beginManagedLedgerWrite(database);
+      let evidence = this.evidence;
+      let changes;
+      if (record && binding?.storageScope === "shared-slot") {
+        const lease = record.runner.sharedLease;
+        const { agySlot } = antigravityWorkSlot(record);
+        if (
+          !agySlot ||
+          !lease ||
+          lease.slotId !== binding.slotId ||
+          lease.bindingHostId !== binding.hostId ||
+          !sharedSlotLeaseMatches(database, lease)
+        )
+          throw refusal();
+        evidence = { ...evidence, agyCreateSessionId: binding.sessionId, agySlot };
+        ({ changes } = database
+          .prepare(`UPDATE managed_commands
+            SET phase='dispatched', evidence=$nextEvidence
+            WHERE ${commandIdentitySql} AND phase='prepared' AND result IS NULL
+              AND EXISTS (SELECT 1 FROM managed_bindings
+                WHERE session_id=$sessionId AND provider='antigravity' AND native_id=$nativeId
+                  AND storage_scope='shared-slot' AND slot_id=$slotId AND host_id=$hostId
+                  AND workspace_id=$workspaceId AND created_at=$createdAt AND retired_at IS NULL)`)
+          .run({
+            ...this.#identity,
+            nextEvidence: JSON.stringify(evidence),
+            sessionId: binding.sessionId,
+            nativeId: binding.nativeId,
+            slotId: binding.slotId,
+            hostId: binding.hostId,
+            workspaceId: binding.workspaceId,
+            createdAt: binding.createdAt,
+          }));
+      } else {
+        ({ changes } = database
+          .prepare(`UPDATE managed_commands SET phase='dispatched'
+            WHERE ${commandIdentitySql} AND phase='prepared' AND result IS NULL`)
+          .run(this.#identity));
+      }
+      if (changes !== 1) throw refusal();
+      database.exec("COMMIT");
+      this.evidence = evidence;
+      this.#dispatched = true;
+    } catch {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      throw refusal();
+    } finally {
+      database.close();
+    }
+  }
+
+  settle(result: Record<string, unknown>) {
+    const database = openManagedLedger(this.host.dataDir);
+    if (!database) throw new Error("session-unavailable");
+    try {
+      beginManagedLedgerWrite(database);
+      // Settle the original phase exactly once, or return the already decided receipt.
+      const { changes } = database
+        .prepare(`UPDATE managed_commands SET phase='resolved',result=$result
+          WHERE ${settlementIdentitySql} AND phase=$phase AND result IS NULL`)
+        .run({
+          ...this.#identity,
+          result: JSON.stringify(result),
+          phase: this.#dispatched ? "dispatched" : "prepared",
+        });
+      if (changes === 1) {
+        database.exec("COMMIT");
+        if (result.controlOutcome !== "unknown")
+          notifyManagedCommandResolution(this.host.dataDir, this.request.requestId);
+        return result;
+      }
+      const prior = database
+        .prepare(`SELECT result FROM managed_commands
+          WHERE ${settlementIdentitySql} AND phase='resolved' AND json_valid(result)`)
+        .get(this.#identity) as { result: string } | undefined;
+      if (prior) {
+        const durable: unknown = JSON.parse(prior.result);
+        if (isRecord(durable)) return durable;
+      }
+      // The original receipt cannot be trusted after the identity or phase changes.
+      return {
+        accepted: false,
+        completed: false,
+        requestId: this.request.requestId,
+        runtimeBootId: this.host.runtimeBootId,
+        controlOutcome: "unknown",
+        reason: "control-outcome-unconfirmed",
+      };
+    } finally {
+      database.close();
+    }
+  }
+}
+
+/** A refusal before claim must be durable before reporting a definite zero-write result. */
+export function recordAntigravityPreflightRefusal(
   host: Host,
-  request: { requestId: string; deviceId: string },
-  record: AntigravityRunnerRecord,
+  request: {
+    requestId: string;
+    sessionId: string;
+    deviceId?: string;
+    operation: string;
+    workspaceId: string | null;
+  },
+  fingerprint: string,
+  result: Record<string, unknown>,
 ) {
-  const { binding, runner } = record;
-  const { requestId, deviceId } = request;
-  if (binding?.storageScope !== "shared-slot") {
-    dispatchManagedCommand(host.dataDir, requestId);
-    return;
-  }
-  const lease = runner.sharedLease;
-  const { agySlot } = antigravityWorkSlot(record);
-  const refusal = () => new AcpUndispatchedError("control-outcome-unconfirmed");
-  if (
-    !agySlot ||
-    !lease ||
-    lease.slotId !== binding.slotId ||
-    lease.bindingHostId !== binding.hostId
-  )
-    throw refusal();
-  const database = openManagedLedger(host.dataDir, false, 0);
-  if (!database) throw refusal();
+  const { requestId, sessionId, deviceId, operation, workspaceId } = request;
+  const db = openManagedLedger(host.dataDir, true)!;
   try {
-    beginManagedLedgerWrite(database);
-    if (!sharedSlotLeaseMatches(database, lease)) throw refusal();
-    const { changes } = database
-      .prepare(`UPDATE managed_commands
-        SET phase='dispatched', evidence=json_set(evidence,
-          '$.agyCreateSessionId',$sessionId,'$.agySlot',json($slot))
-        WHERE request_id=$requestId AND session_id=$claimId AND device_id=$deviceId
-          AND phase='prepared' AND json_extract(evidence,'$.operation')='create'
-          AND json_extract(evidence,'$.runtimeBootId')=$boot
-          AND json_extract(evidence,'$.workspaceId')=$workspaceId
-          AND EXISTS (SELECT 1 FROM managed_bindings
-            WHERE session_id=$sessionId AND provider='antigravity' AND native_id=$nativeId
-              AND storage_scope='shared-slot' AND slot_id=$slotId AND host_id=$hostId
-              AND workspace_id=$workspaceId AND created_at=$createdAt AND retired_at IS NULL)`)
-      .run({
-        sessionId: binding.sessionId,
-        slot: JSON.stringify({ ...agySlot, nativeId: binding.nativeId }),
-        requestId,
-        claimId: "antigravity-create:" + requestId,
-        deviceId,
-        boot: host.runtimeBootId,
-        workspaceId: binding.workspaceId,
-        nativeId: binding.nativeId,
-        slotId: lease.slotId,
-        hostId: binding.hostId,
-        createdAt: binding.createdAt,
-      });
-    if (changes !== 1) throw refusal();
-    database.exec("COMMIT");
-  } catch {
-    if (database.isTransaction) database.exec("ROLLBACK");
-    throw refusal();
+    beginManagedLedgerWrite(db);
+    const prior = replayManagedCommandInTransaction(db, requestId, fingerprint);
+    if (prior) return prior;
+    prepareManagedCommandInTransaction(db, requestId, sessionId, fingerprint, deviceId ?? null, {
+      operation,
+      workspaceId,
+      runtimeBootId: host.runtimeBootId,
+      executionMode: "antigravity-acp-managed",
+    });
+    resolvePreparedManagedCommand(db, sessionId, { requestId, result });
+    db.exec("COMMIT");
   } finally {
-    database.close();
+    db.close();
   }
+  notifyManagedCommandResolution(host.dataDir, requestId);
+  return result;
 }
 
 /** Called before the old provider and orchestration service are dismantled. */

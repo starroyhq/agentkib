@@ -1,4 +1,5 @@
 import { localRuntimeSuspendedMs } from "./local-runtime-activity";
+import type { Lane } from "./orchestration-registry";
 import type { LaneReport } from "./orchestration-report-content";
 import type { UsageLimitView } from "./usage-limit";
 
@@ -12,6 +13,20 @@ export function awakeMs(now: number, since: number): number {
 
 export const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
+
+export function deferredCodexSend(
+  lane: Lane,
+  live: Record<string, unknown> | null,
+): { requestId: string; status: "waiting-for-owner" | "paused" } | null {
+  const wait = live?.ownerWait;
+  return isObject(wait) &&
+    wait.source === "worker" &&
+    wait.laneId === lane.id &&
+    typeof wait.requestId === "string" &&
+    (wait.status === "waiting-for-owner" || wait.status === "paused")
+    ? { requestId: wait.requestId, status: wait.status }
+    : null;
+}
 
 export type WorkerLimit = Pick<UsageLimitView, "kind" | "resetsAt" | "continueAt" | "manual">;
 

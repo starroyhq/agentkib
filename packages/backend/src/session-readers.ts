@@ -425,9 +425,11 @@ export class SessionReaders {
   setAntigravityHistoryRecovery(
     recover: AntigravityHistory["recoverColdHistory"],
     checkReplay: AntigravityHistory["checkHistoryReplay"],
+    runtimeBootId: string,
   ) {
     this.#antigravity.recoverColdHistory = recover;
     this.#antigravity.checkHistoryReplay = checkReplay;
+    this.#antigravity.recoveryBootId = runtimeBootId;
   }
 
   get antigravityWriter() {

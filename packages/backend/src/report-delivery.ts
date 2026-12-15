@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import type { LeadReportTarget } from "./orchestration/lead-report-transfer-types";
 import { randomUUID } from "node:crypto";
 import {
@@ -101,7 +102,9 @@ export type QueuedReportRouting = Pick<
   "kind" | "quitLaneId" | "sourceLaneIds" | "occurredAt" | "batchDeadline"
 >;
 
-export type LeadReportCanSend = (() => boolean) & { queueRouting?: QueuedReportRouting };
+export type LeadReportCanSend = ((database?: DatabaseSync) => boolean) & {
+  queueRouting?: QueuedReportRouting;
+};
 
 export type LeadReportOptions = {
   independent?: true;

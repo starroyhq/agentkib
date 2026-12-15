@@ -2,6 +2,7 @@ import {
   antigravityPermissionRequiresFullAccess,
   REMOTE_ERROR_CODES,
 } from "@agentkib/runtime-protocol";
+import type { SerialDispatchAuthority } from "../../sessions/serial-session-queue";
 import { antigravityChoices, antigravityOptionChoices } from "./antigravity-config-options";
 import { AntigravityLocalStore } from "./antigravity-local-store";
 import { withPersonStop } from "../../sessions/person-stop";
@@ -17,12 +18,9 @@ import {
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { observeRoleChanges } from "../../orchestration/role-changes";
 import {
-  claimManagedCommand,
-  dispatchManagedCommand,
-  finishManagedCommand,
-  managedSessionHasUnknownCommands,
   managedSessionHasPendingCommands,
   replayManagedCommand,
+  type ManagedDispatchCheck,
 } from "../../managed-ledger";
 import { canonicalize } from "../../paths";
 import { activityBlocks, assertActivityAllows } from "../../session-activity";
@@ -65,16 +63,19 @@ import type {
   AntigravitySessionHost,
 } from "./session-host";
 import {
+  AntigravityCommandClaim,
   antigravityUpgradeFrozen,
   antigravityWorkSlot,
-  dispatchAntigravityFirstPrompt,
   freezeAntigravityUpgrade,
+  recordAntigravityPreflightRefusal,
 } from "./upgrade-handoff";
 import {
   antigravityWriteGuard,
+  hasPendingAntigravityMaintenance,
   hasPendingAntigravityRecovery,
   recoverColdAntigravityHistory,
 } from "./recovery-progress";
+import { AntigravityReadmissionPending, hasAntigravityWriteConflict } from "./upgrade-work";
 import { antigravityPromptAdmission, hasUnconfirmedAntigravityClose } from "./recovery-attachment";
 import {
   AntigravityTargets,
@@ -199,6 +200,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         if (hasPendingAntigravityRecovery(host, { binding }))
           throw new AcpUndispatchedError("control-outcome-unconfirmed");
       },
+      host.runtimeBootId,
     );
     this.#listRecovery = new AntigravityListRecovery(
       host.store,
@@ -257,11 +259,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
 
   async control(
     value: Record<string, unknown>,
-    beforeNativeDispatch?: () => void,
+    beforeNativeDispatch?: ManagedDispatchCheck,
     restrictNativePolicy = false,
     // Only scheduler calls may translate host capacity into queue backoff.
-    authorize?: () => void,
-    authorizeDirect?: () => void,
+    authorize?: SerialDispatchAuthority,
+    authorizeDirect?: ManagedDispatchCheck,
   ) {
     const admit = () =>
       this.host.admitControl(value, (request, fingerprint) =>
@@ -297,11 +299,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
 
   sendDirect(
     value: Record<string, unknown>,
-    guard: (() => void) | undefined,
+    guard: ManagedDispatchCheck | undefined,
     restrictNativePolicy: boolean,
     traceWorker: boolean,
   ) {
-    const dispatch = (check?: () => void) =>
+    const dispatch = (check?: ManagedDispatchCheck) =>
       this.control(value, check, restrictNativePolicy, undefined, guard);
     return traceWorker && guard ? antigravityWorkerDispatch(dispatch, guard) : dispatch(guard);
   }
@@ -393,12 +395,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         reason: reason === "antigravity-cli-unavailable" ? reason : "workspace-unavailable",
       });
     }
-    const prior = claimManagedCommand(
-      this.host.dataDir,
-      request.requestId,
+    const claim = new AntigravityCommandClaim(
+      this.host,
+      request,
       `antigravity-create:${request.requestId}`,
       fingerprint,
-      request.deviceId,
       {
         operation: "create",
         workspaceId: request.workspaceId,
@@ -407,6 +408,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         claimedAt: Date.now(),
       },
     );
+    const prior = claim.claim();
     if (prior) return prior;
     let created: string | null = null;
     let runner: AntigravityManagedRunner | undefined;
@@ -509,20 +511,45 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       };
       if (created) this.#attachments.register(created, record);
       this.#settings.save(nativeId, runner.confirmedSettings);
+      const sharedLease = runner.sharedLease;
+      const verifyFirstPrompt = () => {
+        verify();
+        if (request.requireInteractivePermission) requireInteractiveMode(runner!);
+        if (!this.#canOpenForWrite() || this.host.launchRevision?.() !== launchRevision)
+          throw new AcpUndispatchedError("session-unavailable");
+        if (binding) this.#targets.verifyBinding(binding.sessionId, record!);
+      };
       await runner.send(
         request.prompt,
         Number(runner.snapshot().revision),
         () => {
-          verify();
+          verifyFirstPrompt();
           this.#settings.saved(nativeId);
-          if (request.requireInteractivePermission) requireInteractiveMode(runner!);
-          if (!this.#canOpenForWrite() || this.host.launchRevision?.() !== launchRevision)
-            throw new AcpUndispatchedError("session-unavailable");
-          if (binding) this.#targets.verifyBinding(binding.sessionId, record!);
-          dispatchAntigravityFirstPrompt(this.host, request, record!);
+          claim.dispatch(record);
           dispatched = true;
         },
-        binding ? { requestId: request.requestId, accepted: firstSend } : undefined,
+        binding && sharedLease
+          ? {
+              requestId: request.requestId,
+              accepted: firstSend,
+              writeGuard: antigravityWriteGuard(
+                this.host,
+                binding,
+                sharedLease,
+                verifyFirstPrompt,
+                {
+                  deadline,
+                  ownCommand: {
+                    requestId: request.requestId,
+                    fingerprint,
+                    deviceId: request.deviceId,
+                    lease: sharedLease,
+                    operation: "create",
+                  },
+                },
+              ),
+            }
+          : undefined,
       );
       void this.#observeDispatch(record);
       // Antigravity lists a session once it has a message; index it so that its ID resolves.
@@ -549,8 +576,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       registered = true;
       settleFirstSend(true);
       const outcome = result("accepted", { sessionId: created });
-      finishManagedCommand(this.host.dataDir, request.requestId, outcome);
-      return outcome;
+      return claim.settle(outcome);
     } catch (error) {
       if (!dispatched || (created !== null && error instanceof AcpUndispatchedError)) {
         const reason =
@@ -563,16 +589,40 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           reason,
           ...(created && { sessionId: created }),
         });
-        finishManagedCommand(this.host.dataDir, request.requestId, outcome);
-        return outcome;
+        return claim.settle(outcome);
       }
       return result("unknown", { reason: "control-outcome-unconfirmed" });
     } finally {
       if (!registered) {
         settleFirstSend(false);
         if (created) this.#attachments.forget(created, record);
-        if (runner?.sharedLease) await runner.closeShared().catch(() => undefined);
-        else runner?.close();
+        if (runner?.sharedLease) {
+          // If the final gate rejected the write, its authority is also needed to close.
+          // In particular a refusal due to lost ownership cannot justify a cleanup frame.
+          const current = record;
+          const binding = current?.binding;
+          if (!binding) await runner.closeShared().catch(() => undefined);
+          else {
+            const lease = runner.sharedLease;
+            await runner
+              .closeShared(
+                undefined,
+                undefined,
+                antigravityWriteGuard(
+                  this.host,
+                  binding,
+                  lease,
+                  () => {
+                    if (!this.#canOpenForWrite() || launchRevision !== this.host.launchRevision?.())
+                      throw new AcpUndispatchedError("session-unavailable");
+                    this.#targets.verifyBinding(binding.sessionId, current);
+                  },
+                  { deadline },
+                ),
+              )
+              .catch(() => undefined);
+          }
+        } else runner?.close();
       }
     }
   }
@@ -666,8 +716,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         const unknown =
           cached?.runner.snapshot().status === "outcome-unknown" ||
           hasUnconfirmedAntigravityClose(cached) ||
-          hasPendingAntigravityRecovery(this.host, target) ||
-          managedSessionHasUnknownCommands(this.host.dataDir, sessionId);
+          (target.binding && hasPendingAntigravityMaintenance(this.host, target.binding)) ||
+          hasAntigravityWriteConflict(this.host, target, sessionId);
         const current = readableRunner(cached, target);
         const snapshot = current?.snapshot() ?? {
           executionMode: "acp-managed",
@@ -792,7 +842,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (record.workspaceId !== workspaceId) return reject("workspace-not-allowed");
     const restartBlocked = (exceptRequestId?: string) =>
       hasUnconfirmedAntigravityClose(record) ||
-      managedSessionHasUnknownCommands(this.host.dataDir, sessionId, exceptRequestId) ||
+      hasAntigravityWriteConflict(this.host, record, sessionId, { exceptRequestId }) ||
       hasPendingAntigravityRecovery(this.host, record);
     if (restartBlocked()) return reject("control-outcome-unconfirmed");
     await this.#checkWritable(true, true);
@@ -853,7 +903,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   async #prepareControl(
     request: AntigravityControl,
     hold: { reservation?: AntigravityReservedSend },
-    authorize?: () => void,
+    authorize?: SerialDispatchAuthority,
     authorizeAttachment = authorize,
   ) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
@@ -863,19 +913,21 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new Error("stale-or-disabled-control");
     // Wait only for the replay already borrowing this session. Recheck the target before claim.
     if (request.operation === "send") await this.#targets.waitForIdleReplay(request.sessionId);
-    if (
-      hasUnconfirmedAntigravityClose(this.#attachments.get(request.sessionId)) ||
-      managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId)
-    )
+    if (hasUnconfirmedAntigravityClose(this.#attachments.get(request.sessionId)))
       throw new Error("control-outcome-unconfirmed");
     const target =
       request.operation === "send"
         ? await this.#targets.lookup(request.sessionId, false, "send")
         : await this.#targets.lookup(request.sessionId, true);
+    const writesIdleSession = request.operation === "send" || request.operation === "settings";
+    if (hasAntigravityWriteConflict(this.host, target, request.sessionId))
+      throw new AntigravityReadmissionPending();
     const executable = this.host.sessions.antigravityControlExecutable();
     if (
-      (request.operation === "send" || request.operation === "settings") &&
-      (antigravityUpgradeFrozen(this.host) || hasPendingAntigravityRecovery(this.host, target))
+      writesIdleSession &&
+      (antigravityUpgradeFrozen(this.host) ||
+        (target.binding && hasPendingAntigravityMaintenance(this.host, target.binding)) ||
+        (request.operation === "settings" && hasPendingAntigravityRecovery(this.host, target)))
     )
       throw new Error("control-outcome-unconfirmed");
     const cached = this.#attachments.get(request.sessionId);
@@ -892,7 +944,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           request.expectedRevision
     )
       throw new Error("stale-or-disabled-control");
-    const writesIdleSession = request.operation === "send" || request.operation === "settings";
     if (!before) {
       if (!writesIdleSession) throw new Error("session-not-running");
       if (
@@ -913,13 +964,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         if (this.#deletion.active(request.sessionId))
           throw new AcpUndispatchedError("session-busy");
         if (antigravityUpgradeFrozen(this.host) || hasPendingAntigravityRecovery(this.host, target))
-          throw new AcpUndispatchedError("control-outcome-unconfirmed");
+          throw new AntigravityReadmissionPending();
       };
       hold.reservation = await shared.owner.reserveSend(
         target.nativeId,
         shared.slotId,
         request.requestId,
         verify,
+        authorize,
       );
     }
     const attachment: ControlAttachment = {
@@ -956,10 +1008,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   async #executeControl(
     request: AntigravityControl,
     fingerprint: string,
-    beforeNativeDispatch: (() => void) | undefined,
+    beforeNativeDispatch: ManagedDispatchCheck | undefined,
     restrictNativePolicy: boolean,
-    authorize?: () => void,
-    authorizeDirect?: () => void,
+    authorize?: SerialDispatchAuthority,
+    authorizeDirect?: ManagedDispatchCheck,
   ) {
     const hold: { reservation?: AntigravityReservedSend } = {};
     try {
@@ -980,17 +1032,20 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   async #executePreparedControl(
     request: AntigravityControl,
     fingerprint: string,
-    beforeNativeDispatch: (() => void) | undefined,
+    beforeNativeDispatch: ManagedDispatchCheck | undefined,
     restrictNativePolicy: boolean,
     hold: { reservation?: AntigravityReservedSend },
-    authorize?: () => void,
-    authorizeDirect?: () => void,
+    authorize?: SerialDispatchAuthority,
+    authorizeDirect?: ManagedDispatchCheck,
   ) {
     const runtimeBootId = this.host.runtimeBootId;
     let prepared;
     try {
       // The final dispatch hook can consume a scheduler permit.
-      const revalidate = authorize ?? authorizeDirect;
+      const revalidate =
+        authorize ??
+        authorizeDirect ??
+        (request.operation === "settings" ? beforeNativeDispatch : undefined);
       prepared = await this.#prepareControl(
         request,
         hold,
@@ -1015,41 +1070,33 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         requestId: request.requestId,
         runtimeBootId,
       };
-      if (capacity) {
-        const prior = claimManagedCommand(
-          this.host.dataDir,
-          request.requestId,
-          request.sessionId,
+      if (capacity || (!authorize && reason === "control-outcome-unconfirmed"))
+        return recordAntigravityPreflightRefusal(
+          this.host,
+          {
+            ...request,
+            workspaceId: this.host.store.sessions.get(request.sessionId)?.workspace_id ?? null,
+          },
           fingerprint,
-          request.deviceId ?? null,
-          { operation: request.operation, runtimeBootId },
+          result,
         );
-        if (prior) return prior;
-        finishManagedCommand(this.host.dataDir, request.requestId, result);
-      }
       return result;
     }
     const { record, live, opened, revision } = prepared;
     if (activityBlocks(live, request.operation))
       return this.host.compactingRejection(request, runtimeBootId);
-    const claimed = claimManagedCommand(
-      this.host.dataDir,
-      request.requestId,
-      request.sessionId,
-      fingerprint,
-      request.deviceId ?? null,
-      {
-        operation: request.operation,
-        workspaceId: this.host.store.sessions.get(request.sessionId)?.workspace_id ?? null,
-        runtimeBootId,
-        expectedRevision: request.expectedRevision,
-        turnId: request.turnId ?? null,
-        nativeRequestId: request.approvalId ?? null,
-        executionMode: "antigravity-acp-managed",
-        ...antigravityWorkSlot(record),
-        ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
-      },
-    );
+    const claim = new AntigravityCommandClaim(this.host, request, request.sessionId, fingerprint, {
+      operation: request.operation,
+      workspaceId: this.host.store.sessions.get(request.sessionId)?.workspace_id ?? null,
+      runtimeBootId,
+      expectedRevision: request.expectedRevision,
+      turnId: request.turnId ?? null,
+      nativeRequestId: request.approvalId ?? null,
+      executionMode: "antigravity-acp-managed",
+      ...antigravityWorkSlot(record),
+      ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
+    });
+    const claimed = claim.claim();
     if (claimed) return claimed;
     let finishReport!: (accepted: boolean) => void;
     const sendAccepted = new Promise<boolean>((resolve) => {
@@ -1111,9 +1158,49 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         );
       }
       record.controlStarted = true;
-      if (!dispatched) dispatchManagedCommand(this.host.dataDir, request.requestId);
+      claim.dispatch();
       dispatched = true;
     };
+    const { binding, runner } = record;
+    const lease = runner.sharedLease;
+    let settingsFrameSubmitted = false;
+    const nativeWrite = (
+      operation: "send" | "stop" | "approve" | "settings",
+      check?: ManagedDispatchCheck,
+    ) =>
+      binding?.storageScope === "shared-slot" && lease
+        ? antigravityWriteGuard(
+            this.host,
+            binding,
+            lease,
+            (database) => {
+              if (
+                !this.#canOpenForWrite() ||
+                this.#attachments.get(request.sessionId) !== record ||
+                record.launchRevision !== this.host.launchRevision?.() ||
+                this.#deletion.active(request.sessionId)
+              )
+                throw new AcpUndispatchedError("stale-or-disabled-control");
+              this.#targets.verifyBinding(request.sessionId, record);
+              if (
+                this.#trajectoryVersion(record.nativeId, false, binding).cliDatabaseIdentity !==
+                record.idleCliVersion.cliDatabaseIdentity
+              )
+                throw new AcpUndispatchedError("session-open-elsewhere");
+              assertActivityAllows(runner.snapshot(), operation);
+              check?.(database);
+            },
+            {
+              ownCommand: {
+                requestId: request.requestId,
+                fingerprint,
+                deviceId: request.deviceId ?? null,
+                lease,
+                operation,
+              },
+            },
+          )
+        : undefined;
     try {
       if (request.operation === "send") {
         if (restrictNativePolicy) requireInteractiveMode(record.runner);
@@ -1137,28 +1224,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           record.idleCliVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity
         )
           throw new AcpUndispatchedError("session-open-elsewhere");
-        const { binding, runner } = record;
-        const lease = runner.sharedLease;
-        const writeGuard =
-          binding?.storageScope === "shared-slot" && lease
-            ? antigravityWriteGuard(
-                this.host,
-                binding,
-                lease,
-                () => {
-                  if (
-                    !this.#canOpenForWrite() ||
-                    this.#attachments.get(request.sessionId) !== record ||
-                    record.launchRevision !== this.host.launchRevision?.() ||
-                    this.#deletion.active(request.sessionId)
-                  )
-                    throw new AcpUndispatchedError("stale-or-disabled-control");
-                  this.#targets.verifyBinding(request.sessionId, record);
-                  verify();
-                },
-                { ownCommand: { requestId: request.requestId, fingerprint } },
-              )
-            : undefined;
+        const writeGuard = nativeWrite("send", (database) => {
+          (authorize ?? authorizeDirect)?.(database);
+          if (antigravityUpgradeFrozen(this.host)) throw new AntigravityReadmissionPending();
+          verify();
+        });
+        if (writeGuard) authorize?.holdPermitThroughWrite?.();
         await record.runner.send(
           prompt,
           writeRevision(),
@@ -1182,7 +1253,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         void this.#observeDispatch(record);
       } else if (request.operation === "stop") {
         if (typeof request.turnId !== "string") throw new Error("missing-turn");
-        await record.runner.stop(request.turnId, request.expectedRevision, beforeDispatch);
+        await record.runner.stop(
+          request.turnId,
+          request.expectedRevision,
+          beforeDispatch,
+          nativeWrite("stop", beforeNativeDispatch),
+        );
       } else if (request.operation === "approve") {
         if (
           request.approvalId === undefined ||
@@ -1197,6 +1273,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           request.decision,
           request.expectedRevision,
           beforeDispatch,
+          nativeWrite("approve", beforeNativeDispatch),
         );
       } else if (request.operation === "settings") {
         const { version, verify } = await this.#promptAdmission(
@@ -1229,6 +1306,18 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           ...(typeof request.model === "string" ? { model: request.model } : {}),
           ...(typeof request.effort === "string" ? { thought_level: request.effort } : {}),
           ...(typeof request.permissionMode === "string" ? { mode: request.permissionMode } : {}),
+        };
+        const guard = nativeWrite("settings", (database) => {
+          if (antigravityUpgradeFrozen(this.host)) throw new AntigravityReadmissionPending();
+          beforeNativeDispatch?.(database);
+        });
+        const settingsWriteGuard = guard && {
+          ...guard,
+          submit: (frame: () => void) =>
+            guard.submit(() => {
+              frame();
+              settingsFrameSubmitted = true;
+            }),
         };
         try {
           await record.runner.setOptions(
@@ -1265,9 +1354,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               beforeDispatch();
             },
             opened || request.expectedSettingsScope !== undefined,
+            settingsWriteGuard,
           );
         } catch (error) {
-          if (dispatched && error instanceof AcpUndispatchedError) {
+          if (
+            (guard ? settingsFrameSubmitted : dispatched) &&
+            error instanceof AcpUndispatchedError
+          ) {
             settingsReadbackFailed = true;
             record.runner.close();
           }
@@ -1287,13 +1380,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         requestId: request.requestId,
         runtimeBootId,
       };
-      finishManagedCommand(this.host.dataDir, request.requestId, result);
+      const settled = claim.settle(result);
       finishReport(true);
-      return result;
+      return settled;
     } catch (error) {
       finishReport(false);
       const outcomeUnknown =
-        (dispatched && !(request.operation === "send" && error instanceof AcpUndispatchedError)) ||
+        (dispatched && !(error instanceof AcpUndispatchedError)) ||
+        settingsReadbackFailed ||
         (!(error instanceof AcpUndispatchedError) &&
           record.runner.snapshot().status === "outcome-unknown");
       const result = {
@@ -1307,9 +1401,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       };
       // A failed readback can follow native writes. Keep that receipt unknown, but the
       // next operation must reconnect and restore the last verified settings before it writes.
-      if (!outcomeUnknown || settingsReadbackFailed)
-        finishManagedCommand(this.host.dataDir, request.requestId, result);
-      return result;
+      return !outcomeUnknown || settingsReadbackFailed ? claim.settle(result) : result;
     }
   }
 

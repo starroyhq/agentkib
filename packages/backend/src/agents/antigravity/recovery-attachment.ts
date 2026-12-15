@@ -1,3 +1,5 @@
+import type { DatabaseSync } from "node:sqlite";
+import type { ManagedDispatchCheck } from "../../managed-ledger";
 import {
   sharedSlotLeaseMatches,
   withSharedSlotReader,
@@ -42,7 +44,11 @@ export async function prepareAntigravityReattachment(
   target: LookupTarget,
   checks: {
     writable(): Promise<void>;
-    verify(lease?: SharedSlotLeaseHandle, observeOnly?: boolean): AntigravityTrajectoryVersion;
+    verify(
+      lease?: SharedSlotLeaseHandle,
+      observeOnly?: boolean,
+      database?: DatabaseSync,
+    ): AntigravityTrajectoryVersion;
     prove(): AntigravityTrajectoryVersion;
     reserveClose(lease: SharedSlotLeaseHandle): ReservedAntigravityClose;
     deadline?: number;
@@ -72,13 +78,13 @@ export async function prepareAntigravityReattachment(
   const lease = cached.runner.sharedLease;
   if (!lease) throw new AcpUndispatchedError("session-unavailable");
   const snapshot = cached.runner.snapshot();
-  const verifyClose = () => {
+  const verifyClose: ManagedDispatchCheck = (database) => {
     if (!cached.runner.client.transportOpen)
       throw new AcpUndispatchedError("control-outcome-unconfirmed");
     const current = cached.runner.snapshot();
     if (!current.sendEnabled || current.status !== "idle" || current.revision !== snapshot.revision)
       throw new AcpUndispatchedError("session-busy");
-    requireSameDatabase(checks.verify(lease), original);
+    requireSameDatabase(checks.verify(lease, false, database), original);
   };
   await checks.writable();
   verifyClose();

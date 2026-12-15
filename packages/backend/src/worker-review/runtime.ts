@@ -362,9 +362,12 @@ export class WorkerReviewRuntime {
     return reviews?.length ? { reviews } : {};
   }
 
-  canDispatch(lead: Lead, claim: WorkerReview): boolean {
+  canDispatch(lead: Lead, claim: WorkerReview, database?: DatabaseSync): boolean {
     if (!this.validAssignment(lead, claim)) return false;
-    const current = this.#read((ledger) => ledger.get(lead.sessionId, claim.exchange));
+    const read = (ledger: WorkerReviewLedger) => ledger.get(lead.sessionId, claim.exchange);
+    const current = database
+      ? WorkerReviewLedger.exists(database) && read(new WorkerReviewLedger(database))
+      : this.#read(read);
     return (
       !!current &&
       current.finishedAt === undefined &&

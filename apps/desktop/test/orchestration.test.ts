@@ -57,6 +57,8 @@ import {
   CodexOwnerWait,
   type OwnerWaitEntry,
 } from "../../../packages/backend/src/agents/codex/owner-wait";
+import { traceAntigravityAdmission } from "../../../packages/backend/src/agents/antigravity/admission-trace";
+import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { reportSessionLockEvidence } from "../../../packages/backend/src/session-lock-evidence";
 import { controlRequestFingerprint } from "../../../packages/backend/src/control-delivery-trace";
@@ -3443,6 +3445,145 @@ describe("Worker control outcomes", () => {
       });
     },
   );
+
+  it("correlates concurrent Antigravity dispatch refusals and scoped receipt evidence", async () => {
+    const root = directory();
+    const diagnostics = runtimeActivity.startLocalRuntimeDiagnostics(root);
+    cleanups.push(() => diagnostics.close());
+    const sessionIds = ["fixture-default", "fixture-shared"];
+    const ready = Promise.withResolvers<void>();
+    let arrived = 0;
+    const seenByHost: string[] = [];
+    const live: LaneHost["live"] = async (sessionId, intent) => {
+      if (intent === "send") {
+        if (++arrived === 2) ready.resolve();
+        await ready.promise;
+        traceAntigravityAdmission({ stage: "initial-live", result: "read" }, performance.now());
+      }
+      return {
+        sessionId,
+        workspaceId: "w1",
+        status: "idle",
+        revision: 3,
+        runtimeBootId: "boot",
+        sendEnabled: true,
+        approvals: [],
+        questions: [],
+      };
+    };
+    const { lanes } = host({
+      antigravityAcpEnabled: true,
+      session: (id) =>
+        sessionIds.includes(id) ? { agent: "antigravity", workspaceId: "w1", title: null } : null,
+      managed: async () => true,
+      live,
+      control: async ({ requestId, sessionId }) => {
+        seenByHost.push(requestId);
+        const result = sessionId === sessionIds[0] ? "external-writer" : "process-table-unverified";
+        for (let i = 0; i < 2; i++)
+          traceAntigravityAdmission(
+            { stage: "writer-evidence", result, check: "eligibility" },
+            performance.now(),
+          );
+        traceAntigravityAdmission(
+          { stage: "writer-evidence", result, check: "dispatch-check" },
+          performance.now(),
+        );
+        return {
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "session-open-elsewhere",
+        };
+      },
+    });
+    const orchestration = service(lanes, root, "boot-1", undefined, () => true);
+    await orchestration.assignWorkers({ ...OWNER, workers: sessionIds });
+    const replies = (
+      await Promise.all(
+        ["worker-1", "worker-2"].map((worker) =>
+          orchestration.call(LEAD, "worker_send", { worker, text: "private synthetic prompt" }),
+        ),
+      )
+    ).map(parse);
+    expect(replies).toEqual(
+      replies.map(() =>
+        expect.objectContaining({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "session-open-elsewhere",
+          requestId: expect.any(String),
+        }),
+      ),
+    );
+    expect(new Set(seenByHost)).toEqual(new Set(replies.map(({ requestId }) => requestId)));
+    for (const [index, reply] of replies.entries()) {
+      expect(
+        parse(
+          await orchestration.call(LEAD, "worker_read", {
+            worker: `worker-${index + 1}`,
+            requestId: reply.requestId,
+          }),
+        ),
+      ).toMatchObject({
+        receipt: { requestId: reply.requestId, controlOutcome: "not-dispatched" },
+      });
+    }
+    await diagnostics.close();
+    const contents = localRuntimeTracePaths(root)
+      .map((file) => {
+        try {
+          return readFileSync(file, "utf8");
+        } catch {
+          return "";
+        }
+      })
+      .join("");
+    expect(contents).not.toContain("private synthetic prompt");
+    for (const requestId of seenByHost) expect(contents).not.toContain(requestId);
+    const rows = contents
+      .trim()
+      .split("\n")
+      .map((row) => JSON.parse(row));
+    for (const [index, reply] of replies.entries()) {
+      const events = rows.filter(
+        (row) =>
+          row.kind === "antigravity-worker-admission" &&
+          row.requestFingerprint === controlRequestFingerprint(reply.requestId),
+      );
+      expect(events.map(({ stage, result, check }) => [stage, result, check])).toEqual([
+        ["initial-live", "read", undefined],
+        [
+          "writer-evidence",
+          index === 0 ? "external-writer" : "process-table-unverified",
+          "eligibility",
+        ],
+        [
+          "writer-evidence",
+          index === 0 ? "external-writer" : "process-table-unverified",
+          "dispatch-check",
+        ],
+      ]);
+      expect(rows).toContainEqual(
+        expect.objectContaining({
+          kind: "request",
+          method: "orchestration.worker",
+          operation: "worker_send",
+          stage: "worker-control",
+          reason: "session-open-elsewhere",
+          requestFingerprint: controlRequestFingerprint(reply.requestId),
+        }),
+      );
+      expect(rows).toContainEqual(
+        expect.objectContaining({
+          kind: "control-delivery",
+          stage: "worker-receipt",
+          state: "not-dispatched",
+          evidence: "orchestration-refusal",
+          requestFingerprint: controlRequestFingerprint(reply.requestId),
+        }),
+      );
+    }
+  });
 
   it.each(["worker_send", "worker_stop"] as const)(
     "preserves and records the unknown phase without exposing an exception from %s",

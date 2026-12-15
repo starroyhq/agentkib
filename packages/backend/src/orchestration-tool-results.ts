@@ -1,4 +1,8 @@
-import { controlRequestFingerprint } from "./control-delivery-trace";
+import {
+  controlRequestFingerprint,
+  currentWorkerAdmissionFingerprint,
+  withWorkerSendTrace,
+} from "./control-delivery-trace";
 import { withSessionLockEvidence, type SessionLockEvidence } from "./session-lock-evidence";
 import {
   REMOTE_CONTROL_OUTCOMES,
@@ -75,9 +79,11 @@ function traceWorkerControl(
     (reason === codes.workerNotControllable && evidence !== undefined)
       ? evidence
       : undefined;
-  const requestFingerprint = lockDecision
-    ? (controlRequestFingerprint(ack.requestId) ?? controlRequestFingerprint(requestId))
-    : undefined;
+  const requestFingerprint =
+    currentWorkerAdmissionFingerprint() ??
+    (lockDecision
+      ? (controlRequestFingerprint(ack.requestId) ?? controlRequestFingerprint(requestId))
+      : undefined);
   const trace = {
     kind: "request" as const,
     method: LOCAL_RUNTIME_TRACE_WORKER_METHOD,
@@ -118,11 +124,13 @@ export async function observeWorkerTool(
 ): Promise<EndpointResult> {
   if (!isTraceWorkerWrite(name) || workerToolReadOnly(name, input)) return call();
   const started = performance.now();
-  return withSessionLockEvidence(async (read) => {
-    const result = await call();
-    traceWorkerControl(name, "worker-control", started, result, read(), input.requestId);
-    return result;
-  });
+  const observe = () =>
+    withSessionLockEvidence(async (read) => {
+      const result = await call();
+      traceWorkerControl(name, "worker-control", started, result, read(), input.requestId);
+      return result;
+    });
+  return name === "worker_send" ? withWorkerSendTrace(observe) : observe();
 }
 
 export function workerToolTransportFailure(

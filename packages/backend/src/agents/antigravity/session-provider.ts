@@ -543,9 +543,16 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             request.workspaceId,
             listed,
           );
-          store.sync(request.workspaceId, "antigravity", indexed.sessions, !indexed.incomplete, undefined, {
-            sessions: indexed.retainedSessionIds,
-          });
+          store.sync(
+            request.workspaceId,
+            "antigravity",
+            indexed.sessions,
+            !indexed.incomplete,
+            undefined,
+            {
+              sessions: indexed.retainedSessionIds,
+            },
+          );
           const id = store.id("antigravity", nativeId);
           if (store.get(id)?.workspace_id === request.workspaceId) created = id;
         } else await new Promise((resolve) => setTimeout(resolve, 500));

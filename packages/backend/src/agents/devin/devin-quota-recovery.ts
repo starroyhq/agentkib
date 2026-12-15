@@ -45,6 +45,8 @@ type Turn = {
 };
 type Hold = Authority & {
   limit: UsageLimit;
+  /** A read that fills in the same quota window preserves the existing personal opportunity. */
+  personalEpoch: object;
   account?: string;
   pending?: boolean;
   attempt?: string;
@@ -94,7 +96,8 @@ export class DevinQuotaRecovery {
     const saved = readManagedUsageLimit(this.host.dataDir, id);
     if (
       !saved ||
-      (Date.now() - saved.savedAt >= UNKNOWN_LIMIT_AGE && !this.host.usageLeadAuthority?.(id))
+      (Date.now() - saved.savedAt >= UNKNOWN_LIMIT_AGE &&
+        this.host.usageLeadAuthority?.(id)?.generation === undefined)
     )
       return null;
     const limit = parseUsageLimit(saved.limit, "devin");
@@ -128,6 +131,7 @@ export class DevinQuotaRecovery {
         authority.binding === undefined
           ? { ...limit, continueAt: null, manual: "restarted" }
           : limit,
+      personalEpoch: {},
       account,
     };
   }
@@ -259,7 +263,10 @@ export class DevinQuotaRecovery {
     if (!hold) return;
     const proof = this.#authority(id);
     const current = () => {
-      if (this.#limits.get(id) !== hold || this.#writtenAttempt(id, hold)) return false;
+      const active = this.#limits.get(id);
+      if (active?.personalEpoch !== hold.personalEpoch || this.#writtenAttempt(id, active)) {
+        return false;
+      }
       const authority = this.#matchingAuthority(id, proof);
       const reason = authority?.lead?.pauseReason;
       try {
@@ -334,6 +341,7 @@ export class DevinQuotaRecovery {
     this.#install(id, {
       ...hold,
       limit: { ...hold.limit, continueAt: null, manual },
+      personalEpoch: {},
       pending: false,
       checking: false,
       attempt: undefined,
@@ -351,7 +359,7 @@ export class DevinQuotaRecovery {
     const lead = this.host.usageLeadAuthority?.(id);
     const authority = { binding: this.host.route(id), launch: this.host.launchRevision?.(), lead };
     const pausedForQuota = lead?.pauseReason === "usage-limit";
-    const worker = source === "delegated" && !lead;
+    const worker = source === "delegated" && lead?.generation === undefined;
     let hold: Hold | null;
     try {
       hold = this.#restore(id);
@@ -454,7 +462,11 @@ export class DevinQuotaRecovery {
             bootId: this.host.runtimeBootId,
             autoContinue: false,
           });
-          this.#install(id, { ...current, limit: { ...limit, manual: "restarted" } });
+          this.#install(id, {
+            ...current,
+            limit: { ...limit, manual: "restarted" },
+            personalEpoch: {},
+          });
         }
       }
       return;

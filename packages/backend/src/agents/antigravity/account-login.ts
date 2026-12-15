@@ -78,6 +78,7 @@ export async function launchAntigravityAccountLogin(
   environment: NodeJS.ProcessEnv,
   dataDir: string,
   permit: () => number | undefined,
+  check?: () => void,
 ) {
   if (process.platform !== "darwin") throw new Error("platform-unsupported");
   const login = antigravityLoginGate(environment);
@@ -86,6 +87,7 @@ export async function launchAntigravityAccountLogin(
   await login.gate.launch(login, (pending) =>
     launchAccountTerminal(commands, environment, async () => {
       const launch = await prepareAntigravityAccountLogin(environment, permit);
+      check?.();
       // The gate now holds our own exclusive terminal reservation.
       const reason = leaseBlock(inspectRoot(environment, dataDir));
       if (reason) throw new AccountLoginBlocked(reason);

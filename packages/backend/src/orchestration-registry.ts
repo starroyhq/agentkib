@@ -449,7 +449,7 @@ export class LeadRegistry {
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       database.exec("COMMIT");
       if (previousAuthority !== usageAuthorityKey(lead)) this.#usagePauseEpochs.delete(sessionId);
-      if (previousOwner !== usageOwnerKey(lead)) this.#usageOwnerEpochs.delete(sessionId);
+      if (previousOwner !== usageOwnerKey(lead)) this.#usageOwnerEpochs.set(sessionId, {});
       publishRoleChanges(this.dataDir, previousRoles, roleSnapshot(lead));
       if (trimmed) console.warn(`AgentKib trimmed ${trimmed} released Worker task identities`);
       for (const id of settled) notifyManagedCommandResolution(this.dataDir, id);
@@ -534,25 +534,22 @@ export class LeadRegistry {
 
   /** Native continuation rechecks the same registration and device after every await. */
   usageAuthority(id: string) {
-    return (
-      withManagedLedgerReader(this.dataDir, (database) => {
-        if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
-          return;
-        const lead = this.readReportLead(database, id);
-        if (!lead) return;
-        let pauseEpoch = this.#usagePauseEpochs.get(id);
-        if (!pauseEpoch) this.#usagePauseEpochs.set(id, (pauseEpoch = {}));
-        let ownerEpoch = this.#usageOwnerEpochs.get(id);
-        if (!ownerEpoch) this.#usageOwnerEpochs.set(id, (ownerEpoch = {}));
-        return {
-          generation: lead.createdAt,
-          deviceId: lead.deviceId,
-          pauseReason: lead.paused ? (lead.reason ?? "paused") : null,
-          pauseEpoch,
-          ownerEpoch,
-        };
-      }) ?? undefined
-    );
+    const lead = withManagedLedgerReader(this.dataDir, (database) => {
+      if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
+        return this.readReportLead(database, id);
+    });
+    const ownerEpoch = this.#usageOwnerEpochs.get(id);
+    // A role round trip must invalidate outstanding evidence even when both endpoints have no lead.
+    if (!lead) return ownerEpoch ? { ownerEpoch } : undefined;
+    let pauseEpoch = this.#usagePauseEpochs.get(id);
+    if (!pauseEpoch) this.#usagePauseEpochs.set(id, (pauseEpoch = {}));
+    return {
+      generation: lead.createdAt,
+      deviceId: lead.deviceId,
+      pauseReason: lead.paused ? (lead.reason ?? "paused") : null,
+      pauseEpoch,
+      ownerEpoch,
+    };
   }
 
   userDelegationPaused(sessionId: string): boolean {

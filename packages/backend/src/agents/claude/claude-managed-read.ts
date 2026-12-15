@@ -571,8 +571,8 @@ export class ClaudeManagedReadOwner {
     void this.shutdown().catch(() => undefined);
   }
 
-  launchLogin(scope?: string) {
-    return this.#login.launch(this.#home(), scope, () => this.#installationExecutable());
+  launchLogin(scope?: string, check?: () => void) {
+    return this.#login.launch(this.#home(), scope, () => this.#installationExecutable(), check);
   }
 
   async applyLoginRecovery(scope: string, generation: string, id: string): Promise<boolean> {
@@ -4128,9 +4128,12 @@ export class ClaudeManagedReadOwner {
       this.#observed.add(id);
   }
 
-  *runningSessionIds(): Iterable<string> {
-    for (const [id, runner] of this.#runners)
+  *runningSessionIds(inspect?: (id: string) => void): Iterable<string> {
+    if (inspect) this.#starting.forEach(inspect);
+    for (const [id, runner] of this.#runners) {
+      if (inspect && runner.blocksLogin) inspect(id);
       if (runner.hasWorker && !runner.isRetiring && runner.state.status === "running") yield id;
+    }
   }
 
   async #stopForExternalOwner(

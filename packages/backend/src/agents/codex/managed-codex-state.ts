@@ -103,6 +103,7 @@ export class ManagedCodexState {
   /** The limit as the person sees it, and the continue armed for it (`usage-limit.ts`). */
   #usageLimit: UsageLimitView | null = null;
   #turnsStarted = 0;
+  #pendingStarts = new Set<string>();
   #workspaceResumeRestriction = false;
   #lastTurnOutcome: NonNullable<ReturnType<typeof codexTurnMeta>>["outcome"] | undefined;
 
@@ -161,6 +162,20 @@ export class ManagedCodexState {
   /** Native turns seen starting, for an operation whose reply precedes its turn. */
   get turnsStarted(): number {
     return this.#turnsStarted;
+  }
+
+  // Account launch waits across the RPC gap, including compaction's early
+  // acknowledgement. No speculative turn is published or counted as running.
+  get pendingTurnStart(): boolean {
+    return this.#pendingStarts.size > 0;
+  }
+
+  noteTurnDispatch(requestId: string): void {
+    this.#pendingStarts.add(requestId);
+  }
+
+  settleTurnDispatch(requestId: string): void {
+    this.#pendingStarts.delete(requestId);
   }
 
   get reason(): string | null {
@@ -318,6 +333,7 @@ export class ManagedCodexState {
         }
         this.#turn = requiredString(turn.id, "invalid-turn");
         this.#turnsStarted += 1;
+        this.#pendingStarts.clear();
         this.#lastTurn = this.#turn;
         for (const [key, id] of this.#compactions)
           if (id !== this.#turn) this.#compactions.delete(key);
@@ -862,6 +878,7 @@ export class ManagedCodexState {
       throw new Error("stale-or-disabled-control");
     this.#turn = turnId;
     this.#lastTurn = turnId;
+    this.#pendingStarts.clear();
     this.#planProgress = null;
     this.#status = "running";
     this.#reason = null;

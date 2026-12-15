@@ -305,7 +305,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     pending = id;
     if (read("turn-approval")) return send({ jsonrpc: "2.0", id: "devin-approval", method: "session/request_permission", params: {
       sessionId: params.sessionId,
-      toolCall: { toolCallId: "read-notes", title: "Read notes", kind: "read" },
+      toolCall: {
+        toolCallId: "read-notes", title: "Read notes", kind: "read",
+        rawInput: { path: path.join(${JSON.stringify(workspace)}, "notes.md") },
+      },
       options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }],
     } });
     return void turn();
@@ -2585,7 +2588,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       expect(f.log("prompts.log")).toBe("Initial\nCheck quota again\n");
     });
 
-    function quotaProject(observeEvent?: (event: Event) => void) {
+    function quotaProject(observeEvent?: (event: Event) => void, designated = true) {
       let orchestration: OrchestrationService;
       const f = fixture((id) => orchestration?.userDelegationPaused(id) === true, {
         usageLeadAuthority: (id) => orchestration?.usageLeadAuthority(id),
@@ -2632,14 +2635,15 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         },
       );
       cleanups.push(() => orchestration.close());
-      orchestration.registry.create({
-        sessionId: f.id,
-        deviceId: "phone",
-        createdAt: new Date().toISOString(),
-        paused: false,
-        reason: null,
-        scope: defaultLeadScope(["workspace"]),
-      });
+      if (designated)
+        orchestration.registry.create({
+          sessionId: f.id,
+          deviceId: "phone",
+          createdAt: new Date().toISOString(),
+          paused: false,
+          reason: null,
+          scope: defaultLeadScope(["workspace"]),
+        });
       let recovery: Promise<void> | void;
       const scheduledLimit = Promise.withResolvers<void>();
       const manualLimit = Promise.withResolvers<void>();
@@ -2920,6 +2924,143 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
           expect(f.log("prompts.log")).toBe("Initial\n");
           expect(orchestration.status(f.id)?.reportDeliveries).toMatchObject([{ reportId }]);
         }
+      },
+    );
+
+    it.each(["query", "reservation", "FIFO permit"] as const)(
+      "revokes an ordinary Devin session's quota %s across a lead role round trip",
+      async (kind) => {
+        vi.useFakeTimers({
+          toFake: ["setTimeout", "clearTimeout", "Date"],
+          shouldAdvanceTime: true,
+        });
+        vi.spyOn(Math, "random").mockReturnValue(0);
+        const { f, orchestration, run, observe } = quotaProject(undefined, false);
+        const panel = Promise.withResolvers<devinUsage.DevinUsageWindow[] | null>();
+        const started = Promise.withResolvers<void>();
+        const terminal = vi.spyOn(DevinQuotaRecovery.prototype, "terminal");
+        vi.spyOn(devinUsage, "readDevinUsage").mockImplementationOnce(() => {
+          started.resolve();
+          return panel.promise;
+        });
+        const fifo = kind === "FIFO permit";
+        const resetsAt = minuteAfter(60 * 60_000);
+        const read = () =>
+          panel.resolve(fifo ? null : [{ label: "Daily", usedPercent: 100, resetsAt }]);
+        f.turn({ hold: fifo, stderr: DAILY_QUOTA, code: 1 });
+        await run(async () => {
+          const result = await f.send("Initial");
+          if (fifo) {
+            await f.control("queue-add", { text: "Earlier" });
+            f.turn({ stderr: DAILY_QUOTA, code: 1 });
+          }
+          return result;
+        });
+        await started.promise;
+        if (kind !== "query") {
+          read();
+          await terminal.mock.results[0]?.value;
+          expect(f.web.leadUsage(f.id)).toBe(fifo ? "manual" : "scheduled");
+        }
+        let prepared: Awaited<ReturnType<typeof prepareNext>> | undefined;
+        if (fifo) {
+          expect(await f.control("send", { allowQueue: true, text: "Later" })).toMatchObject({
+            accepted: true,
+            queuedSubmission: { status: "pending" },
+          });
+          prepared = await prepareNext(f);
+        }
+        expect(orchestration.status(f.id)).toBeFalsy();
+        orchestration.designate({
+          sessionId: f.id,
+          deviceId: "desktop-local",
+          workspaceId: "workspace",
+        });
+        orchestration.pause(f.id);
+        expect(orchestration.resume(f.id, "phone").deviceId).toBe("phone");
+        expect(await orchestration.release(f.id)).toBe(true);
+        expect(orchestration.status(f.id)).toBeFalsy();
+        if (kind === "query") {
+          read();
+          await terminal.mock.results[0]?.value;
+        }
+        f.turn();
+        const ended = Promise.withResolvers<void>();
+        observe(() => ended.resolve());
+        if (prepared) {
+          const result = await f.web.serialSchedule(prepared);
+          if (result.accepted) await ended.promise;
+          expect(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+          expect(
+            await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+          ).toMatchObject({
+            data: [{ text: "Earlier" }, { text: "Later" }],
+          });
+        } else {
+          await vi.advanceTimersByTimeAsync(resetsAt + 31_000 - Date.now());
+          if (f.web.leadUsage(f.id) === "checking") await ended.promise;
+          expect(readManagedUsageLimit(f.root, f.id)?.limit.continueAt).toBeNull();
+        }
+        expect(f.web.leadUsage(f.id)).toBe("manual");
+        expect(f.log("prompts.log")).toBe("Initial\n");
+      },
+    );
+
+    it.each([false, true])(
+      "keeps a personal Devin FIFO opportunity when the same hold's probe settles (reset found: %s)",
+      async (hasReset) => {
+        vi.useFakeTimers({
+          toFake: ["setTimeout", "clearTimeout", "Date"],
+          shouldAdvanceTime: true,
+        });
+        vi.spyOn(Math, "random").mockReturnValue(0);
+        const { f, run, observe } = quotaProject();
+        const panel = Promise.withResolvers<devinUsage.DevinUsageWindow[] | null>();
+        const started = Promise.withResolvers<void>();
+        const terminal = vi.spyOn(DevinQuotaRecovery.prototype, "terminal");
+        vi.spyOn(devinUsage, "readDevinUsage").mockImplementationOnce(() => {
+          started.resolve();
+          return panel.promise;
+        });
+        f.turn({ hold: true, stderr: DAILY_QUOTA, code: 1 });
+        await run(async () => {
+          const result = await f.send("Initial");
+          await f.control("queue-add", { text: "Earlier" });
+          f.turn({ stderr: DAILY_QUOTA, code: 1 });
+          return result;
+        });
+        await started.promise;
+        expect(await f.control("send", { allowQueue: true, text: "Later" })).toMatchObject({
+          accepted: true,
+          queuedSubmission: { status: "pending" },
+        });
+        const [before] = await f.web.serialScheduleList();
+        expect(before.next).toBeTruthy();
+        const prepared = hasReset ? undefined : await prepareNext(f);
+        const resetsAt = minuteAfter(60 * 60_000);
+        panel.resolve(hasReset ? [{ label: "Daily", usedPercent: 100, resetsAt }] : null);
+        expect(terminal.mock.results[0]?.value).toBeInstanceOf(Promise);
+        await terminal.mock.results[0]?.value;
+        f.turn();
+        if (hasReset) {
+          const ended = Promise.withResolvers<void>();
+          observe(() => ended.resolve());
+          const controls = vi.spyOn(f.web.devinSessionProvider(), "control");
+          await vi.advanceTimersByTimeAsync(resetsAt + 31_000 - Date.now());
+          const automatic = controls.mock.calls.filter(([, , source]) => source === "continuation");
+          if (automatic.length) await ended.promise;
+          expect(automatic).toHaveLength(0);
+          const [after] = await f.web.serialScheduleList();
+          expect(after.next).toMatchObject({ itemId: before.next!.itemId });
+        }
+        expect(f.log("prompts.log")).toBe("Initial\n");
+        await run(() => (prepared ? f.web.serialSchedule(prepared) : dispatchNext(f)));
+        expect(f.log("prompts.log")).toBe("Initial\nEarlier\n");
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        ).toMatchObject({
+          data: [{ text: "Later", status: "pending" }],
+        });
       },
     );
 

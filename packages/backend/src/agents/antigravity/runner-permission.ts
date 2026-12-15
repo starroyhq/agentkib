@@ -1,4 +1,5 @@
 import path from "node:path";
+import { acpPermissionLine } from "../acp/permission-request";
 import { isRecord } from "./antigravity-frame-value";
 import { CONFIGURED_MCP_TOOL, isCliMcpToolName } from "./antigravity-cli-tool-call";
 import { sanitizeHandoffExport } from "../../session-handoff";
@@ -71,8 +72,9 @@ function noParentSegment(value: string): boolean {
 function samePermissionPath(left: string, right: string, cwd: string | null): boolean {
   if (!visible(left) || !visible(right) || !noParentSegment(left) || !noParentSegment(right))
     return false;
+  if (!cwd && path.isAbsolute(left) !== path.isAbsolute(right)) return false;
   const normalize = (value: string) =>
-    path.resolve(path.isAbsolute(value) ? value : (cwd ?? "/"), value);
+    path.isAbsolute(value) ? path.normalize(value) : path.join(cwd ?? "", value);
   return normalize(left) === normalize(right);
 }
 
@@ -92,9 +94,7 @@ function permissionLocationsMatch(
         paths.some((known) => samePermissionPath(location.path as string, known, cwd)) &&
         (location.line === undefined ||
           location.line === null ||
-          (Number.isInteger(location.line) &&
-            Number(location.line) >= 0 &&
-            Number(location.line) <= 0xffff_ffff)),
+          acpPermissionLine(location.line) !== undefined),
     )
   );
 }
@@ -156,7 +156,15 @@ export function projectPermissionToolCall(
   const mcp = configuredMcp || (cli && source.kind === "other" && isCliMcpToolName(source.name));
   let projected: JsonRecord;
   try {
-    const encoded = JSON.stringify(source, (_key, value: unknown) => {
+    const locations = Array.isArray(source.locations)
+      ? source.locations.map((location) => {
+          if (!isRecord(location) || location.line == null) return location;
+          const line = acpPermissionLine(location.line);
+          if (line === undefined) throw new Error("unreviewable Antigravity location");
+          return { ...location, line };
+        })
+      : source.locations;
+    const encoded = JSON.stringify({ ...source, locations }, (_key, value: unknown) => {
       if (!mcp) return value;
       // ACP preserves wire integers. The Web card must show their exact value.
       const display = typeof value === "bigint" ? Number(value) : value;
@@ -193,12 +201,23 @@ export function projectPermissionToolCall(
   }
   let actionVisible = false;
   if (["execute", "command", "terminal", "shell"].includes(String(kind)) && isRecord(input)) {
-    const command = [input.command, input.cmd, input.script].some(visible);
+    const commands = [input.command, input.cmd, input.script].filter((part) => part !== undefined);
     const args = [input.args, input.arguments].filter((part) => part !== undefined);
-    const cwd = input.cwd ?? input.workingDirectory;
+    const directories = [input.cwd, input.workingDirectory].filter((part) => part !== undefined);
+    const cwd = directories[0];
     actionVisible =
-      command &&
+      (projected.content == null ||
+        (Array.isArray(projected.content) && projected.content.length === 0)) &&
+      (projected.locations == null ||
+        (Array.isArray(projected.locations) && projected.locations.length === 0)) &&
+      Object.keys(input).every((key) =>
+        ["command", "cmd", "script", "args", "arguments", "cwd", "workingDirectory"].includes(key),
+      ) &&
+      commands.length === 1 &&
+      visible(commands[0]) &&
+      args.length <= 1 &&
       args.every((part) => Array.isArray(part) && part.every(visible)) &&
+      directories.length <= 1 &&
       (cwd === undefined ||
         (typeof cwd === "string" &&
           visible(cwd) &&

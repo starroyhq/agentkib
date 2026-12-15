@@ -2073,10 +2073,11 @@ export class ClaudeBridge {
     return registration.ready(this.#leadTools(sessionId, connection));
   }
 
-  *runningSessionIds(): Iterable<string> {
+  *runningSessionIds(inspect?: (id: string) => void): Iterable<string> {
     for (const [id, connection] of this.#connections) {
-      if (!connection.gap && connection.snapshot?.status === "running" && this.#online(id))
-        yield id;
+      if (connection.gap || !this.#online(id)) continue;
+      if (connection.snapshot?.status === "waiting") inspect?.(id);
+      if (connection.snapshot?.status === "running") yield id;
     }
   }
 

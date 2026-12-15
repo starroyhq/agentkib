@@ -1439,6 +1439,78 @@ describe("Codex account launch guard", () => {
     expect(f.servers).toHaveLength(0);
   });
 
+  it.each(["active", "locked", "idle", "removed"] as const)(
+    "uses the preferred index for login when its row is %s",
+    async (current) => {
+      const f = fixture(true);
+      writer(f);
+      externalTurn(f);
+      const file = path.join(f.home, "sessions", `rollout-${nativeId}.jsonl`);
+      const older = path.join(f.home, "sessions", "previous.jsonl");
+      writeFileSync(older, f.history);
+      if (current === "idle") writeFileSync(file, f.history);
+      const old = new DatabaseSync(path.join(f.home, "state_1.sqlite"));
+      try {
+        old.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)");
+        old.prepare("INSERT INTO threads VALUES(?, ?)").run(nativeId, older);
+      } finally {
+        old.close();
+      }
+      const selected = new DatabaseSync(path.join(f.home, "state_5.sqlite"));
+      const provider = f.web.codexSessionProvider();
+      try {
+        if (current === "locked") selected.exec("BEGIN EXCLUSIVE");
+        if (current === "removed") selected.prepare("DELETE FROM threads WHERE id=?").run(nativeId);
+        const result = provider.accountBlock!();
+        if (current === "locked") await expect(result).rejects.toThrow("account_unavailable");
+        else
+          await expect(result).resolves.toEqual(
+            current === "active" ? { reason: "running-turn", count: 1 } : undefined,
+          );
+        expect(f.servers).toHaveLength(0);
+      } finally {
+        if (current === "locked") selected.exec("ROLLBACK");
+        selected.close();
+      }
+    },
+  );
+
+  it.each(["empty", "new entry", "unconfirmed"] as const)(
+    "rechecks an early native queue after the batch when it becomes %s",
+    async (firstQueue) => {
+      const f = fixture(true);
+      const record = managedThread(f);
+      saveManagedRecord(f.root, record);
+      saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: randomUUID() });
+      f.setServerUserAgent("agentkib/0.167.0");
+      let first: string | undefined;
+      let secondObserved = false;
+      const reads: string[] = [];
+      f.intercept((method, params) => {
+        if (method !== "thread/queue/list") return;
+        const id = String(params.threadId);
+        expect(params.limit).toBe(1);
+        first ??= id;
+        reads.push(id);
+        if (id !== first) secondObserved = true;
+        if (id !== first || !secondObserved || firstQueue === "empty")
+          return { data: [], nextCursor: null };
+        if (firstQueue === "unconfirmed") throw new CodexAppServerTimeout();
+        return { data: [{ id: "new-queue-item" }], nextCursor: null };
+      });
+      const result = f.web.codexSessionProvider().accountBlock!();
+      if (firstQueue === "unconfirmed") await expect(result).rejects.toThrow();
+      else
+        await expect(result).resolves.toEqual(
+          firstQueue === "new entry" ? { reason: "codex-native-queue" } : undefined,
+        );
+      expect(reads).toHaveLength(4);
+      expect(reads.at(0)).toBe(reads.at(-1));
+      expect(f.methods).not.toContain("thread/resume");
+      expect(f.servers).toHaveLength(1);
+    },
+  );
+
   it.each(["released lock", "absent index row"] as const)(
     "rechecks the %s without reusing a recent empty observation",
     async (prior) => {

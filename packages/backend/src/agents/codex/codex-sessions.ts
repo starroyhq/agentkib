@@ -381,9 +381,12 @@ export class CodexSessions {
       throw error;
     }
   }
-  #stateDatabases(home: string): string[] {
+  stateIndexFiles(home: string): string[] {
     const current = this.databases(home);
-    const databases = current.length ? current : this.databases(path.join(home, "sqlite"));
+    return current.length ? current : this.databases(path.join(home, "sqlite"));
+  }
+  #stateDatabases(home: string): string[] {
+    const databases = this.stateIndexFiles(home);
     this.#state.keep(databases);
     return databases;
   }

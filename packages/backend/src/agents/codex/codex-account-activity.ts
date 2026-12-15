@@ -51,8 +51,8 @@ type QueueOwner = {
 };
 
 async function queued(session: CodexAppServerSession, threadId: string) {
-  // The first supported writer predates native queues. For every other
-  // release only an unambiguous empty reply permits account handoff.
+  // Compatibility: The first supported Codex writer predates native queues.
+  // Every later release must return an unambiguous empty page.
   if (codexServerVersion(session.userAgent) === MINIMUM_CODEX_WRITER_VERSION) return false;
   const result = await session.request("thread/queue/list", { threadId, limit: 1 }, undefined, 650);
   if (!result || typeof result !== "object" || !("data" in result) || !Array.isArray(result.data))
@@ -115,30 +115,38 @@ export async function codexAccountBlock(
   }
   if (!cold.size && !connected.size) return;
   const blocked = { reason: "codex-native-queue" } as const;
+  const signal = AbortSignal.timeout(5_000);
+  const checkQueues = async (coldReader?: CodexAppServerSession) => {
+    const inspect = (server: CodexAppServerSession, id: string) => {
+      host.assertOpen();
+      signal.throwIfAborted();
+      return queued(server, id);
+    };
+    const anyColdQueued = async (ids: Iterable<string>) => {
+      if (!coldReader) return false;
+      for (const id of ids) if (await inspect(coldReader, id)) return true;
+      return false;
+    };
+    const anyConnectedQueued = async () =>
+      (await Promise.all([...connected].map(([id, server]) => inspect(server, id)))).some(Boolean);
+    if ((await anyColdQueued(cold)) || (await anyConnectedQueued())) return blocked;
+    // Without an atomic profile-wide queue snapshot, recheck the first reads
+    // after the whole batch, with the earliest cold thread checked last.
+    if (
+      cold.size + connected.size > 1 &&
+      ((await anyConnectedQueued()) || (await anyColdQueued([...cold].reverse())))
+    )
+      return blocked;
+  };
+  let pending: typeof blocked | undefined;
   if (cold.size) {
     const executable = codexExecutable(environment);
     if (!executable) throw new Error("account_unavailable");
-    // One bounded reader in the login profile for all cold threads. No
-    // writer leases, thread/resume, queue contents in responses or traces.
-    const signal = AbortSignal.timeout(5000);
-    const pending = await withCodexAccountServer(
-      executable,
-      environment,
-      signal,
-      async (server) => {
-        for (const id of cold) {
-          host.assertOpen();
-          signal.throwIfAborted();
-          if (await queued(server, id)) return true;
-        }
-        return false;
-      },
-    );
-    signal.throwIfAborted();
-    if (pending) return blocked;
-  }
-  const pending = await Promise.all([...connected].map(([id, session]) => queued(session, id)));
+    // One bounded reader, with no writer leases or thread/resume.
+    pending = await withCodexAccountServer(executable, environment, signal, checkQueues);
+  } else pending = await checkQueues();
+  signal.throwIfAborted();
   host.assertOpen();
-  // Queue reads (including cold server shutdown) may outlive the first observation.
-  return pending.some(Boolean) ? blocked : activity();
+  // Queue reads and cold server shutdown may outlive the first observation.
+  return pending ?? activity();
 }

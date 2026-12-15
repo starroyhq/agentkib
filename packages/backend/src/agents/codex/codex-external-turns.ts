@@ -715,9 +715,12 @@ function readThreadIndex(
   purpose: "display" | "account",
 ) {
   const strict = purpose === "account";
-  const current = codex.databases(home);
+  const files = codex.stateIndexFiles(home);
+  // Match indexedHistoryRollout: the latest index wins, and a busy
+  // preferred index must not be masked by an older idle row.
+  if (strict) files.reverse();
   let retrySoon = false;
-  for (const file of current.length ? current : codex.databases(path.join(home, "sqlite"))) {
+  for (const file of files) {
     const pending = wanted.filter((key) => !threads.has(key));
     if (!pending.length) break;
     try {

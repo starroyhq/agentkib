@@ -41,6 +41,8 @@ import {
 } from "@agentkib/backend/migration";
 import { RUNTIME_METHODS, type RuntimeHandshakeResult } from "../generated/runtime-protocol";
 import {
+  hasPinnedRuntimeRequest,
+  requirePinnedRuntime,
   retryRuntimeQueueRead,
   RuntimeUnavailableError,
   type RuntimeHost,
@@ -173,6 +175,18 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
   }
 
   async request<TResult>(method: string, params: unknown): Promise<TResult> {
+    if (hasPinnedRuntimeRequest(method, params)) {
+      const boot = requirePinnedRuntime(
+        method === RUNTIME_METHODS.sessionRequest && this.#state === "ready"
+          ? this.#typescriptHandshake
+          : undefined,
+      );
+      // Recheck the selected backend after any readiness transition before handing
+      // the original condition and connection identity to its transport.
+      await this.#waitUntilReady();
+      requirePinnedRuntime(this.#typescriptHandshake, boot);
+      return this.typescript.request<TResult>(method, params, boot);
+    }
     const execute = async () => {
       await this.#waitUntilReady();
       return this.#dispatch<TResult>(method, params);

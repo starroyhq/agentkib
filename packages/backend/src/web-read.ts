@@ -55,7 +55,6 @@ import {
   type CheckoutWorkspace,
 } from "./git-checkouts";
 import { hasOtherManagedNativeOwner, readManagedRecord } from "./managed-ledger";
-import type { LeadReportDispatch } from "./message-lead-reports";
 import type { LeadToolRegistration } from "./orchestration-endpoint";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
 import { SerialSessionQueue, isSerialQueueControl } from "./sessions/serial-session-queue";
@@ -72,18 +71,20 @@ import {
   admitAcpSend,
   admitManagedControl,
   antigravityManagedControlSchema,
+  managedControlEffects,
   managedControlSchema,
   type ApplyManagedControl,
+  type ManagedControlOptions,
   type ManagedControlRequest,
 } from "./sessions/control-admission";
 import type { LaneObserver } from "./sessions/lane-observer";
-import { withPersonStopEffect } from "./sessions/person-stop";
 import { ProviderPolicy } from "./sessions/provider-policy";
 import { ProviderPolicyControl } from "./sessions/provider-policy-control";
 import { captureProviderWork, parkProviderWork } from "./sessions/provider-policy-work";
 import {
   createSessionProviders,
   getSessionProviderReader,
+  unavailableClaudeProvider,
   withProviderCapabilities,
 } from "./sessions/providers";
 import {
@@ -91,7 +92,6 @@ import {
   sessionSettingsStateSchema,
 } from "./sessions/routing";
 import { scopedCatalogWorkspaces, type CatalogSelection } from "./sessions/scoped-catalog";
-import { validateClaudeControl } from "./sessions/validate/claude-code";
 import type { BackendStore } from "./store";
 export type { LaneObserver } from "./sessions/lane-observer";
 const requestSchema = z.discriminatedUnion("operation", [
@@ -153,27 +153,6 @@ function normalizeContextUsage(snapshot: { usage?: unknown; reason?: unknown }):
       reason: typeof snapshot.reason === "string" ? snapshot.reason : "usage-not-reported",
     }
   );
-}
-function unavailableClaudeProvider(): SessionProviders["claude-code"] {
-  const reject = async () => {
-    throw new Error("claude-managed-unavailable");
-  };
-  return {
-    agent: "claude-code",
-    validateControl: validateClaudeControl,
-    createOperation: "create",
-    live: reject,
-    query: reject,
-    options: reject,
-    workspaceResources: reject,
-    create: reject,
-    settingsState: reject,
-    prepareSettings: reject,
-    control: reject,
-    updateSettings: reject,
-    contextUsage: reject,
-    queue: reject,
-  };
 }
 export class WebReadRequests {
   readonly #codex: CodexSessionProvider;
@@ -841,8 +820,9 @@ export class WebReadRequests {
     {
       delegated = false,
       beforeWorkerDispatch,
+      beforePersonSend,
       report,
-    }: { delegated?: boolean; beforeWorkerDispatch?: () => void; report?: LeadReportDispatch } = {},
+    }: ManagedControlOptions = {},
   ) {
     return this.#runOperation(() => {
       if (report && (delegated || beforeWorkerDispatch))
@@ -854,24 +834,37 @@ export class WebReadRequests {
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
       const { operation, sessionId } = value;
-      const withQueueStop = <T>(run: () => T) =>
-        withPersonStopEffect(value, run, (id) => {
-          if (provider === this.#codex) this.#codex.stopUserQueue(id);
-          else this.#serialQueue.stopUserQueue(id);
-        });
-      const observeSettings = (reply: Promise<unknown>) =>
-        operation === "settings" ? this.#serialQueue.observeSettings(sessionId, reply) : reply;
+      const acp = provider === this.#devin || provider === this.#antigravity ? provider : undefined;
+      const serial = this.#serialQueueTarget(sessionId) && isSerialQueueControl(operation);
+      if (
+        beforePersonSend &&
+        (!acp ||
+          report ||
+          delegated ||
+          beforeWorkerDispatch ||
+          !(operation === "send" || (operation === "queue-add" && serial)))
+      )
+        throw new Error(REMOTE_ERROR_CODES.runtimeUnavailable);
+      const { withQueueStop, observeSettings } = managedControlEffects(
+        value,
+        sessionId,
+        this.#serialQueue,
+        (id) =>
+          provider === this.#codex
+            ? this.#codex.stopUserQueue(id)
+            : this.#serialQueue.stopUserQueue(id),
+      );
       if (provider === this.dshProvider) return observeSettings(this.dshProvider.control(value));
-      if (this.#serialQueueTarget(value.sessionId) && isSerialQueueControl(operation))
+      if (serial)
         return this.#serialQueue.control(
           value,
           delegated,
           report,
           provider.blocksQueueAdd?.bind(provider),
+          beforePersonSend,
         );
-      const authority = report?.beforeDispatch ?? beforeWorkerDispatch;
-      if (operation === "send" && (provider === this.#devin || provider === this.#antigravity)) {
-        const acp = provider === this.#devin ? this.#devin : this.#antigravity;
+      const authority = report?.beforeDispatch ?? beforeWorkerDispatch ?? beforePersonSend;
+      if (operation === "send" && acp) {
         const schema = acp === this.#devin ? managedControlSchema : antigravityManagedControlSchema;
         return admitAcpSend(
           value,
@@ -881,13 +874,15 @@ export class WebReadRequests {
           authority,
           provider.blocksQueueAdd?.bind(provider),
           (direct, execute) => this.#managedControlAdmission(direct, schema, execute),
-          (direct, guard) =>
-            delegated && acp === this.#antigravity && beforeWorkerDispatch && guard
-              ? antigravityWorkerDispatch(
-                  (check) => acp.control(direct, check, restrictNativePolicy),
-                  guard,
-                )
-              : acp.control(direct, guard, restrictNativePolicy),
+          (direct, guard) => {
+            if (acp !== this.#antigravity)
+              return this.#devin.control(direct, guard, restrictNativePolicy);
+            const send = (check?: () => void) =>
+              this.#antigravity.control(direct, check, restrictNativePolicy);
+            return delegated && beforeWorkerDispatch && guard
+              ? antigravityWorkerDispatch(send, guard)
+              : send(guard);
+          },
         );
       }
       if (provider === this.#antigravity)

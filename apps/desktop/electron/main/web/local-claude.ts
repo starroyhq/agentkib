@@ -1,3 +1,4 @@
+import { HttpError } from "./http-error";
 import { workspaceResumeIntent } from "./codex-workspace-resume";
 import { RuntimeRequestError } from "../runtime-host";
 import {
@@ -54,6 +55,7 @@ export interface LocalClaudeDependencies {
   requireManagedStop?: boolean;
   receipt(params: { requestId: string; deviceId: string }): Promise<unknown>;
   sawDispatch?(requestId: string): boolean;
+  prepareSendScope?(snapshot: unknown): Record<string, unknown>;
   approvalEvidence?(snapshot: unknown, params: Record<string, unknown>): Promise<void>;
   interactionDecisions?: InteractionDecisionEvidence;
   expiredApproval?(snapshot: unknown, params: Record<string, unknown>): void;
@@ -169,6 +171,7 @@ export async function localClaudeRequest(
       controlOutcome: priorUncertain ? "unknown" : "not-dispatched",
       requestId: input.requestId,
       error: error instanceof Error ? error.message : "invalid_request",
+      ...(error instanceof HttpError && error.reason && { reason: error.reason }),
     };
   }
 }
@@ -426,6 +429,7 @@ async function localClaudeRequestInner(
   const live = record(
     await deps.managed({ operation: "live", sessionId, experimentalEnabled: true }),
   );
+  const scopeParams = operation === "send" ? deps.prepareSendScope?.(live) : undefined;
   if (deps.requireManagedStop && live.executionMode !== "claude-managed")
     throw new Error(REMOTE_ERROR_CODES.operationBusy);
   const replay = receipt.found === true && receipt.sessionId === sessionId;
@@ -446,6 +450,7 @@ async function localClaudeRequestInner(
     runtimeBootId: field(live.runtimeBootId),
     expectedRevision: input.expectedRevision,
     experimentalEnabled: true,
+    ...scopeParams,
   };
   let validateHistory: (() => Promise<void>) | undefined;
   if (operation === "send") {

@@ -99,8 +99,9 @@ function currentCodex(record: ScopeIdentity, value: unknown) {
   }
 }
 
-function newest(now: number, ...values: unknown[]) {
-  let at: number | undefined;
+function newest(now: number, at: number | undefined, ...values: unknown[]) {
+  // Storage has validated the committed value against its own evidence.
+  // Only raw creation and native-source candidates are bounded by this wall clock.
   for (const value of values) {
     const timestamp = typeof value === "string" ? Date.parse(value) : value;
     if (validActivityTime(timestamp, now) && (at === undefined || timestamp > at)) at = timestamp;
@@ -142,7 +143,10 @@ export function projectManagedCatalogActivity<T extends CatalogRow>(
               },
               bound.map(({ id }) => id),
             );
-            const codexIds = [...new Set([...codex.values()].map(({ record }) => record.id))];
+            const codexRecords = new Map(
+              [...codex.values()].map(({ record }) => [record.id, record]),
+            );
+            const codexIds = [...codexRecords.keys()];
             const current = new Map<string, unknown>();
             if (codexIds.length)
               for (const { id, record } of database
@@ -150,7 +154,7 @@ export function projectManagedCatalogActivity<T extends CatalogRow>(
             WHERE id IN (SELECT value FROM json_each(?))`)
                 .iterate(JSON.stringify(codexIds)))
                 current.set(String(id), record);
-            const releases = codexActivityReleases(database, codexIds);
+            const releases = codexActivityReleases(database, [...codexRecords.values()]);
             const candidates: {
               index: number;
               owner: ManagedActivityOwner;
@@ -199,7 +203,7 @@ export function projectManagedCatalogActivity<T extends CatalogRow>(
             const projected = rows.slice();
             const now = Date.now();
             candidates.forEach(({ index, baseline }, offset) => {
-              const updated = newest(now, ...baseline, times[offset]);
+              const updated = newest(now, times[offset], ...baseline);
               if (updated) projected[index] = { ...rows[index]!, updated_at: updated };
             });
             return projected;

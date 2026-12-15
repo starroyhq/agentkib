@@ -768,11 +768,11 @@ export class AntigravityManagedRunner {
         if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
         beforeDispatch?.();
         this.#reportableTurn = reportableTurn;
-        if (this.#recordActivity)
+        if (this.#recordActivity && this.#shared)
           this.#promptActivity = new AntigravityPromptActivity(
             reporting?.requestId ?? randomUUID(),
             attachmentCount === 0 ? text : undefined,
-            alreadyObserved,
+            this.#shared.activityHistory,
             this.#recordActivity,
           );
       };
@@ -970,15 +970,10 @@ export class AntigravityManagedRunner {
         ["available_commands_update", "usage_update", "session_info_update"].includes(
           String(update.sessionUpdate),
         ) || antigravityObserveModelEcho(update, this.option("model"), this.#settingWrite);
-      const previousProgress = this.#workerProgress;
-      const activity = replay ? undefined : this.#promptActivity;
-      if (activity) {
-        const prior =
-          typeof update.messageId === "string" ? this.#items.get(update.messageId) : undefined;
-        activity.beforeUpdate(update, !!prior && prior.turn_id !== this.#turnId);
-      }
       this.#applyUpdate(update, replay);
-      activity?.observeUpdate(update, this.#workerProgress > previousProgress);
+      if (!replay && this.#promptActivity) this.#promptActivity.observeUpdate(update);
+      else if (!replay && this.#turnId === null)
+        this.#shared?.activityHistory.observeHistoricalUpdate(update);
       settingsChanged = configChanged
         ? antigravityOptionsChanged(priorOptions, this.#confirmedConfig, this.#settingWrite)
         : !displayOnly;
@@ -1013,7 +1008,9 @@ export class AntigravityManagedRunner {
       }
     } else if (event.type === "permission-cancelled") {
       if (event.sessionId !== this.sessionId) throw new Error("ACP cancellation session mismatch");
-      changed = this.#approvals.delete(acpIdText(event.id));
+      const key = acpIdText(event.id);
+      changed = this.#approvals.delete(key);
+      this.#promptActivity?.cancelDecision(key);
       if (this.#approvals.size === 0 && this.#status === "waiting-approval")
         this.#status = "running";
     } else if (event.type === "response" && this.#pendingResponses.has(acpIdText(event.id))) {
@@ -1041,7 +1038,6 @@ export class AntigravityManagedRunner {
           outcome === "completed" ? "completed" : outcome === "cancelled" ? "stopped" : "failed",
           !event.error &&
             ["end_turn", "max_tokens", "max_turn_requests"].includes(String(result.stopReason)),
-          !event.error && outcome !== "cancelled",
         );
         this.#discardActivity();
       }
@@ -1321,7 +1317,7 @@ export class AntigravityManagedRunner {
       availableDecisions: usable.map(({ optionId }) => optionId),
     });
     this.#status = "waiting-approval";
-    if (supported) this.#promptActivity?.waitingForApproval(key);
+    this.#promptActivity?.waitingForApproval(key, request.toolCall);
   }
 
   async #recoverNativeHistory(read: () => Promise<JsonRecord[] | undefined>): Promise<void> {

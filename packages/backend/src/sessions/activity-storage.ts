@@ -45,13 +45,16 @@ const kinds = {
   failed: 8,
   stopped: 9,
 } satisfies Record<ActivityEvent["kind"], number>;
-const shape = [
-  ["owner_key", "BLOB", 1, 1],
-  ["activity_ms", "INTEGER", 1, 0],
-  ["kind", "INTEGER", 1, 0],
-  ["fact_digest", "BLOB", 1, 0],
-  ["source_seq", "INTEGER", 0, 0],
-];
+// This private version has one DDL producer. Exact normalized DDL also covers CHECKs,
+// STRICT, WITHOUT ROWID and generated columns that column metadata alone misses.
+const schema = `CREATE TABLE ${table} (
+  owner_key BLOB PRIMARY KEY NOT NULL CHECK(length(owner_key)=32),
+  activity_ms INTEGER NOT NULL CHECK(activity_ms>0),
+  kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 9),
+  fact_digest BLOB NOT NULL CHECK(length(fact_digest)=32),
+  source_seq INTEGER CHECK(source_seq>0)
+) WITHOUT ROWID, STRICT`;
+const normalizedSchema = schema.replace(/\s+/g, " ");
 
 export function validActivityTime(value: unknown, now = Date.now()): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= now;
@@ -73,25 +76,22 @@ function ownerKey(dataDir: string, salt: string, owner: ManagedActivityOwner) {
 }
 
 function ready(database: DatabaseSync, create = false): boolean {
-  const columns = () => database.prepare(`PRAGMA table_info(${table})`).all();
-  let observed = columns();
-  if (!observed.length) {
+  const objects = database
+    .prepare("SELECT name,type,sql FROM main.sqlite_schema WHERE tbl_name=? OR name=?")
+    .all(table, table);
+  if (!objects.length) {
     // Compatibility: Empty and older ledgers may lack directory activity.
     if (!create) return false;
-    database.exec(`CREATE TABLE ${table} (
-      owner_key BLOB PRIMARY KEY NOT NULL CHECK(length(owner_key)=32),
-      activity_ms INTEGER NOT NULL CHECK(activity_ms>0),
-      kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 9),
-      fact_digest BLOB NOT NULL CHECK(length(fact_digest)=32),
-      source_seq INTEGER CHECK(source_seq>0)
-    ) WITHOUT ROWID, STRICT`);
-    observed = columns();
+    database.exec(schema);
+    return true;
   }
+  const [object] = objects;
   if (
-    observed.length !== shape.length ||
-    observed.some(({ name, type, notnull, pk }, index) =>
-      [name, type, notnull, pk].some((value, part) => value !== shape[index]?.[part]),
-    )
+    objects.length !== 1 ||
+    object?.name !== table ||
+    object.type !== "table" ||
+    typeof object.sql !== "string" ||
+    object.sql.replace(/\s+/g, " ").trim() !== normalizedSchema
   )
     throw new Error("unsupported-managed-activity-schema");
   return true;
@@ -101,15 +101,45 @@ function validSequence(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-function validRow(row: Record<string, unknown>, now = Date.now()) {
-  return (
-    validActivityTime(row.activity_ms, now) &&
-    validSequence(row.kind) &&
-    row.kind <= 9 &&
-    row.fact_digest instanceof Uint8Array &&
-    row.fact_digest.length === 32 &&
-    (row.source_seq === null || validSequence(row.source_seq))
-  );
+const maxSafeInteger = BigInt(Number.MAX_SAFE_INTEGER);
+function readPositiveInteger(value: unknown): number | undefined {
+  return typeof value === "bigint" && value > 0n && value <= maxSafeInteger
+    ? Number(value)
+    : undefined;
+}
+
+function readActivityRow(row: Record<string, unknown>) {
+  const atMs = readPositiveInteger(row.activity_ms);
+  const kind = readPositiveInteger(row.kind);
+  const sequence = row.source_seq === null ? null : readPositiveInteger(row.source_seq);
+  const digest = row.fact_digest;
+  if (
+    atMs === undefined ||
+    kind === undefined ||
+    kind > 9 ||
+    sequence === undefined ||
+    !(digest instanceof Uint8Array) ||
+    digest.length !== 32
+  )
+    return;
+  return { atMs, kind, sequence, digest };
+}
+
+type ActivityRow = NonNullable<ReturnType<typeof readActivityRow>>;
+
+// A same-owner value already verified in a read survives wall-clock rollback. A new
+// future value, a new event digest or a new identity cannot borrow that evidence.
+const verified = new Map<string, string>();
+const verifiedLimit = 32_768;
+const verifiedSignature = ({ atMs, kind, digest }: ActivityRow) =>
+  `${atMs}:${kind}:${Buffer.from(digest).toString("hex")}`;
+function verifiedTime(key: string, row: ActivityRow, now: number): boolean {
+  const signature = verifiedSignature(row);
+  if (!validActivityTime(row.atMs, now) && verified.get(key) !== signature) return false;
+  verified.delete(key);
+  verified.set(key, signature);
+  if (verified.size > verifiedLimit) verified.delete(verified.keys().next().value!);
+  return true;
 }
 
 export function loadManagedActivity(
@@ -122,11 +152,15 @@ export function loadManagedActivity(
   const keys = owners.map((owner) => ownerKey(dataDir, salt, owner).toString("hex"));
   const entries = new Map<string, number>();
   const now = Date.now();
-  for (const row of database
-    .prepare(`SELECT lower(hex(owner_key)) AS key,activity_ms,kind,fact_digest,source_seq FROM ${table}
-      WHERE owner_key IN (SELECT unhex(value) FROM json_each(?))`)
-    .iterate(JSON.stringify(keys))) {
-    if (validRow(row, now)) entries.set(String(row.key), Number(row.activity_ms));
+  const select = database.prepare(
+    `SELECT lower(hex(owner_key)) AS key,activity_ms,kind,fact_digest,source_seq FROM ${table}
+      WHERE owner_key IN (SELECT unhex(value) FROM json_each(?))`,
+  );
+  select.setReadBigInts(true);
+  for (const value of select.iterate(JSON.stringify(keys))) {
+    const key = String(value.key);
+    const row = readActivityRow(value);
+    if (row && verifiedTime(key, row, now)) entries.set(key, row.atMs);
     else reportActivityFailure("row");
   }
   return keys.map((key) => entries.get(key));
@@ -157,20 +191,22 @@ export function saveManagedActivity(
   ready(database, true);
   const identity = ownerKey(dataDir, salt, owner);
   const witness = digest(salt, ["agentkib/activity/v1/fact", identity.toString("hex"), key]);
-  const prior = database
-    .prepare(`SELECT activity_ms,kind,fact_digest,source_seq FROM ${table} WHERE owner_key=?`)
-    .get(identity);
-  if (prior && !validRow(prior)) throw new Error("invalid-managed-activity-row");
-  const previousSequence = prior?.source_seq;
+  const select = database.prepare(
+    `SELECT activity_ms,kind,fact_digest,source_seq FROM ${table} WHERE owner_key=?`,
+  );
+  select.setReadBigInts(true);
+  const stored = select.get(identity);
+  const prior = stored && readActivityRow(stored);
   if (
-    sequence !== undefined &&
-    typeof previousSequence === "number" &&
-    sequence <= previousSequence
+    stored &&
+    (!prior ||
+      (!validActivityTime(prior.atMs) &&
+        verified.get(identity.toString("hex")) !== verifiedSignature(prior)))
   )
+    throw new Error("invalid-managed-activity-row");
+  if (sequence !== undefined && typeof prior?.sequence === "number" && sequence <= prior.sequence)
     return false;
-  const advance =
-    !prior ||
-    (atMs > Number(prior.activity_ms) && !witness.equals(prior.fact_digest as Uint8Array));
+  const advance = !prior || (atMs > prior.atMs && !witness.equals(prior.digest));
   if (!advance) {
     if (sequence !== undefined)
       database
@@ -209,6 +245,19 @@ export function optionalActivityWrite(database: DatabaseSync, run: () => boolean
     reportActivityFailure("write");
     return false;
   }
+}
+
+export function removeManagedActivityOwners(
+  database: DatabaseSync,
+  dataDir: string,
+  salt: string,
+  owners: readonly ManagedActivityOwner[],
+): void {
+  if (!owners.length || !ready(database)) return;
+  const keys = owners.map((owner) => ownerKey(dataDir, salt, owner).toString("hex"));
+  database
+    .prepare(`DELETE FROM ${table} WHERE owner_key IN (SELECT unhex(value) FROM json_each(?))`)
+    .run(JSON.stringify(keys));
 }
 
 export function removeManagedActivity(

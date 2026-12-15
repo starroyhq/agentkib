@@ -110,6 +110,7 @@ function fixture(
   let launches = 0;
   let slotDir = "";
   let holdLoad: ((release: () => void) => void) | undefined;
+  let storedReplyId: string | undefined;
   const choices = [
     {
       id: "model",
@@ -242,6 +243,7 @@ function fixture(
                       sessionId: params.sessionId,
                       update: {
                         sessionUpdate: "agent_message_chunk",
+                        ...(storedReplyId && { messageId: storedReplyId }),
                         content: { type: "text", text: "Stored shared reply" },
                       },
                     },
@@ -363,10 +365,10 @@ function fixture(
       },
     });
   };
-  const done = (sessionId: string) => {
+  const done = (sessionId: string, stopReason = "end_turn") => {
     expect(confirmed.has(sessionId)).toBe(false);
     confirmed.add(sessionId);
-    respond({ id: promptReplies.get(sessionId)?.id, result: { stopReason: "end_turn" } });
+    respond({ id: promptReplies.get(sessionId)?.id, result: { stopReason } });
   };
   const nativeId = (sessionId: string) => store.sessions.nativeRefHint(sessionId)!;
   return {
@@ -420,16 +422,30 @@ function fixture(
       renameSync(file, file + ".previous");
       copyFileSync(file + ".previous", file);
     },
-    permission: (sessionId: string, id = 900n) => {
+    update(sessionId: string, update: Record<string, unknown>) {
+      respond({ method: "session/update", params: { sessionId: nativeId(sessionId), update } });
+    },
+    storeReplyIdentity(id: string) {
+      storedReplyId = id;
+    },
+    permission: (
+      sessionId: string,
+      id = 900n,
+      kind = "reject_once",
+      toolCallId = "fixture-tool",
+      described = true,
+    ) => {
       const toolCall = {
         sessionUpdate: "tool_call",
-        toolCallId: "fixture-tool",
-        name: "mcp_fixture_lookup",
-        kind: "other",
-        title: "Fixture lookup",
-        status: "pending",
-        args: { query: "fixture" },
-        rawInput: { query: "fixture" },
+        toolCallId,
+        ...(described && {
+          name: "mcp_fixture_lookup",
+          kind: "other",
+          title: "Fixture lookup",
+          status: "pending",
+          args: { query: "fixture" },
+          rawInput: { query: "fixture" },
+        }),
       };
       respond({ method: "session/update", params: { sessionId, update: toolCall } });
       respond({
@@ -438,16 +454,27 @@ function fixture(
         params: {
           sessionId,
           toolCall,
-          options: [{ optionId: "deny", name: "Deny", kind: "reject_once" }],
+          options: [{ optionId: "deny", name: "Deny", kind }],
         },
       });
     },
-    async awaitApproval(sessionId: string, id: bigint) {
+    async awaitApproval(
+      sessionId: string,
+      id: bigint,
+      kind?: string,
+      toolCallId?: string,
+      described?: boolean,
+    ) {
       const waiting = Promise.withResolvers<void>();
       publish.mockImplementation((target, _type, _payload, live) => {
-        if (target === sessionId && live?.status === "waiting-approval") waiting.resolve();
+        if (
+          target === sessionId &&
+          Array.isArray(live?.approvals) &&
+          live.approvals.some((approval) => approval.requestId === String(id))
+        )
+          waiting.resolve();
       });
-      this.permission(nativeId(sessionId), id);
+      this.permission(nativeId(sessionId), id, kind, toolCallId, described);
       await waiting.promise;
     },
     badPromptReply: (sessionId: string) =>
@@ -478,12 +505,12 @@ function fixture(
     removeTrajectory: (id: string) => rmSync(path.join(slotDir, "conversations", id + ".db")),
     settings: (sessionId: string) =>
       web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
-    async finishTurn(sessionId: string) {
+    async finishTurn(sessionId: string, stopReason?: string) {
       const idle = Promise.withResolvers<void>();
       publish.mockImplementation((id, type, _payload, live) => {
         if (id === sessionId && type === "snapshot" && live.status === "idle") idle.resolve();
       });
-      done(nativeId(sessionId));
+      done(nativeId(sessionId), stopReason);
       await idle.promise;
     },
     isRecoverableWriter: (identity: { pid: number; pgid: number; startTime: string }) => {
@@ -641,6 +668,243 @@ it("counts native approvals and proven decisions without using the local permiss
     "outcome-unknown",
   );
   expect(await f.activityAt(sessionId)).toBe(createdAt + 400);
+});
+
+it.each([
+  "history reply",
+  "unidentified replay",
+  "reattached reply",
+  "reattached user echo",
+  "reattached tool",
+  "empty tool ID",
+  "tool without state",
+])("does not treat %s as evidence that a shared prompt ran", async (stale) => {
+  const f = fixture();
+  const createdAt = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(createdAt);
+  const { sessionId } = await f.create();
+  const native = f.nativeId(sessionId);
+  const firstText = "Synthetic first turn";
+  const oldTool = {
+    sessionUpdate: "tool_call",
+    toolCallId: "old-tool",
+    kind: "read",
+    status: "completed",
+  };
+
+  clock.mockReturnValue(createdAt + 100);
+  await f.observeUpdate(sessionId, () => f.echo(sessionId, "old-user", firstText));
+  await f.observeUpdate(sessionId, () => f.reply(native, "old reply", "old-reply"));
+  await f.observeUpdate(sessionId, () => f.update(sessionId, oldTool));
+  clock.mockReturnValue(createdAt + 200);
+  await f.finishTurn(sessionId);
+
+  if (stale === "history reply" || stale === "unidentified replay") {
+    if (stale === "history reply") f.storeReplyIdentity("from-history");
+    await expect(f.readers.events({ sessionId, limit: 10 })).resolves.toMatchObject({
+      events: [{ kind: "agent-message", content: "Stored shared reply" }],
+    });
+  }
+  if (stale.startsWith("reattached")) expect(f.confirmExit()).toBe(true);
+
+  clock.mockReturnValue(createdAt + 300);
+  const live = await f.live(sessionId);
+  await expect(
+    f.web.managedControl(
+      {
+        operation: "send",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: stale === "reattached user echo" ? firstText : "next real task",
+      },
+      false,
+      { delegated: true, beforeWorkerDispatch: () => {} },
+    ),
+  ).resolves.toMatchObject({ accepted: true });
+
+  clock.mockReturnValue(createdAt + 400);
+  await f.observeUpdate(sessionId, () => {
+    switch (stale) {
+      case "history reply":
+      case "unidentified replay":
+        f.reply(native, "Stored shared reply", "from-history");
+        break;
+      case "reattached reply":
+        f.reply(native, "old reply", "old-reply");
+        break;
+      case "reattached user echo":
+        f.echo(sessionId, "old-user", firstText);
+        break;
+      case "reattached tool":
+        f.update(sessionId, oldTool);
+        break;
+      case "empty tool ID":
+        f.update(sessionId, { ...oldTool, toolCallId: " ", status: "not-a-state" });
+        break;
+      case "tool without state":
+        f.update(sessionId, { sessionUpdate: "tool_call", toolCallId: "no-state" });
+        break;
+    }
+  });
+  expect(f.recordedActivity(sessionId)).toBe(createdAt + 200);
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 200);
+
+  clock.mockReturnValue(createdAt + 500);
+  await f.finishTurn(sessionId, "refusal");
+  expect(f.recordedActivity(sessionId)).toBe(createdAt + 200);
+});
+
+it.each(["reply", "tool"])(
+  "lets the first verified native %s open a reattached prompt once",
+  async (kind) => {
+    const f = fixture();
+    const createdAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(createdAt);
+    const { sessionId } = await f.create();
+    clock.mockReturnValue(createdAt + 100);
+    await f.finishTurn(sessionId);
+    expect(f.confirmExit()).toBe(true);
+
+    clock.mockReturnValue(createdAt + 200);
+    const live = await f.live(sessionId);
+    await expect(
+      f.web.managedControl(
+        {
+          operation: "send",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "new activity",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: () => {} },
+      ),
+    ).resolves.toMatchObject({ accepted: true });
+    expect(f.recordedActivity(sessionId)).toBe(createdAt + 100);
+
+    clock.mockReturnValue(createdAt + 300);
+    await f.observeUpdate(sessionId, () => {
+      if (kind === "reply") f.reply(f.nativeId(sessionId), "First real reply", "new-reply");
+      else
+        f.update(sessionId, {
+          sessionUpdate: "tool_call",
+          toolCallId: "new-tool",
+          kind: "read",
+          status: "in_progress",
+        });
+    });
+    expect(f.recordedActivity(sessionId)).toBe(createdAt + 300);
+
+    clock.mockReturnValue(createdAt + 400);
+    await f.observeUpdate(sessionId, () =>
+      f.reply(f.nativeId(sessionId), "No extra directory activity", "another-message"),
+    );
+    expect(f.recordedActivity(sessionId)).toBe(createdAt + 300);
+    await f.finishTurn(sessionId);
+  },
+);
+
+it.each([false, true])(
+  "binds native approval progress to its tool (other card: %s)",
+  async (other) => {
+    const f = fixture();
+    const createdAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(createdAt);
+    const { sessionId } = await f.create();
+    clock.mockReturnValue(createdAt + 100);
+    await f.observeUpdate(sessionId, () =>
+      f.echo(sessionId, "opening-message", "Synthetic first turn"),
+    );
+    clock.mockReturnValue(createdAt + 200);
+    await f.awaitApproval(sessionId, 900n);
+
+    if (other) {
+      clock.mockReturnValue(createdAt + 250);
+      await f.awaitApproval(sessionId, 901n, "reject_once", "other-tool");
+    }
+    const previous = createdAt + (other ? 250 : 200);
+    clock.mockReturnValue(createdAt + 300);
+    const live = await f.live(sessionId);
+    await expect(
+      f.web.managedControl({
+        operation: "approve",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        turnId: live.turnId,
+        approvalId: "900",
+        decision: "deny",
+      }),
+    ).resolves.toMatchObject({ accepted: true });
+    expect(f.recordedActivity(sessionId)).toBe(previous);
+
+    clock.mockReturnValue(createdAt + 400);
+    await f.observeUpdate(sessionId, () => {
+      f.update(sessionId, {
+        sessionUpdate: "tool_call",
+        toolCallId: other ? "other-tool" : "fixture-tool",
+        kind: "other",
+        status: "pending",
+      });
+    });
+    expect(f.recordedActivity(sessionId)).toBe(previous);
+
+    clock.mockReturnValue(createdAt + 500);
+    await f.observeUpdate(sessionId, () =>
+      f.update(sessionId, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "fixture-tool",
+        status: "failed",
+      }),
+    );
+    expect(f.recordedActivity(sessionId)).toBe(createdAt + 500);
+    await f.finishTurn(sessionId);
+  },
+);
+
+it("records the native waiting state even when no local approval option is supported", async () => {
+  const f = fixture();
+  const createdAt = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(createdAt);
+  const { sessionId } = await f.create();
+  clock.mockReturnValue(createdAt + 100);
+  await f.observeUpdate(sessionId, () =>
+    f.echo(sessionId, "opening-message", "Synthetic first turn"),
+  );
+  clock.mockReturnValue(createdAt + 200);
+  await f.awaitApproval(sessionId, 900n, "allow_always");
+
+  expect(await f.live(sessionId)).toMatchObject({
+    status: "waiting-approval",
+    approvals: [{ requestId: "900", supported: false }],
+  });
+  expect(f.recordedActivity(sessionId)).toBe(createdAt + 200);
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 200);
+  await f.finishTurn(sessionId);
+});
+
+it("does not turn an unidentifiable approval tool into opening evidence", async () => {
+  const f = fixture();
+  const createdAt = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(createdAt);
+  const { sessionId } = await f.create();
+  clock.mockReturnValue(createdAt + 100);
+  await f.awaitApproval(sessionId, 900n, "reject_once", "bare-tool", false);
+
+  expect(await f.live(sessionId)).toMatchObject({ status: "waiting-approval" });
+  expect(await f.activityAt(sessionId)).toBe(createdAt);
+  expect(f.recordedActivity(sessionId)).toBeUndefined();
+  await f.finishTurn(sessionId, "refusal");
 });
 
 it("accepts a matching terminal as shared-turn evidence when no streaming update was received", async () => {

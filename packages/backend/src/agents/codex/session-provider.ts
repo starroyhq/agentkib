@@ -40,6 +40,7 @@ import { canonicalize, lexicalPathIdentity, pathIdentity } from "../../paths";
 import { within } from "../../files";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
+import { codexActivityEvidence } from "./activity-evidence";
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
 import { codexControlReason, codexControlRefusal } from "./control-reasons";
 import {
@@ -4847,8 +4848,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         if (method === "turn/start" || method === "thread/compact/start")
           dispatchRunner.state.noteTurnDispatch(request.requestId, method);
-        else if (method === "turn/steer" && request.turnId)
-          dispatchRunner.bridge.activity.noteSteer(request.turnId, request.requestId);
       };
       let response: unknown;
       const turnsBefore = runner.state.turnsStarted;
@@ -6118,6 +6117,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           this.#managedHistory.hasCompletePreview(state.record as ManagedRecord, value),
         ({ event }) =>
           event.kind === "stopped" && this.#quitInterruptions.get(record.id) === event.turnId,
+        codexActivityEvidence(
+          this.host.dataDir,
+          record.id,
+          record.workspace_id,
+          this.host.runtimeBootId,
+        ),
       );
       startingRunner = {
         credentials,

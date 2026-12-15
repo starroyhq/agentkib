@@ -1,5 +1,6 @@
 import type { CodexAppServerSession } from "./codex-app-server";
 import type { ManagedActivityFact } from "../../sessions/activity-ledger";
+import type { CodexActivityEvidence } from "./activity-evidence";
 import { ManagedCodexActivity } from "./managed-activity";
 import type {
   AppliedCodexEvent,
@@ -19,7 +20,7 @@ export class ManagedCodexEventBridge {
   #closing?: Promise<void>;
   #streamDirty = false;
   #checkpointTimer?: ReturnType<typeof setTimeout>;
-  readonly activity = new ManagedCodexActivity();
+  readonly activity: ManagedCodexActivity;
 
   constructor(
     readonly session: CodexAppServerSession,
@@ -41,7 +42,9 @@ export class ManagedCodexEventBridge {
      */
     readonly ignore?: (value: unknown) => boolean,
     readonly ignoreActivity?: (fact: ManagedActivityFact) => boolean,
+    activityEvidence?: CodexActivityEvidence,
   ) {
+    this.activity = new ManagedCodexActivity(activityEvidence);
     session.on("notification", (value: unknown) => this.#enqueue(value));
     session.on("serverRequest", (value: unknown) => this.#enqueue(value));
     session.on("close", () => this.#enqueue({ method: "agentkib/disconnected", params: {} }));

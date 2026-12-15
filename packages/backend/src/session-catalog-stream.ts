@@ -157,6 +157,8 @@ export class SessionCatalogRead {
     return this.#revision;
   }
 
+  activityRevision = () => this.#activity;
+
   invalidate(activity = false) {
     if (activity) this.#activity += 1;
     this.#generation += 1;

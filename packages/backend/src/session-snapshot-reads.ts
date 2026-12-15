@@ -42,10 +42,29 @@ export class SessionSnapshotReads {
   #outstanding = new Map<string, Set<ReadSlot>>();
   #outstandingCount = 0;
 
-  constructor(private readonly load: Read) {}
+  constructor(
+    private readonly load: Read,
+    private readonly catalogActivityRevision?: () => number,
+  ) {}
+
+  currentCatalog(snapshot: Snapshot): boolean {
+    return snapshot.catalogActivityRevision === this.catalogActivityRevision?.();
+  }
+
+  requireCurrentCatalog(snapshot: Snapshot): void {
+    if (!this.currentCatalog(snapshot)) throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+  }
+
+  /** Use an existing baseline only while it covers the latest committed activity. */
+  opening(id: string, source: (Source & { snapshot: Snapshot }) | undefined, key: Key) {
+    if (!id && source && this.currentCatalog(source.snapshot))
+      return Promise.resolve(source.snapshot);
+    return this.read(id, source, key);
+  }
 
   read(id: string, source?: Source, key = source?.key ?? id): Promise<Snapshot> {
     const revision = source?.historyRevision;
+    const catalogActivityRevision = !id ? this.catalogActivityRevision?.() : undefined;
     const prior = this.#pending.get(key);
     if (prior && prior.source === source && prior.revision === revision) return prior.promise;
 
@@ -86,7 +105,10 @@ export class SessionSnapshotReads {
     const expire = () => finish(undefined, new Error(REMOTE_ERROR_CODES.deadlineExceeded));
     const complete = (value: Snapshot) => {
       if (id && performance.now() >= slot.deadline) expire();
-      else finish(value);
+      else
+        finish(
+          catalogActivityRevision !== undefined ? { ...value, catalogActivityRevision } : value,
+        );
     };
     const pending: Pending = { source, revision, promise, complete, cancel };
     const timeout = id && setTimeout(expire, READ_TIMEOUT_MS);

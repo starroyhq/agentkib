@@ -1092,6 +1092,42 @@ describe("managed directory ownership", () => {
     );
   });
 
+  it("keeps published activity in both catalogs when the wall clock moves backwards", async () => {
+    const f = fixture();
+    f.addNative(f.owner.native_id!);
+    f.sync();
+    f.saveOwners([f.owner]);
+    const salt = String(
+      f.store.sql.one("SELECT value FROM schema_meta WHERE key='conversation_salt'")!.value,
+    );
+    const at = "2026-10-20T00:02:00Z";
+    const observed = vi.spyOn(Date, "now").mockReturnValue(Date.parse(at) + 100);
+    const owner = codexActivityOwner(f.owner)!;
+    expect(
+      recordManagedActivity(
+        f.root,
+        salt,
+        owner,
+        {
+          event: { kind: "completed", turnId: "turn-first" },
+          clock: { atMs: Date.parse(at), precisionMs: 1, source: "native" },
+        },
+        () => true,
+      ),
+    ).toBe(true);
+
+    const catalogTimes = async () => [
+      (await f.localCatalog()).sessions.find((row) => row.id === f.owner.id)?.updated_at,
+      (await f.pairedCatalog())[0]?.updated_at,
+    ];
+    expect(await catalogTimes()).toEqual([at, at]);
+    observed.mockReturnValue(Date.parse(at) - 100);
+    expect(await catalogTimes()).toEqual([at, at]);
+
+    observed.mockReturnValue(Date.parse(at) + 100);
+    expect(await catalogTimes()).toEqual([at, at]);
+  });
+
   it("keeps managed activity across rescans and separates an older host's release lifetime", async () => {
     const f = fixture();
     f.addNative(f.owner.native_id!);

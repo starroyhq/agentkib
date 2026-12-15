@@ -3,6 +3,7 @@ import type { ManagedActivityFact } from "../../sessions/activity-ledger";
 import type { ManagedCodexState } from "./managed-codex-state";
 import { codexTurnMeta } from "./codex-turn-end";
 import { codexUserTaskRequestId } from "./codex-worker-command";
+import type { CodexActivityEvidence, TurnActivityEvidence } from "./activity-evidence";
 
 type Row = Record<string, unknown>;
 type RequestId = string | number;
@@ -37,9 +38,11 @@ type TurnActivity = {
   opening?: EventClock;
   firstInputId?: string;
   maintenance?: true;
-  pendingSteer: Set<string>;
-  steeringItems: Map<string, string>;
+  proof?: TurnActivityEvidence;
+  steeringItems: Map<string, string | null>;
+  steeredRequests: Set<string>;
   waiting: Set<RequestId>;
+  settled: Set<RequestId>;
   decisions: Map<RequestId, InteractionKind>;
 };
 
@@ -47,6 +50,8 @@ type TurnActivity = {
 export class ManagedCodexActivity {
   #enabled = false;
   #turn?: TurnActivity;
+
+  constructor(private readonly evidence?: CodexActivityEvidence) {}
 
   get enabled() {
     return this.#enabled;
@@ -56,40 +61,37 @@ export class ManagedCodexActivity {
     this.#enabled = true;
   }
 
-  #current(turnId: string): TurnActivity {
+  #current(turnId: string, proof: TurnActivityEvidence): TurnActivity {
     if (this.#turn?.id !== turnId)
       this.#turn = {
         id: turnId,
-        pendingSteer: new Set(),
+        proof,
         steeringItems: new Map(),
+        steeredRequests: new Set(),
         waiting: new Set(),
+        settled: new Set(),
         decisions: new Map(),
       };
     return this.#turn;
   }
 
-  noteSteer(turnId: string, id: string) {
-    const pending = this.#current(turnId).pendingSteer;
-    if (pending.size < 64) pending.add(id);
-  }
-
   noteDecision(turnId: string, id: unknown, operation: string) {
     if (!requestId(id) || (operation !== "approve" && operation !== "answer")) return;
-    const decisions = this.#current(turnId).decisions;
-    if (decisions.size < 64) decisions.set(id, operation === "approve" ? "approval" : "question");
+    const turn = this.#provenTurn(turnId);
+    if (!turn || turn.settled.has(id)) return;
+    turn.decisions.set(id, operation === "approve" ? "approval" : "question");
   }
 
   opened(turn: Row, at: number, maintenance = false): ManagedActivityFact | undefined {
-    if (
-      !this.#enabled ||
-      typeof turn.id !== "string" ||
-      !turn.id ||
-      (turn.status != null && turn.status !== "inProgress")
-    )
+    if (!this.#enabled || typeof turn.id !== "string" || !turn.id || turn.status !== "inProgress")
       return;
-    const current = this.#current(turn.id);
-    if (maintenance) current.maintenance = true;
-    if (current.maintenance || current.opening) return;
+    if (this.#turn?.id === turn.id && (this.#turn.maintenance || this.#turn.opening)) return;
+    const current = this.#provenTurn(turn.id, "opened");
+    if (!current) return;
+    if (maintenance) {
+      current.maintenance = true;
+      return;
+    }
     const clock = transitionClock(turn.startedAt, at);
     if (!clock) return;
     current.opening = clock;
@@ -115,7 +117,8 @@ export class ManagedCodexActivity {
     if (!priorTurn || (this.#turn?.id === priorTurn && this.#turn.maintenance)) return;
     if (envelope?.method === "turn/completed" && turn?.id === priorTurn) {
       const outcome = codexTurnMeta(turn)?.outcome;
-      if (!outcome) return;
+      if (!outcome || !this.#provenTurn(priorTurn, "terminal")) return;
+      this.#turn = undefined;
       const clock = transitionClock(turn.completedAt, at);
       if (!clock) return;
       const kind = outcome === "aborted" ? "stopped" : outcome;
@@ -123,20 +126,26 @@ export class ManagedCodexActivity {
     }
     if (priorTurn !== state.turnId || (params.turnId != null && params.turnId !== priorTurn))
       return;
-    const current = this.#current(priorTurn);
     switch (envelope?.method) {
       case "item/started":
-      case "item/completed":
-        return this.#userItem(current, params.item, envelope.method === "item/completed", at);
+      case "item/completed": {
+        const item = object(params.item);
+        if (item?.type !== "userMessage") return;
+        const current = this.#provenTurn(priorTurn);
+        if (current) return this.#userItem(current, item, envelope.method === "item/completed", at);
+        return;
+      }
       case "item/commandExecution/requestApproval":
       case "item/fileChange/requestApproval":
       case "item/permissions/requestApproval":
       case "mcpServer/elicitation/request":
       case "item/tool/requestUserInput": {
+        const current = this.#provenTurn(priorTurn);
         if (
+          !current ||
           !requestId(envelope.id) ||
           current.waiting.has(envelope.id) ||
-          current.waiting.size >= 64
+          current.settled.has(envelope.id)
         )
           return;
         current.waiting.add(envelope.id);
@@ -149,9 +158,12 @@ export class ManagedCodexActivity {
       case "serverRequest/resolved": {
         const id = params.requestId;
         if (!requestId(id) || !state.hasResolvedRequest(priorTurn, id)) return;
+        const current = this.#provenTurn(priorTurn);
+        if (!current || current.settled.has(id)) return;
+        const wasWaiting = current.waiting.delete(id);
         const kind = current.decisions.get(id);
+        if (current.decisions.delete(id) || wasWaiting) current.settled.add(id);
         if (!kind) return;
-        current.decisions.delete(id);
         return {
           event: { kind, turnId: priorTurn, interactionId: JSON.stringify(["answered", id]) },
           clock: observedClock(at),
@@ -160,21 +172,39 @@ export class ManagedCodexActivity {
     }
   }
 
-  #userItem(turn: TurnActivity, value: unknown, completed: boolean, at: number) {
-    const item = object(value);
-    if (item?.type !== "userMessage" || typeof item.id !== "string" || !item.id) return;
-    const id = codexUserTaskRequestId(item) ?? turn.steeringItems.get(item.id);
-    if (id && turn.pendingSteer.has(id)) {
-      if (!completed) {
-        if (turn.steeringItems.size < 64) turn.steeringItems.set(item.id, id);
-        return;
+  #provenTurn(turnId: string, boundary?: "opened" | "terminal"): TurnActivity | undefined {
+    const current = this.#turn?.id === turnId ? this.#turn : undefined;
+    if (current?.proof === "settled" || (this.#turn && !current && boundary !== "opened")) return;
+    if (!boundary && current?.proof === "not-settled") return current;
+    // Verify before replacing the current turn's interaction evidence. A late
+    // old native frame must neither publish a fact nor evict current inputs.
+    const proof = this.evidence?.turn(turnId) ?? "unverified";
+    if (current) current.proof = proof;
+    if (proof === "not-settled") return this.#current(turnId, proof);
+  }
+
+  #userItem(turn: TurnActivity, item: Row, completed: boolean, at: number) {
+    if (typeof item.id !== "string" || !item.id) return;
+    const echoed = codexUserTaskRequestId(item);
+    const known = turn.steeringItems.get(item.id);
+    if (known === null || (known && echoed && known !== echoed)) {
+      turn.steeringItems.set(item.id, null);
+      return;
+    }
+    const id = echoed ?? known;
+    if (id) {
+      // The state accepts at most MAX_ITEMS native IDs for the turn. Reuse
+      // their identity across item/started and item/completed, whose payload
+      // may omit the client ID. Pending commands live in the existing ledger.
+      turn.steeringItems.set(item.id, id);
+      if (!completed || turn.steeredRequests.has(id)) return;
+      if (this.evidence?.isSteer(turn.id, id)) {
+        turn.steeredRequests.add(id);
+        return {
+          event: { kind: "steer", turnId: turn.id, inputId: item.id },
+          clock: observedClock(at),
+        } satisfies ManagedActivityFact;
       }
-      turn.pendingSteer.delete(id);
-      turn.steeringItems.delete(item.id);
-      return {
-        event: { kind: "steer", turnId: turn.id, inputId: item.id },
-        clock: observedClock(at),
-      } satisfies ManagedActivityFact;
     }
     if (!completed || !turn.opening || turn.firstInputId) return;
     turn.firstInputId = item.id;

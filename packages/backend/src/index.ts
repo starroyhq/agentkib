@@ -1467,6 +1467,7 @@ export class TypeScriptBackend {
           },
           this.#catalogScope,
           (updates, scope) => this.#catalogRead.continuationChanged(updates, scope),
+          this.#catalogRead.activityRevision,
         );
         this.#remoteAgent = RemoteAgent.open(
           dataDir,
@@ -2920,6 +2921,7 @@ export class TypeScriptBackend {
             () => this.#scope.registry(store.workspaces, this.#dataDir!, { unambiguous: true }),
             (params, selection) => this.#readCatalog(params, selection),
             (rows, readerScope, source) => this.#readStates!.project(rows, readerScope, source),
+            this.#catalogRead.activityRevision,
           ),
       },
       { ...host, scope: host.scope },
@@ -3376,11 +3378,7 @@ export class TypeScriptBackend {
       const pinned = this.#sessionPins?.project(withRoles) ?? withRoles;
       const organized = claude.projectLocalTitles(pinned);
       finishCatalogReadStage("projection", projectionStartedAt);
-      return {
-        ...catalog,
-        ...orchestration,
-        sessions: organized,
-      };
+      return { ...catalog, ...orchestration, sessions: organized };
     });
   }
 

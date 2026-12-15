@@ -6,6 +6,7 @@ import { catalogAliasOwners } from "../../../packages/backend/src/sessions/catal
 import {
   projectCatalog,
   readScopedCatalog,
+  requestScopedCatalog,
 } from "../../../packages/backend/src/sessions/scoped-catalog";
 
 const workspace = (id: string): ScopeWorkspace => ({ id, name: id, path: `/${id}` });
@@ -54,6 +55,42 @@ describe("catalog scope proofs", () => {
       [new Set(["one"]), undefined],
       [new Set(["one"]), undefined],
     ]);
+  });
+
+  it("rejects a slow scoped reply after a newer activity version is published", async () => {
+    const snapshot = registry();
+    let activityRevision = 0;
+    const started = Promise.withResolvers<void>();
+    const old = Promise.withResolvers<unknown>();
+    const catalog = (updated_at: string) => ({
+      workspaces: snapshot.workspaces,
+      sessions: [{ ...session("visible", "one"), updated_at }, session("hidden", "two")],
+    });
+    const read = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return old.promise;
+      })
+      .mockResolvedValueOnce(catalog("2026-12-15T00:00:02Z"));
+    const request = () =>
+      requestScopedCatalog(
+        { operation: "catalog" },
+        { workspaces: ["one"] },
+        () => snapshot,
+        read,
+        (rows) => rows,
+        () => activityRevision,
+      );
+
+    const stale = expect(request()).rejects.toThrow("catalog-stale");
+    await started.promise;
+    activityRevision++;
+    await expect(request()).resolves.toMatchObject({
+      result: { sessions: [{ id: "visible", updated_at: "2026-12-15T00:00:02Z" }] },
+    });
+    old.resolve(catalog("2026-12-15T00:00:01Z"));
+    await stale;
   });
 
   it("discards a failed stale read and reports a retryable stale catalog after a second move", async () => {

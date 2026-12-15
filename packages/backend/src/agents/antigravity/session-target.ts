@@ -11,6 +11,7 @@ import {
 import type { BackendStore } from "../../store";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import { isAntigravityDefaultHistorySource } from "./antigravity-history";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import type { AntigravitySessionLease } from "./session-lease";
 import { eligibleAntigravityBinding } from "./binding-catalog";
@@ -73,6 +74,8 @@ export type LookupTarget = AntigravityTarget & {
   residentRead?: AntigravityRunnerRecord;
   activeRead?: true;
 };
+
+type TargetRead = "read" | "settings-read" | "settings-observation";
 
 export function currentRunner(
   cached: AntigravityRunnerRecord | undefined,
@@ -326,9 +329,11 @@ export class AntigravityTargets {
   async lookup(
     sessionId: string,
     allowActiveRunner = false,
-    purpose: "read" | "settings-read" | "send" | "send-reload" | "control" = "control",
+    purpose: TargetRead | "send" | "send-reload" | "control" = "control",
+    skipResidentRead = false,
   ): Promise<LookupTarget> {
-    const read = purpose === "read" || purpose === "settings-read";
+    const read =
+      purpose === "read" || purpose === "settings-read" || purpose === "settings-observation";
     if (!this.checks.enabled()) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (
       process.platform !== "darwin" &&
@@ -366,6 +371,7 @@ export class AntigravityTargets {
       return { ...resident, residentSend: resident };
     if (
       read &&
+      !skipResidentRead &&
       resident?.runner.connected &&
       resident.runner.client.transportOpen &&
       resident.runner.snapshot().status !== "failed" &&
@@ -391,14 +397,22 @@ export class AntigravityTargets {
         throw new AcpUndispatchedError("session-unavailable");
       return { ...bound, attachmentVersion };
     }
+    // The Project Agent observation can use verified existing state only.
+    if (purpose === "settings-observation") throw new AcpUndispatchedError("session-unavailable");
     // Compatibility: unbound default sessions still require the native directory.
     const resolved = await this.host.sessions.resolve(sessionId);
     if (resolved.native.agent !== "antigravity") throw new Error("session-not-antigravity");
-    if (resolved.native.native_ref.startsWith("antigravity-local-v1-"))
+    if (
+      resolved.proof === "antigravity-app-ide" ||
+      resolved.native.native_ref.startsWith("antigravity-local-v1-")
+    )
       throw new Error("session-read-only");
     if (resolved.native.sidechain) throw new Error("auxiliary-session-not-controllable");
-    // Reading settings can start a runner that later accepts native commands.
-    if (purpose !== "read" && resolved.native.availability !== "readable")
+    // A local history resolution carries no control authority. Require a native list match.
+    if (
+      !isAntigravityDefaultHistorySource(resolved.proof) ||
+      (purpose !== "read" && resolved.native.availability !== "readable")
+    )
       throw new AcpUndispatchedError("session-unavailable");
     const nativeId = resolved.native.native_ref;
     const workspace = canonicalize(resolved.workspace);
@@ -412,7 +426,7 @@ export class AntigravityTargets {
       catalogWorkspace: this.catalogWorkspace(sessionId),
     };
     this.verifyBinding(sessionId, target);
-    if (purpose !== "send" && purpose !== "send-reload") {
+    if (purpose === "read") {
       if (nativeId !== hint) this.checks.checkTrajectory(nativeId);
       return target;
     }
@@ -516,11 +530,20 @@ export class AntigravityTargets {
     }
   }
 
+  async settingsObservation(sessionId: string): Promise<LookupTarget | undefined> {
+    try {
+      return await this.read(sessionId, false, (target) => target, "settings-observation");
+    } catch (error) {
+      if (!(error instanceof AcpUndispatchedError) || error.reason !== "session-unavailable")
+        throw error;
+    }
+  }
+
   async read<T>(
     sessionId: string,
     allowActiveRunner: boolean,
     use: (target: LookupTarget) => T | Promise<T>,
-    purpose: "read" | "settings-read" = "read",
+    purpose: TargetRead = "read",
   ): Promise<T> {
     let target = await this.lookup(sessionId, allowActiveRunner, purpose);
     const resident = target.residentRead;
@@ -538,7 +561,7 @@ export class AntigravityTargets {
             this.host.store.sessions.nativeRefHint(sessionId) !== target.nativeId) ||
         !within(target.workspace, canonicalize(this.host.store.workspacePath(target.workspaceId)))
       )
-        target = await this.lookup(sessionId);
+        target = await this.lookup(sessionId, false, purpose, true);
     }
     if (target.binding) this.verifyBinding(sessionId, target);
     return use(target);

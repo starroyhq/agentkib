@@ -79,6 +79,7 @@ function fixture() {
     summary: store.sessions.get(id)!,
     native,
     workspace,
+    proof: "antigravity-default-cli",
   });
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue("/synthetic/acp");
   const state = { status: "idle", reason: null as string | null, revision: 0, connected: false };

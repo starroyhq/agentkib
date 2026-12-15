@@ -342,13 +342,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
 
   /** Project Agent summaries may observe a connection, but should never open one. */
-  workerSettingsObservation(sessionId: string): Promise<Record<string, unknown>> {
-    return this.#targets.read(sessionId, false, (target) => {
-      const runner = readableRunner(target.residentRead ?? this.#runners.get(sessionId), target);
-      if (runner) return projectAntigravitySettings(runner);
-      const saved = this.#settings.saved(target.nativeId);
-      return { available: false, selected: { model: saved.model, effort: saved.thought_level } };
-    });
+  async workerSettingsObservation(sessionId: string): Promise<Record<string, unknown>> {
+    const target = await this.#targets.settingsObservation(sessionId);
+    if (!target) return { available: false, reason: "session-unavailable" };
+    const runner = readableRunner(target.residentRead ?? this.#runners.get(sessionId), target);
+    if (runner) return projectAntigravitySettings(runner);
+    const saved = this.#settings.saved(target.nativeId);
+    return { available: false, selected: { model: saved.model, effort: saved.thought_level } };
   }
 
   /**
@@ -872,7 +872,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     sessionId: string,
     operation: AntigravityControl["operation"],
     attachment?: ControlAttachment,
-    settingsReadTarget?: AntigravityTarget,
+    settingsReadTarget?: LookupTarget,
   ): Promise<AntigravityRunnerRecord> {
     // A change of Project Agent tools takes effect by reconnecting between turns.
     const leadTools = this.leadCapable(sessionId)
@@ -984,6 +984,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     } = target;
     const launchRevision = this.host.launchRevision?.();
     const { binding } = target;
+    if (!binding && !attachmentVersion) throw new AcpUndispatchedError("session-unavailable");
     const shared = binding?.storageScope === "shared-slot";
     const executable = this.host.sessions.antigravityControlExecutable();
     const { version, verify } = await this.#promptAdmission(nativeId, false, binding);
@@ -1053,12 +1054,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         leadTools: leadTools ?? undefined,
         config: this.#settings.saved(nativeId),
         confirmSettings: true,
-        verifyManagedWrite: target.binding
-          ? (operation) => {
-              verifyAttachment();
-              if (operation === "attach") verify();
-            }
-          : undefined,
+        verifyManagedWrite: (operation) => {
+          verifyAttachment();
+          if (operation === "attach") verify();
+        },
         canRetireForLogin: () =>
           this.#runners.get(sessionId) === record &&
           record !== undefined &&

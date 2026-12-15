@@ -32,6 +32,10 @@ export function isAntigravityResolvedHistorySource(proof?: string): proof is Res
   return proof === defaultCliHistory || proof === localHistory;
 }
 
+export function isAntigravityDefaultHistorySource(proof?: string): boolean {
+  return proof === defaultCliHistory;
+}
+
 type DefaultCliSnapshot = ReturnType<AntigravityLocalStore["listDefaultCli"]>;
 type DefaultCliFlight = {
   source: string | null;

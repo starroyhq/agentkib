@@ -106,6 +106,7 @@ function acpPeer(
   loadHistory = false,
   listSessions?: (cwd: unknown) => View[],
   resumeError?: () => Frame["error"],
+  canLoadListedSessions = true,
 ) {
   const config = { ...nativeConfig };
   const configOptions = () =>
@@ -144,7 +145,7 @@ function acpPeer(
             agentInfo: { name: "Antigravity ACP Server", version: "1.5.14" },
             agentCapabilities: {
               sessionCapabilities: { resume: {}, ...(listSessions && { list: {} }) },
-              loadSession: loadHistory || !!listSessions,
+              loadSession: loadHistory || (!!listSessions && canLoadListedSessions),
             },
           },
         });
@@ -308,13 +309,14 @@ async function fixture(
   );
   let useNativeResolution = false;
   let listSessions: ((cwd: unknown) => View[]) | undefined;
+  let canLoadListedSessions = true;
   const resolveNative = readers.resolve.bind(readers);
   vi.spyOn(readers, "resolve").mockImplementation(async (id) => {
     if (useNativeResolution) return resolveNative(id);
     const native = natives[ids.indexOf(id)];
     const summary = store.sessions.get(id);
     if (!native || !summary) throw new Error("unknown fixture session");
-    return { summary, native, workspace };
+    return { summary, native, workspace, proof: "antigravity-default-cli" };
   });
   const peers: Peer[] = [];
   const nativeConfig: Record<string, string> = { model: "native-model", mode: "request-review" };
@@ -328,6 +330,7 @@ async function fixture(
       loadHistory,
       options?.deadline === undefined ? undefined : listSessions,
       () => resumeFailure,
+      canLoadListedSessions,
     );
     peers.push(peer);
     return peer.client;
@@ -482,8 +485,9 @@ async function fixture(
       const list = vi.spyOn(AntigravitySessions.prototype, "list").mockResolvedValue(listing);
       return { list, listing };
     },
-    useDirectoryPeer: async () => {
+    useDirectoryPeer: async ({ loadSession = true } = {}) => {
       useNativeResolution = true;
+      canLoadListedSessions = loadSession;
       const executable = join(root, "agy");
       await writeFile(executable, "", { mode: 0o700 });
       vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
@@ -1139,43 +1143,195 @@ it("keeps CLI Workers eligible while forbidding an Antigravity lead", async () =
   expect(f.peers).toHaveLength(0);
 });
 
-it.each(["metadata-only", "readable"] as const)(
+it.each(["metadata-only", "missing", "readable"] as const)(
   "requires a readable native row before a settings read can attach and send (%s)",
   async (availability) => {
     const workerRef = "12345678-1234-1234-1234-123456789abc";
     const f = await fixture({ offlineLead: true, workerRef });
-    const { list, listing } = f.useNativeResolution();
-    list.mockResolvedValue({
-      ...listing,
-      sessions: listing.sessions.map((session) => ({ ...session, availability })),
-    });
+    const directory = await f.useDirectoryPeer({ loadSession: availability !== "metadata-only" });
+    directory.setListing((cwd) =>
+      availability === "missing" ? [] : [{ sessionId: workerRef, cwd }],
+    );
     const run = f.makeRuntime("settings-read-proof");
+    const frames = () => f.peers.map((peer) => peer.frames.map(({ method }) => method));
+    expect(await run.web.workerSettingsObservation(f.workerId, "antigravity")).toMatchObject({
+      available: false,
+    });
+    expect(frames()).toEqual([]);
     const settings = await run.web.sessionProviderSettingsState({
       operation: "settings-state",
       sessionId: f.workerId,
     });
+    const list = ["initialize", "session/list"];
+    expect(frames()).toEqual(
+      availability === "readable" ? [list, ["initialize", "session/resume"]] : [list],
+    );
     const outcome = await run.direct(f.workerId, "send", { text: "Verified input" });
-    const methods = f.peers.flatMap((peer) => peer.frames.map(({ method }) => method));
 
-    if (availability === "metadata-only") {
-      expect({ settings, outcome, methods }).toMatchObject({
+    if (availability !== "readable") {
+      expect({ settings, outcome }).toMatchObject({
         settings: { available: false, reason: "session-unavailable" },
         outcome: {
           accepted: false,
           controlOutcome: "not-dispatched",
           reason: "session-unavailable",
         },
-        methods: [],
       });
-      expect(f.peers).toHaveLength(0);
+      expect(frames()).toEqual([list, list, list]);
     } else {
       expect(settings).toMatchObject({ available: true });
       expect(outcome).toMatchObject({ accepted: true });
-      expect(methods).toEqual(["initialize", "session/resume", "session/prompt"]);
+      expect(frames()).toEqual([list, ["initialize", "session/resume", "session/prompt"]]);
       expect(f.peers.flatMap((peer) => peer.prompts()).map(promptText)).toEqual(["Verified input"]);
+      const peer = f.peer(workerRef);
+      peer.finish(peer.prompts()[0]!.id);
     }
   },
 );
+
+it.each([
+  ["settings read", false],
+  ["settings read", true],
+  ["send", true],
+  ["settings", true],
+  ["resident reload", true],
+] as const)(
+  "never acquires default CLI control from an App proof during %s (catalog hint: %s)",
+  async (operation, withHint) => {
+    const nativeId = randomUUID();
+    const f = await fixture({ offlineLead: true, workerRef: nativeId });
+    f.trajectory.mockRestore();
+    const cwd = join(f.root, "workspace");
+    const cli = join(f.root, ".gemini", "antigravity-cli", "conversations");
+    await mkdir(cli, { recursive: true });
+    const trajectory = join(cli, `${nativeId}.db`);
+    await writeFile(trajectory, "Synthetic default CLI trajectory");
+    const directory = await f.useDirectoryPeer();
+    directory.setListing((cwd) => [{ sessionId: nativeId, cwd }]);
+    const run = f.makeRuntime("default-cli-proof-surface");
+    if (operation === "resident reload") {
+      expect(await run.direct(f.workerId, "settings", { permissionMode: "plan" })).toMatchObject({
+        accepted: true,
+      });
+      await writeFile(trajectory, "Changed CLI version requires reload");
+    }
+    const app = join(f.root, ".gemini", "antigravity");
+    const conversations = join(app, "conversations");
+    const appTrajectory = join(conversations, `${nativeId}.pb`);
+    await mkdir(conversations, { recursive: true });
+    const summaries = new DatabaseSync(join(app, "conversation_summaries.db"));
+    try {
+      summaries.exec(`CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY,title TEXT,workspace_uris TEXT,last_modified_time TEXT,raw_summary BLOB);
+        CREATE TABLE conversations_fts(conversation_id TEXT,chunk_index INTEGER,chunk_first_step INTEGER,chunk_last_step INTEGER,user_body TEXT,agent_body TEXT,user_step_byte_offsets BLOB,agent_step_byte_offsets BLOB)`);
+      summaries
+        .prepare("INSERT INTO conversation_summaries VALUES(?,?,?,?,?)")
+        .run(nativeId, "App title", JSON.stringify([pathToFileURL(cwd).href]), null, null);
+      summaries
+        .prepare("INSERT INTO conversations_fts VALUES(?,0,0,1,?,?,?,?)")
+        .run(nativeId, "App question", "App reply", Buffer.from("[[0,0]]"), Buffer.from("[[1,0]]"));
+    } finally {
+      summaries.close();
+    }
+    const getHint = f.store.sessions.nativeRefHint.bind(f.store.sessions);
+    let cachedHint = withHint;
+    vi.spyOn(f.store.sessions, "nativeRefHint").mockImplementation((id) =>
+      id === f.workerId && !cachedHint ? undefined : getHint(id),
+    );
+    // Start with a real, empty native list. A same-ID App row selected during
+    // resolution may remain the only evidence even if its trajectory disappears.
+    directory.setListing(() => []);
+    const resolve = f.readers.resolve.getMockImplementation()!;
+    let removals = 0;
+    f.readers.resolve.mockImplementation(async (id, cursor) => {
+      const appAppeared = id === f.workerId && (removals === 0 || operation === "settings");
+      if (appAppeared) await writeFile(appTrajectory, "Synthetic App trajectory");
+      const source = await resolve(id, cursor);
+      if (appAppeared) {
+        expect(source).toMatchObject({
+          native: { native_ref: nativeId, availability: "readable" },
+          proof: "antigravity-app-ide",
+        });
+        await rm(appTrajectory);
+        removals++;
+      }
+      return source;
+    });
+    const count = () => f.peers.flatMap(({ frames }) => frames);
+    const start = count().length;
+    const control = (live: View) =>
+      run.control({
+        sessionId: f.workerId,
+        operation: operation === "settings" ? "settings" : "send",
+        deviceId,
+        experimentalEnabled: true,
+        requestId: randomUUID(),
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        text: "Must not reach native ACP",
+        ...(operation === "settings" && { permissionMode: "plan" }),
+      });
+    if (operation === "settings read") {
+      const settings = await run.web.sessionProviderSettingsState({ sessionId: f.workerId });
+      expect(count().slice(start)).toEqual([]);
+      cachedHint = true;
+      const outcome = await run.direct(f.workerId, "send", { text: "No control from App history" });
+      expect({ settings, outcome }).toMatchObject({
+        settings: { available: false, reason: "session-read-only" },
+        outcome: {
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "session-unavailable",
+        },
+      });
+    } else {
+      // Obtain the observed revision without resolving the App candidate first.
+      if (operation !== "resident reload")
+        directory.setListing((cwd) => [{ sessionId: nativeId, cwd }]);
+      const contested = f.readers.resolve.getMockImplementation()!;
+      f.readers.resolve.mockImplementation(resolve);
+      const live = await run.live(f.workerId);
+      directory.setListing(() => []);
+      f.readers.resolve.mockImplementation(contested);
+      await expect(control(live)).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-read-only",
+      });
+    }
+    expect(removals).toBeGreaterThanOrEqual(1);
+    const submitted = count()
+      .slice(start)
+      .map(({ method }) => method);
+    expect(
+      submitted.filter((method) => method !== "initialize" && method !== "session/list"),
+    ).toEqual([]);
+  },
+);
+
+it("revalidates the default CLI directory proof at the resume write", async () => {
+  const nativeId = randomUUID();
+  const f = await fixture({ offlineLead: true, workerRef: nativeId });
+  const directory = await f.useDirectoryPeer();
+  directory.setListing((cwd) => [{ sessionId: nativeId, cwd }]);
+  const run = f.makeRuntime("default-cli-before-attach");
+  const resume = AntigravityAcp.prototype.resumeSession;
+  vi.spyOn(AntigravityAcp.prototype, "resumeSession").mockImplementationOnce(function (...args) {
+    f.updateCliVersion("new-trajectory", "different-database");
+    return resume.apply(this, args);
+  });
+  expect(
+    await run.direct(f.workerId, "send", { text: "Do not send into a replaced store" }),
+  ).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-open-elsewhere",
+  });
+  expect(f.peers.map(({ frames }) => frames.map(({ method }) => method))).toEqual([
+    ["initialize", "session/list"],
+    ["initialize", "session/list"],
+    ["initialize"],
+  ]);
+});
 
 it.each(["healthy native lookup", "transient native lookup failure"] as const)(
   "sends once from a newly assigned Codex Lead with %s",

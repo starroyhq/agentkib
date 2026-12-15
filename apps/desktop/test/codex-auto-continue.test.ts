@@ -12099,6 +12099,54 @@ describe("a managed Codex turn that meets the usage limit", () => {
     },
   );
 
+  it.each([-32600, -32601, -32602])(
+    "allows login after the native queue explicitly refuses the hosted add (%i)",
+    async (code) => {
+      const f = fixture();
+      f.setServerUserAgent("agentkib/0.167.0");
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send({ text: "First" })).toMatchObject({ accepted: true });
+      expect(await f.send({ operation: "queue-add", text: "Hosted input" })).toMatchObject({
+        accepted: true,
+      });
+      f.servers.at(-1)!.complete();
+      const [row] = await provider.ownerWaitScheduleList();
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId: row!.next!.itemId,
+        requestId: row!.next!.requestId,
+        deviceId: row!.next!.deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
+      f.intercept((method) => {
+        if (method === "thread/queue/add") return new CodexAppServerError({ code });
+      });
+      const result = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+        restrictNativePolicy: true,
+      });
+      expect.soft(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      expect.soft(await f.live()).toMatchObject({ status: "idle", turnId: null });
+      expect.soft(accountBlocking(provider)).toBeUndefined();
+      const launch = vi.fn(async () => undefined);
+      await withAccountLaunch(provider, () => true, launch);
+      expect(launch).toHaveBeenCalledOnce();
+      expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
+      expect(f.methods).not.toContain("thread/queue/start");
+      expect(f.methods).not.toContain("thread/queue/delete");
+    },
+  );
+
   it.each(["native queue", "legacy start"] as const)(
     "charges a hosted Codex turn to the actual permit device via %s",
     async (mode) => {

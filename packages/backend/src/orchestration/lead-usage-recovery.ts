@@ -2,6 +2,7 @@ import type { LaneHost } from "./lane-host";
 import { workerLimit } from "../orchestration-worker-state";
 import { addLeadRecord, type Lead, type LeadRegistry } from "../orchestration-registry";
 import type { LeadUsageState } from "../usage-limit";
+import { clearLeadAutoTurns } from "./lead-auto-turns";
 
 type Hold = { resumeWhen: "native-reset" | "user" | "native-ready"; needsUser: boolean };
 
@@ -37,6 +38,16 @@ export function providerLeadUsageLimited(
     evidence !== "cleared" &&
     (evidence !== "unrestricted" || reason === "usage-limit")
   );
+}
+
+/** An explicit delegation resume accepts responsibility without clearing a provider quota hold. */
+export function reopenLeadDelegation(lead: Lead, deviceId: string, limited: boolean): void {
+  lead.paused = limited;
+  lead.reason = limited ? "usage-limit" : null;
+  delete lead.resumeOnMessage;
+  clearLeadAutoTurns(lead);
+  lead.deviceId = deviceId;
+  addLeadRecord(lead, "resume", null, null, "resumed");
 }
 
 export function codexUsageRecovery(

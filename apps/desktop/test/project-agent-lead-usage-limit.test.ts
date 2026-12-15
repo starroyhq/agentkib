@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LeadReportNotDispatched,
@@ -32,12 +33,14 @@ afterEach(async () => {
 type LimitSignal = OrchestrationService["leadLimited"];
 
 function harness(
-  agent: "codex" | "deepseek-harness" | "claude-code",
+  agent: "codex" | "deepseek-harness" | "claude-code" | "devin",
   initialLive: Record<string, unknown>,
   limited: LimitSignal = () => false,
   sendReport: OrchestrationService["sendReport"] = () => false,
 ) {
   let readLead = async () => initialLive;
+  const leadUsage = vi.fn<NonNullable<LaneHost["leadUsage"]>>();
+  const resumeDueUsageLimit = vi.fn();
   const delivered = vi.fn(sendReport);
   const lanes: LaneHost = {
     control: async () => ({ accepted: true }),
@@ -59,6 +62,8 @@ function harness(
       title: null,
     }),
     managed: async () => true,
+    leadUsage,
+    resumeDueUsageLimit,
     workspaces: () => [{ id: owner.workspaceId, name: "Workspace" }],
   };
   function open(bootId: string) {
@@ -77,6 +82,8 @@ function harness(
   return {
     open,
     delivered,
+    leadUsage,
+    resumeDueUsageLimit,
     read: (next: () => Promise<Record<string, unknown>>) => {
       readLead = next;
     },
@@ -105,6 +112,59 @@ const armed = {
 const cleared = { ...codexIdle, usageLimit: null };
 
 describe("a Project Agent at its own usage limit", () => {
+  it("rechecks a provider quota hold without changing the lead or delivering reports", async () => {
+    const runtime = harness("devin", { status: "idle", executionMode: "devin-print" });
+    const service = runtime.open("boot");
+    await prepare(service);
+    runtime.leadUsage.mockReturnValue("manual");
+    service.usageChanged(owner.sessionId);
+    await report(service, "first", "Keep this report.");
+    service.registry.update(owner.sessionId, (lead) => {
+      lead.autoTurns = 3;
+    });
+    const held = service.status(owner.sessionId);
+    expect(held).toMatchObject({ paused: true, reason: "usage-limit", autoTurns: 3 });
+
+    expect(() => service.resume(owner.sessionId, "paired-device", ["other-workspace"])).toThrow(
+      REMOTE_ERROR_CODES.workspaceNotAuthorized,
+    );
+    expect(runtime.resumeDueUsageLimit).not.toHaveBeenCalled();
+    service.resume(owner.sessionId, "paired-device", [owner.workspaceId]);
+    expect(service.status(owner.sessionId)).toEqual(held);
+    expect(runtime.resumeDueUsageLimit).toHaveBeenCalledExactlyOnceWith(owner.sessionId);
+    expect(runtime.delivered).not.toHaveBeenCalled();
+
+    runtime.leadUsage.mockReturnValue("cleared");
+    service.resume(owner.sessionId, "paired-device", [owner.workspaceId]);
+    expect(service.status(owner.sessionId)).toMatchObject({
+      deviceId: owner.deviceId,
+      paused: false,
+      reason: null,
+    });
+    expect(service.status(owner.sessionId)?.autoTurns).toBeGreaterThanOrEqual(3);
+    expect(
+      service.status(owner.sessionId)?.records.filter(({ kind }) => kind === "resume"),
+    ).toEqual([expect.objectContaining({ outcome: "usage-limit-reset" })]);
+  });
+
+  it("reopens an explicit delegation pause while preserving a separate quota hold", async () => {
+    const runtime = harness("devin", { status: "idle", executionMode: "devin-print" });
+    const service = runtime.open("boot");
+    await prepare(service);
+    service.pause(owner.sessionId);
+    runtime.leadUsage.mockReturnValue("manual");
+    service.usageChanged(owner.sessionId);
+    await report(service, "first", "Keep this report.");
+
+    service.resume(owner.sessionId, "paired-device", [owner.workspaceId]);
+    expect(service.status(owner.sessionId)).toMatchObject({
+      deviceId: "paired-device",
+      paused: true,
+      reason: "usage-limit",
+    });
+    expect(runtime.delivered).not.toHaveBeenCalled();
+  });
+
   it("keeps delegation paused until a terminal lead accepts the held reports", async () => {
     let limited = true;
     const accepted = Promise.withResolvers<boolean>();

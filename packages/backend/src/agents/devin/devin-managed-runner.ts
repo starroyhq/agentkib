@@ -858,6 +858,8 @@ export class DevinManagedRunner {
       promptId = await acp.prompt(session, prompt, () => {
         binding.assertCurrent();
         try {
+          if (this.#closed || expectedRevision !== this.#revision)
+            throw new Error("stale-or-disabled-control");
           beforeDispatch();
         } catch (error) {
           // Preserve the host's refusal before ACP writes the prompt.

@@ -2895,6 +2895,35 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it.each(["medium", "max"] as const)(
+      "takes the same FIFO head with a new permit after saving the %s effort",
+      async (effort) => {
+        const { f, next } = await limitedQueue();
+        await f.control("send", { text: "Later", allowQueue: true });
+        const prepared = await prepareNext(f);
+        expect(await f.control("settings", { effort })).toMatchObject({
+          accepted: true,
+          appliesTo: "next-turn",
+        });
+        expect(await f.web.serialSchedule(prepared)).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+        expect(f.log("prompts.log")).toBe("Initial\n");
+
+        const replacement = await prepareNext(f);
+        expect(replacement.itemId).toBe(prepared.itemId);
+        expect(replacement.permitId).not.toBe(prepared.permitId);
+        await runTurn(f, () => f.web.serialSchedule(replacement));
+        expect(await next()).toBeNull();
+        expect(f.log("prompts.log")).toBe("Initial\nEarlier\n");
+        expect(f.log("efforts.log")).toBe(`${effort}\n`);
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        ).toMatchObject({ data: [{ text: "Later", status: "pending" }] });
+      },
+    );
+
     it("releases a prepared FIFO head immediately when its retry is withdrawn before dispatch", async () => {
       const { f, next } = await limitedQueue();
       const requestId = randomUUID();

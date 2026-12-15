@@ -323,6 +323,7 @@ export class WebReadRequests {
       usageChanged: (id) => this.#observeLane((observer) => observer.usageChanged?.(id)),
       queuePaused: (id) => this.#serialQueue.list(id).paused === true,
       personalQueueRetry: (id) => this.#serialQueue.hasPersonalQuotaRetry(id),
+      queueSettingsSaved: (id, saved) => this.#serialQueue.settingsSaved(id, saved),
       limitEnded: (id) => this.#observeLane((observer) => observer.limitEnded?.(id)),
       laneWaiting: (sessionId, turnId) =>
         this.#observeLane((observer) => observer.waiting(sessionId, turnId, "waiting-approval")),
@@ -382,6 +383,7 @@ export class WebReadRequests {
       (id) => this.#serialQueueTarget(id, true),
       undefined,
       deferredCodex?.serialLeadReports,
+      (id) => this.#devin.quotaGeneration(id),
     );
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
@@ -843,7 +845,9 @@ export class WebReadRequests {
           else this.#serialQueue.stopUserQueue(id);
         });
       const observeSettings = (reply: Promise<unknown>) =>
-        operation === "settings" ? this.#serialQueue.observeSettings(sessionId, reply) : reply;
+        operation === "settings" && provider !== this.#devin
+          ? this.#serialQueue.observeSettings(sessionId, reply)
+          : reply;
       if (provider === this.dshProvider) return observeSettings(this.dshProvider.control(value));
       if (this.#serialQueueTarget(sessionId) && isSerialQueueControl(operation))
         return this.#serialQueue.control(

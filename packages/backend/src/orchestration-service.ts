@@ -2,6 +2,7 @@ import {
   codexUsageRecovery,
   followerUsageRecovery,
   providerLeadUsageLimited,
+  reopenLeadDelegation,
   scanProviderLeadUsage,
   syncProviderLeadUsage,
 } from "./orchestration/lead-usage-recovery";
@@ -760,10 +761,14 @@ export class OrchestrationService {
     return removed;
   }
 
-  async #clearLeadState(sessionId: string) {
+  #clearUsageRecovery(sessionId: string) {
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
+  }
+
+  async #clearLeadState(sessionId: string) {
+    this.#clearUsageRecovery(sessionId);
     this.#reportWake.schedule(sessionId);
     this.#notifications.remove(sessionId);
     await this.#endpoints.revoke(sessionId);
@@ -860,11 +865,7 @@ export class OrchestrationService {
       return structuredClone(lead);
     });
     this.#reportWake.schedule(sessionId);
-    if (reason !== "usage-limit") {
-      this.#leadUsageHolds.delete(sessionId);
-      this.#readyUsageHolds.delete(sessionId);
-      this.#endedUsageHolds.delete(sessionId);
-    }
+    if (reason !== "usage-limit") this.#clearUsageRecovery(sessionId);
     return paused;
   }
 
@@ -896,6 +897,13 @@ export class OrchestrationService {
   ): Lead {
     this.#requireProvider(this.lanes.session(sessionId)?.agent);
     const usage = this.lanes.leadUsage?.(sessionId);
+    const current = this.registry.get(sessionId);
+    if (current?.reason === "usage-limit" && usage !== undefined) {
+      requireLeadWorkspaces(this.#effectiveScope(current, workspaceId), authorizedWorkspaceIds);
+      this.usageChanged(sessionId);
+      this.lanes.resumeDueUsageLimit?.(sessionId);
+      return this.registry.get(sessionId)!;
+    }
     this.registry.updateReports(sessionId, (lead, keys) => {
       const scope = this.#effectiveScope(lead, workspaceId);
       requireLeadWorkspaces(scope, authorizedWorkspaceIds);
@@ -907,17 +915,9 @@ export class OrchestrationService {
       const limited = providerLeadUsageLimited(usage, lead.reason);
       if (lead.reason === "usage-limit" && !limited) this.#sortUsageReports(lead);
       else if (!limited) queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
-      lead.paused = limited;
-      lead.reason = limited ? "usage-limit" : null;
-      delete lead.resumeOnMessage;
-      clearLeadAutoTurns(lead);
-      // Whoever resumes now answers for what the lead does.
-      lead.deviceId = deviceId;
-      addLeadRecord(lead, "resume", null, null, "resumed");
+      reopenLeadDelegation(lead, deviceId, limited);
     });
-    this.#leadUsageHolds.delete(sessionId);
-    this.#readyUsageHolds.delete(sessionId);
-    this.#endedUsageHolds.delete(sessionId);
+    this.#clearUsageRecovery(sessionId);
     this.usageChanged(sessionId);
     this.lanes.resumeDueUsageLimit?.(sessionId);
     this.#kickReports(sessionId, Date.now(), true, true);

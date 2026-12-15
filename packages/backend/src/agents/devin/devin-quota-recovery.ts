@@ -139,6 +139,11 @@ export class DevinQuotaRecovery {
     }
   }
 
+  generation(id: string): object | undefined {
+    const hold = this.#limits.get(id);
+    return hold && !hold.attempt ? hold : undefined;
+  }
+
   view(id: string): UsageLimitView | null {
     try {
       return usageLimitView(this.#restore(id)?.limit, this.host.runtimeBootId);

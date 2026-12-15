@@ -43,10 +43,12 @@ import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdra
 import { replaceQueueText, serialQueueInput, serialQueuePreview } from "./serial-queue-input";
 import { serialQueueMode } from "./validate/serial-queue";
 import {
+  fixesQueuedSetting,
   hasEligibleQueueWork,
   PersonalQueueRetry,
   personalSendAdmission,
   type PersonalSendAdmission,
+  type QueuedSettingsSave,
 } from "./queue-personal-send";
 import type { ManagedControlRequest } from "./control-admission";
 import { messageText } from "../session-events";
@@ -286,6 +288,7 @@ export class SerialSessionQueue {
     private readonly receiptTarget = target,
     private readonly codex?: CodexSerialQueue,
     private readonly queuedReports?: () => QueuedLeadReportAuthority | undefined,
+    private readonly quotaGeneration?: (sessionId: string) => object | undefined,
   ) {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
@@ -333,8 +336,10 @@ export class SerialSessionQueue {
     const state = this.#state(scope);
     if (!state || state.paused || typeof live.revision !== "number") return;
     let retry = this.#quotaRetries.get(scope.key);
-    if (retry?.revision !== live.revision) {
-      retry = new PersonalQueueRetry(live.revision);
+    const generation = this.quotaGeneration?.(scope.sessionId);
+    if (this.quotaGeneration && !generation) return;
+    if (!retry || !retry.matches(live.revision, generation)) {
+      retry = new PersonalQueueRetry(live.revision, generation);
       this.#quotaRetries.set(scope.key, retry);
     }
     retry.add(state, itemId);
@@ -347,7 +352,11 @@ export class SerialSessionQueue {
     if (expected && retry !== expected) return false;
     if (!retry) return ready(live);
     const state = this.#state(scope);
-    if (live.usageLimit && retry.revision === live.revision && retry.retained(state))
+    if (
+      live.usageLimit &&
+      retry.matches(live.revision, this.quotaGeneration?.(scope.sessionId)) &&
+      retry.retained(state)
+    )
       return retry.active(state) && ready(live, true);
     this.#quotaRetries.delete(scope.key);
     return ready(live);
@@ -556,7 +565,10 @@ export class SerialSessionQueue {
 
   hasPersonalQuotaRetry(id: string): boolean {
     const scope = this.scope(id);
-    return !!scope && this.#quotaRetries.get(scope.key)?.active(this.#state(scope)) === true;
+    const retry = scope && this.#quotaRetries.get(scope.key);
+    return (
+      !!retry && retry.sameQuota(this.quotaGeneration?.(id)) && retry.active(this.#state(scope))
+    );
   }
 
   hasWork(sessionId: string): boolean {
@@ -1016,6 +1028,35 @@ export class SerialSessionQueue {
     return sessions;
   }
 
+  settingsSaved(sessionId: string, saved: QueuedSettingsSave): void {
+    const scope = this.scope(sessionId);
+    const state = scope && this.#state(scope);
+    if (
+      !scope ||
+      !state ||
+      state.queueResumeRequired ||
+      state.work.some(({ status }) => status === "dispatched" || status === "unknown")
+    )
+      return;
+    if (isActionPause(state) && fixesQueuedSetting(state.reason, saved))
+      this.#store.update(scope.key, (current) => {
+        if (current.revision === state.revision && current.reason === state.reason)
+          clearResolvedPause(current);
+      });
+    const current = this.#state(scope);
+    const retry =
+      current && !current.userScheduleStopped
+        ? this.#quotaRetries.get(scope.key)?.afterSettings(current, saved)
+        : undefined;
+    if (!retry) return;
+
+    // A saved setting can replace a revision, but it cannot reuse a preflight permit.
+    this.#quotaRetries.set(scope.key, retry);
+    for (const [id, permit] of this.#permits)
+      if (permit.scope.key === scope.key) this.#releasePermit(id, permit);
+    this.changed?.(sessionId);
+  }
+
   async observeSettings(sessionId: string, pending: Promise<unknown>): Promise<unknown> {
     const scope = this.scope(sessionId);
     const reply = await pending;
@@ -1330,7 +1371,7 @@ export class SerialSessionQueue {
         (!dispatched || result.controlOutcome === "not-dispatched") &&
         result.controlOutcome !== "unknown"
       )
-        quotaRetry.suspend();
+        quotaRetry.suspend(result.reason ?? result.error);
       else this.#quotaRetries.delete(scope.key);
     }
     let schedulePaused = false;

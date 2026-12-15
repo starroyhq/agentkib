@@ -10,7 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
-| `packages/runtime-protocol/src/worker-dispatch-receipt.ts` | `Compatibility: Earlier hosts can return unprojected search chunks.` | 配对 Web 遇到旧主机返回的派工拒因时，显示短句并禁用原片段引用，避免预览内容与主机按原哈希发送的内容不同。 | 搜索仍以原始派工回执生成索引的受支持主机。 | 受支持主机均采用第 5 版及以上脱敏索引，验证旧范围和哈希已失效后移除。 |
+| `packages/runtime-protocol/src/worker-dispatch-receipt.ts` | `Compatibility: Earlier hosts can return unprojected search chunks.` | 配对 Web 遇到旧主机返回的派工或审查拒因时，显示短句并禁用原片段引用，避免预览内容与主机按原哈希发送的内容不同。 | 搜索仍以原始派工回执或审查拒因生成索引的受支持主机。 | 受支持主机均采用第 6 版及以上脱敏索引，验证旧范围和哈希已失效后移除。 |
 | `packages/runtime-protocol/src/worker-dispatch-receipt.ts` | `Compatibility for status detail previews clipped before the tool identity was joined.` | 旧宿主与原生短预览的 Worker 状态仅转换能够辨认的完整拒因字段，保留其余可读文本。 | 裁剪前未拿到有效身份或只传短窗口的宿主和原生适配。 | 所有支持的详情生产端都能在裁剪前使用已核验调用投影，且长列表与附带全文的查询夹具通过后移除。 |
 | `packages/runtime-protocol/src/worker-dispatch-receipt.ts` | `Compatibility for the pretty-printed head or tail emitted by older tool-detail hosts.` | 已截断的归档工具详情只转换仍能完整辨认的派工回执，保留其他片段。 | 会先截断归档输出再呈现的宿主。 | 受支持宿主均在裁剪前转换已核实回执并通过长归档夹具后移除。 |
 | `packages/backend/src/agents/devin/devin-managed-runner.ts` | `Compatibility: Devin ACP can advertise standard and priority models without a default.` | 从另一模型切到 SWE-2.1 时，按 CLI 目录识别唯一标准入口，推理强度单独设置。 | Devin 3000.17.16 及返回同类选项的版本。 | 支持的 CLI 都为多入口模型提供明确默认值后，重跑跨家族切换和歧义拒发用例再删除。 |

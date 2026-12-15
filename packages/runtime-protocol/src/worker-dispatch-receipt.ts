@@ -17,6 +17,19 @@ const maxOutputBytes = 16 * 1024;
 const maxArchiveOutputBytes = 1024 * 1024;
 const encoder = new TextEncoder();
 
+export const workerStatusOperations = [
+  "worker_list",
+  "worker_read",
+  "worker_review",
+  "worker_settings",
+  "worker_send",
+] as const;
+type WorkerStatusOperation = (typeof workerStatusOperations)[number];
+
+export function isWorkerStatusOperation(operation: unknown): operation is WorkerStatusOperation {
+  return workerStatusOperations.some((name) => name === operation);
+}
+
 export function workerControlMcpName(
   name?: string | null,
   mcp?: { server: string; tool: string },
@@ -117,6 +130,8 @@ const copies = {
     notSent: "未发送",
     paused: "已暂停继续",
     restart: "需由用户重启",
+    settingsUnavailable: "暂时无法调整设置",
+    waitingForOwner: "等待 ChatGPT 放开会话",
     projectionNotice: "已省略内部调度回执。",
   },
   "zh-Hant": {
@@ -126,6 +141,8 @@ const copies = {
     notSent: "未傳送",
     paused: "已暫停繼續",
     restart: "需由使用者重新啟動",
+    settingsUnavailable: "暫時無法調整設定",
+    waitingForOwner: "等待 ChatGPT 釋放對話",
     projectionNotice: "已省略內部調度回執。",
   },
   "en-US": {
@@ -135,6 +152,8 @@ const copies = {
     notSent: "Not sent",
     paused: "Continuation paused",
     restart: "User restart required",
+    settingsUnavailable: "Settings unavailable",
+    waitingForOwner: "Waiting for ChatGPT to release the conversation",
     projectionNotice: "Internal dispatch details omitted.",
   },
   "ja-JP": {
@@ -144,6 +163,8 @@ const copies = {
     notSent: "未送信",
     paused: "続行を一時停止中",
     restart: "ユーザーによる再起動が必要",
+    settingsUnavailable: "設定を変更できません",
+    waitingForOwner: "ChatGPT が会話を解放するまで待機中",
     projectionNotice: "内部の割り当て結果の詳細は省略されました。",
   },
 };
@@ -188,6 +209,8 @@ function statusReasonText(
   describeReason?: (reason: RemoteErrorCode) => string,
 ) {
   const copy = receiptCopy(locale ?? "en-US");
+  if (reason === codes.workerSettingsUnavailable) return copy.settingsUnavailable;
+  if (reason === codes.codexWaitingForOwner) return copy.waitingForOwner;
   return (
     describeReason?.(reason) ??
     (reason === codes.controlOutcomeUnconfirmed ? copy.unknown : copy.unverified)
@@ -203,16 +226,23 @@ export function projectClippedWorkerStatus(
   locale?: string,
   describeReason?: (reason: RemoteErrorCode) => string,
 ): string | undefined {
-  if (
-    (operation !== "worker_list" && operation !== "worker_read") ||
-    text.length > maxArchiveOutputBytes ||
-    !/(?:^\s*|[{,]\s*)"worker"\s*:\s*"/m.test(text) ||
-    !/(?:^\s*|[{,]\s*)"status"\s*:\s*"/m.test(text)
-  )
-    return;
+  if (text.length > maxArchiveOutputBytes) return;
+  const review =
+    (operation === "worker_list" || operation === "worker_review") &&
+    !outputObject(text, maxArchiveOutputBytes);
+  const status =
+    (operation === "worker_list" || operation === "worker_read") &&
+    /(?:^\s*|[{,]\s*)"worker"\s*:\s*"/m.test(text) &&
+    /(?:^\s*|[{,]\s*)"status"\s*:\s*"/m.test(text);
+  if (!review && !status) return;
   const shown = text.replace(
-    /(^[ \t]*|[{,]\s*)("(?:reason|repliesReason)"\s*:\s*)"([a-z0-9_-]+)"(?=\s*[,}])/gm,
-    (field, prefix: string, key: string, code: string) => {
+    /(^…?[ \t]*|[{,]\s*)("([a-zA-Z]+)"\s*:\s*)"([a-z0-9_-]+)"(?=\s*(?:[,}…]|$))/gm,
+    (field, prefix: string, key: string, fieldName: string, code: string) => {
+      const known =
+        fieldName === "deliveryRefusalReason"
+          ? review
+          : status && (fieldName === "reason" || fieldName === "repliesReason");
+      if (!known) return field;
       const reason = parseRemoteErrorCode(code);
       return reason
         ? prefix + key + JSON.stringify(statusReasonText(reason, locale, describeReason))
@@ -220,6 +250,21 @@ export function projectClippedWorkerStatus(
     },
   );
   return shown === text ? undefined : shown;
+}
+
+function workerReviewView(value: Record<string, unknown>): boolean {
+  return (
+    typeof value.exchange === "string" &&
+    /^x-[a-f0-9]{8}$/.test(value.exchange) &&
+    typeof value.subject === "string" &&
+    typeof value.author === "string" &&
+    typeof value.reviewer === "string" &&
+    typeof value.waitingFor === "string" &&
+    typeof value.createdAt === "string" &&
+    typeof value.status === "string" &&
+    Number.isInteger(value.round) &&
+    (value.maxRounds === 2 || value.maxRounds === 3)
+  );
 }
 
 /** Projects only the host-owned status fields of a verified worker query. Worker titles,
@@ -232,7 +277,7 @@ export function projectWorkerStatusResult(
   describeReason?: (reason: RemoteErrorCode) => string,
   replayEnvelope = false,
 ): string | undefined {
-  if (operation !== "worker_list" && operation !== "worker_read") return;
+  if (!isWorkerStatusOperation(operation)) return;
   const result = outputObject(output, maxArchiveOutputBytes);
   const envelope =
     replayEnvelope &&
@@ -252,6 +297,12 @@ export function projectWorkerStatusResult(
     };
     const reasonFields = (fields: Record<string, unknown>) =>
       Object.hasOwn(fields, "reason") ? { ...fields, reason: reasonText(fields.reason) } : fields;
+    const reviewFields = (item: unknown) => {
+      const review = record(item);
+      return review && Object.hasOwn(review, "deliveryRefusalReason") && workerReviewView(review)
+        ? { ...review, deliveryRefusalReason: reasonText(review.deliveryRefusalReason) }
+        : item;
+    };
     const workerFields = (worker: Record<string, unknown>) => {
       const { offline, settings } = worker;
       const offlineFields = record(offline);
@@ -272,6 +323,42 @@ export function projectWorkerStatusResult(
       typeof item.worker === "string" &&
       typeof item.agent === "string" &&
       typeof item.status === "string";
+
+    if (operation === "worker_send") {
+      if (
+        value.accepted === true &&
+        value.controlOutcome === "accepted" &&
+        value.operation === "send" &&
+        value.status === "waiting-for-owner" &&
+        value.reason === codes.codexWaitingForOwner
+      )
+        return JSON.stringify(reasonFields(value));
+      return;
+    }
+
+    if (operation === "worker_settings") {
+      const settings = record(value.settings);
+      const writable = record(value.writable);
+      const options = record(value.options);
+      if (
+        typeof value.agent !== "string" ||
+        !settings ||
+        typeof settings.editable !== "boolean" ||
+        typeof writable?.modelId !== "boolean" ||
+        typeof writable.reasoningEffort !== "boolean" ||
+        typeof writable.serviceTierId !== "boolean" ||
+        !Array.isArray(options?.models) ||
+        !Array.isArray(options.serviceTiers)
+      )
+        return;
+      const view = { ...value, settings: reasonFields(settings) };
+      return changed ? JSON.stringify(view) : undefined;
+    }
+
+    if (operation === "worker_review") {
+      const view = reviewFields(value);
+      return changed ? JSON.stringify(view) : undefined;
+    }
 
     if (operation === "worker_read") {
       if (
@@ -296,7 +383,11 @@ export function projectWorkerStatusResult(
         ? workerFields(worker)
         : item;
     });
-    const view = { ...reasonFields(value), workers };
+    const view = {
+      ...reasonFields(value),
+      workers,
+      ...(Array.isArray(value.reviews) && { reviews: value.reviews.map(reviewFields) }),
+    };
     return changed ? JSON.stringify(view) : undefined;
   }
 

@@ -9,10 +9,12 @@ import type {
 } from "@agentkib/runtime-protocol";
 import {
   continuationArchiveTool,
+  isWorkerStatusOperation,
   projectArchiveWorkerReceipts,
   projectWorkerStatusResult,
   workerControlMcpName,
   workerReceiptProjectionNotice,
+  workerStatusOperations,
 } from "@agentkib/runtime-protocol";
 import {
   isSensitiveSessionKey,
@@ -632,13 +634,13 @@ function joinedTexts(values: string[]): { text: string; truncated: boolean } | u
   const bounded = headBytes(parts.join("\n"), TOOL_DETAIL_LIMITS.textBytes);
   return { text: bounded.text, truncated: truncated || bounded.truncated };
 }
-type ToolResultProjection = "archive" | "worker_list" | "worker_read";
+type ToolResultProjection = "archive" | (typeof workerStatusOperations)[number];
 
 function toolResultProjection(server: string, tool: string): ToolResultProjection | undefined {
   const mcp = { server, tool };
   if (continuationArchiveTool(undefined, mcp)) return "archive";
   const operation = workerControlMcpName(undefined, mcp);
-  if (operation === "worker_list" || operation === "worker_read") return operation;
+  if (isWorkerStatusOperation(operation)) return operation;
 }
 
 function projectToolResult(output: unknown, projection: ToolResultProjection) {
@@ -1047,7 +1049,7 @@ function stageClaudeProjection(raw: string): ClaudeToolResult["projectedPreview"
   } catch {
     return;
   }
-  for (const projection of ["worker_list", "worker_read", "archive"] as const) {
+  for (const projection of [...workerStatusOperations, "archive"] as const) {
     const output = projectToolResult(decoded, projection);
     if (output) return { projection, value: boundProjectedResult([output], projection, tailBytes) };
   }

@@ -29,9 +29,12 @@ import {
 import { scopedDegradationSession } from "../../agents/session-degradation-authority";
 import {
   captureRejectedSessionDraft,
-  clearRejectedSessionDraft,
   clearRejectedSessionDrafts,
+  readConfirmedSessionInput,
   readRejectedSessionDraft,
+  readRejectedSessionInput,
+  settleAcceptedSessionDraft,
+  type ContinueInNewSession,
   syncSessionContinuationAuthority,
 } from "../../session-continuation-drafts";
 import type { ControlNotice, NotDispatchedReason } from "../../session-control";
@@ -79,7 +82,7 @@ function createSessionDegradationMemory() {
         string,
         SessionInputAttempt & {
           edited?: SessionDegradationDraft;
-          retainedBeforeSend?: SessionDegradationDraft;
+          retainedBeforeSend?: ReturnType<typeof readRejectedSessionInput>;
         }
       >;
     }
@@ -159,7 +162,7 @@ function createSessionDegradationMemory() {
           files: [...attempt.draft.files],
           references: [...attempt.draft.references],
         },
-        retainedBeforeSend: readRejectedSessionDraft(client, current, access),
+        retainedBeforeSend: readRejectedSessionInput(client, current, access),
       });
       inputs.set(scope, pending);
     },
@@ -186,12 +189,14 @@ function createSessionDegradationMemory() {
       if (!scope || !pending || !attempt) return;
       pending.requests.delete(requestId);
       if (!pending.requests.size) inputs.delete(scope);
-      if (result?.kind === "accepted" && pending.latest === requestId && attempt.retainedBeforeSend)
-        clearRejectedSessionDraft(
+      if (result?.kind === "accepted" && attempt.retainedBeforeSend)
+        settleAcceptedSessionDraft(
           client,
           attempt.current,
           attempt.access,
+          attempt.draft,
           attempt.retainedBeforeSend,
+          pending.latest === requestId,
         );
       if (result?.kind !== "refused") return;
       const latest = pending.latest === requestId;
@@ -256,6 +261,31 @@ export function acceptSessionDegradationScope(client: WebClient, access: Access)
   syncSessionContinuationAuthority(client, access);
 }
 
+export function continueFromMetadataOnlyHistory(
+  client: WebClient,
+  current: ConversationSessionSummary,
+  access: Access | undefined,
+  continueInNewSession: ContinueInNewSession,
+) {
+  const scope = sessionDegradationScope(current, access);
+  const requestId = sessionDegradationMemory(client).read(scope)?.refusal?.requestId;
+  const confirmed = requestId && readConfirmedSessionInput(client, current, access, requestId);
+  if (confirmed) continueInNewSession(confirmed, requestId);
+  else continueInNewSession({ text: "", files: [], references: [] });
+}
+
+function confirmsSessionInput(result: unknown, attempt: SessionInputAttempt) {
+  if (!result || typeof result !== "object") return false;
+  const ack = result as Record<string, unknown>;
+  return (
+    ack.accepted === true &&
+    ack.requestId === attempt.requestId &&
+    ack.sessionId === attempt.current.id &&
+    (ack.controlOutcome === undefined || ack.controlOutcome === "accepted") &&
+    (ack.runtimeBootId === undefined || ack.runtimeBootId === attempt.observed.runtimeBootId)
+  );
+}
+
 export function trackSessionInput<T>(
   client: WebClient,
   attempt: SessionInputAttempt | undefined,
@@ -281,7 +311,7 @@ export function trackSessionInput<T>(
   memory.beginInput(client, attempt);
   return dispatch().then(
     (result) => {
-      settle({ kind: "accepted" });
+      settle(confirmsSessionInput(result, attempt) ? { kind: "accepted" } : undefined);
       return result;
     },
     (error: unknown) => {

@@ -411,6 +411,62 @@ describe("Web home in the workspace", () => {
     },
   );
 
+  it.each([false, true])(
+    "retires the matching accepted retry without taking another draft (edited mirror: %s)",
+    async (edited) => {
+      const source = { ...session("legacy"), agent: "antigravity" } as const;
+      setup(undefined, { sessions: [source], selected: source });
+      const client = fixture.session.client as WebClient;
+      const access = fixture.session.access as Access;
+      const file = new File(["image"], "retry.png", { type: "image/png" });
+      const draft = { text: "First refused request", files: [file], references: [] };
+      const independent = { text: "Second refused request", files: [], references: [] };
+      acceptSessionDegradationScope(client, access);
+      const dispatch = <T,>(requestId: string, input: typeof draft, send: () => Promise<T>) =>
+        trackSessionInput(
+          client,
+          { current: source, requestId, access, draft: input, observed: { revision: 1 } },
+          { current: access },
+          { current: [source] },
+          () => "control_preflight_rejected",
+          send,
+        );
+      const refuse = () =>
+        Promise.reject(new ApiError(409, "control_preflight_rejected", "not-dispatched"));
+      await expect(dispatch("old", draft, refuse)).rejects.toBeInstanceOf(ApiError);
+      const mirror = openSessionContinuation(client, source, access, draft, "old")!;
+      const token = sessionContinuationToken(mirror);
+      if (edited) mirror.update(() => ({ text: "Independent edit in the new session" }));
+      await dispatch("wrong-ack", draft, async () => ({
+        accepted: true,
+        requestId: "other",
+        sessionId: source.id,
+      }));
+      expect(openSessionContinuation(client, source, access, draft, "old")).toBe(mirror);
+
+      type Accepted = { accepted: true; requestId: string; sessionId: string };
+      let accept!: (result: Accepted) => void;
+      const response = new Promise<Accepted>((resolve) => {
+        accept = resolve;
+      });
+      const retry = dispatch("retry", draft, () => response);
+      await expect(dispatch("another", independent, refuse)).rejects.toBeInstanceOf(ApiError);
+      accept({ accepted: true, requestId: "retry", sessionId: source.id });
+      await retry;
+
+      expect(openSessionContinuation(client, source, access, draft, "old")).toBeUndefined();
+      expect(readRejectedSessionDraft(client, source, access)).toEqual(independent);
+      expect(readSessionContinuation(client, source, access, token)).toBe(
+        edited ? mirror : undefined,
+      );
+      expect(mirror.read().draft.text).toBe(edited ? "Independent edit in the new session" : "");
+      expect(mirror.read().draft.files).toEqual(edited ? [file] : []);
+      expect(
+        openSessionContinuation(client, source, access, independent, "another")?.read().draft.text,
+      ).toBe(independent.text);
+    },
+  );
+
   it("does not let a click carrying an earlier authority replace the current continuation", () => {
     const source = { ...session("legacy"), agent: "antigravity" } as const;
     setup(undefined, { sessions: [source], selected: source });

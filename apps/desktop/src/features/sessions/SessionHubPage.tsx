@@ -6,6 +6,7 @@ import {
   MetadataOnlySessionHistory,
   composerAttachmentDraftKey,
   consumeSessionContinuation,
+  continueFromMetadataOnlyHistory,
   openSessionContinuation,
   readSessionContinuation,
   sessionContinuationToken,
@@ -260,7 +261,8 @@ export function SessionHubPage() {
             locale={locale}
             onNewSession={
               continueInNewSession &&
-              (() => continueInNewSession({ text: "", files: [], references: [] }))
+              (() =>
+                continueFromMetadataOnlyHistory(client, selected, access, continueInNewSession))
             }
           />
         </SessionPlatformProvider>

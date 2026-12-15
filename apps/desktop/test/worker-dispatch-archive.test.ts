@@ -1,7 +1,12 @@
-import { expect, it } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { expect, it, vi } from "vitest";
 import {
+  REMOTE_ERROR_CODES as codes,
   projectArchiveWorkerReceipts,
   projectClippedArchiveWorkerReceipts,
+  unprojectedWorkerHistoryText,
 } from "@agentkib/runtime-protocol";
 import {
   TOOL_DETAIL_LIMITS,
@@ -10,6 +15,17 @@ import {
   codexItemTool,
   acpToolCall,
 } from "../../../packages/backend/src/conversation-tools";
+import {
+  OrchestrationService,
+  type LaneHost,
+} from "../../../packages/backend/src/orchestration-service";
+import { dispatchSearchText } from "../../../packages/backend/src/history-search-source-records";
+import {
+  renderHandoff,
+  sanitizeHandoffExport,
+} from "../../../packages/backend/src/session-handoff";
+import type { SessionDocument } from "../../../packages/backend/src/session-model";
+import { projectWorkerDispatchTool } from "../../../packages/session-ui/src/agents/worker-dispatch-presentation";
 
 const archiveId = "0c708abb-e4ed-45e7-9578-bd40afe97e59";
 const requestId = "61e41a96-8c5f-4e09-a21d-35c4c4fd5549";
@@ -172,7 +188,12 @@ function workerStatus(index: number, blocked: boolean) {
   };
 }
 
-function workerToolPreviews(input: string, operation: string, server = "agentkib_workers") {
+function workerToolPreviews(
+  input: string,
+  operation: string,
+  server = "agentkib_workers",
+  render = false,
+) {
   const nativeResult = [{ type: "text", text: input }];
   const name = `mcp__${server}__${operation}`;
   const results = [
@@ -194,8 +215,25 @@ function workerToolPreviews(input: string, operation: string, server = "agentkib
     ).detail,
   ];
   expect(nativeResult[0]?.text).toBe(input);
-  return results.map((detail) => {
-    const output = detail?.content?.find((item) => item.type === "text" && item.label === "output");
+  return results.map((nativeDetail) => {
+    const detail = render
+      ? projectWorkerDispatchTool(
+          {
+            id: "fixture-call",
+            kind: "tool-summary",
+            content: "",
+            attachment_count: 0,
+            truncated: false,
+            tool_name: name,
+            tool_status: "completed",
+            tool: nativeDetail,
+          },
+          "en-US",
+        ).tool
+      : nativeDetail;
+    const output = detail?.content?.find(
+      (item) => item.type === "text" && (item.label === "output" || (render && !item.label)),
+    );
     if (output?.type !== "text") throw new Error("worker tool preview missing");
     return output;
   });
@@ -239,3 +277,239 @@ it("projects long Worker state details and preserves replies mentioning the same
     expect(output.text).not.toContain(`"reason": "${reason}"`);
   }
 });
+
+const reviewCases = [
+  ["worker_list", codes.controlOutcomeUnconfirmed],
+  ["worker_list", codes.sessionUnavailable],
+  ["worker_review", codes.controlOutcomeUnconfirmed],
+  ["worker_review", codes.sessionUnavailable],
+  ["worker_settings", codes.workerSettingsUnavailable],
+] as const;
+
+it.each(reviewCases)("projects the host-owned reason in %s (%s)", async (operation, code) => {
+  const data = await mkdtemp(path.join(tmpdir(), "agentkib-review-display-"));
+  const target = "fixture-reviewer";
+  const subject = "Review changes";
+  let status = "idle";
+  const control = vi.fn(async () => ({ accepted: true }));
+  const host: LaneHost = {
+    projectAgentPlatform: "darwin",
+    antigravityAcpEnabled: true,
+    control,
+    async live(sessionId) {
+      const blocked = sessionId === target && status !== "idle";
+      return {
+        sessionId,
+        status: blocked ? status : "idle",
+        revision: blocked && status === "unsupported" ? 0 : 3,
+        runtimeBootId: "fixture-boot",
+        turnId: null,
+        sendEnabled: !blocked,
+        stopEnabled: false,
+        approvals: [],
+        questions: [],
+        workspaceId: "fixture-workspace",
+        ...(blocked && { executionMode: "acp-managed", reason: code }),
+      };
+    },
+    events: async () => [],
+    session: (id) => ({
+      agent: id === "lead" ? "claude-code" : "antigravity",
+      workspaceId: "fixture-workspace",
+      title: null,
+    }),
+    managed: async () => true,
+    workspaces: () => [{ id: "fixture-workspace", name: "Fixture" }],
+    sessionSettings: async () => ({ available: false }),
+  };
+  const service = new OrchestrationService(
+    data,
+    "fixture-boot",
+    host,
+    () => true,
+    () => false,
+  );
+  try {
+    await service.assignWorkers({
+      sessionId: "lead",
+      deviceId: "desktop-local",
+      workspaceId: "fixture-workspace",
+      workers: [target, "fixture-author"],
+    });
+    const [reviewer, author] = service.status("lead")!.lanes;
+    let input: Record<string, string> = { worker: reviewer!.name };
+    if (operation !== "worker_settings") {
+      status = code === codes.controlOutcomeUnconfirmed ? "outcome-unknown" : "unsupported";
+      const opened = await service.call("lead", "worker_review", {
+        reviewer: reviewer!.name,
+        author: author!.name,
+        subject,
+        text: "Review this fixture.",
+        first: "reviewer",
+      });
+      expect(opened.isError).toBeFalsy();
+      const { exchange } = JSON.parse(opened.text);
+      expect(exchange).toMatch(/^x-[a-f0-9]{8}$/);
+      await service.catchUp();
+      input = operation === "worker_list" ? {} : { exchange };
+    }
+    const reply = await service.call("lead", operation, input);
+    expect(reply.isError).toBeFalsy();
+    expect(control).not.toHaveBeenCalled();
+    const raw = JSON.parse(reply.text);
+    const review = operation === "worker_list" ? raw.reviews[0] : raw;
+    if (operation === "worker_settings") expect(raw.settings.reason).toBe(code);
+    else expect(review).toMatchObject({ deliveryRefusalReason: code, subject, status: "pending" });
+
+    const name = `mcp__agentkib_workers__${operation}`;
+    const record = {
+      recordId: "fixture",
+      kind: "tool-output" as const,
+      toolName: name,
+      timestamp: null,
+      content: reply.text,
+    };
+    const searchable = dispatchSearchText(record, name, undefined);
+    expect(searchable).toBeDefined();
+    const projected = JSON.parse(searchable!);
+    const visibleReview = operation === "worker_list" ? projected.reviews[0] : projected;
+    const shortPhrase =
+      code === codes.controlOutcomeUnconfirmed
+        ? "Outcome unconfirmed"
+        : code === codes.workerSettingsUnavailable
+          ? "Settings unavailable"
+          : "State unverified";
+    if (operation === "worker_settings") expect(projected.settings.reason).toBe(shortPhrase);
+    else {
+      expect(visibleReview).toEqual({ ...review, deliveryRefusalReason: shortPhrase });
+      expect(searchable).toContain(subject);
+    }
+    expect(searchable).not.toContain(code);
+    expect(dispatchSearchText(record, "mcp__notes__read", undefined)).toBeUndefined();
+
+    for (const output of workerToolPreviews(reply.text, operation, "agentkib_workers", true)) {
+      expect(output.text).not.toContain(code);
+      expect(output.text).toContain(
+        code === codes.sessionUnavailable ? "Disconnected" : shortPhrase,
+      );
+    }
+    for (const output of workerToolPreviews(reply.text, operation, "notes", true))
+      expect(output.text).toContain(code);
+
+    if (operation !== "worker_settings") {
+      const longReview = { ...review, subject: subject.repeat(300) };
+      const long = JSON.stringify(
+        operation === "worker_list" ? { ...raw, reviews: [longReview] } : longReview,
+      );
+      for (const output of workerToolPreviews(long, operation)) {
+        expect(output.truncated).toBe(true);
+        expect(output.text).not.toContain(code);
+        expect(output.text).toContain(subject);
+      }
+    }
+
+    const document: SessionDocument = {
+      schema_version: 1,
+      source: { agent: "claude-code", workspace_id: "fixture-workspace" },
+      turns: [
+        {
+          id: "fixture-turn",
+          role: "assistant",
+          blocks: [
+            { type: "tool-call", call_id: "c", name, input: "{}" },
+            { type: "tool-result", call_id: "c", output: reply.text, is_error: false },
+          ],
+        },
+      ],
+      losses: [],
+      redaction_count: 0,
+    };
+    for (const format of ["markdown", "json"] as const) {
+      const visible = sanitizeHandoffExport(
+        renderHandoff(document, "codex", format, "2026-12-15", "Fixture"),
+        format,
+      );
+      expect(visible).not.toContain(code);
+      expect(visible).toContain(shortPhrase);
+      expect(visible).toContain("Internal dispatch details omitted.");
+    }
+
+    const messageData =
+      operation === "worker_settings"
+        ? { ...raw, options: { ...raw.options, models: [{ id: "synthetic-model", label: code }] } }
+        : operation === "worker_list"
+          ? { ...raw, reviews: [{ ...review, subject: code }] }
+          : { ...raw, subject: code };
+    expect(
+      dispatchSearchText({ ...record, content: JSON.stringify(messageData) }, name, undefined),
+    ).toContain(JSON.stringify(code));
+    expect(JSON.parse(reply.text)).toEqual(raw);
+  } finally {
+    await service.close();
+    await rm(data, { recursive: true, force: true });
+  }
+});
+
+it("projects a successful send waiting for the owner and preserves accepted receipt fields", () => {
+  const operation = "worker_send";
+  const name = `mcp__agentkib_workers__${operation}`;
+  const code = codes.codexWaitingForOwner;
+  const receipt = {
+    accepted: true,
+    requestId,
+    controlOutcome: "accepted",
+    operation: "send",
+    status: "waiting-for-owner",
+    reason: code,
+  };
+  const input = JSON.stringify(receipt);
+  const record = {
+    recordId: "fixture",
+    kind: "tool-output" as const,
+    toolName: name,
+    timestamp: null,
+    content: input,
+  };
+  const sentence = "Waiting for ChatGPT to release the conversation";
+  const searchable = dispatchSearchText(record, name, undefined);
+  expect(searchable).toBeDefined();
+  expect(JSON.parse(searchable!)).toEqual({ ...receipt, reason: sentence });
+  for (const output of workerToolPreviews(input, operation, "agentkib_workers", true)) {
+    expect(output.text).toContain(sentence);
+    expect(output.text).not.toContain(code);
+  }
+  const ordinaryStatus = { ...receipt, status: "ordinary-note" };
+  expect(
+    dispatchSearchText({ ...record, content: JSON.stringify(ordinaryStatus) }, name, undefined),
+  ).toBeUndefined();
+});
+
+it.each(["worker_list", "worker_review"])(
+  "projects the delivery field in old %s search excerpts",
+  (operation) => {
+    const source = {
+      agent: "claude-code",
+      kind: "tool-output",
+      toolName: `mcp__agentkib_workers__${operation}`,
+      content: `… "subject":"Review changes","deliveryRefusalReason":"${reason}"…`,
+    };
+    expect(unprojectedWorkerHistoryText(source)).toBe(
+      '… "subject":"Review changes","deliveryRefusalReason":"Outcome unconfirmed"…',
+    );
+    expect(
+      unprojectedWorkerHistoryText({ ...source, toolName: "mcp__notes__read" }),
+    ).toBeUndefined();
+    expect(
+      unprojectedWorkerHistoryText({
+        ...source,
+        content: '… "subject":' + JSON.stringify(`Review, "deliveryRefusalReason":"${reason}"`),
+      }),
+    ).toBeUndefined();
+    expect(
+      unprojectedWorkerHistoryText({
+        ...source,
+        content: JSON.stringify({ deliveryRefusalReason: reason }),
+      }),
+    ).toBeUndefined();
+  },
+);

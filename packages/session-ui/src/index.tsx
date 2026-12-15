@@ -178,6 +178,7 @@ export {
 export {
   sessionDegradationMemory,
   clearSessionDegradationScope,
+  continueFromMetadataOnlyHistory,
 } from "./conversation/sessions/session-control-notice";
 export {
   consumeSessionContinuation,

@@ -1,5 +1,9 @@
 import { use, useEffect, useRef } from "react";
-import { MetadataOnlySessionHistory, hasMetadataOnlySessionHistory } from "@agentkib/session-ui";
+import {
+  MetadataOnlySessionHistory,
+  hasMetadataOnlySessionHistory,
+  continueFromMetadataOnlyHistory,
+} from "@agentkib/session-ui";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
 import { buttonVariants } from "@agentkib/ui/button";
@@ -10,6 +14,8 @@ export const Route = createFileRoute("/_session/sessions/$sessionId")({ componen
 function Session() {
   const { sessionId } = Route.useParams();
   const {
+    access,
+    client,
     choose,
     leaveSession,
     locale,
@@ -68,7 +74,7 @@ function Session() {
         locale={locale}
         onNewSession={
           onContinueInNewSession &&
-          (() => onContinueInNewSession({ text: "", files: [], references: [] }))
+          (() => continueFromMetadataOnlyHistory(client, record, access, onContinueInNewSession))
         }
       />
     );

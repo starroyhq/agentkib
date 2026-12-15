@@ -25,10 +25,34 @@ const unavailable = {
   status: "unsupported",
   reason,
 };
+const review = {
+  exchange: "x-00000001",
+  subject: "Review fixture",
+  author: "Author",
+  reviewer: "Reviewer",
+  round: 1,
+  maxRounds: 3,
+  waitingFor: "Reviewer",
+  createdAt: "2026-12-15T00:00:00.000Z",
+  status: "pending",
+  deliveryRefusalReason: reason,
+};
 const results = [
   ["worker_send", { accepted: false, controlOutcome: "not-dispatched", reason }, true],
   ["worker_list", { paused: false, workers: [{ ...unavailable, session: "example" }] }, false],
   ["worker_read", { ...unavailable, waitingForUser: [], replies: [] }, false],
+  ["worker_list", { paused: false, workers: [], reviews: [review] }, false],
+  ["worker_review", review, false],
+  [
+    "worker_settings",
+    {
+      agent: "antigravity",
+      settings: { editable: false, reason },
+      writable: { modelId: false, reasoningEffort: false, serviceTierId: false },
+      options: { models: [], serviceTiers: [] },
+    },
+    false,
+  ],
   [
     "worker_read",
     {

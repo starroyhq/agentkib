@@ -498,13 +498,15 @@ describe("committed history content cache", () => {
       expect(recovered.query({ query: "sanitized" }, ["a"], () => {}).hits).toHaveLength(1);
     },
   );
-  it("closes the previous derived search cache before an old dispatch receipt can be located", () => {
+  it("closes the previous derived search cache before an old review refusal can be located", () => {
     const writer = fixture();
     const source = session("a");
-    publish(writer, source, [record("r", 0, "reason: control-outcome-unconfirmed", "tool-output")]);
+    publish(writer, source, [
+      record("r", 0, "deliveryRefusalReason: control-outcome-unconfirmed", "tool-output"),
+    ]);
     const query = { query: "control-outcome-unconfirmed" };
     const old = writer.query(query, ["a"], () => {}).hits[0]!.location;
-    writer.db.prepare("UPDATE metadata SET value='4' WHERE key='sanitizer_version'").run();
+    writer.db.prepare("UPDATE metadata SET value='5' WHERE key='sanitizer_version'").run();
     writer.close();
     stores.splice(stores.indexOf(writer), 1);
     expect(() => new HistorySearchStore(writer.filename, false)).toThrow("rebuild required");

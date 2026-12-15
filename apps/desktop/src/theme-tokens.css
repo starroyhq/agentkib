@@ -5,6 +5,13 @@
 }
 
 :root {
+  --motion-instant: 0ms;
+  --motion-micro: 120ms;
+  --motion-fast: 150ms;
+  --motion-normal: 180ms;
+  --motion-panel: 260ms;
+  --motion-ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --composer-action-color: var(--primary);
   --destructive-badge-bg: var(--destructive);
   --destructive-badge-foreground: var(--destructive-foreground);

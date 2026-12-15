@@ -10,7 +10,6 @@ import {
   type DragEvent,
   type KeyboardEvent,
   type PointerEvent,
-  type RefObject,
 } from "react";
 import { AlertTriangle, ArrowDown, ArrowLeft, ChevronUp, Plus, Settings } from "lucide-react";
 import { PROJECT_AGENT_WORKER_NOTICE_THRESHOLD } from "@agentkib/runtime-protocol";
@@ -72,7 +71,7 @@ export function SidebarWorkerDrawer({
   ready = true,
   sidebarActions,
   access,
-  directoryRef,
+  directoryElement,
   selectedSessionId,
   workerCandidateSessions,
   dropState,
@@ -99,7 +98,7 @@ export function SidebarWorkerDrawer({
   ready?: boolean;
   sidebarActions: (worker: ConversationSessionSummary) => SessionManagementRowMenuProps["sidebar"];
   access?: DrawerProviderAccess;
-  directoryRef: RefObject<HTMLDivElement | null>;
+  directoryElement: HTMLDivElement | null;
   selectedSessionId?: string;
   workerCandidateSessions: ConversationSessionSummary[];
   dropState: "idle" | "valid" | "invalid";
@@ -143,7 +142,7 @@ export function SidebarWorkerDrawer({
   const headerRef = useRef<HTMLDivElement>(null);
   const overTenBannerRef = useRef<HTMLDivElement>(null);
   const dropBannerRef = useRef<HTMLDivElement>(null);
-  const exitingBodyRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const listViewportRef = useRef<HTMLDivElement>(null);
   const activeResizeDragRef = useRef<(() => void) | null>(null);
   const [assignOpen, setAssignOpen] = useState(false);
@@ -172,15 +171,17 @@ export function SidebarWorkerDrawer({
   }
 
   useLayoutEffect(() => {
-    const node = directoryRef.current;
-    if (!node) return;
-    const measure = () => setContainerHeight(node.clientHeight);
+    if (!directoryElement) return;
+    const measure = () => {
+      const next = directoryElement.clientHeight;
+      setContainerHeight((prev) => (prev === next ? prev : next));
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    observer.observe(node);
+    observer.observe(directoryElement);
     return () => observer.disconnect();
-  }, [directoryRef]);
+  }, [directoryElement]);
 
   const activeLeadId =
     model.kind === "lead" || model.kind === "worker-team" ? model.ownerLead.id : undefined;
@@ -285,7 +286,7 @@ export function SidebarWorkerDrawer({
     headerRef,
     overTenBannerRef,
     dropBannerRef,
-    exitingBodyRef,
+    bodyRef,
     model,
     expanded,
     expandedHeight: liveExpandedHeight,
@@ -326,7 +327,11 @@ export function SidebarWorkerDrawer({
     event.preventDefault();
     activeResizeDragRef.current?.();
 
-    const currentContainerHeight = directoryRef.current?.clientHeight ?? 0;
+    const readContainerHeight = () => directoryElement?.clientHeight ?? containerHeight;
+    const currentContainerHeight = readContainerHeight();
+    if (currentContainerHeight !== containerHeight) {
+      setContainerHeight(currentContainerHeight);
+    }
     const startY = event.clientY;
     const animatedHeight = takeOverForDrag();
     const startHeight =
@@ -336,6 +341,7 @@ export function SidebarWorkerDrawer({
           ? clampDrawerHeight(savedHeight, currentContainerHeight)
           : defaultDrawerHeight(currentContainerHeight);
     let latest = startHeight;
+    let hasMoved = false;
     let finished = false;
     setDraggingHeight(startHeight);
 
@@ -358,10 +364,10 @@ export function SidebarWorkerDrawer({
 
     const handleMove = (moveEvent: globalThis.PointerEvent) => {
       if (finished) return;
-      latest = clampDrawerHeight(
-        startHeight + (startY - moveEvent.clientY),
-        currentContainerHeight,
-      );
+      const deltaY = startY - moveEvent.clientY;
+      if (!hasMoved && Math.abs(deltaY) < 1) return;
+      hasMoved = true;
+      latest = clampDrawerHeight(startHeight + deltaY, readContainerHeight());
       setDraggingHeight(latest);
     };
 
@@ -373,7 +379,10 @@ export function SidebarWorkerDrawer({
         activeResizeDragRef.current = null;
       }
       setDraggingHeight(undefined);
-      setSavedHeight(latest);
+      // Do not overwrite saved height on zero-displacement clicks or ceiling-clamped nudges.
+      if (hasMoved && (savedHeight === undefined || latest !== startHeight)) {
+        setSavedHeight(latest);
+      }
     };
 
     activeResizeDragRef.current = abortDrag;
@@ -387,7 +396,7 @@ export function SidebarWorkerDrawer({
     if (isExitingDrawer || !liveCanResize) return;
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
     event.preventDefault();
-    const currentContainerHeight = directoryRef.current?.clientHeight ?? 0;
+    const currentContainerHeight = directoryElement?.clientHeight ?? containerHeight;
     const current =
       savedHeight !== undefined
         ? clampDrawerHeight(savedHeight, currentContainerHeight)
@@ -423,6 +432,9 @@ export function SidebarWorkerDrawer({
     : exitingBody !== null
       ? { height: `${exitingBody.expandedHeight}px` }
       : undefined;
+  const bodySnapshot = displayExpanded ? displaySnapshot : exitingBody;
+  const isExitingBody = !displayExpanded && exitingBody !== null;
+  const bodyInert = isExitingDrawer || isExitingBody;
 
   const renderDrawerBody = (snapshot: WorkerDrawerSnapshot, bodyExiting: boolean) => {
     if (snapshot.model.kind === "disabled") return null;
@@ -697,17 +709,16 @@ export function SidebarWorkerDrawer({
             </div>
           )}
 
-          {displayExpanded && renderDrawerBody(displaySnapshot, isExitingDrawer)}
-
-          {!displayExpanded && exitingBody !== null && (
+          {bodySnapshot !== null && bodySnapshot.model.kind !== "disabled" && (
             <div
-              ref={exitingBodyRef}
-              data-worker-drawer-exiting-body="true"
-              inert
-              aria-hidden="true"
-              className="flex min-h-0 flex-1 flex-col"
+              ref={bodyRef}
+              data-worker-drawer-body=""
+              data-worker-drawer-exiting-body={isExitingBody ? "true" : undefined}
+              inert={isExitingBody || undefined}
+              aria-hidden={isExitingBody || undefined}
+              className="worker-drawer-body flex min-h-0 flex-1 flex-col"
             >
-              {renderDrawerBody(exitingBody, true)}
+              {renderDrawerBody(bodySnapshot, bodyInert)}
             </div>
           )}
 

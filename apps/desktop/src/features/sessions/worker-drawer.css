@@ -204,7 +204,7 @@
 }
 
 .worker-drawer-chevron {
-  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform var(--motion-normal) var(--motion-ease-standard);
 }
 
 .worker-drawer-chevron[data-expanded="true"] {
@@ -354,7 +354,7 @@
   height: 3px;
   border-radius: 9999px;
   background-color: transparent;
-  transition: background-color 120ms ease;
+  transition: background-color var(--motion-micro) var(--motion-ease-standard);
 }
 
 .worker-drawer-resize-handle:hover::after,

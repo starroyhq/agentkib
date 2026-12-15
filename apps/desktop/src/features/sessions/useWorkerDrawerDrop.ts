@@ -146,7 +146,10 @@ export function useWorkerDrawerDrop({
   const [drawerDropState, setDrawerDropState] = useState<"idle" | "valid" | "invalid">("idle");
   const [dropRefusal, setDropRefusal] = useState<string>();
   const [upperRemoveActive, setUpperRemoveActive] = useState(false);
-  const [transientOverTenNotice, setTransientOverTenNotice] = useState(false);
+  const [transientOverTen, setTransientOverTen] = useState<{
+    scopeKey: string;
+    seenOverTen: boolean;
+  } | null>(null);
   const [inFlightWorkerId, setInFlightWorkerId] = useState<string>();
 
   const lockRef = useRef(false);
@@ -159,18 +162,31 @@ export function useWorkerDrawerDrop({
   const modelKindRef = useRef(model.kind);
   const ownerLeadId =
     model.kind === "hidden" || model.kind === "disabled" ? undefined : model.ownerLead.id;
+  const ownerLeadIdRef = useRef(ownerLeadId);
+  const liveWorkerCount =
+    model.kind === "hidden" || model.kind === "disabled" ? 0 : model.workers.length;
+  const liveOverTen = liveWorkerCount > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD;
   const dropScopeKey = ownerLeadId ?? model.kind;
   const [trackedScopeKey, setTrackedScopeKey] = useState(dropScopeKey);
   if (trackedScopeKey !== dropScopeKey) {
     setTrackedScopeKey(dropScopeKey);
     if (drawerDropState !== "idle") setDrawerDropState("idle");
     if (dropRefusal !== undefined) setDropRefusal(undefined);
-    if (transientOverTenNotice) setTransientOverTenNotice(false);
+    if (transientOverTen !== null) setTransientOverTen(null);
     if (activeDrag?.kind === "remove" && activeDrag.leadId !== ownerLeadId) {
       setActiveDrag(null);
       setUpperRemoveActive(false);
     }
+  } else if (transientOverTen !== null) {
+    if (transientOverTen.scopeKey !== dropScopeKey) {
+      setTransientOverTen(null);
+    } else if (liveOverTen && !transientOverTen.seenOverTen) {
+      setTransientOverTen({ scopeKey: dropScopeKey, seenOverTen: true });
+    } else if (!liveOverTen && transientOverTen.seenOverTen) {
+      setTransientOverTen(null);
+    }
   }
+  const transientOverTenNotice = transientOverTen !== null;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -186,11 +202,12 @@ export function useWorkerDrawerDrop({
     hoverExpandTimerRef.current = undefined;
   }, []);
 
-  const showTransientOverTen = useCallback(() => {
+  const showTransientOverTen = useCallback((leadId: string, seenOverTen: boolean) => {
     clearTimeout(noticeTimerRef.current);
-    setTransientOverTenNotice(true);
+    setTransientOverTen({ scopeKey: leadId, seenOverTen });
     noticeTimerRef.current = setTimeout(() => {
-      if (mountedRef.current) setTransientOverTenNotice(false);
+      noticeTimerRef.current = undefined;
+      if (mountedRef.current) setTransientOverTen(null);
     }, OVER_TEN_NOTICE_MS);
   }, []);
 
@@ -204,12 +221,21 @@ export function useWorkerDrawerDrop({
     setUpperRemoveActive(false);
   }, [clearHoverExpand]);
 
+  // Clear the transient over-10 timer strictly with the same scope / visibility that owns the
+  // notice, so switching between a lead and its own workers keeps the 5s auto-dismiss timer intact.
+  useEffect(() => {
+    if (transientOverTen === null) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = undefined;
+    }
+  }, [dropScopeKey, transientOverTen]);
+
   // Cancel stale hover-expand timers, cached assignment checks, and remove drags when the drawer
   // hides, disables, or switches to another team so exiting drawers never trigger side effects.
   useEffect(() => {
     modelKindRef.current = model.kind;
+    ownerLeadIdRef.current = ownerLeadId;
     clearHoverExpand();
-    clearTimeout(noticeTimerRef.current);
     if (model.kind === "hidden" || model.kind === "disabled") {
       assignCheckRef.current = null;
       if (activeDragRef.current?.kind === "remove") {
@@ -516,8 +542,15 @@ export function useWorkerDrawerDrop({
         });
         await onChanged();
         onStatusChanged?.();
-        if (previousCount + 1 > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD && mountedRef.current) {
-          showTransientOverTen();
+        if (
+          previousCount + 1 > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD &&
+          mountedRef.current &&
+          ownerLeadIdRef.current === targetLead.id
+        ) {
+          showTransientOverTen(
+            targetLead.id,
+            previousCount > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD,
+          );
         }
       } catch (error) {
         if (dialogs && mountedRef.current) {

@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,8 +13,11 @@ import { SessionDirectory } from "./SessionDirectory";
 import { useSessionHub } from "./SessionHubContext";
 import { filterSessions } from "./session-catalog";
 import { useSessionViewStore } from "./session-view-store";
-import { WORKER_DRAWER_MOTION_EASING, WORKER_DRAWER_MOTION_MS } from "./useWorkerDrawerMotion";
 import { workerDrawerCopy } from "./worker-drawer-copy";
+
+const SPEC_PANEL_DURATION_MS = 260;
+const SPEC_FOLD_DURATION_MS = 180;
+const SPEC_STANDARD_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
 
 vi.mock("@/features/home/home-query", async (original) => ({
   ...(await original<typeof import("@/features/home/home-query")>()),
@@ -86,8 +91,20 @@ let hub: ReturnType<typeof useSessionHub>;
 let claudeRequest: ReturnType<typeof vi.fn>;
 let animations: MockAnimation[];
 let reducedMotion = false;
+let reducedMotionListeners: Set<(event: MediaQueryListEvent) => void>;
 let originalAnimate: typeof HTMLElement.prototype.animate | undefined;
 let originalMatchMediaDescriptor: PropertyDescriptor | undefined;
+
+function setReducedMotion(next: boolean) {
+  reducedMotion = next;
+  const event = {
+    matches: next,
+    media: "(prefers-reduced-motion: reduce)",
+  } as MediaQueryListEvent;
+  for (const listener of [...reducedMotionListeners]) {
+    listener(event);
+  }
+}
 
 function latestAnimation(): MockAnimation {
   const item = animations.at(-1);
@@ -95,9 +112,30 @@ function latestAnimation(): MockAnimation {
   return item;
 }
 
+function latestHeightAnimation(): MockAnimation {
+  for (let i = animations.length - 1; i >= 0; i -= 1) {
+    const frames = animations[i]!.keyframes as { height?: string[] };
+    if (Array.isArray(frames.height)) return animations[i]!;
+  }
+  throw new Error("Expected at least one WAAPI height animation");
+}
+
+function latestOpacityAnimation(): MockAnimation | undefined {
+  for (let i = animations.length - 1; i >= 0; i -= 1) {
+    const frames = animations[i]!.keyframes as { opacity?: Array<number | string> };
+    if (Array.isArray(frames.opacity)) return animations[i]!;
+  }
+  return undefined;
+}
+
 function heightFramesOf(animation: MockAnimation): string[] {
   const frames = animation.keyframes as { height?: string[] };
   return frames.height ?? [];
+}
+
+function opacityFramesOf(animation: MockAnimation): number[] {
+  const frames = animation.keyframes as { opacity?: Array<number | string> };
+  return (frames.opacity ?? []).map(Number);
 }
 
 function mockDrawerHeight(drawer: HTMLElement | null, height: number) {
@@ -130,6 +168,7 @@ describe("SidebarWorkerDrawer motion & exit isolation", () => {
     localStorage.clear();
     animations = [];
     reducedMotion = false;
+    reducedMotionListeners = new Set();
 
     originalAnimate = HTMLElement.prototype.animate;
     HTMLElement.prototype.animate = vi.fn(function (
@@ -170,13 +209,27 @@ describe("SidebarWorkerDrawer motion & exit isolation", () => {
       configurable: true,
       writable: true,
       value: vi.fn((query: string) => ({
-        matches: query === "(prefers-reduced-motion: reduce)" ? reducedMotion : false,
+        get matches() {
+          return query === "(prefers-reduced-motion: reduce)" ? reducedMotion : false;
+        },
         media: query,
         onchange: null,
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
+        addListener: vi.fn((listener: (event: MediaQueryListEvent) => void) => {
+          if (query === "(prefers-reduced-motion: reduce)") reducedMotionListeners.add(listener);
+        }),
+        removeListener: vi.fn((listener: (event: MediaQueryListEvent) => void) => {
+          reducedMotionListeners.delete(listener);
+        }),
+        addEventListener: vi.fn((type: string, listener: EventListenerOrEventListenerObject) => {
+          if (type === "change" && query === "(prefers-reduced-motion: reduce)") {
+            reducedMotionListeners.add(listener as (event: MediaQueryListEvent) => void);
+          }
+        }),
+        removeEventListener: vi.fn((type: string, listener: EventListenerOrEventListenerObject) => {
+          if (type === "change") {
+            reducedMotionListeners.delete(listener as (event: MediaQueryListEvent) => void);
+          }
+        }),
         dispatchEvent: vi.fn(),
       })),
     });
@@ -352,8 +405,8 @@ describe("SidebarWorkerDrawer motion & exit isolation", () => {
     expect(animations).toHaveLength(1);
     const exitAnim = latestAnimation();
     expect(heightFramesOf(exitAnim)).toEqual(["260px", "0px"]);
-    expect(exitAnim.options.duration).toBe(WORKER_DRAWER_MOTION_MS);
-    expect(exitAnim.options.easing).toBe(WORKER_DRAWER_MOTION_EASING);
+    expect(exitAnim.options.duration).toBe(SPEC_PANEL_DURATION_MS);
+    expect(exitAnim.options.easing).toBe(SPEC_STANDARD_EASING);
     expect(exitAnim.options.fill).toBe("both");
 
     const exitingDrawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
@@ -417,8 +470,8 @@ describe("SidebarWorkerDrawer motion & exit isolation", () => {
     expect(animations).toHaveLength(2);
     const enterAnim = latestAnimation();
     expect(heightFramesOf(enterAnim)).toEqual(["0px", "260px"]);
-    expect(enterAnim.options.duration).toBe(WORKER_DRAWER_MOTION_MS);
-    expect(enterAnim.options.easing).toBe(WORKER_DRAWER_MOTION_EASING);
+    expect(enterAnim.options.duration).toBe(SPEC_PANEL_DURATION_MS);
+    expect(enterAnim.options.easing).toBe(SPEC_STANDARD_EASING);
   });
 
   it("animates height changes between teams, empty candidate, disabled bar, and manual header expand/collapse without altering saved height", () => {
@@ -452,8 +505,8 @@ describe("SidebarWorkerDrawer motion & exit isolation", () => {
       </AppDialogProvider>,
     );
     expect(heightFramesOf(latestAnimation())).toEqual(["260px", "116px"]);
-    expect(latestAnimation().options.duration).toBe(WORKER_DRAWER_MOTION_MS);
-    expect(latestAnimation().options.easing).toBe(WORKER_DRAWER_MOTION_EASING);
+    expect(latestHeightAnimation().options.duration).toBe(SPEC_PANEL_DURATION_MS);
+    expect(latestHeightAnimation().options.easing).toBe(SPEC_STANDARD_EASING);
     act(() => latestAnimation().finish());
 
     // 2) Empty candidate (116px) -> Team (260px)
@@ -514,30 +567,47 @@ describe("SidebarWorkerDrawer motion & exit isolation", () => {
     expect(heightFramesOf(latestAnimation())).toEqual(["38px", "260px"]);
     act(() => latestAnimation().finish());
 
-    // 5) Manual header click collapse (260px -> 38px) keeps old rows visible & inert, rotates chevron
+    // 5) Manual header click collapse (260px -> 38px) uses frozen 180ms spec + body fade + inert exit
     mockDrawerHeight(drawer, 260);
     const toggle = within(drawer).getByRole("button", { name: "Worker (1)" });
     const chevron = drawer.querySelector<SVGElement>(".worker-drawer-chevron")!;
     expect(chevron).toHaveAttribute("data-expanded", "true");
+    const animsBeforeCollapse = animations.length;
     fireEvent.click(toggle);
     expect(chevron).toHaveAttribute("data-expanded", "false");
-    const collapseAnim = latestAnimation();
-    expect(heightFramesOf(collapseAnim)).toEqual(["260px", "38px"]);
-    expect(collapseAnim.options.duration).toBe(WORKER_DRAWER_MOTION_MS);
-    expect(collapseAnim.options.easing).toBe(WORKER_DRAWER_MOTION_EASING);
+    const collapseHeightAnim = latestHeightAnimation();
+    expect(heightFramesOf(collapseHeightAnim)).toEqual(["260px", "38px"]);
+    expect(collapseHeightAnim.options.duration).toBe(SPEC_FOLD_DURATION_MS);
+    expect(collapseHeightAnim.options.easing).toBe(SPEC_STANDARD_EASING);
+    const collapseOpacityAnim = latestOpacityAnimation();
+    expect(collapseOpacityAnim).toBeDefined();
+    expect(animations.indexOf(collapseOpacityAnim!)).toBeGreaterThanOrEqual(animsBeforeCollapse);
+    expect(opacityFramesOf(collapseOpacityAnim!)).toEqual([1, 0]);
+    expect(collapseOpacityAnim!.options.duration).toBe(SPEC_FOLD_DURATION_MS);
+    expect(collapseOpacityAnim!.options.easing).toBe(SPEC_STANDARD_EASING);
     const collapseBody = drawer.querySelector<HTMLElement>(
       "[data-worker-drawer-exiting-body='true']",
     )!;
     expect(collapseBody.hasAttribute("inert")).toBe(true);
     expect(collapseBody.textContent).toContain("团队成员一");
-    act(() => collapseAnim.finish());
+    act(() => collapseHeightAnim.finish());
     expect(drawer.querySelector("[data-worker-drawer-exiting-body='true']")).toBeNull();
 
-    // 6) Manual header click expand (38px -> 260px)
+    // 6) Manual header click expand (38px -> 260px) uses frozen 180ms spec + body fade-in
     mockDrawerHeight(drawer, 38);
+    const animsBeforeExpand = animations.length;
     fireEvent.click(toggle);
     expect(chevron).toHaveAttribute("data-expanded", "true");
-    expect(heightFramesOf(latestAnimation())).toEqual(["38px", "260px"]);
+    const expandHeightAnim = latestHeightAnimation();
+    expect(heightFramesOf(expandHeightAnim)).toEqual(["38px", "260px"]);
+    expect(expandHeightAnim.options.duration).toBe(SPEC_FOLD_DURATION_MS);
+    expect(expandHeightAnim.options.easing).toBe(SPEC_STANDARD_EASING);
+    const expandOpacityAnim = latestOpacityAnimation();
+    expect(expandOpacityAnim).toBeDefined();
+    expect(animations.indexOf(expandOpacityAnim!)).toBeGreaterThanOrEqual(animsBeforeExpand);
+    expect(opacityFramesOf(expandOpacityAnim!)).toEqual([0, 1]);
+    expect(expandOpacityAnim!.options.duration).toBe(SPEC_FOLD_DURATION_MS);
+    expect(expandOpacityAnim!.options.easing).toBe(SPEC_STANDARD_EASING);
     expect(useSessionViewStore.getState().workerDrawerHeight).toBe(260);
   });
 
@@ -843,5 +913,554 @@ describe("SidebarWorkerDrawer motion & exit isolation", () => {
     expect(drawer.querySelector("[data-worker-drawer-exiting-body='true']")).toBeNull();
     fireEvent.click(within(drawer).getByRole("button", { name: "Worker (1)" }));
     expect(animations).toHaveLength(0);
+  });
+
+  it("F1: preserves scroll container DOM identity, scrollTop, and bottom rows when collapsing or disabling a scrolled list (15 normal & 26 virtualized)", () => {
+    const runScrolledListCheck = (workerCount: number, initialScrollTop: number) => {
+      cleanup();
+      animations = [];
+      useSessionViewStore.setState({
+        workerDrawerOpen: true,
+        workerDrawerHeight: 240,
+        activeSessionProjectAgent: undefined,
+      });
+
+      const lead = makeSession({
+        id: `lead-scroll-${workerCount}`,
+        title: `长列表主控 ${workerCount}`,
+        orchestration: { role: "lead", workers: workerCount, paused: false },
+      });
+      const workers = Array.from({ length: workerCount }, (_, index) =>
+        makeSession({
+          id: `worker-${workerCount}-${index + 1}`,
+          title: `成员 ${String(index + 1).padStart(2, "0")}`,
+          orchestration: { role: "worker", leadId: lead.id, name: `w${index + 1}` },
+        }),
+      );
+      const disabledSession = makeSession({
+        id: `disabled-${workerCount}`,
+        title: "禁用会话",
+      });
+
+      hub.sessions = [lead, ...workers, disabledSession];
+      hub.selected = lead;
+
+      const { container, rerender } = renderDirectory();
+      const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+      mockDrawerHeight(drawer, 240);
+
+      const viewport = drawer.querySelector<HTMLElement>("[data-worker-drawer-list]")!;
+      expect(viewport).not.toBeNull();
+      Object.defineProperty(viewport, "clientHeight", { configurable: true, value: 200 });
+      const listRoot = viewport.firstElementChild as HTMLElement;
+      vi.spyOn(viewport, "getBoundingClientRect").mockImplementation(
+        () =>
+          ({
+            x: 0,
+            y: 0,
+            top: 0,
+            left: 0,
+            right: 260,
+            bottom: 200,
+            width: 260,
+            height: 200,
+            toJSON: () => ({}),
+          }) as DOMRect,
+      );
+      vi.spyOn(listRoot, "getBoundingClientRect").mockImplementation(
+        () =>
+          ({
+            x: 0,
+            y: -viewport.scrollTop,
+            top: -viewport.scrollTop,
+            left: 0,
+            right: 260,
+            bottom: workerCount * 34 - viewport.scrollTop,
+            width: 260,
+            height: workerCount * 34,
+            toJSON: () => ({}),
+          }) as DOMRect,
+      );
+
+      act(() => {
+        viewport.scrollTop = initialScrollTop;
+        viewport.dispatchEvent(new Event("windowed-session-resample"));
+      });
+      const lastTitle = `成员 ${String(workerCount).padStart(2, "0")}`;
+      expect(viewport.scrollTop).toBe(initialScrollTop);
+      expect(viewport.textContent).toContain(lastTitle);
+
+      // 1) Manual collapse keeps the exact same scroll DOM node, scrollTop, and bottom row visible while inert.
+      fireEvent.click(within(drawer).getByRole("button", { name: `Worker (${workerCount})` }));
+      const collapseViewport = drawer.querySelector<HTMLElement>("[data-worker-drawer-list]")!;
+      expect(collapseViewport).toBe(viewport);
+      expect(collapseViewport.scrollTop).toBe(initialScrollTop);
+      expect(collapseViewport.textContent).toContain(lastTitle);
+      const exitingWrap = drawer.querySelector<HTMLElement>(
+        "[data-worker-drawer-exiting-body='true']",
+      )!;
+      expect(exitingWrap.hasAttribute("inert")).toBe(true);
+      expect(exitingWrap.contains(viewport)).toBe(true);
+
+      const collapseAnim = latestHeightAnimation();
+      act(() => collapseAnim.finish());
+      expect(drawer.querySelector("[data-worker-drawer-list]")).toBeNull();
+
+      // 2) Re-expand, scroll to bottom again, then switch to disabled bar: same node & scrollTop preserved.
+      mockDrawerHeight(drawer, 38);
+      fireEvent.click(within(drawer).getByRole("button", { name: `Worker (${workerCount})` }));
+      act(() => latestHeightAnimation().finish());
+      mockDrawerHeight(drawer, 240);
+
+      const reopenedViewport = drawer.querySelector<HTMLElement>("[data-worker-drawer-list]")!;
+      Object.defineProperty(reopenedViewport, "clientHeight", { configurable: true, value: 200 });
+      const reopenedListRoot = reopenedViewport.firstElementChild as HTMLElement;
+      vi.spyOn(reopenedViewport, "getBoundingClientRect").mockImplementation(
+        () =>
+          ({
+            x: 0,
+            y: 0,
+            top: 0,
+            left: 0,
+            right: 260,
+            bottom: 200,
+            width: 260,
+            height: 200,
+            toJSON: () => ({}),
+          }) as DOMRect,
+      );
+      vi.spyOn(reopenedListRoot, "getBoundingClientRect").mockImplementation(
+        () =>
+          ({
+            x: 0,
+            y: -reopenedViewport.scrollTop,
+            top: -reopenedViewport.scrollTop,
+            left: 0,
+            right: 260,
+            bottom: workerCount * 34 - reopenedViewport.scrollTop,
+            width: 260,
+            height: workerCount * 34,
+            toJSON: () => ({}),
+          }) as DOMRect,
+      );
+
+      act(() => {
+        reopenedViewport.scrollTop = initialScrollTop;
+        reopenedViewport.dispatchEvent(new Event("windowed-session-resample"));
+      });
+      expect(reopenedViewport.scrollTop).toBe(initialScrollTop);
+      expect(reopenedViewport.textContent).toContain(lastTitle);
+
+      hub.selected = disabledSession;
+      useSessionViewStore.setState({
+        activeSessionProjectAgent: {
+          sessionId: disabledSession.id,
+          lead: true,
+          worker: false,
+          leadCapable: false,
+          leadUnavailableReason: "lead-not-controllable",
+        },
+      });
+      rerender(
+        <AppDialogProvider>
+          <SessionDirectory />
+        </AppDialogProvider>,
+      );
+
+      const disabledViewport = drawer.querySelector<HTMLElement>("[data-worker-drawer-list]")!;
+      expect(disabledViewport).toBe(reopenedViewport);
+      expect(disabledViewport.scrollTop).toBe(initialScrollTop);
+      expect(disabledViewport.textContent).toContain(lastTitle);
+      act(() => latestHeightAnimation().finish());
+      expect(drawer.querySelector("[data-worker-drawer-list]")).toBeNull();
+    };
+
+    runScrolledListCheck(15, 317);
+    runScrolledListCheck(26, 691);
+  });
+
+  it("F2: reacts to runtime prefers-reduced-motion toggle on/off including cancelling mid-flight animations", () => {
+    const lead = makeSession({
+      id: "lead-rm-live",
+      title: "动态减弱动效主控",
+      orchestration: { role: "lead", workers: 1, paused: false },
+    });
+    const worker = makeSession({
+      id: "worker-rm-live",
+      title: "动态减弱动效 Worker",
+      orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+    });
+    const ineligible = makeSession({
+      id: "ineligible-rm-live",
+      title: "动态减弱动效隐藏",
+      projectAgent: { lead: false, worker: false },
+    });
+
+    hub.sessions = [lead, worker, ineligible];
+    hub.selected = lead;
+    const { container, rerender } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    mockDrawerHeight(drawer, 260);
+
+    // Start an exit animation while motion is enabled.
+    hub.selected = ineligible;
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(animations).toHaveLength(1);
+    const midFlightExit = latestHeightAnimation();
+    expect(container.querySelector("[data-worker-drawer-exiting='true']")).not.toBeNull();
+
+    // Turn ON reduced motion mid-flight: cancels animation immediately & unmounts exiting drawer.
+    act(() => setReducedMotion(true));
+    expect(midFlightExit.cancelled).toBe(true);
+    expect(container.querySelector("[data-worker-drawer]")).toBeNull();
+
+    const countAfterReduceOn = animations.length;
+
+    // While reduced motion is ON: show, collapse, expand, hide must create 0 new animations.
+    hub.selected = lead;
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    const liveDrawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    fireEvent.click(within(liveDrawer).getByRole("button", { name: "Worker (1)" }));
+    fireEvent.click(within(liveDrawer).getByRole("button", { name: "Worker (1)" }));
+    hub.selected = ineligible;
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(container.querySelector("[data-worker-drawer]")).toBeNull();
+    expect(animations).toHaveLength(countAfterReduceOn);
+
+    // Return to lead while reduced motion is still ON, then toggle reduced motion OFF.
+    hub.selected = lead;
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(animations).toHaveLength(countAfterReduceOn);
+
+    // Toggling reduced motion OFF must not play a spurious animation, and next collapse animates at 180ms.
+    act(() => setReducedMotion(false));
+    expect(animations).toHaveLength(countAfterReduceOn);
+
+    const restoredDrawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    mockDrawerHeight(restoredDrawer, 260);
+    fireEvent.click(within(restoredDrawer).getByRole("button", { name: "Worker (1)" }));
+    expect(animations.length).toBeGreaterThan(countAfterReduceOn);
+    const nextCollapse = latestHeightAnimation();
+    expect(heightFramesOf(nextCollapse)).toEqual(["260px", "38px"]);
+    expect(nextCollapse.options.duration).toBe(SPEC_FOLD_DURATION_MS);
+  });
+
+  it("F3: measures directory height via ResizeObserver so 400px drag settles at 400px and zero-move click after shrinking window preserves 400px", () => {
+    const originalResizeObserver = globalThis.ResizeObserver;
+    const observers: Array<{ target: Element; callback: ResizeObserverCallback }> = [];
+    class TrackingResizeObserver {
+      private callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+      }
+      observe(target: Element) {
+        observers.push({ target, callback: this.callback });
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", TrackingResizeObserver);
+
+    try {
+      let directoryHeight = 716;
+      const clientHeightSpy = vi
+        .spyOn(HTMLElement.prototype, "clientHeight", "get")
+        .mockImplementation(function (this: HTMLElement) {
+          return this.classList.contains("session-directory") ? directoryHeight : 0;
+        });
+
+      try {
+        useSessionViewStore.setState({ workerDrawerOpen: true, workerDrawerHeight: 240 });
+        const lead = makeSession({
+          id: "lead-f3",
+          title: "调高主控",
+          orchestration: { role: "lead", workers: 2, paused: false },
+        });
+        const w1 = makeSession({
+          id: "w-f3-1",
+          title: "成员 1",
+          orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+        });
+        const w2 = makeSession({
+          id: "w-f3-2",
+          title: "成员 2",
+          orchestration: { role: "worker", leadId: lead.id, name: "w2" },
+        });
+        hub.sessions = [lead, w1, w2];
+        hub.selected = lead;
+
+        const { container } = renderDirectory();
+        const directory = container.querySelector<HTMLElement>(".session-directory")!;
+        const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+        const surface = drawer.querySelector<HTMLElement>(".worker-drawer")!;
+        expect(observers.some((entry) => entry.target === directory)).toBe(true);
+        expect(surface.style.height).toBe("240px");
+
+        // Drag from 240px up to 400px in a 716px directory (60% cap = 429px).
+        const separator = within(drawer).getByRole("separator", {
+          name: workerDrawerCopy["zh-CN"].resizeLabel,
+        });
+        fireEvent.pointerDown(separator, { button: 0, clientY: 500 });
+        fireEvent.pointerMove(window, { clientY: 340 });
+        expect(surface.style.height).toBe("400px");
+        fireEvent.pointerUp(window);
+
+        // Must stay 400px on release (must NOT jump back to 360px) with 0 added animations.
+        expect(surface.style.height).toBe("400px");
+        expect(useSessionViewStore.getState().workerDrawerHeight).toBe(400);
+        expect(animations).toHaveLength(0);
+
+        // Shrink window so directory is 616px (60% cap = 369px); resting height clamps to 369px.
+        directoryHeight = 616;
+        act(() => {
+          for (const entry of observers) {
+            if (entry.target === directory) {
+              entry.callback([], {} as ResizeObserver);
+            }
+          }
+        });
+        expect(surface.style.height).toBe("369px");
+        expect(useSessionViewStore.getState().workerDrawerHeight).toBe(400);
+
+        // Click separator without moving pointer -> preview stays 369px, saved height stays 400px!
+        fireEvent.pointerDown(separator, { button: 0, clientY: 300 });
+        expect(surface.style.height).toBe("369px");
+        fireEvent.pointerUp(window);
+        expect(surface.style.height).toBe("369px");
+        expect(useSessionViewStore.getState().workerDrawerHeight).toBe(400);
+
+        // Restore window to 716px -> drawer returns to 400px using preserved preference.
+        directoryHeight = 716;
+        act(() => {
+          for (const entry of observers) {
+            if (entry.target === directory) {
+              entry.callback([], {} as ResizeObserver);
+            }
+          }
+        });
+        expect(surface.style.height).toBe("400px");
+        expect(useSessionViewStore.getState().workerDrawerHeight).toBe(400);
+      } finally {
+        clientHeightSpy.mockRestore();
+      }
+    } finally {
+      vi.stubGlobal("ResizeObserver", originalResizeObserver);
+    }
+  });
+
+  it("F4: auto-dismisses the transient over-10 notice after 5s across same-team switches and clears immediately when count returns to 10", async () => {
+    vi.useFakeTimers();
+
+    const createLeadAndWorkers = (prefix: string) => {
+      const lead = makeSession({
+        id: `${prefix}-lead`,
+        title: `${prefix} 主控`,
+        orchestration: { role: "lead", workers: 10, paused: false },
+      });
+      const tenWorkers = Array.from({ length: 10 }, (_, idx) =>
+        makeSession({
+          id: `${prefix}-w-${idx + 1}`,
+          title: `Worker ${idx + 1}`,
+          orchestration: { role: "worker", leadId: lead.id, name: `w${idx + 1}` },
+        }),
+      );
+      const eleventh = makeSession({ id: `${prefix}-cand-11`, title: "第 11 个会话" });
+      return { lead, tenWorkers, eleventh };
+    };
+
+    const runSameTeamSwitchCase = async (
+      mode: "lead-to-worker" | "worker-to-lead" | "roundtrip",
+    ) => {
+      cleanup();
+      useSessionViewStore.setState({ workerDrawerOpen: true, workerDrawerHeight: 240 });
+      const { lead, tenWorkers, eleventh } = createLeadAndWorkers(mode);
+
+      claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+        if (params.operation === "lead-assignment-options") {
+          return {
+            capable: true,
+            remaining: 22,
+            candidates: [{ sessionId: eleventh.id, reason: null }],
+          };
+        }
+        if (params.operation === "lead-assign-workers") return { ok: true };
+        return { lead: null };
+      });
+
+      hub.sessions = [lead, ...tenWorkers, eleventh];
+      hub.selected = mode === "worker-to-lead" ? tenWorkers[0]! : lead;
+      const promotedEleventh = makeSession({
+        ...eleventh,
+        orchestration: { role: "worker", leadId: lead.id, name: "w11" },
+      });
+      const updatedLead = makeSession({
+        ...lead,
+        orchestration: { role: "lead", workers: 11, paused: false },
+      });
+      hub.refresh = vi.fn(async () => {
+        hub.sessions = [updatedLead, ...tenWorkers, promotedEleventh];
+      });
+
+      const { container, rerender } = renderDirectory();
+      const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+      const candBtn = within(container).getByRole("button", { name: /第 11 个会话/ });
+      const dt = {
+        effectAllowed: "all",
+        dropEffect: "none",
+        setData: vi.fn(),
+        getData: vi.fn(() => ""),
+        types: [] as string[],
+      };
+      fireEvent.dragStart(candBtn, { dataTransfer: dt });
+      fireEvent.dragOver(drawer, { dataTransfer: dt });
+      fireEvent.drop(drawer, { dataTransfer: dt });
+
+      // Flush the async options + assign + refresh promises deterministically without waitFor.
+      for (let i = 0; i < 8; i += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      rerender(
+        <AppDialogProvider>
+          <SessionDirectory />
+        </AppDialogProvider>,
+      );
+
+      expect(drawer.querySelector("[data-worker-over-ten-notice]")).toHaveTextContent(
+        workerDrawerCopy["zh-CN"].overTenNotice,
+      );
+
+      // 1.3s later, switch within the same team.
+      act(() => {
+        vi.advanceTimersByTime(1300);
+      });
+      hub.selected = mode === "worker-to-lead" ? updatedLead : tenWorkers[0]!;
+      rerender(
+        <AppDialogProvider>
+          <SessionDirectory />
+        </AppDialogProvider>,
+      );
+      if (mode === "roundtrip") {
+        act(() => {
+          vi.advanceTimersByTime(400);
+        });
+        hub.selected = updatedLead;
+        rerender(
+          <AppDialogProvider>
+            <SessionDirectory />
+          </AppDialogProvider>,
+        );
+      }
+
+      // Advance past the original 5s deadline -> notice MUST auto-dismiss!
+      act(() => {
+        vi.advanceTimersByTime(4500);
+      });
+      expect(drawer.querySelector("[data-worker-over-ten-notice]")).toBeNull();
+    };
+
+    await runSameTeamSwitchCase("lead-to-worker");
+    await runSameTeamSwitchCase("worker-to-lead");
+    await runSameTeamSwitchCase("roundtrip");
+
+    // Also verify dropping worker count back to 10 clears the notice immediately even before 5s.
+    cleanup();
+    useSessionViewStore.setState({ workerDrawerOpen: true, workerDrawerHeight: 240 });
+    const { lead, tenWorkers, eleventh } = createLeadAndWorkers("drop-back");
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-assignment-options") {
+        return {
+          capable: true,
+          remaining: 22,
+          candidates: [{ sessionId: eleventh.id, reason: null }],
+        };
+      }
+      if (params.operation === "lead-assign-workers") return { ok: true };
+      return { lead: null };
+    });
+    hub.sessions = [lead, ...tenWorkers, eleventh];
+    hub.selected = lead;
+    const promotedEleventh = makeSession({
+      ...eleventh,
+      orchestration: { role: "worker", leadId: lead.id, name: "w11" },
+    });
+    const updatedLead = makeSession({
+      ...lead,
+      orchestration: { role: "lead", workers: 11, paused: false },
+    });
+    hub.refresh = vi.fn(async () => {
+      hub.sessions = [updatedLead, ...tenWorkers, promotedEleventh];
+    });
+    const { container, rerender } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    const candBtn = within(container).getByRole("button", { name: /第 11 个会话/ });
+    const dt = {
+      effectAllowed: "all",
+      dropEffect: "none",
+      setData: vi.fn(),
+      getData: vi.fn(() => ""),
+      types: [] as string[],
+    };
+    fireEvent.dragStart(candBtn, { dataTransfer: dt });
+    fireEvent.dragOver(drawer, { dataTransfer: dt });
+    fireEvent.drop(drawer, { dataTransfer: dt });
+    for (let i = 0; i < 8; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(drawer.querySelector("[data-worker-over-ten-notice]")).not.toBeNull();
+
+    // Switch to same-team worker, then drop count back to 10 (before 5s) -> notice must vanish!
+    hub.selected = tenWorkers[0]!;
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    hub.sessions = [lead, ...tenWorkers, eleventh];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(drawer.querySelector("[data-worker-over-ten-notice]")).toBeNull();
+  });
+
+  it("S1: defines shared --motion-* tokens in theme-tokens.css and uses them in worker-drawer.css", () => {
+    const themeTokensCss = readFileSync(resolve(__dirname, "../../theme-tokens.css"), "utf8");
+    const drawerCss = readFileSync(resolve(__dirname, "./worker-drawer.css"), "utf8");
+
+    expect(themeTokensCss).toMatch(/--motion-normal:\s*180ms;/);
+    expect(themeTokensCss).toMatch(/--motion-panel:\s*260ms;/);
+    expect(themeTokensCss).toMatch(
+      /--motion-ease-standard:\s*cubic-bezier\(0\.22,\s*1,\s*0\.36,\s*1\);/,
+    );
+    expect(drawerCss).toMatch(
+      /\.worker-drawer-chevron\s*\{[^}]*var\(--motion-normal\)[^}]*var\(--motion-ease-standard\)/s,
+    );
+    expect(drawerCss).not.toContain("260ms");
   });
 });

@@ -1,10 +1,18 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type RefObject,
+} from "react";
+import { readMotionDurationMs, readMotionEasing } from "@/core/motion-tokens";
 import type { WorkerStatusDetail } from "./SidebarWorkerRow";
 import type { WorkerDrawerModel } from "./worker-drawer-dnd";
 
-export const WORKER_DRAWER_MOTION_MS = 260;
-export const WORKER_DRAWER_MOTION_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
 export const COLLAPSED_DRAWER_HEIGHT = 38;
+
+const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
 export interface WorkerDrawerSnapshot {
   model: Exclude<WorkerDrawerModel, { kind: "hidden" }>;
@@ -15,20 +23,91 @@ export interface WorkerDrawerSnapshot {
   showOverTenBanner: boolean;
 }
 
+interface TransitionMeta {
+  kind: WorkerDrawerModel["kind"];
+  ownerLeadId?: string;
+  expanded: boolean;
+}
+
 interface ActiveHeightAnimation {
   animation: Animation;
+  bodyAnimation: Animation | null;
   from: number;
   to: number;
+  duration: number;
+  bodyFromOpacity: number;
+  bodyToOpacity: number;
   transitionKey: string;
   retainsExitingBody: boolean;
+}
+
+function subscribeReducedMotion(onChange: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const media = window.matchMedia(REDUCED_MOTION_QUERY);
+  if (typeof media.addEventListener === "function") {
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }
+  if (typeof media.addListener === "function") {
+    media.addListener(onChange);
+    return () => media.removeListener(onChange);
+  }
+  return () => {};
 }
 
 export function prefersReducedMotion(): boolean {
   return (
     typeof window !== "undefined" &&
     typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    window.matchMedia(REDUCED_MOTION_QUERY).matches
   );
+}
+
+function usePrefersReducedMotion(): boolean {
+  return useSyncExternalStore(subscribeReducedMotion, prefersReducedMotion, () => false);
+}
+
+function buildTransitionMeta(model: WorkerDrawerModel, expanded: boolean): TransitionMeta {
+  return {
+    kind: model.kind,
+    ownerLeadId:
+      model.kind === "hidden" || model.kind === "disabled" ? undefined : model.ownerLead.id,
+    expanded: model.kind !== "hidden" && model.kind !== "disabled" && expanded,
+  };
+}
+
+function isSameDrawerFoldTransition(prev: TransitionMeta, next: TransitionMeta): boolean {
+  return (
+    prev.kind !== "hidden" &&
+    prev.kind !== "disabled" &&
+    next.kind !== "hidden" &&
+    next.kind !== "disabled" &&
+    prev.ownerLeadId !== undefined &&
+    prev.ownerLeadId === next.ownerLeadId &&
+    prev.expanded !== next.expanded
+  );
+}
+
+function readVisualOpacity(
+  body: HTMLElement | null,
+  active: ActiveHeightAnimation | null,
+  expanding: boolean,
+): number {
+  if (active?.bodyAnimation) {
+    if (body && typeof getComputedStyle === "function") {
+      const computed = Number.parseFloat(getComputedStyle(body).opacity);
+      if (Number.isFinite(computed)) return Math.max(0, Math.min(1, computed));
+    }
+    const rawTime = active.bodyAnimation.currentTime;
+    if (typeof rawTime === "number" && Number.isFinite(rawTime) && active.duration > 0) {
+      const progress = Math.max(0, Math.min(1, rawTime / active.duration));
+      return active.bodyFromOpacity + (active.bodyToOpacity - active.bodyFromOpacity) * progress;
+    }
+    return active.bodyFromOpacity;
+  }
+  return expanding ? 0 : 1;
 }
 
 function supportsWebAnimations(): boolean {
@@ -84,8 +163,8 @@ function readVisualHeight(
     const rectHeight = shell?.getBoundingClientRect().height ?? 0;
     if (rectHeight > 0) return rectHeight;
     const rawTime = active.animation.currentTime;
-    if (typeof rawTime === "number" && Number.isFinite(rawTime) && WORKER_DRAWER_MOTION_MS > 0) {
-      const progress = Math.max(0, Math.min(1, rawTime / WORKER_DRAWER_MOTION_MS));
+    if (typeof rawTime === "number" && Number.isFinite(rawTime) && active.duration > 0) {
+      const progress = Math.max(0, Math.min(1, rawTime / active.duration));
       return active.from + (active.to - active.from) * progress;
     }
     return active.from;
@@ -108,7 +187,7 @@ export function useWorkerDrawerMotion({
   headerRef,
   overTenBannerRef,
   dropBannerRef,
-  exitingBodyRef,
+  bodyRef,
   model,
   expanded,
   expandedHeight,
@@ -125,7 +204,7 @@ export function useWorkerDrawerMotion({
   headerRef: RefObject<HTMLDivElement | null>;
   overTenBannerRef: RefObject<HTMLDivElement | null>;
   dropBannerRef: RefObject<HTMLDivElement | null>;
-  exitingBodyRef: RefObject<HTMLDivElement | null>;
+  bodyRef: RefObject<HTMLDivElement | null>;
   model: WorkerDrawerModel;
   expanded: boolean;
   expandedHeight: number;
@@ -149,7 +228,8 @@ export function useWorkerDrawerMotion({
           showOverTenBanner,
         };
 
-  const motionEnabled = ready && supportsWebAnimations() && !prefersReducedMotion();
+  const reducedMotion = usePrefersReducedMotion();
+  const motionEnabled = ready && supportsWebAnimations() && !reducedMotion;
 
   const [committed, setCommitted] = useState<WorkerDrawerSnapshot | null>(() => currentSnapshot);
   const [exitingDrawer, setExitingDrawer] = useState<WorkerDrawerSnapshot | null>(null);
@@ -203,13 +283,16 @@ export function useWorkerDrawerMotion({
   const prevTransitionKeyRef = useRef<string>(
     buildTransitionKey(model, expanded, showOverTenBanner, showDropBanner),
   );
+  const prevTransitionMetaRef = useRef<TransitionMeta>(buildTransitionMeta(model, expanded));
   const prevSavedHeightRef = useRef<number | undefined>(savedHeight);
   const settledHeightRef = useRef<number>(0);
   const wasDraggingRef = useRef(false);
   const activeAnimationRef = useRef<ActiveHeightAnimation | null>(null);
   const pendingHoldAnimationRef = useRef<Animation | null>(null);
+  const pendingBodyHoldAnimationRef = useRef<Animation | null>(null);
 
   const transitionKey = buildTransitionKey(model, expanded, showOverTenBanner, showDropBanner);
+  const transitionMeta = buildTransitionMeta(model, expanded);
 
   // Blur any element that kept focus inside an exiting drawer or exiting body before paint.
   useLayoutEffect(() => {
@@ -219,10 +302,10 @@ export function useWorkerDrawerMotion({
       activeElement.blur();
       return;
     }
-    if (exitingBody !== null && exitingBodyRef.current?.contains(activeElement)) {
+    if (exitingBody !== null && bodyRef.current?.contains(activeElement)) {
       activeElement.blur();
     }
-  }, [exitingBody, exitingBodyRef, isExitingDrawer, shellRef]);
+  }, [bodyRef, exitingBody, isExitingDrawer, shellRef]);
 
   useLayoutEffect(() => {
     let disposed = false;
@@ -255,18 +338,31 @@ export function useWorkerDrawerMotion({
         pendingHoldAnimationRef.current.cancel();
         pendingHoldAnimationRef.current = null;
       }
+      if (pendingBodyHoldAnimationRef.current) {
+        pendingBodyHoldAnimationRef.current.onfinish = null;
+        pendingBodyHoldAnimationRef.current.cancel();
+        pendingBodyHoldAnimationRef.current = null;
+      }
     };
 
     const cancelActiveAnimation = () => {
       if (activeAnimationRef.current) {
         activeAnimationRef.current.animation.onfinish = null;
         activeAnimationRef.current.animation.cancel();
+        if (activeAnimationRef.current.bodyAnimation) {
+          activeAnimationRef.current.bodyAnimation.onfinish = null;
+          activeAnimationRef.current.bodyAnimation.cancel();
+        }
         activeAnimationRef.current = null;
       }
     };
 
-    // Release a finished hold animation once React has committed the unmount of exiting content.
-    if (!isExitingDrawer && exitingBody === null && pendingHoldAnimationRef.current) {
+    // Release finished hold animations once React has committed the unmount of exiting content.
+    if (
+      !isExitingDrawer &&
+      exitingBody === null &&
+      (pendingHoldAnimationRef.current || pendingBodyHoldAnimationRef.current)
+    ) {
       clearPendingHold();
     }
 
@@ -276,6 +372,7 @@ export function useWorkerDrawerMotion({
       clearPendingHold();
       wasReadyRef.current = false;
       prevTransitionKeyRef.current = transitionKey;
+      prevTransitionMetaRef.current = transitionMeta;
       prevSavedHeightRef.current = savedHeight;
       wasDraggingRef.current = isDragging;
       settledHeightRef.current = measureTargetHeight();
@@ -285,6 +382,7 @@ export function useWorkerDrawerMotion({
     if (!wasReadyRef.current) {
       wasReadyRef.current = true;
       prevTransitionKeyRef.current = transitionKey;
+      prevTransitionMetaRef.current = transitionMeta;
       prevSavedHeightRef.current = savedHeight;
       wasDraggingRef.current = isDragging;
       settledHeightRef.current = measureTargetHeight();
@@ -313,11 +411,13 @@ export function useWorkerDrawerMotion({
       cancelActiveAnimation();
       clearPendingHold();
       prevTransitionKeyRef.current = transitionKey;
+      prevTransitionMetaRef.current = transitionMeta;
       settledHeightRef.current = targetHeight;
       return;
     }
 
     if (transitionKey === prevTransitionKeyRef.current) {
+      prevTransitionMetaRef.current = transitionMeta;
       if (isExitingDrawer) {
         return;
       }
@@ -343,13 +443,22 @@ export function useWorkerDrawerMotion({
     }
 
     const shell = shellRef.current;
+    const body = bodyRef.current;
+    const prevMeta = prevTransitionMetaRef.current;
+    const isFoldTransition = isSameDrawerFoldTransition(prevMeta, transitionMeta);
     const fromHeight = readVisualHeight(
       shell,
       prevTransitionKeyRef.current,
       activeAnimationRef.current,
       settledHeightRef.current,
     );
+    const fromBodyOpacity = isFoldTransition
+      ? readVisualOpacity(body, activeAnimationRef.current, transitionMeta.expanded)
+      : 1;
+    const toBodyOpacity = transitionMeta.expanded ? 1 : 0;
+
     prevTransitionKeyRef.current = transitionKey;
+    prevTransitionMetaRef.current = transitionMeta;
 
     cancelActiveAnimation();
     clearPendingHold();
@@ -368,20 +477,39 @@ export function useWorkerDrawerMotion({
       };
     }
 
+    // Frozen motion spec: manual drawer fold/unfold uses `normal` (180ms) with synchronized
+    // height + body opacity + chevron rotation; session/panel transitions use `panel` (260ms).
+    const duration = readMotionDurationMs(isFoldTransition ? "normal" : "panel");
+    const easing = readMotionEasing("standard");
     const animation = shell.animate(
       { height: [`${fromHeight}px`, `${targetHeight}px`] },
       {
-        duration: WORKER_DRAWER_MOTION_MS,
-        easing: WORKER_DRAWER_MOTION_EASING,
+        duration,
+        easing,
         fill: "both",
       },
     );
+    const bodyAnimation =
+      isFoldTransition && body
+        ? body.animate(
+            { opacity: [fromBodyOpacity, toBodyOpacity] },
+            {
+              duration,
+              easing,
+              fill: "both",
+            },
+          )
+        : null;
 
     const retainsExitingBody = exitingBody !== null;
     const record: ActiveHeightAnimation = {
       animation,
+      bodyAnimation,
       from: fromHeight,
       to: targetHeight,
+      duration,
+      bodyFromOpacity: fromBodyOpacity,
+      bodyToOpacity: toBodyOpacity,
       transitionKey,
       retainsExitingBody,
     };
@@ -395,25 +523,29 @@ export function useWorkerDrawerMotion({
       if (record.to === 0) {
         // Hold 0px with fill:"both" until React unmounts the exiting drawer.
         pendingHoldAnimationRef.current = animation;
+        pendingBodyHoldAnimationRef.current = bodyAnimation;
         setExitingDrawer(null);
         setExitingBody(null);
         return;
       }
 
       if (record.retainsExitingBody) {
-        // Hold the collapsed height with fill:"both" until exitingBody unmounts in the next layout pass.
+        // Hold collapsed height & faded opacity until exitingBody unmounts in the next layout pass.
         pendingHoldAnimationRef.current = animation;
+        pendingBodyHoldAnimationRef.current = bodyAnimation;
         setExitingBody(null);
         return;
       }
 
       animation.cancel();
+      bodyAnimation?.cancel();
     };
 
     return () => {
       disposed = true;
     };
   }, [
+    bodyRef,
     dropBannerRef,
     exitingBody,
     expanded,
@@ -429,6 +561,7 @@ export function useWorkerDrawerMotion({
     shellRef,
     surfaceRef,
     transitionKey,
+    transitionMeta,
   ]);
 
   useEffect(() => {
@@ -436,12 +569,21 @@ export function useWorkerDrawerMotion({
       if (activeAnimationRef.current) {
         activeAnimationRef.current.animation.onfinish = null;
         activeAnimationRef.current.animation.cancel();
+        if (activeAnimationRef.current.bodyAnimation) {
+          activeAnimationRef.current.bodyAnimation.onfinish = null;
+          activeAnimationRef.current.bodyAnimation.cancel();
+        }
         activeAnimationRef.current = null;
       }
       if (pendingHoldAnimationRef.current) {
         pendingHoldAnimationRef.current.onfinish = null;
         pendingHoldAnimationRef.current.cancel();
         pendingHoldAnimationRef.current = null;
+      }
+      if (pendingBodyHoldAnimationRef.current) {
+        pendingBodyHoldAnimationRef.current.onfinish = null;
+        pendingBodyHoldAnimationRef.current.cancel();
+        pendingBodyHoldAnimationRef.current = null;
       }
     };
   }, []);
@@ -451,6 +593,11 @@ export function useWorkerDrawerMotion({
       pendingHoldAnimationRef.current.onfinish = null;
       pendingHoldAnimationRef.current.cancel();
       pendingHoldAnimationRef.current = null;
+    }
+    if (pendingBodyHoldAnimationRef.current) {
+      pendingBodyHoldAnimationRef.current.onfinish = null;
+      pendingBodyHoldAnimationRef.current.cancel();
+      pendingBodyHoldAnimationRef.current = null;
     }
     const active = activeAnimationRef.current;
     if (!active) return undefined;
@@ -463,6 +610,10 @@ export function useWorkerDrawerMotion({
     );
     active.animation.onfinish = null;
     active.animation.cancel();
+    if (active.bodyAnimation) {
+      active.bodyAnimation.onfinish = null;
+      active.bodyAnimation.cancel();
+    }
     activeAnimationRef.current = null;
     settledHeightRef.current = visualHeight;
     return visualHeight;

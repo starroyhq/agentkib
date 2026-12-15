@@ -238,77 +238,139 @@ describe("independent history display", () => {
     expect(write).toHaveBeenCalledOnce();
   });
 
-  it("retains exact draft bytes and references before continuing after a preflight refusal", async () => {
-    const host = await fixture(false, "antigravity", true);
-    const initial = { ...live(), executionMode: "acp-managed" as const };
-    vi.spyOn(host.client, "live").mockResolvedValue(initial);
-    vi.spyOn(host.client, "sessionCapabilities").mockResolvedValue({
-      sessionId: "first",
-      status: "idle",
-      executionMode: "acp-managed",
-      features: { send: { available: true } },
-    });
-    const request = host.client.request.bind(host.client);
-    const send = vi.fn(async () => {
-      throw new ApiError(409, "control_preflight_rejected", "not-dispatched");
-    });
-    vi.spyOn(host.client, "request").mockImplementation((path, ...args) =>
-      path === "send" ? send() : request(path, ...args),
-    );
-    const create = vi.spyOn(host.client, "managedAction");
-    await act(async () => host.result.current.choose("first"));
-    host.emit(0, "snapshot", { live: initial });
-    host.ready(0);
-    const text = "  first line\n\tsecond line　 ";
-    const file = new File(["local bytes"], "saved.png", { type: "image/png" });
-    const quoted: ResolvedHistoryReference = {
-      agent: "antigravity",
-      title: "Quoted reply",
-      content: "Original",
-      kind: "assistant",
-      toolName: null,
-      reference: {
+  it.each([
+    "before leaving",
+    "while away",
+    "after returning",
+    "after editing again",
+    "unknown",
+    "new authority",
+  ] as const)(
+    "handles a prior Antigravity send receipt %s without mixing drafts or granting a write",
+    async (arrival) => {
+      const host = await fixture(false, "antigravity", true);
+      const initial = { ...live(), executionMode: "acp-managed" as const };
+      vi.spyOn(host.client, "live").mockResolvedValue(initial);
+      vi.spyOn(host.client, "sessionCapabilities").mockResolvedValue({
         sessionId: "first",
-        recordId: "answer",
-        chunkId: "text",
-        sourceRevision: "one",
-        start: 0,
-        end: 8,
-        contentHash: "hash",
-      },
-    };
-    act(() => {
-      host.result.current.setMessage(text);
-      host.result.current.setHistoryReferences([quoted]);
-      host.result.current.registerSendDraft({
-        hasContext: true,
-        peekFiles: () => [file],
-        take: () => ({
-          attachmentNames: [file.name],
-          attachmentFiles: [file],
-          resources: [],
-          restore: () => true,
-        }),
-        restore: vi.fn(),
-        focus: vi.fn(),
+        status: "idle",
+        executionMode: "acp-managed",
+        features: { send: { available: true } },
       });
-    });
-    await act(async () => host.result.current.control("send"));
-    act(() => host.result.current.leaveSession());
-    await act(async () => host.result.current.choose("first"));
-    const { current, access, message, historyReferences } = host.result.current;
-    const draft = readSessionContinuation(host.client, current, access)?.read().draft;
-    expect(message).toBe(text);
-    expect(historyReferences[0]).toBe(quoted);
-    expect(draft?.text).toBe(text);
-    expect(draft?.files[0]).toBe(file);
-    expect(draft?.historyReferences?.[0]).toBe(quoted);
-    expect(
-      readSessionContinuation(host.client, { ...current!, workspace_id: "another" }, access),
-    ).toBeUndefined();
-    expect(send).toHaveBeenCalledOnce();
-    expect(create).not.toHaveBeenCalled();
-  });
+      const request = host.client.request.bind(host.client);
+      const sent = deferred<void>();
+      const response = deferred<never>();
+      const send = vi.fn(() => {
+        sent.resolve();
+        return response.promise;
+      });
+      vi.spyOn(host.client, "request").mockImplementation((path, ...args) =>
+        path === "send" ? send() : request(path, ...args),
+      );
+      const create = vi.spyOn(host.client, "managedAction");
+      await act(async () => host.result.current.choose("first"));
+      host.emit(0, "snapshot", { live: initial });
+      host.ready(0);
+      const text = "  first line\n\tsecond line　 ";
+      const file = new File(["local bytes"], "saved.png", { type: "image/png" });
+      const quoted: ResolvedHistoryReference = {
+        agent: "antigravity",
+        title: "Quoted reply",
+        content: "Original",
+        kind: "assistant",
+        toolName: null,
+        reference: {
+          sessionId: "first",
+          recordId: "answer",
+          chunkId: "text",
+          sourceRevision: "one",
+          start: 0,
+          end: 8,
+          contentHash: "hash",
+        },
+      };
+      let unregister!: () => void;
+      act(() => {
+        host.result.current.setMessage(text);
+        host.result.current.setHistoryReferences([quoted]);
+        unregister = host.result.current.registerSendDraft({
+          hasContext: true,
+          peekFiles: () => [file],
+          take: () => ({
+            attachmentNames: [file.name],
+            attachmentFiles: [file],
+            resources: [],
+            restore: () => true,
+          }),
+          restore: vi.fn(),
+          focus: vi.fn(),
+        });
+      });
+      let sending!: ReturnType<typeof host.result.current.control>;
+      await act(async () => {
+        sending = host.result.current.control("send");
+        await sent.promise;
+      });
+      const leave = () =>
+        act(() => {
+          host.result.current.leaveSession();
+          unregister();
+        });
+      const reopen = () => act(async () => host.result.current.choose("first"));
+      if (arrival !== "before leaving") leave();
+      if (arrival === "new authority") {
+        const access = host.result.current.access!;
+        const accessRead = vi.spyOn(host.client, "access");
+        await act(async () => {
+          accessRead.mockResolvedValue({
+            ...access,
+            device: { ...access.device!, id: "other-device" },
+          });
+          await host.result.current.refresh();
+        });
+        // Re-entering the original authority must not revive its previous in-flight request.
+        await act(async () => {
+          accessRead.mockResolvedValue(access);
+          await host.result.current.refresh();
+        });
+      }
+      if (arrival === "after returning" || arrival === "after editing again") await reopen();
+      const nextText = "A newer local edit";
+      if (arrival === "after editing again") act(() => host.result.current.setMessage(nextText));
+      await act(async () => {
+        response.reject(
+          arrival === "unknown"
+            ? new ApiError(409, "outcome_unknown", "unknown")
+            : new ApiError(409, "control_preflight_rejected", "not-dispatched"),
+        );
+        await sending;
+      });
+      if (arrival === "before leaving") leave();
+      if (!host.result.current.selected) await reopen();
+
+      const { current, access, message, historyReferences, writeRefusal } = host.result.current;
+      const draft = readSessionContinuation(host.client, current, access)?.read().draft;
+      if (arrival === "unknown" || arrival === "new authority") {
+        expect(draft).toBeUndefined();
+        expect(writeRefusal).toBeUndefined();
+        expect(message).toBe("");
+      } else {
+        const expectedText = arrival === "after editing again" ? nextText : text;
+        expect(message).toBe(expectedText);
+        expect(historyReferences[0]).toBe(quoted);
+        expect(draft?.text).toBe(expectedText);
+        expect(draft?.files[0]).toBe(file);
+        expect(draft?.historyReferences?.[0]).toBe(quoted);
+        expect(writeRefusal).toMatchObject({ reason: "control_preflight_rejected", revision: 1 });
+        await act(async () => host.result.current.control("send"));
+      }
+      expect(
+        readSessionContinuation(host.client, { ...current!, workspace_id: "another" }, access),
+      ).toBeUndefined();
+      expect(send).toHaveBeenCalledOnce();
+      expect(create).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps a 20 ms history display independent from a 2 s ownership check", async () => {
     const host = await fixture();

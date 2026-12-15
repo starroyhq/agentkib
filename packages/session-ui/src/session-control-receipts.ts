@@ -1,3 +1,4 @@
+import { sessionDegradationMemory } from "./conversation/sessions/session-control-notice";
 import {
   ApiError,
   isLegacyPreparedReceipt,
@@ -245,6 +246,34 @@ export function closeSettingsWriteFeedback(
     previous.status === "writing"
     ? undefined
     : previous;
+}
+
+export function settleSessionInputReceipt(
+  client: WebClient,
+  access: Access | undefined,
+  catalog: readonly ConversationSessionSummary[],
+  entry: PendingControl,
+  result: Extract<ControlReceipt, { found: true }>,
+) {
+  if (
+    !entry.sessionId ||
+    result.requestId !== entry.requestId ||
+    result.sessionId !== entry.sessionId ||
+    (result.operation && result.operation !== entry.kind)
+  )
+    return;
+  const current = catalog.find(({ id }) => id === entry.sessionId);
+  if (result.workspaceId && result.workspaceId !== current?.workspace_id) return;
+  sessionDegradationMemory(client).settleInput(
+    client,
+    current,
+    access,
+    entry.requestId,
+    result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
+      !isLegacyPreparedReceipt(result, entry.requestId)
+      ? { reason: receiptRefusalReason(result, current?.agent) }
+      : undefined,
+  );
 }
 
 export function receiptRefusalReason(

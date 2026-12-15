@@ -42,8 +42,12 @@ import type {
   InteractionOperation,
   InteractionOutcome,
 } from "./interaction-outcomes";
-import { DEVIN_TURN_REASONS } from "./devin-terminal";
-import { refreshRefusedSend, retryBusyRead, type SessionRefresh } from "./session-read-retry";
+import {
+  readBeforeSend,
+  refreshRefusedSend,
+  retryBusyRead,
+  type SessionRefresh,
+} from "./session-read-retry";
 import {
   hostAdmitsManagedSend,
   sameModelSendState,
@@ -51,6 +55,7 @@ import {
   sessionStopCapabilityAllows,
 } from "./agents/session-turn-controls";
 import { sessionDegradationEntry, type DegradedWriteRefusal } from "./agents/session-degradation";
+import { DEVIN_TURN_REASONS } from "./devin-terminal";
 import {
   matchingSendSettings,
   sameRetrySendSettings,
@@ -58,6 +63,8 @@ import {
   type CommittedSettings,
 } from "./composer-model-draft";
 import { correlateSendPreviews } from "./send-preview-correlation";
+import { trackSessionInput } from "./conversation/sessions/session-control-notice";
+export { trackSessionInput } from "./conversation/sessions/session-control-notice";
 
 export interface OutcomeDraftItems {
   resourceSelections: readonly symbol[];
@@ -638,29 +645,6 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   readPending: (scope: string) => Pending[];
 }
 
-async function readBeforeSend<T>(read: (signal: AbortSignal) => Promise<T>) {
-  const abort = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<undefined>((resolve) => {
-    timer = setTimeout(() => {
-      resolve(undefined);
-      abort.abort();
-    }, 4000);
-  });
-  try {
-    return await Promise.race([read(abort.signal), deadline]);
-  } catch (error) {
-    if (
-      error instanceof ApiError &&
-      (error.status === 401 || error.status === 403 || error.code === "access_changed")
-    )
-      throw new ApiError(409, "session-state-unavailable", "not-dispatched");
-    return undefined;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 function matchesManagedClaudeApproval(previous: Live, next: Live, approval: Approval) {
   return (
     next.sessionId === previous.sessionId &&
@@ -821,6 +805,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       return;
     const command = kind === "send" ? extra?.command : undefined;
     const prompt = kind === "send" && command === undefined ? extra?.prompt : undefined;
+    const registeredDraft = sendDraftVersion.current?.draft;
     const submittedMessage = extra?.draft?.message ?? message;
     const text = command ?? prompt ?? submittedMessage.trim();
     const historyReferences =
@@ -1019,7 +1004,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           : [],
       );
     };
-    const takeContext = extra?.draft?.take ?? sendDraftVersion.current?.draft?.take;
+    const takeContext = extra?.draft?.take ?? registeredDraft?.take;
     const context = detachInput ? takeContext?.() : undefined;
     if (detachInput) removeSubmittedText();
     const refusedPreview = identifiedPreview ?? (settingsRefused && preview ? preview : undefined);
@@ -1159,6 +1144,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
             settingsRevisionForSend(committedModel.current, latest, g) ?? latest.revision;
         }
       }
+      const sentSession = sessions.find((session) => session.id === id);
       const attempt = async () => {
         if (hasWriteRefusal(kind))
           throw new ApiError(409, "session-state-unavailable", "not-dispatched");
@@ -1187,38 +1173,57 @@ export function createSessionControl<Pending extends SessionControlPending>({
           }
         }
         enteredTransport = true;
-        return client.request<SendAcknowledgement>(kind, {
-          sessionId: id,
-          requestId,
-          bootId: access.bootId,
-          expectedRevision,
-          ...(kind === "send"
+        return trackSessionInput(
+          client,
+          kind === "send" && sentSession && sessionDegradationEntry(sentSession.agent)
             ? {
-                ...sendFields,
-                // Compatibility: Omit queue opt-in unless the host advertises it.
-                ...(access.sendQueueVersion === 1 && { allowQueue: true }),
-                ...(workspaceResumeTickets && { workspaceResumeTickets }),
+                current: sentSession,
+                access,
+                requestId,
+                observed: { revision: expectedRevision, runtimeBootId: sentState.runtimeBootId },
+                draft: {
+                  text: submittedMessage,
+                  references: historyReferences,
+                  files: registeredDraft?.peekFiles?.() ?? [],
+                },
               }
-            : kind === "stop"
-              ? { turnId: live.turnId }
-              : kind === "approve"
+            : undefined,
+          accessRef,
+          catalogSessions,
+          sessionControlRefusalReason,
+          () =>
+            client.request<SendAcknowledgement>(kind, {
+              sessionId: id,
+              requestId,
+              bootId: access.bootId,
+              expectedRevision,
+              ...(kind === "send"
                 ? {
-                    turnId: approval!.turnId,
-                    approvalId: approval!.requestId,
-                    ...(extra?.nativeDecision !== undefined
-                      ? { nativeDecision: extra.nativeDecision }
-                      : { decision }),
+                    ...sendFields,
+                    // Compatibility: Omit queue opt-in unless the host advertises it.
+                    ...(access.sendQueueVersion === 1 && { allowQueue: true }),
+                    ...(workspaceResumeTickets && { workspaceResumeTickets }),
                   }
-                : answerRequestBody(
-                    question!,
-                    answers!,
-                    { sessionId: id, bootId: access.bootId, expectedRevision: live.revision },
-                    requestId,
-                    access.answerNotesVersion === 1 ? extra?.answerNotes : undefined,
-                  )),
-        });
+                : kind === "stop"
+                  ? { turnId: live.turnId }
+                  : kind === "approve"
+                    ? {
+                        turnId: approval!.turnId,
+                        approvalId: approval!.requestId,
+                        ...(extra?.nativeDecision !== undefined
+                          ? { nativeDecision: extra.nativeDecision }
+                          : { decision }),
+                      }
+                    : answerRequestBody(
+                        question!,
+                        answers!,
+                        { sessionId: id, bootId: access.bootId, expectedRevision: live.revision },
+                        requestId,
+                        access.answerNotesVersion === 1 ? extra?.answerNotes : undefined,
+                      )),
+            }),
+        );
       };
-      const sentSession = sessions.find((session) => session.id === id);
       const sameAccess = (value: Access | undefined) =>
         capabilityAccessBinding(value) === accessBinding &&
         value?.historySearchScope === access.historySearchScope &&

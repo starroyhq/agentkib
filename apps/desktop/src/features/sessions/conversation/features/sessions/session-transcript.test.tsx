@@ -696,6 +696,72 @@ describe("production transcript identity", () => {
     },
   );
 
+  it("normalizes worker restart refusals and receipt reads before default expansion", () => {
+    const restart = {
+      ...event("restart"),
+      tool_name: "mcp__agentkib_workers__worker_restart",
+      tool_status: "failed",
+      content: JSON.stringify({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "worker-restart-user-only",
+      }),
+    };
+    const check = {
+      ...event("check"),
+      tool_name: "mcp__agentkib_workers__worker_read",
+      content: JSON.stringify({
+        worker: "Fixture",
+        receipt: { requestId: "opaque", controlOutcome: "unknown" },
+      }),
+    };
+    const { container } = render(<SessionTranscript {...props} events={[restart, check]} />);
+    fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+    expect(screen.getByText("Action did not complete · User restart required")).toBeVisible();
+    expect(screen.getByText("Outcome unconfirmed")).toBeVisible();
+    expect(container).not.toHaveTextContent(/worker-restart-user-only|controlOutcome|opaque/);
+  });
+
+  it("keeps archived tool receipts behind raw disclosure without replacing archive message text", () => {
+    const reply = {
+      ...event("archive-search"),
+      tool_name: "mcp__agentkib__session_search",
+      content: JSON.stringify({
+        archive_id: "fixture",
+        hits: [
+          {
+            chunk_id: "chunk-000001",
+            block_type: "tool-result",
+            parts: 1,
+            content: JSON.stringify({
+              call_id: "tool-call",
+              output: JSON.stringify({
+                accepted: false,
+                controlOutcome: "unknown",
+                reason: "control-outcome-unconfirmed",
+              }),
+              is_error: true,
+            }),
+            snippet: "control-outcome-unconfirmed",
+          },
+          {
+            chunk_id: "chunk-000002",
+            block_type: "text",
+            parts: 1,
+            content: "authored: control-outcome-unconfirmed",
+          },
+        ],
+      }),
+    };
+    const { container } = render(<SessionTranscript {...props} events={[reply]} />);
+    fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+    fireEvent.click(screen.getByRole("button", { name: /session_search/ }));
+    expect(container).toHaveTextContent("Outcome unconfirmed");
+    expect(container).toHaveTextContent("authored: control-outcome-unconfirmed");
+    expect(container).not.toHaveTextContent("controlOutcome");
+    expect(screen.getByRole("button", { name: "Raw parameters" })).toBeVisible();
+  });
+
   it("shows no specific send outcome for contradictory native result representations", () => {
     const refusal = {
       accepted: false,

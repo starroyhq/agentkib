@@ -85,6 +85,7 @@ import {
   readRejectedSessionDraft,
   updateRejectedSessionDraft,
 } from "../../session-continuation-drafts";
+import { sessionDegradationMemory } from "./session-control-notice";
 import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
 import type { DetachedOutcomeDraft } from "./outcome-drafts";
@@ -132,6 +133,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;
     resourceDraft?: ReturnType<typeof useSessionResourceDraft>;
     attachmentDrafts?: Parameters<typeof useComposerAttachments>[0]["retainedDrafts"];
+    recoveredInput?: string;
     registerSendDraft?: ReturnType<typeof useSendDraftRegistration>["registerSendDraft"];
     keepRefusedSend?: ReturnType<typeof useRefusedSends>["keep"];
     checkContinuation?: () => unknown;
@@ -441,8 +443,11 @@ export function SessionComposer({
       current?.id === selected
         ? readRejectedSessionDraft(client, current, access)?.files
         : undefined,
+    recoveredInput: session.recoveredInput,
     onRetainedFilesChanged: (files) => {
-      if (current?.id === selected) updateRejectedSessionDraft(client, current, access, { files });
+      if (current?.id !== selected) return;
+      sessionDegradationMemory(client).editInput(current, access, { files });
+      updateRejectedSessionDraft(client, current, access, { files });
     },
   });
   const draftUnknown = false;

@@ -48,6 +48,40 @@ describe("applied changes diagnosis", () => {
     cleanup();
     vi.restoreAllMocks();
   });
+  it("keeps handoff archive bodies out of the applied file view", async () => {
+    await changeLocale("en-US");
+    const archive = {
+      target: "/fixture/continuations/document.json",
+      scope: "application-data" as const,
+      risk: "high" as const,
+      validator: "json",
+      before: "",
+      after: '{"reason":"control-outcome-unconfirmed"}',
+    };
+    const exported = {
+      ...archive,
+      target: "/fixture/handoff.md",
+      scope: "project" as const,
+      after: "Outcome unconfirmed",
+    };
+    render(
+      <AppliedChangesNotice
+        result={{
+          ...result,
+          origin: "handoff",
+          applied: [archive.target, exported.target],
+          changeSet: { ...result.changeSet, changes: [archive, exported] },
+        }}
+        onDismiss={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /view applied/i }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent(archive.target);
+    expect(dialog).toHaveTextContent("Outcome unconfirmed");
+    expect(dialog).not.toHaveTextContent("control-outcome-unconfirmed");
+  });
+
   it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
     "renders the real result and localized warning in %s",
     async (locale) => {

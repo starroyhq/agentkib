@@ -471,6 +471,7 @@ function EmbeddedReader() {
       live: displayLive,
       preview: true,
       retainedWriteState: evidence?.presentation,
+      writeRefusal: evidence?.refusal,
     });
     const card =
       degradation && state?.kind === "replacement"

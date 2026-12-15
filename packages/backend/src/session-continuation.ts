@@ -1,3 +1,4 @@
+import { handoffWorkerCalls } from "./orchestration/worker-dispatch-handoff";
 import { requireContinuationToolPolicy } from "./mcp-policy";
 import { readHandoff, fingerprintHandoff } from "./handoff-work";
 import { createHash, randomUUID } from "node:crypto";
@@ -593,6 +594,7 @@ export async function prepareSessionHandoff(
     : importNotice;
   const extension = request.format === "markdown" ? "md" : "json";
   const filename = `${filenameStamp}-${source.agent}-to-${request.target_agent}.${extension}`;
+  const workerCalls = handoffWorkerCalls(document);
   return {
     status: "ready",
     draft: {
@@ -606,6 +608,7 @@ export async function prepareSessionHandoff(
           request.format,
           isoGenerated.replace(/Z$/, "+00:00"),
           notice,
+          workerCalls,
         ],
         () =>
           renderHandoff(
@@ -614,6 +617,7 @@ export async function prepareSessionHandoff(
             request.format,
             isoGenerated.replace(/Z$/, "+00:00"),
             notice,
+            workerCalls,
           ),
       ),
       redaction_count: document.redaction_count,

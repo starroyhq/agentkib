@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
 import type { SessionDocument } from "./session-model";
+import { projectHandoffWorkerResults } from "./orchestration/worker-dispatch-handoff";
 
 export const handoffFormat = z.enum(["markdown", "json"]);
 export const DEFAULT_HISTORY_BUDGET_TOKENS = 120_000;
@@ -331,12 +332,14 @@ export function fingerprintSessionDocument(document: SessionDocument): string {
 }
 
 export function renderHandoff(
-  document: SessionDocument,
+  source: SessionDocument,
   targetAgent: string,
   format: "markdown" | "json",
   generatedAt: string,
   notice: string,
+  workerCalls?: Parameters<typeof projectHandoffWorkerResults>[1],
 ): string {
+  const document = projectHandoffWorkerResults(source, workerCalls);
   if (format === "json")
     return `${JSON.stringify({ generated_at: generatedAt, instruction: notice, schema_version: 1, session: document, target_agent: targetAgent }, null, 2)}\n`;
   let output = `# AgentKib session continuation\n\n> ${notice}\n\n- Source Agent: ${document.source.agent}\n- Target Agent: ${targetAgent}\n- Generated: ${generatedAt}\n\n## Timeline\n`;

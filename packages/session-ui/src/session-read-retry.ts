@@ -137,6 +137,29 @@ export type SessionRefresh = (
   signal?: AbortSignal,
 ) => Promise<void>;
 
+export async function readBeforeSend<T>(read: (signal: AbortSignal) => Promise<T>) {
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(undefined);
+      abort.abort();
+    }, 4000);
+  });
+  try {
+    return await Promise.race([read(abort.signal), deadline]);
+  } catch (error) {
+    if (
+      error instanceof ApiError &&
+      (error.status === 401 || error.status === 403 || error.code === "access_changed")
+    )
+      throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function refreshRefusedSend(refresh: SessionRefresh) {
   return refresh(false, false, false, AbortSignal.timeout(4000));
 }

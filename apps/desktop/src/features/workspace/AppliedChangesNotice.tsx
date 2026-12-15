@@ -6,7 +6,7 @@ import { Button } from "@agentkib/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@agentkib/ui/dialog";
 import { useI18n } from "@/core/useI18n";
 import type { AppliedWorkspaceChanges } from "./workspace-store";
-import { WorkspaceChangeDiff } from "./WorkspaceChangeDiff";
+import { WorkspaceFileChangeDiff } from "./WorkspaceChangeDiff";
 import { appliedChangeCopy } from "./applied-change-copy";
 import { doctorIssueTitle } from "./doctor-presentation";
 
@@ -104,7 +104,7 @@ export function AppliedChangesNotice({
               return (
                 <section className="grid min-w-0 gap-2" key={target}>
                   <h3 className="break-all text-sm font-medium">{target}</h3>
-                  {change && <WorkspaceChangeDiff before={change.before} after={change.after} />}
+                  {change && <WorkspaceFileChangeDiff change={change} origin={result.origin} />}
                 </section>
               );
             })}

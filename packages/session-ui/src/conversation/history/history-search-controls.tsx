@@ -1,9 +1,10 @@
 import { Search, X } from "lucide-react";
-import type {
-  Access,
-  ConversationSessionSummary,
-  ResolvedHistoryReference,
-  WebClient,
+import {
+  unprojectedWorkerHistoryText,
+  type Access,
+  type ConversationSessionSummary,
+  type ResolvedHistoryReference,
+  type WebClient,
 } from "@agentkib/web-client";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import { IconAction } from "../../icon-action";
@@ -143,6 +144,10 @@ function ReferenceChips({
     components: { Button, Disclosure, DisclosureSummary },
   } = useSessionPlatform();
   const c = historyCopy[locale];
+  const visibleReferences = references.map((item) => {
+    const text = unprojectedWorkerHistoryText(item, locale);
+    return text ? { ...item, content: text } : item;
+  });
   return (
     <section aria-label={c.references} className="space-y-2 px-2 text-xs">
       {references.map((item) => (
@@ -155,7 +160,7 @@ function ReferenceChips({
               {item.title || item.agent} · {c[item.kind]}
             </DisclosureSummary>
             <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-words pt-2">
-              {item.content}
+              {unprojectedWorkerHistoryText(item, locale) ?? item.content}
             </pre>
           </Disclosure>
           <Button
@@ -176,7 +181,7 @@ function ReferenceChips({
           aria-label={c.messagePreview}
           className="max-h-48 overflow-auto whitespace-pre-wrap break-words pt-2"
         >
-          {historyMessageText(message, references)}
+          {historyMessageText(message, visibleReferences)}
         </pre>
       </Disclosure>
       {!referencesWithinBudget(references) && (

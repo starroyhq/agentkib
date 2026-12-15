@@ -6,7 +6,7 @@ import type { SessionStore } from "./session-store";
 
 // Shared by persisted caches and source fingerprints. Bump when common redaction changes,
 // so startup rejects old text before source discovery or background rebuilding can run.
-export const HISTORY_SEARCH_SANITIZER_VERSION = "2";
+export const HISTORY_SEARCH_SANITIZER_VERSION = "3";
 
 /** A whole snapshot failed; it must not replace a previously committed generation. */
 export class HistorySourceSnapshotError extends Error {
@@ -53,6 +53,11 @@ export interface HistorySourceRecord {
   timestamp: string | null;
   content: string;
 }
+/** Tool evidence stays within the source readers. Only projected text reaches storage. */
+export type HistorySourceCandidate = Omit<HistorySourceRecord, "ordinal"> & {
+  workerTool?: { name: string; replayEnvelope?: boolean };
+  toolResult?: "failed" | "truncated";
+};
 export interface HistorySourceResult {
   sourceRevision: string;
   recordCount: number;
@@ -67,7 +72,7 @@ export interface HistorySourceResult {
 }
 /** Internal readers emit complete, unredacted text; the common sink sanitizes before delivery. */
 export interface HistorySourceSink {
-  emit(record: Omit<HistorySourceRecord, "ordinal">): Promise<void>;
+  emit(record: HistorySourceCandidate): Promise<void>;
   fingerprint(value: string | Uint8Array): void;
   limit(code: string): void;
   checkpoint(): void;

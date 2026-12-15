@@ -126,6 +126,30 @@ afterEach(() => {
 });
 
 describe("history search Web presentation", () => {
+  it("shows a safe excerpt from an older host without offering to quote different bytes", async () => {
+    const toolName = "mcp__agentkib_workers__worker_send";
+    const f = fixture({
+      kind: "tool-output",
+      toolName,
+      snippet: '…"reason":"control-outcome-unconfirmed"…',
+    });
+    vi.mocked(f.client.historyLocate).mockResolvedValue({
+      ...f.source,
+      kind: "tool-output",
+      toolName,
+      content:
+        '{"accepted":false,"controlOutcome":"not-dispatched","reason":"control-outcome-unconfirmed"}',
+    });
+    const { container } = render(<HistorySearchPanel {...f.props} locale="en-US" />);
+    const hit = await resultButton();
+    expect(hit).not.toHaveTextContent("control-outcome-unconfirmed");
+    fireEvent.click(hit);
+    expect(await screen.findByText("Not sent · Continuation paused")).toBeVisible();
+    expect(container).not.toHaveTextContent("control-outcome-unconfirmed");
+    expect(screen.queryByRole("button", { name: /Quote in current conversation/ })).toBeNull();
+    expect(f.client.historyReferences).not.toHaveBeenCalled();
+  });
+
   it.each(locales)(
     "formats message and index times in %s while retaining exact machine timestamps",
     async (locale) => {

@@ -1,5 +1,5 @@
 import { promises as fs } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { createServer } from "node:net";
 import { createRequire } from "node:module";
@@ -73,7 +73,11 @@ if (parentPort && workerData?.writable) {
 async function fixture(
   slow: boolean | "query" | "owner" = false,
   agent: "claude-code" | "hermes" = "claude-code",
-  options: { observeIndexCommits?: boolean; assistantContent?: string } = {},
+  options: {
+    observeIndexCommits?: boolean;
+    assistantContent?: string;
+    workerDispatchReceipt?: { output: string; literal: string };
+  } = {},
 ) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "history-runtime-")));
   cleanup.push(() => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
@@ -94,6 +98,9 @@ async function fixture(
     file = path.join(history, `${native}.jsonl`);
   const body =
     "Beginning. " + "ordinary filler ".repeat(22_000) + " runtime-marker-8de29 🙂 unicode end";
+  const { workerDispatchReceipt } = options;
+  const callId = "synthetic-worker-dispatch";
+  const returnId = randomUUID();
   const values = [
     {
       type: "user",
@@ -111,8 +118,52 @@ async function fixture(
       sessionId: native,
       cwd: project,
       timestamp,
-      message: { role: "assistant", content: options.assistantContent ?? body },
+      message: {
+        role: "assistant",
+        content: workerDispatchReceipt
+          ? [
+              {
+                type: "tool_use",
+                id: callId,
+                name: "mcp__agentkib_workers__worker_send",
+                input: { worker: "helper", text: "fixture task" },
+              },
+            ]
+          : (options.assistantContent ?? body),
+      },
     },
+    ...(workerDispatchReceipt
+      ? [
+          {
+            type: "user",
+            uuid: returnId,
+            parentUuid: answerId,
+            sessionId: native,
+            cwd: project,
+            timestamp,
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: callId,
+                  is_error: true,
+                  content: workerDispatchReceipt.output,
+                },
+              ],
+            },
+          },
+          {
+            type: "user",
+            uuid: randomUUID(),
+            parentUuid: returnId,
+            sessionId: native,
+            cwd: project,
+            timestamp,
+            message: { role: "user", content: workerDispatchReceipt.literal },
+          },
+        ]
+      : []),
   ];
   if (agent === "claude-code")
     await fs.writeFile(file, values.map((value) => JSON.stringify(value)).join("\n") + "\n");
@@ -369,6 +420,63 @@ describe("history search runtime lifecycle", () => {
         expect(resolved.text).toContain(content);
         expect(result.status.coverage.ready).toBe(1);
       }
+    },
+    20_000,
+  );
+  it.each([
+    ["not-dispatched", "control-outcome-unconfirmed", "Not sent · Continuation paused"],
+    ["not-dispatched", "session-unavailable", "Not sent · State unverified"],
+    ["unknown", "control-outcome-unconfirmed", "Outcome unconfirmed"],
+  ])(
+    "uses the same display text for search, locate and reference (%s, %s)",
+    async (status, reason, visible) => {
+      const literal = `User notes mention ${reason} verbatim.`;
+      const requestId = randomUUID();
+      const output = JSON.stringify({
+        accepted: false,
+        controlOutcome: status,
+        operation: "send",
+        reason,
+        requestId,
+      });
+      const f = await fixture(false, "claude-code", {
+        observeIndexCommits: true,
+        workerDispatchReceipt: { output, literal },
+      });
+      const before = await fs.readFile(f.file, "utf8");
+      await Promise.all([f.nextIndexCommit!(), f.request(methods.configure, { enabled: true })]);
+      const original = await f.request<HistorySearchResult>(methods.query, { query: reason });
+      expect(original.hits.map(({ kind, snippet }) => ({ kind, snippet }))).toEqual([
+        { kind: "user", snippet: literal },
+      ]);
+      const hidden = await f.request<HistorySearchResult>(methods.query, { query: requestId });
+      expect(hidden.hits).toEqual([]);
+      const result = await f.request<HistorySearchResult>(methods.query, { query: visible });
+      expect(result.hits).toHaveLength(1);
+      const hit = result.hits[0]!;
+      expect(hit).toMatchObject({
+        kind: "tool-output",
+        snippet: visible,
+        matchRanges: [[0, visible.length]],
+      });
+      const located = await f.request<HistoryLocatedRecord>(methods.locate, {
+        location: hit.location,
+      });
+      expect(located.content).toBe(visible);
+      expect(located.contentHash).toBe(createHash("sha256").update(visible).digest("hex"));
+      const start = visible.indexOf(" ") + 1;
+      const end = visible.length;
+      const expectedQuote = visible.slice(start, end);
+      const resolved = await f.request<{ references: Array<{ content: string }>; text: string }>(
+        methods.references,
+        {
+          references: [{ ...hit.location, start, end, contentHash: located.contentHash }],
+        },
+      );
+      expect(resolved.references[0]!.content).toBe(expectedQuote);
+      expect(resolved.text).toContain(expectedQuote);
+      expect(resolved.text).not.toContain(reason);
+      expect(await fs.readFile(f.file, "utf8")).toBe(before);
     },
     20_000,
   );

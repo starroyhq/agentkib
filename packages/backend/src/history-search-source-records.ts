@@ -1,7 +1,18 @@
-import type { HistoryRecordKind } from "@agentkib/runtime-protocol";
+import {
+  continuationArchiveTool,
+  projectArchiveWorkerReceipts,
+  readWorkerDispatchRefusal,
+  workerControlMcpName,
+  workerDispatchReceiptText,
+  type HistoryRecordKind,
+} from "@agentkib/runtime-protocol";
 import { jsonTimestamp } from "./session-history";
 import { compactJson } from "./session-document-providers";
-import { HistorySourceSnapshotError, type HistorySourceSink } from "./history-search-source-types";
+import {
+  HistorySourceSnapshotError,
+  type HistorySourceCandidate,
+  type HistorySourceSink,
+} from "./history-search-source-types";
 
 export function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -76,6 +87,24 @@ export function contentText(value: unknown, sink: HistorySourceSink): string {
     .join("\n");
 }
 
+export function dispatchSearchText(
+  record: HistorySourceCandidate,
+  toolName: string | null,
+  nativeTool: HistorySourceCandidate["workerTool"],
+): string | undefined {
+  if (record.kind !== "tool-output") return;
+  if (continuationArchiveTool(toolName)) return projectArchiveWorkerReceipts(record.content);
+  const operation = nativeTool?.name ?? workerControlMcpName(toolName);
+  if (!operation) return;
+  const receipt =
+    record.toolResult === "truncated"
+      ? undefined
+      : readWorkerDispatchRefusal(record.content, nativeTool?.replayEnvelope);
+  if (!receipt && !record.toolResult) return;
+  // One stable byte sequence is used for indexing, reference verification and actual input.
+  return workerDispatchReceiptText(receipt, "en-US", undefined, operation);
+}
+
 export async function emitMessage(
   value: Record<string, unknown>,
   key: string,
@@ -116,20 +145,35 @@ export async function emitMessage(
     kind: HistoryRecordKind,
     content: string,
     toolName: string | null = null,
+    failed = false,
   ) => {
-    if (!content.trim()) return;
-    await sink.emit({ recordId, kind, content, toolName, timestamp });
+    // An empty tool input can still establish the identity of its later output.
+    if (!content.trim() && !toolName) return;
+    await sink.emit({
+      recordId,
+      kind,
+      content,
+      toolName,
+      timestamp,
+      ...(failed && { toolResult: "failed" }),
+    });
   };
   const call = async (raw: unknown, index: number) => {
     const item = object(raw),
       fn = item.function == null ? item : object(item.function);
     const id = text(item.id) ?? text(item.call_id) ?? `${key}:${index}`;
     const input = fn.arguments ?? fn.input;
-    if (input === undefined || typeof fn.name !== "string") {
+    if (typeof fn.name !== "string") {
       sink.limit("unsupported-tool-input");
       return;
     }
-    await emit(`call:${id}:input`, "tool-input", compactJson(input), fn.name);
+    if (input === undefined) sink.limit("unsupported-tool-input");
+    await emit(
+      `call:${id}:input`,
+      "tool-input",
+      input === undefined ? "" : compactJson(input),
+      fn.name,
+    );
   };
   const content = message.content ?? message.text;
   // Assistant messages can contain only tool calls or excluded reasoning/attachments.
@@ -154,6 +198,7 @@ export async function emitMessage(
       "tool-output",
       contentText(content, sink),
       text(message.tool_name) ?? text(message.toolName) ?? text(message.name),
+      message.is_error === true,
     );
   } else if (typeof content === "string") {
     if (!excludeText?.(content)) await emit(`${key}:text`, role as "user" | "assistant", content);
@@ -179,6 +224,7 @@ export async function emitMessage(
           "tool-output",
           contentText(part.content ?? part.output, sink),
           text(part.name),
+          part.is_error === true,
         );
       } else if (!excluded.has(kind)) sink.limit("unsupported-content-block");
     }

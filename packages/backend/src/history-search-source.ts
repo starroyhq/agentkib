@@ -1,4 +1,4 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, workerControlAgyName } from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
@@ -37,8 +37,14 @@ import type { SessionDocument } from "./session-model";
 import { historySourceIdentity } from "./history-search-source-identity";
 import { readJsonlSearchSource } from "./history-search-source-jsonl";
 import { readHermesSearchSource, readOpenClawSearchSource } from "./history-search-source-sql";
-import { emitMessage, object, readSourceSnapshot } from "./history-search-source-records";
+import {
+  dispatchSearchText,
+  emitMessage,
+  object,
+  readSourceSnapshot,
+} from "./history-search-source-records";
 import type {
+  HistorySourceCandidate,
   HistorySourceInput,
   HistorySourceRecord,
   HistorySourceResult,
@@ -153,7 +159,10 @@ export async function readHistorySearchSource(
   const hash = createHash("sha256");
   const limitations = new Set<string>();
   const seen = new Map<string, string>();
-  const toolNames = new Map<string, string>();
+  const tools = new Map<
+    string,
+    { name: string; workerTool?: HistorySourceCandidate["workerTool"] }
+  >();
   let count = 0,
     bytes = 0;
   let openClawBinding: OpenClawHistorySourceBinding | undefined = input.openClawBinding;
@@ -198,15 +207,21 @@ export async function readHistorySearchSource(
         return;
       }
       seen.set(recordId, originalHash);
-      const content = sanitizeHistorySourceText(record.content);
-      if (!content.trim()) return;
+      const { workerTool, toolResult, ...candidate } = record;
       const call = record.recordId.replace(/:(?:input|output)$/, ""),
         name = record.toolName;
-      if (name) toolNames.set(call, name);
-      const toolName = name ?? toolNames.get(call) ?? null;
-      sink.fingerprint(JSON.stringify({ ...record, content: originalHash }));
+      if (name) tools.set(call, { name, workerTool });
+      const tool = tools.get(call);
+      const toolName = tool?.name ?? null;
+      const content =
+        dispatchSearchText(record, toolName, tool?.workerTool) ??
+        sanitizeHistorySourceText(record.content);
+      if (!content.trim()) return;
+      sink.fingerprint(
+        JSON.stringify({ ...candidate, workerTool, toolResult, content: originalHash }),
+      );
       await onRecord({
-        ...record,
+        ...candidate,
         recordId,
         ordinal: count++,
         content,
@@ -233,9 +248,14 @@ export async function readHistorySearchSource(
         JSON.stringify(["deepseek-harness", input.sessionId, String(page.revision)]),
       );
       while (page) {
-        for (const { truncated, ...record } of dshSearchRecords(page.records, names)) {
+        for (const { truncated, failed, ...record } of dshSearchRecords(page.records, names)) {
           if (truncated) sink.limit("source-record-limit");
-          await sink.emit(record);
+          const name = record.toolName;
+          await sink.emit({
+            ...record,
+            workerTool: name && /^worker_[a-z_]+$/.test(name) ? { name } : undefined,
+            toolResult: truncated ? "truncated" : failed ? "failed" : undefined,
+          });
         }
         if (page.nextAfter === null) break;
         page = await read();
@@ -565,7 +585,7 @@ export async function readHistorySearchSource(
             parseAntigravityReplay(updates, deadline),
           );
           if (parsed.losses.has("source-content-truncated")) sink.limit("unsupported-tool-content");
-          await emitTurns(parsed.turns, sink);
+          await emitTurns(parsed.turns, sink, workerControlAgyName);
         } finally {
           options.signal?.removeEventListener("abort", cancel);
           provider.close();
@@ -678,7 +698,11 @@ export function sanitizeHistorySourceText(content: string): string {
   return sanitizeSessionText(content, { value: 0 });
 }
 
-async function emitTurns(turns: SessionDocument["turns"], sink: HistorySourceSink): Promise<void> {
+async function emitTurns(
+  turns: SessionDocument["turns"],
+  sink: HistorySourceSink,
+  replayWorkerTool?: (name: string) => string | undefined,
+): Promise<void> {
   for (const turn of turns) {
     sink.checkpoint();
     for (const [index, block] of turn.blocks.entries()) {
@@ -691,21 +715,24 @@ async function emitTurns(turns: SessionDocument["turns"], sink: HistorySourceSin
           toolName: null,
           timestamp,
         });
-      else if (block.type === "tool-call")
+      else if (block.type === "tool-call") {
+        const name = replayWorkerTool?.(block.name);
         await sink.emit({
           recordId: `call:${block.call_id}:input`,
           kind: "tool-input",
           content: block.input,
           toolName: block.name,
           timestamp,
+          workerTool: name ? { name, replayEnvelope: true } : undefined,
         });
-      else if (block.type === "tool-result")
+      } else if (block.type === "tool-result")
         await sink.emit({
           recordId: `call:${block.call_id}:output`,
           kind: "tool-output",
           content: block.output,
           toolName: null,
           timestamp,
+          toolResult: block.is_error ? "failed" : undefined,
         });
     }
   }

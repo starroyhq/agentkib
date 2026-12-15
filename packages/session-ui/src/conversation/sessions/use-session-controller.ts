@@ -12,6 +12,7 @@ import {
 import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
+  trackSessionInput,
   useSendDraftRegistration,
   useSendPreviews,
   useRefusedSends,
@@ -40,6 +41,7 @@ import {
   describeSettingsWrite,
   closeSettingsWriteFeedback,
   settleSettingsWriteAfterLeaving,
+  settleSessionInputReceipt,
   isDismissibleOwnerWait,
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
@@ -70,11 +72,9 @@ import {
   useSessionControlNotices,
   useSessionDegradationEvidence,
 } from "./session-control-notice";
-import {
-  readRejectedSessionDraft,
-  updateRejectedSessionDraft,
-} from "../../session-continuation-drafts";
-import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
+import { readRejectedSessionDraft } from "../../session-continuation-drafts";
+import { useRetryableSessionAction } from "./use-retryable-session-action";
+import { useSessionInputDraft } from "./use-session-input-draft";
 import { historyMessageText, historyReferenceDraft } from "../history/history-reference-model";
 import {
   abandonPending,
@@ -110,7 +110,6 @@ import { useAppearance } from "../preferences/use-appearance";
 import { useWebPreferences } from "../preferences/web-accent";
 import { useOutcomeDrafts } from "./outcome-drafts";
 import { useSessionResourceDraft } from "./session-resource-draft";
-import type { ResolvedHistoryReference } from "@agentkib/web-client";
 import {
   cacheConversationPage,
   createTranscriptPageCache,
@@ -219,27 +218,6 @@ export function useSessionController<Words extends ControllerWords>(
   const [client] = useState(
     () => providedClient ?? new WebClient(undefined, connection ?? legacyOrigin),
   );
-  const updateSourceDraft = useCallback(
-    (draft: Parameters<typeof updateRejectedSessionDraft>[3]) =>
-      updateRejectedSessionDraft(
-        client,
-        catalogSessions.current.find((item) => item.id === selection.current),
-        accessRef.current,
-        draft,
-      ),
-    [client],
-  );
-  const [historySearchOpen, setHistorySearchOpen] = useState(false);
-  const [historyReferences, publishHistoryReferences] = useState<ResolvedHistoryReference[]>([]);
-  const historyReferencesValue = useRef<ResolvedHistoryReference[]>([]);
-  const setHistoryReferences = useCallback(
-    (references: ResolvedHistoryReference[]) => {
-      historyReferencesValue.current = references;
-      publishHistoryReferences(references);
-      updateSourceDraft({ references });
-    },
-    [updateSourceDraft],
-  );
   const [capabilitiesEpoch, setCapabilitiesEpoch] = useState(0);
   const { kind: surface, retention: platformRetention } = usePlatform(client);
   const desktop = surface === "desktop";
@@ -247,7 +225,6 @@ export function useSessionController<Words extends ControllerWords>(
   const [localAttachmentDrafts] = useState(() =>
     createComposerAttachmentDrafts({ forkOnly: true }),
   );
-  const movedText = useRef(new Map<string, string>());
   const verifiedWindowRevision = useRef<number | undefined>(undefined);
   const selectedWindowRevision = useRef<number | undefined>(undefined);
   const canRetainPage = useCallback(
@@ -326,27 +303,11 @@ export function useSessionController<Words extends ControllerWords>(
     [incompatible, setIncompatible] = useState(false),
     [code, setCode] = useState(""),
     [name, setName] = useState(""),
-    [message, publishMessage] = useState(""),
     [modal, setModal] = useState<"preferences" | "metadata" | Approval | UserQuestionRequest>();
   const t = words(locale),
     c = catalogCopy[locale];
   const controlReadyRef = useRef(false);
   const [canRetryNotDispatchedAction, retryAction] = useRetryableSessionAction();
-  const setMessage = useCallback(
-    (text: string) => {
-      const id = selection.current;
-      if (id && canRetainPage()) retention?.setDraft(id, text);
-      if (movedText.current.has(id)) movedText.current.set(id, text);
-      publishMessage(text);
-      updateSourceDraft({ text });
-      setConnectionNotice((prev) => {
-        if (prev.notice !== "notDispatched" || !isDraftBoundControl(prev.source)) return prev;
-        retryAction.clear();
-        return { online: prev.online };
-      });
-    },
-    [canRetainPage, retention, retryAction, updateSourceDraft],
-  );
   const setControlReady = useCallback((next: SetStateAction<boolean>) => {
     controlReadyRef.current = typeof next === "function" ? next(controlReadyRef.current) : next;
     publishControlReady(controlReadyRef.current);
@@ -529,29 +490,37 @@ export function useSessionController<Words extends ControllerWords>(
       : undefined;
   const sendPreviews = useSendPreviews(selected, pendingScopeKey, page?.events);
   const { pendingSend, setPendingSend } = sendPreviews;
-  const messageValue = useRef(message);
-  messageValue.current = message;
   const { sendDraftVersion, registerSendDraft } = useSendDraftRegistration();
-  const noticeContext = useCallback(
-    () => ({
-      current: catalogSessions.current.find((item) => item.id === selection.current),
-      access: accessRef.current,
-      live: controlProjection.current,
-      readDraft: () => ({
-        text: messageValue.current,
-        files: sendDraftVersion.current?.draft?.peekFiles?.() ?? [],
-        references: historyReferencesValue.current,
-      }),
-    }),
-    [sendDraftVersion],
-  );
   const { connectionNotice, setConnectionNotice, setNotice, setOnline } = useSessionControlNotices(
     client,
-    noticeContext,
+    selection,
+    catalogSessions,
+    accessRef,
     retryAction,
     retention?.publishLive,
   );
   const { online, notice, reason: noticeReason, source: noticeSource } = connectionNotice;
+  const {
+    message,
+    messageValue,
+    movedText,
+    setMessage,
+    historySearchOpen,
+    setHistorySearchOpen,
+    historyReferences,
+    historyReferencesValue,
+    setHistoryReferences,
+    restoreRefusedDraft,
+  } = useSessionInputDraft({
+    client,
+    selection,
+    accessRef,
+    catalogSessions,
+    retention,
+    canRetainPage,
+    retryAction,
+    setConnectionNotice,
+  });
   const degradationEvidence = useSessionDegradationEvidence(
     client,
     current,
@@ -559,6 +528,7 @@ export function useSessionController<Words extends ControllerWords>(
     live,
     verifiedCapabilities,
     setConnectionNotice,
+    restoreRefusedDraft,
   );
 
   const resourceDraft = useSessionResourceDraft(client, access, selected, current?.workspace_id);
@@ -814,6 +784,7 @@ export function useSessionController<Words extends ControllerWords>(
       // the previous render must not reopen a record the new catalog excludes.
       excludedIds.current = excluded;
       catalogSessions.current = visible;
+      sessionDegradationMemory(client).reconcileCatalog(visible);
       observeForkNavigation();
       setExcludedSessionIds(excluded);
       setSessions(visible);
@@ -1040,6 +1011,13 @@ export function useSessionController<Words extends ControllerWords>(
             );
             if (!result) return;
             const orphaned = result.status === "unknown";
+            settleSessionInputReceipt(
+              client,
+              accessRef.current,
+              catalogSessions.current,
+              entry,
+              result,
+            );
             const settings = isSessionSettingsAction(entry.kind);
             if (settings && !matchesPendingSettingsReceipt(result, entry)) return;
             if (settings) settleModelDraftReceipt(client, entry.requestId, result);
@@ -1916,9 +1894,10 @@ export function useSessionController<Words extends ControllerWords>(
           (canRetainPage() ? retention?.getDraft(id) : undefined) ??
           movedText.current.get(id) ??
           "",
+        false,
       );
       setPendingSend(undefined);
-      setHistoryReferences(retainedDraft ? [...retainedDraft.references] : []);
+      setHistoryReferences(retainedDraft ? [...retainedDraft.references] : [], false);
       setHistorySearchOpen(false);
       setNotice(undefined);
       setSettingsFeedback(undefined);
@@ -2523,14 +2502,35 @@ export function useSessionController<Words extends ControllerWords>(
       } catch {
         throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
       }
-      return perform({
-        ...fields,
-        sessionId: id,
-        bootId: access.bootId,
-        expectedRevision: refreshedRevision ?? live.revision ?? 0,
-        ...(queueAppend && queueAppendEvidence(live, desktop)),
-        requestId,
-      });
+      const revision = refreshedRevision ?? live.revision ?? 0;
+      return trackSessionInput(
+        client,
+        current && isSessionInputControl(action)
+          ? {
+              current,
+              access,
+              requestId,
+              observed: { revision, runtimeBootId: live.runtimeBootId },
+              draft: {
+                text: messageValue.current,
+                files: draftAtClick?.peekFiles?.() ?? [],
+                references: historyReferencesValue.current,
+              },
+            }
+          : undefined,
+        accessRef,
+        catalogSessions,
+        sessionControlRefusalReason,
+        () =>
+          perform({
+            ...fields,
+            sessionId: id,
+            bootId: access.bootId,
+            expectedRevision: revision,
+            ...(queueAppend && queueAppendEvidence(live, desktop)),
+            requestId,
+          }),
+      );
     };
     try {
       const result = await retryStaleQueueAppend(

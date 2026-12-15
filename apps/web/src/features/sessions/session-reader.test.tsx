@@ -1,5 +1,6 @@
 import { SessionHeaderStatus, SessionPanelsContext, SessionSendQueue } from "@agentkib/session-ui";
 import { useState } from "react";
+import { NewSessionEntryContext } from "./new-session/new-session-pane";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -114,6 +115,48 @@ it.each(["notDispatched", "uncertain"] as const)(
     if (notice === "uncertain") {
       expect(screen.getByText("本次发送结果未确认 · 不会自动重发")).toBeVisible();
       expect(screen.queryByRole("button", { name: /开新会话/ })).not.toBeInTheDocument();
+    }
+  },
+);
+
+it.each([false, true])(
+  "keeps a known Antigravity refusal actionable after a failed capability read (pending outcome: %s)",
+  (unknown) => {
+    state = {
+      ...state,
+      online: true,
+      current: { ...state.current!, agent: "antigravity" },
+      message: "Keep the original draft",
+      historyReferences: [],
+      live: {
+        sessionId: state.selected,
+        status: "idle",
+        revision: 1,
+        sendEnabled: true,
+        approvals: [],
+      },
+      capabilities: undefined,
+      writeRefusal: { reason: "control_preflight_rejected", runtime: undefined, revision: 1 },
+      ...(unknown && { notice: "uncertain" as const, noticeSource: "send" as const }),
+    };
+    const start = vi.fn();
+    render(
+      <NewSessionEntryContext.Provider value={{ onContinueInNewSession: start }}>
+        <SessionReader />
+      </NewSessionEntryContext.Provider>,
+    );
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    if (unknown) {
+      expect(screen.getByText("本次发送结果未确认 · 不会自动重发")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "开新会话继续" })).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText("会话状态暂无法确认 · 本次未发送")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "开新会话继续" }));
+      expect(start).toHaveBeenCalledExactlyOnceWith({
+        text: "Keep the original draft",
+        files: [],
+        references: [],
+      });
     }
   },
 );

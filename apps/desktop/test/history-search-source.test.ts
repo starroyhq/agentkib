@@ -251,6 +251,54 @@ describe("complete history search source extraction", () => {
     await expect(read(pages.slice(0, 1))).rejects.toThrow("history-source-unavailable");
   });
 
+  it("projects failed native DSH worker results even when their receipt is clipped", async () => {
+    const f = fixture("deepseek-harness", "session-dsh");
+    const base = { time: Date.parse(timestamp), current: true, position: 0, truncated: false };
+    const receipt = {
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-unavailable",
+    };
+    const text = JSON.stringify(receipt);
+    const calls = ["worker_send", "worker_read", "worker_stop", "worker_restart", "bash"].map(
+      (name, index) => ({ id: `c-${index}`, name, arguments: "{}", truncated: false }),
+    );
+    const { records } = await f.read({
+      readDshPage: async () => ({
+        sessionId: "session-dsh",
+        revision: 7,
+        nextAfter: null,
+        records: [
+          { ...base, seq: 1, kind: "assistant", text: "", reasoning: false, calls },
+          ...calls.map(({ id }, index) => ({
+            ...base,
+            seq: index + 2,
+            kind: "tool-result" as const,
+            callId: id,
+            text:
+              index === 2
+                ? `${text.slice(0, -1)}…`
+                : index === 3
+                  ? "Reason: worker-restart-user-only"
+                  : text,
+            isError: true,
+            truncated: index === 2,
+            images: 0,
+          })),
+        ],
+      }),
+    });
+    expect(
+      records.filter(({ kind }) => kind === "tool-output").map(({ content }) => content),
+    ).toEqual([
+      "Not sent · State unverified",
+      "Action did not complete · State unverified",
+      "Action did not complete",
+      "Action did not complete",
+      sanitizeHistorySourceText(text),
+    ]);
+  });
+
   it("keeps the native linked-JSONL ownership fallback explicit when SQL metadata has no cwd", async () => {
     const f = hermesFixture();
     const sessions = path.join(f.input.environment.HERMES_HOME!, "sessions");
@@ -1634,6 +1682,47 @@ describe("complete history search source extraction", () => {
     expect(result.records[1].content).toBe("piece two");
     expect(result.records[3].content).toBe(longText);
     expect(JSON.stringify(result.records)).not.toMatch(/ATTACHMENT_BODY|PRIVATE_REASONING/);
+  });
+
+  it("projects a native Antigravity worker reply when the call has no visible input", async () => {
+    const f = fixture("antigravity");
+    f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
+    vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+    f.resolve();
+    vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+      executable: "synthetic",
+      args: ["acp"],
+    });
+    const receipt = {
+      accepted: false,
+      controlOutcome: "unknown",
+      reason: "control-outcome-unconfirmed",
+    };
+    vi.spyOn(AntigravitySessions.prototype, "readReplay").mockResolvedValue({
+      session: {
+        id: f.native.native_ref,
+        workspace: f.project,
+        title: null,
+        created_at: null,
+        updated_at: null,
+      },
+      updates: [
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "dispatch",
+          title: "Run mcp_agentkib_workers_worker_send",
+        },
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "dispatch",
+          status: "failed",
+          rawOutput: receipt,
+          content: [{ type: "content", content: { type: "text", text: JSON.stringify(receipt) } }],
+        },
+      ],
+    });
+    const { records } = await f.read();
+    expect(records).toMatchObject([{ kind: "tool-output", content: "Outcome unconfirmed" }]);
   });
 
   it.each(["user_message_chunk", "agent_message_chunk"])(

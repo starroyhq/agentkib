@@ -84,6 +84,7 @@ export function useComposerAttachments({
   retainedDrafts,
   retainedKey,
   readRetainedFiles,
+  recoveredInput,
   onRetainedFilesChanged,
 }: {
   client: Pick<WebClient, "uploadAttachment" | "request">;
@@ -96,6 +97,7 @@ export function useComposerAttachments({
   retainedDrafts?: ReturnType<typeof createComposerAttachmentDrafts>;
   retainedKey?: string;
   readRetainedFiles?: () => readonly File[] | undefined;
+  recoveredInput?: string;
   onRetainedFilesChanged?: (files: File[]) => void;
 }) {
   const [uploads, publishUploads] = useState<ComposerAttachment[]>([]);
@@ -104,14 +106,18 @@ export function useComposerAttachments({
   const onFilesChanged = useRef(onRetainedFilesChanged);
   onFilesChanged.current = onRetainedFilesChanged;
   const setUploads = useCallback(
-    (next: ComposerAttachment[] | ((current: ComposerAttachment[]) => ComposerAttachment[])) => {
+    (
+      next: ComposerAttachment[] | ((current: ComposerAttachment[]) => ComposerAttachment[]),
+      edit = true,
+    ) => {
       const before = draftItems.current;
       const after = typeof next === "function" ? next(before) : next;
       draftItems.current = after;
       publishUploads(after);
       if (
-        before.length !== after.length ||
-        after.some((item, index) => item.file !== before[index]?.file)
+        edit &&
+        (before.length !== after.length ||
+          after.some((item, index) => item.file !== before[index]?.file))
       ) {
         onFilesChanged.current?.(after.flatMap(({ file }) => (file ? [file] : [])));
       }
@@ -158,7 +164,7 @@ export function useComposerAttachments({
       return { ...item, previewUrl };
     });
     count.current = items.length;
-    setUploads(items);
+    setUploads(items, false);
     setPreviewKey(undefined);
     return () => {
       // Keep the original file even when navigation interrupts its upload.
@@ -172,6 +178,24 @@ export function useComposerAttachments({
       releaseFiles();
     };
   }, [sessionId, authority, retainedDrafts, retainedKey, releaseFiles, setUploads]);
+
+  useLayoutEffect(() => {
+    if (!recoveredInput) return;
+    const files = readFiles();
+    if (!files?.length) return;
+    const activeFiles = new Set(draftItems.current.map(({ file }) => file));
+    const recovered = files
+      .filter((file) => !activeFiles.has(file))
+      .map((file) => {
+        const key = crypto.randomUUID();
+        const previewUrl = retainedPreview({ key, file, name: file.name, percent: 0 });
+        if (previewUrl) previewUrls.current.set(key, previewUrl);
+        return { key, name: file.name, file, percent: 0, failed: true, previewUrl };
+      });
+    if (!recovered.length) return;
+    count.current += recovered.length;
+    setUploads((items) => [...items, ...recovered], false);
+  }, [recoveredInput, setUploads]);
 
   useLayoutEffect(() => {
     if (!draftItems.current.length) return;

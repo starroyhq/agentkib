@@ -50,7 +50,7 @@ export function antigravityClearsRefusal(live: Live, refusal: SessionWriteRefusa
     !isWriteRefusal(live.reason) &&
     !isWriteRefusal(live.sendDisabledReason) &&
     (live.revision > refusal.revision ||
-      (!!live.runtimeBootId && live.runtimeBootId !== refusal.runtime))
+      (!!refusal.runtime && !!live.runtimeBootId && live.runtimeBootId !== refusal.runtime))
   );
 }
 
@@ -135,17 +135,19 @@ export const antigravityDegradationCopy = {
 
 export type SessionDegradationCopy = (typeof antigravityDegradationCopy)["en-US"];
 
+type ReadOnlyPresentation = "stopped" | "viewOnly" | "unverifiedStatus";
+type RefusalLabel = "stoppedSend" | "external" | "unverified";
+
 export type SessionDegradationState =
   | {
       kind: "replacement";
-      label: "stopped" | "viewOnly" | "unverifiedStatus";
+      label: ReadOnlyPresentation | RefusalLabel;
       awaitingEvidence?: true;
     }
-  | { kind: "refused"; label: "stoppedSend" | "external" | "unverified" }
+  | { kind: "refused"; label: RefusalLabel }
   | { kind: "outcome"; send: boolean }
   | { kind: "usage" };
 
-type ReadOnlyPresentation = Extract<SessionDegradationState, { kind: "replacement" }>["label"];
 export type SessionWritePresentation = "writable" | ReadOnlyPresentation;
 
 type Source = {
@@ -224,24 +226,25 @@ export function antigravityDegradation(source: Source): SessionDegradationState 
   const retained = source.retainedWriteState;
   if (retained && retained !== "writable" && (!presentation || !source.writeEvidenceVerified))
     return { kind: "replacement", label: retained };
+  const outcome = antigravitySendOutcome(source);
+  const refused = isSend(noticeSource) && notice === "notDispatched";
+  const refusalReason =
+    writeRefusal?.reason ?? (presentation === "writable" && refused ? noticeReason : undefined);
+  if (!outcome && isWriteRefusal(refusalReason)) {
+    if (refusalReason === "session-read-only") return { kind: "replacement", label: "viewOnly" };
+    const label =
+      refusalReason === "control-outcome-unconfirmed"
+        ? "stoppedSend"
+        : current.externalTurn?.status === "running"
+          ? "external"
+          : "unverified";
+    return { kind: presentation && observed ? "refused" : "replacement", label };
+  }
   if (!presentation || !observed) {
     if (source.preview && retained === "writable") return;
     return { kind: "replacement", label: "unverifiedStatus", awaitingEvidence: true };
   }
-
-  const outcome = antigravitySendOutcome(source);
   if (outcome) return outcome;
-  const refused = isSend(noticeSource) && notice === "notDispatched";
-  const refusalReason = writeRefusal?.reason ?? (refused ? noticeReason : undefined);
-  if (isWriteRefusal(refusalReason)) {
-    if (refusalReason === "session-read-only") return { kind: "replacement", label: "viewOnly" };
-    if (refusalReason === "control-outcome-unconfirmed")
-      return { kind: "refused", label: "stoppedSend" };
-    return {
-      kind: "refused",
-      label: current.externalTurn?.status === "running" ? "external" : "unverified",
-    };
-  }
   if (refused && noticeReason !== "antigravity-usage-limited") return undefined;
   if (
     (refused && noticeReason === "antigravity-usage-limited") ||

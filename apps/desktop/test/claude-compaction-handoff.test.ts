@@ -8,10 +8,12 @@ import { canonicalize } from "../../../packages/backend/src/paths";
 import { prepareSessionHandoff } from "../../../packages/backend/src/session-continuation";
 import { readClaudeDocument } from "../../../packages/backend/src/session-document-providers";
 import { planSessionHandoff } from "../../../packages/backend/src/session-handoff-plan";
+import { sanitizeHandoffExport } from "../../../packages/backend/src/session-handoff";
 import type { DocumentOptions } from "../../../packages/backend/src/session-model";
 import { BackendStore } from "../../../packages/backend/src/store";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import {
+  assistant,
   duplicateUuidSession,
   futureLogicalParentSession,
   heavilyRetainedSession,
@@ -20,6 +22,7 @@ import {
   retainedToolRewriteSession,
   specificationSession,
   twiceRetainedRewriteSession,
+  user,
 } from "./fixtures/claude-compaction-session";
 
 const cleanups: Array<() => void> = [];
@@ -34,7 +37,7 @@ type Draft = {
   mode: string;
   target_fingerprint?: string;
   filename: string;
-  format: "markdown";
+  format: "markdown" | "json";
   content: string;
   source_fingerprint: string;
   include_pre_compaction_history: boolean;
@@ -186,6 +189,108 @@ function fixture(
     );
   return { project, claudeHome, transcript, requested, prepare, plan, commands };
 }
+
+function dispatchTranscript(
+  raw: string,
+  {
+    questionText,
+    rich = false,
+    task = "Take the sample task",
+  }: { questionText: string; rich?: boolean; task?: string },
+) {
+  const question = user("question", null, questionText);
+  const dispatch = assistant("dispatch", question.uuid, "");
+  const result = user("result", dispatch.uuid, "");
+  return jsonlLines([
+    question,
+    {
+      ...dispatch,
+      message: {
+        ...dispatch.message,
+        content: [
+          {
+            type: "tool_use",
+            id: "worker-call",
+            name: "mcp__agentkib_workers__worker_send",
+            input: { worker: "synthetic", text: task },
+          },
+        ],
+      },
+    },
+    {
+      ...result,
+      message: {
+        ...result.message,
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "worker-call",
+            content: rich ? [{ type: "text", text: raw }] : raw,
+            is_error: !rich,
+          },
+        ],
+      },
+    },
+  ]);
+}
+
+describe("Project Agent dispatch handoff", () => {
+  it.each([
+    ["not-dispatched", "control-outcome-unconfirmed"],
+    ["not-dispatched", "session-unavailable"],
+    ["not-dispatched", "control_preflight_rejected"],
+    ["unknown", "control-outcome-unconfirmed"],
+  ])("projects %s (%s) for preview, copy and file export", async (controlOutcome, reason) => {
+    const f = fixture();
+    const raw = JSON.stringify({
+      accepted: false,
+      controlOutcome,
+      reason,
+      requestId: "00000000-0000-4000-8000-00000000affe",
+    });
+    const transcript = dispatchTranscript(raw, {
+      questionText: `I typed ${reason} myself.`,
+      rich: controlOutcome === "unknown",
+    });
+    writeFileSync(f.transcript, transcript);
+    for (const format of ["markdown", "json"] as const) {
+      const draft = await f.prepare({ format });
+      const clipboard = sanitizeHandoffExport(draft.content, format);
+      const plan = await f.plan(draft, { format });
+      const file = plan.change_set.changes.find(({ target }) => target.endsWith(draft.filename));
+      expect(draft.mode).toBe("handoff-file");
+      expect(file?.after).toBe(clipboard);
+      for (const visible of [draft.content, clipboard]) {
+        expect(visible).toContain(`I typed ${reason} myself.`);
+        expect(visible.split(reason)).toHaveLength(2);
+        expect(visible).not.toContain("00000000-0000-4000-8000-00000000affe");
+        expect(visible).toMatch(
+          controlOutcome === "unknown" ? /outcome unconfirmed/i : /not sent/i,
+        );
+      }
+    }
+    expect(readFileSync(f.transcript, "utf8")).toBe(transcript);
+  });
+
+  it("projects a refusal when the matching call is too large for the active window", async () => {
+    const f = fixture();
+    const transcript = dispatchTranscript(
+      JSON.stringify({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "control-outcome-unconfirmed",
+      }),
+      { questionText: "Review the visible draft", task: "x".repeat(49_000) },
+    );
+    writeFileSync(f.transcript, transcript);
+    const draft = await f.prepare();
+    expect(draft.window_strategy).toBe("windowed");
+    expect(draft.content).toContain("archived an oversized block");
+    expect(draft.content).toContain("Not sent");
+    expect(draft.content).not.toContain("control-outcome-unconfirmed");
+    expect(readFileSync(f.transcript, "utf8")).toBe(transcript);
+  });
+});
 
 describe("compacted Claude session handoff", () => {
   it("prepares the context summary plus later messages and requires acknowledging what is left out", async () => {

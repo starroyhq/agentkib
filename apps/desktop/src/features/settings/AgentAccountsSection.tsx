@@ -142,7 +142,8 @@ function DesktopAgentAccountsSection({
       >
         {AGENT_ACCOUNT_PROVIDERS.map((agent) => {
           const entry = byAgent[agent];
-          const status = entry?.data;
+          const failed = Boolean(entry?.isError);
+          const status = failed ? undefined : entry?.data;
           const runningCount = login.runningCountFor(agent);
           const disabledByPolicy = disabledProviders.has(agent);
           const loading = Boolean(entry?.isPending || (entry?.isFetching && !status));
@@ -151,6 +152,7 @@ function DesktopAgentAccountsSection({
             runningCount,
             status,
             loading,
+            failed,
           });
           return (
             <AgentAccountRow
@@ -159,7 +161,7 @@ function DesktopAgentAccountsSection({
               status={status}
               installed={installedByAgent.get(agent)}
               loading={loading}
-              failed={Boolean(entry?.isError && !status)}
+              failed={failed}
               actionState={actionState}
               launching={login.launching.includes(agent)}
               onSignIn={(trigger) =>

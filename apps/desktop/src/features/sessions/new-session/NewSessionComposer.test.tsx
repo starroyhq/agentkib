@@ -1602,20 +1602,34 @@ describe("NewSessionComposer", () => {
   });
 
   it("disables inline login for an active lease even without a visible running session", async () => {
-    const agentAccount = vi.fn().mockResolvedValue({
-      state: "unsupported",
-      loginAvailable: false,
-      authRoot: { present: true, source: "default-gemini-dir", leaseState: "active" },
-    });
+    const statusDeferred = deferred<{
+      state: "unsupported";
+      loginAvailable: false;
+      authRoot: { present: true; source: "default-gemini-dir"; leaseState: "active" };
+    }>();
+    const agentAccount = vi.fn().mockReturnValue(statusDeferred.promise);
     vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
     try {
-      doubles.client.managedOptions.mockResolvedValueOnce({
-        available: false,
-        reason: "antigravity-login-required",
-        workspaces: [],
-      });
+      const opts = deferred<ManagedOptions>();
+      doubles.client.managedOptions.mockReturnValueOnce(opts.promise);
       renderComposer({ initial: { agent: "antigravity" } });
-      const button = await screen.findByTitle(/Shared slot lease is active/);
+      await act(async () => {
+        opts.resolve({
+          available: false,
+          reason: "antigravity-login-required",
+          workspaces: [],
+        });
+        await opts.promise;
+      });
+      await act(async () => {
+        statusDeferred.resolve({
+          state: "unsupported",
+          loginAvailable: false,
+          authRoot: { present: true, source: "default-gemini-dir", leaseState: "active" },
+        });
+        await statusDeferred.promise;
+      });
+      const button = screen.getByTitle(/Shared slot lease is active/);
       expect(button).toHaveAccessibleName("Sign in · Antigravity");
       expect(button).toBeDisabled();
       expect(agentAccount).not.toHaveBeenCalledWith(expect.objectContaining({ action: "login" }));
@@ -1705,24 +1719,119 @@ describe("NewSessionComposer", () => {
     }
   });
 
+  it("F2: keeps rechecking Antigravity options when 1st return sees session-open-elsewhere while login terminal is still open, recovers after terminal exits, then stops rechecking", async () => {
+    const user = userEvent.setup();
+    const statusDone: Promise<unknown>[] = [];
+    const launchDeferred = deferred<{ started: "terminal" }>();
+    const agentAccount = vi.fn(({ action }) => {
+      if (action === "login") return launchDeferred.promise;
+      const p = Promise.resolve({ state: "unsupported", loginAvailable: true });
+      statusDone.push(p);
+      return p;
+    });
+    vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
+    try {
+      const opt1 = deferred<ManagedOptions>();
+      const opt2 = deferred<ManagedOptions>();
+      const opt3 = deferred<ManagedOptions>();
+      doubles.client.managedOptions
+        .mockReturnValueOnce(opt1.promise)
+        .mockReturnValueOnce(opt2.promise)
+        .mockReturnValueOnce(opt3.promise);
+
+      renderComposer({ initial: { agent: "antigravity" } });
+      await act(async () => {
+        opt1.resolve({
+          available: false,
+          reason: "antigravity-login-required",
+          workspaces: [],
+        });
+        await opt1.promise;
+        await Promise.all(statusDone);
+      });
+
+      await user.click(screen.getByRole("button", { name: "Sign in · Antigravity" }));
+      await user.click(screen.getByRole("button", { name: "Open terminal to sign in" }));
+      await act(async () => {
+        launchDeferred.resolve({ started: "terminal" });
+        await launchDeferred.promise;
+      });
+      expect(doubles.client.managedOptions).toHaveBeenCalledTimes(1);
+
+      let nowMs = 10_000;
+      const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+      try {
+        // 1st return while `agy` terminal is still open -> host reports session-open-elsewhere.
+        await act(async () => {
+          window.dispatchEvent(new Event("focus"));
+          document.dispatchEvent(new Event("visibilitychange"));
+          opt2.resolve({
+            available: false,
+            reason: "session-open-elsewhere",
+            workspaces: [],
+          });
+          await opt2.promise;
+        });
+        expect(doubles.client.managedOptions).toHaveBeenCalledTimes(2);
+        fireEvent.change(message(), { target: { value: "Keep draft while agy open" } });
+        expect(send()).toBeDisabled();
+        expect(doubles.client.managedAction).not.toHaveBeenCalled();
+
+        // 2nd return after user exits `agy` terminal -> MUST re-read options and enable Send!
+        nowMs += 10_000;
+        await act(async () => {
+          window.dispatchEvent(new Event("focus"));
+          document.dispatchEvent(new Event("visibilitychange"));
+          opt3.resolve(options.antigravity);
+          await opt3.promise;
+        });
+        expect(doubles.client.managedOptions).toHaveBeenCalledTimes(3);
+        expect(message()).toHaveValue("Keep draft while agy open");
+        expect(send()).toBeEnabled();
+        expect(doubles.client.managedAction).not.toHaveBeenCalled();
+
+        // 3rd return after recovery -> stops rechecking (stays at 3 reads).
+        nowMs += 10_000;
+        await act(async () => {
+          window.dispatchEvent(new Event("focus"));
+          document.dispatchEvent(new Event("visibilitychange"));
+          await Promise.resolve();
+        });
+        expect(doubles.client.managedOptions).toHaveBeenCalledTimes(3);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("refreshes cached options on reopening when closed before the login launch settled", async () => {
     const user = userEvent.setup();
     const launched = deferred<{ started: "terminal" }>();
-    const agentAccount = vi.fn(({ action }) =>
-      action === "status"
-        ? Promise.resolve({ state: "unsupported", loginAvailable: true })
-        : launched.promise,
-    );
+    const statusDone: Promise<unknown>[] = [];
+    const agentAccount = vi.fn(({ action }) => {
+      if (action === "login") return launched.promise;
+      const p = Promise.resolve({ state: "unsupported", loginAvailable: true });
+      statusDone.push(p);
+      return p;
+    });
     vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
     try {
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      doubles.client.managedOptions.mockResolvedValueOnce({
-        available: false,
-        reason: "antigravity-login-required",
-        workspaces: [],
-      });
+      const opt1 = deferred<ManagedOptions>();
+      doubles.client.managedOptions.mockReturnValueOnce(opt1.promise);
       renderComposer({ initial: { agent: "antigravity" } }, client);
-      await user.click(await screen.findByRole("button", { name: "Sign in · Antigravity" }));
+      await act(async () => {
+        opt1.resolve({
+          available: false,
+          reason: "antigravity-login-required",
+          workspaces: [],
+        });
+        await opt1.promise;
+        await Promise.all(statusDone);
+      });
+      await user.click(screen.getByRole("button", { name: "Sign in · Antigravity" }));
       await user.click(screen.getByRole("button", { name: "Open terminal to sign in" }));
       expect(agentAccount).toHaveBeenCalledWith({ agent: "antigravity", action: "login" });
       cleanup();
@@ -1741,25 +1850,37 @@ describe("NewSessionComposer", () => {
   it("offers inline confirmed desktop sign-in for reachable creation login refusals, omits it for unmapped preflight/install refusals, and hard-blocks while running", async () => {
     const user = userEvent.setup();
     let launchDeferred = deferred<{ started: "terminal" }>();
-    const agentAccount = vi.fn(({ action }) =>
-      action === "status"
-        ? Promise.resolve({ state: "signed-out", loginAvailable: true })
-        : launchDeferred.promise,
-    );
+    const statusDone: Promise<unknown>[] = [];
+    const agentAccount = vi.fn(({ action }) => {
+      if (action === "login") return launchDeferred.promise;
+      const p = Promise.resolve({ state: "signed-out", loginAvailable: true });
+      statusDone.push(p);
+      return p;
+    });
     vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
     try {
       // S2: Real reachable creation refusal projected across session-actions -> continuation-reason.
+      const devinOpts = deferred<ManagedOptions>();
       const createFailed = deferred<never>();
+      doubles.client.managedOptions.mockReturnValueOnce(devinOpts.promise);
       doubles.client.managedAction.mockReturnValueOnce(createFailed.promise);
       renderComposer({ initial: { agent: "devin" }, sessions: [] });
-      await write("Check login recovery");
+      await act(async () => {
+        devinOpts.resolve(options.devin);
+        await devinOpts.promise;
+      });
+      fireEvent.change(message(), { target: { value: "Check login recovery" } });
+      expect(send()).toBeEnabled();
       fireEvent.click(send());
       await act(async () => {
         createFailed.reject(new ApiError(409, "devin-login-required", "not-dispatched"));
         await createFailed.promise.catch(() => undefined);
       });
+      await act(async () => {
+        await Promise.all(statusDone);
+      });
 
-      const signIn = await screen.findByRole("button", { name: "Sign in · Devin" });
+      const signIn = screen.getByRole("button", { name: "Sign in · Devin" });
       expect(signIn).toBeEnabled();
       await user.click(signIn);
       const dialog = screen.getByRole("alertdialog");
@@ -1775,10 +1896,18 @@ describe("NewSessionComposer", () => {
       // unverified-installation refusal must NOT expose an inline sign-in button.
       cleanup();
       agentAccount.mockClear();
+      statusDone.length = 0;
+      const codexOpts = deferred<ManagedOptions>();
       const unmappedReject = deferred<never>();
+      doubles.client.managedOptions.mockReturnValueOnce(codexOpts.promise);
       doubles.client.managedAction.mockReturnValueOnce(unmappedReject.promise);
       renderComposer({ initial: { agent: "codex" }, sessions: [] });
-      await write("Check unmapped preflight refusal");
+      await act(async () => {
+        codexOpts.resolve(options.codex);
+        await codexOpts.promise;
+      });
+      fireEvent.change(message(), { target: { value: "Check unmapped preflight refusal" } });
+      expect(send()).toBeEnabled();
       fireEvent.click(send());
       await act(async () => {
         unmappedReject.reject(new ApiError(409, "control_preflight_rejected", "not-dispatched"));
@@ -1788,40 +1917,49 @@ describe("NewSessionComposer", () => {
 
       cleanup();
       agentAccount.mockClear();
-      doubles.client.managedOptions.mockResolvedValueOnce({
-        available: false,
-        reason: "unverified-installation",
-        workspaces: [],
-      });
+      statusDone.length = 0;
+      const claudeOpts = deferred<ManagedOptions>();
+      doubles.client.managedOptions.mockReturnValueOnce(claudeOpts.promise);
       renderComposer({ initial: { agent: "claude-code" }, sessions: [] });
       await act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
+        claudeOpts.resolve({
+          available: false,
+          reason: "unverified-installation",
+          workspaces: [],
+        });
+        await claudeOpts.promise;
       });
       expect(screen.queryByRole("button", { name: "Sign in · Claude Code" })).toBeNull();
 
       // Reachable Antigravity options login refusal offers Open Settings and hard-blocks while running.
       cleanup();
       agentAccount.mockClear();
+      statusDone.length = 0;
       launchDeferred = deferred<{ started: "terminal" }>();
-      doubles.client.managedOptions.mockResolvedValueOnce({
-        available: false,
-        reason: "antigravity-login-required",
-        workspaces: [],
-      });
+      const agyOpts1 = deferred<ManagedOptions>();
+      doubles.client.managedOptions.mockReturnValueOnce(agyOpts1.promise);
       const agyProps = renderComposer({ initial: { agent: "antigravity" }, sessions: [] });
-      const agySignIn = await screen.findByRole("button", { name: "Sign in · Antigravity" });
+      await act(async () => {
+        agyOpts1.resolve({
+          available: false,
+          reason: "antigravity-login-required",
+          workspaces: [],
+        });
+        await agyOpts1.promise;
+      });
+      await act(async () => {
+        await Promise.all(statusDone);
+      });
+      const agySignIn = screen.getByRole("button", { name: "Sign in · Antigravity" });
       expect(agySignIn).toBeEnabled();
       fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
       expect(agyProps.onOpenSettings).toHaveBeenCalledExactlyOnceWith("tools-accounts");
 
       cleanup();
       agentAccount.mockClear();
-      doubles.client.managedOptions.mockResolvedValueOnce({
-        available: false,
-        reason: "antigravity-login-required",
-        workspaces: [],
-      });
+      statusDone.length = 0;
+      const agyOpts2 = deferred<ManagedOptions>();
+      doubles.client.managedOptions.mockReturnValueOnce(agyOpts2.promise);
       renderComposer({
         initial: { agent: "antigravity" },
         sessions: [
@@ -1837,8 +1975,16 @@ describe("NewSessionComposer", () => {
           } as ConversationSessionSummary,
         ],
       });
+      await act(async () => {
+        agyOpts2.resolve({
+          available: false,
+          reason: "antigravity-login-required",
+          workspaces: [],
+        });
+        await agyOpts2.promise;
+      });
 
-      const blocked = await screen.findByRole("button", { name: "Sign in · Antigravity" });
+      const blocked = screen.getByRole("button", { name: "Sign in · Antigravity" });
       expect(blocked).toBeDisabled();
       expect(blocked).toHaveAttribute("data-account-guard", "running");
       expect(agentAccount).not.toHaveBeenCalled();

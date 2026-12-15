@@ -382,6 +382,11 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const accountLogin = useAgentAccountLogin({
     sessions: props.sessions,
     onLaunchRequested: session.refreshOptionsOnReturn,
+    onOutcome: (launchedAgent, outcome) => {
+      if (outcome.status === "failed" || outcome.status === "blocked-running") {
+        session.cancelLoginOptionsRefresh(launchedAgent);
+      }
+    },
   });
   const terminalDetail = session.failure?.detail?.replaceAll("_", "-");
   const creation = sessionCreationDescription(agent);

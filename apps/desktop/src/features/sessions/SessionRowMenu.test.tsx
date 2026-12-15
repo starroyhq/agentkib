@@ -3866,6 +3866,149 @@ describe("a session row's menu on the desktop", () => {
     }
   });
 
+  it("F6: preserves other valid candidate selections across foreground returns when sign-in is cancelled, fails to launch, or stays incomplete, and revokes tracking on launch failure", async () => {
+    const user = userEvent.setup();
+    const lead = { ...summary("claude-code"), id: "lead-f6", title: "Project Lead" };
+    const devinWorker = { ...summary("devin"), id: "w-devin-f6", title: "Devin Candidate" };
+    const codexWorker = { ...summary("codex"), id: "w-codex-f6", title: "Codex Candidate" };
+
+    const incompleteOptions = {
+      capable: true,
+      remaining: 4,
+      candidates: [
+        { sessionId: "w-devin-f6", reason: "devin-login-required" },
+        { sessionId: "w-codex-f6", reason: null },
+      ],
+    };
+
+    const runScenario = async (mode: "cancel" | "launch-fail" | "incomplete-login") => {
+      cleanup();
+      claudeRequest.mockReset();
+
+      const launchDeferred = deferred<{ started: "terminal" }>();
+      const statusDone: Promise<unknown>[] = [];
+      const agentAccount = vi.fn(({ action }: { agent: string; action: string }) => {
+        if (action === "status") {
+          const p = Promise.resolve({ state: "signed-out", loginAvailable: true });
+          statusDone.push(p);
+          return p;
+        }
+        return launchDeferred.promise;
+      });
+      vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
+
+      try {
+        const opt1 = deferred<unknown>();
+        const opt2 = deferred<unknown>();
+        const opt3 = deferred<unknown>();
+        claudeRequest
+          .mockReturnValueOnce(opt1.promise)
+          .mockReturnValueOnce(opt2.promise)
+          .mockReturnValueOnce(opt3.promise);
+
+        render(
+          <AppDialogProvider>
+            <SessionWorkerAssignmentDialog
+              session={lead}
+              sessions={[lead, devinWorker, codexWorker]}
+              onClose={() => {}}
+            />
+          </AppDialogProvider>,
+        );
+
+        await act(async () => {
+          opt1.resolve(incompleteOptions);
+          await opt1.promise;
+          await Promise.all(statusDone);
+        });
+
+        const dialog = screen.getByRole("dialog");
+        const devinSignIn = within(dialog).getByRole("button", { name: "Sign in · Devin" });
+        await user.click(devinSignIn);
+        const confirm = screen.getByRole("alertdialog");
+
+        if (mode === "cancel") {
+          await user.click(within(confirm).getByRole("button", { name: "Cancel" }));
+        } else {
+          await user.click(
+            within(confirm).getByRole("button", { name: "Open terminal to sign in" }),
+          );
+          await act(async () => {
+            if (mode === "launch-fail") {
+              launchDeferred.reject(new Error("spawn failed"));
+              await launchDeferred.promise.catch(() => undefined);
+            } else {
+              launchDeferred.resolve({ started: "terminal" });
+              await launchDeferred.promise;
+            }
+          });
+        }
+
+        // Manually select the eligible Codex candidate.
+        const codexBtn = within(dialog).getByRole("button", { name: "Codex Candidate" });
+        await user.click(codexBtn);
+        expect(codexBtn).toHaveAttribute("aria-pressed", "true");
+        expect(within(dialog).getByRole("button", { name: "Assign" })).toBeEnabled();
+
+        let nowMs = 10_000;
+        const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+        try {
+          // 1st foreground return (10s later)
+          nowMs += 10_000;
+          await act(async () => {
+            window.dispatchEvent(new Event("focus"));
+            if (mode === "incomplete-login") {
+              opt2.resolve(incompleteOptions);
+              await opt2.promise;
+            } else {
+              await Promise.resolve();
+            }
+          });
+          expect(within(dialog).getByRole("button", { name: "Codex Candidate" })).toHaveAttribute(
+            "aria-pressed",
+            "true",
+          );
+          expect(within(dialog).getByRole("button", { name: "Assign" })).toBeEnabled();
+
+          // 2nd foreground return (another 10s later)
+          nowMs += 10_000;
+          await act(async () => {
+            window.dispatchEvent(new Event("focus"));
+            if (mode === "incomplete-login") {
+              opt3.resolve(incompleteOptions);
+              await opt3.promise;
+            } else {
+              await Promise.resolve();
+            }
+          });
+          expect(within(dialog).getByRole("button", { name: "Codex Candidate" })).toHaveAttribute(
+            "aria-pressed",
+            "true",
+          );
+          expect(within(dialog).getByRole("button", { name: "Assign" })).toBeEnabled();
+          expect(claudeRequest).not.toHaveBeenCalledWith(
+            expect.objectContaining({ operation: "lead-assign-workers" }),
+          );
+
+          if (mode === "incomplete-login") {
+            expect(claudeRequest).toHaveBeenCalledTimes(3);
+          } else {
+            // Cancel and launch-fail must NOT leave stale foreground re-reads behind.
+            expect(claudeRequest).toHaveBeenCalledTimes(1);
+          }
+        } finally {
+          nowSpy.mockRestore();
+        }
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    };
+
+    await runScenario("cancel");
+    await runScenario("launch-fail");
+    await runScenario("incomplete-login");
+  });
+
   it.each(["codex", "deepseek-harness", "claude-code"] as const)(
     "omits the pin item on a paired host %s sidebar row without pinningAvailable",
     (agent) => {

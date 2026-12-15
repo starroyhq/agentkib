@@ -38,7 +38,7 @@ import {
 import type { useDesktopNewSessionAccess } from "./desktop-new-session-access";
 import type { SupportedLocale } from "@/core/types";
 import { sessionReason } from "../conversation/session-copy";
-import { loginRefusalAgent } from "@/features/settings/agent-account-login-reasons";
+import { isPendingLoginReturnReason } from "@/features/settings/agent-account-login-reasons";
 import { managedErrorCopy } from "@agentkib/session-ui";
 
 export const newSessionOptionsKey = (agent: ManagedAgent, workspaceId?: string) =>
@@ -134,21 +134,36 @@ export function useNewSession({
   });
 
   // Track the original target even if the user changes workspace or Agent while external sign-in
-  // is open, and keep rechecking across premature foreground returns until options recover or no
-  // longer report a login refusal. Never resubmit a create.
+  // is open, and keep rechecking across premature foreground returns (including temporary
+  // `session-open-elsewhere` while a host-exclusive login terminal is still open) until options
+  // recover or report a non-login refusal. Never resubmit a create.
   const loginTargets = useRef(new Map<string, { queryKey: QueryKey; agent: ManagedAgent }>());
   const currentOptionsKeyId = JSON.stringify(optionsKey);
   function refreshOptionsOnReturn() {
     loginTargets.current.set(currentOptionsKeyId, { queryKey: optionsKey, agent });
   }
+  function cancelLoginOptionsRefresh(targetAgent?: ManagedAgent) {
+    if (!targetAgent) {
+      loginTargets.current.delete(currentOptionsKeyId);
+      return;
+    }
+    for (const [key, entry] of loginTargets.current) {
+      if (entry.agent === targetAgent) {
+        loginTargets.current.delete(key);
+      }
+    }
+  }
   useEffect(() => {
-    if (!options.data) return;
+    if (options.status !== "success" || !options.data) return;
     const entry = loginTargets.current.get(currentOptionsKeyId);
     if (!entry) return;
-    if (options.data.available === true || !loginRefusalAgent(entry.agent, options.data.reason)) {
+    if (
+      options.data.available === true ||
+      !isPendingLoginReturnReason(entry.agent, options.data.reason)
+    ) {
       loginTargets.current.delete(currentOptionsKeyId);
     }
-  }, [currentOptionsKeyId, options.data, options.dataUpdatedAt]);
+  }, [currentOptionsKeyId, options.data, options.dataUpdatedAt, options.status]);
   useEffect(() => {
     const targets = loginTargets.current;
     const stop = subscribeSessionForegroundRefresh(() => {
@@ -158,7 +173,7 @@ export function useNewSession({
           const data = state?.data;
           if (
             state?.status === "success" &&
-            (data?.available === true || !loginRefusalAgent(entry.agent, data?.reason))
+            (data?.available === true || !isPendingLoginReturnReason(entry.agent, data?.reason))
           ) {
             targets.delete(key);
           }
@@ -390,6 +405,7 @@ export function useNewSession({
       controls && access.device?.accessMode === "full" && access.device.advancedControl === true,
     options,
     refreshOptionsOnReturn,
+    cancelLoginOptionsRefresh,
     optionsData: controls && !providerDisabled ? options.data : undefined,
     optionsAccessDenied: options.data?.accessDenied === true,
     optionsLoading: access === undefined || (canReadOptions && options.isPending),

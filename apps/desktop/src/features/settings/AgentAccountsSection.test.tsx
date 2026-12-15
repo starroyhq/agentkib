@@ -21,6 +21,7 @@ import {
   type AgentAccountStatusSnapshot,
 } from "./agent-account-query";
 import { AgentAccountsSection } from "./AgentAccountsSection";
+import { InlineAccountLoginButton, useAgentAccountLogin } from "./useAgentAccountLogin";
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }));
 const foregroundListeners = vi.hoisted(() => new Set<() => void>());
@@ -486,5 +487,185 @@ describe("AgentAccountsSection", () => {
     await user.click(within(dialog).getByRole("button", { name: "Open terminal to sign in" }));
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(agentAccount).not.toHaveBeenCalledWith({ agent: "codex", action: "login" });
+  });
+
+  it("F5: invalidates stale login availability when status recheck rejects (manual refresh, open confirm dialog, post-login return) and recovers on next success", async () => {
+    const user = userEvent.setup();
+    const statuses = defaultStatuses();
+    const { agentAccount, drain } = setupDesktopMock(statuses);
+    const { client } = renderSection();
+    await act(drain);
+
+    const codexRow = document.querySelector('[data-agent-account-row="codex"]') as HTMLElement;
+    const codexButton = within(codexRow).getByRole("button", { name: "Sign in · Codex" });
+    expect(within(codexRow).getByText("Not signed in")).toBeVisible();
+    expect(codexButton).toBeEnabled();
+
+    // 1) Manual refresh rejects Codex status -> must NOT keep showing Signed out or allow login.
+    const statusErrors: Partial<Record<LocalAgentAccountProvider, Error>> = {
+      codex: new Error("account_unavailable"),
+    };
+    const trackedCalls = new Set<Promise<unknown>>();
+    const track = <T,>(p: Promise<T>): Promise<T> => {
+      trackedCalls.add(p);
+      void p.then(
+        () => trackedCalls.delete(p),
+        () => trackedCalls.delete(p),
+      );
+      return p;
+    };
+    const drainCustom = async () => {
+      for (let pass = 0; pass < 8; pass += 1) {
+        if (trackedCalls.size > 0) await Promise.allSettled([...trackedCalls]);
+        await Promise.resolve();
+        if (trackedCalls.size === 0) break;
+      }
+    };
+    agentAccount.mockImplementation((request: LocalAgentAccountRequest) => {
+      if (request.action === "login") {
+        return track(Promise.resolve({ started: AGENT_ACCOUNT_PROFILES[request.agent].launcher }));
+      }
+      const err = statusErrors[request.agent];
+      return track(err ? Promise.reject(err) : Promise.resolve(statuses[request.agent]));
+    });
+
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
+    await act(drainCustom);
+    expect(within(codexRow).getByText("Status unconfirmed")).toBeVisible();
+    expect(within(codexRow).queryByText("Not signed in")).toBeNull();
+    expect(codexButton).toBeDisabled();
+    expect(codexButton).toHaveAccessibleDescription(
+      "Sign-in is currently unavailable. Refresh to try again",
+    );
+    expect(agentAccount).not.toHaveBeenCalledWith({ agent: "codex", action: "login" });
+
+    // 2) Next refresh recovers Codex -> Signed out + button enabled again.
+    delete statusErrors.codex;
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
+    await act(drainCustom);
+    expect(within(codexRow).getByText("Not signed in")).toBeVisible();
+    expect(codexButton).toBeEnabled();
+
+    // 3) Confirm dialog is already open when a status recheck fails -> confirming MUST NOT launch!
+    await user.click(codexButton);
+    const openDialog = screen.getByRole("alertdialog");
+    statusErrors.codex = new Error("account_unavailable");
+    await act(async () => {
+      await client.refetchQueries({ queryKey: agentAccountKeys.provider("codex"), exact: true });
+      await drainCustom();
+    });
+    await user.click(within(openDialog).getByRole("button", { name: "Open terminal to sign in" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(agentAccount).not.toHaveBeenCalledWith({ agent: "codex", action: "login" });
+    expect(within(codexRow).getByText("Status unconfirmed")).toBeVisible();
+    expect(codexButton).toBeDisabled();
+
+    // 4) Recover, launch login once, return to foreground where recheck fails -> cannot launch a 2nd time until recovery!
+    delete statusErrors.codex;
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
+    await act(drainCustom);
+    expect(codexButton).toBeEnabled();
+
+    await user.click(codexButton);
+    await user.click(
+      within(screen.getByRole("alertdialog")).getByRole("button", {
+        name: "Open terminal to sign in",
+      }),
+    );
+    await act(drainCustom);
+    expect(agentAccount.mock.calls.filter(([req]) => req.action === "login")).toHaveLength(1);
+
+    statusErrors.codex = new Error("account_unavailable");
+    await act(async () => {
+      for (const listener of foregroundListeners) listener();
+      await drainCustom();
+    });
+    expect(within(codexRow).getByText("Status unconfirmed")).toBeVisible();
+    expect(codexButton).toBeDisabled();
+
+    // Recovery refresh shows Signed in and re-enables the button.
+    delete statusErrors.codex;
+    statuses.codex = { state: "signed-in", loginAvailable: true };
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
+    await act(drainCustom);
+    expect(within(codexRow).getByText("Signed in")).toBeVisible();
+    expect(codexButton).toBeEnabled();
+  });
+
+  it("F5 + coalescing: disables inline login button when status recheck rejects and coalesces multiple same-provider inline buttons on a single foreground return", async () => {
+    const statuses = defaultStatuses();
+    let devinError: Error | undefined;
+    let devinStatusCalls = 0;
+    const tracked = new Set<Promise<unknown>>();
+    const track = <T,>(p: Promise<T>): Promise<T> => {
+      tracked.add(p);
+      void p.then(
+        () => tracked.delete(p),
+        () => tracked.delete(p),
+      );
+      return p;
+    };
+    const drainLocal = async () => {
+      for (let pass = 0; pass < 8; pass += 1) {
+        if (tracked.size > 0) await Promise.allSettled([...tracked]);
+        await Promise.resolve();
+        if (tracked.size === 0) break;
+      }
+    };
+    const agentAccount = vi.fn((request: LocalAgentAccountRequest) => {
+      if (request.action === "status") {
+        devinStatusCalls += 1;
+        return track(
+          devinError ? Promise.reject(devinError) : Promise.resolve(statuses[request.agent]),
+        );
+      }
+      return track(Promise.resolve({ started: "terminal" as const }));
+    });
+    vi.stubGlobal("agentkibDesktop", { home: { agentAccount } });
+
+    function MultipleInlineButtons() {
+      const login = useAgentAccountLogin({ sessions: [] });
+      return (
+        <div>
+          <InlineAccountLoginButton agent="devin" login={login} />
+          <InlineAccountLoginButton agent="devin" login={login} />
+          <InlineAccountLoginButton agent="devin" login={login} />
+          <InlineAccountLoginButton agent="devin" login={login} />
+          {login.dialog}
+        </div>
+      );
+    }
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MultipleInlineButtons />
+      </QueryClientProvider>,
+    );
+    await act(drainLocal);
+
+    const buttons = screen.getAllByRole("button", { name: "Sign in · Devin" });
+    expect(buttons).toHaveLength(4);
+    for (const btn of buttons) expect(btn).toBeEnabled();
+    expect(devinStatusCalls).toBe(1);
+
+    // Single foreground return across 4 mounted same-provider buttons must coalesce to 1 status call,
+    // and when that recheck rejects, all 4 inline buttons must disable immediately.
+    devinError = new Error("account_unavailable");
+    await act(async () => {
+      for (const listener of foregroundListeners) listener();
+      await drainLocal();
+    });
+    expect(devinStatusCalls).toBe(2);
+    for (const btn of buttons) expect(btn).toBeDisabled();
+
+    // Subsequent foreground recovery re-enables all 4 inline buttons with 1 coalesced status call.
+    devinError = undefined;
+    await act(async () => {
+      for (const listener of foregroundListeners) listener();
+      await drainLocal();
+    });
+    expect(devinStatusCalls).toBe(3);
+    for (const btn of buttons) expect(btn).toBeEnabled();
   });
 });

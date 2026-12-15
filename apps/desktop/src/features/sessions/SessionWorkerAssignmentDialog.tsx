@@ -37,7 +37,11 @@ import { desktopApi } from "@/core/desktop";
 import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
-import { loginRefusalAgent } from "@/features/settings/agent-account-login-reasons";
+import {
+  isAgentAccountProvider,
+  isPendingLoginReturnReason,
+  loginRefusalAgent,
+} from "@/features/settings/agent-account-login-reasons";
 import {
   InlineAccountLoginButton,
   useAgentAccountLogin,
@@ -262,10 +266,12 @@ function WorkerAssignmentDialog({
     };
   }, [revokeTrustAuthorization]);
   const pendingLoginTargetsRef = useRef(
-    new Map<LocalAgentAccountProvider, { launchedAtResponseId: number }>(),
+    new Map<LocalAgentAccountProvider, { attemptId: number; launchedAtResponseId: number }>(),
   );
+  const nextLoginAttemptIdRef = useRef(0);
   const [trackedLogin, setTrackedLogin] = useState<{
     agent: LocalAgentAccountProvider;
+    attemptId: number;
     launchedAtResponseId: number;
   } | null>(null);
   const closeDialog = () => {
@@ -496,9 +502,11 @@ function WorkerAssignmentDialog({
     return () => clearTimeout(retry);
   }, [busy, previous, readFailed]);
 
-  function reload() {
+  function reload(options?: { preserveSelection?: boolean }) {
     retries.current = 0;
-    setSelected([]);
+    if (!options?.preserveSelection) {
+      setSelected([]);
+    }
     setRevision((version) => version + 1);
   }
 
@@ -580,16 +588,34 @@ function WorkerAssignmentDialog({
   useLayoutEffect(() => {
     currentResponseIdRef.current = currentResponse?.id ?? 0;
   }, [currentResponse?.id]);
-  const trackLoginTarget = (agent: LocalAgentAccountProvider) => {
+  const trackLoginTarget = (agent: LocalAgentAccountProvider, preserveAttempt = false) => {
+    const existing = pendingLoginTargetsRef.current.get(agent);
+    const attemptId =
+      preserveAttempt && existing ? existing.attemptId : ++nextLoginAttemptIdRef.current;
     const launchedAtResponseId = currentResponseIdRef.current;
-    pendingLoginTargetsRef.current.set(agent, { launchedAtResponseId });
-    setTrackedLogin({ agent, launchedAtResponseId });
+    pendingLoginTargetsRef.current.set(agent, { attemptId, launchedAtResponseId });
+    setTrackedLogin({ agent, attemptId, launchedAtResponseId });
   };
   const accountLogin = useAgentAccountLogin({
     sessions,
-    onLaunchRequested: trackLoginTarget,
+    onLaunchRequested: (agent) => {
+      trackLoginTarget(agent, false);
+    },
     onLaunched: (agent) => {
-      trackLoginTarget(agent);
+      trackLoginTarget(agent, true);
+    },
+    onOutcome: (agent, outcome) => {
+      if (outcome.status === "failed" || outcome.status === "blocked-running") {
+        const current = pendingLoginTargetsRef.current.get(agent);
+        pendingLoginTargetsRef.current.delete(agent);
+        if (current) {
+          setTrackedLogin((tracked) =>
+            tracked && tracked.agent === agent && tracked.attemptId === current.attemptId
+              ? null
+              : tracked,
+          );
+        }
+      }
     },
   });
 
@@ -597,7 +623,7 @@ function WorkerAssignmentDialog({
     const targets = pendingLoginTargetsRef.current;
     const stop = subscribeSessionForegroundRefresh(() => {
       if (targets.size === 0 || busyRef.current) return;
-      reload();
+      reload({ preserveSelection: true });
     });
     return () => {
       stop();
@@ -982,12 +1008,28 @@ function WorkerAssignmentDialog({
     ? loginRefusalAgent(session.agent, leadBlockingReason)
     : undefined;
   const unresolvedLoginAgents = new Set<LocalAgentAccountProvider>();
+  if (
+    isAgentAccountProvider(session.agent) &&
+    isPendingLoginReturnReason(session.agent, leadBlockingReason)
+  ) {
+    unresolvedLoginAgents.add(session.agent);
+  }
   const leadLoginAgent = loginRefusalAgent(session.agent, leadBlockingReason);
   if (leadLoginAgent) unresolvedLoginAgents.add(leadLoginAgent);
   for (const { row, candidate } of displayedCandidates) {
     if (candidate?.assigned) continue;
-    const candidateAgent = loginRefusalAgent(row.agent, candidateReasonOf(candidate));
+    const reason = candidateReasonOf(candidate);
+    if (isAgentAccountProvider(row.agent) && isPendingLoginReturnReason(row.agent, reason)) {
+      unresolvedLoginAgents.add(row.agent);
+    }
+    const candidateAgent = loginRefusalAgent(row.agent, reason);
     if (candidateAgent) unresolvedLoginAgents.add(candidateAgent);
+  }
+  if (
+    isAgentAccountProvider(session.agent) &&
+    isPendingLoginReturnReason(session.agent, readFailure?.code)
+  ) {
+    unresolvedLoginAgents.add(session.agent);
   }
   const readLoginAgent = loginRefusalAgent(session.agent, readFailure?.code);
   if (readLoginAgent) unresolvedLoginAgents.add(readLoginAgent);
@@ -1082,7 +1124,7 @@ function WorkerAssignmentDialog({
                 loginReason: readFailure?.code,
                 loginAgentHint: session.agent,
               }) ?? (
-                <Button variant="outline" size="sm" onClick={reload}>
+                <Button variant="outline" size="sm" onClick={() => reload()}>
                   {management.retry}
                 </Button>
               )}

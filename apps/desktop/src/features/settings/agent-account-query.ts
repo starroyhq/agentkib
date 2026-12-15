@@ -153,16 +153,20 @@ export function resolveAccountActionState({
   runningCount,
   status,
   loading,
+  failed = false,
 }: {
   disabledByPolicy: boolean;
   runningCount: number;
   status?: AgentAccountStatusSnapshot;
   loading: boolean;
+  failed?: boolean;
 }): AccountActionState {
   if (disabledByPolicy) return { kind: "disabled-policy" };
   if (runningCount > 0) {
     return { kind: "blocked-running", reason: "running-turn", count: runningCount };
   }
+  // Never authorize sign-in from stale cached data after the latest status read failed.
+  if (failed) return { kind: "unavailable" };
   if (status?.blocking) {
     return {
       kind: "blocked-running",
@@ -179,6 +183,45 @@ export function resolveAccountActionState({
   if (loading && !status) return { kind: "loading" };
   if (!status?.loginAvailable) return { kind: "unavailable" };
   return { kind: "ready" };
+}
+
+/**
+ * Reads the authoritative query state for a provider, ignoring historical `data`
+ * whenever the latest check settled in `error` status.
+ */
+export function readCachedAccountQuery(
+  queryClient: QueryClient,
+  agent: LocalAgentAccountProvider,
+): { status?: AgentAccountStatusSnapshot; failed: boolean } {
+  const state = queryClient.getQueryState<AgentAccountStatusSnapshot>(
+    agentAccountKeys.provider(agent),
+  );
+  const failed = state?.status === "error";
+  return {
+    status: failed ? undefined : state?.data,
+    failed,
+  };
+}
+
+interface ProviderRefreshCoordinator {
+  inFlight: Map<LocalAgentAccountProvider, Promise<unknown>>;
+  queuedFollowUp: Set<LocalAgentAccountProvider>;
+  startedThisTick: Set<LocalAgentAccountProvider>;
+}
+
+const refreshCoordinators = new WeakMap<QueryClient, ProviderRefreshCoordinator>();
+
+function coordinatorFor(queryClient: QueryClient): ProviderRefreshCoordinator {
+  let coordinator = refreshCoordinators.get(queryClient);
+  if (!coordinator) {
+    coordinator = {
+      inFlight: new Map(),
+      queuedFollowUp: new Set(),
+      startedThisTick: new Set(),
+    };
+    refreshCoordinators.set(queryClient, coordinator);
+  }
+  return coordinator;
 }
 
 /** Workbench candidates and list filters must not restrict a machine-wide login check. */
@@ -243,52 +286,62 @@ export function useAgentAccountStatuses({
   }, [providers, queries]);
 
   const mountedRef = useRef(true);
-  const inFlightRef = useRef(new Map<LocalAgentAccountProvider, Promise<unknown>>());
-  const queuedFollowUpRef = useRef(new Set<LocalAgentAccountProvider>());
 
   useEffect(() => {
     mountedRef.current = true;
-    const queued = queuedFollowUpRef.current;
     return () => {
       mountedRef.current = false;
-      queued.clear();
     };
   }, []);
 
   const refreshProvider = useCallback(
     async (agent: LocalAgentAccountProvider) => {
       if (!available || !mountedRef.current) return;
-      const existing = inFlightRef.current.get(agent);
+      const coordinator = coordinatorFor(queryClient);
+      const existing = coordinator.inFlight.get(agent);
       if (existing) {
-        // Queue one follow-up read whose start is strictly after this trigger once the in-flight read settles.
-        queuedFollowUpRef.current.add(agent);
+        // Coalesce multiple listeners firing in the same foreground event tick into one read;
+        // a later trigger while a slow read is still in flight queues one post-trigger follow-up.
+        if (!coordinator.startedThisTick.has(agent)) {
+          coordinator.queuedFollowUp.add(agent);
+        }
         await existing;
         return;
       }
 
+      coordinator.startedThisTick.add(agent);
+      queueMicrotask(() => {
+        coordinator.startedThisTick.delete(agent);
+      });
+
       const loop = (async () => {
         const key = agentAccountKeys.provider(agent);
-        while (available && mountedRef.current) {
+        while (available) {
           const alreadyFetching = queryClient.getQueryState(key)?.fetchStatus === "fetching";
           await queryClient.refetchQueries(
             { queryKey: key, exact: true },
             { cancelRefetch: false },
           );
-          if (!mountedRef.current) break;
-          // If refetch joined an earlier in-flight read, run one fresh read now.
+          // If refetch joined an earlier in-flight read, run one fresh read now while active.
+          if (
+            !queryClient.getQueryCache().find({ queryKey: key, exact: true })?.getObserversCount()
+          ) {
+            coordinator.queuedFollowUp.delete(agent);
+            break;
+          }
           if (alreadyFetching) {
-            queuedFollowUpRef.current.delete(agent);
+            coordinator.queuedFollowUp.delete(agent);
             continue;
           }
-          if (!queuedFollowUpRef.current.delete(agent)) break;
+          if (!coordinator.queuedFollowUp.delete(agent)) break;
         }
       })();
-      inFlightRef.current.set(agent, loop);
+      coordinator.inFlight.set(agent, loop);
       try {
         await loop;
       } finally {
-        if (inFlightRef.current.get(agent) === loop) {
-          inFlightRef.current.delete(agent);
+        if (coordinator.inFlight.get(agent) === loop) {
+          coordinator.inFlight.delete(agent);
         }
       }
     },

@@ -1,6 +1,7 @@
 import {
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
+  SESSION_SEND_SCOPE_CAPABILITY,
   type QuitWorkDecision,
 } from "@agentkib/runtime-protocol";
 import { EventEmitter } from "node:events";
@@ -96,6 +97,42 @@ export class RuntimeRequestError extends Error {
   }
 }
 
+export function hasPinnedRuntimeRequest(method: string, params: unknown): boolean {
+  if (!params || typeof params !== "object") return false;
+  if (
+    method !== RUNTIME_METHODS.sessionRequest &&
+    method !== RUNTIME_METHODS.webRequest &&
+    method !== RUNTIME_METHODS.codexManaged &&
+    method !== RUNTIME_METHODS.claudeManaged
+  )
+    return false;
+  if (Object.hasOwn(params, "expectedSendScope")) return true;
+  if (method !== RUNTIME_METHODS.sessionRequest || !("host" in params)) return false;
+  const { host } = params;
+  const request = host && typeof host === "object" && "request" in host ? host.request : undefined;
+  return !!request && typeof request === "object" && Object.hasOwn(request, "expectedSendScope");
+}
+
+export function requirePinnedRuntime(
+  handshake: RuntimeHandshakeResult | undefined,
+  expectedBoot?: string,
+): string {
+  const boot = handshake?.boot;
+  const detail =
+    expectedBoot && boot !== expectedBoot
+      ? REMOTE_ERROR_CODES.runtimeRestarted
+      : !boot || !handshake?.capabilities?.includes(SESSION_SEND_SCOPE_CAPABILITY)
+        ? REMOTE_ERROR_CODES.runtimeUnavailable
+        : undefined;
+  if (detail || !boot)
+    throw new RuntimeRequestError({
+      code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+      message: "AgentKib command failed",
+      data: { detail, stage: "not-dispatched" },
+    });
+  return boot;
+}
+
 export function isRuntimeQueueFull(error: unknown): boolean {
   return (
     error instanceof RuntimeRequestError &&
@@ -184,7 +221,16 @@ export class DesktopRuntimeHost extends EventEmitter {
     return this.#readiness.promise;
   }
 
-  async request<TResult>(method: string, params: unknown): Promise<TResult> {
+  async request<TResult>(
+    method: string,
+    params: unknown,
+    expectedSendBoot?: string,
+  ): Promise<TResult> {
+    if (hasPinnedRuntimeRequest(method, params))
+      requirePinnedRuntime(
+        expectedSendBoot && this.#state === "ready" ? this.#handshake : undefined,
+        expectedSendBoot,
+      );
     while (this.#state === "starting" || this.#state === "restarting") {
       await this.#readiness.promise;
     }
@@ -542,6 +588,6 @@ export interface RuntimeHost extends EventEmitter {
   readonly status: RuntimeHostStatus;
   start(): Promise<RuntimeHandshakeResult>;
   retry(): Promise<RuntimeHandshakeResult>;
-  request<TResult>(method: string, params: unknown): Promise<TResult>;
+  request<TResult>(method: string, params: unknown, expectedSendBoot?: string): Promise<TResult>;
   stop(disposition?: RuntimeStop): Promise<void>;
 }

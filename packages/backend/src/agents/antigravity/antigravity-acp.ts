@@ -22,6 +22,9 @@ import {
   AcpSharedSessions,
 } from "./acp-shared-sessions";
 
+import { bindAcpPermission, type AcpPermission } from "../acp/permission-request";
+export type { AcpPermission } from "../acp/permission-request";
+
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
 export const MAX_ACP_PROMPT_BYTES = 64 * 1024;
 const SHARED_PROMPT_TIMEOUT_MS = 5 * 60_000;
@@ -45,11 +48,6 @@ export interface AcpCompatibility {
   closeSession: boolean;
   resumeSession: boolean;
   promptAttachments: AcpPromptAttachmentSupport | undefined;
-}
-export interface AcpPermission {
-  sessionId: string;
-  toolCall: Record<string, unknown>;
-  options: { optionId: string; name: string; kind: string }[];
 }
 export type AcpEvent =
   | {
@@ -716,7 +714,7 @@ export class AntigravityAcp {
     return this.#serialize(() => {
       if (
         (session !== undefined && permission?.sessionId !== session) ||
-        (this.#shared && this.#permissions.get(value) !== permission)
+        this.#permissions.get(value) !== permission
       )
         throw new AcpUndispatchedError("approval-not-waiting");
       return this.#respondPermission(value, option, beforeDispatch);
@@ -1024,22 +1022,25 @@ export class AntigravityAcp {
     )
       throw new Error("ACP protocol error: invalid permission request");
     const seen = new Set<string>();
-    const options = fields.options.map((value) => {
-      const fields = acpObject(value);
+    let duplicate = false;
+    const rawOptions = fields.options.map(acpObject);
+    const options = rawOptions.flatMap((fields) => {
       if (
         typeof fields.optionId !== "string" ||
         !fields.optionId ||
         typeof fields.name !== "string" ||
-        typeof fields.kind !== "string" ||
-        seen.has(fields.optionId)
+        typeof fields.kind !== "string"
       )
         throw new Error("ACP protocol error: invalid permission options");
+      duplicate ||= seen.has(fields.optionId);
       seen.add(fields.optionId);
-      return { optionId: fields.optionId, name: fields.name, kind: fields.kind };
+      if (Object.keys(fields).some((key) => !["optionId", "name", "kind"].includes(key))) return [];
+      return [{ optionId: fields.optionId, name: fields.name, kind: fields.kind }];
     });
     if (this.#permissions.has(requestId) || this.#permissions.size >= 128)
       throw new Error("ACP protocol error: duplicate or too many permission requests");
     if (
+      duplicate ||
       !this.#active.has(fields.sessionId) ||
       this.#cancelled.has(fields.sessionId) ||
       (this.#shared && !this.#shared.isCurrentTool(fields.sessionId, toolCall.toolCallId))
@@ -1052,7 +1053,11 @@ export class AntigravityAcp {
       if (this.#shared) return;
       return { type: "permission-cancelled", id: requestId, sessionId: fields.sessionId };
     }
-    const request = { sessionId: fields.sessionId, toolCall, options };
+    const paramsKnown = Object.keys(fields).every((key) =>
+      ["sessionId", "toolCall", "options"].includes(key),
+    );
+    const request = { sessionId: fields.sessionId, toolCall, options: paramsKnown ? options : [] };
+    bindAcpPermission(request, { params: fields, options: rawOptions });
     this.#permissions.set(requestId, request);
     // A pending permission holds the native slot while a person decides.
     // Cancellation, transport failure and session close remain independent.

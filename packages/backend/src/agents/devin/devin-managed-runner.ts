@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
-import { acpObject } from "../../acp-json";
+import { acpObject, stringifyAcpJson } from "../../acp-json";
 import { acpPlanUpdate } from "../../acp-plan-progress";
 import {
   observeAcpWorkerTaskStart,
@@ -20,6 +20,7 @@ import {
   type AcpMcpServer,
   type AcpPermission,
 } from "../antigravity/antigravity-acp";
+import { unambiguousAcpPermissionOption } from "../acp/permission-request";
 import { devinUsageLimitHit, type UsageLimitHit, type UsageLimitView } from "../../usage-limit";
 import { anchorWorkerReportMessage } from "../../worker-report-ledger";
 import { selectWorkerTurnReply } from "../../worker-turn-reply";
@@ -1155,8 +1156,20 @@ export class DevinManagedRunner {
       typeof meta["cognition.ai/permissionRule"] === "string"
         ? meta["cognition.ai/permissionRule"]
         : "";
-    const once = request.options.find((option) => option.kind === "allow_once");
-    const reject = request.options.find((option) => option.kind === "reject_once");
+    const presented = devinToolCall(toolCall, rule);
+    const knownToolShape =
+      Object.keys(toolCall).every((key) =>
+        ["toolCallId", "title", "kind", "rawInput", "content", "locations", "_meta"].includes(key),
+      ) &&
+      Object.keys(meta).every((key) => key === "cognition.ai/permissionRule") &&
+      (toolCall._meta === undefined || typeof meta["cognition.ai/permissionRule"] === "string") &&
+      ["toolCallId", "kind", "rawInput", "content", "locations"].every(
+        (key) =>
+          toolCall[key] === undefined ||
+          stringifyAcpJson(toolCall[key]) === stringifyAcpJson(presented[key] ?? null),
+      );
+    const once = knownToolShape ? unambiguousAcpPermissionOption(request, "allow_once") : undefined;
+    const reject = unambiguousAcpPermissionOption(request, "reject_once");
     // Designating the session a Project Agent grants the worker tools registered for this turn.
     if (once && leadToolRules.has(rule)) {
       await acp.respondPermission(id, once.optionId);
@@ -1170,7 +1183,6 @@ export class DevinManagedRunner {
       return;
     }
     const requestId = typeof id === "bigint" ? id.toString() : id;
-    const presented = devinToolCall(toolCall, rule);
     this.#approvals.set(requestId, {
       id,
       requestId,

@@ -67,10 +67,40 @@ export function normalizeCliToolCall(source: JsonRecord): JsonRecord {
     return { ...call, rawInput: matching ? input : undefined };
   }
   if (source.kind === "execute" && input && typeof input.CommandLine === "string") {
+    const checks: Record<string, (value: unknown) => boolean> = {
+      CommandLine: (value) => typeof value === "string",
+      Cwd: (value) => typeof value === "string",
+      WaitMsBeforeAsync: (value) => value === 0n || value === 0,
+      BypassSandbox: (value) => value === false,
+      toolSummary: (value) => typeof value === "string",
+    };
+    if (
+      (source.rawInput !== undefined &&
+        source.args !== undefined &&
+        stringifyAcpJson(source.rawInput) !== stringifyAcpJson(source.args)) ||
+      !Object.entries(input).every(
+        ([key, value]) => Object.hasOwn(checks, key) && checks[key]!(value),
+      )
+    )
+      return { ...call, rawInput: undefined };
     const cwd = typeof input.Cwd === "string" ? input.Cwd : undefined;
     return { ...call, rawInput: { command: input.CommandLine, ...(cwd ? { cwd } : {}) } };
   }
   if (source.kind === "edit" && Array.isArray(source.content) && source.content.length) {
+    if (
+      (source.rawInput !== undefined && !isRecord(source.rawInput)) ||
+      (source.args !== undefined && !isRecord(source.args)) ||
+      (source.rawInput !== undefined &&
+        source.args !== undefined &&
+        stringifyAcpJson(source.rawInput) !== stringifyAcpJson(source.args)) ||
+      (input &&
+        !Object.entries(input).every(
+          ([key, value]) =>
+            ["Path", "Target", "Replacement", "toolSummary"].includes(key) &&
+            typeof value === "string",
+        ))
+    )
+      return { ...call, content: undefined, rawInput: undefined };
     const { rawInput: _input, locations: _locations, ...rest } = call;
     return {
       ...rest,

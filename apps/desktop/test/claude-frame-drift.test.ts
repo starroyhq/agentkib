@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { nativeClaudeApproval } from "../../../packages/backend/src/agents/claude/claude-managed-interactions";
 import { ClaudeProtocolError } from "../../../packages/backend/src/agents/claude/claude-frame-policy";
 import blockReplay from "../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
 
@@ -273,9 +274,30 @@ describe("P3: permission fields this version does not know", () => {
     expect(state.diagnostics.snapshot().unknownPermissionFields).toEqual({ mcp_server: 1 });
   });
 
-  it("answers a denial exactly as before", () => {
+  it("keeps denial when an unexplained execution input would be echoed by allow", () => {
+    const state = turn();
+    state.frame(
+      canUse("req-1", { input: { file_path: "a.txt", futureGrant: { scope: "future" } } }),
+    );
+    expect(state.approvals[0]).toMatchObject({ availableDecisions: ["deny"] });
+    expect(nativeClaudeApproval(state.approvals[0]!)).toMatchObject({
+      input: { file_path: "a.txt", futureGrant: { scope: "future" } },
+    });
+    const projected = structuredClone(state.approvals[0]!);
+    expect(nativeClaudeApproval(projected)).toBeUndefined();
+    expect(JSON.stringify(projected)).not.toContain("futureGrant");
+    expect(() => state.approve("req-1", state.turnId, "allow", state.revision)).toThrow(
+      "unsupported Claude approval decision",
+    );
+    expect(state.approve("req-1", state.turnId, "deny", state.revision).response).toMatchObject({
+      response: { behavior: "deny" },
+    });
+  });
+
+  it("offers only denial for an unclassified envelope field", () => {
     const state = turn();
     state.frame(canUse("req-1", { future_flag: true }));
+    expect(state.approvals[0]).toMatchObject({ availableDecisions: ["deny"] });
     expect(state.approve("req-1", state.turnId, "deny", state.revision)).toEqual({
       type: "control_response",
       response: {
@@ -320,7 +342,7 @@ describe("P3: permission fields this version does not know", () => {
     expect(state.diagnostics.snapshot()).toEqual({});
   });
 
-  it("keeps 32 unknown fields, drops the rest and illegal names, and leaves the prototype alone", () => {
+  it("keeps unknown envelope fields out of the snapshot and leaves the prototype alone", () => {
     const state = turn();
     const request: Record<string, unknown> = JSON.parse(
       '{"__proto__":{"polluted":true},"constructor":"x","bad-key":1,"blockedPath":"forged"}',
@@ -329,7 +351,8 @@ describe("P3: permission fields this version does not know", () => {
     state.frame(canUse("req-1", request));
     const context = state.approvals[0]!.context as Record<string, unknown>;
     const extras = Object.keys(context).filter((key) => key.startsWith("extra_"));
-    expect(extras).toHaveLength(32);
+    expect(extras).toEqual([]);
+    expect(nativeClaudeApproval(state.approvals[0]!)).toMatchObject({ extra_39: 39 });
     expect(context.blockedPath).toBeNull();
     expect(Object.hasOwn(context, "__proto__")).toBe(false);
     expect(Object.hasOwn(context, "constructor")).toBe(false);
@@ -341,12 +364,11 @@ describe("P3: permission fields this version does not know", () => {
     });
   });
 
-  it("clips a huge value and still honors the pending-interaction budget", () => {
+  it("keeps a large unknown value off the wire and preserves the original input budget", () => {
     const state = turn();
     state.frame(canUse("req-1", { note: "n".repeat(100_000) }));
-    const note = (state.approvals[0]!.context as Record<string, string>).note!;
-    expect(note.endsWith("[truncated]")).toBe(true);
-    expect(Buffer.byteLength(note)).toBeLessThanOrEqual(4096 + 11);
+    expect((state.approvals[0]!.context as Record<string, unknown>).note).toBeUndefined();
+    expect(nativeClaudeApproval(state.approvals[0]!)?.note).toHaveLength(100_000);
     // The input is not clipped, so the shared 1 MiB budget still ends an oversized request.
     const huge = canUse("req-2");
     huge.request.input = { x: "y".repeat(1024 * 1024) };

@@ -18,7 +18,11 @@ import { TurnSummaryProjection } from "../../session-turn-summary";
 import { rememberClaudeTaskTitle, trackedClaudeTask } from "./claude-activity-history";
 import { claudeCommandInvocation, claudeCommandOutput } from "./claude-command-records";
 import { claudeManagedQuestions, UnsupportedClaudeQuestionError } from "./claude-managed-questions";
-import { claudeApprovalResponse, claudeAnswerResponse } from "./claude-managed-interactions";
+import {
+  bindClaudeApproval,
+  claudeApprovalResponse,
+  claudeAnswerResponse,
+} from "./claude-managed-interactions";
 import {
   boundedUnknownFields,
   ClaudeProtocolDiagnostics,
@@ -1365,11 +1369,9 @@ export class ClaudeRunnerState {
     delete context.blocked_path;
     delete context.decision_reason;
     delete context.permission_suggestions;
-    // Fields a newer CLI adds (for example which MCP server asked) are shown, bounded, so the user
-    // decides with what the CLI sent. They are display only: the answer is the decision plus the
-    // original input.
     const unknown = boundedUnknownFields(request, PERMISSION_KEYS, new Set(Object.keys(context)));
-    Object.assign(context, unknown.fields);
+    // Only the established MCP display annotation belongs in the existing projection.
+    if (Object.hasOwn(unknown.fields, "mcp_server")) context.mcp_server = unknown.fields.mcp_server;
     for (const field of [...unknown.accepted, ...unknown.dropped])
       this.diagnostics.record("unknownPermissionFields", field);
     const pending = {
@@ -1383,6 +1385,7 @@ export class ClaudeRunnerState {
       availableDecisions: ["allow", "deny"],
     };
     this.#interactionBudget(pending);
+    bindClaudeApproval(pending, request);
     this.approvals.push(pending);
     this.status = this.questions.length ? "waiting-input" : "waiting-approval";
     this.revision++;

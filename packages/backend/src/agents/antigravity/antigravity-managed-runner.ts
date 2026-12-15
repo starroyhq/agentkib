@@ -30,6 +30,7 @@ import {
   MAX_ACP_PROMPT_BYTES,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
+import { unambiguousAcpPermissionOption } from "../acp/permission-request";
 import { normalizeCliToolCall } from "./antigravity-cli-tool-call";
 import { acpPlanUpdate } from "../../acp-plan-progress";
 import {
@@ -1226,11 +1227,6 @@ export class AntigravityManagedRunner {
     this.#seenPermissions.add(key);
     // The tool name in ACP permission frames does not establish the originating MCP endpoint.
     if (
-      !request.options.length ||
-      new Set(request.options.map((option) => option.optionId)).size !== request.options.length
-    )
-      throw new Error("invalid Antigravity permission options");
-    if (
       request.options.some(
         (option) =>
           !option.name.trim() ||
@@ -1241,13 +1237,10 @@ export class AntigravityManagedRunner {
     )
       throw new Error("invalid Antigravity permission presentation");
     const offered = this.#cli
-      ? request.options.filter(({ kind }) => kind === "allow_once" || kind === "reject_once")
+      ? ["allow_once", "reject_once"].flatMap(
+          (kind) => unambiguousAcpPermissionOption(request, kind) ?? [],
+        )
       : request.options;
-    const options = offered.map(({ optionId, name, kind }) => ({
-      optionId,
-      name: sanitizeHandoffExport(name, "markdown").slice(0, 512),
-      kind: sanitizeHandoffExport(kind, "markdown").slice(0, 256),
-    }));
     const projected = projectPermissionToolCall(
       this.#cli ? normalizeCliToolCall(request.toolCall) : request.toolCall,
       this.#cli,
@@ -1257,9 +1250,18 @@ export class AntigravityManagedRunner {
       typeof id === "bigint"
         ? id >= -(1n << 53n) + 1n && id <= (1n << 53n) - 1n
         : safeWebField(key);
-    const optionsSupported =
-      offered.length > 0 && offered.every(({ optionId }) => safeWebField(optionId));
-    const supported = projected.supported && idSupported && optionsSupported;
+    const usable = idSupported
+      ? offered.filter(
+          ({ kind, optionId }) =>
+            safeWebField(optionId) && (projected.supported || kind === "reject_once"),
+        )
+      : [];
+    const supported = usable.length > 0;
+    const options = usable.map(({ optionId, name, kind }) => ({
+      optionId,
+      name: sanitizeHandoffExport(name, "markdown").slice(0, 512),
+      kind: sanitizeHandoffExport(kind, "markdown").slice(0, 256),
+    }));
     const originalTitle = request.toolCall.title;
     this.#approvals.set(key, {
       sessionId: this.sessionId,
@@ -1282,7 +1284,7 @@ export class AntigravityManagedRunner {
           : !idSupported
             ? "unsupported-request-id"
             : "unsupported-option-id",
-      availableDecisions: supported ? offered.map(({ optionId }) => optionId) : [],
+      availableDecisions: usable.map(({ optionId }) => optionId),
     });
     this.#status = "waiting-approval";
   }

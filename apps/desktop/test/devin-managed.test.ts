@@ -1351,6 +1351,44 @@ describe.runIf(posix)("Devin over ACP", () => {
     }
   });
 
+  it.each([
+    ["future scope", [{ optionId: "future", name: "Allow", kind: "allow_once", scope: "future" }]],
+    [
+      "two indistinguishable once choices",
+      [
+        { optionId: "first", name: "Allow", kind: "allow_once" },
+        { optionId: "second", name: "Also allow", kind: "allow_once" },
+      ],
+    ],
+  ])("does not auto-approve a registered rule with %s", async (_label, options) => {
+    const devin = fakeDevinAcp(temp());
+    const original = permission(`mcp__${lead.serverName}__worker_list`);
+    const waiting = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    devin.turn({ permission: { ...original, options: [...options, original.options[3]!] } });
+    const runner = new DevinManagedRunner(path.dirname(devin.file), "known-session", {
+      ...host(devin.file, () => [], []),
+      leadTools: async () => lead,
+      waiting: () => waiting.resolve(),
+      turnEnded: () => finished.resolve(),
+    });
+    try {
+      await runner.send("List the workers", 0, () => {});
+      await Promise.race([waiting.promise, finished.promise]);
+      const live = runner.snapshot();
+      expect(live.approvals).toMatchObject([{ availableDecisions: ["reject_once"] }]);
+      expect(readFileSync(devin.log, "utf8")).not.toContain("permission ");
+      const [approval] = live.approvals as Array<{ requestId: string; turnId: string }>;
+      await runner.approve(approval!.requestId, approval!.turnId, "reject_once", live.revision);
+      await finished.promise;
+      expect(readFileSync(devin.log, "utf8").match(/^permission .*$/gm)).toEqual([
+        "permission reject_once",
+      ]);
+    } finally {
+      runner.close();
+    }
+  });
+
   it.each([lead.serverName, "session_workers"])(
     "offers a Project Agent its registered MCP server %s and allows its worker tool once",
     async (serverName) => {

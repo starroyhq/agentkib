@@ -59,6 +59,7 @@ import { AntigravitySharedBindings } from "./shared-binding";
 import { antigravityWorkerDispatch } from "./admission-trace";
 import { AntigravityAttachmentLifecycle, type ControlAttachment } from "./attachment-lifecycle";
 import { isRecord } from "./antigravity-frame-value";
+import { AntigravityUsageLimits, type AntigravityPromptTerminal } from "./usage-limit-state";
 import type {
   AntigravityControl,
   AntigravityExecutor,
@@ -104,6 +105,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   #closed = false;
   readonly #deletion: AntigravityBindingDeletion;
   readonly #settings: AntigravitySessionSettings;
+  readonly #usageLimits: AntigravityUsageLimits;
   readonly #shared: AntigravitySharedBindings;
   get acpEnabled(): boolean {
     return (
@@ -145,6 +147,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       shared: (executable) => this.#shared.connection(executable),
     });
     this.#settings = new AntigravitySessionSettings(host.dataDir);
+    this.#usageLimits = new AntigravityUsageLimits(host.dataDir);
     this.#deletion = new AntigravityBindingDeletion(host, {
       enabled: () => this.acpEnabled,
       revision: (id) =>
@@ -160,6 +163,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           ?.owner.withDeletionCustody(slotId, nativeId, run),
       runner: (id) => this.#attachments.get(id),
       forgetRunner: (id, record) => this.#attachments.retire(id, record),
+      forgetUsageLimit: (id) => this.#usageLimits.forget(id),
     });
     this.#acpEnabled = antigravityAcpEnabled(host.environment);
     this.#initialRevision =
@@ -176,6 +180,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       initialRevision: this.#initialRevision,
       targets: this.#targets,
       settings: this.#settings,
+      usageLimits: this.#usageLimits,
       shared: this.#shared,
       deleting: (id) => this.#deletion.active(id),
       leadCapable: (id) => this.leadCapable(id),
@@ -261,7 +266,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     restrictNativePolicy = false,
     // Only scheduler calls may translate host capacity into queue backoff.
     authorize?: () => void,
-    authorizeDirect?: () => void,
+    direct?: { authorize?: () => void; personal?: boolean },
   ) {
     const admit = () =>
       this.host.admitControl(value, (request, fingerprint) =>
@@ -271,7 +276,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           beforeNativeDispatch,
           restrictNativePolicy,
           authorize,
-          authorizeDirect,
+          direct?.authorize,
+          direct?.personal,
         ),
       );
     const { requestId } = value;
@@ -300,9 +306,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     guard: (() => void) | undefined,
     restrictNativePolicy: boolean,
     traceWorker: boolean,
+    personal: boolean,
   ) {
     const dispatch = (check?: () => void) =>
-      this.control(value, check, restrictNativePolicy, undefined, guard);
+      this.control(value, check, restrictNativePolicy, undefined, { authorize: guard, personal });
     return traceWorker && guard ? antigravityWorkerDispatch(dispatch, guard) : dispatch(guard);
   }
 
@@ -414,6 +421,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let dispatched = false;
     let registered = false;
     const launchRevision = this.host.launchRevision?.();
+    let earlyTerminal: AntigravityPromptTerminal | undefined;
     let settleFirstSend!: (accepted: boolean) => void;
     const firstSend = new Promise<boolean>((resolve) => {
       settleFirstSend = resolve;
@@ -434,7 +442,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         (type, payload, live) => {
           if (!created) return;
           const current = {
-            ...live,
+            ...(record && (type === "snapshot" || type === "state")
+              ? this.#usageLimits.project(created, record, live)
+              : live),
             sessionId: created,
             runtimeBootId: this.host.runtimeBootId,
             workspaceId: request.workspaceId,
@@ -458,8 +468,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             this.#trajectoryVersion(current.sessionId, false, record?.binding)
               .cliDatabaseIdentity === record?.idleCliVersion.cliDatabaseIdentity,
           onNativeMode: (mode) => this.#attachments.saveNativeMode(record, mode),
+          onPromptTerminal: (terminal) => {
+            if (created && record) this.#usageLimits.terminal(created, record, terminal);
+            else earlyTerminal = terminal;
+          },
           onIdle: () => {
             if (record) this.#targets.rememberIdleVersion(record);
+            if (created)
+              this.host.publishConversationEvent?.(created, "invalidate", { domains: ["queue"] });
           },
           launchRevision: this.host.launchRevision,
           beforeAttach: () => this.#checkWritable(true, useShared),
@@ -522,7 +538,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           dispatchAntigravityFirstPrompt(this.host, request, record!);
           dispatched = true;
         },
-        binding ? { requestId: request.requestId, accepted: firstSend } : undefined,
+        { requestId: request.requestId, accepted: firstSend },
       );
       void this.#observeDispatch(record);
       // Antigravity lists a session once it has a message; index it so that its ID resolves.
@@ -544,6 +560,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         } else await new Promise((resolve) => setTimeout(resolve, 500));
       }
       if (!created) throw new Error("antigravity-session-unconfirmed");
+      if (earlyTerminal) this.#usageLimits.terminal(created, record, earlyTerminal);
       record.catalogWorkspace = this.#targets.catalogWorkspace(created);
       this.#attachments.register(created, record);
       registered = true;
@@ -686,7 +703,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               : await this.#options.probeAttachments(executable, Boolean(target.binding?.slotId))
             : undefined;
         return {
-          ...snapshot,
+          ...this.#usageLimits.project(sessionId, target, snapshot),
           ...(promptAttachments && { promptAttachments }),
           ...(supervision && !unknown ? current?.workerObservation() : undefined),
           ...(unknown
@@ -855,6 +872,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     hold: { reservation?: AntigravityReservedSend },
     authorize?: () => void,
     authorizeAttachment = authorize,
+    personalQuotaAttempt = false,
+    scheduled = false,
   ) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (request.effort === null || request.serviceTier === null)
@@ -872,6 +891,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       request.operation === "send"
         ? await this.#targets.lookup(request.sessionId, false, "send")
         : await this.#targets.lookup(request.sessionId, true);
+    const quota =
+      request.operation === "send"
+        ? this.#usageLimits.sendGuard(
+            request.sessionId,
+            target,
+            () => personalQuotaAttempt && (scheduled || !this.host.queueHasWork(request.sessionId)),
+          )
+        : undefined;
     const executable = this.host.sessions.antigravityControlExecutable();
     if (
       (request.operation === "send" || request.operation === "settings") &&
@@ -908,6 +935,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       await this.#checkWritable(true, true);
       const verify = () => {
         authorize?.();
+        quota?.verify();
         this.#targets.verifyBinding(request.sessionId, target);
         if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
         if (this.#deletion.active(request.sessionId))
@@ -927,7 +955,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       reservation: hold.reservation,
       expectedRevision: request.expectedRevision,
       scopedSettings,
-      authorize: authorizeAttachment,
+      authorize: () => {
+        authorizeAttachment?.();
+        quota?.verify();
+      },
     };
     const record = await this.#attachments.runner(request.sessionId, request.operation, attachment);
     const live = record.runner.snapshot();
@@ -948,7 +979,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           : request.expectedRevision !== live.revision))
     )
       throw new Error("stale-or-disabled-control");
-    return { record, live, opened, revision: live.revision };
+    return { record, live, opened, revision: live.revision, quota };
   }
 
   // Keep user controls on this path so a new attachment can distinguish another control's
@@ -960,6 +991,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     restrictNativePolicy: boolean,
     authorize?: () => void,
     authorizeDirect?: () => void,
+    personalQuotaAttempt = false,
   ) {
     const hold: { reservation?: AntigravityReservedSend } = {};
     try {
@@ -971,6 +1003,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         hold,
         authorize,
         authorizeDirect,
+        personalQuotaAttempt,
       );
     } finally {
       hold.reservation?.release();
@@ -985,6 +1018,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     hold: { reservation?: AntigravityReservedSend },
     authorize?: () => void,
     authorizeDirect?: () => void,
+    personalQuotaAttempt = false,
   ) {
     const runtimeBootId = this.host.runtimeBootId;
     let prepared;
@@ -996,6 +1030,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         hold,
         revalidate,
         revalidate ?? beforeNativeDispatch,
+        personalQuotaAttempt,
+        authorize !== undefined,
       );
     } catch (error) {
       const reason =
@@ -1029,7 +1065,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
       return result;
     }
-    const { record, live, opened, revision } = prepared;
+    const { record, live, opened, revision, quota } = prepared;
     if (activityBlocks(live, request.operation))
       return this.host.compactingRejection(request, runtimeBootId);
     const claimed = claimManagedCommand(
@@ -1104,6 +1140,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             throw new Error("control-outcome-unconfirmed");
           this.#settings.saved(record.nativeId);
         }
+        quota?.verify();
         beforeNativeDispatch?.();
       } catch (error) {
         throw new AcpUndispatchedError(
@@ -1155,6 +1192,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
                     throw new AcpUndispatchedError("stale-or-disabled-control");
                   this.#targets.verifyBinding(request.sessionId, record);
                   verify();
+                  quota?.verify();
                 },
                 { ownCommand: { requestId: request.requestId, fingerprint } },
               )
@@ -1170,6 +1208,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           {
             requestId: request.requestId,
             reservation: hold.reservation,
+            retryOf: quota?.retryOf,
             writeGuard,
             accepted: sendAccepted,
             onNativeUserMessage: (id) =>

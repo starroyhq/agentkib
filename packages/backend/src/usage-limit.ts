@@ -187,7 +187,9 @@ export function usageLimitContinue(
 }
 
 /** The hold as clients see it: no device or run identity. */
-export type UsageLimitView = Omit<UsageLimit, "deviceId" | "bootId" | "accountKey">;
+export type UsageLimitView = Omit<UsageLimit, "deviceId" | "bootId" | "accountKey" | "agent"> & {
+  agent: UsageLimitAgent | "antigravity";
+};
 
 function usageLimitFromEarlierRun(limit: UsageLimit, bootId: string): boolean {
   return (

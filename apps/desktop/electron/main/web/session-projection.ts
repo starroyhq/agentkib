@@ -74,12 +74,20 @@ function projectUsage(raw: unknown) {
   return projectContextUsage(raw);
 }
 
+// Until paired clients complete compatibility verification, only the bundled client receives this agent.
+const localUsageLimitAgent: ManagedAgent = "antigravity";
+
 export function projectUsageFields(
   svc: WebAccessService,
   snapshot: Record<string, unknown>,
   device?: WebDevice,
 ) {
   const projected = { ...snapshot };
+  if (
+    snapshotField(snapshot.usageLimit, "agent") === localUsageLimitAgent &&
+    device?.id !== "desktop-local"
+  )
+    delete projected.usageLimit;
   // The enclosing GET/SSE admission already checks the session's workspace.
   // Usage is an observation: it does not depend on send readiness or unknown outcomes.
   const permitted = svc.isFullAccess(device) && device?.advancedControl === true;

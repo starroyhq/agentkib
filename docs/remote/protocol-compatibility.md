@@ -237,3 +237,6 @@ Claude 托管 Worker 的实时 `schedule.workerQueueRequiresResume` 说明宿主
 
 
 Antigravity 共享名额耗尽时，新建入口沿用 HTTP 409 和 `control_preflight_rejected`，仅在确认当前请求零创会、零派发时返回已登记原因 `antigravity-capacity-busy`。原请求同号重放仍返回原拒绝。客户端可依现有拒绝回执保留草稿，缺少此原因时继续按通用失败显示。等待人工重试，不自动发送，不透露占位来自哪些会话。
+
+
+Antigravity 会话遇到确认的额度终局时，本机桌面会话状态可以在已有的 `usageLimit.agent` 中使用 `antigravity`。配对端继续使用原有 `antigravity-usage-limited` 失败原因，待完成兼容验证后再提供新枚举。受限标记的绑定摘要和命中请求号只用于宿主账本。

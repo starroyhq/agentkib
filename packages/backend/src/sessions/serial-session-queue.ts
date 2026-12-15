@@ -280,6 +280,7 @@ export class SerialSessionQueue {
       restrictNativePolicy: boolean,
       item: ClaudeHostWork,
       assertCurrent: () => void,
+      personalRetry?: true,
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
     private readonly receiptTarget = target,
@@ -327,8 +328,7 @@ export class SerialSessionQueue {
   }
 
   #retryQuota(scope: QueueScope, live: State, itemId: string) {
-    if (live.executionMode !== executionModes.devin || !live.usageLimit || !ready(live, true))
-      return;
+    if (!serialQueueMode(live.executionMode) || !live.usageLimit || !ready(live, true)) return;
     const state = this.#state(scope);
     if (!state || state.paused || typeof live.revision !== "number") return;
     let retry = this.#quotaRetries.get(scope.key);
@@ -461,7 +461,9 @@ export class SerialSessionQueue {
   withdrawProviderPermits(agent: SerialQueueTarget["agent"]): void {
     // The policy transaction already parked the items. Retry eligibility must end
     // here too, even when there was no checked-out permit or intervening schedule read.
-    if (executionModes[agent] === executionModes.devin) this.#quotaRetries.clear();
+    for (const key of this.#quotaRetries.keys())
+      if (this.receiptTarget(sessionForQueueKey(key))?.agent === agent)
+        this.#quotaRetries.delete(key);
     for (const [id, permit] of this.#permits)
       if (permit.scope.agent === agent) this.#permits.delete(id);
   }
@@ -888,7 +890,11 @@ export class SerialSessionQueue {
       receipt,
     );
     if (mutated && result.accepted === true) {
-      if (request.operation === "queue-pause") this.#releasePermits(scope);
+      if (
+        request.operation === "queue-pause" ||
+        (request.operation === "queue-reorder" && this.#quotaRetries.has(scope.key))
+      )
+        this.#releasePermits(scope);
       if (addedItemId && !delegated && !report) this.#retryQuota(scope, live, addedItemId);
     }
     return result;
@@ -1165,6 +1171,8 @@ export class SerialSessionQueue {
       throw new Error(REMOTE_ERROR_CODES.accessChanged);
     };
     const assertCurrent = () => {
+      if (quotaRetry && !this.#dispatchReady(scope, live, quotaRetry))
+        throw new Error("session-busy");
       if (codex && this.#state(scope)?.paused) throw new Error("schedule-paused");
       if (
         this.#permits.get(request.permitId) !== permit ||
@@ -1187,8 +1195,6 @@ export class SerialSessionQueue {
     };
     const beforeNativeDispatch = () => {
       assertCurrent();
-      if (quotaRetry && !this.#dispatchReady(scope, live, quotaRetry))
-        throw new Error("session-busy");
       try {
         this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
           checkWorkerTask(database);
@@ -1232,6 +1238,7 @@ export class SerialSessionQueue {
           queueEditIsCrossDevice(permit.item.editedByDeviceId, request.deviceId),
         permit.item,
         assertCurrent,
+        quotaRetry && true,
       );
       result = response && typeof response === "object" ? (response as State) : {};
     } catch (error) {

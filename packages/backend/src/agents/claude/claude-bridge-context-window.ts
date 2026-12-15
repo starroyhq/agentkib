@@ -1,3 +1,5 @@
+import { terminalExitModelsSchema } from "./claude-bridge-schema";
+import { readPrivateBridgeJson } from "./claude-bridge-files";
 import path from "node:path";
 import type { ClaudeBridgeSnapshot } from "@agentkib/runtime-protocol";
 import { stableTerminalValue as stable } from "./claude-bridge-input-receipts";
@@ -177,4 +179,35 @@ export function retainedManagedWindowUsage(
   const earlier = readEarlier?.();
   const retained = retainedWindow(earlier);
   return earlier && retained ? withContextWindow(earlier.usage, retained) : undefined;
+}
+
+export function restoreTerminalDisplayCaches(
+  root: string,
+  bindings: ReadonlyMap<string, { bindingId: string; revoked: boolean }>,
+  contextWindows: Map<string, ContextWindowEntry>,
+  terminalExitModels: Map<string, string>,
+): void {
+  const maxBytes = 1024 * 1024;
+  try {
+    const { observations } = contextWindowRegistrySchema.parse(
+      readPrivateBridgeJson(path.join(root, "context-usage-v1.json"), maxBytes),
+    );
+    const bound = new Set(
+      [...bindings.values()].filter((row) => !row.revoked).map((row) => row.bindingId),
+    );
+    for (const entry of observations)
+      if (bound.has(entry.bindingId)) contextWindows.set(entry.bindingId, entry);
+  } catch {
+    // Optional display data cannot keep the broker from starting.
+  }
+  try {
+    const { models } = terminalExitModelsSchema.parse(
+      readPrivateBridgeJson(path.join(root, "terminal-exit-models-v1.json"), maxBytes),
+    );
+    const current = new Set([...bindings.values()].map(({ bindingId }) => bindingId));
+    for (const [bindingId, model] of models)
+      if (current.has(bindingId)) terminalExitModels.set(bindingId, model);
+  } catch {
+    // Model observations are optional for older sessions and brokers.
+  }
 }

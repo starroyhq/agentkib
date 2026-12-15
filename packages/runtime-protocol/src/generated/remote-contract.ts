@@ -1229,6 +1229,16 @@ export const REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT = {
 
 export const REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT = {
   leadField: "lead",
+  terminalReportPause: {
+    field: "terminalReportPause",
+    requestField: "terminalReportPauseVersion",
+    version: 1,
+    optional: true,
+    value: {
+      type: "string",
+      enum: ["checking", "confirmed"],
+    },
+  },
   continuation: {
     operation: "continue-worker",
     controlOperation: "lead-worker-continue",

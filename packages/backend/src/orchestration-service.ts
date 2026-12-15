@@ -82,14 +82,17 @@ import {
   canAppendReportPart,
   leadStatusReportTexts,
   leadReportPauseAllows,
+  nextReportWindow,
   openReportBatch,
   orderUsageBacklog,
   selectLeadReportForDispatch,
   queueHeldReports,
+  recordQuitReport,
   recordReports,
   ReportWakeTimers,
   reportFailure,
   sealReportBatch,
+  sealDueReportWindows,
   traceReportDelivery,
   type QueuedReportRouting,
   type ReportDelivery,
@@ -446,8 +449,7 @@ export class OrchestrationService {
     this.#catchUp.unref?.();
     try {
       for (const lead of this.registry.list()) {
-        if (!lead.paused)
-          this.#reportWake.schedule(lead.sessionId, openReportBatch(lead)?.notBefore);
+        if (!lead.paused) this.#reportWake.schedule(lead.sessionId, nextReportWindow(lead));
       }
     } catch {
       // Periodic catch-up retries after a startup ledger read failure.
@@ -867,24 +869,28 @@ export class OrchestrationService {
     workspaceId?: string,
   ): Lead {
     this.#requireProvider(this.lanes.session(sessionId)?.agent);
-    this.registry.updateReports(sessionId, (lead, keys) => {
-      const scope = this.#effectiveScope(lead, workspaceId);
-      requireLeadWorkspaces(scope, authorizedWorkspaceIds);
-      lead.scope = scope;
-      const report = openReportBatch(lead);
-      if (report && lead.paused)
-        sealReportBatch(report, (batch) => this.#appendLiveReportDetails(lead, keys, batch));
-      restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent));
-      if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
-      else queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
-      lead.paused = false;
-      lead.reason = null;
-      delete lead.resumeOnMessage;
-      clearLeadAutoTurns(lead);
-      // Whoever resumes now answers for what the lead does.
-      lead.deviceId = deviceId;
-      addLeadRecord(lead, "resume", null, null, "resumed");
-    });
+    this.registry.updateReports(
+      sessionId,
+      (lead, keys) => {
+        const scope = this.#effectiveScope(lead, workspaceId);
+        requireLeadWorkspaces(scope, authorizedWorkspaceIds);
+        lead.scope = scope;
+        const report = openReportBatch(lead);
+        if (report && lead.paused)
+          sealReportBatch(report, (batch) => this.#appendLiveReportDetails(lead, keys, batch));
+        restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent));
+        if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
+        else queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
+        lead.paused = false;
+        lead.reason = null;
+        delete lead.resumeOnMessage;
+        clearLeadAutoTurns(lead);
+        // Whoever resumes now answers for what the lead does.
+        lead.deviceId = deviceId;
+        addLeadRecord(lead, "resume", null, null, "resumed");
+      },
+      "resume",
+    );
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
@@ -1214,14 +1220,8 @@ export class OrchestrationService {
         meta: quitWorkReportMetadata(outcome, upgrade, reason),
       });
       lane.lastReport = { at: meta.occurredAt, preview: text.slice(0, 200) };
-      const reportId = randomUUID();
+      const reportId = recordQuitReport(lead, lane.id, { text, occurredAt, meta });
       addLeadRecord(lead, "report", lane.id, reportId, key);
-      (lead.reportDeliveries ??= []).push({
-        reportId,
-        text,
-        quitLaneId: lane.id,
-        parts: [{ text, occurredAt, sourceLaneIds: [lane.id], meta }],
-      });
     });
     this.#kickReports(assignment.leadId);
   }
@@ -1829,16 +1829,16 @@ export class OrchestrationService {
         const lead = this.registry.get(leadId);
         if (!lead || lead.reason === "authorization-changed") return;
         const nowAt = Math.max(now, Date.now());
-        const open = openReportBatch(lead);
-        if (open?.notBefore !== undefined && open.notBefore <= nowAt) {
+        const window = nextReportWindow(lead);
+        if (window !== undefined && window <= nowAt) {
           this.registry.updateReports(leadId, (current, keys) => {
-            const batch = openReportBatch(current);
-            if (batch?.notBefore !== undefined && batch.notBefore <= nowAt)
-              sealReportBatch(batch, (item) => this.#appendLiveReportDetails(current, keys, item));
+            sealDueReportWindows(current, nowAt, (item) =>
+              this.#appendLiveReportDetails(current, keys, item),
+            );
           });
           continue;
         }
-        this.#reportWake.schedule(leadId, open?.notBefore);
+        this.#reportWake.schedule(leadId, window);
         const report = selectLeadReportForDispatch(lead, {
           now: nowAt,
           usageReady: usageReady || this.#readyUsageHolds.has(leadId),
@@ -2082,23 +2082,22 @@ export class OrchestrationService {
     return terminalWorkerToolSpecs(tools, lead.scope);
   }
 
-  /**
-   * The `--mcp-config` content that gives a lead session its tools, or null for any other
-   * session.
-   */
+  /** The MCP configuration for a registered lead. */
   async leadTools(sessionId: string): Promise<Record<string, unknown> | null> {
     return (await this.leadEndpoint(sessionId))?.mcpConfig ?? null;
   }
 
-  canAttachTerminalLead(id: string, workspaceId: string): boolean {
-    if (
-      this.#closed ||
-      !this.#enabledLead(id) ||
-      this.lanes.session(id)?.workspaceId !== workspaceId
-    )
-      return false;
-    const pause = this.registry.pauseReason(id);
-    return pause !== undefined && pause !== "authorization-changed";
+  canAttachTerminalLead(
+    id: string,
+    workspaceId: string,
+    db?: import("node:sqlite").DatabaseSync,
+  ): boolean {
+    return (
+      !this.#closed &&
+      this.#enabledLead(id) &&
+      this.lanes.session(id)?.workspaceId === workspaceId &&
+      this.registry.terminalMayAttach(id, db)
+    );
   }
 
   terminalLeadAttached(id: string): void {

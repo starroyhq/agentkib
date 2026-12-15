@@ -1401,6 +1401,19 @@ abstract final class AgentKibRemoteContract {
 
   static const remoteProjectAgentOverviewContract = {
     "leadField": "lead",
+    "terminalReportPause": {
+      "field": "terminalReportPause",
+      "requestField": "terminalReportPauseVersion",
+      "version": 1,
+      "optional": true,
+      "value": {
+        "type": "string",
+        "enum": [
+          "checking",
+          "confirmed",
+        ],
+      },
+    },
     "continuation": {
       "operation": "continue-worker",
       "controlOperation": "lead-worker-continue",

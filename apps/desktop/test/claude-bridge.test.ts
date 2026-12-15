@@ -4640,7 +4640,7 @@ describe.skipIf(process.platform === "win32")(
       expect(briefing?.independent).toBe(true);
       expect((await leadPoll(f)).body.lead.reports).toEqual([
         { id: first!.id, text: "Earlier" },
-        { id: briefing!.id, text: "Briefing" },
+        { id: briefing!.id, text: "Briefing", independent: true },
         { id: last!.id, text: "Later\n\nAlias" },
       ]);
       expect(binding.check(last!.id, true, last!)).toBe("unknown");

@@ -39,11 +39,13 @@ import {
   REMOTE_ERROR_CODES as codes,
   REMOTE_PROJECT_AGENT_OVERVIEW_CONTRACT,
   sessionProjectAgentPlatformSupported,
+  type WorkerReportPart,
 } from "@agentkib/runtime-protocol";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import {
   ClaudeBridgeReportStore,
   pendingTerminalReportTiming,
+  terminalReportCandidates,
 } from "../../../packages/backend/src/agents/claude/claude-bridge-reports";
 import type { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
@@ -52,6 +54,8 @@ import {
   claudeWorkerUnobservedTurns,
   readClaudeWorkerEndedTurns,
 } from "../../../packages/backend/src/agents/claude/claude-worker-turns";
+import { prepareManagedCodexQueueMutation } from "../../../packages/backend/src/agents/codex/codex-native-queue-control";
+import { readManagedQueue } from "../../../packages/backend/src/agents/codex/codex-quit-work";
 import { codexTurnErrorEvent } from "../../../packages/backend/src/agents/codex/codex-turn-error";
 import {
   CodexOwnerWait,
@@ -83,6 +87,11 @@ import {
 } from "../../../packages/backend/src/orchestration-request";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
 import {
+  bindWorkerReportMessage,
+  projectWorkerReports,
+  rememberWorkerReport,
+} from "../../../packages/backend/src/worker-report-ledger";
+import {
   leadReportDeliveryArgs,
   leadReportWait,
 } from "../../../packages/backend/src/orchestration/lead-report-wait";
@@ -100,6 +109,7 @@ import {
 import {
   LeadReportNotDispatched,
   LeadReportUsageLimit,
+  MessageLeadReports,
 } from "../../../packages/backend/src/message-lead-reports";
 import {
   LEAD_INSTRUCTIONS,
@@ -7744,6 +7754,480 @@ describe("Worker completion report identities", () => {
 });
 
 describe("Worker interruptions during app quit", () => {
+  it.each([false, true])(
+    "wakes at the original interruption deadline after restart (ordinary window: %s)",
+    async (ordinary) => {
+      vi.useFakeTimers({
+        toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+      });
+      cleanups.push(() => vi.useRealTimers());
+      const root = directory();
+      const { lanes } = host();
+      const deliver = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const before = service(lanes, root, "before-wake-restart", deliver);
+      const workers = [WORKER, "codex-branch"];
+      await before.assignWorkers({ ...OWNER, workers });
+      for (const worker of workers) {
+        const lane = before.registry.leadOfLane(worker)!.lane;
+        before.workerInterruptedByQuit(worker, "interrupted", "continued", {
+          leadId: LEAD,
+          laneId: lane.id,
+        });
+      }
+      const batchId = before.registry.get(LEAD)!.reportDeliveries![0]!.reportId;
+      if (ordinary)
+        await before.laneTurnEnded(
+          WORKER,
+          "ordinary",
+          "completed",
+          null,
+          undefined,
+          "Ordinary reply",
+        );
+      await vi.advanceTimersByTimeAsync(9_000);
+      await before.close();
+
+      service(lanes, root, "after-wake-restart", deliver);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(deliver).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(deliver.mock.calls.map(([, , text, , id]) => [text, id])).toEqual([
+        [expect.stringContaining("2 Workers had turns interrupted"), batchId],
+      ]);
+      await vi.advanceTimersByTimeAsync(50_000);
+      expect(deliver.mock.calls.map(([, , text]) => text)).toEqual([
+        expect.stringContaining("2 Workers had turns interrupted"),
+        ...(ordinary ? [expect.stringContaining("Ordinary reply")] : []),
+      ]);
+    },
+  );
+
+  it("holds an already queued summary at Claude offer, claim and dispatch when the user pauses", async () => {
+    const root = realpathSync(directory());
+    const { lanes } = host();
+    const deliver = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const subject = service(lanes, root, "summary-pause", deliver);
+    const workers = [WORKER, "codex-branch"];
+    await subject.assignWorkers({ ...OWNER, workers });
+    for (const worker of workers) {
+      const lane = subject.registry.leadOfLane(worker)!.lane;
+      subject.workerInterruptedByQuit(worker, "interrupted", "continued", {
+        leadId: LEAD,
+        laneId: lane.id,
+      });
+    }
+    await closeReportWindow(subject);
+    expect(deliver).toHaveBeenCalledOnce();
+    const [, device, text, , id, timing, options] = deliver.mock.calls[0]!;
+    const binding = randomUUID();
+    const terminal = new ClaudeBridgeReportStore(root, root);
+    terminal.push(binding, text, id, undefined, timing, { ...options, sessionId: LEAD });
+    const managed = new ClaudeHostStateStore(root, "summary-pause", {
+      userDelegationPaused: (sessionId) => subject.userDelegationPaused(sessionId),
+    });
+    managed.addReport(LEAD, device, text, id, options);
+    const work = managed.next(LEAD)!;
+    expect(work.input).toBe(text);
+    subject.pause(LEAD, "user-paused");
+    expect(terminalReportCandidates(terminal.queue(binding), true, "user-paused", false)).toEqual(
+      [],
+    );
+    expect(managed.next(LEAD)).toBeNull();
+    expect(() => managed.claim(LEAD, work.id, device)).toThrow("schedule-paused");
+
+    subject.resume(LEAD, device);
+    expect(managed.claim(LEAD, work.id, device)).toMatchObject({ input: text });
+    subject.pause(LEAD, "user-paused");
+    expect(() => managed.dispatched(LEAD, work.id)).toThrow("schedule-paused");
+    subject.resume(LEAD, device);
+    expect(terminalReportCandidates(terminal.queue(binding), true, null, false)).toHaveLength(1);
+    managed.dispatched(LEAD, work.id);
+    expect(managed.peek(LEAD).work).toMatchObject([{ status: "dispatched", input: text }]);
+  });
+
+  it.each([
+    { kind: "usage-limit", outcome: undefined, meta: undefined },
+    { kind: "interrupted-by-quit", outcome: "unknown", meta: { interruptedBy: "upgrade" } },
+    {
+      kind: "interrupted-by-quit",
+      outcome: "not-continued",
+      meta: { interruptedBy: "upgrade", reason: codes.quitWorkEvidenceChanged },
+    },
+    {
+      kind: "interrupted-by-quit",
+      outcome: "continued",
+      meta: { interruptedBy: "upgrade", queueRestoreReason: codes.quitWorkQueueUnconfirmed },
+    },
+  ] as const)("keeps $kind $outcome separate in both Claude queues across reopen", (exception) => {
+    const root = realpathSync(directory());
+    const binding = randomUUID();
+    const managed = new ClaudeHostStateStore(root, "before-reopen");
+    const terminal = new ClaudeBridgeReportStore(root, root);
+    const part = {
+      workerSessionId: WORKER,
+      workerName: "Example",
+      agent: "codex",
+      occurredAt: new Date().toISOString(),
+      requiresUser: false,
+      kind: "turn-ended" as const,
+      outcome: "completed",
+    };
+    const report = (content: string, meta: WorkerReportPart) => {
+      const reportId = randomUUID();
+      const text = `[AgentKib report] ${content}`;
+      rememberWorkerReport(root, LEAD, { reportId, text, parts: [{ text, meta }] });
+      return { reportId, text };
+    };
+    const first = report("Earlier completion", part);
+    const urgent = report("Immediate exception", { ...part, ...exception });
+    const last = report("Later completion", part);
+    const another = report("Another completion", part);
+    const queue = (
+      bridge: ClaudeBridgeReportStore,
+      store: ClaudeHostStateStore,
+      input: typeof first,
+    ) => {
+      bridge.push(binding, input.text, input.reportId, undefined, undefined, { sessionId: LEAD });
+      store.addReport(LEAD, DEVICE, input.text, input.reportId);
+    };
+    queue(terminal, managed, first);
+    queue(terminal, managed, urgent);
+    const reopened = new ClaudeHostStateStore(root, "after-reopen");
+    const bridge = new ClaudeBridgeReportStore(root, root);
+    queue(bridge, reopened, last);
+    queue(bridge, reopened, another);
+    const expected = [first.text, urgent.text, `${last.text}\n\n${another.text}`];
+    expect.soft(bridge.queue(binding).map(({ text }) => text)).toEqual(expected);
+    expect(reopened.peek(LEAD).work.map(({ input }) => input)).toEqual(expected);
+  });
+
+  it.each([1, 2])(
+    "keeps both quota reports distinct in the busy Codex queue while %i interruption reports wait",
+    async (interruptions) => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      cleanups.push(() => vi.useRealTimers());
+      const root = directory();
+      const { lanes, lives } = host({
+        managed: async () => true,
+        session: (id) => ({ agent: "codex", workspaceId: "w1", title: id }),
+        events: async () => [],
+      });
+      lives.set(LEAD, { status: "running", revision: 3, executionMode: "codex-managed" });
+      const nativeQueue: {
+        id: string;
+        clientUserMessageId: string;
+        input: { type: string; text: string }[];
+      }[] = [];
+      const writes: string[] = [];
+      const threadId = "native-lead";
+      const native = {
+        async request(method: string, value: unknown) {
+          const params = value as {
+            threadId: string;
+            clientUserMessageId: string;
+            queuedSubmissionId: string;
+            input: (typeof nativeQueue)[number]["input"];
+          };
+          expect(params.threadId).toBe(threadId);
+          if (method === "thread/queue/list") return { data: nativeQueue, nextCursor: null };
+          writes.push(method);
+          if (method === "thread/queue/add") {
+            nativeQueue.push({
+              id: String(nativeQueue.length + 1),
+              clientUserMessageId: params.clientUserMessageId,
+              input: params.input,
+            });
+          } else if (method === "thread/queue/update") {
+            const target = nativeQueue.find(({ id }) => id === params.queuedSubmissionId);
+            expect(target).toBeDefined();
+            target!.input = params.input;
+          } else throw new Error(`unexpected native operation: ${method}`);
+          return {};
+        },
+      };
+      const reports = new MessageLeadReports({
+        dataDir: () => root,
+        live: (id) => lanes.live(id),
+        queue: () => readManagedQueue(native, threadId, 100),
+        receipt: () => ({ found: false }),
+        async control(request, report) {
+          const input = [{ type: "text", text: String(request.text) }];
+          if (request.operation === "queue-add") {
+            report?.beforeDispatch();
+            await native.request("thread/queue/add", {
+              threadId,
+              clientUserMessageId: request.requestId,
+              input,
+            });
+          } else {
+            expect(request.operation).toBe("queue-update");
+            const command = await prepareManagedCodexQueueMutation(
+              { operation: "queue-update", queuedSubmissionId: String(request.queuedSubmissionId) },
+              threadId,
+              native,
+              async () => input,
+              report?.expectedQueuedText,
+            );
+            report?.beforeDispatch();
+            await native.request(command.method, command.params);
+          }
+          return { accepted: true };
+        },
+      });
+      const subject = service(
+        lanes,
+        root,
+        "quota-with-interruption-window",
+        (id, device, text, guard, reportId, _, options) =>
+          reports.send(id, device, text, guard, reportId, options),
+      );
+      const first = "quota-before";
+      const last = "quota-after";
+      const interrupted = [WORKER, "codex-branch"].slice(0, interruptions);
+      await subject.assignWorkers({ ...OWNER, workers: [first, ...interrupted, last] });
+
+      const quota = async (id: string) => {
+        const turnId = `quota-${id}`;
+        lives.set(id, {
+          status: "idle",
+          completedTurnId: turnId,
+          usageLimit: { kind: "weekly", resetsAt: Date.now() + 90_000 },
+        });
+        await subject.laneTurnEnded(id, turnId, "usage-limit", 100, undefined, null);
+        await subject.catchUp();
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      const queueText = () => nativeQueue.map(({ input }) => input[0]!.text);
+      await quota(first);
+      expect(queueText()).toEqual([expect.stringContaining("usage limit (weekly)")]);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      for (const id of interrupted) {
+        const lane = subject.registry.leadOfLane(id)!.lane;
+        subject.workerInterruptedByQuit(
+          id,
+          "interrupted",
+          "continued",
+          {
+            leadId: LEAD,
+            laneId: lane.id,
+          },
+          true,
+        );
+      }
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      await quota(last);
+      expect.soft(writes).toEqual(["thread/queue/add", "thread/queue/add"]);
+      expect
+        .soft(queueText().map((text) => text.match(/usage limit \(weekly\)/g)?.length))
+        .toEqual([1, 1]);
+
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(writes).toEqual(["thread/queue/add", "thread/queue/add", "thread/queue/add"]);
+      expect(queueText()).toEqual([
+        expect.stringContaining(first),
+        expect.stringContaining(last),
+        expect.stringContaining(
+          interruptions === 1 ? "interrupted" : "2 Workers had turns interrupted",
+        ),
+      ]);
+    },
+  );
+
+  it("delivers one durable interruption summary and sends uncertain and quota reports separately", async () => {
+    let now = Date.now();
+    cleanups.push(vi.spyOn(Date, "now").mockImplementation(() => now).mockRestore);
+    const started = now;
+    const root = directory();
+    const { lanes, lives } = host();
+    const deliver = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const before = service(lanes, root, "before-window", deliver);
+    await before.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch", "codex-elsewhere"] });
+    const members = [WORKER, "codex-branch", "codex-elsewhere"].map((id) => {
+      const { lead, lane } = before.registry.leadOfLane(id)!;
+      return { id, name: lane.name, assignment: { leadId: lead.sessionId, laneId: lane.id } };
+    });
+    const [first, second, third] = members;
+    before.workerInterruptedByQuit(first!.id, "t1", "continued", first!.assignment, true);
+    const [pending] = before.registry.get(LEAD)!.reportDeliveries!;
+    expect(pending).toMatchObject({ sourceLaneIds: [first!.assignment.laneId] });
+    expect(pending).not.toHaveProperty("quitLaneId");
+    now += 1_000;
+    before.workerInterruptedByQuit(second!.id, "t2", "continued", second!.assignment, true);
+    before.workerInterruptedByQuit(third!.id, "t3", "unknown", third!.assignment, true);
+    lives.set(third!.id, {
+      status: "idle",
+      completedTurnId: "quota",
+      usageLimit: { kind: "weekly", resetsAt: now + 90_000 },
+    });
+    await before.laneTurnEnded(third!.id, "quota", "usage-limit", 100, undefined, null);
+    await before.catchUp();
+    expect(deliver.mock.calls.map(([, , text]) => text)).toEqual([
+      expect.stringContaining("could not confirm whether a continuation started"),
+      expect.stringContaining("usage limit (weekly)"),
+    ]);
+    const [batch] = before.registry.get(LEAD)!.reportDeliveries!;
+    expect(batch).toMatchObject({
+      notBefore: started + 10_000,
+      parts: [
+        { meta: { workerName: first!.name, outcome: "continued" } },
+        { meta: { workerName: second!.name, outcome: "continued" } },
+      ],
+    });
+    await before.close();
+
+    const after = service(lanes, root, "after-window-restart", deliver);
+    after.workerInterruptedByQuit(first!.id, "t1", "continued", first!.assignment, true);
+    now = started + 9_999;
+    await after.catchUp();
+    expect(deliver).toHaveBeenCalledTimes(2);
+    now++;
+    await after.catchUp();
+    expect(deliver).toHaveBeenCalledTimes(3);
+    const [, , text, guard, reportId, , options] = deliver.mock.calls[2]!;
+    expect(reportId).toBe(batch!.reportId);
+    expect(text).toContain("2 Workers had turns interrupted by an AgentKib upgrade");
+    expect(text.match(/\[AgentKib report\]/g)).toHaveLength(1);
+    for (const { name } of [first!, second!]) expect(text).toContain(`Worker "${name}" (Codex)`);
+    expect(text).not.toContain(third!.name);
+    expect(guard!.queueRouting?.sourceLaneIds).toEqual([
+      first!.assignment.laneId,
+      second!.assignment.laneId,
+    ]);
+    expect(options).toMatchObject({ standalone: true });
+    expect(options).not.toHaveProperty("independent");
+    const request = options?.requestId ?? reportId!;
+    expect(
+      bindWorkerReportMessage(root, LEAD, { type: "request", id: request }, [reportId!], text),
+    ).toBe(true);
+    const page = projectWorkerReports(root, LEAD, {
+      items: [
+        {
+          kind: "user-message",
+          id: "native-summary",
+          content: text,
+          worker_report_request_id: request,
+        },
+      ],
+    });
+    expect(page).toMatchObject({
+      items: [
+        {
+          worker_reports: {
+            parts: [
+              { workerSessionId: first!.id, workerName: first!.name, outcome: "continued" },
+              { workerSessionId: second!.id, workerName: second!.name, outcome: "continued" },
+            ],
+          },
+        },
+      ],
+    });
+    expect(page.items[0]).not.toMatchObject({ worker_reports: { omittedDetails: true } });
+    await after.catchUp();
+    expect(deliver).toHaveBeenCalledTimes(3);
+  });
+
+  it("drops a departed worker from an undelivered interruption summary", async () => {
+    let now = Date.now();
+    cleanups.push(vi.spyOn(Date, "now").mockImplementation(() => now).mockRestore);
+    const { lanes } = host();
+    const deliver = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+    const subject = service(lanes, directory(), "before-removal", deliver);
+    const workers = [WORKER, "codex-branch"];
+    await subject.assignWorkers({ ...OWNER, workers });
+    const [first, second] = workers.map((id) => subject.registry.leadOfLane(id)!.lane);
+    for (const [index, id] of workers.entries()) {
+      const lane = subject.registry.leadOfLane(id)!.lane;
+      subject.workerInterruptedByQuit(id, `t${index}`, "continued", {
+        leadId: LEAD,
+        laneId: lane.id,
+      });
+    }
+    expect(deliver).not.toHaveBeenCalled();
+    subject.removeWorker(LEAD, WORKER);
+    now += 10_000;
+    await subject.catchUp();
+    expect(deliver).toHaveBeenCalledOnce();
+    const [, , text] = deliver.mock.calls[0]!;
+    expect(text).toContain(second!.name);
+    expect(text).not.toContain(first!.name);
+    expect(text).not.toContain("2 Workers");
+  });
+
+  it.each(["later window", "another outcome", "another interruption cause"])(
+    "keeps interruptions from %s in separate deliveries",
+    async (variant) => {
+      let now = Date.now();
+      cleanups.push(vi.spyOn(Date, "now").mockImplementation(() => now).mockRestore);
+      const { lanes } = host();
+      const deliver = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const subject = service(lanes, directory(), "separate-quit-windows", deliver);
+      await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+      const first = subject.registry.leadOfLane(WORKER)!.lane;
+      const second = subject.registry.leadOfLane("codex-branch")!.lane;
+      subject.workerInterruptedByQuit(
+        WORKER,
+        "t1",
+        "not-continued",
+        { leadId: LEAD, laneId: first.id },
+        true,
+      );
+      now += variant === "later window" ? 10_000 : 5_000;
+      subject.workerInterruptedByQuit(
+        "codex-branch",
+        "t2",
+        variant === "another outcome" ? "continued" : "not-continued",
+        { leadId: LEAD, laneId: second.id },
+        variant !== "another interruption cause",
+      );
+      now += 10_000;
+      await subject.catchUp();
+      expect(deliver).toHaveBeenCalledTimes(2);
+      expect(deliver.mock.calls[0]?.[2]).toContain(first.name);
+      expect(deliver.mock.calls[1]?.[2]).toContain(second.name);
+      expect(deliver.mock.calls[0]?.[2]).not.toContain(second.name);
+      expect(deliver.mock.calls[1]?.[2]).not.toContain(first.name);
+    },
+  );
+
+  it.each([
+    ["continued", codes.quitWorkQueueUnconfirmed],
+    ["not-continued", codes.quitWorkEvidenceChanged],
+  ] as const)(
+    "sends %s with %s before the ordinary interruption window closes",
+    async (outcome, reason) => {
+      let now = Date.now();
+      cleanups.push(vi.spyOn(Date, "now").mockImplementation(() => now).mockRestore);
+      const { lanes } = host();
+      const deliver = vi.fn<OrchestrationService["sendReport"]>().mockReturnValue(false);
+      const subject = service(lanes, directory(), "urgent-quit-report", deliver);
+      await subject.assignWorkers({ ...OWNER, workers: [WORKER, "codex-branch"] });
+      const first = subject.registry.leadOfLane(WORKER)!.lane;
+      const second = subject.registry.leadOfLane("codex-branch")!.lane;
+      subject.workerInterruptedByQuit(WORKER, "t1", outcome, { leadId: LEAD, laneId: first.id });
+      subject.workerInterruptedByQuit(
+        "codex-branch",
+        "t2",
+        outcome,
+        { leadId: LEAD, laneId: second.id },
+        false,
+        reason,
+      );
+      expect(deliver).toHaveBeenCalledOnce();
+      expect(deliver.mock.calls[0]?.[2]).toContain(reason);
+      expect(deliver.mock.calls[0]?.[2]).not.toContain(first.name);
+      now += 9_999;
+      await subject.catchUp();
+      expect(deliver).toHaveBeenCalledOnce();
+      now++;
+      await subject.catchUp();
+      expect(deliver).toHaveBeenCalledTimes(2);
+      expect(deliver.mock.calls[1]?.[2]).toContain(first.name);
+      expect(deliver.mock.calls[1]?.[2]).not.toContain(second.name);
+    },
+  );
+
   it.each([
     ["continued", "AgentKib has started a continuation in the same session"],
     ["not-continued", "AgentKib did not start a continuation"],
@@ -11989,13 +12473,13 @@ describe("a lead that waits for its usage limit to reset", () => {
         },
       });
       orchestration = new OrchestrationService(
-        directory(),
+        f.options.dataDir,
         "boot",
         lanes,
         (id) => id === lead,
-        (id, _device, message, canSend, reportId) => {
+        (id, _device, message, canSend, reportId, timing, options) => {
           expect(canSend?.()).toBe(true);
-          return f.bridge.queueReport(id, message, reportId);
+          return f.bridge.queueReport(id, message, reportId, timing, options);
         },
         (id) => f.bridge.queuedReports(id),
         (id) => f.bridge.leadReportsPaused(id),

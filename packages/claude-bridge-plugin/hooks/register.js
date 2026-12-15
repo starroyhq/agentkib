@@ -13,6 +13,7 @@ import {
 // Host calls stay explicit for Claude Code's static plugin validation.
 import {
   CLAUDE_BRIDGE_COMPATIBILITY,
+  LEAD_REPORT_SUBMIT_PERMIT,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
@@ -33,6 +34,9 @@ import {
   CLAUDE_BRIDGE_HOST_RESOURCES_FEATURE,
   CLAUDE_BRIDGE_LEAD_TOOLS_REGISTRATION_FEATURE,
   leadToolResult,
+  leadPauseNote,
+  holdsLeadReport,
+  applyLeadPause,
   LEAD_TOOLS,
   refusedLeadTool,
   validLeadTool,
@@ -53,6 +57,15 @@ import {
   publishNativePromptAppend,
   recordInputMessage,
 } from "./native-input-receipts.js";
+import {
+  canAcceptReportAttempt,
+  reportSubmitAttempt,
+  flushProtectedReportEvidence,
+  leadReportSubmitPath,
+  protectedReportRoundTrip,
+  protectedReportTurn,
+} from "./lead-report-submit.js";
+import { dispatchOutbox } from "./lead-report-dispatch.js";
 import { appendNativeSteer, outboxItem } from "./outbox.js";
 import { safeTerminalSubagentTitle } from "./terminal-subagents.js";
 import { terminalCommandFingerprint, terminalInputFeatures, validSend } from "./message-input.js";
@@ -64,6 +77,7 @@ const CLIENT_FEATURES = [
   ...terminalInputFeatures(),
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   ...NATIVE_INPUT_FEATURES,
+  LEAD_REPORT_SUBMIT_PERMIT,
 ];
 const CLI_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.minimumCliVersion;
 const PLUGIN_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.pluginVersion;
@@ -500,11 +514,10 @@ function mainClassicEvent(state, event) {
  * when they change (the engine cannot withdraw one, so a session that stops leading keeps the
  * names and AgentKib refuses their calls), and reports, each queued as a message of its own.
  */
-async function applyLead($, state, lead, connection) {
+async function applyLead($, state, lead, connection, previousPause) {
   if (!lead || typeof lead !== "object") {
     connection.leadToolsRegistration = null;
     state.leadActive = false;
-    state.leadPaused = undefined;
     state.leadBindingId = null;
     resumeLeadReports(state);
     return;
@@ -548,16 +561,25 @@ async function applyLead($, state, lead, connection) {
   state.leadBindingId = state.leadActive ? connection.bindingId : null;
   if (!state.leadActive) resumeLeadReports(state);
   // The person in the terminal hears when delegation pauses and how it goes on, once a change.
-  const paused = typeof lead.paused === "string" ? lead.paused.slice(0, 64) : null;
-  if (paused !== (state.leadPaused ?? null) && (paused || state.leadPaused !== undefined))
+  const paused = state.leadPaused;
+  if (paused !== (previousPause ?? null) && (paused || previousPause !== undefined))
     await note($, leadPauseNote(paused));
   if (state.connection !== connection) return;
-  state.leadPaused = paused;
   const durable = leadReportAcks(state);
   for (const report of Array.isArray(lead.reports) ? lead.reports : []) {
-    if (typeof report?.id !== "string" || state.takenReports.has(report.id)) continue;
+    const submitAttemptId = reportSubmitAttempt(connection, report);
+    if (!submitAttemptId || !canAcceptReportAttempt(state, submitAttemptId)) continue;
+    if (typeof report?.id !== "string") continue;
     const existing = state.outbox.find((item) => item.id === report.id);
-    if (existing) {
+    if (
+      existing &&
+      existing.submitAttemptId !== submitAttemptId &&
+      existing.status === "pending" &&
+      !existing.submitConsumed
+    ) {
+      state.outbox = state.outbox.filter((item) => item !== existing);
+      state.takenReports.delete(existing.id);
+    } else if (existing) {
       if (existing.reportReceiptKey && existing.status === "unknown")
         await recoverReportReceipt(
           state,
@@ -567,6 +589,7 @@ async function applyLead($, state, lead, connection) {
         );
       continue;
     }
+    if (state.takenReports.has(report.id)) continue;
     const valid = durable
       ? /^[A-Za-z0-9_-]{1,128}$/.test(report.id) &&
         typeof report.text === "string" &&
@@ -581,6 +604,11 @@ async function applyLead($, state, lead, connection) {
     const item = {
       ...outboxItem({ commandId: report.id, text: report.text }, "queue", null),
       leadReport: true,
+      submitAttemptId,
+      submitBindingId: connection.bindingId,
+      submitNativeId: state.identity?.nativeId,
+      // Compatibility: Older hosts omit the briefing marker on report offers.
+      independent: report.independent === true,
     };
     if (durable) {
       const nativeId = state.identity?.nativeId;
@@ -610,10 +638,11 @@ async function applyLead($, state, lead, connection) {
       }
     }
     if (state.connection !== connection) return;
-    if (!writable(state) || leadReportsPaused(state)) {
+    if (!writable(state)) {
       if (!durable) break;
       continue;
     }
+    if (terminalReportHeld(state, item)) continue;
     if (state.outbox.length >= MAX_OUTBOX) {
       // Keep an old uncertain report visible until its space is needed by a new report.
       const old = state.outbox.find(
@@ -627,26 +656,6 @@ async function applyLead($, state, lead, connection) {
     if (!durable) state.takenReports.add(report.id);
     state.dirty = true;
   }
-}
-
-const LEAD_PAUSES = {
-  "auto-turn-limit":
-    "AgentKib paused this Project Agent's delegation: its automatic turns reached the limit. Type a message here to continue.",
-  "restart-confirmation-required":
-    "AgentKib paused this Project Agent's delegation after it restarted. Type a message here to continue.",
-  "report-undelivered":
-    "AgentKib paused this Project Agent's delegation: it could not confirm a report reached this session. Resume it in AgentKib.",
-  "authorization-changed":
-    "AgentKib paused this Project Agent's delegation: the device that set it up no longer has the access it needs. Resume it in AgentKib.",
-  "usage-limit":
-    "AgentKib is holding Project Agent reports while Claude Code waits after a rate limit.",
-};
-
-function leadPauseNote(reason) {
-  if (!reason) return "AgentKib resumed this Project Agent's delegation.";
-  return (
-    LEAD_PAUSES[reason] ?? "AgentKib paused this Project Agent's delegation. Resume it in AgentKib."
-  );
 }
 
 /**
@@ -1574,10 +1583,11 @@ function writable(state) {
 }
 
 function hasQueuedInput(state) {
-  const reportsPaused = leadReportsPaused(state);
   return (
     state.unconfirmedReport !== null ||
-    state.outbox.some((item) => !item.leadReport || (!reportsPaused && item.status !== "unknown"))
+    state.outbox.some(
+      (item) => !item.leadReport || (item.status !== "unknown" && !terminalReportHeld(state, item)),
+    )
   );
 }
 
@@ -1930,155 +1940,14 @@ function withdraw(state, command, result) {
   }
 }
 
-function reportDispatchPaused(state, pending) {
-  if (!pending?.report || !leadReportsPaused(state)) return false;
-  pending.reportHeld = true;
-  return true;
+function terminalReportHeld(state, report) {
+  return leadReportsPaused(state) || holdsLeadReport(state.leadPaused, report.independent);
 }
 
-/** Submits the next waiting message once the terminal is verified idle: steers, then the queue. */
-async function dispatchOutbox($, state) {
-  if (
-    state.dispatching ||
-    state.pendingSend ||
-    state.unconfirmedReport ||
-    !writable(state) ||
-    !state.connection ||
-    state.connection.initialSnapshot ||
-    state.connection.leaseId === "reconnecting" ||
-    state.currentTurnId ||
-    !state.activityVerified ||
-    state.nativeWorking !== false
-  )
-    return;
-  const reportsPaused = leadReportsPaused(state);
-  const ready = (item) =>
-    item.status === "pending" &&
-    item.retryRevision !== state.revision &&
-    (!item.leadReport || !reportsPaused) &&
-    (!item.reportReceiptKey || (!waitingState(state) && (item.retryReportAt ?? 0) <= Date.now()));
-  const item =
-    state.outbox.find((entry) => entry.kind === "steer" && entry.turnId === null && ready(entry)) ??
-    state.outbox.find((entry) => entry.kind === "queue" && ready(entry));
-  // Older Runtimes keep the intake acknowledgment protocol. New ones keep the
-  // report until the plugin sends a durable, verified native-turn receipt.
-  if (!item || (item.leadReport && state.takenReports.has(item.id))) return;
-  const connection = state.connection;
-  try {
-    await identity($, state);
-  } catch {
-    return;
-  }
-  if (
-    state.connection !== connection ||
-    state.dispatching ||
-    state.pendingSend ||
-    state.unconfirmedReport ||
-    !writable(state) ||
-    state.currentTurnId ||
-    !state.activityVerified ||
-    state.nativeWorking !== false ||
-    !state.outbox.includes(item) ||
-    !ready(item) ||
-    (item.leadReport && leadReportsPaused(state))
-  )
-    return;
-  const pending = {
-    text: item.nativeReportText ?? item.text,
-    requestId: item.requestId,
-    expectedRevision: state.revision,
-    observed: false,
-    competing: false,
-    turnId: null,
-    report: item.leadReport ? item : null,
-    reportAppended: false,
-  };
-  state.pendingSend = pending;
-  state.dispatching = item;
-  item.status = "dispatching";
-  state.dirty = true;
-  let nativeInvoked = false;
-  try {
-    if (item.reportReceiptKey) {
-      const receipt = await $.store.get(item.reportReceiptKey);
-      if (receipt === "delivered") {
-        await loadReportMessageId(state, item, (key) => $.store.get(key));
-        acknowledgeReport(state, item);
-        return;
-      }
-      if (
-        receipt != null &&
-        receipt !== "ready" &&
-        !(receipt === "submitting" && item.reportNotSubmitted)
-      ) {
-        markOutboxUnknown(state, item, pending);
-        return;
-      }
-      item.reportNotSubmitted = true;
-      await $.store.set(item.reportReceiptKey, "submitting");
-      if (
-        state.connection !== connection ||
-        state.revision !== pending.expectedRevision ||
-        pending.competing ||
-        !writable(state) ||
-        waitingState(state) ||
-        leadReportsPaused(state)
-      ) {
-        await $.store.set(item.reportReceiptKey, "ready");
-        item.status = "pending";
-        return;
-      }
-      item.reportNotSubmitted = false;
-    }
-    nativeInvoked = true;
-    const submitted = await $.prompt.submit({ text: pending.text, asUser: true });
-    if (!state.outbox.includes(item)) return;
-    if (
-      submitted?.drop &&
-      !item.reportTurnVerified &&
-      !item.nativeReportAppended &&
-      !pending.reportAppended &&
-      (!pending.report || !pending.turnId)
-    ) {
-      // A terminal prompt entered first or a hook refused it. Try again once the
-      // session has changed since this attempt, never in a loop against the same
-      // state. A terminal turn that ran first has already changed it.
-      if (item.reportReceiptKey) {
-        item.reportNotSubmitted = true;
-        await $.store.set(item.reportReceiptKey, "ready");
-      }
-      item.status = "pending";
-      item.retryRevision = pending.reportHeld ? null : pending.expectedRevision;
-    } else if (
-      state.pendingSend === pending &&
-      pending.observed &&
-      !pending.competing &&
-      pending.turnId &&
-      submitted?.text === pending.text
-    ) {
-      if (item.reportReceiptKey) {
-        // The new protocol needs native row attribution as well as turn start.
-        markOutboxUnknown(state, item, pending);
-      } else {
-        if (item.kind === "steer")
-          recordInputMessage(state, item.id, item.requestId, pending.messageId);
-        state.outbox = state.outbox.filter((entry) => entry !== item);
-      }
-    } else {
-      markOutboxUnknown(state, item, pending);
-    }
-  } catch {
-    if (state.outbox.includes(item)) {
-      if (item.reportReceiptKey && (!nativeInvoked || item.reportNotSubmitted)) {
-        item.status = "pending";
-        item.retryReportAt = Date.now() + 5_000;
-      } else markOutboxUnknown(state, item, pending);
-    }
-  } finally {
-    if (state.pendingSend === pending) state.pendingSend = null;
-    if (state.dispatching === item) state.dispatching = null;
-    state.dirty = true;
-  }
+function reportDispatchPaused(state, pending) {
+  if (!pending?.report || !terminalReportHeld(state, pending.report)) return false;
+  pending.reportHeld = true;
+  return true;
 }
 
 async function reportResult($, state, result) {
@@ -2256,6 +2125,12 @@ async function pump($, state, nativeEvent = false) {
       await reportResult($, state, result);
       if (!current()) return;
     }
+    await flushProtectedReportEvidence(state, connection, (body) =>
+      protectedReportRoundTrip($, () =>
+        request($, state, leadReportSubmitPath, { ...lease(state), ...body }),
+      ),
+    );
+    if (!current()) return;
     const lead = leadFeature(state);
     const durableReports = leadReportAcks(state);
     const reportsPaused = leadReportsPaused(state);
@@ -2276,7 +2151,17 @@ async function pump($, state, nativeEvent = false) {
       // Report ACKs and pause transitions do not need a long poll.
       waitMs: taken.length || reportAckIds.length || rateLimitChanged ? 0 : 20_000,
       ...(leadOffered(state)
-        ? { leadTools: lead, ...(taken.length ? { takenReports: taken } : {}) }
+        ? {
+            leadTools: lead,
+            ...(taken.length
+              ? {
+                  takenReports: taken,
+                  takenReportAttempts: state.outbox
+                    .filter((item) => taken.includes(item.id) && item.submitAttemptId)
+                    .map((item) => item.submitAttemptId),
+                }
+              : {}),
+          }
         : {}),
       ...(leadToolsRegistrationOffered(connection)
         ? { leadToolsRegistration: connection.leadToolsRegistration ?? null }
@@ -2297,13 +2182,15 @@ async function pump($, state, nativeEvent = false) {
         await reloadPlugins($, state, response.reloadPlugins, connection);
       return;
     }
+    // The outbox timer can run while commands, tools or terminal notices await.
+    const previousPause = lead ? applyLeadPause(state, response.lead) : state.leadPaused;
     // The Runtime has dropped them; a report still listed again is taken only once.
     for (const id of taken)
       if (!response.lead?.reports?.some?.((r) => r?.id === id)) state.takenReports.delete(id);
     for (const id of reportAckIds) state.reportAcks.delete(id);
     for (const command of response.commands) await execute($, state, command);
     if (lead && state.connection === connection && !state.handoverExit)
-      await applyLead($, state, response.lead, connection);
+      await applyLead($, state, response.lead, connection, previousPause);
   } catch {
     state.dirty = true;
   } finally {
@@ -2489,6 +2376,7 @@ async function reconnect($, state) {
   state.needsReconnect = true;
   // Once a lease needs recovery, no event may reuse it while probes/backoff run.
   state.connection = null;
+  state.leadPaused = undefined;
   state.terminalSubagents = null;
   try {
     await reconnectOnce($, state);
@@ -2819,7 +2707,18 @@ async function startBridge($, state) {
   $.clock.every(250, () => flush($, state));
   $.clock.every(250, () => pump($, state));
   // A native submit waits for the turn ending in its hook, so dispatch outside that hook.
-  $.clock.every(250, () => dispatchOutbox($, state));
+  $.clock.every(250, () =>
+    dispatchOutbox($, state, {
+      identity,
+      writable,
+      waitingState,
+      terminalReportHeld,
+      submitRequest: (body) =>
+        protectedReportRoundTrip($, () =>
+          request($, state, leadReportSubmitPath, { ...lease(state), ...body }),
+        ),
+    }),
+  );
   $.clock.every(1_000, () => {
     void refreshTerminalSubagents($, state);
   });
@@ -3025,7 +2924,8 @@ export function register(on) {
         : {}),
     });
     state.dirty = true;
-    if (verifiedReport)
+    protectedReportTurn(state, verifiedReport ?? (matchedPending && pending.report), e.turnId);
+    if (verifiedReport?.reportReceiptKey)
       await confirmReportReceipt(state, verifiedReport, (key, value) => $.store.set(key, value));
     if (state.needsReconnect) void pump($, state, true);
     return next(e);

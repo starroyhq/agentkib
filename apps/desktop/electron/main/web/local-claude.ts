@@ -290,6 +290,8 @@ async function localClaudeRequestInner(
         : {}),
       ...(operation === "lead-pause" &&
         input.resumeOnMessage === true && { resumeOnMessage: true }),
+      ...(operation === "lead-pause" &&
+        input.terminalReportPauseVersion === 1 && { terminalReportPauseVersion: 1 }),
       deviceId: OWNER,
     });
   if (operation === "receipt")

@@ -172,3 +172,11 @@ Web 仅能使用桌面已经建立且当前授权允许的连接，不能安装�
 源码、插件产物身份、自动化与原生结果见[接入 QA](../../qa/native-session-connection-2026-10-16.md)和[审查修复 QA](../../qa/native-session-review-loop-2026-10-16.md)，发送方式见[终端发送方式 QA](../../qa/claude-terminal-send-modes-2026-10-30.md)。Haiku 5.5 与 Codex Luna6 的后续结果见[真实模型补验](../../qa/native-session-real-model-2026-10-16.md)，其中模型回复与完整链路是否通过分别报告。代码测试、原生合成模型测试和真实模型回复分别记录；未验证能力保持关闭。
 
 官方依据：[Mods API](https://code.claude.com/docs/en/plugins/mods/api)、[事件和方法](https://code.claude.com/docs/en/plugins/mods/reference)、[安装与热加载](https://code.claude.com/docs/en/plugins/mods/overview)。
+
+## 项目 Agent 终端汇报的暂停核验
+
+单次提交许可需要桥两端在当前租约协商 `lead-report-submit-permit`。关闸后立即停止新的派工和普通提交许可。先前已授但仍可能写入时，状态为「正在核实」。确认暂停后，普通自动汇报要等合法恢复才能再次开始原生提交。已授权的独立交接简报仍按原规则处理。
+
+支持核验状态的客户端可以在暂停请求带 `terminalReportPauseVersion: 1`。回执和项目 Agent 概要使用可选的 `terminalReportPause`，值为 `checking` 或 `confirmed`。旧客户端在待核时收到既有的 `claude-terminal-report-unconfirmed`。委派原因与汇报送达各自结算。
+
+**上线前核对。** 生产能力在原终端身份、跨重启原生证据和回退验证完成前保持关闭。旧宿主无法解释单次许可侧表。只有原写者已核清、未决原件已结清或安全隔离，并留有旧版可读的暂停时，才具备安全回退条件。

@@ -1,6 +1,7 @@
 import type { LeadReportOptions, ReportDelivery } from "../report-delivery";
 import { reportViewIds } from "../worker-report-ledger";
 import { createHash } from "node:crypto";
+import { quitReportBatchText } from "./quit-report-batch";
 
 function derivedReportId(id: string, scope: string): string {
   const bytes = createHash("sha256").update(id).update("\0").update(scope).digest().subarray(0, 16);
@@ -44,12 +45,17 @@ export function leadReportDispatchOptions(
   lead: { sessionId: string; createdAt: string; transferredAt?: string },
   report: ReportDelivery,
 ): [] | [LeadReportOptions] {
-  if (!lead.transferredAt && report.kind !== "lead-briefing") return [];
+  const independent = report.kind === "lead-briefing";
+  const standalone =
+    report.parts?.some(({ meta }) => meta?.kind === "usage-limit") ||
+    quitReportBatchText(report.parts) === report.text;
+  if (!lead.transferredAt && !independent && !standalone) return [];
   const requestId = leadReportRequestId(report.reportId, lead);
   return [
     {
       requestId,
-      ...(report.kind === "lead-briefing" && { independent: true }),
+      ...(independent && { independent: true }),
+      ...(standalone && { standalone: true }),
       reportIds: reportViewIds(dataDir, lead.sessionId, requestId, report),
     },
   ];

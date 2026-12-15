@@ -34,6 +34,7 @@ export {
   CLAUDE_BRIDGE_REPORT_FIRST_FRAME_FEATURE,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   CLAUDE_BRIDGE_MANAGED_ENV,
+  LEAD_REPORT_SUBMIT_PERMIT,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   claudeBridgeCompatibility,
   claudeBridgePluginCompatibility,
@@ -428,6 +429,8 @@ export type ClaudeBridgeCommand =
 export interface ClaudeBridgeCommandsRequest extends ClaudeBridgeLease {
   afterCommandId: string | null;
   waitMs: number;
+  /** Negotiated intake proof. Legacy takenReports names report IDs only. */
+  takenReportAttempts?: string[];
   leadWorkerSettings?: true;
   leadWorkerReview?: true;
   leadWorkerNotice?: true;

@@ -57,6 +57,7 @@ import {
 } from "./orchestration/native-report-pairing";
 import type { LaneEndedTurn } from "./orchestration-service";
 import { markUserTodoSourceDeleted } from "./orchestration/deleted-leads";
+import { writeLeadReportSubmitGate } from "./orchestration/lead-report-submit-ledger";
 import {
   commitLeadTransfer,
   type LeadTransferContext,
@@ -356,6 +357,7 @@ export class LeadRegistry {
       unsupportedLanes: unknown[],
     ) => { lead: Lead | null; value: T },
     deletedSessionId?: string,
+    reportGate?: "resume",
   ) {
     const database = this.#open();
     try {
@@ -382,6 +384,8 @@ export class LeadRegistry {
       };
       if (stored) importReportKeys(database, stored.lead);
       const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
+      if (row || lead)
+        writeLeadReportSubmitGate(database, sessionId, lead, row ? reportGate : "registration");
       if (lead === null) {
         if (row) {
           for (const lane of previousLanes) withdraw(lane);
@@ -511,6 +515,11 @@ export class LeadRegistry {
       .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
       .get(sessionId);
     return typeof row?.record === "string" ? this.#readRecord(row.record).lead : null;
+  }
+
+  terminalMayAttach(id: string, database?: DatabaseSync): boolean {
+    const reason = database ? this.readReportLead(database, id)?.reason : this.pauseReason(id);
+    return reason !== undefined && reason !== "authorization-changed";
   }
 
   userDelegationPaused(sessionId: string): boolean {
@@ -798,13 +807,19 @@ export class LeadRegistry {
   updateReports<T>(
     sessionId: string,
     fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>, database: DatabaseSync) => T,
+    reportGate?: "resume",
   ): T {
-    return this.#transaction(sessionId, (lead, database) => {
-      if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      const value = fn(lead, reportKeyWriter(database, sessionId), database);
-      lead.revision++;
-      return { lead, value };
-    });
+    return this.#transaction(
+      sessionId,
+      (lead, database) => {
+        if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+        const value = fn(lead, reportKeyWriter(database, sessionId), database);
+        lead.revision++;
+        return { lead, value };
+      },
+      undefined,
+      reportGate,
+    );
   }
 
   reportedKeys(lead: Lead, lane: Lane, candidates: readonly string[]): Set<string> {

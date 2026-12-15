@@ -57,6 +57,7 @@ export function createClaudeBridgeFixture(cleanups: Array<() => Promise<void>>) 
     observation?: (target: ClaudeBridgeTarget) => ClaudeTranscriptObservation,
     permission?: (target: ClaudeBridgeTarget) => ClaudeObservedPermissionMode | null,
     pluginVersion = "0.4.0",
+    clientFeatures?: string[],
   ) {
     const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-bridge-test-")));
     const workspace = path.join(root, "workspace");
@@ -113,6 +114,7 @@ export function createClaudeBridgeFixture(cleanups: Array<() => Promise<void>>) 
       cliVersion: "2.1.301",
       instanceId,
       pluginVersion,
+      ...(clientFeatures && { clientFeatures }),
       nativeCapabilities: {
         version: 1 as const,
         available: [

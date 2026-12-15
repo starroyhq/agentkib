@@ -11,6 +11,7 @@ import {
 } from "../agents/claude/claude-schedule-recovery";
 import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
 import { addLeadRecord, retainReportTexts, type Lead } from "../orchestration-registry";
+import { writeLeadReportSubmitGate } from "../orchestration/lead-report-submit-ledger";
 import { awaitsProviderResume, takeHeldReports, type ReportDelivery } from "../report-delivery";
 import type { UsageLimit } from "../usage-limit";
 import {
@@ -334,6 +335,7 @@ export function parkProviderWork(
       lead.paused = true;
       lead.reason = "user-paused";
       delete lead.resumeOnMessage;
+      writeLeadReportSubmitGate(db, lead.sessionId, lead);
     }
     if (keep.length) (lead.providerParkedReports ??= []).push(...keep);
     lead.reportDeliveries = (lead.reportDeliveries ?? []).filter(

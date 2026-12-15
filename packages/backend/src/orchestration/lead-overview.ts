@@ -103,12 +103,15 @@ export async function leadOverview(
     ];
   });
   const reportWait = enabled && source.reportWait(current, authorized ? visibleIds : undefined);
+  const terminalReportPause =
+    enabled && current.paused ? lanes.terminalReportPause?.(sessionId) : undefined;
   return {
     sessionId,
     ...(reportWait && { reportWait: { count: reportWait.count, since: reportWait.since } }),
     // Keep dormant assignments accessible for removal from the project panel.
     paused: !enabled || current.paused,
     reason: enabled ? current.reason : ANTIGRAVITY_ACP_DISABLED,
+    ...(terminalReportPause && { terminalReportPause }),
     ...(enabled &&
       current.paused &&
       current.reason === "usage-limit" &&

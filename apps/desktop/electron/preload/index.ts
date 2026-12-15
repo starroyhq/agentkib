@@ -606,6 +606,8 @@ contextBridge.exposeInMainWorld(
     unsubscribe: (id) => ipcRenderer.invoke("agentkib:conversation:unsubscribe", id),
     onEvent: (listener) => subscribe("agentkib:conversation:event", listener),
     onUnavailable: (listener) => subscribe("agentkib:conversation:unavailable", listener),
+    onSendWhileRunningChanged: (listener) =>
+      subscribe("agentkib:conversation:send-while-running-changed", listener),
     onControlChanged: (listener) =>
       subscribe<{ sessionId: string; notificationId: string }>(
         "agentkib:conversation:control-changed",

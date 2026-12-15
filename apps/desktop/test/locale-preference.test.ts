@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  followUpPreference,
   preferenceSnapshot,
   writePreference,
   writePreferences,
@@ -74,5 +75,28 @@ describe("locale preference", () => {
       writePreference(dataDir, "sidebar_width_preference", saved);
       expect(preferenceSnapshot(dataDir, {}).sidebar_width_preference).toBe(expected);
     }
+  });
+});
+
+it("imports the old follow-up choice once and preserves other saved preferences", () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), "agentkib-follow-up-"));
+  roots.push(dataDir);
+  expect(followUpPreference(dataDir)).toEqual({ preference: null, changed: false });
+  writePreference(dataDir, "theme_preference", "dark");
+  expect(followUpPreference(dataDir, { preference: "steer", ifUnset: true })).toEqual({
+    preference: "steer",
+    changed: true,
+  });
+  expect(followUpPreference(dataDir, { preference: "queue", ifUnset: true })).toEqual({
+    preference: "steer",
+    changed: false,
+  });
+  expect(followUpPreference(dataDir, { preference: "queue" })).toEqual({
+    preference: "queue",
+    changed: true,
+  });
+  expect(JSON.parse(readFileSync(path.join(dataDir, "preferences.json"), "utf8"))).toEqual({
+    theme_preference: "dark",
+    send_while_running_preference: "queue",
   });
 });

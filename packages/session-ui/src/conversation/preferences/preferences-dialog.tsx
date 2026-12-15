@@ -1,11 +1,8 @@
 import { Languages } from "lucide-react";
 import type { InteractionLocale } from "../../interaction-model";
 import { useSessionPlatform } from "../../session-platform";
-import {
-  alternateFollowUpShortcut,
-  setSendWhileRunning,
-  useSendWhileRunning,
-} from "./send-while-running";
+import { alternateFollowUpShortcut } from "./send-while-running";
+import { useSendWhileRunningSetting } from "./send-while-running-provider";
 
 type PreferenceLabel =
   | "close"
@@ -52,7 +49,7 @@ export function PreferencesDialog({
     components: { SessionDialog, NativeSelect },
     desktop,
   } = useSessionPlatform();
-  const sendWhileRunning = useSendWhileRunning();
+  const { mode, ready, saving, save } = useSendWhileRunningSetting();
   return (
     <SessionDialog closeLabel={t.close} title={t.preferences} onClose={onClose}>
       <div className="grid gap-5 [&>label]:flex [&>label]:items-center [&>label]:justify-between [&>label]:gap-3 [&>label]:text-sm">
@@ -90,22 +87,25 @@ export function PreferencesDialog({
             <option value="sakura">{t.sakura}</option>
           </NativeSelect>
         </label>
-        <fieldset className="grid gap-2">
-          <legend className="mb-2 text-sm font-semibold">{t.sessionPreferences}</legend>
-          <label className="flex items-center justify-between gap-3 text-sm">
-            {t.sendWhileRunning}
-            <NativeSelect
-              value={sendWhileRunning}
-              onChange={(event) => {
-                const mode = event.target.value;
-                if (mode === "queue" || mode === "steer") setSendWhileRunning(mode);
-              }}
-            >
-              <option value="steer">{t.sendWhileRunningSteer}</option>
-              <option value="queue">{t.sendWhileRunningQueue}</option>
-            </NativeSelect>
-          </label>
-        </fieldset>
+        {ready && (
+          <fieldset className="grid gap-2">
+            <legend className="mb-2 text-sm font-semibold">{t.sessionPreferences}</legend>
+            <label className="flex items-center justify-between gap-3 text-sm">
+              {t.sendWhileRunning}
+              <NativeSelect
+                value={mode}
+                disabled={saving || !save}
+                onChange={(event) => {
+                  const mode = event.target.value;
+                  if (mode === "queue" || mode === "steer") save?.(mode);
+                }}
+              >
+                <option value="steer">{t.sendWhileRunningSteer}</option>
+                <option value="queue">{t.sendWhileRunningQueue}</option>
+              </NativeSelect>
+            </label>
+          </fieldset>
+        )}
         <fieldset>
           <legend className="mb-2 text-sm font-semibold">{t.keyboardShortcuts}</legend>
           <div className="flex items-center justify-between gap-3 text-sm">

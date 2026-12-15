@@ -91,8 +91,7 @@ import { AGENT_LABELS as agentLabels } from "@/core/agents";
 import {
   DelayedSpinner,
   LoadingSkeleton,
-  setSendWhileRunning,
-  useSendWhileRunning,
+  useSendWhileRunningSetting,
   type SendWhileRunning,
 } from "@agentkib/session-ui";
 
@@ -1007,7 +1006,7 @@ function AppIconSetting({
 /** What Send does in a conversation while the agent runs; kept on this computer. */
 function SendWhileRunningSetting() {
   const { t: tr } = useTranslation();
-  const selected = useSendWhileRunning();
+  const { mode: selected, ready, saving, save } = useSendWhileRunningSetting();
   const label = (mode: SendWhileRunning) =>
     tr(
       mode === "steer"
@@ -1021,8 +1020,9 @@ function SendWhileRunningSetting() {
       </SettingsCopy>
       <Select
         value={selected}
+        disabled={!ready || saving || !save}
         onValueChange={(value) => {
-          if (value === "queue" || value === "steer") setSendWhileRunning(value);
+          if (value === "queue" || value === "steer") save?.(value);
         }}
       >
         <SelectTrigger

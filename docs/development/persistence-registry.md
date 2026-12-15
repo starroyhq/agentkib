@@ -13,7 +13,7 @@
 | 根目录    | 文件或目录                                        | 主要读写模块                                               | 旧版处理未知值和失败范围                                                                       |
 | --------- | ------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | `runtime` | `agentkib.db{sqlite-sidecar}`                     | `store.ts`、`index.ts`                                     | 根 schema 版本严格，版本错误使后台不可用。新增表和列须保留原表可读。                           |
-| `runtime` | `preferences.json`                                | `preferences.ts`                                           | 旧版普通重写保留未知键。坏 JSON 读回默认，下次写入可能覆盖。                                   |
+| `runtime` | `preferences.json` | `preferences.ts` | 普通重写保留未知键，坏 JSON 拒绝覆盖。`send_while_running_preference` 可选（`queue` / `steer`）；缺键默认排队，并允许首次有旧选择的客户端在宿主串行写入。降级保留宿主键和旧客户端键。 |
 | `runtime` | `preferences.json.{uuid}.tmp`                     | `preferences.ts`                                           | 原子替换的临时文件。正式读取只认目标文件。                                                     |
 | `runtime` | `quit-work.json`                                  | `sessions/quit-work.ts`、各 Provider 续跑模块              | 根版本和阶段值严格。未知阶段能使整份票据失效，后续旧版退出可能写空。                           |
 | `runtime` | `quit-work.json.{uuid}.tmp`                       | `sessions/quit-work.ts`                                    | 原子替换的临时文件。正式读取只认目标文件。                                                     |

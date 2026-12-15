@@ -89,8 +89,8 @@ import {
   alternateFollowUpShortcut,
   matchesAlternateFollowUpShortcut,
   runningSendAction,
-  useSendWhileRunning,
 } from "../preferences/send-while-running";
+import { useSendWhileRunning } from "../preferences/send-while-running-provider";
 import type {
   SessionComposerControlsProps,
   ComposerControlsHandle,

@@ -1,6 +1,7 @@
 import { useSessionNavigate } from "./web-session-navigation";
 import {
   createSessionContext,
+  SendWhileRunningProvider,
   createSessionMenuCapabilitiesCache,
   SessionMenuCapabilitiesCacheProvider,
   UserTodoProvider,
@@ -29,6 +30,13 @@ export function SessionProvider({
     menuCapabilitiesCache.clear();
   }, [menuCapabilitiesCache, cacheScope]);
   const Toaster = webSessionPlatform.notifications.Toaster;
+  const settingsClient =
+    session.access?.status === "approved" &&
+    session.access.experimentalEnabled &&
+    session.access.device?.accessMode === "full" &&
+    session.access.device.settings
+      ? session.client
+      : undefined;
   return (
     <SessionMenuCapabilitiesCacheProvider value={menuCapabilitiesCache}>
       <SessionContextProvider
@@ -39,7 +47,9 @@ export function SessionProvider({
         notifications={Toaster && <Toaster locale={session.locale} />}
       >
         <UserTodoProvider client={session.client} access={session.access} online={session.online}>
-          {children}
+          <SendWhileRunningProvider scopeKey={cacheScope} source={settingsClient}>
+            {children}
+          </SendWhileRunningProvider>
         </UserTodoProvider>
       </SessionContextProvider>
     </SessionMenuCapabilitiesCacheProvider>

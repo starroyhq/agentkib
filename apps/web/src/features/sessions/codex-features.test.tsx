@@ -1,7 +1,7 @@
 import userEvent from "@testing-library/user-event";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { composerAddCopy } from "@agentkib/session-ui";
+import { composerAddCopy, SendWhileRunningProvider } from "@agentkib/session-ui";
 import {
   sessionProviderCapabilities,
   WebClient,
@@ -194,7 +194,7 @@ describe("Codex composer", () => {
     expect(state.runSessionAction).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps native stop available during compaction and allows queueing via the alternate shortcut", () => {
+  it("keeps native stop available during compaction and allows queueing via the alternate shortcut", async () => {
     state.current = { id: "s", agent: "codex" } as typeof state.current;
     state.message = "next";
     state.live = {
@@ -206,7 +206,16 @@ describe("Codex composer", () => {
     };
     state.canSend = false;
     state.canStop = true;
-    render(<SessionComposer />);
+    const source = {
+      sendWhileRunningPreference: async () => ({ preference: "steer" as const }),
+      onSendWhileRunningChanged: () => () => {},
+    };
+    render(
+      <SendWhileRunningProvider source={source}>
+        <SessionComposer />
+      </SendWhileRunningProvider>,
+    );
+    await act(async () => {});
     expect(screen.getByRole("button", { name: state.t.stop })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "更多操作" })).not.toBeInTheDocument();
     const input = screen.getByRole("textbox", { name: state.t.message });

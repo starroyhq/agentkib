@@ -67,6 +67,10 @@ export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from 
 export { hasOnlyCatalogScanProgress, type IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";
 export {
+  DEFAULT_SEND_WHILE_RUNNING,
+  isSendWhileRunning,
+  type SendWhileRunning,
+  type SendWhileRunningWrite,
   approvalRequiresFullCard,
   antigravityPermissionRequiresFullAccess,
   claudeModelDisplayName,
@@ -115,6 +119,9 @@ import {
   REMOTE_HEADERS,
   REMOTE_LEGACY_CODEX,
   REMOTE_REQUEST_PATH,
+  SEND_WHILE_RUNNING_CHANGED,
+  type SendWhileRunning,
+  type SendWhileRunningWrite,
   REMOTE_ROUTE,
   REMOTE_ROUTE_BASE,
   REMOTE_ROUTE_PREFIXES,
@@ -1128,6 +1135,7 @@ export interface ConversationClientBridge {
   ): Promise<UploadedAttachment>;
 }
 export class WebClient {
+  private readonly followUpListeners = new Set<() => void>();
   readonly connection: WebConnection;
   readonly origin: string;
   csrfToken = "";
@@ -1293,6 +1301,19 @@ export class WebClient {
     const { bearerToken: _credential, ...publicAccess } = result;
     return publicAccess;
   }
+  sendWhileRunningPreference(update?: SendWhileRunningWrite, signal?: AbortSignal) {
+    return this.request<{ preference: SendWhileRunning | null }>(
+      REMOTE_REQUEST_PATH.sendWhileRunningPreference,
+      update,
+      signal,
+    );
+  }
+  onSendWhileRunningChanged(listener: () => void) {
+    this.followUpListeners.add(listener);
+    return () => {
+      this.followUpListeners.delete(listener);
+    };
+  }
   stream(
     sessionId: string,
     handlers: SessionStreamHandlers,
@@ -1316,7 +1337,16 @@ export class WebClient {
     const path = `${REMOTE_ROUTE_BASE}${REMOTE_ROUTE.stream}?${query}`;
     return openWebSessionStream(
       path,
-      handlers,
+      !sessionId
+        ? {
+            ...handlers,
+            event: (type, payload) => {
+              if (type === SEND_WHILE_RUNNING_CHANGED || type === "session-ready")
+                for (const listener of this.followUpListeners) listener();
+              return handlers.event(type, payload);
+            },
+          }
+        : handlers,
       (streamPath, signal) => {
         const lan = this.connection.type === "lan-http";
         if (lan && (!this.bearerToken || !this.compatible))

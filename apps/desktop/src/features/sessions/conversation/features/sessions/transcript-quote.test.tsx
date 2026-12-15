@@ -15,7 +15,9 @@ import {
   matchesQuoteShortcut,
   quoteShortcutSpec,
 } from "@agentkib/session-ui";
+import { initializeI18n } from "@/core/i18n";
 import { matchesShortcut, shortcutDefinitions } from "@/core/keyboard-shortcuts";
+import { ShortcutHelpDialog } from "@/features/app/ShortcutHelpDialog";
 
 const labels = {
   process: "执行过程",
@@ -196,6 +198,16 @@ describe("transcript quote formatting and draft insertion", () => {
       null,
     );
     expect(secondQuote.text).toBe(`${quote}\n\n> 第二段\n>\n> — Agent · 10:01\n\n`);
+
+    // F2: caret must cross reused paragraph newlines so subsequent typing lands before DEF
+    const noNewline = insertQuoteIntoDraft("ABCDEF", quote, { start: 3, end: 3 });
+    const oneNewline = insertQuoteIntoDraft("ABC\nDEF", quote, { start: 3, end: 3 });
+    const twoNewlines = insertQuoteIntoDraft("ABC\n\nDEF", quote, { start: 3, end: 3 });
+    const expectedText = `ABC\n\n${quote}\n\nDEF`;
+    const expectedCaret = expectedText.indexOf("DEF");
+    expect(noNewline).toEqual({ text: expectedText, caret: expectedCaret });
+    expect(oneNewline).toEqual({ text: expectedText, caret: expectedCaret });
+    expect(twoNewlines).toEqual({ text: expectedText, caret: expectedCaret });
   });
 });
 
@@ -208,7 +220,7 @@ describe("transcript quote shortcut conflict checks", () => {
         metaKey: platform === "macos",
         ctrlKey: platform !== "macos",
         shiftKey: spec.shift,
-        altKey: false,
+        altKey: spec.alt,
       };
       expect(
         matchesQuoteShortcut(syntheticEvent, "desktop", platform === "macos" ? "macos" : "other"),
@@ -221,9 +233,10 @@ describe("transcript quote shortcut conflict checks", () => {
     expect(formatQuoteShortcut("desktop", "other")).toBe("Ctrl+L");
   });
 
-  it("uses Cmd/Ctrl+Shift+L on Web to avoid browser address bar Cmd/Ctrl+L conflict", () => {
-    expect(formatQuoteShortcut("web", "macos")).toBe("⌘⇧L");
-    expect(formatQuoteShortcut("web", "other")).toBe("Ctrl+Shift+L");
+  it("uses Option/Alt+Shift+Q on Web to avoid browser Cmd/Ctrl+L and Cmd/Ctrl+Shift+L conflicts", () => {
+    expect(formatQuoteShortcut("web", "macos")).toBe("⌥⇧Q");
+    expect(formatQuoteShortcut("web", "other")).toBe("Alt+Shift+Q");
+    // Browser-reserved Cmd+L, Cmd+Shift+L, Ctrl+L, Ctrl+Shift+L must not fire on Web
     expect(
       matchesQuoteShortcut(
         { key: "l", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false },
@@ -237,7 +250,45 @@ describe("transcript quote shortcut conflict checks", () => {
         "web",
         "macos",
       ),
+    ).toBe(false);
+    expect(
+      matchesQuoteShortcut(
+        { key: "l", metaKey: false, ctrlKey: true, shiftKey: true, altKey: false },
+        "web",
+        "other",
+      ),
+    ).toBe(false);
+    // macOS Option+Shift+Q produces composed key "Œ" with code "KeyQ"
+    expect(
+      matchesQuoteShortcut(
+        { key: "Œ", code: "KeyQ", metaKey: false, ctrlKey: false, shiftKey: true, altKey: true },
+        "web",
+        "macos",
+      ),
     ).toBe(true);
+    // Standard Alt+Shift+Q on Windows/Linux and synthetic key "q"
+    expect(
+      matchesQuoteShortcut(
+        { key: "Q", code: "KeyQ", metaKey: false, ctrlKey: false, shiftKey: true, altKey: true },
+        "web",
+        "other",
+      ),
+    ).toBe(true);
+    expect(
+      matchesQuoteShortcut(
+        { key: "q", metaKey: false, ctrlKey: false, shiftKey: true, altKey: true },
+        "web",
+        "macos",
+      ),
+    ).toBe(true);
+    // Must not fire when Cmd or Ctrl is also held (e.g. macOS Cmd+Opt+Shift+Q log out)
+    expect(
+      matchesQuoteShortcut(
+        { key: "Œ", code: "KeyQ", metaKey: true, ctrlKey: false, shiftKey: true, altKey: true },
+        "web",
+        "macos",
+      ),
+    ).toBe(false);
   });
 });
 
@@ -579,5 +630,368 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
       "前文\n\n> 第一段正文\n>\n> 第二段正文\n>\n> — Agent Alpha\n\n后文",
     );
     expect(document.activeElement).toBe(textarea);
+  });
+
+  it("F1: ignores inline queue textarea selection, interaction, and enabled state when quoting into the main composer", () => {
+    function QueueComposerHarness({ mainBusy = false }: { mainBusy?: boolean }) {
+      const viewportRef = useRef<HTMLElement | null>(null);
+      const [message, setMessage] = useState("ABCDEFGHIJ");
+      const [queueDraft, setQueueDraft] = useState("later");
+      return (
+        <SessionDetail
+          layout="desktop"
+          sessionId="s-queue"
+          locale="zh-CN"
+          labels={labels}
+          jumpLabel="回到最新"
+          viewportRef={viewportRef}
+          history={{
+            page: {
+              events: [
+                {
+                  id: "a1",
+                  kind: "agent-message",
+                  content: "exact output",
+                  attachment_count: 0,
+                  truncated: false,
+                },
+              ],
+              warnings: [],
+            },
+          }}
+          quote={{
+            agentLabel: "Agent Alpha",
+            message,
+            onChangeMessage: setMessage,
+          }}
+          composer={
+            <BasicSessionComposer
+              sessionId="s-queue"
+              locale="zh-CN"
+              labels={labels}
+              value={message}
+              busy={mainBusy}
+              canSend={!mainBusy}
+              canStop={false}
+              onChange={setMessage}
+              onSend={vi.fn(async () => {})}
+              onStop={vi.fn()}
+              references={null}
+              contextUsage={null}
+              beforeComposer={
+                <form>
+                  <textarea
+                    data-slot="textarea"
+                    aria-label="编辑待投项"
+                    value={queueDraft}
+                    onChange={(event) => setQueueDraft(event.currentTarget.value)}
+                  />
+                </form>
+              }
+            />
+          }
+        />
+      );
+    }
+
+    const view = render(<QueueComposerHarness />);
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+
+    // Select "ate" [1,4) inside the queue editor rendered before the main composer
+    const queueTextarea = screen.getByLabelText("编辑待投项") as HTMLTextAreaElement;
+    const mainTextarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    fireEvent.focus(queueTextarea);
+    queueTextarea.setSelectionRange(1, 4);
+    fireEvent.select(queueTextarea);
+
+    const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+    const textNode = findTextNode(bubble, "exact output");
+    selectDomRange(textNode, 0, textNode, textNode.data.length, makeRect(200));
+    fireEvent.mouseUp(bubble);
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+
+    // Main draft must append cleanly without deleting "BCD"; focus goes to main composer
+    expect(mainTextarea.value).toBe("ABCDEFGHIJ\n\n> exact output\n>\n> — Agent Alpha\n\n");
+    expect(queueTextarea.value).toBe("later");
+    expect(document.activeElement).toBe(mainTextarea);
+
+    // Subcase 2: main composer caret previously placed at "ABC|DEFGHIJ", then queue selects [1,4)
+    fireEvent.change(mainTextarea, { target: { value: "ABCDEFGHIJ" } });
+    fireEvent.focus(mainTextarea);
+    mainTextarea.setSelectionRange(3, 3);
+    fireEvent.select(mainTextarea);
+    fireEvent.focus(queueTextarea);
+    queueTextarea.setSelectionRange(1, 4);
+    fireEvent.select(queueTextarea);
+    viewport.focus();
+    selectDomRange(textNode, 0, textNode, textNode.data.length, makeRect(200));
+    fireEvent.mouseUp(bubble);
+    fireEvent.keyDown(window, { key: "l", metaKey: true });
+    expect(mainTextarea.value).toBe("ABC\n\n> exact output\n>\n> — Agent Alpha\n\nDEFGHIJ");
+    expect(queueTextarea.value).toBe("later");
+    expect(document.activeElement).toBe(mainTextarea);
+
+    // Subcase 3: main composer disabled while queue editor stays enabled must disable quoting
+    view.rerender(<QueueComposerHarness mainBusy />);
+    selectDomRange(textNode, 0, textNode, textNode.data.length, makeRect(200));
+    fireEvent.mouseUp(bubble);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+  });
+
+  it("F4: refocuses the main textarea and collapses selection when quoting identical text over a full selection", () => {
+    const initialQuote = "> 重复引用\n>\n> — Agent Alpha\n\n";
+    const view = render(
+      <DemoReader
+        initialDraft={initialQuote}
+        events={[
+          {
+            id: "a-same",
+            kind: "agent-message",
+            content: "重复引用",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    fireEvent.focus(textarea);
+    textarea.setSelectionRange(0, initialQuote.length);
+    fireEvent.select(textarea);
+
+    // Blur to transcript section as happens when dragging text in the transcript
+    viewport.focus();
+    expect(document.activeElement).toBe(viewport);
+
+    const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+    const textNode = findTextNode(bubble, "重复引用");
+    selectDomRange(textNode, 0, textNode, textNode.data.length, makeRect(200));
+    fireEvent.mouseUp(bubble);
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+
+    expect(textarea.value).toBe(initialQuote);
+    expect(document.activeElement).toBe(textarea);
+    expect(textarea.selectionStart).toBe(initialQuote.length);
+    expect(textarea.selectionEnd).toBe(initialQuote.length);
+  });
+
+  it("F5: ignores code toolbar labels on direct selection and excludes code copy-failure status text", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const view = render(
+      <DemoReader
+        events={[
+          {
+            id: "a-chrome",
+            kind: "agent-message",
+            content: "代码前正文\n\n```ts\nconst ok = 1;\n```\n\n代码后正文",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+
+    // Selecting strictly the language label "TypeScript" inside the toolbar must NOT activate toolbar
+    const langLabel = view.container.querySelector<HTMLElement>(
+      ".session-code-block-language span",
+    )!;
+    const langText = langLabel.firstChild!;
+    selectDomRange(langText, 0, langText, (langText.textContent ?? "").length, makeRect(180));
+    fireEvent.mouseUp(langLabel);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // Trigger copy failure so .session-code-block-error renders visible error text
+    const copyButton = view.container.querySelector<HTMLButtonElement>(
+      ".session-code-block-actions button:last-of-type",
+    )!;
+    await act(async () => {
+      fireEvent.click(copyButton);
+      await Promise.resolve();
+    });
+    const errorEl = view.container.querySelector<HTMLElement>(".session-code-block-error")!;
+    expect(errorEl.textContent?.trim()).toBeTruthy();
+
+    // Selecting across prose before code through prose after code must exclude the copy-failure message
+    const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+    const beforeText = findTextNode(bubble, "代码前正文");
+    const afterText = findTextNode(bubble, "代码后正文");
+    selectDomRange(beforeText, 0, afterText, afterText.data.length, makeRect(200));
+    fireEvent.mouseUp(bubble);
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    expect(textarea.value).toBe(
+      "> 代码前正文\n>\n> const ok = 1;\n>\n> 代码后正文\n>\n> — Agent Alpha\n\n",
+    );
+    expect(textarea.value).not.toContain(errorEl.textContent!.trim());
+    expect(textarea.value).not.toContain("TypeScript");
+  });
+
+  it("F6: preserves selected leading blank lines inside code blocks and multiple blank lines in mixed prose+code selections", () => {
+    const view = render(
+      <DemoReader
+        events={[
+          {
+            id: "a-blank-code",
+            kind: "agent-message",
+            content:
+              "前段说明\n\n```ts\nfunction demo() {\n  const first = 7;\n\n\n  return first;\n}\n```\n\n后段说明",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+
+    // Pure code selection starting right after "7;" -> "\n\n\n  return first;\n}"
+    const codeEl = view.container.querySelector<HTMLElement>(
+      "pre.session-code-block-content code",
+    )!;
+    const blankNode = findTextNode(codeEl, ";\n\n\n");
+    const semiOffset = blankNode.data.indexOf(";") + 1;
+    selectDomRange(blankNode, semiOffset, codeEl, codeEl.childNodes.length, makeRect(200));
+    fireEvent.mouseUp(codeEl);
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    expect(textarea.value).toBe(">\n>\n>\n>   return first;\n> }\n>\n> — Agent Alpha\n\n");
+
+    // Reset draft and test mixed prose + code selection preserving both blank lines inside code
+    fireEvent.change(textarea, { target: { value: "" } });
+    const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+    const beforeText = findTextNode(bubble, "前段说明");
+    const afterText = findTextNode(bubble, "后段说明");
+    selectDomRange(beforeText, 0, afterText, afterText.data.length, makeRect(200));
+    fireEvent.mouseUp(bubble);
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+
+    expect(textarea.value).toBe(
+      "> 前段说明\n>\n> function demo() {\n>   const first = 7;\n>\n>\n>   return first;\n> }\n>\n> 后段说明\n>\n> — Agent Alpha\n\n",
+    );
+  });
+
+  it("F7: dismisses toolbar and blocks commit when nested code block scrolls selection horizontally out of view", () => {
+    const view = render(
+      <DemoReader
+        events={[
+          {
+            id: "a-horiz",
+            kind: "agent-message",
+            content: "```ts\nconst word = 'very long horizontal line for overflow testing';\n```",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 1280, 720);
+
+    const pre = view.container.querySelector<HTMLElement>("pre.session-code-block-content")!;
+    pre.style.overflowX = "auto";
+    pre.getBoundingClientRect = () => makeRect(180, 260, 760, 80);
+
+    const codeText = findTextNode(pre, "const");
+    let selectionRect = makeRect(200, 280, 70, 20);
+    const range = selectDomRange(codeText, 0, codeText, codeText.data.length, selectionRect);
+    range.getBoundingClientRect = () => selectionRect;
+    range.getClientRects = () => [selectionRect] as unknown as DOMRectList;
+
+    fireEvent.mouseUp(pre);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+
+    // Horizontal scroll moves selection rect to [41, 111], still inside viewport [0,1280] but outside <pre> [260,1020]
+    selectionRect = makeRect(200, 41, 70, 20);
+    fireEvent.scroll(pre);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // Shortcut while scrolled out must NOT insert anything
+    fireEvent.keyDown(window, { key: "l", metaKey: true });
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    expect(textarea.value).toBe("");
+
+    // Pre-commit visibility re-check: even if geometry leaves <pre> bounds without a scroll event, clicking Quote aborts
+    selectionRect = makeRect(200, 280, 70, 20);
+    fireEvent.mouseUp(pre);
+    const quoteButton = screen.getByRole("button", { name: /引用/ });
+    selectionRect = makeRect(200, -359, 70, 20);
+    fireEvent.click(quoteButton);
+    expect(textarea.value).toBe("");
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+  });
+
+  it("S1: blocks underlying quote shortcut when a real ShortcutHelpDialog modal is open", () => {
+    initializeI18n("zh-CN");
+    function ModalHarness() {
+      const [helpOpen, setHelpOpen] = useState(false);
+      return (
+        <>
+          <DemoReader
+            initialDraft="Original"
+            events={[
+              {
+                id: "a-modal",
+                kind: "agent-message",
+                content: "底层会话正文",
+                attachment_count: 0,
+                truncated: false,
+              },
+            ]}
+          />
+          <button type="button" onClick={() => setHelpOpen(true)}>
+            打开帮助
+          </button>
+          <ShortcutHelpDialog open={helpOpen} onOpenChange={setHelpOpen} />
+        </>
+      );
+    }
+
+    const view = render(<ModalHarness />);
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+
+    const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+    const textNode = findTextNode(bubble, "底层会话正文");
+    selectDomRange(textNode, 0, textNode, textNode.data.length, makeRect(200));
+    fireEvent.mouseUp(bubble);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+
+    // Open real ShortcutHelpDialog (uses @agentkib/ui Dialog with data-slot="dialog-content"[data-open], no aria-modal)
+    fireEvent.click(screen.getByRole("button", { name: "打开帮助" }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveAttribute("data-slot", "dialog-content");
+    expect(dialog).toHaveAttribute("data-open");
+    expect(dialog).not.toHaveAttribute("aria-modal", "true");
+
+    const closeButton = dialog.querySelector<HTMLButtonElement>("button")!;
+    closeButton.focus();
+
+    // Pressing Cmd+L (macOS) or Ctrl+L (Windows) while dialog is open must NOT mutate draft or steal focus
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    fireEvent.keyDown(closeButton, { key: "l", metaKey: true });
+    expect(textarea.value).toBe("Original");
+    expect(document.activeElement).not.toBe(textarea);
+
+    document.documentElement.dataset.platform = "windows";
+    fireEvent.keyDown(closeButton, { key: "l", ctrlKey: true });
+    expect(textarea.value).toBe("Original");
+    expect(document.activeElement).not.toBe(textarea);
   });
 });

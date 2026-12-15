@@ -5,10 +5,11 @@ export type QuotePlatform = "macos" | "other";
 export type QuoteMessageRole = "user" | "assistant";
 
 export interface QuoteShortcutSpec {
-  key: "l";
-  primary: true;
+  key: "l" | "q";
+  code: "KeyL" | "KeyQ";
+  primary: boolean;
   shift: boolean;
-  alt: false;
+  alt: boolean;
 }
 
 export interface TranscriptQuoteSelection {
@@ -17,6 +18,7 @@ export interface TranscriptQuoteSelection {
   timestamp?: string;
   inCodeBlock: boolean;
   rect: DOMRect;
+  anchorNode: Node;
 }
 
 export interface QuoteToolbarPosition {
@@ -77,17 +79,29 @@ export function detectQuotePlatform(): QuotePlatform {
 
 /**
  * Desktop uses Cmd/Ctrl+L (verified free of conflict across all registered desktop shortcuts
- * and native menus). Paired Web uses Cmd/Ctrl+Shift+L because browsers reserve Cmd/Ctrl+L
- * for focusing the location bar.
+ * and native menus). Paired Web uses Option/Alt+Shift+Q because browsers reserve Cmd/Ctrl+L
+ * (location bar) as well as Cmd+Shift+L (Safari Show Sidebar) and Ctrl+Shift+L (Edge Paste
+ * and Search), while Option/Alt+Shift+Q has no default binding across Safari, Chrome, Edge,
+ * Firefox, or this Web app.
  */
 export function quoteShortcutSpec(
   layout: QuoteLayout,
   _platform?: QuotePlatform,
 ): QuoteShortcutSpec {
+  if (layout === "web") {
+    return {
+      key: "q",
+      code: "KeyQ",
+      primary: false,
+      shift: true,
+      alt: true,
+    };
+  }
   return {
     key: "l",
+    code: "KeyL",
     primary: true,
-    shift: layout === "web",
+    shift: false,
     alt: false,
   };
 }
@@ -97,20 +111,38 @@ export function formatQuoteShortcut(
   platform: QuotePlatform = detectQuotePlatform(),
 ): string {
   const spec = quoteShortcutSpec(layout, platform);
-  if (platform === "macos") return spec.shift ? "⌘⇧L" : "⌘L";
-  return spec.shift ? "Ctrl+Shift+L" : "Ctrl+L";
+  if (layout === "web") {
+    return platform === "macos" ? "⌥⇧Q" : "Alt+Shift+Q";
+  }
+  return platform === "macos" ? `⌘${spec.key.toUpperCase()}` : `Ctrl+${spec.key.toUpperCase()}`;
 }
 
 export function matchesQuoteShortcut(
-  event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">,
+  event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey"> & {
+    code?: string;
+  },
   layout: QuoteLayout,
   platform: QuotePlatform = detectQuotePlatform(),
 ): boolean {
   const spec = quoteShortcutSpec(layout, platform);
-  const primaryPressed =
-    platform === "macos" ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-  if (!primaryPressed || event.altKey || event.shiftKey !== spec.shift) return false;
-  return event.key.toLowerCase() === spec.key;
+  if (spec.primary) {
+    const primaryPressed =
+      platform === "macos" ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+    if (!primaryPressed) return false;
+  } else if (event.metaKey || event.ctrlKey) {
+    return false;
+  }
+  if (event.altKey !== spec.alt || event.shiftKey !== spec.shift) return false;
+  if (event.key.toLowerCase() === spec.key) return true;
+  return spec.alt && event.code === spec.code;
+}
+
+const OPEN_MODAL_SELECTOR =
+  ':is([aria-modal="true"], dialog[open], [data-slot="dialog-content"][data-open], [data-slot="alert-dialog-content"][data-open], [role="dialog"][data-open], [role="alertdialog"][data-open]):not([hidden], [inert], [data-closed])';
+
+export function hasOpenQuoteBlockingModal(): boolean {
+  if (typeof document === "undefined") return false;
+  return Boolean(document.querySelector(OPEN_MODAL_SELECTOR));
 }
 
 export function isEditableEventTarget(target: EventTarget | null): boolean {
@@ -152,6 +184,7 @@ const BLOCK_TAGS = new Set([
 function isIgnoredChrome(element: Element): boolean {
   return (
     element.classList.contains("session-code-block-toolbar") ||
+    element.classList.contains("session-code-block-error") ||
     element.classList.contains("session-code-block-fold") ||
     element.classList.contains("session-code-block-fade") ||
     element.classList.contains("sr-only") ||
@@ -163,6 +196,16 @@ function isIgnoredChrome(element: Element): boolean {
 function closestElement(node: Node | null): Element | null {
   if (!node) return null;
   return node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+}
+
+function hasIgnoredChromeAncestor(element: Element | null, boundary?: Node | null): boolean {
+  let current: Element | null = element;
+  while (current) {
+    if (isIgnoredChrome(current)) return true;
+    if (boundary && current === boundary) break;
+    current = current.parentElement;
+  }
+  return false;
 }
 
 function closestMessageBody(node: Node | null, transcriptRoot: HTMLElement): HTMLElement | null {
@@ -181,64 +224,153 @@ function normalizeNewlines(value: string): string {
   return value.replace(/\r\n?/g, "\n");
 }
 
-function appendBlockBreak(parts: string[]): void {
-  if (!parts.length) return;
-  const last = parts[parts.length - 1]!;
-  if (!last.endsWith("\n")) parts.push("\n");
+interface TextChunk {
+  verbatim: boolean;
+  text: string;
 }
 
-function collectNodeText(node: Node, parts: string[], verbatim: boolean): void {
+function appendChunk(chunks: TextChunk[], text: string, verbatim: boolean): void {
+  if (!text) return;
+  const last = chunks[chunks.length - 1];
+  if (last && last.verbatim === verbatim) {
+    last.text += text;
+  } else {
+    chunks.push({ verbatim, text });
+  }
+}
+
+function appendBlockBreak(chunks: TextChunk[]): void {
+  if (!chunks.length) return;
+  const last = chunks[chunks.length - 1]!;
+  if (!last.text.endsWith("\n")) {
+    appendChunk(chunks, "\n", false);
+  }
+}
+
+function nodeOverlapsRange(range: Range, node: Node): boolean {
+  if (!node.parentNode) return true;
+  const nodeRange = document.createRange();
+  nodeRange.selectNode(node);
+  return (
+    range.compareBoundaryPoints(Range.START_TO_END, nodeRange) > 0 &&
+    range.compareBoundaryPoints(Range.END_TO_START, nodeRange) < 0
+  );
+}
+
+function sliceTextNodeByRange(textNode: Text, range: Range): string | null {
+  if (range.startContainer === textNode && range.endContainer === textNode) {
+    return textNode.data.slice(range.startOffset, range.endOffset);
+  }
+  if (range.startContainer === textNode) {
+    return textNode.data.slice(range.startOffset);
+  }
+  if (range.endContainer === textNode) {
+    return textNode.data.slice(0, range.endOffset);
+  }
+  if (!textNode.parentNode) return null;
+  const nodeRange = document.createRange();
+  nodeRange.selectNode(textNode);
+  if (
+    range.compareBoundaryPoints(Range.START_TO_START, nodeRange) <= 0 &&
+    range.compareBoundaryPoints(Range.END_TO_END, nodeRange) >= 0
+  ) {
+    return textNode.data;
+  }
+  return null;
+}
+
+function collectRangeNodeText(
+  node: Node,
+  range: Range,
+  chunks: TextChunk[],
+  verbatim: boolean,
+  isRoot: boolean,
+): void {
   if (node.nodeType === Node.TEXT_NODE) {
-    const raw = normalizeNewlines(node.textContent ?? "");
+    const sliced = sliceTextNodeByRange(node as Text, range);
+    if (!sliced) return;
+    const raw = normalizeNewlines(sliced);
     if (!raw) return;
     if (verbatim) {
-      parts.push(raw);
-    } else if (!/^\n+$/.test(raw) || parts.length > 0) {
-      parts.push(raw);
+      appendChunk(chunks, raw, true);
+    } else if (!/^\n+$/.test(raw) || chunks.length > 0) {
+      appendChunk(chunks, raw, false);
     }
     return;
   }
   if (node.nodeType !== Node.ELEMENT_NODE) return;
   const element = node as Element;
   if (isIgnoredChrome(element)) return;
+  if (!isRoot && !nodeOverlapsRange(range, element)) return;
 
   const tag = element.tagName;
   if (tag === "BR") {
-    parts.push("\n");
+    appendChunk(chunks, "\n", verbatim);
     return;
   }
 
   const nextVerbatim = verbatim || tag === "PRE";
-  const isBlock = BLOCK_TAGS.has(tag);
-  if (isBlock) appendBlockBreak(parts);
+  const isBlock = !verbatim && BLOCK_TAGS.has(tag);
+  if (isBlock) appendBlockBreak(chunks);
 
-  if ((tag === "TD" || tag === "TH") && element.previousElementSibling) {
-    parts.push("\t");
+  if (
+    (tag === "TD" || tag === "TH") &&
+    element.previousElementSibling &&
+    chunks.length > 0 &&
+    !chunks[chunks.length - 1]!.text.endsWith("\n")
+  ) {
+    appendChunk(chunks, "\t", verbatim);
   }
 
-  const beforeCount = parts.length;
+  const beforeChunks = chunks.length;
+  const beforeLastLength = beforeChunks > 0 ? chunks[beforeChunks - 1]!.text.length : 0;
   for (const child of Array.from(element.childNodes)) {
-    collectNodeText(child, parts, nextVerbatim);
+    collectRangeNodeText(child, range, chunks, nextVerbatim, false);
   }
-  if (isBlock && parts.length > beforeCount) {
-    appendBlockBreak(parts);
+  const addedContent =
+    chunks.length > beforeChunks ||
+    (beforeChunks > 0 && chunks[beforeChunks - 1]!.text.length > beforeLastLength);
+  if (isBlock && addedContent) {
+    appendBlockBreak(chunks);
   }
 }
 
-export function extractRangeText(range: Range, inCodeBlock: boolean): string {
-  const fragment = range.cloneContents();
-  const parts: string[] = [];
-  for (const child of Array.from(fragment.childNodes)) {
-    collectNodeText(child, parts, inCodeBlock);
+export function extractRangeText(
+  range: Range,
+  inCodeBlock: boolean,
+  boundary?: Node | null,
+): string {
+  const root = range.commonAncestorContainer;
+  if (hasIgnoredChromeAncestor(closestElement(root), boundary)) {
+    return "";
   }
-  const joined = parts.join("");
+  const chunks: TextChunk[] = [];
+  collectRangeNodeText(root, range, chunks, inCodeBlock, true);
   if (inCodeBlock) {
-    return joined.replace(/^\n+|\n+$/g, "");
+    return chunks.map((chunk) => chunk.text).join("");
   }
-  return joined
-    .replace(/\n{3,}/g, "\n\n")
-    .replace(/^\n+|\n+$/g, "")
-    .trim();
+  const normalized = chunks.map((chunk) =>
+    chunk.verbatim ? chunk : { verbatim: false, text: chunk.text.replace(/\n{3,}/g, "\n\n") },
+  );
+  while (normalized.length > 0 && !normalized[0]!.verbatim) {
+    const trimmed = normalized[0]!.text.replace(/^\s+/, "");
+    if (!trimmed) {
+      normalized.shift();
+    } else {
+      normalized[0] = { verbatim: false, text: trimmed };
+      break;
+    }
+  }
+  while (normalized.length > 0 && !normalized[normalized.length - 1]!.verbatim) {
+    const trimmed = normalized[normalized.length - 1]!.text.replace(/\s+$/, "");
+    if (!trimmed) {
+      normalized.pop();
+    } else {
+      normalized[normalized.length - 1] = { verbatim: false, text: trimmed };
+      break;
+    }
+  }
+  return normalized.map((chunk) => chunk.text).join("");
 }
 
 function measureSingleRange(range: Range): DOMRect | null {
@@ -318,7 +450,7 @@ export function resolveTranscriptQuoteSelection(
   const startPre = closestPreElement(targetRange.startContainer, firstBubble);
   const endPre = closestPreElement(targetRange.endContainer, firstBubble);
   const inCodeBlock = Boolean(startPre && startPre === endPre);
-  const text = extractRangeText(targetRange, inCodeBlock);
+  const text = extractRangeText(targetRange, inCodeBlock, firstBubble);
   if (!text.trim()) return null;
 
   const rect = measureRangeRect(targetRange, range);
@@ -326,7 +458,83 @@ export function resolveTranscriptQuoteSelection(
 
   const role: QuoteMessageRole = firstBubble.dataset.quoteRole === "user" ? "user" : "assistant";
   const timestamp = firstBubble.dataset.quoteTimestamp || undefined;
-  return { text, role, timestamp, inCodeBlock, rect };
+  return {
+    text,
+    role,
+    timestamp,
+    inCodeBlock,
+    rect,
+    anchorNode: targetRange.commonAncestorContainer,
+  };
+}
+
+function clipsOverflow(value: string): boolean {
+  return value === "hidden" || value === "auto" || value === "scroll" || value === "clip";
+}
+
+export function computeVisibleClipRect(
+  anchorNode: Node | null,
+  viewport: HTMLElement | null,
+  windowWidth: number,
+  windowHeight: number,
+): DOMRect | null {
+  let left = 0;
+  let top = 0;
+  let right = windowWidth;
+  let bottom = windowHeight;
+  let sawViewport = false;
+
+  const intersectBoth = (rect: DOMRect) => {
+    left = Math.max(left, rect.left);
+    right = Math.min(right, rect.right);
+    top = Math.max(top, rect.top);
+    bottom = Math.min(bottom, rect.bottom);
+  };
+
+  let current: Element | null = closestElement(anchorNode);
+  while (current && current !== document.body && current !== document.documentElement) {
+    if (viewport && current === viewport) {
+      sawViewport = true;
+      const rect = current.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) intersectBoth(rect);
+    } else if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      const style = window.getComputedStyle(current);
+      const clipX = clipsOverflow(style.overflowX || style.overflow);
+      const clipY = clipsOverflow(style.overflowY || style.overflow);
+      if (clipX || clipY) {
+        const rect = current.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          if (clipX) {
+            left = Math.max(left, rect.left);
+            right = Math.min(right, rect.right);
+          }
+          if (clipY) {
+            top = Math.max(top, rect.top);
+            bottom = Math.min(bottom, rect.bottom);
+          }
+        }
+      }
+    }
+    current = current.parentElement;
+  }
+
+  if (viewport && !sawViewport) {
+    const rect = viewport.getBoundingClientRect();
+    if (rect.width > 0 || rect.height > 0) intersectBoth(rect);
+  }
+
+  if (right <= left || bottom <= top) return null;
+  return {
+    x: left,
+    y: top,
+    top,
+    left,
+    right,
+    bottom,
+    width: right - left,
+    height: bottom - top,
+    toJSON: () => ({}),
+  } as DOMRect;
 }
 
 export function computeQuoteToolbarPosition(
@@ -334,13 +542,16 @@ export function computeQuoteToolbarPosition(
   viewportRect: DOMRect | null,
   windowWidth: number,
   windowHeight: number,
+  clipRect?: DOMRect | null,
 ): QuoteToolbarPosition | null {
-  if (viewportRect) {
+  if (clipRect === null) return null;
+  const visibilityRect = clipRect ?? viewportRect;
+  if (visibilityRect) {
     if (
-      selectionRect.bottom <= viewportRect.top ||
-      selectionRect.top >= viewportRect.bottom ||
-      selectionRect.right <= viewportRect.left ||
-      selectionRect.left >= viewportRect.right
+      selectionRect.bottom <= visibilityRect.top ||
+      selectionRect.top >= visibilityRect.bottom ||
+      selectionRect.right <= visibilityRect.left ||
+      selectionRect.left >= visibilityRect.right
     ) {
       return null;
     }
@@ -349,17 +560,33 @@ export function computeQuoteToolbarPosition(
   const gap = 8;
   const toolbarHeight = 36;
   const edgePadding = 76;
-  const boundTop = viewportRect ? viewportRect.top : 0;
-  const boundBottom = viewportRect ? viewportRect.bottom : windowHeight;
-  const boundLeft = viewportRect ? viewportRect.left : 0;
-  const boundRight = viewportRect ? viewportRect.right : windowWidth;
+  const hasViewportBounds = Boolean(
+    viewportRect && (viewportRect.width > 0 || viewportRect.height > 0),
+  );
+  const boundTop = hasViewportBounds ? viewportRect!.top : 0;
+  const boundBottom = hasViewportBounds ? viewportRect!.bottom : windowHeight;
+  const boundLeft = hasViewportBounds ? viewportRect!.left : 0;
+  const boundRight = hasViewportBounds ? viewportRect!.right : windowWidth;
 
-  const fitsAbove = selectionRect.top - boundTop >= toolbarHeight + gap + 4;
+  const visibleTop = visibilityRect
+    ? Math.max(selectionRect.top, visibilityRect.top)
+    : selectionRect.top;
+  const visibleBottom = visibilityRect
+    ? Math.min(selectionRect.bottom, visibilityRect.bottom)
+    : selectionRect.bottom;
+  const visibleLeft = visibilityRect
+    ? Math.max(selectionRect.left, visibilityRect.left)
+    : selectionRect.left;
+  const visibleRight = visibilityRect
+    ? Math.min(selectionRect.right, visibilityRect.right)
+    : selectionRect.right;
+
+  const fitsAbove = visibleTop - boundTop >= toolbarHeight + gap + 4;
   const placement: "above" | "below" = fitsAbove ? "above" : "below";
   const top = fitsAbove
-    ? selectionRect.top - gap
-    : Math.min(selectionRect.bottom + gap, Math.max(boundTop + gap, boundBottom - toolbarHeight));
-  const rawCenter = selectionRect.left + selectionRect.width / 2;
+    ? visibleTop - gap
+    : Math.min(visibleBottom + gap, Math.max(boundTop + gap, boundBottom - toolbarHeight));
+  const rawCenter = (visibleLeft + visibleRight) / 2;
   const minLeft = boundLeft + edgePadding;
   const maxLeft = Math.max(minLeft, boundRight - edgePadding);
   const left = Math.min(maxLeft, Math.max(minLeft, rawCenter));
@@ -433,6 +660,6 @@ export function insertQuoteIntoDraft(
           : "\n\n";
 
   const text = `${before}${prefix}${quoteBlock}${suffix}${after}`;
-  const caret = before.length + prefix.length + quoteBlock.length + suffix.length;
+  const caret = Math.min(text.length, before.length + prefix.length + quoteBlock.length + 2);
   return { text, caret };
 }

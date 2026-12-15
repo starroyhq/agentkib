@@ -39,6 +39,9 @@ type SessionDetailLabels = SessionTranscriptProps["labels"] & {
   earlier: string;
 };
 
+const MAIN_COMPOSER_TEXTAREA_SELECTOR =
+  '[data-slot="session-composer"] > textarea[data-slot="textarea"]';
+
 export interface SessionDetailProps {
   layout: "desktop" | "web";
   sessionId: string;
@@ -164,15 +167,16 @@ export function SessionDetail({
           : undefined;
   const composerRef = useRef<HTMLDivElement>(null);
   const [composerHeight, setComposerHeight] = useState(0);
+  const [quoteFocusTick, setQuoteFocusTick] = useState(0);
   const quoteRef = useRef(quote);
   const composerInteractedRef = useRef(false);
   const pendingQuoteCaretRef = useRef<{ expected: string; caret: number } | null>(null);
   const activeComposerTextarea = useCallback((): HTMLTextAreaElement | null => {
     const container = composerRef.current;
     if (!container) return null;
-    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[data-slot="textarea"]');
+    const textarea = container.querySelector<HTMLTextAreaElement>(MAIN_COMPOSER_TEXTAREA_SELECTOR);
     if (!textarea || textarea.disabled || textarea.readOnly) return null;
-    if (textarea.closest("[hidden]")) return null;
+    if (textarea.closest("[hidden], [inert]")) return null;
     return textarea;
   }, []);
   useLayoutEffect(() => {
@@ -190,7 +194,7 @@ export function SessionDetail({
     if (!textarea) return;
     textarea.focus({ preventScroll: true });
     textarea.setSelectionRange(pending.caret, pending.caret);
-  }, [activeComposerTextarea, quote?.message]);
+  }, [activeComposerTextarea, quote?.message, quoteFocusTick]);
   const handleTranscriptQuote = useCallback(
     (markdown: string) => {
       const currentQuote = quoteRef.current;
@@ -207,6 +211,7 @@ export function SessionDetail({
       pendingQuoteCaretRef.current = { expected: next.text, caret: next.caret };
       composerInteractedRef.current = true;
       currentQuote.onChangeMessage(next.text);
+      setQuoteFocusTick((tick) => tick + 1);
     },
     [activeComposerTextarea],
   );
@@ -319,18 +324,19 @@ export function SessionDetail({
       ref={composerRef}
       className="reader-composer relative z-10 shrink-0 px-3 pb-3 pt-2 md:px-6"
       onFocusCapture={(event) => {
-        if ((event.target as HTMLElement | null)?.matches?.('textarea[data-slot="textarea"]')) {
+        if ((event.target as HTMLElement | null)?.matches?.(MAIN_COMPOSER_TEXTAREA_SELECTOR)) {
           composerInteractedRef.current = true;
         }
       }}
       onSelectCapture={(event) => {
-        if ((event.target as HTMLElement | null)?.matches?.('textarea[data-slot="textarea"]')) {
+        if ((event.target as HTMLElement | null)?.matches?.(MAIN_COMPOSER_TEXTAREA_SELECTOR)) {
           composerInteractedRef.current = true;
         }
       }}
       onInputCapture={(event) => {
-        if ((event.target as HTMLElement | null)?.matches?.('textarea[data-slot="textarea"]')) {
+        if ((event.target as HTMLElement | null)?.matches?.(MAIN_COMPOSER_TEXTAREA_SELECTOR)) {
           composerInteractedRef.current = true;
+          pendingQuoteCaretRef.current = null;
         }
       }}
     >

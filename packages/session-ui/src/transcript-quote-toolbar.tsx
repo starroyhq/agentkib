@@ -2,9 +2,11 @@ import { Quote } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   computeQuoteToolbarPosition,
+  computeVisibleClipRect,
   detectQuotePlatform,
   formatQuoteShortcut,
   formatTranscriptQuote,
+  hasOpenQuoteBlockingModal,
   isEditableEventTarget,
   matchesQuoteShortcut,
   resolveTranscriptQuoteSelection,
@@ -51,50 +53,62 @@ export function TranscriptQuoteToolbar({
     onQuoteRef.current = onQuote;
   }, [active, canQuote, onQuote]);
 
-  const syncSelection = useCallback(() => {
-    if (canQuoteRef.current && !canQuoteRef.current()) {
-      setActive(null);
-      return;
-    }
+  const resolveActiveQuote = useCallback((): ActiveQuote | null => {
+    if (canQuoteRef.current && !canQuoteRef.current()) return null;
+    if (hasOpenQuoteBlockingModal()) return null;
     const selection = typeof document !== "undefined" ? document.getSelection() : null;
     const resolved = resolveTranscriptQuoteSelection(selection, transcriptRef.current);
-    if (!resolved) {
-      setActive(null);
-      return;
-    }
-    const viewport = viewportRef?.current;
+    if (!resolved) return null;
+    const viewport = viewportRef?.current ?? null;
+    const windowWidth = typeof window !== "undefined" ? window.innerWidth : 1024;
+    const windowHeight = typeof window !== "undefined" ? window.innerHeight : 768;
     const viewportRect = viewport ? viewport.getBoundingClientRect() : null;
+    const clipRect = computeVisibleClipRect(
+      resolved.anchorNode,
+      viewport,
+      windowWidth,
+      windowHeight,
+    );
     const position = computeQuoteToolbarPosition(
       resolved.rect,
       viewportRect,
-      typeof window !== "undefined" ? window.innerWidth : 1024,
-      typeof window !== "undefined" ? window.innerHeight : 768,
+      windowWidth,
+      windowHeight,
+      clipRect,
     );
-    if (!position) {
-      setActive(null);
-      return;
-    }
-    setActive({ selection: resolved, position });
+    if (!position) return null;
+    return { selection: resolved, position };
   }, [transcriptRef, viewportRef]);
 
+  const syncSelection = useCallback(() => {
+    setActive(resolveActiveQuote());
+  }, [resolveActiveQuote]);
+
+  useEffect(() => {
+    if (!activeRef.current) return;
+    if ((canQuoteRef.current && !canQuoteRef.current()) || hasOpenQuoteBlockingModal()) {
+      setActive(null);
+    }
+  }, [canQuote]);
+
   const commitQuote = useCallback(() => {
-    const current = activeRef.current;
-    if (!current) return;
-    if (canQuoteRef.current && !canQuoteRef.current()) {
+    if (!activeRef.current) return;
+    const fresh = resolveActiveQuote();
+    if (!fresh) {
       setActive(null);
       return;
     }
     const markdown = formatTranscriptQuote({
-      text: current.selection.text,
-      role: current.selection.role,
+      text: fresh.selection.text,
+      role: fresh.selection.role,
       agentLabel,
-      timestamp: current.selection.timestamp,
+      timestamp: fresh.selection.timestamp,
       locale,
     });
     document.getSelection()?.removeAllRanges();
     setActive(null);
     onQuoteRef.current(markdown);
-  }, [agentLabel, locale]);
+  }, [agentLabel, locale, resolveActiveQuote]);
 
   useEffect(() => {
     const root = transcriptRef.current;
@@ -131,38 +145,41 @@ export function TranscriptQuoteToolbar({
   }, [syncSelection, transcriptRef]);
 
   useEffect(() => {
+    const root = transcriptRef.current;
     const viewport = viewportRef?.current;
+    const scrollTarget =
+      viewport && root && viewport.contains(root) ? viewport : (root ?? viewport);
     const handleRelayout = () => {
       if (!activeRef.current) return;
       syncSelection();
     };
-    viewport?.addEventListener("scroll", handleRelayout, { passive: true });
+    scrollTarget?.addEventListener("scroll", handleRelayout, { capture: true, passive: true });
+    if (viewport && scrollTarget !== viewport) {
+      viewport.addEventListener("scroll", handleRelayout, { capture: true, passive: true });
+    }
     window.addEventListener("scroll", handleRelayout, { passive: true });
     window.addEventListener("resize", handleRelayout, { passive: true });
     return () => {
-      viewport?.removeEventListener("scroll", handleRelayout);
+      scrollTarget?.removeEventListener("scroll", handleRelayout, { capture: true });
+      if (viewport && scrollTarget !== viewport) {
+        viewport.removeEventListener("scroll", handleRelayout, { capture: true });
+      }
       window.removeEventListener("scroll", handleRelayout);
       window.removeEventListener("resize", handleRelayout);
     };
-  }, [syncSelection, viewportRef]);
+  }, [syncSelection, transcriptRef, viewportRef]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (!activeRef.current || event.defaultPrevented || event.isComposing || event.repeat) {
         return;
       }
+      if (hasOpenQuoteBlockingModal()) return;
       if (event.key === "Escape") {
         setActive(null);
         return;
       }
       if (isEditableEventTarget(event.target)) return;
-      if (
-        document.querySelector(
-          '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
-        )
-      ) {
-        return;
-      }
       const platform = detectQuotePlatform();
       if (!matchesQuoteShortcut(event, layout, platform)) return;
       event.preventDefault();

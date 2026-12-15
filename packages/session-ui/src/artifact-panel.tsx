@@ -331,15 +331,14 @@ export function ArtifactPanel({
               return true;
             }}
           >
-            <ArtifactPanelOpenContext value={open}>
-              {alternate ?? (
-                <ArtifactPanelLayoutContext value={{ canWiden, widened, toggleWiden }}>
-                  <FileContents open={open} releaseOnClose={releaseOnClose}>
-                    {children}
-                  </FileContents>
-                </ArtifactPanelLayoutContext>
-              )}
-            </ArtifactPanelOpenContext>
+            <ArtifactPanelOpenContext value={open}>{alternate}</ArtifactPanelOpenContext>
+            <div className={alternate ? "hidden" : "contents"} inert={!open || !!alternate}>
+              <ArtifactPanelLayoutContext value={{ canWiden, widened, toggleWiden }}>
+                <FileContents open={open} releaseOnClose={releaseOnClose}>
+                  {children}
+                </FileContents>
+              </ArtifactPanelLayoutContext>
+            </div>
           </SheetContent>
         </Sheet>
       )}

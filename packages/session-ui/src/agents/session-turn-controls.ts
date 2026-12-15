@@ -1,8 +1,9 @@
 import type { SessionMutation } from "../session-control";
 import {
+  ApiError,
+  REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   type Access,
-  type ApiError,
   type Live,
   type SessionAction,
   type SessionCapabilities,
@@ -10,6 +11,20 @@ import {
 } from "@agentkib/web-client";
 import { claudeTurnControls, isLegacyClaudeFollower } from "./claude-code/turn-controls";
 import { dshTurnControls } from "./deepseek-harness/turn-controls";
+
+export function isUnexecutedStaleControl(error: unknown, hostAdmission: boolean) {
+  return (
+    error instanceof ApiError &&
+    error.status === 409 &&
+    error.code === REMOTE_ERROR_CODES.staleState &&
+    error.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched &&
+    (hostAdmission
+      ? error.reason === REMOTE_ERROR_CODES.sendAdmissionUnsettled
+      : error.reason === undefined ||
+        error.reason === REMOTE_ERROR_CODES.staleState ||
+        error.reason === REMOTE_ERROR_CODES.staleClaudeRevision)
+  );
+}
 
 type ConnectionKind = NonNullable<SessionProviderDeclaration["connection"]>["kind"];
 

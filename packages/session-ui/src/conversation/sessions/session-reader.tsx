@@ -46,6 +46,7 @@ import { SessionInteractionDock } from "../../session-interaction-dock";
 import { useTranscriptPanelLinks } from "./use-transcript-panel-links";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
 import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
+import { registeredSessionQueue, sessionQueueNeedsResume } from "../../agents/session-queue";
 import {
   claudeComposerWriteLock,
   writerCleanupRestartRequired,
@@ -342,21 +343,34 @@ export function SessionReader({
       : null;
   const queueAgent = managedAgentOf(current?.agent);
   const queueSchedule = latestSessionSchedule(selected, selectedLive, session.capabilities);
-  const queuedNotice =
-    notice === "accepted" && session.noticeSource === "queue-add"
-      ? showsPausedSessionQueue(queueSchedule, selectedLive)
-        ? `${queuedSendLabel[locale]} · ${sessionAgentCopy[locale].queuePaused}`
-        : queuedSendLabel[locale]
-      : undefined;
+  const acceptedQueueAppend = notice === "accepted" && session.noticeSource === "queue-add";
+  const probeAcceptedQueue =
+    acceptedQueueAppend && registeredSessionQueue(queueAgent ?? undefined)?.serial;
   const queueProbe =
     online &&
     access?.device?.advancedControl &&
     queueAgent &&
-    queueSchedule &&
-    showsPausedSessionQueue(queueSchedule, selectedLive)
-      ? JSON.stringify([access.bootId, access.device.id, selected, queueSchedule.revision])
+    (probeAcceptedQueue || showsPausedSessionQueue(queueSchedule, selectedLive))
+      ? JSON.stringify([
+          access.bootId,
+          access.device.id,
+          selected,
+          selectedLive?.runtimeBootId,
+          queueSchedule?.revision,
+          probeAcceptedQueue,
+        ])
       : undefined;
-  const [queueEvidence, setQueueEvidence] = useState<{ probe: string; present: boolean }>();
+  const [queueEvidence, setQueueEvidence] = useState<{
+    probe: string;
+    present: boolean;
+    paused: boolean;
+  }>();
+  const currentQueueEvidence = queueEvidence?.probe === queueProbe ? queueEvidence : undefined;
+  const queuedNotice = acceptedQueueAppend
+    ? (currentQueueEvidence?.paused ?? showsPausedSessionQueue(queueSchedule, selectedLive))
+      ? `${queuedSendLabel[locale]} · ${sessionAgentCopy[locale].queuePaused}`
+      : queuedSendLabel[locale]
+    : undefined;
   const [inlineQueueRecovery, setInlineQueueRecovery] = useState<string>();
   useEffect(() => {
     if (!queueProbe || !queueAgent) return;
@@ -367,6 +381,7 @@ export function SessionReader({
           setQueueEvidence({
             probe: queueProbe,
             present: queue.data.some((item) => item.status !== "dispatched"),
+            paused: sessionQueueNeedsResume(queue),
           });
       },
       () => undefined,
@@ -445,18 +460,19 @@ export function SessionReader({
     noticeReason,
     hasSeparateBanner: !!banner,
   });
+  const queueDraftKept =
+    noticeReason === "queue-text-only" || noticeReason === "paused-queue-text-only";
   const slotNotDispatched =
     !pendingMessage?.recover &&
     !turnStartError &&
     !codexFollowUnavailable &&
     notice === "notDispatched" &&
     noticeReason !== "antigravity-acp-disabled" &&
-    noticeReason !== "queue-text-only" &&
+    !queueDraftKept &&
     !noticeExternallyHandled;
-  const refusalReason =
-    noticeReason === "queue-text-only"
-      ? noticeReason
-      : session.actionUnavailableReason || noticeReason;
+  const refusalReason = queueDraftKept
+    ? noticeReason
+    : session.actionUnavailableReason || noticeReason;
   const slotNotDispatchedIsSend =
     session.noticeSource === "send" ||
     session.noticeSource === "steer" ||
@@ -511,7 +527,7 @@ export function SessionReader({
       client={client}
       online={online}
       controlReady={session.controlReady}
-      hasPendingQueue={queueEvidence?.probe === queueProbe ? queueEvidence?.present : undefined}
+      hasPendingQueue={currentQueueEvidence?.present}
       inlineQueueRecovery={inlineQueueRecovery === selected}
       busy={busy}
       locale={locale}

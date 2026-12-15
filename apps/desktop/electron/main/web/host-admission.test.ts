@@ -20,7 +20,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import { CLAUDE_SEND_ADMISSION_PHASES, WEB_ADMISSION_RELEASED } from "./claude-dispatch";
-import { REMOTE_CAPABILITIES, REMOTE_FEATURE_VERSIONS } from "@agentkib/runtime-protocol";
+import {
+  ACP_SEND_QUEUE_CAPABILITY,
+  REMOTE_CAPABILITIES,
+  REMOTE_FEATURE_VERSIONS,
+} from "@agentkib/runtime-protocol";
 import { ClaudeHostScheduler, type ClaudeScheduledSession } from "./claude-scheduler";
 import { CLAUDE_LOCAL_OWNER } from "./local-claude";
 import { ownsScheduledDevice } from "./local-desktop";
@@ -86,6 +90,7 @@ async function fixture({
   claudeQueueRefusal,
   traceRequest,
   scheduler,
+  acpSendQueue = false,
 }: {
   lan?: boolean;
   elevatedCodexPolicy?: boolean;
@@ -117,6 +122,7 @@ async function fixture({
   claudeQueueRefusal?: "correlated" | "wrong-runtime";
   traceRequest?: (event: LocalRuntimeTraceEvent) => void;
   scheduler?: ClaudeHostScheduler;
+  acpSendQueue?: boolean;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agentkib-admission-"));
   fixtures.push(() => rm(root, { recursive: true, force: true }));
@@ -144,6 +150,7 @@ async function fixture({
   let settingsReads = 0;
   let acpCapabilityReads = 0;
   const queues = new Map<string, Record<string, unknown>[]>();
+  const pausedQueues = new Set<string>();
   const queueReads: Record<string, unknown>[] = [];
   const queueReceipts = new Map<
     string,
@@ -158,10 +165,15 @@ async function fixture({
     sharedControl,
     enableSerialSessionScheduler: !!scheduler,
     traceRequest,
-    ...(onSendWait && {
+    ...((onSendWait || acpSendQueue) && {
       scopeRuntime: () => ({
         boot: "fixture-runtime",
-        capabilities: [CLAUDE_SEND_ADMISSION_PHASES],
+        capabilities: [
+          ...(onSendWait ? [CLAUDE_SEND_ADMISSION_PHASES] : []),
+          ...(acpSendQueue
+            ? [REMOTE_CAPABILITIES.access.sendQueueVersion, ACP_SEND_QUEUE_CAPABILITY]
+            : []),
+        ],
       }),
     }),
     supportsCatalogScope: true,
@@ -229,6 +241,7 @@ async function fixture({
           executionMode: session.executionMode,
           features: {
             ...(live && { send: { available: live.sendEnabled ?? true } }),
+            ...(acpSendQueue && { attachments: { available: true } }),
             "queue-add": { available: true },
             compact: { available: true },
             ...(codexSettings &&
@@ -248,7 +261,12 @@ async function fixture({
       }
       if (input.operation === "queue-list") {
         queueReads.push(input);
-        return { data: queues.get(session.id) ?? [] };
+        return {
+          sessionId: session.id,
+          data: queues.get(session.id) ?? [],
+          paused: pausedQueues.has(session.id),
+          requiresResume: pausedQueues.has(session.id),
+        };
       }
       if (input.operation === "live")
         return {
@@ -467,6 +485,7 @@ async function fixture({
     sharedControl,
     hostDispatches,
     queues,
+    pausedQueues,
     queueReads,
     queueReceipts,
     moveSession(sessionId: string, workspaceId: string) {
@@ -512,6 +531,7 @@ describe("send recovery through the host admission routes", () => {
     "revoked workspace",
     "new boot",
   ] as const;
+  const pausedCases = ["paused while idle", "image with paused idle queue"] as const;
   const refusalReplies = [
     "same session",
     "different session",
@@ -523,7 +543,7 @@ describe("send recovery through the host admission routes", () => {
     providers.flatMap((provider) => [
       ...normalInterleavings.map((scenario) => ({ channel, provider, scenario })),
       ...(provider.needsSend
-        ? liveChanges
+        ? [...liveChanges, ...pausedCases]
             .filter((scenario) => scenario !== "revoked workspace" || channel === "paired Web")
             .map((scenario) => ({ channel, provider, scenario }))
         : []),
@@ -536,6 +556,8 @@ describe("send recovery through the host admission routes", () => {
   it.each(cases)("$channel $provider.agent: $scenario", async ({ channel, provider, scenario }) => {
     const sessionId = `${provider.agent}:allowed`;
     const text = "Follow up on the fixture";
+    const paused = pausedCases.some((value) => value === scenario);
+    const image = scenario === "image with paused idle queue";
     const livePath = `/live?sessionId=${encodeURIComponent(sessionId)}`;
     let live: Partial<Live> = {};
     const startTurn = () => {
@@ -549,8 +571,14 @@ describe("send recovery through the host admission routes", () => {
     const runtimeRefuses =
       refusalReplies.some((entry) => entry === scenario) || scenario === "unknown";
     const host = await fixture({
+      acpSendQueue: paused,
       liveObservation: () => live,
       onDispatch: async (body) => {
+        if (paused && body.operation === "queue-add") {
+          host.queues
+            .get(sessionId)!
+            .push({ id: String(body.requestId), text: body.text, status: "pending" });
+        }
         if (!runtimeRefuses || body.operation !== "send") return;
         startTurn();
         if (scenario === "missing receipt") return {};
@@ -582,6 +610,7 @@ describe("send recovery through the host admission routes", () => {
     const reads: Array<{ route: string; body: ResponseBody }> = [];
     const catalogRead = deferred();
     const selectedLiveRead = deferred();
+    const selectedCapabilitiesRead = deferred();
     const bridge: ConversationClientBridge = {
       async request<T>(path: string, body?: unknown) {
         const route = path.split("?")[0]!;
@@ -602,7 +631,16 @@ describe("send recovery through the host admission routes", () => {
           } as T;
         }
         if (route === "events") return { events: [], warnings: [] } as T;
-        if (!["send", "access", "live", "managed/capabilities", "managed/action"].includes(route))
+        if (
+          ![
+            "send",
+            "access",
+            "live",
+            "managed/capabilities",
+            "managed/action",
+            "managed/queue",
+          ].includes(route)
+        )
           return { available: false } as T;
 
         const first = route === "send" && writes.length === 0;
@@ -621,6 +659,7 @@ describe("send recovery through the host admission routes", () => {
           });
         else if (writes.length) reads.push({ route, body: response });
         if (route === "live") selectedLiveRead.resolve();
+        if (route === "managed/capabilities") selectedCapabilitiesRead.resolve();
 
         if (first && !runtimeRefuses) {
           if (scenario === "revoke" && device)
@@ -631,8 +670,12 @@ describe("send recovery through the host admission routes", () => {
             scenario === "revoked workspace"
           )
             host.moveSession(sessionId, "other");
-          if (scenario === "idle" || scenario === "moved while idle")
+          if (scenario === "idle" || scenario === "moved while idle" || paused)
             live = { revision: 6, status: "idle", sendEnabled: true };
+          if (paused) {
+            host.queues.set(sessionId, [{ id: "earlier", text: "Earlier", status: "pending" }]);
+            host.pausedQueues.add(sessionId);
+          }
         }
         if (typeof result.status !== "number" || result.status !== 200)
           throw decodeApiError(result.status ?? 500, response, { path: route });
@@ -674,11 +717,13 @@ describe("send recovery through the host admission routes", () => {
       view.result.current.choose(sessionId);
     });
     await act(async () => selectedLiveRead.promise);
+    if (image) await act(async () => selectedCapabilitiesRead.promise);
     expect(view.result.current.controlReady).toBe(true);
     act(() => view.result.current.setMessage(text));
     await act(async () => {
       await view.result.current.control("send", undefined, undefined, undefined, undefined, {
         draft: { message: text, references: [], preserveText: false },
+        ...(image && { attachmentIds: [randomUUID()] }),
       });
     });
 
@@ -690,7 +735,10 @@ describe("send recovery through the host admission routes", () => {
     const followUp =
       scenario === "idle"
         ? "send"
-        : scenario === "same session" || scenario === "another input" || scenario === "report"
+        : scenario === "same session" ||
+            scenario === "another input" ||
+            scenario === "report" ||
+            scenario === "paused while idle"
           ? "queue-add"
           : undefined;
     if (runtimeRefuses && !followUp) {
@@ -713,7 +761,7 @@ describe("send recovery through the host admission routes", () => {
       expect(writes).toHaveLength(2);
       expect(second).toMatchObject({
         operation: followUp,
-        body: { sessionId, text, expectedRevision: followUp === "send" ? 6 : 5 },
+        body: { sessionId, text, expectedRevision: followUp === "send" || paused ? 6 : 5 },
         status: 200,
         response: { accepted: true },
       });
@@ -724,6 +772,10 @@ describe("send recovery through the host admission routes", () => {
       ]);
       expect(view.result.current.message).toBe("");
       expect(view.result.current.noticeSource).toBe(followUp);
+      if (paused) {
+        expect(host.pausedQueues.has(sessionId)).toBe(true);
+        expect(host.queues.get(sessionId)?.map(({ text }) => text)).toEqual(["Earlier", text]);
+      }
       return;
     }
     if (scenario === "new boot")
@@ -744,6 +796,11 @@ describe("send recovery through the host admission routes", () => {
     expect(writes).toHaveLength(1);
     expect(host.dispatched).toHaveLength(0);
     expect(view.result.current.message).toBe(text);
+    if (image) {
+      expect(first?.body.attachmentIds).toEqual([expect.any(String)]);
+      expect(host.queues.get(sessionId)?.map(({ text }) => text)).toEqual(["Earlier"]);
+      expect(view.result.current.noticeReason).toBe("paused-queue-text-only");
+    }
   });
 });
 

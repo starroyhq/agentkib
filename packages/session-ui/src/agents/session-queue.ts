@@ -8,6 +8,7 @@ import {
   type SessionProviderDeclaration,
   type SessionQueueAction,
   type SessionQueueItem,
+  type SessionQueue,
 } from "@agentkib/web-client";
 import type { InteractionLocale } from "../interaction-model";
 import { claudeCodeQueuePanel } from "./claude-code/queue-panel";
@@ -172,6 +173,10 @@ export function canReadSessionQueue(
         features["queue-resume"]?.available === true ||
         features["queue-pause"]?.available === true))
   );
+}
+
+export function sessionQueueNeedsResume(queue?: SessionQueue) {
+  return queue?.requiresResume === true || queue?.paused === true;
 }
 
 export function queueItemPending(item: SessionQueueItem, panel: SessionQueuePanel) {

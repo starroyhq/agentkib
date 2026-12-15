@@ -4008,6 +4008,14 @@ describe("shared embedded conversation", () => {
       draft: "text",
     },
     { agent: "devin", executionMode: "devin-print", paused: true, status: "idle", draft: "text" },
+    { agent: "devin", executionMode: "devin-print", paused: true, status: "idle", draft: "image" },
+    {
+      agent: "antigravity",
+      executionMode: "acp-managed",
+      paused: true,
+      status: "idle",
+      draft: "image and text",
+    },
     {
       agent: "devin",
       executionMode: "devin-print",
@@ -4076,7 +4084,6 @@ describe("shared embedded conversation", () => {
               revision: 2,
               turnId: status === "running" ? "report" : undefined,
               sendEnabled: status === "idle",
-              schedule: { revision: 2, paused, reason: paused ? "user-paused" : null },
             }
           : shown;
       });
@@ -4090,25 +4097,26 @@ describe("shared embedded conversation", () => {
           attachments: { available: !changed },
           send: { available: !changed || status === "idle" },
           "queue-add": { available: true },
+          "queue-list": { available: true },
         },
       }));
       vi.spyOn(client, "sessionQueue").mockImplementation(async (sessionId) => ({
         sessionId,
         data: [],
-        paused,
-        requiresResume: paused,
+        paused: changed && paused,
+        requiresResume: changed && paused,
       }));
       const first = deferred<never>();
       const entered = deferred<void>();
       const historyRead = deferred<void>();
       const append = deferred<{ accepted: true }>();
-      const appendEntered = deferred<void>();
       const writes: Array<{ path: string; body: unknown }> = [];
       const perform = client.request.bind(client);
       vi.spyOn(client, "request").mockImplementation(
         async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
           if (path === "send") {
             writes.push({ path, body });
+            if (writes.length > 1) return { accepted: true } as T;
             entered.resolve();
             return first.promise;
           }
@@ -4117,7 +4125,6 @@ describe("shared embedded conversation", () => {
             (body as { operation?: string })?.operation === "queue-add"
           ) {
             writes.push({ path, body });
-            appendEntered.resolve();
             return (await append.promise) as T;
           }
           const result = await perform<T>(path, body, signal);
@@ -4206,7 +4213,9 @@ describe("shared embedded conversation", () => {
           );
         expect(
           screen.getByText(
-            "The queue only accepts plain text. Your draft is kept. Send it after this turn.",
+            paused
+              ? "The queue only accepts plain text. Your draft is kept. Resume the queue before sending."
+              : "The queue only accepts plain text. Your draft is kept. Send it after this turn.",
             { selector: "p" },
           ),
         ).toBeVisible();
@@ -4214,7 +4223,6 @@ describe("shared embedded conversation", () => {
         return;
       }
       await act(async () => {
-        await appendEntered.promise;
         append.resolve({ accepted: true });
         await append.promise;
       });

@@ -46,6 +46,7 @@ import { DEVIN_TURN_REASONS } from "./devin-terminal";
 import { refreshRefusedSend, retryBusyRead, type SessionRefresh } from "./session-read-retry";
 import {
   hostAdmitsManagedSend,
+  isUnexecutedStaleControl,
   sameModelSendState,
   sessionControlAvailability,
   sessionStopCapabilityAllows,
@@ -59,10 +60,10 @@ import {
 import { correlateSendPreviews } from "./send-preview-correlation";
 import {
   isHostQueuedSend,
-  isUnexecutedStaleControl,
   readBeforeSend,
   recoverRefusedSend,
   type SendAcknowledgement,
+  type SendQueueDraftRefusal,
 } from "./session-send-recovery";
 
 export interface OutcomeDraftItems {
@@ -151,7 +152,7 @@ export type NotDispatchedReason =
   | ClaudeCommandRefusal
   | ClaudeSettingsReason
   | AttachmentRefusal
-  | "queue-text-only"
+  | SendQueueDraftRefusal
   | DshCommandReason
   | DevinRefusal;
 /** Devin CLI's own refusals, explained under its composer (`DEVIN_TURN_REASONS`). */
@@ -1021,7 +1022,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     if (scope && sendingPreview && canRetainPreview) sendPreviews.put(scope, id, sendingPreview);
     if (preview) setPendingSend({ sessionId: id, ...(sendingPreview ?? preview) });
     let enteredTransport = false;
-    const retry: { queueState?: Live; refusal?: "queue-text-only" } = {};
+    const retry: { queueState?: Live; refusal?: SendQueueDraftRefusal } = {};
     try {
       if (
         !hostAdmission &&
@@ -1313,12 +1314,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
             stillCurrent: () => stillCurrent() && !blocksOutcome(id, kind),
             observedLive: () => liveValue.current,
             queueBlocked: () => blocksOutcome(id, "queue-add"),
-            readCapabilities: (agent) =>
-              readBeforeSend((signal) => client.sessionCapabilities(id, agent, signal)).catch(
-                () => undefined,
-              ),
+            readCapabilities: (agent, signal) => client.sessionCapabilities(id, agent, signal),
+            readQueue: (agent, signal) => client.sessionQueue(id, agent, signal),
           });
-          if (next === "queue-text-only") {
+          if (next === "queue-text-only" || next === "paused-queue-text-only") {
             retry.refusal = next;
             throw error;
           }

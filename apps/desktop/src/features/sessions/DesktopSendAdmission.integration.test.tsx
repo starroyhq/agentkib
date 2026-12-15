@@ -189,6 +189,13 @@ async function open(
           ],
         });
       if (operation === "events") return respond({ events: [...events], warnings: [] });
+      if (operation === "managed/queue")
+        return respond({
+          sessionId: shownLive.sessionId,
+          paused: false,
+          requiresResume: false,
+          data: [],
+        });
       if (operation === "managed/capabilities") {
         const hold = holdCapabilities;
         holdCapabilities = undefined;

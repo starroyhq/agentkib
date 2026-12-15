@@ -349,6 +349,8 @@ describe("user todo ledger", () => {
     }
     finishManagedCommand(root, requestId, ack);
     expect(readUserTodoDeliveryReceipt(root, binding)).toEqual({ state: "accepted" });
+    finishManagedCommand(root, requestId, { ...ack, deviceId, operation, status: "sent" });
+    expect(readUserTodoDeliveryReceipt(root, binding)).toEqual({ state: "accepted" });
   });
 
   it("counts active actions and projects source links only where they are readable", () => {

@@ -17,7 +17,10 @@ export function readUserTodoDeliveryReceipt(
     withManagedLedgerReader(dataDir, (database) => {
       const row = database
         .prepare(`SELECT phase, CASE WHEN json_valid(result) THEN result END AS result,
-          CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.runtimeBootId') END AS runtime_boot_id
+          CASE WHEN json_valid(evidence) THEN
+            CASE WHEN json_type(evidence,'$.runtimeBootId') = 'text'
+              THEN json_extract(evidence,'$.runtimeBootId') END
+          END AS runtime_boot_id
           FROM managed_commands WHERE request_id=? AND session_id=? AND device_id=?
           AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.operation') END=?`)
         .get(requestId, sessionId, deviceId, operation);
@@ -26,13 +29,16 @@ export function readUserTodoDeliveryReceipt(
       const ack: unknown = JSON.parse(row.result);
       if (!ack || typeof ack !== "object") return { state: "unknown" };
       const result = ack as Record<string, unknown>;
-      const { accepted, controlOutcome, reason, queuedSubmission } = result;
+      const { accepted, controlOutcome, reason, queuedSubmission, status } = result;
       // Compatibility: A resolved plain send can carry an accepted acknowledgement without an outcome.
       const boundSendAck =
         controlOutcome === undefined &&
         operation === "send" &&
         reason === undefined &&
         queuedSubmission === undefined &&
+        (status === undefined || status === "sent") &&
+        (result.deviceId === undefined || result.deviceId === deviceId) &&
+        (result.operation === undefined || result.operation === operation) &&
         result.completed === false &&
         result.requestId === requestId &&
         result.sessionId === sessionId &&

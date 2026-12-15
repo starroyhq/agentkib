@@ -425,6 +425,87 @@ describe("user todo conversation routes", () => {
     },
   );
 
+  it.each([
+    { scenario: "unsafe integer runtime", evidenceBoot: 9_007_199_254_740_992 },
+    { scenario: "object mistaken for text", evidenceBoot: {}, ack: { runtimeBootId: "{}" } },
+    {
+      scenario: "array mistaken for text",
+      evidenceBoot: ["old"],
+      ack: { runtimeBootId: '["old"]' },
+    },
+    { scenario: "another device", ack: { deviceId: "other-device" } },
+    { scenario: "another operation", ack: { operation: "stop" } },
+    { scenario: "a queued operation", ack: { operation: "queue-add" } },
+    { scenario: "waiting for the owner", ack: { status: "waiting-for-owner" } },
+    { scenario: "unconfirmed delivery", ack: { status: "unknown" } },
+    { scenario: "queued without a submission", ack: { status: "queued" } },
+  ])(
+    "keeps the summary readable and the choice pending for $scenario",
+    async ({ evidenceBoot = "runtime", ack }) => {
+      loseReply = true;
+      session.agent = "devin";
+      executionMode = "devin-print";
+      const todo = decision();
+      const input = {
+        action: "choose",
+        id: todo.id,
+        revision: todo.revision,
+        requestId: randomUUID(),
+        optionId: "b",
+      };
+      expect(await web.localRequest("/user-todo", input)).toMatchObject({
+        status: 200,
+        body: { todo: { state: "chosen", delivery: { state: "unknown" } } },
+      });
+      const chosen = todos.store.get(todo)!;
+      const { reply } = chosen;
+      expect(reply).toMatchObject({ deviceId: "desktop-local", operation: "send" });
+      const requestId = reply!.requestId;
+      claimManagedCommand(root, requestId, session.id, "fixture", "desktop-local", {
+        operation: "send",
+        runtimeBootId: evidenceBoot,
+      });
+      finishManagedCommand(root, requestId, {
+        accepted: true,
+        completed: false,
+        requestId,
+        sessionId: session.id,
+        runtimeBootId: "runtime",
+        ...ack,
+      });
+      const open = decision();
+
+      for (let restart = 0; restart < 2; restart++) {
+        todos = new UserTodoService(root, todos.host);
+        expect(await web.localRequest("catalog?taskSummary=1")).toMatchObject({
+          status: 200,
+          body: {
+            taskSummary: {
+              userTodos: {
+                count: 1,
+                entries: expect.arrayContaining([
+                  expect.objectContaining({ id: open.id, state: "open" }),
+                  expect.objectContaining({
+                    id: todo.id,
+                    state: "chosen",
+                    choice: expect.objectContaining({ optionId: "b" }),
+                    delivery: { state: "unknown" },
+                  }),
+                ]),
+              },
+            },
+          },
+        });
+        expect(await web.localRequest("/user-todo?workspaceId=workspace")).toMatchObject({
+          status: 200,
+          body: { entries: [] },
+        });
+        expect(todos.store.get(todo)).toEqual(chosen);
+      }
+      expect(received).toEqual([expect.objectContaining({ operation: "send", requestId })]);
+    },
+  );
+
   it.each(["workspace", "outside-grant"])(
     "uses the same source link authorization off the catalog page (%s)",
     async (scope) => {

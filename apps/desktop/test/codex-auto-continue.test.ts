@@ -3521,6 +3521,39 @@ describe("Codex manual compaction", () => {
     },
   );
 
+  it("blocks login while an unresolved steer still belongs to the connected turn", async () => {
+    const f = fixture(true);
+    const provider = f.web.codexSessionProvider();
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const server = f.servers.at(-1)!;
+    f.intercept((method) => (method === "turn/steer" ? new CodexAppServerTimeout() : undefined));
+    expect(await f.send({ operation: "steer", turnId: "new-turn", text: "More" })).toMatchObject({
+      controlOutcome: "unknown",
+    });
+    const emitText = (delta: string) =>
+      server.emit("notification", {
+        method: "item/agentMessage/delta",
+        params: { threadId: nativeId, turnId: "new-turn", delta },
+      });
+    emitText("Before");
+    expect(await f.live()).toMatchObject({
+      status: "outcome-unknown",
+      turnId: "new-turn",
+      streamText: "Before",
+    });
+    const launch = vi.fn(async () => undefined);
+    await expect
+      .soft(withAccountLaunch(provider, () => true, launch))
+      .rejects.toThrow("running-turn");
+    expect.soft(launch).not.toHaveBeenCalled();
+    expect([...provider.runningSessionIds!()]).toEqual([]);
+    emitText("After");
+    expect(await f.live()).toMatchObject({ turnId: "new-turn", streamText: "BeforeAfter" });
+    server.complete({ id: "new-turn" });
+    expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+    expect(accountBlocking(provider)).toBeUndefined();
+  });
+
   it("starts Codex's compaction and returns once its turn runs", async () => {
     const f = fixture();
     // Like send, it starts the runner for a session that has none.
@@ -11974,6 +12007,97 @@ describe("a managed Codex turn that meets the usage limit", () => {
     expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
     expect(f.methods).not.toContain("thread/queue/start");
   });
+
+  it.each([
+    { mode: "native", outcome: "accepted" },
+    { mode: "legacy", outcome: "accepted" },
+    { mode: "native", outcome: "refused" },
+    { mode: "legacy", outcome: "refused" },
+    { mode: "native", outcome: "unknown" },
+    { mode: "legacy", outcome: "unknown" },
+  ] as const)(
+    "blocks login during a hosted $mode dispatch and keeps the guard only for $outcome as needed",
+    async ({ mode, outcome }) => {
+      const f = fixture();
+      const native = mode === "native";
+      f.setServerUserAgent(`agentkib/${native ? "0.167.0" : "0.147.0"}`);
+      if (!native) f.withoutQueue();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send({ deviceId: "device-a", text: "First" })).toMatchObject({
+        accepted: true,
+      });
+      expect(
+        await f.send({ operation: "queue-add", deviceId: "device-b", text: "Hosted input" }),
+      ).toMatchObject({ accepted: true });
+      const server = f.servers.at(-1)!;
+      server.complete();
+      const [row] = await provider.ownerWaitScheduleList();
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId: row!.next!.itemId,
+        requestId: row!.next!.requestId,
+        deviceId: row!.next!.deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
+      expect(accountBlocking(provider)).toBeUndefined();
+
+      const started = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<unknown>();
+      const turn = { id: "hosted-turn", status: "inProgress" };
+      const startMethod = native ? "thread/queue/start" : "turn/start";
+      f.intercept((method) => {
+        if (method === "thread/queue/delete") return { deleted: true };
+        if (method !== startMethod) return;
+        started.resolve();
+        return reply.promise;
+      });
+      const dispatch = provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+        restrictNativePolicy: true,
+      });
+      const launch = vi.fn(async () => undefined);
+      try {
+        await Promise.race([
+          started.promise,
+          dispatch.then((result) => {
+            throw new Error(`Expected a hosted dispatch, got ${JSON.stringify(result)}`);
+          }),
+        ]);
+        await expect
+          .soft(withAccountLaunch(provider, () => true, launch))
+          .rejects.toThrow("running-turn");
+        expect.soft(launch).not.toHaveBeenCalled();
+        expect([...provider.runningSessionIds()]).toEqual([]);
+      } finally {
+        if (outcome === "accepted") reply.resolve({ turn });
+        else
+          reply.reject(
+            outcome === "refused"
+              ? new CodexAppServerError({ code: -32602 })
+              : new CodexAppServerTimeout(),
+          );
+      }
+      expect(await dispatch).toMatchObject({ accepted: outcome === "accepted" });
+      if (outcome === "accepted") {
+        expect(accountBlocking(provider)).toEqual({ reason: "running-turn", count: 1 });
+        server.complete({ id: turn.id });
+        expect(await f.live()).toMatchObject({ status: "idle" });
+      }
+      expect(accountBlocking(provider)).toEqual(
+        outcome === "unknown" ? { reason: "running-turn", count: 1 } : undefined,
+      );
+    },
+  );
 
   it.each(["native queue", "legacy start"] as const)(
     "charges a hosted Codex turn to the actual permit device via %s",

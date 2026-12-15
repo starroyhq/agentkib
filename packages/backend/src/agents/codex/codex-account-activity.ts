@@ -1,7 +1,7 @@
 type Resident = {
   session: { connected: boolean };
   retiring?: boolean;
-  state: { status: string; pendingTurnStart?: boolean };
+  state: { status: string; turnId: string | null; pendingTurnStart?: boolean };
 };
 
 export function* runningCodexSessions(
@@ -14,7 +14,10 @@ export function* runningCodexSessions(
     if (starting.has(id) || runner.state.pendingTurnStart) inspect?.(id);
     if (!runner.session.connected) continue;
     if (runner.state.status === "running") yield id;
-    else if (["starting", "awaiting-approval", "waiting-input"].includes(runner.state.status))
+    else if (
+      ["starting", "awaiting-approval", "waiting-input"].includes(runner.state.status) ||
+      (runner.state.status === "outcome-unknown" && runner.state.turnId !== null)
+    )
       inspect?.(id);
   }
 }

@@ -1523,7 +1523,6 @@ export class DshBridge {
       typeof value.mediaType === "string" ? value.mediaType : undefined,
     );
   }
-  /** Whether the session is in a turn in a running DSH. */
   running(nativeId: string): boolean {
     return this.#state(nativeId).state?.status === "running";
   }
@@ -1535,14 +1534,15 @@ export class DshBridge {
     };
     for (const runtime of this.#online()) {
       const waiting = new Set([...runtime.interactions.values()].map(({ sessionId }) => sessionId));
-      // An interaction can arrive without a running state. Use the same writer as live().
-      if (inspect)
-        for (const id of waiting)
-          if (eligible(id) && this.#state(id).runtime === runtime)
-            inspect(this.options.sessionId(id));
-      for (const [id, state] of runtime.states)
-        if (state.live && state.status === "running" && eligible(id) && !waiting.has(id))
-          yield this.options.sessionId(id);
+      const inspectWriter = (id: string) => {
+        if (inspect && this.#state(id).runtime === runtime) inspect(this.options.sessionId(id));
+      };
+      for (const id of waiting) if (eligible(id)) inspectWriter(id);
+      for (const [id, state] of runtime.states) {
+        if (!state.live || waiting.has(id) || !eligible(id)) continue;
+        if (state.status === "running") yield this.options.sessionId(id);
+        else if (state.activity === "compacting") inspectWriter(id);
+      }
     }
     if (inspect)
       for (const [id, turn] of this.#localTurns) {

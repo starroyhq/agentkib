@@ -47,7 +47,10 @@ import { admitControlReceipt } from "../../../packages/backend/src/sessions/cont
 import { stableJson } from "../../../packages/backend/src/sessions/control-admission";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { readPendingManagedCommands } from "../../../packages/backend/src/managed-ledger";
-import { accountBlocking } from "../../../packages/backend/src/sessions/account-blocking";
+import {
+  accountBlocking,
+  withAccountLaunch,
+} from "../../../packages/backend/src/sessions/account-blocking";
 import { DshSessionProvider } from "../../../packages/backend/src/agents/dsh/session-provider";
 import {
   DshHostQueue,
@@ -4912,6 +4915,13 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
       sendEnabled: false,
       reason: "session-compacting",
     });
+    const provider = new DshSessionProvider(f.bridge);
+    const launch = vi.fn(async () => undefined);
+    expect([...provider.runningSessionIds()]).toEqual([]);
+    await expect
+      .soft(withAccountLaunch(provider, () => true, launch))
+      .rejects.toThrow("running-turn");
+    expect.soft(launch).not.toHaveBeenCalled();
     expect(features(f).compact).toEqual({ available: false, reason: "session-compacting" });
     expect(await f.control("send", { text: "after the compaction" })).toMatchObject({
       controlOutcome: "not-dispatched",
@@ -4919,6 +4929,8 @@ describe("DeepSeek Harness goals, commands, presets and subagents", () => {
     });
     release();
     await until(() => f.bridge.live("ak-session-a", true).sendEnabled === true);
+    expect(accountBlocking(provider)).toBeUndefined();
+
     expect(f.bridge.live("ak-session-a", true).activity).toBeNull();
     const page = await f.bridge.events("session-a", null, 50);
     expect(page.events.map((event) => event.content)).toEqual([

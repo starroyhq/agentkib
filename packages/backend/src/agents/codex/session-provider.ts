@@ -765,6 +765,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     guard();
     return this.#hostQueue.dispatch({
       session,
+      state: runner.state,
       nativeId,
       id,
       record: selected,

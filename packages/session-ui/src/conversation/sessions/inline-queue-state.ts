@@ -5,13 +5,45 @@ import {
   type Live,
   type SessionCapabilities,
   type SessionQueue,
+  type SessionSchedule,
 } from "@agentkib/web-client";
 import {
   canReadSessionQueue,
   queueResumeAccessGranted,
   type registeredSessionQueue,
 } from "../../agents/session-queue";
-import { latestSessionSchedule } from "./session-unavailable-slot";
+
+/** A live end-of-pause supersedes any retained capability projection. */
+export function latestSessionSchedule(
+  sessionId: string,
+  live?: Live,
+  capabilities?: SessionCapabilities,
+): SessionSchedule | undefined {
+  const current = live?.sessionId === sessionId ? live.schedule : undefined;
+  const granted = capabilities?.sessionId === sessionId ? capabilities.schedule : undefined;
+  if (current?.paused === false) return current;
+  if (!current || (granted && granted.revision > current.revision)) return granted;
+  return current;
+}
+
+let queueReadSequence = 0;
+
+/** A settled queue read must remain ordered even when its reader remounts. */
+export function nextInlineQueueReadVersion() {
+  return ++queueReadSequence;
+}
+
+const queueWriteRefusals = new Set([
+  "control-outcome-unconfirmed",
+  "session-read-only",
+  "session-open-elsewhere",
+  "session-unavailable",
+  "control_preflight_rejected",
+]);
+
+export function queueResumeWriteBlocked(...reasons: (string | null | undefined)[]) {
+  return reasons.some((reason) => reason != null && queueWriteRefusals.has(reason));
+}
 
 /** Host capability key declared when person-triggered stop pauses the session host queue. */
 export const STOP_PAUSES_QUEUE_FEATURE = "stop-pauses-queue" as const;
@@ -21,6 +53,9 @@ export const STOP_TO_RESUME_GUARD_MS = 800;
 
 export interface InlineQueueSnapshot {
   sessionId: string;
+  bootId?: string;
+  deviceId?: string;
+  runtimeBootId?: string;
   queue?: SessionQueue;
   hasPendingItems: boolean;
   error?: string;
@@ -103,7 +138,14 @@ export function isQueueResumable({
   const selectedLive = live?.sessionId === sessionId ? live : undefined;
   const schedule = latestSessionSchedule(sessionId, selectedLive, capabilities);
   if (
+    schedule?.paused === false ||
     schedule?.requiresReconcile === true ||
+    queueResumeWriteBlocked(
+      selectedLive?.reason,
+      selectedLive?.sendDisabledReason,
+      capabilities.reason,
+      capabilities.features.send?.reason,
+    ) ||
     schedule?.reason === "released" ||
     selectedLive?.state?.lease.reason === "takeover-unconfirmed" ||
     (schedule?.reason === "usage-limit" && selectedLive?.usageLimit?.continueAt != null)
@@ -263,18 +305,23 @@ export function resolveComposerQueueResume({
   const selectedLive = live?.sessionId === sessionId ? live : undefined;
   const selectedSchedule = latestSessionSchedule(sessionId, selectedLive, capabilities);
   const stopPausesQueue = sessionStopPausesQueue(capabilities, sessionId);
-  const activeSnapshot = queueSnapshot?.sessionId === sessionId ? queueSnapshot : undefined;
+  const activeSnapshot =
+    queueSnapshot?.sessionId === sessionId &&
+    queueSnapshot.bootId === access?.bootId &&
+    queueSnapshot.deviceId === access?.device?.id &&
+    queueSnapshot.runtimeBootId === selectedLive?.runtimeBootId
+      ? queueSnapshot
+      : undefined;
   const queueReadableNow =
     queuePanel?.surface === "managed" &&
     canReadSessionQueue(queuePanel, sessionId, capabilities, access);
   const snapshotFresh = !queueReadableNow || activeSnapshot?.fresh === true;
   const hasConfirmedSnapshot =
-    !queueReadableNow ||
-    Boolean(activeSnapshot?.queue) ||
-    selectedSchedule?.reason === "scheduled-input-unconfirmed";
+    Boolean(activeSnapshot?.queue) || selectedSchedule?.reason === "scheduled-input-unconfirmed";
   const queueResumable =
     stopPausesQueue &&
     !providerDisabled &&
+    composerRendered &&
     isQueueResumable({
       sessionId,
       access,
@@ -291,13 +338,11 @@ export function resolveComposerQueueResume({
       Boolean(activeSnapshot?.error) ||
       Boolean(activeSnapshot?.retryRead) ||
       (queueReadableNow && !snapshotFresh));
-  const sessionStatus =
-    selectedLive?.status ??
-    (capabilities?.sessionId === sessionId ? capabilities.status : undefined);
   const showResumePrimary =
     stopPausesQueue &&
     !followUp &&
-    sessionStatus === "idle" &&
+    selectedLive?.status === "idle" &&
+    selectedLive.turnId == null &&
     draftEmpty &&
     !stopping &&
     !writeLockLabel &&
@@ -329,5 +374,6 @@ export function resolveComposerQueueResume({
     showResumePrimary,
     snapshotFresh,
     settledWithoutResume,
+    activeSnapshot,
   };
 }

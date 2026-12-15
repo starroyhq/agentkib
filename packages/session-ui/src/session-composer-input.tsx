@@ -263,6 +263,7 @@ export function ComposerPrimaryAction({
   cooling = false,
   onStop,
   onResume,
+  resumeGeneration,
 }: {
   kind?: "send" | "stop" | "resume";
   label: string;
@@ -272,6 +273,7 @@ export function ComposerPrimaryAction({
   cooling?: boolean;
   onStop?: () => void;
   onResume?: () => void;
+  resumeGeneration?: number;
 }) {
   const isCooling = kind === "resume" && cooling && !loading;
   const isDisabled = Boolean(disabled || loading || isCooling);
@@ -279,6 +281,11 @@ export function ComposerPrimaryAction({
   const touchActiveRef = useRef(false);
   const holdBlockedRef = useRef(false);
   const touchHoldLockedRef = useRef(false);
+  const activation = useRef<{ generation?: number; blocked: boolean }>(undefined);
+  const markActivation = () => {
+    if (kind === "resume")
+      activation.current = { generation: resumeGeneration, blocked: isDisabled };
+  };
 
   useEffect(() => {
     if (isCooling && pointerActiveRef.current) {
@@ -295,6 +302,7 @@ export function ComposerPrimaryAction({
   }, [kind]);
 
   const markPointerDown = (pointerType?: string) => {
+    markActivation();
     pointerActiveRef.current = true;
     const isTouch = pointerType === "touch";
     if (isTouch) touchActiveRef.current = true;
@@ -308,6 +316,7 @@ export function ComposerPrimaryAction({
   };
 
   const markTouchStart = () => {
+    markActivation();
     pointerActiveRef.current = true;
     touchActiveRef.current = true;
     if (isCooling) {
@@ -321,6 +330,7 @@ export function ComposerPrimaryAction({
 
   const markMouseDown = () => {
     if (touchHoldLockedRef.current) return;
+    if (!pointerActiveRef.current) markActivation();
     pointerActiveRef.current = true;
     if (isCooling) {
       holdBlockedRef.current = true;
@@ -396,10 +406,11 @@ export function ComposerPrimaryAction({
         onKeyDown={(event) => {
           if (kind === "send") return;
           if (event.key !== "Enter" && event.key !== " ") return;
-          if (event.repeat) {
+          if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
             event.preventDefault();
             return;
           }
+          markActivation();
           if (isCooling) {
             holdBlockedRef.current = true;
             event.preventDefault();
@@ -419,7 +430,13 @@ export function ComposerPrimaryAction({
               ? () => {
                   pointerActiveRef.current = false;
                   touchActiveRef.current = false;
-                  if (isDisabled || holdBlockedRef.current) {
+                  const press = activation.current;
+                  activation.current = undefined;
+                  if (
+                    isDisabled ||
+                    holdBlockedRef.current ||
+                    (press && (press.blocked || press.generation !== resumeGeneration))
+                  ) {
                     holdBlockedRef.current = false;
                     touchHoldLockedRef.current = false;
                     return;

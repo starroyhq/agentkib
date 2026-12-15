@@ -1776,6 +1776,15 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
     rerender(<SessionReader />);
     expect(screen.getByRole("button", { name: "恢复" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
+
+    state = buildState({
+      access: state.access,
+      live: { ...state.live, revision: 5, reason: "session-read-only", sendEnabled: false },
+    });
+    rerender(<SessionReader />);
+    expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
+    expect(runSessionAction).toHaveBeenCalledTimes(1);
   });
 
   it("handles Slot B cleanly for queue-resume refusal, first queue read failure, and usage-limit pause without continueAt", async () => {

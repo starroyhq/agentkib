@@ -58,6 +58,25 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+it("keeps queue read resolution ordered across reader remounts", async () => {
+  const snapshots =
+    vi.fn<NonNullable<React.ComponentProps<typeof SessionSendQueue>["onSnapshotChange"]>>();
+  const view = render(
+    <SessionSendQueue key="before" session={state} agent="devin" onSnapshotChange={snapshots} />,
+  );
+  await screen.findByText("run the tests next");
+  const first = snapshots.mock.lastCall?.[0];
+  expect(first?.fresh).toBe(true);
+
+  view.rerender(
+    <SessionSendQueue key="after" session={state} agent="devin" onSnapshotChange={snapshots} />,
+  );
+  await screen.findByText("run the tests next");
+  const second = snapshots.mock.lastCall?.[0];
+  expect(second?.fresh).toBe(true);
+  expect(second?.readVersion).toBeGreaterThan(first!.readVersion!);
+});
+
 it("previews a queued Worker task without the project notice and saves its edited multiline message", async () => {
   const user = userEvent.setup();
   const text =

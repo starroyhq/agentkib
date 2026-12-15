@@ -1,3 +1,5 @@
+import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
+import type { SessionQueue } from "@agentkib/web-client";
 import { sessionMessageLimit } from "@agentkib/web-client";
 import {
   isLiveSessionAgent,
@@ -63,7 +65,7 @@ import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-out
 import { isSessionInputControl } from "./pending-controls";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
 import { InlineQueueRecoveryContext } from "./dsh-queue";
-import { isNonRetryableQueueReadError } from "./inline-queue-state";
+import { isNonRetryableQueueReadError, sessionStopPausesQueue } from "./inline-queue-state";
 import type { SessionComposerProps } from "./session-composer";
 import {
   isSessionCodexFollowUnavailable,
@@ -335,20 +337,45 @@ export function SessionReader({
       : null;
   const queueAgent = managedAgentOf(current?.agent);
   const queueSchedule = latestSessionSchedule(selected, selectedLive, session.capabilities);
-  const queueProbe =
+  const [queueEpoch, setQueueEpoch] = useState(0);
+  const queueProbeKey =
     online &&
     access?.device?.advancedControl &&
     queueAgent &&
     queueSchedule &&
     showsPausedSessionQueue(queueSchedule, selectedLive)
-      ? JSON.stringify([access.bootId, access.device.id, selected, queueSchedule.revision])
+      ? JSON.stringify([
+          access.bootId,
+          access.device.id,
+          selected,
+          selectedLive?.runtimeBootId,
+          selectedLive?.connectionGeneration,
+          queueSchedule.revision,
+          queueEpoch,
+        ])
       : undefined;
+  const queueProbe = useMemo(
+    () => (queueProbeKey ? { client, key: queueProbeKey } : undefined),
+    [client, queueProbeKey],
+  );
   const [queueEvidence, setQueueEvidence] = useState<{
-    probe: string;
+    probe: NonNullable<typeof queueProbe>;
+    queue?: SessionQueue;
     present?: boolean;
     error?: boolean;
   }>();
   const [inlineQueueRecovery, setInlineQueueRecovery] = useState<string>();
+  const probingQueue = !!queueProbe;
+  useEffect(() => {
+    if (!client || !probingQueue) return;
+    return subscribeSessionInvalidation(client, (id, domains) => {
+      if ((!id || id === selected) && (domains.includes("queue") || domains.includes("receipts")))
+        setQueueEpoch((epoch) => epoch + 1);
+    });
+  }, [client, selected, probingQueue]);
+  const currentQueueEvidence =
+    queueProbe && queueEvidence?.probe === queueProbe ? queueEvidence : undefined;
+  const p31 = sessionStopPausesQueue(session.capabilities, selected);
   useEffect(() => {
     if (!queueProbe || !queueAgent) return;
     const abort = new AbortController();
@@ -357,17 +384,18 @@ export function SessionReader({
         if (!abort.signal.aborted && (!queue.sessionId || queue.sessionId === selected))
           setQueueEvidence({
             probe: queueProbe,
+            queue,
             present: queue.data.some((item) => item.status !== "dispatched"),
           });
       },
       (reason) => {
-        if (!abort.signal.aborted && isNonRetryableQueueReadError(reason)) {
+        if (!abort.signal.aborted && (p31 || isNonRetryableQueueReadError(reason))) {
           setQueueEvidence({ probe: queueProbe, error: true });
         }
       },
     );
     return () => abort.abort();
-  }, [client, queueAgent, selected, queueProbe]);
+  }, [client, queueAgent, selected, queueProbe, p31]);
   const retrySendRef = useRef<(() => Promise<unknown> | void) | null>(null);
   // Kept per session: another session never shows this one's failure or busy resume.
   const [delegationStates, setDelegationStates] = useState<
@@ -459,7 +487,10 @@ export function SessionReader({
         ? t.notDispatched
         : undefined;
   const retryNotDispatched =
-    slotNotDispatched && session.canRetryNotDispatchedAction && session.retryNotDispatchedAction
+    slotNotDispatched &&
+    !slotNotDispatchedIsQueueResume &&
+    session.canRetryNotDispatchedAction &&
+    session.retryNotDispatchedAction
       ? async () => {
           await session.retryNotDispatchedAction?.();
         }
@@ -502,12 +533,10 @@ export function SessionReader({
       client={client}
       online={online}
       controlReady={session.controlReady}
-      hasPendingQueue={
-        queueProbe && queueEvidence?.probe === queueProbe ? queueEvidence.present : undefined
-      }
-      queueReadError={Boolean(
-        queueProbe && queueEvidence?.probe === queueProbe && queueEvidence.error,
-      )}
+      queue={currentQueueEvidence?.queue}
+      hasPendingQueue={currentQueueEvidence?.present ?? (p31 ? false : undefined)}
+      queueReadError={currentQueueEvidence?.error}
+      queueWriteAllowed={current?.id === selected && current.availability !== "metadata-only"}
       inlineQueueRecovery={inlineQueueRecovery === selected}
       busy={busy}
       locale={locale}

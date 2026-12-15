@@ -1,3 +1,4 @@
+import { queueResumeEvidenceChanged } from "./queue-pause-generation";
 import {
   committedSettingsReceipt,
   rememberModelSettingsRead,
@@ -2299,7 +2300,7 @@ export function useSessionController<Words extends ControllerWords>(
       if (desktop) setSavingSettingsFor(undefined);
       setSettingsFeedback((previous) => closeSettingsWriteFeedback(previous, scope, id, requestId));
     };
-    const releaseAction = () => {
+    const releaseAction = (): undefined => {
       mutating.current = false;
       if (settingsContext) closeSettingsWrite();
       else setBusy(false);
@@ -2326,6 +2327,8 @@ export function useSessionController<Words extends ControllerWords>(
     }
     const checked = queueAppend ? capabilities : await verifyCapabilities();
     const next = liveValue.current;
+    if (action === "queue-resume" && queueResumeEvidenceChanged(live, next, capabilities, checked))
+      return releaseAction();
     const ended = action === "steer" && turnControls.steerTurnEnded(live, next, fields.turnId);
     if (
       ended &&

@@ -1,4 +1,11 @@
-import type { AgentKind, HeatmapPoint, ProviderStatus, RefreshJobStatus } from "@/core/types";
+import type {
+  AgentInstallation,
+  AgentKind,
+  AgentUsageBreakdown,
+  HeatmapPoint,
+  ProviderStatus,
+  RefreshJobStatus,
+} from "@/core/types";
 
 export const insightsAgentKinds: AgentKind[] = [
   "codex",
@@ -11,8 +18,52 @@ export const insightsAgentKinds: AgentKind[] = [
   "devin",
 ];
 
+/** Agents that do not emit native per-turn token counts; never display a fabricated 0. */
+export const agentsWithoutNativeTokenMetrics: ReadonlySet<AgentKind> = new Set<AgentKind>([
+  "antigravity",
+]);
+
 export function agentSupportsInsights(agent: AgentKind) {
   return insightsAgentKinds.includes(agent);
+}
+
+export function agentHasNativeTokenMetrics(agent: AgentKind): boolean {
+  return !agentsWithoutNativeTokenMetrics.has(agent);
+}
+
+export function filterVisibleInsightAgents({
+  agents,
+  providers,
+  installations,
+  selected,
+}: {
+  agents: AgentUsageBreakdown[];
+  providers?: ProviderStatus[];
+  installations?: AgentInstallation[];
+  selected: "all" | AgentKind;
+}): AgentKind[] {
+  const present = new Set<AgentKind>();
+  for (const row of agents) {
+    if (agentSupportsInsights(row.agent)) present.add(row.agent);
+  }
+  for (const provider of providers ?? []) {
+    if (
+      agentSupportsInsights(provider.agent) &&
+      (provider.available || provider.imported_events > 0)
+    ) {
+      present.add(provider.agent);
+    }
+  }
+  for (const installation of installations ?? []) {
+    if (installation.installed && agentSupportsInsights(installation.agent)) {
+      present.add(installation.agent);
+    }
+  }
+  if (selected !== "all" && agentSupportsInsights(selected)) {
+    present.add(selected);
+  }
+  if (!present.size) return insightsAgentKinds;
+  return insightsAgentKinds.filter((kind) => present.has(kind));
 }
 
 const INSIGHTS_REFRESH_MAX_AGE_MS = 15 * 60_000;

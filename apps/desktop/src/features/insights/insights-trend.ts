@@ -1,4 +1,5 @@
 import type { HeatmapPoint } from "@/core/types";
+import { dateSpan } from "./insights-range";
 import type { HeatmapMetric } from "./InsightsTypes";
 
 export type TrendGranularity = "day" | "week" | "month";
@@ -10,6 +11,21 @@ export interface TrendPoint {
 export interface TrendCoordinate {
   x: number;
   y: number;
+}
+export interface TrendBucketInfo {
+  dayCount: number;
+  expectedDays: number;
+  isPartial: boolean;
+  isTrailingPartial: boolean;
+}
+export interface TrendYAxisScale {
+  max: number;
+  ticks: number[];
+}
+export interface TrendAverage14 {
+  dailyAverage: number | null;
+  scaledBaseline: number | null;
+  rollingValues: Array<number | null>;
 }
 
 function localDay(value: string): Date | null {
@@ -36,6 +52,12 @@ function bucketKey(date: Date, granularity: TrendGranularity): string {
   const monday = new Date(date);
   monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
   return dateKey(monday);
+}
+
+function calendarDaysInMonth(date: string): number {
+  const [year, month] = date.split("-").map(Number);
+  if (!Number.isFinite(year) || !Number.isFinite(month)) return 30;
+  return new Date(year, month, 0).getDate();
 }
 
 /** Missing dates invalidate their bucket; recorded zeroes remain meaningful zeroes. */
@@ -78,6 +100,99 @@ export function buildTrendSeries(
     current.setDate(current.getDate() + 1);
   }
   return result;
+}
+
+export function inspectTrendBucket(
+  point: TrendPoint,
+  granularity: TrendGranularity,
+  index: number,
+  total: number,
+): TrendBucketInfo {
+  const dayCount = Math.max(1, dateSpan({ from: point.date, to: point.endDate }));
+  const expectedDays =
+    granularity === "day" ? 1 : granularity === "week" ? 7 : calendarDaysInMonth(point.date);
+  const isPartial = granularity !== "day" && dayCount < expectedDays;
+  return {
+    dayCount,
+    expectedDays,
+    isPartial,
+    isTrailingPartial: isPartial && index === total - 1,
+  };
+}
+
+/** Computes 4 clean top-to-bottom Y-axis tick values (niceMax .. 0). */
+export function computeYAxisScale(maxValue: number): TrendYAxisScale {
+  const safeMax = Number.isFinite(maxValue) && maxValue > 0 ? maxValue : 0;
+  if (safeMax <= 3) {
+    return { max: 3, ticks: [3, 2, 1, 0] };
+  }
+  const segments = 3;
+  const rawStep = safeMax / segments;
+  const magnitude = 10 ** Math.floor(Math.log10(rawStep));
+  const normalized = rawStep / magnitude;
+  const niceNormalized =
+    normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 2.5 ? 2.5 : normalized <= 5 ? 5 : 10;
+  const step = niceNormalized * magnitude;
+  const max = step * segments;
+  return {
+    max,
+    ticks: [max, step * 2, step, 0],
+  };
+}
+
+/** Computes a 14-day daily average, scaled granularity baseline, and daily rolling 14d curve. */
+export function computeTrendAverage14(
+  points: HeatmapPoint[],
+  metric: HeatmapMetric,
+  granularity: TrendGranularity,
+  series: TrendPoint[],
+): TrendAverage14 {
+  const dailyMap = new Map<string, number>();
+  for (const point of points) {
+    if (!localDay(point.date)) continue;
+    const value = point[metric];
+    if (Number.isFinite(value) && value >= 0) {
+      dailyMap.set(point.date, value);
+    }
+  }
+  const sortedDates = [...dailyMap.keys()].sort();
+  if (sortedDates.length < 2) {
+    return {
+      dailyAverage: null,
+      scaledBaseline: null,
+      rollingValues: series.map(() => null),
+    };
+  }
+  const trailing14Dates = sortedDates.slice(-14);
+  const dailyAverage =
+    trailing14Dates.reduce((sum, day) => sum + (dailyMap.get(day) ?? 0), 0) /
+    trailing14Dates.length;
+  const scaleFactor = granularity === "day" ? 1 : granularity === "week" ? 7 : 30;
+  const scaledBaseline = dailyAverage > 0 ? dailyAverage * scaleFactor : null;
+
+  const rollingValues = series.map((bucket) => {
+    if (granularity !== "day" || bucket.value === null) return null;
+    const anchor = localDay(bucket.endDate);
+    if (!anchor) return null;
+    let sum = 0;
+    let count = 0;
+    const cursor = new Date(anchor);
+    for (let offset = 0; offset < 14; offset++) {
+      const value = dailyMap.get(dateKey(cursor));
+      if (value !== undefined) {
+        sum += value;
+        count++;
+      }
+      cursor.setDate(cursor.getDate() - 1);
+    }
+    return count > 0 ? sum / count : null;
+  });
+
+  return {
+    dailyAverage: dailyAverage > 0 ? dailyAverage : null,
+    scaledBaseline,
+    rollingValues,
+  };
 }
 
 /** C1 cubic interpolation whose control points stay inside each pair's value bounds. */

@@ -18,6 +18,7 @@ import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestrat
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
+import type { QueuedSettingsSave } from "../../sessions/queue-personal-send";
 import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
 import {
   sessionResultProjectors,
@@ -216,6 +217,7 @@ type DevinSessionHost = {
   userDelegationPaused?(sessionId: string): boolean;
   queuePaused?(sessionId: string): boolean;
   personalQueueRetry?(sessionId: string): boolean;
+  queueSettingsSaved?(sessionId: string, saved: QueuedSettingsSave): void;
   usageLeadAuthority?(sessionId: string): UsageLeadAuthority | undefined;
   usageChanged?(sessionId: string): void;
   serialQueueTarget(sessionId: string): SerialQueueTarget | undefined;
@@ -372,7 +374,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     return this.#quota.withPersonalSend(sessionId, run);
   }
 
-  personalQuotaProof(sessionId: string): (() => boolean) | undefined {
+  personalQuotaProof(sessionId: string) {
     return this.#quota.personalProof(sessionId);
   }
 
@@ -804,6 +806,10 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     return record;
   }
 
+  quotaGeneration(sessionId: string): object | undefined {
+    return this.#quota.generation(sessionId);
+  }
+
   async live(sessionId: string): Promise<Record<string, unknown>> {
     try {
       const record = await this.#runner(sessionId);
@@ -975,6 +981,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     );
     if (claimed) return claimed;
     let dispatched = false;
+    let savedSettings: QueuedSettingsSave | undefined;
     const beforeDispatch = () => {
       if (this.#providerClosed()) throw new Error("session-unavailable");
       const commit =
@@ -1051,8 +1058,17 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
                 permissionMode: request.permissionMode ?? record.settings.permissionMode,
               },
         );
+        const previous = record.settings;
         record.settings = this.#saved().get(nativeId);
         runner.bump();
+        savedSettings = {
+          previousRevision: request.expectedRevision,
+          revision: request.expectedRevision + 1,
+          fields: (["model", "effort", "serviceTier", "permissionMode"] as const).filter(
+            (field) => previous[field] !== record.settings[field],
+          ),
+          quotaGeneration: this.quotaGeneration(request.sessionId),
+        };
       } else if (request.operation === "approve") {
         if (
           request.approvalId === undefined ||
@@ -1081,6 +1097,13 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         runtimeBootId,
       };
       finishManagedCommand(this.host.dataDir, request.requestId, result);
+      if (savedSettings) {
+        try {
+          this.host.queueSettingsSaved?.(request.sessionId, savedSettings);
+        } catch {
+          // The saved control has its receipt. Queue recovery can wait for the next user action.
+        }
+      }
       return result;
     } catch (error) {
       if (dispatched && request.operation === "send")

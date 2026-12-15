@@ -154,6 +154,11 @@ export class DevinQuotaRecovery {
     }
   }
 
+  generation(id: string): object | undefined {
+    const hold = this.#limits.get(id);
+    return hold && !this.#writtenAttempt(id, hold) ? hold.personalEpoch : undefined;
+  }
+
   view(id: string): UsageLimitView | null {
     try {
       return usageLimitView(this.#restore(id)?.limit, this.host.runtimeBootId);
@@ -253,7 +258,7 @@ export class DevinQuotaRecovery {
     return !!proof && !!this.#matchingAuthority(id, proof);
   }
 
-  personalProof(id: string): (() => boolean) | undefined {
+  personalProof(id: string): { generation: object; current(): boolean } | undefined {
     const hold = this.#limits.get(id);
     if (!hold) return;
     const proof = this.#authority(id);
@@ -276,7 +281,7 @@ export class DevinQuotaRecovery {
         return false;
       }
     };
-    return current() ? current : undefined;
+    return current() ? { generation: hold.personalEpoch, current } : undefined;
   }
 
   async withPersonalSend<T>(id: string, run: () => Promise<T>): Promise<T> {

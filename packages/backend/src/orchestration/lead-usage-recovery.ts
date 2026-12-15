@@ -41,6 +41,16 @@ export function providerLeadUsageLimited(
   );
 }
 
+/** An explicit delegation resume accepts responsibility without clearing a provider quota hold. */
+export function reopenLeadDelegation(lead: Lead, deviceId: string, limited: boolean): void {
+  lead.paused = limited;
+  lead.reason = limited ? "usage-limit" : null;
+  delete lead.resumeOnMessage;
+  clearLeadAutoTurns(lead);
+  lead.deviceId = deviceId;
+  addLeadRecord(lead, "resume", null, null, "resumed");
+}
+
 export function codexUsageRecovery(
   live: Record<string, unknown> | null,
   hold: Hold | undefined,

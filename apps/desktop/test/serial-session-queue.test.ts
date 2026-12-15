@@ -90,6 +90,7 @@ async function fixture(
     },
   );
   const changed = vi.fn();
+  let quotaGeneration = {};
   const open = (
     bootId: string,
     reportAuthority: QueuedLeadReportAuthority = {
@@ -109,6 +110,10 @@ async function fixture(
       undefined,
       codex,
       () => reportAuthority,
+      () => {
+        const generation = quotaGeneration;
+        return { generation, current: () => generation === quotaGeneration };
+      },
     );
   const queue = open("boot");
   const control =
@@ -156,6 +161,9 @@ async function fixture(
     send,
     requests,
     changed,
+    quotaGeneration: (next: object) => {
+      quotaGeneration = next;
+    },
     scope: (next: SerialQueueTarget) => {
       target = next;
     },
@@ -368,13 +376,33 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     });
     f.queue.stopUserQueue(f.sessionId);
     expect(f.queue.list(f.sessionId)).toMatchObject({ paused: true, reason: "unsupported-model" });
-    await f.queue.observeSettings(f.sessionId, Promise.resolve({ accepted: true }));
+    f.queue.settingsSaved(f.sessionId, { previousRevision: 4, revision: 5, fields: ["model"] });
     expect(f.queue.list(f.sessionId)).toMatchObject({ paused: true, reason: "cancelled" });
     expect(await f.control()("queue-resume")).toMatchObject({ accepted: true });
     expect(await f.queue.scheduleList()).toMatchObject([
       { paused: false, next: expect.anything() },
     ]);
   });
+
+  it.each(["account_login_required", "authorization-changed", "user-paused", "usage-limit"])(
+    "keeps the %s pause and the original queue when a model is saved",
+    async (reason) => {
+      const f = await fixture();
+      const scope = f.queue.scope(f.sessionId)!;
+      await f.control()("queue-add", { text: "Pending" });
+      f.queue.stateStore.pause(scope.key, reason);
+      const held = f.queue.list(f.sessionId);
+
+      f.queue.settingsSaved(f.sessionId, {
+        previousRevision: 4,
+        revision: 5,
+        fields: ["model"],
+      });
+      expect(f.queue.list(f.sessionId)).toEqual(held);
+      expect(held).toMatchObject({ reason, paused: true, data: [{ text: "Pending" }] });
+      expect(f.requests).toEqual([]);
+    },
+  );
 
   it("keeps a fenced Codex add unconfirmed when the person stops before native start", async () => {
     const f = await fixture("codex", unknownCodexAttempt);
@@ -2608,6 +2636,104 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expect(await f.next()).toBeNull();
     });
 
+    it.each(["same hold", "changed hold", "unknown write"] as const)(
+      "keeps a FIFO attempt across a saved setting only with confirmed no-write and the %s proof",
+      async (scenario) => {
+        const f = await limited();
+        const generation = {};
+        f.quotaGeneration(generation);
+        const trigger = await f.add("Trigger");
+        const permit = await f.prepare();
+        const entered = Promise.withResolvers<void>();
+        const proceed = Promise.withResolvers<void>();
+        f.send.mockImplementationOnce(async (request, write) => {
+          if (scenario === "unknown write") {
+            write();
+            f.requests.push(request);
+          }
+          entered.resolve();
+          await proceed.promise;
+          if (scenario === "unknown write") throw new Error("lost response");
+          throw new Error("stale-or-disabled-control");
+        });
+        const dispatch = f.queue.schedule(permit);
+        await entered.promise;
+        try {
+          const current = scenario === "changed hold" ? {} : generation;
+          f.live({ revision: 5 });
+          f.quotaGeneration(current);
+          f.queue.settingsSaved(f.sessionId, {
+            previousRevision: 4,
+            revision: 5,
+            fields: ["model"],
+            quotaGeneration: current,
+          });
+        } finally {
+          proceed.resolve();
+        }
+        const previous = await dispatch;
+        if (scenario === "same hold") {
+          expect(previous).toMatchObject({ controlOutcome: "not-dispatched" });
+          expect(f.requests).toEqual([]);
+          expect(await f.next()).toMatchObject({ itemId: permit.itemId });
+          const nextPermit = await f.prepare();
+          expect(nextPermit.requestId).not.toBe(permit.requestId);
+          expect(await f.queue.schedule(nextPermit)).toMatchObject({ accepted: true });
+          expect(f.requests.map(({ text }) => text)).toEqual(["Head"]);
+          expect(f.queue.list(f.sessionId).data.map(({ id }) => id)).toEqual([trigger]);
+        } else {
+          expect(f.requests).toHaveLength(scenario === "unknown write" ? 1 : 0);
+          expect(f.queue.list(f.sessionId).data).toHaveLength(2);
+        }
+        expect(await f.next()).toBeNull();
+      },
+    );
+
+    it("waits for a saved matching setting before reusing a refused FIFO opportunity", async () => {
+      const f = await limited();
+      const quotaGeneration = {};
+      f.quotaGeneration(quotaGeneration);
+      const trigger = await f.add("Personal trigger");
+      const attempt = await f.prepare();
+      f.send.mockResolvedValueOnce({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "unsupported-model",
+      });
+      await f.queue.schedule(attempt);
+      expect(await f.next()).toBeNull();
+      expect(f.queue.list(f.sessionId)).toMatchObject({
+        paused: true,
+        reason: "unsupported-model",
+      });
+
+      f.live({ revision: 5 });
+      f.queue.settingsSaved(f.sessionId, {
+        previousRevision: 4,
+        revision: 5,
+        fields: ["effort"],
+        quotaGeneration,
+      });
+      expect(f.queue.list(f.sessionId)).toMatchObject({
+        paused: true,
+        reason: "unsupported-model",
+      });
+
+      expect(await f.next()).toBeNull();
+      f.live({ revision: 6 });
+      f.queue.settingsSaved(f.sessionId, {
+        previousRevision: 5,
+        revision: 6,
+        fields: ["model"],
+        quotaGeneration,
+      });
+      expect(await f.next()).toMatchObject({ itemId: attempt.itemId });
+      expect(await f.queue.schedule(await f.prepare())).toMatchObject({ accepted: true });
+      expect(f.requests.map(({ text }) => text)).toEqual(["Head"]);
+      expect(f.queue.list(f.sessionId).data.map(({ id }) => id)).toEqual([trigger]);
+      expect(await f.next()).toBeNull();
+    });
+
     it.each(["revision", "pause"])("discards all origins after a %s change", async (change) => {
       const f = await limited();
       await f.add("First");
@@ -2911,7 +3037,11 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       else {
         await restarted.observeSettings(f.sessionId, Promise.resolve({ accepted: false }));
         expect(restarted.list(f.sessionId).paused).toBe(true);
-        await restarted.observeSettings(f.sessionId, Promise.resolve({ accepted: true }));
+        restarted.settingsSaved(f.sessionId, {
+          previousRevision: 4,
+          revision: 5,
+          fields: ["effort"],
+        });
       }
       expect(restarted.list(f.sessionId).paused).toBe(false);
     },

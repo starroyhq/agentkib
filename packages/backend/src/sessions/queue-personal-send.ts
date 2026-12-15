@@ -97,15 +97,62 @@ export function appendSessionQueueInput(
   };
 }
 
+const queueSettingByRefusal = {
+  "unsupported-model": "model",
+  "unsupported-effort": "effort",
+  "unsupported-service-tier": "serviceTier",
+  "unsupported-permission-mode": "permissionMode",
+} as const;
+
+type QueueSetting = (typeof queueSettingByRefusal)[keyof typeof queueSettingByRefusal];
+
+export type PersonalQuotaProof = { generation: object; current(): boolean };
+
+export type QueuedSettingsSave = {
+  previousRevision: number;
+  revision: number;
+  fields: readonly QueueSetting[];
+  quotaGeneration?: object;
+};
+
+export function fixesQueuedSetting(reason: unknown, { fields }: QueuedSettingsSave): boolean {
+  if (typeof reason !== "string") return false;
+  const code = reason.replaceAll("_", "-");
+  return (
+    Object.hasOwn(queueSettingByRefusal, code) &&
+    fields.includes(queueSettingByRefusal[code as keyof typeof queueSettingByRefusal])
+  );
+}
+
 /** All eligible personal submissions before a FIFO attempt share one retry on the same revision. */
 export class PersonalQueueRetry {
   readonly #items = new Set<string>();
-  #suspended = false;
+  #refused: { reason: unknown } | undefined;
 
   constructor(
     readonly revision: number,
-    readonly current: () => boolean = () => true,
+    private readonly proof?: PersonalQuotaProof,
   ) {}
+
+  current(): boolean {
+    return this.proof?.current() ?? true;
+  }
+
+  afterSettings(state: ClaudeHostState, saved: QueuedSettingsSave): PersonalQueueRetry | undefined {
+    if (
+      !this.proof ||
+      this.revision !== saved.previousRevision ||
+      this.proof.generation !== saved.quotaGeneration ||
+      !this.retained(state)
+    )
+      return;
+    const current = new PersonalQueueRetry(saved.revision, this.proof);
+    for (const item of state.work)
+      if (this.#items.has(item.id) && active(item)) current.#items.add(item.id);
+    if (this.#refused && !fixesQueuedSetting(this.#refused.reason, saved))
+      current.#refused = this.#refused;
+    return current;
+  }
 
   add(state: ClaudeHostState, itemId: string): void {
     // Editing can replace the origin request receipt while the queue item remains.
@@ -113,24 +160,20 @@ export class PersonalQueueRetry {
     for (const id of this.#items) if (!current.has(id)) this.#items.delete(id);
     if (current.has(itemId)) {
       this.#items.add(itemId);
-      this.#suspended = false;
+      this.#refused = undefined;
     }
   }
 
-  suspend(): void {
-    this.#suspended = true;
+  suspend(reason: unknown): void {
+    this.#refused = { reason };
   }
 
   active(state: ClaudeHostState | null): boolean {
-    return !this.#suspended && this.retained(state);
+    return !this.#refused && state?.paused === false && this.retained(state);
   }
 
   retained(state: ClaudeHostState | null): boolean {
-    return (
-      !!state &&
-      !state.paused &&
-      state.work.some((item) => this.#items.has(item.id) && active(item))
-    );
+    return state?.work.some((item) => this.#items.has(item.id) && active(item)) === true;
   }
 }
 

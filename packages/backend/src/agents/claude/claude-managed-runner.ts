@@ -1393,10 +1393,8 @@ export class ClaudeRunnerState {
   }
 
   #interactionBudget(pending: JsonObject): void {
-    if (
-      Buffer.byteLength(JSON.stringify([this.approvals, this.questions, pending])) >
-      MAX_INTERACTIONS
-    )
+    const bytes = Buffer.byteLength(JSON.stringify([this.approvals, this.questions, pending]));
+    if (bytes > MAX_INTERACTIONS)
       throw new Error("Claude pending interaction exceeds Web delivery budget; process stopped");
   }
 

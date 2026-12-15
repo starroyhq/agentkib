@@ -25,6 +25,7 @@ import {
   type SessionTurnLive,
 } from "./session-turn-status";
 import { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
+import { insertQuoteIntoDraft } from "./transcript-quote";
 import { useTranscriptFollow, type TranscriptReadingPositionStore } from "./use-transcript-follow";
 import { SessionIndexRail } from "./session-index-rail";
 import { useTopHistoryPaging } from "./use-top-history-paging";
@@ -88,6 +89,11 @@ export interface SessionDetailProps {
   agentMark?: SessionTranscriptProps["agentMark"];
   onOpenSession?: SessionTranscriptProps["onOpenSession"];
   Transcript?: ComponentType<SessionTranscriptProps>;
+  quote?: {
+    agentLabel?: string;
+    message: string;
+    onChangeMessage: (value: string) => void;
+  };
 }
 
 function terminalStreamRemainder(
@@ -134,6 +140,7 @@ export function SessionDetail({
   agentMark,
   onOpenSession,
   Transcript = SessionTranscript,
+  quote,
 }: SessionDetailProps) {
   const desktop = layout === "desktop";
   const { page, pending, liveContentVersion, readObservation, loadEarlier } = history;
@@ -157,6 +164,52 @@ export function SessionDetail({
           : undefined;
   const composerRef = useRef<HTMLDivElement>(null);
   const [composerHeight, setComposerHeight] = useState(0);
+  const quoteRef = useRef(quote);
+  const composerInteractedRef = useRef(false);
+  const pendingQuoteCaretRef = useRef<{ expected: string; caret: number } | null>(null);
+  const activeComposerTextarea = useCallback((): HTMLTextAreaElement | null => {
+    const container = composerRef.current;
+    if (!container) return null;
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[data-slot="textarea"]');
+    if (!textarea || textarea.disabled || textarea.readOnly) return null;
+    if (textarea.closest("[hidden]")) return null;
+    return textarea;
+  }, []);
+  useLayoutEffect(() => {
+    quoteRef.current = quote;
+  }, [quote]);
+  useEffect(() => {
+    composerInteractedRef.current = false;
+    pendingQuoteCaretRef.current = null;
+  }, [sessionId]);
+  useLayoutEffect(() => {
+    const pending = pendingQuoteCaretRef.current;
+    if (!pending || quote?.message !== pending.expected) return;
+    pendingQuoteCaretRef.current = null;
+    const textarea = activeComposerTextarea();
+    if (!textarea) return;
+    textarea.focus({ preventScroll: true });
+    textarea.setSelectionRange(pending.caret, pending.caret);
+  }, [activeComposerTextarea, quote?.message]);
+  const handleTranscriptQuote = useCallback(
+    (markdown: string) => {
+      const currentQuote = quoteRef.current;
+      if (!currentQuote) return;
+      const textarea = activeComposerTextarea();
+      if (!textarea) return;
+      const selection = composerInteractedRef.current
+        ? {
+            start: textarea.selectionStart ?? currentQuote.message.length,
+            end: textarea.selectionEnd ?? currentQuote.message.length,
+          }
+        : null;
+      const next = insertQuoteIntoDraft(currentQuote.message, markdown, selection);
+      pendingQuoteCaretRef.current = { expected: next.text, caret: next.caret };
+      composerInteractedRef.current = true;
+      currentQuote.onChangeMessage(next.text);
+    },
+    [activeComposerTextarea],
+  );
   const [index, setIndex] = useState<{
     sessionId: string;
     entries: readonly SessionIndexEntry[];
@@ -265,6 +318,21 @@ export function SessionDetail({
     <div
       ref={composerRef}
       className="reader-composer relative z-10 shrink-0 px-3 pb-3 pt-2 md:px-6"
+      onFocusCapture={(event) => {
+        if ((event.target as HTMLElement | null)?.matches?.('textarea[data-slot="textarea"]')) {
+          composerInteractedRef.current = true;
+        }
+      }}
+      onSelectCapture={(event) => {
+        if ((event.target as HTMLElement | null)?.matches?.('textarea[data-slot="textarea"]')) {
+          composerInteractedRef.current = true;
+        }
+      }}
+      onInputCapture={(event) => {
+        if ((event.target as HTMLElement | null)?.matches?.('textarea[data-slot="textarea"]')) {
+          composerInteractedRef.current = true;
+        }
+      }}
     >
       {awayFromBottom && (
         <div
@@ -412,6 +480,17 @@ export function SessionDetail({
               agentMark={agentMark}
               onOpenSession={onOpenSession}
               onLoadEarlier={readEarlier}
+              quote={
+                quote
+                  ? {
+                      layout,
+                      agentLabel: quote.agentLabel,
+                      viewportRef,
+                      canQuote: () => Boolean(activeComposerTextarea()),
+                      onQuote: handleTranscriptQuote,
+                    }
+                  : undefined
+              }
             />
             {currentReadState &&
               !result &&

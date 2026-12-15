@@ -1,0 +1,54 @@
+@keyframes transcript-quote-toolbar-in-above {
+  from {
+    opacity: 0;
+    transform: translate(-50%, calc(-100% + 4px));
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -100%);
+  }
+}
+
+@keyframes transcript-quote-toolbar-in-below {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -4px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+.transcript-quote-toolbar {
+  position: fixed;
+  z-index: 50;
+  will-change: transform, opacity;
+}
+
+.transcript-quote-toolbar[data-placement="above"] {
+  transform: translate(-50%, -100%);
+  animation: transcript-quote-toolbar-in-above 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.transcript-quote-toolbar[data-placement="below"] {
+  transform: translate(-50%, 0);
+  animation: transcript-quote-toolbar-in-below 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.transcript-quote-toolbar-button {
+  transition:
+    background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-quote-toolbar[data-placement="above"],
+  .transcript-quote-toolbar[data-placement="below"] {
+    animation: none;
+  }
+
+  .transcript-quote-toolbar-button {
+    transition: none;
+  }
+}

@@ -10,9 +10,11 @@ import {
   useId,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentProps,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { Button } from "@base-ui/react/button";
 import { SafeMarkdown } from "./safe-markdown";
@@ -26,6 +28,8 @@ import {
   type MessageImageLoader,
 } from "./conversation-images";
 import { displayUserMessageText } from "./message-image-text";
+import { TranscriptQuoteToolbar } from "./transcript-quote-toolbar";
+import type { QuoteLayout } from "./transcript-quote";
 import {
   ToolDetailRow,
   TurnFileChanges,
@@ -285,11 +289,13 @@ function EventRow({
   labels,
   locale,
   imageLoader,
+  groupTimestamp,
 }: {
   event: ConversationEvent;
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
+  groupTimestamp?: string | null;
 }) {
   const isTool = event.kind === "tool-summary";
   const isUser = event.kind === "user-message";
@@ -402,7 +408,12 @@ function EventRow({
           }
         >
           {hasText && (
-            <div data-message-body className="select-text">
+            <div
+              data-message-body
+              data-quote-role={isUser ? "user" : "assistant"}
+              data-quote-timestamp={event.timestamp ?? groupTimestamp ?? undefined}
+              className="select-text"
+            >
               <SafeMarkdown text={content} literal={event.cli_output === true} locale={locale} />
             </div>
           )}
@@ -523,6 +534,7 @@ function MessageRowsContent({
         <EventRow
           event={event}
           {...rowProps}
+          groupTimestamp={timestamp}
           imageLoader={
             event.ephemeral ? (localImages ?? rowProps.imageLoader) : rowProps.imageLoader
           }
@@ -835,6 +847,13 @@ export interface SessionTranscriptProps {
   onOpenSession?: (sessionId: string) => void | Promise<void>;
   historyDetailTurnId?: string;
   onIndexEntries?: (entries: readonly SessionIndexEntry[]) => void;
+  quote?: {
+    layout: QuoteLayout;
+    agentLabel?: string;
+    viewportRef?: RefObject<HTMLElement | null>;
+    canQuote?: () => boolean;
+    onQuote: (markdown: string) => void;
+  };
 }
 
 export function SessionTranscript({
@@ -862,7 +881,9 @@ export function SessionTranscript({
   onOpenSession,
   historyDetailTurnId,
   onIndexEntries,
+  quote,
 }: SessionTranscriptProps) {
+  const transcriptRef = useRef<HTMLDivElement>(null);
   const correlation = useMemo(
     () =>
       sendPreviewCorrelation ??
@@ -1087,7 +1108,18 @@ export function SessionTranscript({
       ? firstMessage.segments.find((segment) => segment.kind === "process" && segment.outcome)?.key
       : undefined;
   return (
-    <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-6">
+    <div ref={transcriptRef} className="relative mx-auto flex w-full max-w-3xl flex-col gap-6">
+      {quote && (
+        <TranscriptQuoteToolbar
+          transcriptRef={transcriptRef}
+          viewportRef={quote.viewportRef}
+          layout={quote.layout}
+          locale={locale}
+          agentLabel={quote.agentLabel}
+          canQuote={quote.canQuote}
+          onQuote={quote.onQuote}
+        />
+      )}
       {hasEarlier && loadingEarlier && (
         <div
           role="status"

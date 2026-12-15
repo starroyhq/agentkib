@@ -1,0 +1,583 @@
+// @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useRef, useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ConversationEvent } from "@agentkib/web-client";
+import {
+  BasicSessionComposer,
+  QUOTE_MAX_CHARS,
+  SessionDetail,
+  SessionTranscript,
+  formatQuoteShortcut,
+  formatTranscriptQuote,
+  insertQuoteIntoDraft,
+  matchesQuoteShortcut,
+  quoteShortcutSpec,
+} from "@agentkib/session-ui";
+import { matchesShortcut, shortcutDefinitions } from "@/core/keyboard-shortcuts";
+
+const labels = {
+  process: "执行过程",
+  tools: "个工具",
+  failed: "失败",
+  incomplete: "未完成",
+  details: "详情",
+  attachments: "附件",
+  truncated: "已截断",
+  unknownTool: "工具",
+  loading: "加载中",
+  warnings: "警告",
+  earlier: "更早消息",
+  message: "输入消息",
+  addContext: "添加上下文",
+  send: "发送",
+  stop: "停止",
+};
+
+function makeRect(top: number, left = 40, width = 180, height = 20): DOMRect {
+  return {
+    x: left,
+    y: top,
+    top,
+    left,
+    width,
+    height,
+    right: left + width,
+    bottom: top + height,
+    toJSON: () => ({}),
+  } as DOMRect;
+}
+
+function selectDomRange(
+  startNode: Node,
+  startOffset: number,
+  endNode: Node,
+  endOffset: number,
+  rect: DOMRect = makeRect(160),
+) {
+  const range = document.createRange();
+  range.setStart(startNode, startOffset);
+  range.setEnd(endNode, endOffset);
+  range.getBoundingClientRect = () => rect;
+  range.getClientRects = () => [rect] as unknown as DOMRectList;
+  const selection = document.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  return range;
+}
+
+function clearDomSelection() {
+  document.getSelection()?.removeAllRanges();
+}
+
+function findTextNode(root: Node, needle: string): Text {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let node: Node | null;
+  while ((node = walker.nextNode())) {
+    if (node.textContent?.includes(needle)) return node as Text;
+  }
+  throw new Error(`Text node containing ${JSON.stringify(needle)} not found`);
+}
+
+beforeEach(() => {
+  document.documentElement.dataset.platform = "macos";
+  clearDomSelection();
+});
+
+afterEach(() => {
+  cleanup();
+  clearDomSelection();
+  delete document.documentElement.dataset.platform;
+  vi.restoreAllMocks();
+});
+
+describe("transcript quote formatting and draft insertion", () => {
+  it("formats markdown blockquote with agent attribution and message time", () => {
+    const timestamp = "2026-12-15T06:30:00.000Z";
+    const expectedTime = new Date(timestamp).toLocaleTimeString("zh-CN", {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    const formatted = formatTranscriptQuote({
+      text: "第一行内容\n第二行内容",
+      role: "assistant",
+      agentLabel: "Research Agent",
+      timestamp,
+      locale: "zh-CN",
+    });
+    expect(formatted).toBe(`> 第一行内容\n> 第二行内容\n>\n> — Research Agent · ${expectedTime}`);
+  });
+
+  it("uses localized user label for user messages and omits missing timestamp cleanly", () => {
+    expect(
+      formatTranscriptQuote({
+        text: "我的提问",
+        role: "user",
+        agentLabel: "Research Agent",
+        locale: "zh-CN",
+      }),
+    ).toBe("> 我的提问\n>\n> — 你");
+
+    expect(
+      formatTranscriptQuote({
+        text: "My question",
+        role: "user",
+        agentLabel: "Research Agent",
+        locale: "en-US",
+      }),
+    ).toBe("> My question\n>\n> — You");
+  });
+
+  it("caps quoted text at 2000 Unicode code points and appends a localized truncation notice", () => {
+    const exact = "a".repeat(QUOTE_MAX_CHARS);
+    const exactResult = formatTranscriptQuote({
+      text: exact,
+      role: "assistant",
+      agentLabel: "Agent",
+      locale: "zh-CN",
+    });
+    expect(exactResult).toContain(`> ${exact}`);
+    expect(exactResult).not.toContain("已截断");
+
+    const overflow = `${"🚀".repeat(QUOTE_MAX_CHARS)}XYZ`;
+    const zhResult = formatTranscriptQuote({
+      text: overflow,
+      role: "assistant",
+      agentLabel: "Agent",
+      locale: "zh-CN",
+    });
+    expect(zhResult).toContain(`> ${"🚀".repeat(QUOTE_MAX_CHARS)}…（已截断）`);
+    expect(zhResult).not.toContain("XYZ");
+
+    const enResult = formatTranscriptQuote({
+      text: "x".repeat(QUOTE_MAX_CHARS + 50),
+      role: "assistant",
+      agentLabel: "Agent",
+      locale: "en-US",
+    });
+    expect(enResult).toContain("… (truncated)");
+
+    const hantResult = formatTranscriptQuote({
+      text: "x".repeat(QUOTE_MAX_CHARS + 1),
+      role: "assistant",
+      agentLabel: "Agent",
+      locale: "zh-Hant",
+    });
+    expect(hantResult).toContain("…（已截斷）");
+
+    const jaResult = formatTranscriptQuote({
+      text: "x".repeat(QUOTE_MAX_CHARS + 1),
+      role: "assistant",
+      agentLabel: "Agent",
+      locale: "ja-JP",
+    });
+    expect(jaResult).toContain("…（省略）");
+  });
+
+  it("inserts quotes cleanly into empty draft, end of draft, or caret offset without extra blank lines", () => {
+    const quote = "> 片段\n>\n> — Agent · 10:00";
+
+    expect(insertQuoteIntoDraft("", quote, null)).toEqual({
+      text: `${quote}\n\n`,
+      caret: quote.length + 2,
+    });
+
+    const appended = insertQuoteIntoDraft("请看下面", quote, null);
+    expect(appended.text).toBe(`请看下面\n\n${quote}\n\n`);
+    expect(appended.caret).toBe(appended.text.length);
+
+    const middle = insertQuoteIntoDraft("前缀后缀", quote, { start: 2, end: 2 });
+    expect(middle.text).toBe(`前缀\n\n${quote}\n\n后缀`);
+
+    const secondQuote = insertQuoteIntoDraft(
+      `${quote}\n\n`,
+      "> 第二段\n>\n> — Agent · 10:01",
+      null,
+    );
+    expect(secondQuote.text).toBe(`${quote}\n\n> 第二段\n>\n> — Agent · 10:01\n\n`);
+  });
+});
+
+describe("transcript quote shortcut conflict checks", () => {
+  it("keeps desktop Cmd/Ctrl+L free of conflicts with every registered desktop shortcut", () => {
+    for (const platform of ["macos", "windows", "linux"] as const) {
+      const spec = quoteShortcutSpec("desktop", platform === "macos" ? "macos" : "other");
+      const syntheticEvent = {
+        key: spec.key,
+        metaKey: platform === "macos",
+        ctrlKey: platform !== "macos",
+        shiftKey: spec.shift,
+        altKey: false,
+      };
+      expect(
+        matchesQuoteShortcut(syntheticEvent, "desktop", platform === "macos" ? "macos" : "other"),
+      ).toBe(true);
+      for (const definition of shortcutDefinitions) {
+        expect(matchesShortcut(syntheticEvent, definition, platform)).toBe(false);
+      }
+    }
+    expect(formatQuoteShortcut("desktop", "macos")).toBe("⌘L");
+    expect(formatQuoteShortcut("desktop", "other")).toBe("Ctrl+L");
+  });
+
+  it("uses Cmd/Ctrl+Shift+L on Web to avoid browser address bar Cmd/Ctrl+L conflict", () => {
+    expect(formatQuoteShortcut("web", "macos")).toBe("⌘⇧L");
+    expect(formatQuoteShortcut("web", "other")).toBe("Ctrl+Shift+L");
+    expect(
+      matchesQuoteShortcut(
+        { key: "l", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false },
+        "web",
+        "macos",
+      ),
+    ).toBe(false);
+    expect(
+      matchesQuoteShortcut(
+        { key: "l", metaKey: true, ctrlKey: false, shiftKey: true, altKey: false },
+        "web",
+        "macos",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("transcript quote selection, toolbar, and composer integration", () => {
+  function DemoReader({
+    events,
+    initialDraft = "",
+    readOnly = false,
+    onSend = vi.fn(async () => {}),
+  }: {
+    events: ConversationEvent[];
+    initialDraft?: string;
+    readOnly?: boolean;
+    onSend?: () => Promise<void>;
+  }) {
+    const viewportRef = useRef<HTMLElement | null>(null);
+    const [message, setMessage] = useState(initialDraft);
+    return (
+      <SessionDetail
+        layout="desktop"
+        sessionId="s1"
+        locale="zh-CN"
+        labels={labels}
+        jumpLabel="回到最新"
+        viewportRef={viewportRef}
+        history={{
+          page: { events, warnings: [] },
+        }}
+        quote={
+          readOnly
+            ? undefined
+            : {
+                agentLabel: "Agent Alpha",
+                message,
+                onChangeMessage: setMessage,
+              }
+        }
+        composer={
+          readOnly ? (
+            <div>只读会话</div>
+          ) : (
+            <BasicSessionComposer
+              sessionId="s1"
+              locale="zh-CN"
+              labels={labels}
+              value={message}
+              busy={false}
+              canSend
+              canStop={false}
+              onChange={setMessage}
+              onSend={onSend}
+              onStop={vi.fn()}
+              references={null}
+              contextUsage={null}
+            />
+          )
+        }
+      />
+    );
+  }
+
+  it("shows floating toolbar on bubble selection, dismisses on collapse or scroll-out, and inserts into composer without sending", () => {
+    const onSend = vi.fn(async () => {});
+    const timestamp = "2026-12-15T06:45:00.000Z";
+    const expectedTime = new Date(timestamp).toLocaleTimeString("zh-CN", {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    const view = render(
+      <DemoReader
+        onSend={onSend}
+        events={[
+          {
+            id: "a1",
+            kind: "agent-message",
+            timestamp,
+            content: "查看 **重点内容** 以及 [文档链接](https://example.com)。",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(100, 0, 800, 400);
+
+    const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+    const startText = findTextNode(bubble, "查看");
+    const endText = findTextNode(bubble, "文档链接");
+    let currentRect = makeRect(220, 120, 200, 20);
+    const range = selectDomRange(startText, 0, endText, endText.data.length, currentRect);
+    range.getBoundingClientRect = () => currentRect;
+    range.getClientRects = () => [currentRect] as unknown as DOMRectList;
+
+    fireEvent.mouseUp(bubble);
+    const toolbar = screen.getByRole("toolbar", { name: "引用选中内容" });
+    expect(toolbar).toBeInTheDocument();
+    expect(toolbar.className).toContain("bg-popover");
+    expect(toolbar.className).toContain("border-border");
+
+    // Scrolling selection out of viewport bounds immediately dismisses the toolbar
+    currentRect = makeRect(40, 120, 200, 20); // bottom=60 <= viewport.top=100
+    fireEvent.scroll(viewport);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // Bring selection back into viewport and re-activate
+    currentRect = makeRect(220, 120, 200, 20);
+    fireEvent.mouseUp(bubble);
+    const button = screen.getByRole("button", { name: /引用/ });
+    fireEvent.click(button);
+
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    // Rendered plain text without restoring **bold** or [link](url) markdown source
+    expect(textarea.value).toBe(
+      `> 查看 重点内容 以及 文档链接\n>\n> — Agent Alpha · ${expectedTime}\n\n`,
+    );
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // Collapsing selection dismisses toolbar
+    selectDomRange(startText, 0, endText, endText.data.length, currentRect);
+    fireEvent.mouseUp(bubble);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+    act(() => {
+      clearDomSelection();
+      document.dispatchEvent(new Event("selectionchange"));
+    });
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+  });
+
+  it("clips cross-bubble selection to only the first bubble", () => {
+    const view = render(
+      <DemoReader
+        events={[
+          {
+            id: "u1",
+            kind: "user-message",
+            timestamp: "2026-12-15T06:00:00.000Z",
+            content: "第一个气泡里的文字",
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "a1",
+            kind: "agent-message",
+            timestamp: "2026-12-15T06:01:00.000Z",
+            content: "第二个气泡里的回复",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+
+    const bodies = view.container.querySelectorAll<HTMLElement>("[data-message-body]");
+    expect(bodies).toHaveLength(2);
+    const firstText = findTextNode(bodies[0]!, "第一个气泡里的文字");
+    const secondText = findTextNode(bodies[1]!, "第二个气泡里的回复");
+    selectDomRange(firstText, 3, secondText, 5, makeRect(180));
+    fireEvent.mouseUp(bodies[1]!);
+
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    expect(textarea.value).toContain("> 气泡里的文字");
+    expect(textarea.value).not.toContain("第二个气泡");
+    expect(textarea.value).toContain("— 你");
+  });
+
+  it("preserves verbatim indentation inside code blocks without leaking toolbar chrome", () => {
+    const view = render(
+      <DemoReader
+        events={[
+          {
+            id: "a-code",
+            kind: "agent-message",
+            content: "说明：\n\n```ts\nfunction demo() {\n  const x = 1;\n  return x;\n}\n```",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+
+    const codeEl = view.container.querySelector<HTMLElement>(
+      "pre.session-code-block-content code",
+    )!;
+    selectDomRange(codeEl, 0, codeEl, codeEl.childNodes.length, makeRect(200));
+    fireEvent.mouseUp(codeEl);
+
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    expect(textarea.value).toBe(
+      "> function demo() {\n>   const x = 1;\n>   return x;\n> }\n>\n> — Agent Alpha\n\n",
+    );
+    expect(textarea.value).not.toContain("TypeScript");
+  });
+
+  it("triggers quote via Cmd+L on desktop when selection is active and ignores editable targets", () => {
+    const onSend = vi.fn(async () => {});
+    const view = render(
+      <DemoReader
+        initialDraft="前置说明"
+        onSend={onSend}
+        events={[
+          {
+            id: "a1",
+            kind: "agent-message",
+            content: "需要确认的配置项",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+
+    const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+    const textNode = findTextNode(bubble, "需要确认的配置项");
+    selectDomRange(textNode, 0, textNode, textNode.data.length, makeRect(200));
+    fireEvent.mouseUp(bubble);
+
+    // Pressing Cmd+L while focus is inside textarea must NOT hijack input
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    fireEvent.keyDown(textarea, { key: "l", metaKey: true });
+    expect(textarea.value).toBe("前置说明");
+
+    // Pressing Cmd+L outside editable inputs inserts quote into draft
+    fireEvent.keyDown(window, { key: "l", metaKey: true });
+    expect(textarea.value).toBe("前置说明\n\n> 需要确认的配置项\n>\n> — Agent Alpha\n\n");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("does not activate toolbar for non-bubble transcript text or read-only sessions", () => {
+    const onQuote = vi.fn();
+    const view = render(
+      <SessionTranscript
+        events={[
+          {
+            id: "a1",
+            kind: "agent-message",
+            timestamp: "2026-12-15T06:45:00.000Z",
+            content: "正常气泡正文",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+        labels={labels}
+        locale="zh-CN"
+        earlierLabel="更早消息"
+        quote={{ layout: "desktop", agentLabel: "Agent Alpha", onQuote }}
+      />,
+    );
+
+    const timeEl = view.container.querySelector("time")!;
+    const timeText = timeEl.firstChild!;
+    selectDomRange(timeText, 0, timeText, (timeText.textContent ?? "").length, makeRect(200));
+    fireEvent.mouseUp(timeEl);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    cleanup();
+    const roView = render(
+      <DemoReader
+        readOnly
+        events={[
+          {
+            id: "a1",
+            kind: "agent-message",
+            content: "只读会话正文",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+    const roBubble = roView.container.querySelector<HTMLElement>("[data-message-body]")!;
+    const roText = findTextNode(roBubble, "只读会话正文");
+    selectDomRange(roText, 0, roText, roText.data.length, makeRect(200));
+    fireEvent.mouseUp(roBubble);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+  });
+
+  it("inserts at the composer caret position, preserves multi-paragraph plain text, flips below near top edge, and supports Ctrl+L on Windows", () => {
+    document.documentElement.dataset.platform = "windows";
+    const view = render(
+      <DemoReader
+        initialDraft="前文后文"
+        events={[
+          {
+            id: "a-multi",
+            kind: "agent-message",
+            content: "第一段正文\n\n第二段正文",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(100, 0, 800, 400);
+
+    // Place caret at offset 2 inside existing draft ("前文|后文")
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    fireEvent.focus(textarea);
+    textarea.setSelectionRange(2, 2);
+    fireEvent.select(textarea);
+
+    const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+    const firstP = findTextNode(bubble, "第一段正文");
+    const secondP = findTextNode(bubble, "第二段正文");
+    // Selection near top of viewport (top=112, viewport.top=100) flips toolbar below
+    selectDomRange(firstP, 0, secondP, secondP.data.length, makeRect(112, 120, 200, 40));
+    fireEvent.mouseUp(bubble);
+
+    const toolbar = screen.getByRole("toolbar", { name: "引用选中内容" });
+    expect(toolbar).toHaveAttribute("data-placement", "below");
+    expect(toolbar).toHaveTextContent("Ctrl+L");
+
+    // Escape dismisses without inserting
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+    expect(textarea.value).toBe("前文后文");
+
+    // Re-activate and trigger via Ctrl+L on Windows
+    selectDomRange(firstP, 0, secondP, secondP.data.length, makeRect(220, 120, 200, 40));
+    fireEvent.mouseUp(bubble);
+    fireEvent.keyDown(window, { key: "l", ctrlKey: true });
+
+    expect(textarea.value).toBe(
+      "前文\n\n> 第一段正文\n>\n> 第二段正文\n>\n> — Agent Alpha\n\n后文",
+    );
+    expect(document.activeElement).toBe(textarea);
+  });
+});

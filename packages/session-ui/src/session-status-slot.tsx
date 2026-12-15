@@ -8,6 +8,7 @@ export type SessionStatusSlotTone = "amber" | "red" | "blue" | "muted";
 
 export interface SessionStatusSlotAction {
   id: string;
+  generation?: number;
   label: string;
   variant?: "primary" | "outline" | "ghost";
   disabled?: boolean;
@@ -111,7 +112,9 @@ export function SessionStatusSlot({
             const variant = action.variant ?? "outline";
             return (
               <Button
-                key={action.id}
+                key={
+                  action.generation === undefined ? action.id : `${action.id}:${action.generation}`
+                }
                 type="button"
                 size="xs"
                 variant={variant === "primary" ? "default" : variant}

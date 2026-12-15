@@ -2400,3 +2400,93 @@ it.each(["during send", "after receipt"] as const)(
     ]);
   },
 );
+
+it.each(["removed", "unreadable", "temporarily missing"] as const)(
+  "records the result of the initial resident catalog recheck when the row is %s",
+  async (change) => {
+    const f = fixture(false, false, undefined, true);
+    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+    const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
+    let sessionId: string;
+    const defaultWriter = vi.spyOn(f.readers.antigravityWriter, "refusal");
+    let sampled = false;
+    vi.spyOn(Commands.prototype, "run").mockImplementation(async (command) => {
+      expect(command).toBe("/bin/ps");
+      if (phase.getStore() === "initial-live" && !sampled) {
+        sampled = true;
+        if (change === "removed") f.store.sessions.forget([sessionId]);
+        else if (change === "unreadable")
+          f.store.sql.run(
+            "UPDATE conversation_sessions SET availability=? WHERE id=?",
+            "private-invalid-catalog-value",
+            sessionId,
+          );
+      }
+      return { success: true, truncated: false, bytes: Buffer.from("1 0 /system/init") };
+    });
+    const created = await f.create();
+    expect(created).toMatchObject({ accepted: true });
+    sessionId = created.sessionId;
+    await f.finishTurn(sessionId);
+    const worker = await assignedWorker(f, sessionId, phase);
+    defaultWriter.mockClear();
+    const get = f.store.sessions.get.bind(f.store.sessions);
+    let missed = false;
+    if (change === "temporarily missing")
+      vi.spyOn(f.store.sessions, "get").mockImplementation((id) => {
+        if (sampled && !missed && phase.getStore() === "initial-live" && id === sessionId) {
+          missed = true;
+          return null;
+        }
+        return get(id);
+      });
+    const start = f.writes.length;
+    const diagnostics = startLocalRuntimeDiagnostics(f.data);
+    try {
+      const result = await worker.send();
+      expect(sampled).toBe(true);
+      expect(f.binding(sessionId).status).toBe("active");
+      if (change === "temporarily missing") {
+        expect(missed).toBe(true);
+        expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+        expect(worker.control).toHaveBeenCalledOnce();
+        expect(f.writes.slice(start)).toMatchObject([
+          { method: "session/prompt", params: { sessionId: f.nativeId(sessionId) } },
+        ]);
+        await f.finishTurn(sessionId);
+      } else {
+        expect(result).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: change === "removed" ? "session-workspace-mismatch" : "worker-probe-failed",
+        });
+        expect(worker.control).not.toHaveBeenCalled();
+        expect(f.writes.slice(start)).toEqual([]);
+      }
+      expect(defaultWriter).not.toHaveBeenCalled();
+    } finally {
+      await diagnostics.close();
+    }
+    const timeline = readAdmissionTrace(f.data, worker.traceId())
+      .filter(
+        ({ stage, check }) =>
+          stage === "initial-live" || (stage === "binding-evidence" && check === "initial-live"),
+      )
+      .map(({ stage, result }) => [stage, result]);
+    if (change === "temporarily missing") {
+      expect(timeline[0]).toEqual(["binding-evidence", "verified"]);
+      expect(timeline.slice(1, -1)).toContainEqual(["binding-evidence", "verified"]);
+      expect(timeline.at(-1)).toEqual(["initial-live", "read"]);
+      expect(timeline).not.toContainEqual(["binding-evidence", "unverified"]);
+    } else {
+      expect(timeline).toEqual([
+        ["binding-evidence", "verified"],
+        ["binding-evidence", "unverified"],
+        ["initial-live", "refused"],
+      ]);
+    }
+    expect(readFileSync(localRuntimeTracePaths(f.data)[0]!, "utf8")).not.toContain(
+      "private-invalid-catalog-value",
+    );
+  },
+);

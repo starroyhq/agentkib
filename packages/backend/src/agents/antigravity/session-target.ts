@@ -395,6 +395,19 @@ export class AntigravityTargets {
     }
   }
 
+  #readInitialCatalogRow(sessionId: string, finalRead: boolean) {
+    try {
+      const row = this.host.store.sessions.get(sessionId);
+      if (finalRead && (row?.agent !== "antigravity" || row.availability !== "readable")) {
+        this.#traceBinding("initial-live", "unverified");
+      }
+      return row;
+    } catch (error) {
+      this.#traceBinding("initial-live", "unverified");
+      throw error;
+    }
+  }
+
   async lookup(
     sessionId: string,
     allowActiveRunner = false,
@@ -408,7 +421,10 @@ export class AntigravityTargets {
       process.platform !== "linux"
     )
       throw new Error("platform-unsupported");
-    const summary = this.host.store.sessions.get(sessionId);
+    const summary =
+      purpose === "read-refresh"
+        ? this.#readInitialCatalogRow(sessionId, true)
+        : this.host.store.sessions.get(sessionId);
     if (!summary || summary.agent !== "antigravity") throw new Error("session-unavailable");
     // Check local-only rows first. An occupied App must not lead to an ACP load.
     const hint = this.host.store.sessions.nativeRefHint(sessionId);
@@ -631,7 +647,7 @@ export class AntigravityTargets {
     let target = await this.lookup(sessionId, allowActiveRunner, "read");
     const resident = target.residentRead;
     if (resident) {
-      const current = this.host.store.sessions.get(sessionId);
+      const current = this.#readInitialCatalogRow(sessionId, false);
       if (
         this.checks.runner(sessionId) !== resident ||
         !readableRunner(resident, target) ||

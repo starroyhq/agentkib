@@ -1,6 +1,7 @@
 import { useSessionNavigate } from "./web-session-navigation";
 import {
   createSessionContext,
+  followUpPreferenceObservation,
   SendWhileRunningProvider,
   createSessionMenuCapabilitiesCache,
   SessionMenuCapabilitiesCacheProvider,
@@ -35,7 +36,7 @@ export function SessionProvider({
     session.access.experimentalEnabled &&
     session.access.device?.accessMode === "full" &&
     session.access.device.settings
-      ? session.client
+      ? followUpPreferenceObservation(session.client).source
       : undefined;
   return (
     <SessionMenuCapabilitiesCacheProvider value={menuCapabilitiesCache}>

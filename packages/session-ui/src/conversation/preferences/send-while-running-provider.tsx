@@ -25,11 +25,13 @@ type Source = {
     signal?: AbortSignal,
   ): Promise<{ preference: SendWhileRunning | null }>;
   onSendWhileRunningChanged(listener: () => void): () => void;
+  observed?(): boolean;
 };
 
 const initial = {
   mode: DEFAULT_SEND_WHILE_RUNNING,
   ready: false,
+  hasValue: false,
   saving: false,
   getMode: (): SendWhileRunning | undefined => DEFAULT_SEND_WHILE_RUNNING,
 };
@@ -37,6 +39,7 @@ const checking = { ...initial, getMode: () => undefined };
 const Setting = createContext<{
   mode: SendWhileRunning;
   ready: boolean;
+  hasValue: boolean;
   saving: boolean;
   getMode(): SendWhileRunning | undefined;
   save?: (value: SendWhileRunning) => void;
@@ -64,8 +67,11 @@ export function SendWhileRunningProvider({
     let saving = false;
     let mode = DEFAULT_SEND_WHILE_RUNNING;
     let ready = false;
-    const getMode = () => (ready && !scope.signal.aborted ? mode : undefined);
-    const publish = () => setCurrent({ authority, mode, ready, saving, save, getMode });
+    let hasValue = false;
+    const observed = () => source.observed?.() !== false;
+    const getMode = () =>
+      ready && !saving && observed() && !scope.signal.aborted ? mode : undefined;
+    const publish = () => setCurrent({ authority, mode, ready, hasValue, saving, save, getMode });
     const reload = async (signal: AbortSignal, attempt: number) => {
       if (signal.aborted) return;
       try {
@@ -80,8 +86,11 @@ export function SendWhileRunningProvider({
           ));
           if (signal.aborted) return;
         }
-        mode = isSendWhileRunning(preference) ? preference : DEFAULT_SEND_WHILE_RUNNING;
+        if (preference !== null && !isSendWhileRunning(preference))
+          throw new Error("Invalid follow-up preference response");
+        mode = preference ?? DEFAULT_SEND_WHILE_RUNNING;
         ready = true;
+        hasValue = true;
         publish();
       } catch {
         const delay = readRetryDelays[attempt];
@@ -92,32 +101,32 @@ export function SendWhileRunningProvider({
     const refresh = () => {
       read?.abort();
       clearTimeout(retry);
-      read = new AbortController();
-      // A change notification invalidates the old mode before React can process the next input.
+      // Neither an unacknowledged save nor an interrupted notification stream can
+      // certify the active mode. A new read starts only after both are settled.
       ready = false;
       publish();
-      return reload(read.signal, 0);
+      if (saving || !observed()) return;
+      read = new AbortController();
+      void reload(read.signal, 0);
     };
     const save = async (value: SendWhileRunning) => {
-      if (!ready || saving || scope.signal.aborted || mode === value) return;
+      const confirmed = getMode();
+      if (confirmed === undefined || confirmed === value) return;
       saving = true;
-      ready = false;
-      publish();
+      refresh();
       try {
         await source.sendWhileRunningPreference({ preference: value }, scope.signal);
       } catch {
         // The host may have committed before the response was lost. Read back either way.
       } finally {
         if (!scope.signal.aborted) {
-          await refresh();
-          if (scope.signal.aborted) return;
           saving = false;
-          publish();
+          refresh();
         }
       }
     };
     const onRefresh = () => {
-      if (!scope.signal.aborted) void refresh();
+      if (!scope.signal.aborted) refresh();
     };
     const unsubscribe = source.onSendWhileRunningChanged(onRefresh);
     window.addEventListener("focus", onRefresh);

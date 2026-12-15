@@ -237,6 +237,7 @@ export {
   runningSendAction,
 } from "./conversation/preferences/send-while-running";
 export { type SendWhileRunning } from "@agentkib/web-client";
+export { followUpPreferenceObservation } from "./conversation/preferences/send-while-running-observation";
 export {
   SendWhileRunningProvider,
   useSendWhileRunningSetting,

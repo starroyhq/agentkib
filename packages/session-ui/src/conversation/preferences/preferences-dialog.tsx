@@ -49,7 +49,8 @@ export function PreferencesDialog({
     components: { SessionDialog, NativeSelect },
     desktop,
   } = useSessionPlatform();
-  const { mode, ready, saving, save } = useSendWhileRunningSetting();
+  const { mode, hasValue, ready, saving, save } = useSendWhileRunningSetting();
+  const preferenceDisabled = !ready || saving || !save;
   return (
     <SessionDialog closeLabel={t.close} title={t.preferences} onClose={onClose}>
       <div className="grid gap-5 [&>label]:flex [&>label]:items-center [&>label]:justify-between [&>label]:gap-3 [&>label]:text-sm">
@@ -87,15 +88,28 @@ export function PreferencesDialog({
             <option value="sakura">{t.sakura}</option>
           </NativeSelect>
         </label>
-        {ready && (
+        {hasValue && (
           <fieldset className="grid gap-2">
             <legend className="mb-2 text-sm font-semibold">{t.sessionPreferences}</legend>
             <label className="flex items-center justify-between gap-3 text-sm">
               {t.sendWhileRunning}
+              {/* Keep focus while reads or writes suspend this control. */}
               <NativeSelect
                 value={mode}
-                disabled={saving || !save}
+                aria-disabled={preferenceDisabled || undefined}
+                className="aria-disabled:cursor-not-allowed aria-disabled:text-muted-foreground"
+                onPointerDown={(event) => {
+                  if (preferenceDisabled) event.preventDefault();
+                }}
+                onClick={(event) => {
+                  if (preferenceDisabled) event.preventDefault();
+                }}
+                onKeyDown={(event) => {
+                  if (preferenceDisabled && event.key !== "Tab" && event.key !== "Escape")
+                    event.preventDefault();
+                }}
                 onChange={(event) => {
+                  if (preferenceDisabled) return;
                   const mode = event.target.value;
                   if (mode === "queue" || mode === "steer") save?.(mode);
                 }}

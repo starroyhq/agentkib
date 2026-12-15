@@ -119,7 +119,6 @@ import {
   REMOTE_HEADERS,
   REMOTE_LEGACY_CODEX,
   REMOTE_REQUEST_PATH,
-  SEND_WHILE_RUNNING_CHANGED,
   type SendWhileRunning,
   type SendWhileRunningWrite,
   REMOTE_ROUTE,
@@ -1121,6 +1120,7 @@ export interface SessionActionResult {
   context?: unknown;
 }
 
+export { SEND_WHILE_RUNNING_CHANGED } from "@agentkib/runtime-protocol";
 export { isSessionSettingsAction, matchesSettingsAck } from "./settings-receipt";
 
 /** Trusted desktop transport. It implements the same public request projections. */
@@ -1135,7 +1135,6 @@ export interface ConversationClientBridge {
   ): Promise<UploadedAttachment>;
 }
 export class WebClient {
-  private readonly followUpListeners = new Set<() => void>();
   readonly connection: WebConnection;
   readonly origin: string;
   csrfToken = "";
@@ -1308,12 +1307,6 @@ export class WebClient {
       signal,
     );
   }
-  onSendWhileRunningChanged(listener: () => void) {
-    this.followUpListeners.add(listener);
-    return () => {
-      this.followUpListeners.delete(listener);
-    };
-  }
   stream(
     sessionId: string,
     handlers: SessionStreamHandlers,
@@ -1337,16 +1330,7 @@ export class WebClient {
     const path = `${REMOTE_ROUTE_BASE}${REMOTE_ROUTE.stream}?${query}`;
     return openWebSessionStream(
       path,
-      !sessionId
-        ? {
-            ...handlers,
-            event: (type, payload) => {
-              if (type === SEND_WHILE_RUNNING_CHANGED || type === "session-ready")
-                for (const listener of this.followUpListeners) listener();
-              return handlers.event(type, payload);
-            },
-          }
-        : handlers,
+      handlers,
       (streamPath, signal) => {
         const lan = this.connection.type === "lan-http";
         if (lan && (!this.bearerToken || !this.compatible))

@@ -141,6 +141,37 @@ it("holds confirmation without evidence about the prior outbox and grant is deni
   expect(f.ledger.confirmPause(closed)).toBe("confirmed");
 });
 
+it("counts unresolved prior bindings against capacity without blocking settlement", () => {
+  const f = fixture();
+  f.audit();
+  for (let i = 0; i < 64; i++) {
+    f.ledger.trackOutbox(
+      {
+        bindingId: `old-${i}`,
+        nativeSessionId: `old-native-${i}`,
+        sessionId: `old-session-${i}`,
+      },
+      true,
+    );
+  }
+  expect(f.offer()).toBeNull();
+  f.ledger.confirmPriorOutboxExit("old-native-0");
+  expect(f.offer()).not.toBeNull();
+});
+
+it("bounds abandoned history per binding and never grants a cleared old ID", () => {
+  const f = fixture();
+  f.audit();
+  const initial = f.offer()!;
+  expect(f.ledger.settle(initial, { kind: "abandoned" })).toBe(true);
+  for (let i = 0; i < 24; i++) {
+    const item = f.offer()!;
+    expect(f.ledger.settle(item, { kind: "abandoned" })).toBe(true);
+  }
+  expect(f.ledger.attempt(initial.attemptId)).toBeUndefined();
+  expect(f.ledger.grant(initial, "boot-a", () => true)).toBe(false);
+});
+
 it("prevents an abandoned offer or changed caller from gaining a late grant", () => {
   const f = fixture();
   f.audit();

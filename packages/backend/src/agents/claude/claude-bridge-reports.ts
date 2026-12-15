@@ -64,6 +64,20 @@ export function canOfferTerminalReport(text: string, nativeReceipts: boolean): b
     (nativeReceipts ? text.length <= MAX_REPORT_TEXT : fitsTerminalReport(text))
   );
 }
+export function bridgeReportCandidates(
+  connection: Connection,
+  nativeReceipts: boolean,
+  reason: string | null,
+  queue: () => QueuedReport[],
+) {
+  return terminalReportCandidates(
+    connection.leadReportsRecovery ? [] : queue(),
+    nativeReceipts,
+    reason,
+    !!connection.leadOnly,
+  );
+}
+
 export function terminalReportCandidates(
   queue: QueuedReport[],
   nativeReceipts: boolean,
@@ -642,12 +656,10 @@ export function retireUnprotectedPolledReports(
     reportAckMessages?: readonly { reportId: string; messageId: string }[];
   },
   nativeOffers: Map<string, number> | undefined,
-  taken: (reportId: string) => void,
   retire: (reports: QueuedReport[], messages: ReadonlyMap<string, NativeTerminalReport>) => void,
 ) {
   const durable = new Set(nativeOffers ? input.reportAckIds : undefined);
   const intake = new Set(input.takenReports);
-  for (const id of intake) taken(id);
   if (!durable.size && !intake.size) return;
   const messages = new Map(
     input.reportAckMessages?.map(({ reportId, messageId }) => [reportId, { messageId }]),

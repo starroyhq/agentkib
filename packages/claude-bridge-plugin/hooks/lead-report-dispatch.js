@@ -75,16 +75,13 @@ export async function dispatchOutbox($, state, controls) {
         acknowledgeReport(state, item);
         return;
       }
-      if (
-        receipt != null &&
-        receipt !== "ready" &&
-        !(receipt === "submitting" && item.reportNotSubmitted)
-      ) {
+      if (receipt != null && receipt !== "ready") {
         markOutboxUnknown(state, item, pending);
         return;
       }
-      item.reportNotSubmitted = true;
-      await $.store.set(item.reportReceiptKey, "submitting");
+      // The host's durable grant owns any possible write. A local prep record
+      // cannot claim a write before the bridge has even accepted the request.
+      await $.store.set(item.reportReceiptKey, "ready");
       if (
         state.connection !== connection ||
         state.revision !== pending.expectedRevision ||
@@ -97,7 +94,6 @@ export async function dispatchOutbox($, state, controls) {
         item.status = "pending";
         return;
       }
-      item.reportNotSubmitted = false;
     }
     const invoke = () => {
       nativeInvoked = true;
@@ -146,10 +142,6 @@ export async function dispatchOutbox($, state, controls) {
         markOutboxUnknown(state, item, pending);
         return;
       }
-      if (item.reportReceiptKey) {
-        item.reportNotSubmitted = true;
-        await $.store.set(item.reportReceiptKey, "ready");
-      }
       item.status = "pending";
       item.retryRevision = pending.reportHeld ? null : pending.expectedRevision;
     } else if (
@@ -172,7 +164,7 @@ export async function dispatchOutbox($, state, controls) {
     }
   } catch {
     if (state.outbox.includes(item)) {
-      if (item.reportReceiptKey && (!nativeInvoked || item.reportNotSubmitted)) {
+      if (item.reportReceiptKey && !nativeInvoked) {
         item.status = "pending";
         item.retryReportAt = Date.now() + 5_000;
       } else markOutboxUnknown(state, item, pending);

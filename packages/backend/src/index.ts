@@ -2501,6 +2501,12 @@ export class TypeScriptBackend {
     if (codex && (operation === "lead-designate" || operation === "lead-release" || toolsChanged))
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
+    if (
+      operation === "lead-pause" &&
+      params.terminalReportPauseVersion !== 1 &&
+      this.#claudeBridge?.terminalReportPause(sessionId) === "checking"
+    )
+      throw new ProjectAgentCommandRefusal(REMOTE_ERROR_CODES.claudeTerminalReportUnconfirmed);
     return readProjectAgentOverview(orchestration, scope, workspaceId, params);
   }
 

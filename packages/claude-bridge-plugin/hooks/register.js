@@ -2151,7 +2151,17 @@ async function pump($, state, nativeEvent = false) {
       // Report ACKs and pause transitions do not need a long poll.
       waitMs: taken.length || reportAckIds.length || rateLimitChanged ? 0 : 20_000,
       ...(leadOffered(state)
-        ? { leadTools: lead, ...(taken.length ? { takenReports: taken } : {}) }
+        ? {
+            leadTools: lead,
+            ...(taken.length
+              ? {
+                  takenReports: taken,
+                  takenReportAttempts: state.outbox
+                    .filter((item) => taken.includes(item.id) && item.submitAttemptId)
+                    .map((item) => item.submitAttemptId),
+                }
+              : {}),
+          }
         : {}),
       ...(leadToolsRegistrationOffered(connection)
         ? { leadToolsRegistration: connection.leadToolsRegistration ?? null }

@@ -1,3 +1,5 @@
+import type { DatabaseSync } from "node:sqlite";
+import { withManagedLedgerReader } from "../../managed-ledger";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { addLeadRecord, type Lead } from "../../orchestration-registry";
 import type { OrchestrationService } from "../../orchestration-service";
@@ -8,11 +10,36 @@ import type { ClaudeManagedReadOwner } from "./claude-managed-read";
 export function claudeProjectAgentBridge(
   claudeOwner: ClaudeManagedReadOwner,
   current: () => OrchestrationService | undefined,
+  protectReports = false,
 ): BridgeLead {
   return {
     canAttachBound: ({ sessionId, workspaceId }) =>
       current()?.canAttachTerminalLead(sessionId, workspaceId) === true,
     endpointAttached: (id) => current()?.terminalLeadAttached(id),
+    ...(protectReports && {
+      reportSubmission: {
+        authorization: (target, database) => {
+          const owner = current();
+          if (!owner) return null;
+          const read = (db: DatabaseSync) => {
+            if (!owner.canAttachTerminalLead(target.sessionId, target.workspaceId, db)) return null;
+            const lead = owner.registry.readReportLead(db, target.sessionId);
+            return (
+              lead && {
+                deviceId: lead.deviceId,
+                revision: JSON.stringify([lead.createdAt, target.workspaceId, lead.scope]),
+              }
+            );
+          };
+          return (
+            (database
+              ? read(database)
+              : withManagedLedgerReader(owner.registry.dataDir, read, "no-wait")) ?? null
+          );
+        },
+        changed: () => current()?.delegationChanged(),
+      },
+    }),
     tools: (sessionId) => current()?.leadToolSpecs(sessionId, { workerNotice: true }) ?? null,
     call: async (sessionId, name, input, hostResources = false, callerWait) => {
       const orchestration = current();

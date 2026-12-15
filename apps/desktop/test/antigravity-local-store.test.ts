@@ -653,14 +653,13 @@ describe("Antigravity App ownership without a per-session lock", () => {
           return;
         }
         if (read === "first page") {
-          const page = await history.readEvents(ID, null, 2, f.workspace);
-          expect(page.events.map(({ content }) => content)).toEqual(["Second", "Done"]);
-          expect(page.next_cursor).toMatch(/^antigravity-local-v1-/);
+          await expect(history.readEvents(ID, null, 2, f.workspace)).rejects.toThrow(
+            "TRANSCRIPT_UNREADABLE",
+          );
         } else if (read === "document") {
-          const document = await history.readDocument(ID, source, f.workspace);
-          expect(JSON.stringify(document.turns)).toContain("Reply");
-          expect(JSON.stringify(document.turns)).not.toContain("Replay answer");
-          expect(document.losses).toContainEqual({ code: "source-content-truncated", count: 1 });
+          await expect(history.readDocument(ID, source, f.workspace)).rejects.toThrow(
+            "TRANSCRIPT_UNREADABLE",
+          );
         } else {
           const records: string[] = [];
           const result = await readHistorySearchSource(

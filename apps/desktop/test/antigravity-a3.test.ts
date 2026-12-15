@@ -1139,6 +1139,44 @@ it("keeps CLI Workers eligible while forbidding an Antigravity lead", async () =
   expect(f.peers).toHaveLength(0);
 });
 
+it.each(["metadata-only", "readable"] as const)(
+  "requires a readable native row before a settings read can attach and send (%s)",
+  async (availability) => {
+    const workerRef = "12345678-1234-1234-1234-123456789abc";
+    const f = await fixture({ offlineLead: true, workerRef });
+    const { list, listing } = f.useNativeResolution();
+    list.mockResolvedValue({
+      ...listing,
+      sessions: listing.sessions.map((session) => ({ ...session, availability })),
+    });
+    const run = f.makeRuntime("settings-read-proof");
+    const settings = await run.web.sessionProviderSettingsState({
+      operation: "settings-state",
+      sessionId: f.workerId,
+    });
+    const outcome = await run.direct(f.workerId, "send", { text: "Verified input" });
+    const methods = f.peers.flatMap((peer) => peer.frames.map(({ method }) => method));
+
+    if (availability === "metadata-only") {
+      expect({ settings, outcome, methods }).toMatchObject({
+        settings: { available: false, reason: "session-unavailable" },
+        outcome: {
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "session-unavailable",
+        },
+        methods: [],
+      });
+      expect(f.peers).toHaveLength(0);
+    } else {
+      expect(settings).toMatchObject({ available: true });
+      expect(outcome).toMatchObject({ accepted: true });
+      expect(methods).toEqual(["initialize", "session/resume", "session/prompt"]);
+      expect(f.peers.flatMap((peer) => peer.prompts()).map(promptText)).toEqual(["Verified input"]);
+    }
+  },
+);
+
 it.each(["healthy native lookup", "transient native lookup failure"] as const)(
   "sends once from a newly assigned Codex Lead with %s",
   async (lookup) => {

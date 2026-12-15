@@ -53,7 +53,8 @@ export function sharedAntigravityHistory(
       },
     };
   };
-  const identity = (current: NonNullable<ReturnType<AntigravityBindingCatalog["sharedSource"]>>) =>
+  type Source = NonNullable<ReturnType<AntigravityBindingCatalog["sharedSource"]>>;
+  const bindingIdentity = (current: Source) =>
     createHash("sha256")
       .update(
         JSON.stringify([
@@ -64,6 +65,18 @@ export function sharedAntigravityHistory(
         ]),
       )
       .digest("hex");
+  // The index has its own version. Managed replay and active references keep the binding identity.
+  const indexIdentity = (current: Source) =>
+    createHash("sha256").update(current.version.summary).digest("hex");
+  const identity = (current: Source) => `${bindingIdentity(current)}.${indexIdentity(current)}`;
+  const ownerOptions = () => ({
+    authBase: canonicalize(path.join(userHome(environment), ".gemini")),
+    dataDir: canonicalize(dataDir),
+    executable: antigravity.controlExecutable(),
+    bindingHostId: managedBindingHostId(store.identitySalt()),
+    environment: { ...process.env, ...environment },
+    launchRevision,
+  });
   const replay = async (
     initial: ReturnType<typeof source>,
     verify: () => void,
@@ -72,24 +85,29 @@ export function sharedAntigravityHistory(
     const { slotId, session } = initial;
     const nativeId = session.id;
     verify();
-    const executable = antigravity.controlExecutable();
-    const options = {
-      authBase: canonicalize(path.join(userHome(environment), ".gemini")),
-      dataDir: canonicalize(dataDir),
-      executable,
-      bindingHostId: managedBindingHostId(store.identitySalt()),
-      environment: { ...process.env, ...environment },
-      launchRevision,
-    };
+    const options = ownerOptions();
     const owner = existingOnly
       ? existingAntigravitySharedProcess(options)
       : antigravitySharedProcess(options);
     if (!owner) throw new Error("session-unavailable");
+    let version = initial.evidence.version.cli;
+    const verifySource = () => {
+      verify();
+      if (!antigravity.canReadAcp) throw new AcpUndispatchedError(ANTIGRAVITY_ACP_DISABLED);
+      const current = local(slotId).trajectoryVersion(nativeId);
+      if (current.cliDatabaseIdentity !== initial.cliDatabaseIdentity || current.cli === null)
+        throw new AcpUndispatchedError("session-unavailable");
+      if (current.appIde !== null) throw new AcpUndispatchedError("session-read-only");
+      return current.cli;
+    };
     const target = {
       nativeId,
       workspace: session.workspace,
       slotId,
       verifyRead: verify,
+      verifyRecovery: () => {
+        verifySource();
+      },
       async beforeNative() {
         if (!antigravity.canReadAcp) throw new AcpUndispatchedError(ANTIGRAVITY_ACP_DISABLED);
         const refusal = await antigravity.writer.sharedRefusal((pid, executable) =>
@@ -98,12 +116,11 @@ export function sharedAntigravityHistory(
         if (refusal) throw new AcpUndispatchedError(refusal);
       },
       beforeDispatch() {
-        verify();
-        if (!antigravity.canReadAcp) throw new AcpUndispatchedError(ANTIGRAVITY_ACP_DISABLED);
-        const current = local(slotId).trajectoryVersion(nativeId);
-        if (current.cliDatabaseIdentity !== initial.cliDatabaseIdentity)
-          throw new AcpUndispatchedError("session-unavailable");
-        if (current.appIde !== null) throw new AcpUndispatchedError("session-read-only");
+        if (verifySource() !== version) throw new AcpUndispatchedError("session-unavailable");
+      },
+      afterClose() {
+        // Only an acknowledged close permits a same-file change to the native version.
+        version = verifySource();
       },
     };
     const updates = await owner.history(
@@ -120,10 +137,11 @@ export function sharedAntigravityHistory(
     cursor: string | null,
     existingOnly?: true,
   ) => {
+    const [bindingProof, indexProof] = proof.split(".");
     const verify = () => {
       try {
         const current = source(id, workspace);
-        if (identity(current.evidence) === proof) return current;
+        if (bindingIdentity(current.evidence) === bindingProof) return current;
       } catch (error) {
         if (!cursor) throw error;
       }
@@ -131,22 +149,29 @@ export function sharedAntigravityHistory(
     };
     const initial = verify();
     const history: AntigravityHistory = {
-      executable: () => `shared:${dataDir}:${proof}`,
+      executable: () => `shared:${dataDir}:${bindingProof}`,
       strictSnapshot: true,
       resolve: async () => verify().session,
       replay: () => replay(initial, verify, existingOnly),
+    };
+    const verifyIndex = () => {
+      const current = verify();
+      if (indexIdentity(current.evidence) !== indexProof) throw new Error("session-unavailable");
     };
     const index = (cursor: string | null, limit: number) => {
       const offset = cursor === null ? null : sharedIndexCursorOffset(proof, cursor);
       let page;
       try {
+        if (indexIdentity(initial.evidence) !== indexProof) throw new Error("session-unavailable");
         page = local(initial.slotId).sharedIndexedEvents(
           id,
           initial.session.workspace,
           initial.cliDatabaseIdentity,
+          initial.evidence.version.summary,
           offset,
           limit,
         );
+        verifyIndex();
       } catch (error) {
         throw new Error(
           cursor
@@ -155,11 +180,24 @@ export function sharedAntigravityHistory(
           { cause: error },
         );
       }
-      verify();
       if (page?.next_cursor) page.next_cursor = formatSharedIndexCursor(proof, page.next_cursor);
       return page;
     };
-    return { history, verify, index };
+    const checkActiveTurn = () => {
+      let owner: ReturnType<typeof existingAntigravitySharedProcess>;
+      try {
+        if (antigravity.canReadAcp) owner = existingAntigravitySharedProcess(ownerOptions());
+      } catch {
+        // A local index remains readable without a current executable or ACP owner.
+      }
+      owner?.assertNoActiveHistoryTurn({
+        nativeId: id,
+        slotId: initial.slotId,
+        workspace: initial.session.workspace,
+        verifyRead: verify,
+      });
+    };
+    return { history, verify, index, verifyIndex, checkActiveTurn };
   };
   return {
     identity,
@@ -171,10 +209,12 @@ export function sharedAntigravityHistory(
       proof: string,
       retain: boolean,
     ) {
-      const { history, verify, index } = scoped(id, workspace, proof, cursor);
+      const { history, verify, index, checkActiveTurn } = scoped(id, workspace, proof, cursor);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 500)
+        throw new Error("Invalid event page size");
+      // A stream seed may use its verified active turn; ordinary pages keep their source.
+      if (cursor === null && !retain) checkActiveTurn();
       if (!cursor || isSharedIndexCursor(cursor)) {
-        if (!Number.isInteger(limit) || limit < 1 || limit > 500)
-          throw new Error("Invalid event page size");
         const page = index(cursor, limit);
         if (page)
           return !retain && page.next_cursor ? { ...page, next_cursor: UNRETAINED_CURSOR } : page;
@@ -198,7 +238,13 @@ export function sharedAntigravityHistory(
       existingOnly?: true,
     ) {
       const deadline = performance.now() + 15_000;
-      const { history, verify, index } = scoped(id, workspace, proof, null, existingOnly);
+      const { history, verify, index, verifyIndex } = scoped(
+        id,
+        workspace,
+        proof,
+        null,
+        existingOnly,
+      );
       const indexed = index(null, 100);
       if (indexed) {
         const document = await readEventDocument(summary, async (cursor, limit) => {
@@ -207,7 +253,11 @@ export function sharedAntigravityHistory(
           if (!page) throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
           return page;
         });
-        verify();
+        try {
+          verifyIndex();
+        } catch (error) {
+          throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable, { cause: error });
+        }
         if (!document.losses.some(({ code }) => code === "source-content-truncated"))
           document.losses.push({ code: "source-content-truncated", count: 1 });
         return document;

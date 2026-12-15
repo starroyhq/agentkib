@@ -8,6 +8,7 @@ import type {
 import { checkHistoryCursor } from "./antigravity-paging";
 import { sharedAntigravityHistory } from "./shared-history";
 import { AntigravityBindingCatalog } from "./binding-catalog";
+import { isAntigravityResolvedHistorySource } from "./antigravity-history";
 
 export function createAntigravityHistoryReader(
   context: SessionHistoryContext,
@@ -40,17 +41,27 @@ export function createAntigravityHistoryReader(
     list: (workspace, matches) => antigravity.list(workspace, matches),
     events: ({ native, workspace, proof, offset, count, retain }) => {
       const id = native.native_ref;
-      const verified = proof ?? resolve(store.id("antigravity", id), workspace, offset)?.proof;
-      if (verified && shared) return shared.events(id, offset, count, workspace, verified, retain);
-      return antigravity.readEvents(id, offset, count, workspace);
+      const resolved = isAntigravityResolvedHistorySource(proof) ? proof : undefined;
+      const sharedProof = resolved ? undefined : proof;
+      const verified =
+        sharedProof ?? resolve(store.id("antigravity", id), workspace, offset)?.proof;
+      if (verified && shared) {
+        if (resolved) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+        return shared.events(id, offset, count, workspace, verified, retain);
+      }
+      return antigravity.readEvents(id, offset, count, workspace, resolved);
     },
     document: ({ native, summary, workspace, proof, existingSharedOwnerOnly }) => {
       const id = native.native_ref;
       const source = { ...summary, agent: native.agent };
-      const verified = proof ?? resolve(store.id("antigravity", id), workspace)?.proof;
-      if (verified && shared)
+      const resolved = isAntigravityResolvedHistorySource(proof) ? proof : undefined;
+      const sharedProof = resolved ? undefined : proof;
+      const verified = sharedProof ?? resolve(store.id("antigravity", id), workspace)?.proof;
+      if (verified && shared) {
+        if (resolved) throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
         return shared.document(id, source, workspace, verified, existingSharedOwnerOnly);
-      return antigravity.readDocument(id, source, workspace);
+      }
+      return antigravity.readDocument(id, source, workspace, resolved);
     },
   };
 }

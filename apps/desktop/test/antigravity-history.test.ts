@@ -30,6 +30,7 @@ const sources = vi.hoisted(() => ({
   runtime: { list: vi.fn(), available: vi.fn(), events: vi.fn(), construct: vi.fn() },
 }));
 vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-sessions", () => ({
+  AntigravityLocalHistoryRequired: class extends Error {},
   AntigravitySessions: class {
     list = sources.acp.list;
     close = sources.acp.close;
@@ -162,6 +163,10 @@ describe("Antigravity read-only history aggregation", () => {
       expect(sources.acp.list).not.toHaveBeenCalled();
       expect(sources.acp.readEvents).not.toHaveBeenCalled();
       if (ref === ID) {
+        await expect(readers.events({ sessionId: ref, limit: 20 })).resolves.toMatchObject({
+          events: [{ content: "offline preview" }],
+          next_cursor: "antigravity-local-v1-fixture",
+        });
         expect(() => history.readHandoff(ref)).toThrow("session-open-elsewhere");
         expect(writer).not.toHaveBeenCalled();
         expect(sources.acp.readHandoff).not.toHaveBeenCalled();
@@ -532,38 +537,86 @@ describe("Antigravity read-only history aggregation", () => {
       expect(sources.acp.list).toHaveBeenCalledTimes(value === "1" ? 1 : 0);
     },
   );
-  it.each(["first page", "document"] as const)(
-    "does not enter ACP for a %s when the protobuf appears during the writer check",
-    async (read) => {
-      localRecords([record("app")]);
-      const history = new AntigravityHistory(acpOptIn, enabledPolicy);
-      vi.spyOn(AntigravityWriter.prototype, "refusal").mockImplementationOnce(async () => {
+  it.each([
+    ["first page", "after native listing"],
+    ["document", "after native listing"],
+    ["first page", "during writer check"],
+    ["document", "during writer check"],
+    ["first page", "writer refusal"],
+    ["document", "writer refusal"],
+    ["first page", "stable"],
+    ["document", "stable"],
+  ] as const)(
+    "keeps the resolved CLI source for a %s if the App appears %s",
+    async (read, timing) => {
+      const appAppears = () => {
+        localRecords([record("app")]);
         sources.local.trajectoryVersion.mockReturnValue({ appIde: "fixture-pb" });
-        return null;
+      };
+      sources.acp.list.mockImplementation(async () => {
+        if (timing === "after native listing") appAppears();
+        return {
+          sessions: [{ agent: "antigravity", native_ref: ID, availability: "readable" }],
+          incomplete: false,
+        };
+      });
+      vi.spyOn(AntigravityWriter.prototype, "refusal").mockImplementation(async (fresh) => {
+        if (fresh && (timing === "during writer check" || timing === "writer refusal"))
+          appAppears();
+        return fresh && timing === "writer refusal" ? "session-open-elsewhere" : null;
       });
       sources.acp.readEvents.mockResolvedValue(page("ACP body"));
       sources.acp.readDocument.mockResolvedValue({ turns: [{ content: "ACP body" }] });
+      const store = {
+        get: () => ({
+          id: ID,
+          agent: "antigravity",
+          workspace_id: "workspace",
+          availability: "readable",
+          title: "Native fixture",
+          created_at: null,
+          updated_at: null,
+          git_branch: null,
+        }),
+        id: (_agent: string, nativeRef: string) => nativeRef,
+        workspacePath: () => workspace,
+        identitySalt: () => "fixture",
+        nativeRefHint: () => ID,
+      } as unknown as SessionStore;
+      const commands = new Commands();
+      const readers = new SessionReaders(
+        store,
+        commands,
+        acpOptIn,
+        { profiles: () => [] },
+        undefined,
+        undefined,
+        { dataDir: workspace, ...enabledPolicy.providerPolicy },
+      );
       try {
-        const result =
+        const pending =
           read === "first page"
-            ? await history.readEvents(ID, null, 20, workspace)
-            : await history.readDocument(
-                ID,
-                {
-                  agent: "antigravity",
-                  workspace_id: "fixture-workspace",
-                  title: null,
-                  created_at: null,
-                  updated_at: null,
-                  git_branch: null,
-                },
-                workspace,
-              );
-        expect(JSON.stringify(result)).toContain("offline preview");
-        expect(sources.acp.readEvents).not.toHaveBeenCalled();
-        expect(sources.acp.readDocument).not.toHaveBeenCalled();
+            ? readers.events({ sessionId: ID, limit: 20 })
+            : readers.document(ID);
+        if (timing === "stable") {
+          await expect(pending).resolves.toMatchObject(
+            read === "first page" ? page("ACP body") : { turns: [{ content: "ACP body" }] },
+          );
+          expect(
+            read === "first page" ? sources.acp.readEvents : sources.acp.readDocument,
+          ).toHaveBeenCalledOnce();
+        } else {
+          await expect(pending).rejects.toThrow(
+            timing === "writer refusal" ? "session-open-elsewhere" : "TRANSCRIPT_UNREADABLE",
+          );
+          expect(sources.acp.readEvents).not.toHaveBeenCalled();
+          expect(sources.acp.readDocument).not.toHaveBeenCalled();
+          expect(sources.local.events).not.toHaveBeenCalled();
+        }
+        expect(sources.acp.list).toHaveBeenCalledOnce();
       } finally {
-        await history.close();
+        readers.close();
+        commands.close();
       }
     },
   );

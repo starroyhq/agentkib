@@ -849,3 +849,58 @@ it("signals idle recycle when preserving tool histories exhausts the connection"
   expect(await f.client.nextEvent()).toMatchObject({ id: turn });
   expect(f.client.sharedWorkPending).toBe(false);
 });
+
+it.each(["close", "load", "resume", "settings"] as const)(
+  "keeps unmatched %s history work fenced until its own terminal reply",
+  async (operation) => {
+    const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);
+    onTestFinished(() => clock.mockRestore());
+    const f = peer({ timeout: 200, promptTimeout: 1_000 });
+    const attached = operation === "close" || operation === "settings";
+    await f.start(...(attached ? ["A", "B"] : ["B"]));
+    const other = await f.client.prompt("B", "Unrelated synthetic turn");
+    const consistent = async () => {};
+    const id = await (operation === "close"
+      ? f.client.closeSession("A", undefined, consistent)
+      : operation === "load"
+        ? f.client.loadSession("A", cwd, [], undefined, consistent)
+        : operation === "resume"
+          ? f.client.resumeSession("A", cwd, [], undefined, consistent)
+          : f.client.setConfigOption("A", "model", "fixture", undefined, consistent));
+    clock.mockReturnValue(1_250);
+    expect(await f.client.nextEvent()).toMatchObject({
+      type: "request-unknown",
+      id,
+      sessionId: "A",
+    });
+    expect(f.client.sharedSessionPhase("A")).toBe("uncertain");
+    expect(f.client.sharedWorkPending).toBe(true);
+    const count = f.frames.length;
+    await expect(f.client.closeSession("A", undefined, consistent)).rejects.toMatchObject({
+      reason: "control-outcome-unconfirmed",
+    });
+    await expect(f.client.resumeSession("A", cwd, [], undefined, consistent)).rejects.toMatchObject(
+      { reason: "control-outcome-unconfirmed" },
+    );
+    expect(f.frames).toHaveLength(count);
+    f.reply(id - 1n, {});
+    f.reply(id, null);
+    f.refuse(id, -32603n);
+    f.reply(other, endTurn);
+    expect(await f.client.nextEvent()).toMatchObject({
+      type: "response",
+      id: other,
+      sessionId: "B",
+    });
+    expect(f.client.sharedSessionPhase("A")).toBe("uncertain");
+    expect(f.client.sharedWorkPending).toBe(true);
+    const marker = await f.client.newSession(cwd);
+    if (operation === "close") f.refuse(id, -32002n);
+    else f.reply(id, {});
+    f.reply(marker, { sessionId: "C" });
+    expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: marker });
+    expect(f.client.sharedSessionPhase("A")).toBe(operation === "close" ? "closed" : "attached");
+    expect(f.client.sharedWorkPending).toBe(false);
+    expect(f.frames.slice(count).map(({ method }) => method)).toEqual(["session/new"]);
+  },
+);

@@ -25,6 +25,9 @@ export type AntigravityTrajectoryVersion = {
   cliDatabaseIdentity: string | null;
   appIde: string | null;
 };
+export type AntigravitySharedReadVersion = AntigravityTrajectoryVersion & {
+  summary: string;
+};
 export interface AntigravityLocalRecord {
   surface: AntigravityLocalSurface;
   id: string;
@@ -345,8 +348,14 @@ export class AntigravityLocalStore {
   proveSharedWorkspace(
     id: string,
     workspace: string,
+    access?: "write",
+  ): AntigravityTrajectoryVersion;
+  proveSharedWorkspace(id: string, workspace: string, access: "read"): AntigravitySharedReadVersion;
+  proveSharedWorkspace(
+    id: string,
+    workspace: string,
     access: "read" | "write" = "write",
-  ): AntigravityTrajectoryVersion {
+  ): AntigravityTrajectoryVersion | AntigravitySharedReadVersion {
     if (!this.storage || !UUID.test(id)) throw new Error("session-unavailable");
     const version = this.trajectoryVersion(id, true, access === "write");
     if (!version.cliDatabaseIdentity || (access === "write" && version.appIde))
@@ -370,7 +379,7 @@ export class AntigravityLocalStore {
         version.cliDatabaseIdentity
       )
         throw new Error("session-unavailable");
-      return version;
+      return access === "read" ? { ...version, summary: source.version } : version;
     } finally {
       source.db.close();
     }
@@ -683,6 +692,7 @@ export class AntigravityLocalStore {
     id: string,
     workspace: string,
     expectedDatabase: string,
+    expectedSummary: string,
     cursor: string | null,
     limit: number,
   ): ConversationEventPage | undefined {
@@ -692,14 +702,18 @@ export class AntigravityLocalStore {
     if (!source) throw new Error("session-unavailable");
     try {
       const { db } = source;
+      // Match the opened snapshot to the source selected before the asynchronous read.
+      if (source.version !== expectedSummary) throw new Error("session-unavailable");
       if (
         !db
           .prepare(
             "SELECT 1 FROM pragma_table_list WHERE schema='main' AND name='conversations_fts'",
           )
           .get()
-      )
+      ) {
+        source.verify(true);
         return undefined;
+      }
       const before = this.trajectoryVersion(id, true, false);
       if (before.cliDatabaseIdentity !== expectedDatabase) throw new Error("session-unavailable");
       const row = db
@@ -713,7 +727,10 @@ export class AntigravityLocalStore {
         !databaseWorkspaces(row).some((cwd) => pathIdentity(cwd) === pathIdentity(workspace))
       )
         throw new Error("session-unavailable");
-      if (!indexedAntigravityEntry(db).get(id.toLowerCase())) return undefined;
+      if (!indexedAntigravityEntry(db).get(id.toLowerCase())) {
+        source.verify(true);
+        return undefined;
+      }
       const prefix =
         createHash("sha256")
           .update(JSON.stringify([source.version, before.cli]))
@@ -726,7 +743,8 @@ export class AntigravityLocalStore {
       source.verify(true);
       if (this.trajectoryVersion(id, true, false).cli !== before.cli)
         throw new Error("session-unavailable");
-      return page;
+      // An empty first projection proves no usable index coverage, not an empty session.
+      return cursor !== null || page.events.length ? page : undefined;
     } finally {
       source.db.close();
     }

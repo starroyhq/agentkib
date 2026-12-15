@@ -251,6 +251,7 @@ type PendingRequest = {
   sessionId: string | null;
   generation: number;
   expiresAt: number;
+  history?: true;
   toolProgress?: Map<string, { rank: number; output: number }>;
 };
 
@@ -330,6 +331,7 @@ export class AntigravityAcp {
   #pending = new Map<AcpId, PendingRequest>();
   readonly #shared?: AcpSharedSessions;
   readonly #retiredPrompts = new Map<AcpId, string>();
+  readonly #retiredHistory = new Map<string, { id: AcpId; method: string; generation: number }>();
   #newUnconfirmed = false;
   readonly #localEvents: AcpEvent[] = [];
   readonly #commands = new AcpSessionCommandQueue((reason) => new AcpUndispatchedError(reason));
@@ -458,7 +460,11 @@ export class AntigravityAcp {
 
   get sharedWorkPending(): boolean {
     return (
-      !this.#shared || this.#shared.busy || this.#pending.size > 0 || this.#permissions.size > 0
+      !this.#shared ||
+      this.#shared.busy ||
+      this.#pending.size > 0 ||
+      this.#permissions.size > 0 ||
+      this.#retiredHistory.size > 0
     );
   }
   get allSlotsAwaitingApproval(): boolean {
@@ -476,6 +482,11 @@ export class AntigravityAcp {
   get sharedNeedsIdleRecycle(): boolean {
     return this.#shared?.needsIdleRecycle === true;
   }
+  /** The current native attachment state is read without writing to the wire. */
+  sharedSessionPhase(value: string) {
+    return this.#retiredHistory.has(value) ? "uncertain" : this.#shared?.phase(value);
+  }
+
   initialize(): Promise<AcpId> {
     return this.#serialize(async () => {
       if (this.#initialized) throw new Error("ACP initialize already sent");
@@ -516,25 +527,38 @@ export class AntigravityAcp {
       );
     }, value);
   }
-  closeSession(value: string, beforeDispatch?: () => void): Promise<AcpId> {
+  closeSession(
+    value: string,
+    beforeDispatch?: () => void,
+    beforeWrite?: () => Promise<void>,
+  ): Promise<AcpId> {
     return this.#serialize(async () => {
       if (!this.#ready().closeSession) throw new AcpUndispatchedError("unsupported-operation");
       sessionId(value);
       const shared = this.#shared;
       const phase = shared?.phase(value);
+      if (this.#retiredHistory.has(value))
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
       if ((!shared && !this.#sessions.has(value)) || phase === "detached" || phase === "attaching")
         throw new AcpUndispatchedError("session-unavailable");
       if (this.#hasPending(value, "session/close"))
         throw new AcpUndispatchedError("operation-busy");
-      const closing = await this.#request("session/close", { sessionId: value }, value, () => {
-        beforeDispatch?.();
-        if (!shared) return;
-        shared.close(value);
-        this.#sessions.delete(value);
-        this.#active.delete(value);
-        for (const [id, pending] of this.#pending)
-          if (pending.sessionId === value) this.#retire(id, pending, "closed");
-      });
+      if (beforeWrite) await beforeWrite();
+      const closing = await this.#request(
+        "session/close",
+        { sessionId: value },
+        value,
+        () => {
+          beforeDispatch?.();
+          if (!shared) return;
+          shared.close(value);
+          this.#sessions.delete(value);
+          this.#active.delete(value);
+          for (const [id, pending] of this.#pending)
+            if (pending.sessionId === value) this.#retire(id, pending, "closed");
+        },
+        beforeWrite !== undefined,
+      );
       if (shared) {
         // The close is already on the wire. Completing its old approvals is
         // part of transport cleanup, even if the caller's deadline has passed.
@@ -569,16 +593,18 @@ export class AntigravityAcp {
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
+    beforeWrite?: () => Promise<void>,
   ): Promise<AcpId> {
-    return this.#attach("session/load", value, cwd, mcpServers, beforeDispatch);
+    return this.#attach("session/load", value, cwd, mcpServers, beforeDispatch, beforeWrite);
   }
   resumeSession(
     value: string,
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
+    beforeWrite?: () => Promise<void>,
   ): Promise<AcpId> {
-    return this.#attach("session/resume", value, cwd, mcpServers, beforeDispatch);
+    return this.#attach("session/resume", value, cwd, mcpServers, beforeDispatch, beforeWrite);
   }
   #attach(
     method: "session/load" | "session/resume",
@@ -586,16 +612,20 @@ export class AntigravityAcp {
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: () => void,
+    beforeWrite?: () => Promise<void>,
   ): Promise<AcpId> {
-    return this.#serialize(() => {
+    return this.#serialize(async () => {
       const compatibility = this.#ready();
       if (!(method === "session/load" ? compatibility.loadSession : compatibility.resumeSession))
         throw new Error(`ACP capability is not supported: ${method}`);
       sessionId(value);
       if (this.#active.has(value)) throw new Error("ACP session has an active turn");
       const phase = this.#shared?.phase(value);
+      if (this.#retiredHistory.has(value))
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
       if (phase === "closing" || phase === "attaching" || phase === "attached")
         throw new AcpUndispatchedError("session-unavailable");
+      if (beforeWrite) await beforeWrite();
       if (phase === "detached") this.#checkSharedCapacity(this.#sharedCreatePending() ? 2 : 1);
       return this.#request(
         method,
@@ -605,6 +635,7 @@ export class AntigravityAcp {
           beforeDispatch?.();
           this.#shared?.setPhase(value, "attaching");
         },
+        beforeWrite !== undefined,
       );
     }, value);
   }
@@ -614,15 +645,18 @@ export class AntigravityAcp {
     configId: string,
     option: string,
     beforeDispatch?: () => void,
+    beforeWrite?: () => Promise<void>,
   ): Promise<AcpId> {
-    return this.#serialize(() => {
+    return this.#serialize(async () => {
       this.#ready();
       this.#checkWritableSession(value);
+      if (beforeWrite) await beforeWrite();
       return this.#request(
         "session/set_config_option",
         { sessionId: value, configId, value: option },
         value,
         beforeDispatch,
+        beforeWrite !== undefined,
       );
     }, value);
   }
@@ -681,6 +715,8 @@ export class AntigravityAcp {
     return shared ? shared.prompt(value, deadline, write, this.#commands.count(value)) : write();
   }
   #checkWritableSession(value: string) {
+    if (this.#retiredHistory.has(value))
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
     if (!this.#sessions.has(value)) throw new Error("ACP session is not attached");
     if (this.#active.has(value)) throw new Error("ACP session has an active turn");
     if (
@@ -894,6 +930,7 @@ export class AntigravityAcp {
         this.#retiredPrompts.delete(responseId);
         this.#shared.settledPrompt(session, responseId);
       }
+      this.#settleHistory(responseId, error, value.result);
       return;
     }
     this.#pending.delete(responseId);
@@ -905,6 +942,10 @@ export class AntigravityAcp {
         await this.#cancelPermissions(session);
         if (typeof responseId === "bigint") this.#shared?.settledPrompt(session, responseId);
       } else if (pending.method === "session/close") {
+        if (pending.history && !error && !isRecord(result)) {
+          this.#rememberHistory(session, responseId, pending);
+          error = { code: -32603n, message: "ACP response did not confirm close" };
+        }
         if (!error || error.code === -32002n) {
           error = undefined;
           result ??= {};
@@ -916,7 +957,10 @@ export class AntigravityAcp {
             if (retired === session) this.#retiredPrompts.delete(id);
         }
       } else if (pending.method === "session/load" || pending.method === "session/resume") {
-        this.#shared?.setPhase(session, error ? "closed" : "attached");
+        if (pending.history && !error && !isRecord(result)) {
+          this.#rememberHistory(session, responseId, pending);
+          error = { code: -32603n, message: "ACP response did not confirm history attachment" };
+        } else this.#shared?.setPhase(session, error ? "closed" : "attached");
       }
     }
     if (!error) {
@@ -945,6 +989,27 @@ export class AntigravityAcp {
       ...(error ? { error } : { result }),
     };
   }
+  #rememberHistory(session: string, id: AcpId, { method, generation }: PendingRequest) {
+    this.#retiredHistory.set(session, { id, method, generation });
+  }
+  #settleHistory(
+    responseId: AcpId,
+    error: Extract<AcpEvent, { type: "response" }>["error"],
+    result: unknown,
+  ) {
+    const shared = this.#shared;
+    if (!shared) return;
+    for (const [session, pending] of this.#retiredHistory) {
+      if (pending.id !== responseId || shared.generation(session) !== pending.generation) continue;
+      if (error?.code !== -32002n && (error || !isRecord(result))) return;
+      this.#retiredHistory.delete(session);
+      if (pending.method !== "session/close" && !error) {
+        shared.setPhase(session, "attached");
+        this.#sessions.add(session);
+      } else shared.confirmedClose(session);
+      return;
+    }
+  }
   #hasPending(sessionId: string, method: string) {
     return [...this.#pending.values()].some(
       (entry) => entry.sessionId === sessionId && entry.method === method,
@@ -957,6 +1022,7 @@ export class AntigravityAcp {
     this.#shared?.assertCapacity((session) => {
       if (
         this.#commands.count(session) ||
+        this.#retiredHistory.has(session) ||
         [...this.#pending.values()].some(({ sessionId }) => sessionId === session) ||
         [...this.#permissions.values()].some(({ sessionId }) => sessionId === session) ||
         [...this.#retiredPrompts.values()].includes(session)
@@ -1001,6 +1067,10 @@ export class AntigravityAcp {
       }
       this.#retire(id, pending, "timeout");
       if (session !== null) {
+        if (pending.history && this.#shared) {
+          this.#rememberHistory(session, id, pending);
+          continue;
+        }
         this.#shared?.close(session);
         this.#sessions.delete(session);
         await this.#cancelPermissions(session);
@@ -1078,6 +1148,7 @@ export class AntigravityAcp {
     params: unknown,
     session: string | null,
     beforeDispatch?: () => void,
+    history = false,
   ): Promise<AcpId> {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
@@ -1087,6 +1158,7 @@ export class AntigravityAcp {
       sessionId: session,
       generation: session === null ? 0 : (this.#shared?.generation(session) ?? 0),
       expiresAt: method === "session/prompt" ? this.#promptDeadline() : this.#operationDeadline,
+      ...(history && { history: true as const }),
     });
     await this.#write({ jsonrpc: "2.0", id: request, method, params }, () => {
       beforeDispatch?.();
@@ -1344,6 +1416,7 @@ export class AntigravityAcp {
       this.#shared.shutdown();
       this.#commands.shutdown();
       this.#retiredPrompts.clear();
+      this.#retiredHistory.clear();
     }
     this.#permissions.clear();
     this.#pending.clear();

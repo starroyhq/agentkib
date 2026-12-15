@@ -972,7 +972,10 @@ export class SessionReaders {
         throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
       throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
     }
-    return { summary, native, workspace };
+    const proof = antigravity
+      ? this.#antigravity.resolvedHistorySource(native.native_ref, cursor, "localOnly" in listing)
+      : undefined;
+    return { summary, native, workspace, ...(proof && { proof }) };
   }
   /** Read a verified local transcript without retaining a client history cursor. */
   async workerEvidenceEvents(

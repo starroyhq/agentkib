@@ -301,7 +301,10 @@ export class AntigravityManagedRunner {
             },
           ]
         : [],
-      beforeDispatch: () => options.verifyManagedWrite?.("attach"),
+      beforeDispatch: options.verifyManagedWrite
+        ? () => options.verifyManagedWrite!("attach")
+        : undefined,
+      beforeNative: options.beforeAttach,
       onEvent: (event: AcpEvent) => {
         if (!runner || runner.#closed) return;
         try {

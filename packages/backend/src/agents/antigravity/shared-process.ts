@@ -68,6 +68,7 @@ type Attach = {
   slotId?: string;
   mcpServers?: AcpMcpServer[];
   beforeDispatch?: () => void;
+  beforeNative?: () => Promise<void>;
   onEvent: (event: AcpEvent) => void;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
@@ -75,6 +76,8 @@ type HistoryChecks = {
   verifyRead(): void;
   beforeNative(): Promise<void>;
   beforeDispatch(): void;
+  verifyRecovery?(): void;
+  afterClose?(): void;
 };
 
 function historyKey(target: HistoryTarget) {
@@ -90,6 +93,8 @@ export class AntigravityHistoryBusy extends AcpUndispatchedError {
 
 type Reference = Pick<Attach, "mcpServers" | "onEvent"> & {
   workspace: string;
+  historyRecovery?: () => void;
+  recoveringHistory?: boolean;
   turnUncertain?: string;
   turnItems?: (turnId: string) => Record<string, unknown>[];
   loading?: (event: AcpEvent) => void;
@@ -137,6 +142,27 @@ export class AntigravitySharedProcess {
   }
   get allSlotsAwaitingApproval() {
     return this.#current?.client.allSlotsAwaitingApproval ?? false;
+  }
+
+  assertNoActiveHistoryTurn(target: HistoryTarget & Pick<HistoryChecks, "verifyRead">) {
+    const connection = this.#current;
+    if (
+      !connection ||
+      connection.closing ||
+      !connection.client.transportOpen ||
+      connection.lease.slotId !== target.slotId
+    )
+      return;
+    const reference = connection.refs.get(target.nativeId);
+    if (!reference || reference.workspace !== canonicalize(target.workspace)) return;
+    const prompt = reference.turnUncertain ?? connection.client.activePromptId(target.nativeId);
+    if (prompt === undefined) return;
+    target.verifyRead();
+    throw new ActiveTurnHistoryBusy(
+      String(prompt),
+      reference.turnUncertain !== undefined,
+      reference.turnItems,
+    );
   }
 
   /** Explicit recovery only. An intent has no identity with which to prove exit. */
@@ -250,11 +276,18 @@ export class AntigravitySharedProcess {
     if (target.slotId !== undefined && target.slotId !== connection.lease.slotId)
       throw unavailable();
     return this.#operation(connection, async () => {
-      if (connection.refs.has(target.nativeId)) {
+      const existing = connection.refs.get(target.nativeId);
+      const { beforeDispatch, beforeNative } = target;
+      const recovery = beforeDispatch && beforeNative && { beforeDispatch, beforeNative };
+      if (existing) {
         const pending = this.#readFlights.get(historyKey(target));
         if (pending) throw new AntigravityHistoryBusy(pending);
-        throw new AcpUndispatchedError("operation-busy");
+        if (!existing.historyRecovery || existing.workspace !== canonicalize(target.workspace))
+          throw new AcpUndispatchedError("operation-busy");
+        if (!recovery) throw unavailable();
+        await this.#recoverHistory(connection, target.nativeId, existing, recovery);
       }
+      if (connection.refs.has(target.nativeId)) throw new AcpUndispatchedError("operation-busy");
       const reference = {
         workspace: canonicalize(target.workspace),
         mcpServers: target.mcpServers,
@@ -262,15 +295,22 @@ export class AntigravitySharedProcess {
       };
       connection.refs.set(target.nativeId, reference);
       try {
-        const configuration = await this.#resume(
-          connection,
-          target.nativeId,
-          reference,
-          target.beforeDispatch,
-        );
+        const configuration =
+          existing && recovery
+            ? await this.#historyFrame(
+                connection,
+                target.nativeId,
+                reference,
+                recovery,
+                (verify, observe) =>
+                  this.#resume(connection, target.nativeId, reference, verify, observe),
+              )
+            : await this.#resume(connection, target.nativeId, reference, beforeDispatch);
         return this.#reference(connection, target.nativeId, reference, configuration);
       } catch (error) {
-        this.#forget(connection, target.nativeId, reference);
+        if (existing?.historyRecovery) {
+          this.#releaseHistory(connection, target.nativeId, reference, existing.historyRecovery);
+        } else this.#forget(connection, target.nativeId, reference);
         throw error;
       }
     });
@@ -302,7 +342,7 @@ export class AntigravitySharedProcess {
   }
 
   async #readHistory(target: HistoryTarget & HistoryChecks, existingConnectionOnly?: true) {
-    const { verifyRead, beforeDispatch, beforeNative } = target;
+    const { beforeDispatch, beforeNative } = target;
     const beforeStart = async () => {
       await beforeNative();
       beforeDispatch();
@@ -311,29 +351,23 @@ export class AntigravitySharedProcess {
       ? this.#current
       : await this.#connection(target.slotId, beforeStart);
     if (!connection || target.slotId !== connection.lease.slotId) throw unavailable();
-    const checks: HistoryChecks = {
-      verifyRead,
-      beforeNative,
-      beforeDispatch: () => {
-        if (this.#current !== connection || connection.closing || !connection.client.transportOpen)
-          throw unavailable();
-        beforeDispatch();
-        this.#verifyHistoryLease(connection);
-      },
-    };
     return this.#operation(connection, async () => {
-      const resident = connection.refs.get(target.nativeId);
+      const id = target.nativeId;
+      const workspace = canonicalize(target.workspace);
+      const resident = connection.refs.get(id);
       if (resident) {
-        if (resident.workspace !== canonicalize(target.workspace) || !resident.readHistory)
-          throw new AcpUndispatchedError("session-busy");
-        return resident.readHistory(checks);
+        if (resident.workspace !== workspace) throw unavailable();
+        if (resident.historyRecovery) await this.#recoverHistory(connection, id, resident, target);
+        else if (resident.readHistory) return resident.readHistory(target);
+        else throw new AcpUndispatchedError("session-busy");
       }
-      const reference: Reference = { workspace: canonicalize(target.workspace), onEvent: () => {} };
-      connection.refs.set(target.nativeId, reference);
+      if (connection.refs.has(id)) throw new AcpUndispatchedError("operation-busy");
+      const reference: Reference = { workspace, onEvent: () => {} };
+      connection.refs.set(id, reference);
       try {
-        return await this.#loadHistory(connection, target.nativeId, reference, checks);
+        return await this.#loadHistory(connection, id, reference, target);
       } finally {
-        this.#forget(connection, target.nativeId, reference);
+        this.#releaseHistory(connection, id, reference, target.verifyRecovery ?? target.verifyRead);
       }
     });
   }
@@ -363,9 +397,88 @@ export class AntigravitySharedProcess {
       throw unavailable();
   }
 
-  async #historyFrame<T>(checks: HistoryChecks, send: (verify: () => void) => Promise<T>) {
-    await checks.beforeNative();
-    return send(checks.beforeDispatch);
+  #historyFrame<T>(
+    connection: Connection,
+    id: string,
+    reference: Reference,
+    checks: Pick<HistoryChecks, "beforeNative" | "beforeDispatch">,
+    send: (verify: () => void, observe: () => Promise<void>) => Promise<T>,
+  ) {
+    return send(() => {
+      if (
+        this.#current !== connection ||
+        connection.closing ||
+        !connection.client.transportOpen ||
+        connection.refs.get(id) !== reference
+      )
+        throw unavailable();
+      this.#verifyHistoryLease(connection);
+      checks.beforeDispatch();
+    }, checks.beforeNative);
+  }
+
+  async #closeHistory(
+    connection: Connection,
+    id: string,
+    reference: Reference,
+    checks: Pick<HistoryChecks, "beforeNative" | "beforeDispatch" | "afterClose">,
+  ) {
+    await this.#historyFrame(connection, id, reference, checks, (verify, observe) =>
+      this.#request(connection, () =>
+        connection.client.closeSession(
+          id,
+          () => {
+            if (connection.client.sharedSessionPhase(id) !== "attached")
+              throw new AcpUndispatchedError("control-outcome-unconfirmed");
+            verify();
+          },
+          observe,
+        ),
+      ),
+    );
+    checks.afterClose?.();
+  }
+
+  #releaseHistory(
+    connection: Connection,
+    id: string,
+    reference: Reference,
+    verifyRecovery: () => void,
+  ) {
+    const phase = connection.client.sharedSessionPhase(id);
+    if (phase === "detached" || phase === "closed") this.#forget(connection, id, reference);
+    // An abandoned borrow is never a connection that can be used to send or approve.
+    else reference.historyRecovery = verifyRecovery;
+  }
+
+  async #recoverHistory(
+    connection: Connection,
+    id: string,
+    reference: Reference,
+    checks: Pick<HistoryChecks, "beforeNative" | "beforeDispatch" | "afterClose">,
+  ) {
+    if (reference.recoveringHistory) throw new AcpUndispatchedError("operation-busy");
+    if (!reference.historyRecovery) throw unavailable();
+    reference.historyRecovery();
+    const phase = connection.client.sharedSessionPhase(id);
+    if (phase === "attached") {
+      reference.recoveringHistory = true;
+      try {
+        await this.#closeHistory(connection, id, reference, {
+          ...checks,
+          beforeDispatch: () => {
+            reference.historyRecovery?.();
+            checks.beforeDispatch();
+          },
+        });
+      } finally {
+        reference.recoveringHistory = false;
+      }
+    } else if (phase !== "closed") {
+      // A close or attach without a confirmed result cannot safely be repeated.
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    }
+    this.#forget(connection, id, reference);
   }
 
   async #loadHistory(
@@ -384,14 +497,12 @@ export class AntigravitySharedProcess {
       else updates.push(event.update);
     };
     try {
-      await this.#historyFrame(checks, (verify) =>
+      await this.#historyFrame(connection, id, reference, checks, (verify, observe) =>
         this.#request(connection, () =>
-          connection.client.loadSession(id, reference.workspace, [], verify),
+          connection.client.loadSession(id, reference.workspace, [], verify, observe),
         ),
       );
-      await this.#historyFrame(checks, (verify) =>
-        this.#request(connection, () => connection.client.closeSession(id, verify)),
-      );
+      await this.#closeHistory(connection, id, reference, checks);
       if (rejected) throw unavailable();
       return updates;
     } finally {
@@ -427,7 +538,7 @@ export class AntigravitySharedProcess {
     });
     let changing = false;
     const checked = () => {
-      if (connection.refs.get(id) !== reference) throw unavailable();
+      if (connection.refs.get(id) !== reference || reference.historyRecovery) throw unavailable();
       if (changing) throw new AcpUndispatchedError("operation-busy");
     };
     const change = <T>(action: () => Promise<T>) =>
@@ -451,28 +562,47 @@ export class AntigravitySharedProcess {
             reference.turnItems,
           );
         }
-        const close = () =>
-          this.#historyFrame(checks, (verify) =>
-            this.#request(connection, () => connection.client.closeSession(id, verify)),
-          );
-        await close();
+        try {
+          await this.#closeHistory(connection, id, reference, checks);
+        } catch (error) {
+          if (connection.client.sharedSessionPhase(id) !== "attached")
+            this.#releaseHistory(
+              connection,
+              id,
+              reference,
+              checks.verifyRecovery ?? checks.verifyRead,
+            );
+          throw error;
+        }
         try {
           const updates = await this.#loadHistory(connection, id, reference, checks);
-          const configuration = await this.#historyFrame(checks, (verify) =>
-            this.#resume(connection, id, reference, verify),
+          const configuration = await this.#historyFrame(
+            connection,
+            id,
+            reference,
+            checks,
+            (verify, observe) => this.#resume(connection, id, reference, verify, observe),
           );
           await reference.restored?.(configuration, (key, value) =>
-            this.#historyFrame(checks, (verify) =>
+            this.#historyFrame(connection, id, reference, checks, (verify, observe) =>
               this.#request(connection, () =>
-                connection.client.setConfigOption(id, key, value, verify),
+                connection.client.setConfigOption(id, key, value, verify, observe),
               ),
             ),
           );
           return updates;
         } catch (error) {
-          // If the session resumed but readback failed, close it only while the write proof holds.
-          await close().catch(() => undefined);
-          this.#forget(connection, id, reference);
+          // Only a confirmed attachment can receive a new close. Never repeat an unknown close.
+          if (connection.client.sharedSessionPhase(id) === "attached")
+            await this.#closeHistory(connection, id, reference, checks).catch(() => {
+              // Keep custody for a fresh request if the cleanup could not be confirmed.
+            });
+          this.#releaseHistory(
+            connection,
+            id,
+            reference,
+            checks.verifyRecovery ?? checks.verifyRead,
+          );
           throw error;
         }
       });
@@ -485,7 +615,8 @@ export class AntigravitySharedProcess {
         return (
           !connection.closing &&
           connection.client.transportOpen &&
-          connection.refs.get(id) === reference
+          connection.refs.get(id) === reference &&
+          !reference.historyRecovery
         );
       },
       onTurnItems: (read: NonNullable<Reference["turnItems"]>) => {
@@ -552,9 +683,15 @@ export class AntigravitySharedProcess {
     if (connection.refs.get(id) === reference) connection.refs.delete(id);
   }
 
-  #resume(connection: Connection, id: string, target: Reference, verify?: () => void) {
+  #resume(
+    connection: Connection,
+    id: string,
+    target: Reference,
+    verify?: () => void,
+    observe?: () => Promise<void>,
+  ) {
     return this.#request(connection, () =>
-      connection.client.resumeSession(id, target.workspace, target.mcpServers, verify),
+      connection.client.resumeSession(id, target.workspace, target.mcpServers, verify, observe),
     );
   }
 

@@ -19,6 +19,7 @@ import { pathToFileURL } from "node:url";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { expect, it, vi, onTestFinished } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
+import { AcpSessionCommandQueue } from "../../../packages/backend/src/agents/antigravity/acp-shared-sessions";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
@@ -118,6 +119,8 @@ function fixture(
   let launches = 0;
   let slotDir = "";
   let pageHistory = false;
+  let closeChanges: ((id: string) => void) | undefined;
+  let holdCloseWrite: ((release: () => void) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
   const choices = [
     {
@@ -275,6 +278,7 @@ function fixture(
                   break;
                 }
                 case "session/close":
+                  closeChanges?.(params.sessionId);
                   respond({ id, result: { configOptions: choices } });
                   break;
                 case "session/resume":
@@ -323,6 +327,12 @@ function fixture(
                   break;
                 default:
                   respond({ id, error: { code: -32601, message: "Unexpected synthetic method" } });
+              }
+              if (method === "session/close" && holdCloseWrite) {
+                const release = holdCloseWrite;
+                holdCloseWrite = undefined;
+                release(done);
+                return;
               }
               done();
             },
@@ -428,6 +438,19 @@ function fixture(
         db.close();
       }
     },
+    updateSharedIndex(change: string, replace = false) {
+      const file = path.join(slotDir, "conversation_summaries.db");
+      if (replace) {
+        renameSync(file, file + ".previous");
+        copyFileSync(file + ".previous", file);
+      }
+      const db = new DatabaseSync(file);
+      try {
+        db.exec(change);
+      } finally {
+        db.close();
+      }
+    },
     addSharedSearchBody(id: string) {
       const db = new DatabaseSync(path.join(slotDir, "conversation_summaries.db"));
       try {
@@ -509,6 +532,14 @@ function fixture(
         result: { stopReason: "end_turn" },
       }),
     confirmExit: () => closeOwner?.(),
+    changeOnClose(callback: (id: string) => void) {
+      closeChanges = callback;
+    },
+    holdNextCloseWrite: () => {
+      const started = Promise.withResolvers<() => void>();
+      holdCloseWrite = started.resolve;
+      return started.promise;
+    },
     holdNextLoad: () => {
       const started = Promise.withResolvers<() => void>();
       holdLoad = started.resolve;
@@ -639,9 +670,123 @@ it.each([false, true])(
     });
     expect(probe).not.toHaveBeenCalled();
     expect(f.writes.slice(start)).toEqual([]);
-    f.replaceTrajectory(nativeId);
+    f.updateSharedIndex(changeIndexReply, cold);
     await expect(read(first.next_cursor!)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+    const refreshed = await read();
+    expect(refreshed).toMatchObject({
+      events: [{ content: "Updated original slot reply" }],
+      next_cursor: expect.any(String),
+    });
+    f.replaceTrajectory(nativeId);
+    await expect(read(refreshed.next_cursor!)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
     expect(f.writes.slice(start)).toEqual([]);
+  },
+);
+
+const changeIndexReply = "UPDATE conversations_fts SET agent_body='Updated original slot reply'";
+
+it.each([
+  { read: "events", cold: false, change: "replace" },
+  { read: "events", cold: true, change: "replace" },
+  { read: "document", cold: false, change: "replace" },
+  { read: "events", cold: false, change: "update" },
+  { read: "document", cold: false, change: "update" },
+] as const)(
+  "rejects $read when the shared index changes after initial resolution ($change, cold=$cold)",
+  async ({ read, cold, change }) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    f.addSharedSearchBody(f.nativeId(sessionId));
+    if (cold) expect(f.confirmExit()).toBe(true);
+    const start = f.writes.length;
+    const task =
+      read === "events"
+        ? f.readers.events({ sessionId, limit: 10 })
+        : f.readers.document(sessionId);
+    f.updateSharedIndex(changeIndexReply, change === "replace");
+    await expect(task).rejects.toThrow("history-source-unavailable");
+    await expect(f.readers.events({ sessionId, limit: 10 })).resolves.toMatchObject({
+      events: [{ content: "Original question" }, { content: "Updated original slot reply" }],
+    });
+    expect(f.writes.slice(start)).toEqual([]);
+  },
+);
+
+it.each([false, true])(
+  "invalidates a subscription's cached index page after an index change (replace=%s)",
+  async (replace) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    f.addSharedSearchBody(f.nativeId(sessionId));
+    const cache = new SessionSnapshotHistory();
+    const provider = f.web.sessionProviders.require("antigravity");
+    const live = await f.live(sessionId);
+    const version = async () => provider.snapshotHistoryVersion!(sessionId, live, 0n);
+    const load = vi.fn(async () =>
+      snapshotHistoryFromPage(
+        await f.readers.events({ sessionId, limit: 10, retainCursor: false }),
+        f.web.dataDir,
+        sessionId,
+      ),
+    );
+    const read = () => cache.read(sessionId, version, load);
+    const start = f.writes.length;
+    const first = await read();
+    expect(first.items).toMatchObject([
+      { content: "Original question" },
+      { content: "Original reply" },
+    ]);
+    await expect(read()).resolves.toEqual(first);
+    expect(load).toHaveBeenCalledTimes(1);
+    f.updateSharedIndex(changeIndexReply, replace);
+    await expect(read()).resolves.toMatchObject({
+      items: [{ content: "Original question" }, { content: "Updated original slot reply" }],
+    });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(f.writes.slice(start)).toEqual([]);
+  },
+);
+
+it.each([
+  { empty: "text", cold: false, denied: false },
+  { empty: "offsets", cold: false, denied: false },
+  { empty: "offsets", cold: true, denied: false },
+  { empty: "text", cold: false, denied: true },
+] as const)(
+  "treats an index without $empty as uncovered history (cold=$cold, denied=$denied)",
+  async ({ empty, cold, denied }) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    f.addSharedSearchBody(f.nativeId(sessionId));
+    if (cold) expect(f.confirmExit()).toBe(true);
+    f.updateSharedIndex(
+      empty === "text"
+        ? "UPDATE conversations_fts SET user_body='',agent_body=''"
+        : "UPDATE conversations_fts SET user_step_byte_offsets='[]',agent_step_byte_offsets='[]'",
+    );
+    const probe = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+    probe.mockClear();
+    if (denied) probe.mockResolvedValue("session-open-elsewhere");
+    const start = f.writes.length;
+    const result = f.readers.events({ sessionId, limit: 10 });
+    if (denied) {
+      await expect(result).rejects.toThrow("session-open-elsewhere");
+      await expect(f.readers.document(sessionId)).rejects.toThrow("session-open-elsewhere");
+      expect(f.writes.slice(start)).toEqual([]);
+      return;
+    }
+    await expect(result).resolves.toMatchObject({
+      events: [{ content: "Stored shared reply" }],
+    });
+    await expect(f.readers.document(sessionId)).resolves.toMatchObject({
+      turns: [{ blocks: [{ text: "Stored shared reply" }] }],
+    });
+    expect(probe).toHaveBeenCalled();
+    expect(f.writes.slice(start).filter(({ method }) => method === "session/load")).toHaveLength(2);
+    expect(f.writes.slice(start).some(({ method }) => method === "session/prompt")).toBe(false);
   },
 );
 
@@ -1976,5 +2121,351 @@ it.each([false, true])(
     ).resolves.toMatchObject({ hits: [] });
     expect(f.writes.slice(before)).toEqual([]);
     expect(f.launches()).toBe(1);
+  },
+);
+
+it.each(["running", "waiting-approval"] as const)(
+  "opens and reopens the current shared turn with an older index present (%s)",
+  async (status) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const nativeId = f.nativeId(sessionId);
+    f.reply(nativeId, "Previous turn");
+    await f.finishTurn(sessionId);
+    f.addSharedSearchBody(nativeId);
+
+    const idle = await f.live(sessionId);
+    await expect(
+      f.web.managedControl(
+        {
+          operation: "send",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId: idle.runtimeBootId,
+          expectedRevision: idle.revision,
+          experimentalEnabled: true,
+          text: "Current input",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: () => {} },
+      ),
+    ).resolves.toMatchObject({ accepted: true });
+    const textArrived = Promise.withResolvers<void>();
+    f.publish.mockImplementation((id, type) => {
+      if (id === sessionId && type === "text-delta") textArrived.resolve();
+    });
+    f.reply(nativeId, "Current reply");
+    await textArrived.promise;
+    if (status === "waiting-approval") await f.awaitApproval(sessionId, 919n);
+
+    const live = await f.live(sessionId);
+    expect(live).toMatchObject({ status, turnId: expect.any(String) });
+    const before = f.writes.length;
+    const project = (page: unknown) => snapshotHistoryFromPage(page, f.web.dataDir, sessionId);
+    const snapshot = async () => ({
+      live,
+      ...(await streamHistoryForLive(
+        live,
+        async () => project(await f.readers.events({ sessionId, limit: 100, retainCursor: false })),
+        project,
+      )),
+    });
+    for (const _connection of ["fresh", "reconnect"]) {
+      const hub = new SessionStreamHub(live.runtimeBootId, snapshot, vi.fn());
+      try {
+        const subscription = await hub.subscribe(sessionId);
+        expect(subscription.events[0]).toMatchObject({
+          type: "snapshot",
+          payload: {
+            items: expect.arrayContaining([
+              expect.objectContaining({ content: "Current input", turn_id: live.turnId }),
+              expect.objectContaining({ content: "Current reply", turn_id: live.turnId }),
+            ]),
+            replaceItems: false,
+            preserveItemsOutsideCoverage: true,
+            live:
+              status === "waiting-approval"
+                ? { status, approvals: [{ requestId: "919", supported: true }] }
+                : { status, approvals: [] },
+          },
+        });
+      } finally {
+        hub.close();
+      }
+    }
+
+    expect(f.writes.slice(before)).toEqual([]);
+    await f.finishTurn(sessionId);
+  },
+);
+
+it.each([
+  ["resident", "one change"],
+  ["resident", "unstable"],
+  ["cold", "one change"],
+  ["cold", "unstable"],
+] as const)(
+  "refuses a shared native history write after unproven database churn (%s / %s)",
+  async (owner, change) => {
+    const f = fixture(false, true);
+    const { sessionId } = await f.create();
+    const nativeId = f.nativeId(sessionId);
+    await f.finishTurn(sessionId);
+    if (owner === "cold") expect(f.confirmExit()).toBe(true);
+    const before = f.writes.length;
+    let samples = 0;
+    const writer = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+    writer.mockImplementation(async () => {
+      if (++samples === 1 || change === "unstable") f.appendTrajectory(nativeId);
+      return null;
+    });
+    await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow("session-unavailable");
+    expect(samples).toBeGreaterThan(0);
+    expect(f.writes.slice(before)).toEqual([]);
+    if (change === "unstable") {
+      await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+        "session-unavailable",
+      );
+      expect(f.writes.slice(before)).toEqual([]);
+    }
+    writer.mockResolvedValue(null);
+    await expect(f.readers.events({ sessionId, limit: 10 })).resolves.toMatchObject({
+      events: expect.arrayContaining([expect.objectContaining({ content: "Stored shared reply" })]),
+    });
+    expect(f.writes.slice(before).map(({ method }) => method)).toEqual(
+      owner === "cold"
+        ? ["initialize", "session/load", "session/close"]
+        : [
+            "session/close",
+            "session/load",
+            "session/close",
+            "session/resume",
+            "session/set_config_option",
+          ],
+    );
+  },
+);
+
+it("rechecks the same trajectory after an acknowledged shared history close", async () => {
+  const f = fixture(false, true);
+  const { sessionId } = await f.create();
+  const nativeId = f.nativeId(sessionId);
+  await f.finishTurn(sessionId);
+  const before = f.writes.length;
+  f.changeOnClose((id) => {
+    expect(id).toBe(nativeId);
+    f.appendTrajectory(id);
+  });
+  await expect(f.readers.events({ sessionId, limit: 10 })).resolves.toMatchObject({
+    events: [expect.objectContaining({ content: "Stored shared reply" })],
+  });
+  expect(f.writes.slice(before).map(({ method }) => method)).toEqual([
+    "session/close",
+    "session/load",
+    "session/close",
+    "session/resume",
+    "session/set_config_option",
+  ]);
+});
+
+it("does not reuse a confirmed close to adopt a later unproven trajectory change", async () => {
+  const f = fixture(false, true);
+  const { sessionId } = await f.create();
+  const nativeId = f.nativeId(sessionId);
+  await f.finishTurn(sessionId);
+  const before = f.writes.length;
+  const writer = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+  let changed = false;
+  writer.mockImplementation(async () => {
+    if (!changed && f.writes.slice(before).some(({ method }) => method === "session/close")) {
+      changed = true;
+      f.appendTrajectory(nativeId);
+    }
+    return null;
+  });
+  await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow("session-unavailable");
+  expect(changed).toBe(true);
+  expect(f.writes.slice(before).map(({ method }) => method)).toEqual(["session/close"]);
+});
+
+it("rejects the other session's history close when the writer changes while its frame waits", async () => {
+  const f = fixture();
+  const a = (await f.create()).sessionId;
+  await f.finishTurn(a);
+  const b = (await f.create()).sessionId;
+  await f.finishTurn(b);
+  const start = f.writes.length;
+  const writer = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+  const queued = Promise.withResolvers<void>();
+  const original = AcpSessionCommandQueue.prototype.run;
+  vi.spyOn(AcpSessionCommandQueue.prototype, "run").mockImplementation(
+    function (this: AcpSessionCommandQueue, scope, deadline, operation, options) {
+      const result = original.call(this, scope, deadline, operation, options);
+      if (!options.event && scope === f.nativeId(b)) queued.resolve();
+      return result;
+    },
+  );
+  const beforeRelease = f.holdNextCloseWrite();
+  const read = (sessionId: string) =>
+    f.readers.events({ sessionId, limit: 10 }).catch((error: Error) => error.message);
+  const firstRead = read(a);
+  const release = await beforeRelease;
+  const secondRead = read(b);
+  try {
+    expect(await Promise.race([queued.promise, secondRead])).toBeUndefined();
+    expect(f.writes.slice(start).map(({ method, params }) => [method, params.sessionId])).toEqual([
+      ["session/close", f.nativeId(a)],
+    ]);
+    writer.mockResolvedValue("session-open-elsewhere");
+  } finally {
+    release();
+  }
+  expect(await firstRead).toBe("session-open-elsewhere");
+  expect(await secondRead).toBe("session-open-elsewhere");
+  expect(f.writes.slice(start).map(({ method, params }) => [method, params.sessionId])).toEqual([
+    ["session/close", f.nativeId(a)],
+  ]);
+});
+
+it("rechecks the writer before queued cold history can load on a new connection", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const nativeId = f.nativeId(sessionId);
+  await f.finishTurn(sessionId);
+  expect(f.confirmExit()).toBe(true);
+  const before = f.writes.length;
+  const gate = Promise.withResolvers<void>();
+  const queued = Promise.withResolvers<void>();
+  const commands = AcpSessionCommandQueue.prototype.run;
+  let held = false;
+  vi.spyOn(AcpSessionCommandQueue.prototype, "run").mockImplementation(
+    function (this: AcpSessionCommandQueue, scope, deadline, operation, options) {
+      if (!held && scope === nativeId && !options.event) {
+        held = true;
+        void commands.call(this, null, Infinity, () => gate.promise, {
+          event: false,
+          reserved: 0,
+        });
+        const result = commands.call(this, scope, deadline, operation, options);
+        queued.resolve();
+        return result;
+      }
+      return commands.call(this, scope, deadline, operation, options);
+    },
+  );
+  const writer = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+  const outcome = expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+    "session-open-elsewhere",
+  );
+  try {
+    await Promise.race([queued.promise, outcome]);
+    expect(held).toBe(true);
+    expect(f.writes.slice(before).map(({ method }) => method)).toEqual(["initialize"]);
+    writer.mockResolvedValue("session-open-elsewhere");
+  } finally {
+    gate.resolve();
+  }
+  await outcome;
+  expect(f.writes.slice(before).map(({ method }) => method)).toEqual(["initialize"]);
+  writer.mockResolvedValue(null);
+  await expect(f.readers.events({ sessionId, limit: 10 })).resolves.toMatchObject({
+    events: [expect.objectContaining({ content: "Stored shared reply" })],
+  });
+  expect(f.writes.slice(before).map(({ method }) => method)).toEqual([
+    "initialize",
+    "session/load",
+    "session/close",
+  ]);
+  expect(f.writes.slice(before + 1).every(({ params }) => params.sessionId === nativeId)).toBe(
+    true,
+  );
+});
+
+it.each([
+  { cold: false, losesAt: "load", next: "read" },
+  { cold: true, losesAt: "load", next: "read" },
+  { cold: false, losesAt: "settings", next: "read" },
+  { cold: false, losesAt: "load", next: "send" },
+  { cold: true, losesAt: "load", next: "send" },
+] as const)(
+  "revalidates and clears only the retained native history attachment ($cold, $losesAt, $next)",
+  async ({ cold, losesAt, next }) => {
+    const f = fixture(false, true);
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    if (cold) expect(f.confirmExit()).toBe(true);
+    const nativeId = f.nativeId(sessionId);
+    const start = f.writes.length;
+    const methods = () => f.writes.slice(start).map(({ method }) => method);
+    const writer = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+    const read = () => f.readers.events({ sessionId, limit: 10 });
+    if (losesAt === "settings")
+      writer.mockImplementation(async () =>
+        methods().includes("session/resume") ? "session-open-elsewhere" : null,
+      );
+    const latch = losesAt === "load" ? f.holdNextLoad() : undefined;
+    const failed = expect(read()).rejects.toThrow("session-open-elsewhere");
+    if (latch) {
+      const complete = await latch;
+      writer.mockResolvedValue("session-open-elsewhere");
+      complete();
+    }
+    await failed;
+    expect(methods()).toEqual(
+      cold
+        ? ["initialize", "session/load"]
+        : losesAt === "load"
+          ? ["session/close", "session/load"]
+          : ["session/close", "session/load", "session/close", "session/resume"],
+    );
+    const refused = f.writes.length;
+    await expect(read()).rejects.toThrow("session-open-elsewhere");
+    expect(f.writes.slice(refused)).toEqual([]);
+    writer.mockResolvedValue(null);
+    if (next === "read") {
+      await expect(read()).resolves.toMatchObject({
+        events: expect.arrayContaining([
+          expect.objectContaining({ content: "Stored shared reply" }),
+        ]),
+      });
+      const later = f.writes.slice(refused);
+      expect(later.map(({ method }) => method)).toEqual([
+        "session/close",
+        "session/load",
+        "session/close",
+      ]);
+      expect(later.every(({ params }) => params.sessionId === nativeId)).toBe(true);
+      await expect(read()).resolves.toMatchObject({ events: expect.any(Array) });
+    }
+    const live = await f.live(sessionId);
+    const prior = f.writes.length;
+    await expect(
+      f.web.managedControl({
+        operation: "send",
+        sessionId,
+        requestId: randomUUID(),
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        deviceId,
+        text: "Independent synthetic input",
+      }),
+    ).resolves.toMatchObject({ accepted: true });
+    expect(f.writes.slice(prior).filter(({ method }) => method === "session/prompt")).toMatchObject(
+      [{ params: { sessionId: nativeId } }],
+    );
+    if (next === "send") {
+      const nextFrames = f.writes.slice(prior);
+      expect(nextFrames.map(({ method }) => method)).toEqual([
+        "session/close",
+        "session/resume",
+        "session/set_config_option",
+        "session/set_config_option",
+        "session/prompt",
+      ]);
+      expect(nextFrames.every(({ params }) => params.sessionId === nativeId)).toBe(true);
+    }
+    await f.finishTurn(sessionId);
   },
 );

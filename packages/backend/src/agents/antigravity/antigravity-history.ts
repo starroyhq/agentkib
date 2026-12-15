@@ -24,6 +24,14 @@ import {
 
 export { antigravityLocalRef };
 
+const defaultCliHistory = "antigravity-default-cli";
+const localHistory = "antigravity-app-ide";
+type ResolvedHistorySource = typeof defaultCliHistory | typeof localHistory;
+
+export function isAntigravityResolvedHistorySource(proof?: string): proof is ResolvedHistorySource {
+  return proof === defaultCliHistory || proof === localHistory;
+}
+
 type DefaultCliSnapshot = ReturnType<AntigravityLocalStore["listDefaultCli"]>;
 type DefaultCliFlight = {
   source: string | null;
@@ -115,20 +123,13 @@ export class AntigravityHistory {
     ref: string,
     source: Parameters<AntigravitySessions["readDocument"]>[1],
     workspace?: string,
+    resolved?: ResolvedHistorySource,
   ) {
     if (this.canReadAcp && ref.startsWith(PREFIX) && !workspace)
       throw new Error("Antigravity local history cannot be exported as complete history");
-    if (this.isAppIdeReference(ref)) return this.readLocalDocument(ref, source, workspace);
-    const refusal = await this.#defaultHistoryRefusal();
-    if (this.isAppIdeReference(ref)) return this.readLocalDocument(ref, source, workspace);
-    if (refusal) throw new Error(refusal);
-    try {
-      return await this.#acp.readDocument(ref, source, workspace);
-    } catch (error) {
-      if (error instanceof AntigravityLocalHistoryRequired)
-        return this.readLocalDocument(ref, source, workspace);
-      throw error;
-    }
+    if ((resolved ?? this.#historySource(ref)) === localHistory)
+      return this.readLocalDocument(ref, source, workspace);
+    return this.#readDefaultHistory(ref, () => this.#acp.readDocument(ref, source, workspace));
   }
   async readLocalDocument(
     ref: string,
@@ -361,21 +362,48 @@ export class AntigravityHistory {
         this.#local.trajectoryVersion(ref, false).appIde !== null)
     );
   }
-  async readEvents(ref: string, cursor: string | null, limit: number, workspace?: string) {
-    const local = () => this.#history.read("readEvents", [ref, cursor, limit, workspace, false]);
+  resolvedHistorySource(ref: string, cursor: string | null | undefined, listedLocally: boolean) {
+    if (ref.startsWith(PREFIX) || (cursor ? cursor.startsWith(PREFIX) : listedLocally))
+      return localHistory;
+    return defaultCliHistory;
+  }
+
+  #historySource(ref: string, cursor?: string | null) {
+    return this.resolvedHistorySource(ref, cursor, !cursor && this.isAppIdeReference(ref));
+  }
+
+  async readEvents(
+    ref: string,
+    cursor: string | null,
+    limit: number,
+    workspace?: string,
+    resolved?: ResolvedHistorySource,
+  ) {
     // Compatibility: existing App/IDE aliases resolve locally across storage surfaces.
-    if (
-      ref.startsWith(PREFIX) ||
-      (cursor ? cursor.startsWith(PREFIX) : this.isAppIdeReference(ref))
-    )
-      return local();
+    if ((resolved ?? this.#historySource(ref, cursor)) === localHistory)
+      return this.#history.read("readEvents", [ref, cursor, limit, workspace, false]);
+    return this.#readDefaultHistory(
+      ref,
+      () => this.#acp.readEvents(ref, cursor, limit, workspace),
+      cursor === null,
+    );
+  }
+
+  async #readDefaultHistory<T>(ref: string, read: () => Promise<T>, verifySource = true) {
     const refusal = await this.#defaultHistoryRefusal();
-    if (!cursor && this.isAppIdeReference(ref)) return local();
     if (refusal) throw new Error(refusal);
+    const verify = () => {
+      if (verifySource && this.isAppIdeReference(ref))
+        throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
+    };
+    verify();
     try {
-      return await this.#acp.readEvents(ref, cursor, limit, workspace);
+      const result = await read();
+      verify();
+      return result;
     } catch (error) {
-      if (!cursor && error instanceof AntigravityLocalHistoryRequired) return local();
+      if (error instanceof AntigravityLocalHistoryRequired)
+        throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable, { cause: error });
       throw error;
     }
   }

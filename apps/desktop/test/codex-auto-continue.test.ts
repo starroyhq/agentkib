@@ -764,10 +764,11 @@ describe("Codex Worker terminal evidence", () => {
           return { turn: { id, status: "inProgress", startedAt: start } };
         });
         const signal = Promise.withResolvers<unknown[]>();
+        const ended = vi.fn((...args: unknown[]) => {
+          if (args[1] === id) signal.resolve(args);
+        });
         f.web.observeLanes({
-          turnEnded: (...args) => {
-            if (args[1] === id) signal.resolve(args);
-          },
+          turnEnded: ended,
           waiting: () => {},
         });
         expect(await f.send()).toMatchObject({ accepted: true });
@@ -785,6 +786,8 @@ describe("Codex Worker terminal evidence", () => {
                 atMs: (start + delta) * 1000,
               },
         );
+        expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+        expect(ended).toHaveBeenCalledTimes(1);
       }
     },
   );

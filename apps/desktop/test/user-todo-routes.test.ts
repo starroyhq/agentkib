@@ -167,13 +167,21 @@ describe("user todo conversation routes", () => {
             received.push(request);
             if (loseReply) throw new Error("fixture lost the reply after dispatch");
             const id = String(request.requestId);
+            const runtimeBootId = "runtime";
             claimManagedCommand(root, id, session.id, "fixture", String(request.deviceId), {
               operation: request.operation,
+              runtimeBootId,
             });
+            const plainDevinSend =
+              executionMode === "devin-print" &&
+              request.operation === "send" &&
+              request.allowQueue !== true;
             const ack = {
               accepted: true,
-              controlOutcome: "accepted",
               requestId: id,
+              ...(plainDevinSend
+                ? { completed: false, sessionId: session.id, runtimeBootId }
+                : { controlOutcome: "accepted" }),
               ...(request.allowQueue === true && {
                 queuedSubmission: { id: randomUUID(), requestId: randomUUID() },
               }),

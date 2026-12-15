@@ -247,8 +247,8 @@ export function displayUserMessageText(text: string, images: readonly MessageIma
       normalized,
     );
   if (!envelope) {
-    const withoutCodexTags = withoutTrailingImageTags(text, images.length);
-    if (withoutCodexTags !== text) return withoutCodexTags;
+    const withoutTags = withoutTrailingImageTags(text, images.length);
+    if (withoutTags !== text) return withoutTags;
     return withoutAcpImageAnnotations(text, images);
   }
   const entries = envelope[1]!.trim().split(/\n{2,}/);

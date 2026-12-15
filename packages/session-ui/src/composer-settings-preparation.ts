@@ -27,6 +27,8 @@ export function mergePreparedCatalog(
   return {
     ...current,
     provider: prepared.provider ?? current.provider,
+    nextTurnModelAvailability:
+      current.nextTurnModelAvailability ?? prepared.nextTurnModelAvailability,
     defaults: { ...prepared.defaults, ...current.defaults },
     options: { ...current.options, models: prepared.options.models },
     writable: {

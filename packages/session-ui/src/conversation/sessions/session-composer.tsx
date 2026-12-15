@@ -54,6 +54,7 @@ import {
 } from "../../composer-attachments";
 import { useDelayedBusy } from "../../delayed-busy";
 import { sessionTurnStatus } from "../../session-turn-status";
+import { isModelAvailabilityBlocked } from "../../model-availability";
 import type { ContextUsageHandle } from "../../context-usage-indicator";
 import type { InteractionLocale } from "../../interaction-model";
 import { parseGoalDraft, useNewSessionGoalDraft } from "../../new-session-draft";
@@ -472,6 +473,10 @@ export function SessionComposer({
     on: false,
     available: false,
   });
+  const [reportedNextTurnModelBlocked, setNextTurnModelBlocked] = useState(false);
+  const nextTurnModelBlocked = fullAccess
+    ? reportedNextTurnModelBlocked
+    : isModelAvailabilityBlocked(observedSettings?.nextTurnModelAvailability);
   const planState = fullAccess ? reportedPlan : { on: false, available: false };
   const planOption = useMemo(() => planSlashOption(locale), [locale]);
   const slash = useSlashCommandMenu({
@@ -969,7 +974,12 @@ export function SessionComposer({
     };
   }, [connectionFailure, connectionToastId, display.reason, notifications, selected]);
   const canSubmit =
-    online && directSendReady && canSend && !settingsOnlyBlocked && !readOnlyTerminalWait;
+    online &&
+    directSendReady &&
+    canSend &&
+    !nextTurnModelBlocked &&
+    !settingsOnlyBlocked &&
+    !readOnlyTerminalWait;
   const canAdvanced = !!(
     !providerDisabled &&
     access?.device?.advancedControl &&
@@ -1245,6 +1255,7 @@ export function SessionComposer({
                 composerCapabilities={composerCapabilities}
                 controlsRef={controls}
                 onPlan={setPlanState}
+                onNextTurnModelBlocked={setNextTurnModelBlocked}
                 resources={resources}
                 setResources={setResources}
                 openPhoneFiles={() => fileInput.current?.click()}

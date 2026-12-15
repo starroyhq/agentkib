@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from "react";
-import type { SessionResource } from "@agentkib/web-client";
+import type { ResolvedHistoryReference, SessionResource } from "@agentkib/web-client";
 import type { NewSessionTarget } from "./conversation/sessions/new-session-draft";
 import type { NewSessionDraft, NewSessionGoalDraft } from "./new-session-draft";
+import type { InteractionLocale } from "./interaction-model";
 
 type Additions = NewSessionTarget & {
   items: { resource: SessionResource; authority: string }[];
@@ -10,11 +11,21 @@ type Additions = NewSessionTarget & {
 
 export type NewSessionComposerDraft = Pick<NewSessionDraft, "text" | "files"> & {
   target?: NewSessionTarget;
+  historyReferences?: readonly ResolvedHistoryReference[];
   additions?: Additions;
   planning?: boolean;
 };
 
-const fields = ["text", "files", "target", "additions", "planning"] as const;
+const fields = ["text", "files", "target", "historyReferences", "additions", "planning"] as const;
+const continuedFirstMessage = {
+  "zh-CN": "首条消息仅支持文字",
+  "zh-Hant": "第一則訊息僅支援文字",
+  "ja-JP": "最初のメッセージはテキストのみ送信できます",
+  "en-US": "The first message supports text only",
+} satisfies Record<InteractionLocale, string>;
+
+export const continuedFirstMessageCopy = (locale: InteractionLocale) =>
+  continuedFirstMessage[locale];
 type Field = (typeof fields)[number];
 type Stamp = { clock: number; author: string };
 type Snapshot = {

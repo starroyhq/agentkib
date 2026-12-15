@@ -8,6 +8,7 @@ import {
   requestReadStateRefresh,
   resolveSessionProvider,
   SessionActivityButton,
+  SessionHeaderStatus,
   SessionWriterRestartBadge,
   sessionConnectionPanels,
   sessionTurnStatusLabel,
@@ -93,7 +94,7 @@ export function ConversationWindowTools({
   const reconnecting = session.streamReconnecting && !session.error;
   const restart = reconnecting ? undefined : status.writerRestart;
   const turnLabel =
-    session.online && !reconnecting && session.live?.sessionId === selected
+    session.online && !reconnecting && !status.degradation && session.live?.sessionId === selected
       ? sessionTurnStatusLabel(locale, session.live)
       : null;
   const showReconnect = useDelayedBusy(reconnecting, 2000);
@@ -161,55 +162,60 @@ export function ConversationWindowTools({
       {slots.status &&
         restart &&
         createPortal(<SessionWriterRestartBadge label={restart} />, slots.status)}
-      {slots.status && statusInToolbar && label && !restart
+      {slots.status && status.degradation
         ? createPortal(
-            <Popover.Root
-              key={selected}
-              onOpenChange={(open) => setOpenStatusFor(open ? selected : undefined)}
-            >
-              <Popover.Trigger
-                render={<Button variant="ghost" size="icon-xs" className="size-6 rounded-full" />}
-                aria-label={label}
-                openOnHover
-              >
-                <span
-                  aria-hidden="true"
-                  data-connection-tone={dotTone}
-                  className={`size-2 rounded-full ${dotClass} ${reconnecting || status.loading ? "motion-safe:animate-pulse" : ""}`}
-                />
-              </Popover.Trigger>
-              <Popover.Portal>
-                <Popover.Positioner side="bottom" align="start" sideOffset={6} className="z-50">
-                  <Popover.Popup
-                    initialFocus={(interaction) => interaction === "keyboard"}
-                    className="grid min-w-32 max-w-72 gap-2 rounded-lg border bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-md outline-none"
-                  >
-                    <Popover.Title className="font-medium">{label}</Popover.Title>
-                    {!!description && description !== label && (
-                      <Popover.Description className="text-xs text-muted-foreground">
-                        {description}
-                      </Popover.Description>
-                    )}
-                    {canReconnect && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="justify-self-start"
-                        onClick={() => {
-                          requestReadStateRefresh("desktop-local", selected);
-                          void session.refresh(true, true);
-                        }}
-                      >
-                        {session.t.retry}
-                      </Button>
-                    )}
-                  </Popover.Popup>
-                </Popover.Positioner>
-              </Popover.Portal>
-            </Popover.Root>,
+            <SessionHeaderStatus locale={locale} status={status} reconnecting={false} />,
             slots.status,
           )
-        : null}
+        : slots.status && statusInToolbar && label && !restart
+          ? createPortal(
+              <Popover.Root
+                key={selected}
+                onOpenChange={(open) => setOpenStatusFor(open ? selected : undefined)}
+              >
+                <Popover.Trigger
+                  render={<Button variant="ghost" size="icon-xs" className="size-6 rounded-full" />}
+                  aria-label={label}
+                  openOnHover
+                >
+                  <span
+                    aria-hidden="true"
+                    data-connection-tone={dotTone}
+                    className={`size-2 rounded-full ${dotClass} ${reconnecting || status.loading ? "motion-safe:animate-pulse" : ""}`}
+                  />
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Positioner side="bottom" align="start" sideOffset={6} className="z-50">
+                    <Popover.Popup
+                      initialFocus={(interaction) => interaction === "keyboard"}
+                      className="grid min-w-32 max-w-72 gap-2 rounded-lg border bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-md outline-none"
+                    >
+                      <Popover.Title className="font-medium">{label}</Popover.Title>
+                      {!!description && description !== label && (
+                        <Popover.Description className="text-xs text-muted-foreground">
+                          {description}
+                        </Popover.Description>
+                      )}
+                      {canReconnect && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="justify-self-start"
+                          onClick={() => {
+                            requestReadStateRefresh("desktop-local", selected);
+                            void session.refresh(true, true);
+                          }}
+                        >
+                          {session.t.retry}
+                        </Button>
+                      )}
+                    </Popover.Popup>
+                  </Popover.Positioner>
+                </Popover.Portal>
+              </Popover.Root>,
+              slots.status,
+            )
+          : null}
       {slots.activity &&
         createPortal(
           <SessionActivityButton sessionId={selected} locale={locale} Button={Button} />,

@@ -98,7 +98,10 @@ vi.mock("@/features/home/home-query", async (importOriginal) => ({
   useHomeMemories: () => ({ data: [], isPending: false }),
   useHomeRefreshJobs: () => ({ data: [], isPending: false }),
   useHomeInstallations: () => ({
-    data: [{ agent: "codex", installed: true }],
+    data: [
+      { agent: "codex", installed: true },
+      { agent: "antigravity", installed: true },
+    ],
     isLoading: false,
     isPending: false,
   }),
@@ -732,6 +735,44 @@ describe("desktop workbench navigation regressions", () => {
       creatingFrom: { workspaceId: "w1" },
     });
     expect(useWorkspaceStore.getState().selectedWorkspace).toBeUndefined();
+  });
+
+  it("shows a metadata-only Antigravity record without loading history or resuming it", async () => {
+    harness.sessions = [
+      {
+        ...leadSession,
+        id: "legacy",
+        title: "Legacy Antigravity",
+        agent: "antigravity",
+        availability: "metadata-only",
+      },
+    ];
+    const router = buildRouter("/sessions?sessionId=legacy");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      );
+      await router.load();
+    });
+    expect(
+      await screen.findByText("History not loaded to avoid waking unconfirmed prior work"),
+    ).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    const open = await within(screen.getByTestId("workbench-main")).findByRole("button", {
+      name: "New session",
+    });
+    fireEvent.click(open);
+    await waitForRoute(router, (path, search) => path === "/sessions" && !search.sessionId);
+    expect(await screen.findByTestId("new-session-pane")).toBeVisible();
+    const requested = vi.mocked(harness.bridge!.request).mock.calls.map(([url]) => url);
+    expect(
+      requested.every((url) => !/^\/(?:events|managed(?:\/|$)|live|capabilities)\b/.test(url)),
+    ).toBe(true);
   });
 
   it("opens new session with Ctrl+N directly from the Overview route", async () => {

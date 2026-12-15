@@ -51,6 +51,90 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 describe("Antigravity composer shortcuts", () => {
+  it("replaces the editor for a host-confirmed read-only session without guessing its source", () => {
+    state.session = {
+      ...state.session,
+      live: { ...state.session.live!, status: "unsupported", reason: "session-read-only" },
+    };
+    render(<SessionReader />);
+    expect(screen.getByText("View only")).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+    expect(screen.queryByText(/Antigravity app/)).toBeNull();
+  });
+
+  it("keeps a verified zero-write refusal in Slot B and disables another send", () => {
+    state.session = {
+      ...state.session,
+      notice: "notDispatched",
+      noticeSource: "send",
+      noticeReason: "session-open-elsewhere",
+    };
+    render(<SessionReader />);
+    const notice = screen.getByText("Can't verify session state · Not sent");
+    expect(notice.closest('[data-session-status-slot="B"]')).not.toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("first line");
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    fireEvent.submit(screen.getByRole("textbox", { name: "Message" }).closest("form")!);
+    expect(state.control).not.toHaveBeenCalled();
+  });
+
+  it("shows the short outcome notice without a resend offer or a Slot B entry", () => {
+    state.session = {
+      ...state.session,
+      notice: "uncertain",
+      noticeSource: "send",
+      live: {
+        ...state.session.live!,
+        status: "outcome-unknown",
+        reason: "control-outcome-unconfirmed",
+      },
+    };
+    render(<SessionReader onContinueInNewSession={vi.fn()} />);
+    const notice = screen.getByText("Send outcome unconfirmed · Won't retry");
+    expect(notice.closest('[data-session-status-slot="B"]')).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /new session/i })).toBeNull();
+  });
+
+  it("withholds the draft transfer while a send receipt is still being checked", () => {
+    state.session = {
+      ...state.session,
+      notice: "notDispatched",
+      noticeSource: "send",
+      noticeReason: "session-open-elsewhere",
+      selectedOutcomes: [{ sessionId: "s", kind: "send", requestId: "earlier" }],
+      canContinueOutcome: () => false,
+    };
+    render(<SessionReader onContinueInNewSession={vi.fn()} />);
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("first line");
+    expect(screen.queryByRole("button", { name: /new session/i })).toBeNull();
+    expect(screen.queryByText(/Not sent/)).toBeNull();
+  });
+
+  it("shows a single compact usage notice for a writable session", () => {
+    state.session.live = { ...state.session.live!, reason: "antigravity-usage-limited" };
+    render(<SessionReader />);
+    const notice = screen.getByText("Send a message once quota is available");
+    expect(notice.closest('[data-session-status-slot="B"]')).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("keeps an older usage failure out of a statically blocked composer", () => {
+    state.session.live = {
+      ...state.session.live!,
+      status: "unsupported",
+      reason: "control-outcome-unconfirmed",
+      feedback: [{ code: "antigravity-usage-limited" }],
+    } as SessionController["live"];
+    render(<SessionReader />);
+    expect(
+      screen.getByText("Can't confirm the last task stopped · Paused in this session"),
+    ).toBeVisible();
+    expect(screen.queryByText("Send a message once quota is available")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+  });
+
   it("disables the composer while keeping the draft and its send control visible", async () => {
     state.session = {
       ...state.session,

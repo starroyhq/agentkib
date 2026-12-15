@@ -14,6 +14,7 @@ export function SessionComposer({
   connectionNoticeInToolbar,
   writeLockLabel,
   renderWriteLock,
+  degradation,
   retryRef,
 }: Pick<
   SessionComposerProps,
@@ -22,6 +23,7 @@ export function SessionComposer({
   | "writeLockLabel"
   | "retryRef"
   | "renderWriteLock"
+  | "degradation"
 >) {
   const session = useSession();
   const panels = useSessionPanels();
@@ -34,6 +36,7 @@ export function SessionComposer({
       connectionNoticeInToolbar={connectionNoticeInToolbar}
       writeLockLabel={writeLockLabel}
       renderWriteLock={renderWriteLock}
+      degradation={degradation}
       retryRef={retryRef}
       Controls={SessionComposerControls}
       ContextUsage={SessionContextUsageGauge}

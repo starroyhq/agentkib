@@ -15,14 +15,17 @@ import {
   composerAddCopy,
   composerGoalCopy,
   composerModelCopy,
+  createNewSessionDraftStore,
   newSessionCopy,
   planModeCopy,
   pendingScope,
   takeNewSessionDraft,
+  type NewSessionDraftStore,
 } from "@agentkib/session-ui";
 import { composerLayoutCopy } from "@agentkib/session-ui";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { NewSessionComposer } from "./new-session-composer";
+import { webNewSessionDraft } from "./web-new-session-draft";
 
 const fixture = vi.hoisted(() => ({ session: undefined as unknown as Record<string, unknown> }));
 const planLabel = planModeCopy("en-US").title;
@@ -98,6 +101,7 @@ function setup({
   onRender,
   codexOptions = options.codex,
   disabledSessionProviders,
+  continuedDraft,
 }: {
   full?: boolean;
   attachments?: boolean;
@@ -107,6 +111,7 @@ function setup({
   onRender?: () => void;
   codexOptions?: ManagedOptions;
   disabledSessionProviders?: Access["disabledSessionProviders"];
+  continuedDraft?: NewSessionDraftStore;
 } = {}) {
   const client = {
     managedOptions: vi.fn(
@@ -160,7 +165,9 @@ function setup({
     ],
   };
   const onCreated = vi.fn();
-  const composer = <NewSessionComposer onCreated={onCreated} disabled={disabled} />;
+  const composer = (
+    <NewSessionComposer onCreated={onCreated} disabled={disabled} continuedDraft={continuedDraft} />
+  );
   const view = render(
     onRender ? (
       <Profiler id="new session" onRender={onRender}>
@@ -834,6 +841,45 @@ describe("Web NewSessionComposer", () => {
       expect(within(menu).getByRole("button", { name })).toBeEnabled();
     expect(client.newSessionResources).not.toHaveBeenCalled();
     expect(client.managedAction).not.toHaveBeenCalled();
+  });
+
+  it("holds source files in the pinned Antigravity draft until the user removes them", async () => {
+    const continuedDraft = createNewSessionDraftStore();
+    const file = new File(["image data"], "fixture.png", { type: "image/png" });
+    continuedDraft.update(() => ({
+      text: "User's unsent text",
+      files: [file],
+      target: { agent: "antigravity", workspaceId: "north" },
+    }));
+    const { client, onCreated } = setup({ continuedDraft });
+    const separateDraft = webNewSessionDraft(
+      client as unknown as import("@agentkib/web-client").WebClient,
+      "browser",
+    );
+    separateDraft.update(() => ({
+      text: "Existing draft",
+      target: { agent: "codex", workspaceId: "atlas" },
+    }));
+    expect(message()).toHaveValue("User's unsent text");
+    expect(screen.getByText("northstar-api")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Agent:/ })).not.toBeInTheDocument();
+    expect(screen.getByText("The first message supports text only")).toBeVisible();
+    expect(continuedDraft.read().draft.files[0]).toBe(file);
+    expect(send()).toBeDisabled();
+    expect(client.managedAction).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Remove fixture.png" }));
+    await waitFor(() => expect(send()).toBeEnabled());
+    fireEvent.click(send());
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith("created"));
+    expect(client.managedAction).toHaveBeenCalledExactlyOnceWith(
+      "create",
+      expect.objectContaining({
+        agent: "antigravity",
+        workspaceId: "north",
+        prompt: "User's unsent text",
+      }),
+    );
+    expect(separateDraft.read().draft.text).toBe("Existing draft");
   });
 
   it("starts Antigravity with the chosen model, thought level, mode and first message", async () => {

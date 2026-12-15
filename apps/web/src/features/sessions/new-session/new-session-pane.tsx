@@ -3,6 +3,8 @@ import {
   catalogCopy,
   newSessionCopy,
   NEW_SESSION_AGENTS,
+  type AntigravityDegradationDraft,
+  type NewSessionDraftStore,
   type NewSessionTarget,
 } from "@agentkib/session-ui";
 import { useSession } from "@/features/conversation/web-session-context";
@@ -10,9 +12,11 @@ import { canStartSessions } from "../home/session-home";
 import { NewSessionComposer } from "./new-session-composer";
 import { useOpenWhenListed } from "./use-open-when-listed";
 
-export const NewSessionEntryContext = createContext<Partial<NewSessionTarget> | undefined>(
-  undefined,
-);
+export const NewSessionEntryContext = createContext<{
+  initial?: Partial<NewSessionTarget>;
+  continuedDraft?: NewSessionDraftStore;
+  onContinueInNewSession?: (draft: AntigravityDegradationDraft) => void;
+}>({});
 
 export function newSessionEntryStatus({
   access,
@@ -33,7 +37,7 @@ export function newSessionEntryStatus({
 export function NewSessionPane() {
   const session = useSession();
   const { selected, error, leaveSession } = session;
-  const initial = use(NewSessionEntryContext);
+  const { initial, continuedDraft } = use(NewSessionEntryContext);
   const openWhenListed = useOpenWhenListed();
   useEffect(() => {
     if (selected) leaveSession();
@@ -50,6 +54,7 @@ export function NewSessionPane() {
         <div className="w-full max-w-3xl">
           <NewSessionComposer
             initial={initial}
+            continuedDraft={continuedDraft}
             autoFocus
             disabled={!!error}
             onCreated={openWhenListed}

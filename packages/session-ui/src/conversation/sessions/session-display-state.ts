@@ -20,6 +20,12 @@ import { sessionReason } from "./session-copy";
 import { managedControlCopyForSurface } from "./managed-control-copy";
 import type { SessionController } from "./use-session-controller";
 import { webLayoutCopy } from "./web-layout-copy";
+import {
+  antigravityDegradation,
+  antigravityDegradationBadge,
+  antigravityDegradationCopy,
+  type AntigravityDegradation,
+} from "../../agents/antigravity/session-degradation";
 
 type State = Pick<
   SessionController,
@@ -36,6 +42,8 @@ type State = Pick<
   | "notice"
 > & {
   pendingSend?: SessionController["pendingSend"];
+  noticeReason?: SessionController["noticeReason"];
+  noticeSource?: SessionController["noticeSource"];
   settingsNotice?: Pick<NonNullable<SessionController["settingsNotice"]>, "status">;
   settingsOnlyBlocked?: boolean;
 };
@@ -47,6 +55,7 @@ type DisplayState = {
   loading?: boolean;
   offline?: boolean;
   writerRestart?: string;
+  degradation?: AntigravityDegradation["kind"];
   continuation?:
     | "idle"
     | "starting"
@@ -88,6 +97,17 @@ export function sessionDisplayState(
     )
   )
     return { label: "", reason: "", tone: "muted" };
+  const agy = online ? antigravityDegradation(state) : undefined;
+  if (agy) {
+    const badge = antigravityDegradationBadge(agy);
+    return {
+      label: antigravityDegradationCopy[locale][badge],
+      reason: "",
+      tone: badge === "viewOnly" ? "muted" : "warning",
+      degradation: agy.kind,
+      continuation: agy.kind === "outcome" ? "status-unknown" : undefined,
+    };
+  }
   // An explicit fence classification excludes pending message outcomes. Only controllers without
   // that signal infer a settings-only receipt from the current session's idle host projection.
   const settingsReceiptOnly =

@@ -2,7 +2,16 @@ import { useI18n } from "@/core/useI18n";
 import { isLiveSessionAgent } from "@agentkib/web-client";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, CircleAlert, Database, Monitor } from "lucide-react";
-import { DelayedSpinner, EmbeddedSessionLoading } from "@agentkib/session-ui";
+import {
+  AntigravityMetadataHistory,
+  createNewSessionDraftStore,
+  DelayedSpinner,
+  EmbeddedSessionLoading,
+  isAntigravityDegradationAgent,
+  SessionPlatformProvider,
+  type AntigravityDegradationDraft,
+  type NewSessionDraftStore,
+} from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
 import { useNavigate } from "@tanstack/react-router";
 import { getShortcutDefinition, matchesShortcut } from "@/core/keyboard-shortcuts";
@@ -19,22 +28,88 @@ import { NewSessionPane } from "./new-session/NewSessionPane";
 import { WorkbenchOverview } from "@/features/home/WorkbenchOverview";
 import { SessionNotice as Notice } from "./SessionNotice";
 import {
+  isNewSessionWorkspace,
   startDesktopNewSession,
   useDesktopNewSessionEntry,
 } from "./new-session/desktop-new-session-entry";
 import { SessionHistoryContent } from "./SessionHistoryContent";
 import { SessionHistoryContinuationDialog } from "./SessionHistoryContinuationDialog";
 import { useSessionHistoryScroll } from "./useSessionHistoryScroll";
+import { useDesktopSessionPlatform } from "./conversation/session-platform";
 
 export function SessionHubPage() {
-  const { localizeMessage, tr } = useI18n();
+  const { locale, localizeMessage, tr } = useI18n();
   const hub = useSessionHub();
   const appNav = useOptionalAppNavigationContext();
   const navigate = useNavigate();
   const entry = useDesktopNewSessionEntry(hub);
+  const platform = useDesktopSessionPlatform(entry.client);
   const creating = useSessionViewStore((state) => state.creatingConversation);
   const selected = hub.selected;
   const showNewSession = entry.state === "ready" && creating;
+  const access = entry.access;
+  const continuationScope =
+    access?.status === "approved" &&
+    access.experimentalEnabled &&
+    access.device?.manage &&
+    access.device.send &&
+    !entry.disabled?.antigravity &&
+    entry.antigravityInstalled
+      ? JSON.stringify([
+          access.bootId,
+          access.device.id,
+          access.historySearch,
+          access.historySearchScope,
+        ])
+      : undefined;
+  const continuationScopeRef = useRef(continuationScope);
+  continuationScopeRef.current = continuationScope;
+  const [continuedDraft, setContinuedDraft] = useState<{
+    scope: string;
+    store: NewSessionDraftStore;
+  }>();
+  useEffect(() => {
+    if (!creating || continuedDraft?.scope !== continuationScope) setContinuedDraft(undefined);
+  }, [creating, continuedDraft?.scope, continuationScope]);
+  const continueInNewSession =
+    entry.state === "ready" &&
+    continuationScope &&
+    selected &&
+    isAntigravityDegradationAgent(selected.agent) &&
+    !selected.remote &&
+    hub.workspaces.some(
+      (workspace) => workspace.id === selected.workspace_id && isNewSessionWorkspace(workspace),
+    )
+      ? (draft: AntigravityDegradationDraft) => {
+          const selection = hub.selectionVersion();
+          startDesktopNewSession({
+            selected,
+            guard: (next) => {
+              const apply = () => {
+                if (
+                  hub.selectionVersion() === selection &&
+                  continuationScopeRef.current === continuationScope
+                )
+                  next();
+              };
+              return appNav?.app.leaveWorkspaceIfActive
+                ? appNav.app.leaveWorkspaceIfActive(apply)
+                : apply();
+            },
+            select: () => {
+              const store = createNewSessionDraftStore();
+              store.update(() => ({
+                target: { agent: "antigravity", workspaceId: selected.workspace_id },
+                text: draft.text,
+                files: [...draft.files],
+                historyReferences: [...draft.references],
+              }));
+              setContinuedDraft({ scope: continuationScope, store });
+              hub.select();
+            },
+          });
+        }
+      : undefined;
   useEffect(() => {
     const key = getShortcutDefinition("new-session");
     const onKeyDown = (event: KeyboardEvent) => {
@@ -66,9 +141,13 @@ export function SessionHubPage() {
     !hub.selected?.remote &&
     hub.selected?.availability === "readable" &&
     isLiveSessionAgent(hub.selected.agent);
+  const metadataOnly =
+    selected?.availability === "metadata-only" &&
+    !selected.remote &&
+    isAntigravityDegradationAgent(selected.agent);
   const history = useSessionHistory(
     hub.selected,
-    hub.enabled && !interactive && !showNewSession,
+    hub.enabled && !interactive && !metadataOnly && !showNewSession,
     hub.historyRevision,
   );
   const [enabling, setEnabling] = useState(false);
@@ -85,7 +164,12 @@ export function SessionHubPage() {
     hub.selected?.remote ? undefined : hub.selected?.id,
   );
   const viewingSession =
-    hub.runtimeReady && !hub.workspacesLoading && hub.enabled && !creating && !hub.selected?.remote
+    hub.runtimeReady &&
+    !hub.workspacesLoading &&
+    hub.enabled &&
+    !creating &&
+    !metadataOnly &&
+    !hub.selected?.remote
       ? hub.selected?.id
       : undefined;
   useLayoutEffect(() => {
@@ -142,9 +226,28 @@ export function SessionHubPage() {
       {continuationDialog}
       {hub.hiddenSessionNotice && !creating && <Notice>{tr("sessions.hiddenRecord")}</Notice>}
       {showNewSession ? (
-        <NewSessionPane notInstalled={entry.notInstalled} disabled={entry.disabled} />
+        <NewSessionPane
+          notInstalled={entry.notInstalled}
+          disabled={entry.disabled}
+          continuedDraft={
+            continuedDraft?.scope === continuationScope ? continuedDraft?.store : undefined
+          }
+        />
       ) : interactive ? (
-        <DesktopConversationPane sessionId={selected?.id} />
+        <DesktopConversationPane
+          sessionId={selected?.id}
+          onContinueInNewSession={continueInNewSession}
+        />
+      ) : metadataOnly ? (
+        <SessionPlatformProvider platform={platform}>
+          <AntigravityMetadataHistory
+            locale={locale}
+            onNewSession={
+              continueInNewSession &&
+              (() => continueInNewSession({ text: "", files: [], references: [] }))
+            }
+          />
+        </SessionPlatformProvider>
       ) : selected ? (
         <div
           className="session-hub-body min-h-0 flex-1 overflow-auto overscroll-contain p-6 px-7 pb-8 [overflow-anchor:none] max-[600px]:p-4"

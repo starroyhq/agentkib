@@ -169,6 +169,11 @@ export {
   SessionReader,
   type ReaderContextUsageProps,
 } from "./conversation/sessions/session-reader";
+export {
+  isAntigravityDegradationAgent,
+  type AntigravityDegradationDraft,
+} from "./agents/antigravity/session-degradation";
+export { AntigravityMetadataHistory } from "./agents/antigravity/session-degradation-slot";
 export { ClaudeBackgroundSetting } from "./agents/claude-code/claude-background-setting";
 export { ClaudeBridgePanel } from "./agents/claude-code/claude-bridge-panel";
 export { DevinTurnNotice } from "./agents/devin/turn-notice";
@@ -723,6 +728,7 @@ export {
 
 export {
   createNewSessionDraftStore,
+  continuedFirstMessageCopy,
   useNewSessionComposerDraft,
   trackNewSessionDraftReceipt,
   takeNewSessionDraftReceipt,

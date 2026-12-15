@@ -64,6 +64,7 @@ import {
   sessionProviderControlsDisabled,
   useSessionPlatform,
   webLayoutCopy,
+  type AntigravityDegradationDraft,
 } from "@agentkib/session-ui";
 import { useSessionViewStore } from "../session-view-store";
 import { sessionCopy } from "./session-copy";
@@ -91,6 +92,7 @@ export interface EmbeddedConversationProps {
   showExecution?: boolean;
   onSessionChange: (sessionId?: string) => void;
   onCatalogChange?: () => void;
+  onContinueInNewSession?: (draft: AntigravityDegradationDraft) => void;
 }
 const EmbeddedContext = createContext<
   | (EmbeddedConversationProps & {
@@ -441,6 +443,7 @@ function EmbeddedReader() {
     return (
       <SessionReader
         onOpenSession={props.onSessionChange}
+        onContinueInNewSession={props.onContinueInNewSession}
         displaySessions={props.sidebarSessions}
       />
     );

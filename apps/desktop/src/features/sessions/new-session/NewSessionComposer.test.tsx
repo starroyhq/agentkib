@@ -771,6 +771,71 @@ describe("NewSessionComposer", () => {
     });
   });
 
+  it("keeps the continued draft separate and only creates after unsupported additions are removed", async () => {
+    const access = await doubles.client.access();
+    doubles.client.access.mockResolvedValue({
+      ...access,
+      historySearch: true,
+      historySearchScope: "local",
+    });
+    doubles.client.managedAction.mockResolvedValue({ accepted: true, sessionId: "continued" });
+    desktopNewSessionDraft.update(() => ({
+      text: "Independent new session",
+      target: { workspaceId: "atlas", agent: "codex" },
+    }));
+    const continuedDraft = createNewSessionDraftStore();
+    const file = new File(["image data"], "fixture.png", { type: "image/png" });
+    continuedDraft.update(() => ({
+      text: "Continue in my project",
+      files: [file],
+      target: { workspaceId: "north", agent: "antigravity" },
+      historyReferences: [
+        {
+          reference: {
+            sessionId: "source",
+            recordId: "record",
+            chunkId: "chunk",
+            sourceRevision: "revision",
+            start: 0,
+            end: 12,
+            contentHash: "hash",
+          },
+          title: "Original record",
+          agent: "antigravity",
+          kind: "assistant",
+          toolName: null,
+          content: "Prior output",
+        },
+      ],
+    }));
+    renderComposer({ continuedDraft });
+    expect(message()).toHaveValue("Continue in my project");
+    expect(screen.getByText("northstar-api")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Agent:/ })).not.toBeInTheDocument();
+    expect(screen.getByText("The first message supports text only")).toBeVisible();
+    expect(continuedDraft.read().draft.files[0]).toBe(file);
+    expect(send()).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Remove fixture.png" }));
+    expect(send()).toBeDisabled();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Remove reference: Original record" }),
+    );
+    await waitFor(() => expect(send()).toBeEnabled());
+    expect(doubles.client.managedAction).not.toHaveBeenCalled();
+    fireEvent.click(send());
+    await waitFor(() =>
+      expect(doubles.client.managedAction).toHaveBeenCalledExactlyOnceWith(
+        "create",
+        expect.objectContaining({
+          agent: "antigravity",
+          workspaceId: "north",
+          prompt: "Continue in my project",
+        }),
+      ),
+    );
+    expect(desktopNewSessionDraft.read().draft.text).toBe("Independent new session");
+  });
+
   it.each(["direct", "receipt"])("keeps a busy first turn as a draft via %s", async (via) => {
     doubles.client.managedAction.mockRejectedValue(
       via === "direct"

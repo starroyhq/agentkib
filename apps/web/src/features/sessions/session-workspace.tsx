@@ -2,8 +2,12 @@ import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
 import {
   homeSessionCopy,
   IconAction,
+  isAntigravityDegradationAgent,
   newSessionAgentOf,
+  createNewSessionDraftStore,
   newSessionCopy,
+  type AntigravityDegradationDraft,
+  type NewSessionDraftStore,
   type NewSessionTarget,
   PendingCenter,
   requestReadStateRefresh,
@@ -82,7 +86,21 @@ function WorkspaceShell() {
   const creating = pathname === "/sessions/new";
   const reading = !creating && pathname.startsWith("/sessions/") && pathname !== "/sessions/";
   const inDetail = creating || reading;
-  const disabledSelection = sessionProviderPolicyDisabled(access, session.current?.agent);
+  const metadataSession =
+    indexEnabled && reading
+      ? sessions.find(
+          (record) =>
+            record.availability === "metadata-only" &&
+            isAntigravityDegradationAgent(record.agent) &&
+            !("remote" in record && record.remote) &&
+            !session.excludedSessionIds.has(record.id) &&
+            pathname === `/sessions/${encodeURIComponent(record.id)}`,
+        )
+      : undefined;
+  const disabledSelection = sessionProviderPolicyDisabled(
+    access,
+    (metadataSession ?? session.current)?.agent,
+  );
   const [filesRequested, setFilesOpen] = useState(false);
   const currentRoute =
     reading && !!selected && pathname === `/sessions/${encodeURIComponent(selected)}`;
@@ -114,10 +132,36 @@ function WorkspaceShell() {
   // At phone width the home and the directory take turns; wider screens show both.
   const [phoneView, setPhoneView] = useState<"home" | "all">("home");
   const [newTarget, setNewTarget] = useState<Partial<NewSessionTarget>>();
+  const [continuedDraft, setContinuedDraft] = useState<{
+    scope: string;
+    client: typeof session.client;
+    store: NewSessionDraftStore;
+  }>();
   const [agentFilter, setAgentFilter] = useState("all");
   const canCreate = canStartSessions(access);
   const newEntryStatus = newSessionEntryStatus(session);
   const newEntryDisabled = !!newEntryStatus || !!session.error;
+  const continuationScope =
+    canCreate && access?.device?.id && !access.disabledSessionProviders?.antigravity
+      ? JSON.stringify([
+          access.bootId,
+          access.device.id,
+          access.historySearch,
+          access.historySearchScope,
+        ])
+      : undefined;
+  const activeContinuedDraft =
+    continuedDraft &&
+    continuedDraft.scope === continuationScope &&
+    continuedDraft.client === session.client
+      ? continuedDraft.store
+      : undefined;
+  const wasCreating = useRef(false);
+  useEffect(() => {
+    if ((wasCreating.current && !creating) || (continuedDraft && !activeContinuedDraft))
+      setContinuedDraft(undefined);
+    wasCreating.current = creating;
+  }, [creating, continuedDraft, activeContinuedDraft]);
   const homeView = useMemo(() => ({ showAll: () => setPhoneView("all") }), []);
   // On a wide screen the home beside the directory already lists the unread results.
   const wide = useMediaQuery("(min-width: 768px)", true);
@@ -138,10 +182,40 @@ function WorkspaceShell() {
     const agent = [agentFilter, current?.agent]
       .map(newSessionAgentOf)
       .find((value) => value && !access?.disabledSessionProviders?.[value]);
+    setContinuedDraft(undefined);
     setNewTarget(remote ? undefined : { workspaceId: current?.workspace_id, agent });
     leaveSession();
     void navigate({ to: "/sessions/new" });
   }
+  const current =
+    metadataSession ??
+    (currentRoute && session.current?.id === selected ? session.current : undefined);
+  const continueInNewSession =
+    !newEntryDisabled &&
+    continuationScope &&
+    current &&
+    isAntigravityDegradationAgent(current.agent) &&
+    !("remote" in current && current.remote) &&
+    workspaces?.some(
+      (workspace) =>
+        workspace.id === current.workspace_id && !("remote" in workspace && workspace.remote),
+    )
+      ? (draft: AntigravityDegradationDraft) => {
+          const target = { agent: "antigravity", workspaceId: current.workspace_id } as const;
+          const store = createNewSessionDraftStore();
+          store.update(() => ({
+            target,
+            text: draft.text,
+            files: [...draft.files],
+            historyReferences: [...draft.references],
+          }));
+          setContinuedDraft({ scope: continuationScope, client: session.client, store });
+          setNewTarget(target);
+          leaveSession();
+          void navigate({ to: "/sessions/new" });
+        }
+      : undefined;
+  const metadataTitle = metadataSession ? metadataSession.title || t.untitled : undefined;
   function goHome() {
     leaveSession();
     setPhoneView("home");
@@ -276,20 +350,28 @@ function WorkspaceShell() {
                 <ArrowLeft />
               </Button>
               <div className="min-w-0 flex-1 py-2">
-                <h1 className="truncate text-sm font-semibold" title={currentTitle}>
-                  {currentTitle}
+                <h1
+                  className="truncate text-sm font-semibold"
+                  title={metadataTitle ?? currentTitle}
+                >
+                  {metadataTitle ?? currentTitle}
                 </h1>
-                <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-                  <span className="max-w-[45%] truncate md:max-w-40" title={currentWorkspace?.path}>
-                    {currentWorkspace?.name}
-                  </span>
-                  <SessionHeaderStatus
-                    locale={locale}
-                    status={status}
-                    reconnecting={session.streamReconnecting && !session.error}
-                    live={session.live?.sessionId === selected ? session.live : undefined}
-                  />
-                </div>
+                {!metadataSession && (
+                  <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                    <span
+                      className="max-w-[45%] truncate md:max-w-40"
+                      title={currentWorkspace?.path}
+                    >
+                      {currentWorkspace?.name}
+                    </span>
+                    <SessionHeaderStatus
+                      locale={locale}
+                      status={status}
+                      reconnecting={session.streamReconnecting && !session.error}
+                      live={session.live?.sessionId === selected ? session.live : undefined}
+                    />
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -317,7 +399,7 @@ function WorkspaceShell() {
                 void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
               }}
             />
-            {reading ? (
+            {reading && !metadataSession ? (
               <>
                 <IconAction
                   label={copy.actions}
@@ -470,7 +552,12 @@ function WorkspaceShell() {
               selected={selected}
               onAgentFilterChange={setAgentFilter}
               onSelect={(id) => {
-                void choose(id);
+                const record = sessions.find((candidate) => candidate.id === id);
+                if (
+                  record?.availability !== "metadata-only" ||
+                  !isAntigravityDegradationAgent(record.agent)
+                )
+                  void choose(id);
                 void navigate({
                   to: "/sessions/$sessionId",
                   params: { sessionId: id },
@@ -545,7 +632,13 @@ function WorkspaceShell() {
             )}
           >
             <HomeViewContext value={homeView}>
-              <NewSessionEntryContext value={newTarget}>
+              <NewSessionEntryContext
+                value={{
+                  initial: newTarget,
+                  continuedDraft: activeContinuedDraft,
+                  onContinueInNewSession: continueInNewSession,
+                }}
+              >
                 {!disabledSelection && <Outlet />}
               </NewSessionEntryContext>
             </HomeViewContext>

@@ -4,6 +4,7 @@ import {
   managedAgentOf,
   sessionProviderCapabilities,
   type ConversationSessionSummary,
+  type ConversationHistoryFailure,
   type ResolvedHistoryReference,
   type SessionAction,
   type SessionProviderCapabilities,
@@ -41,10 +42,21 @@ import {
   SessionDetailHeader,
 } from "../../session-detail-header";
 import { SessionStatusSlot } from "../../session-status-slot";
+import { presentHistoryFailure, presentReasonCode } from "../../reason-code-presentation";
 import { useSessionDetailReadState } from "../../session-detail-read-state";
 import { SessionInteractionDock } from "../../session-interaction-dock";
 import { useTranscriptPanelLinks } from "./use-transcript-panel-links";
 import { sessionApprovalRuntime } from "../../agents/session-approvals";
+import {
+  antigravityDegradation,
+  antigravityDegradationCopy,
+  isAntigravityDegradationAgent,
+  type AntigravityDegradationDraft,
+} from "../../agents/antigravity/session-degradation";
+import {
+  AntigravityDegradationSlot,
+  type AntigravityComposerDegradation,
+} from "../../agents/antigravity/session-degradation-slot";
 import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
 import {
   claudeComposerWriteLock,
@@ -110,6 +122,7 @@ type ReaderSession = ReadState["session"] &
     forkContinuation?: SessionComposerProps["session"]["forkContinuation"];
     liveContentVersion?: number;
     historySearchOpen: boolean;
+    historyFailure?: ConversationHistoryFailure;
     pendingSend?: NonNullable<History["pending"]> & { sessionId: string };
     pendingMessagePreviews?: History["pendingMessagePreviews"];
     sendPreviewCorrelation?: History["sendPreviewCorrelation"];
@@ -144,6 +157,7 @@ type SessionReaderProps = {
   queue: { list?: ReactNode; action?: ReactNode };
   agentMark?: SessionTranscriptProps["agentMark"];
   onOpenSession?: SessionTranscriptProps["onOpenSession"];
+  onContinueInNewSession?: (draft: AntigravityDegradationDraft) => void;
   displaySessions?: readonly WorkerDisplaySession[];
   Transcript?: ComponentType<SessionTranscriptProps>;
   Operations: ComponentType<{ open: boolean; onOpenChange: (open: boolean) => void }>;
@@ -155,6 +169,7 @@ type SessionReaderProps = {
       | "writeLockLabel"
       | "retryRef"
       | "renderWriteLock"
+      | "degradation"
     >
   >;
   ContextUsage: ComponentType<ReaderContextUsageProps>;
@@ -176,6 +191,7 @@ export function SessionReader({
   queue,
   agentMark,
   onOpenSession,
+  onContinueInNewSession,
   displaySessions,
   Transcript,
   Operations,
@@ -396,6 +412,29 @@ export function SessionReader({
   const delegationPaused =
     sessionProvider?.projectAgent?.lead === true && isDelegationPaused(current);
   const composerSurface = sessionComposerSurface(current, access);
+  const sendOutcomes = session.selectedOutcomes?.filter(
+    (outcome) => outcome.sessionId === selected && isSessionInputControl(outcome.kind),
+  );
+  const agy = antigravityDegradation({
+    ...session,
+    waitingForSendOutcome: !!sendOutcomes?.length || session.pendingSend?.sessionId === selected,
+    hasSendOutcome: sendOutcomes?.some((outcome) => session.canContinueOutcome?.(outcome) === true),
+  });
+  const agyCopy = antigravityDegradationCopy[locale];
+  const agyComposer: AntigravityComposerDegradation | undefined =
+    agy && (agy.kind !== "usage" || composerSurface === "managed")
+      ? {
+          state: agy,
+          openNewSession: online ? onContinueInNewSession : undefined,
+        }
+      : undefined;
+  const agyCached =
+    current?.id === selected &&
+    isAntigravityDegradationAgent(current.agent) &&
+    page?.warnings.includes("history.warning.partial");
+  const protectedHistoryMissing =
+    agy?.kind === "replacement" && agy.label === "stopped" && !page?.events.length && agyCached;
+  const agyCold = protectedHistoryMissing || (agyCached && !page?.events.length);
   const writerRestart = writerCleanupRestartRequired(
     selected,
     access,
@@ -432,6 +471,7 @@ export function SessionReader({
     hasSeparateBanner: !!banner,
   });
   const slotNotDispatched =
+    !agy &&
     !pendingMessage?.recover &&
     !turnStartError &&
     !codexFollowUnavailable &&
@@ -482,6 +522,13 @@ export function SessionReader({
     const phase = messageReceiptPhases.get(requestId);
     if (phase) messageReceiptPhases.set(nativeId, phase);
   }
+  const agyOutcomeInThread =
+    session.pendingMessagePreviews?.some(
+      ({ requestId }) => requestId && messageReceiptPhases.get(requestId) === "unconfirmed",
+    ) ||
+    (pendingMessage?.requestId &&
+      messageReceiptPhases.get(pendingMessage.requestId) === "unconfirmed") ||
+    page?.events.some(({ id }) => messageReceiptPhases.get(id) === "unconfirmed");
   const unavailableSlot: NonNullable<SessionComposerProps["renderWriteLock"]> = (draft, fork) => (
     <SessionUnavailableSlot
       draft={draft}
@@ -577,6 +624,28 @@ export function SessionReader({
             imageLoader,
             readObservation,
             eventAddress: session.eventAddress,
+            unavailable: agyCold ? (
+              <AntigravityDegradationSlot
+                locale={locale}
+                degradation={{
+                  state: { kind: "replacement", label: "viewOnly" },
+                  openNewSession:
+                    composerSurface === "history" && !message && !historyReferences.length && online
+                      ? onContinueInNewSession
+                      : undefined,
+                }}
+                label={
+                  protectedHistoryMissing
+                    ? agyCopy.cold
+                    : (
+                        presentHistoryFailure(session.historyFailure, locale) ??
+                        presentReasonCode("history-source-unavailable", locale)
+                      ).phrase
+                }
+                draft={{ text: "", files: [], references: [] }}
+              />
+            ) : undefined,
+            localCacheOnly: agyCached && !!page?.events.length ? agyCopy.cached : undefined,
           }}
           operations={
             <Operations
@@ -625,7 +694,7 @@ export function SessionReader({
           }
           composer={
             <div className="relative flex flex-col gap-2">
-              {!writerRestart && (
+              {!writerRestart && !agy && (
                 <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2 empty:hidden [&>*]:pointer-events-auto">
                   {unavailableSlot()}
                 </div>
@@ -649,7 +718,7 @@ export function SessionReader({
                 }
                 live={selectedLive}
                 notice={
-                  writerRestart
+                  writerRestart || agy
                     ? undefined
                     : turnStartError
                       ? "notDispatched"
@@ -677,12 +746,21 @@ export function SessionReader({
                 }
                 hasSeparateBanner={!!banner}
               />
+              {agy?.kind === "outcome" && agy.send && !agyOutcomeInThread && (
+                <p
+                  role="status"
+                  className="mx-auto w-full max-w-3xl rounded-lg bg-background px-3 py-2 text-xs"
+                >
+                  {agyCopy.outcomeSend}
+                </p>
+              )}
               {composerSurface === "managed" ? (
                 <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
                   <Composer
                     connectionStatusInBanner={!!banner && !composerBanner}
                     connectionNoticeInToolbar={connectionNoticeInToolbar}
                     writeLockLabel={writeLockLabel}
+                    degradation={agyComposer}
                     renderWriteLock={
                       writerRestart
                         ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
@@ -692,6 +770,12 @@ export function SessionReader({
                     key={selected}
                   />
                 </InlineQueueRecoveryContext>
+              ) : agyComposer?.state.kind === "replacement" ? (
+                <AntigravityDegradationSlot
+                  locale={locale}
+                  degradation={agyComposer}
+                  draft={{ text: message, files: [], references: historyReferences }}
+                />
               ) : writerRestart ? (
                 (readOnlyDuringRestart ?? unavailableSlot())
               ) : composerSurface === "basic" ? (

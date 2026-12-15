@@ -1,4 +1,6 @@
 import { AgentMark, agentName } from "@agentkib/agent-identity";
+import { use } from "react";
+import { NewSessionEntryContext } from "@/features/sessions/new-session/new-session-pane";
 import {
   SessionReader as SharedSessionReader,
   SessionTranscript,
@@ -19,6 +21,7 @@ export function SessionReader() {
   const session = useSession();
   const navigate = useSessionNavigate();
   const panels = useSessionPanels();
+  const { onContinueInNewSession } = use(NewSessionEntryContext);
   const queue = useBasicSendQueue(session);
   const { client, access, selected, locale, current, indexEnabled, imageRequestVersion } = session;
   const imageLoader = useSessionImageLoader({
@@ -44,6 +47,7 @@ export function SessionReader() {
       queue={queue}
       agentMark={(workerAgent) => <AgentMark agent={workerAgent} size={16} />}
       onOpenSession={(sessionId) => navigate({ to: "/sessions/$sessionId", params: { sessionId } })}
+      onContinueInNewSession={onContinueInNewSession}
       Transcript={SessionTranscript}
       Operations={WebSessionOperations}
       Composer={SessionComposer}

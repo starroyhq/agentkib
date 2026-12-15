@@ -1,5 +1,6 @@
 import {
   DEFAULT_NEW_SESSION_AGENT,
+  isAntigravityDegradationAgent,
   newSessionAgentOf,
   NEW_SESSION_AGENTS,
 } from "@agentkib/session-ui";
@@ -22,7 +23,7 @@ export function useDesktopNewSessionEntry(hub: Hub) {
   const desktop = hasDesktopConversation();
   const checkInstallations = desktop && hub.localEnabled && hub.enabled;
   const installations = useHomeInstallations(checkInstallations);
-  const { access } = useDesktopNewSessionAccess(checkInstallations);
+  const { access, client } = useDesktopNewSessionAccess(checkInstallations);
   const disabled = access?.disabledSessionProviders;
   const notInstalled = new Set(
     installations.data?.filter(({ installed }) => !installed).map(({ agent }) => agent),
@@ -42,7 +43,10 @@ export function useDesktopNewSessionEntry(hub: Hub) {
               : checkInstallations && installations.isLoading
                 ? "loading"
                 : "ready";
-  return { state, notInstalled, disabled };
+  const antigravityInstalled = installations.data?.some(
+    ({ agent, installed }) => isAntigravityDegradationAgent(agent) && installed,
+  );
+  return { state, notInstalled, disabled, access, client, antigravityInstalled };
 }
 
 export function startDesktopNewSession({

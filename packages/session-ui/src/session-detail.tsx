@@ -77,6 +77,8 @@ export interface SessionDetailProps {
     imageLoader?: SessionTranscriptProps["imageLoader"];
     readObservation?: ReturnType<typeof useVisibleReadState>;
     eventAddress?: (id: string) => string;
+    unavailable?: ReactNode;
+    localCacheOnly?: string;
   };
   operations?: ReactNode;
   beforeTranscript?: ReactNode;
@@ -297,7 +299,13 @@ export function SessionDetail({
   const threadStart =
     currentReadState && !result && currentReadState.firstUnread?.type === "threadStart";
   const pageWarnings = page
-    ? presentHistoryPageWarnings(page.warnings, page.events.length > 0, locale)
+    ? presentHistoryPageWarnings(
+        history.localCacheOnly
+          ? page.warnings.filter((warning) => warning !== "history.warning.partial")
+          : page.warnings,
+        page.events.length > 0,
+        locale,
+      )
     : undefined;
   const warningAction = pageWarnings?.items.find(
     (item) => (item.action === "retry" || item.action === "refresh") && item.actionLabel,
@@ -328,7 +336,9 @@ export function SessionDetail({
             />
           </div>
         )}
-        {!page ? (
+        {history.unavailable ? (
+          <div className="px-4 pb-2 md:px-8">{history.unavailable}</div>
+        ) : !page ? (
           <LoadingSkeleton
             key={sessionId}
             label={labels.loading}
@@ -338,6 +348,11 @@ export function SessionDetail({
         ) : (
           <div ref={contentRef} className="reader-content min-w-0 shrink-0 px-4 pb-2 md:px-8">
             {beforeTranscript}
+            {history.localCacheOnly && (
+              <p role="status" className="mx-auto max-w-3xl py-2 text-xs text-muted-foreground">
+                {history.localCacheOnly}
+              </p>
+            )}
             {onlyMissingHistory ? (
               <p role="status" className="mx-auto max-w-3xl py-2 text-xs text-muted-foreground">
                 {pageWarnings.items[0].phrase}

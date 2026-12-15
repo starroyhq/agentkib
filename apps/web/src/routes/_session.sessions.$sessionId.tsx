@@ -1,19 +1,34 @@
-import { useEffect, useRef } from "react";
+import { use, useEffect, useRef } from "react";
+import { AntigravityMetadataHistory, isAntigravityDegradationAgent } from "@agentkib/session-ui";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
 import { buttonVariants } from "@agentkib/ui/button";
 import { cn } from "@/features/conversation/lib/utils";
 import { useSession } from "@/features/conversation/web-session-context";
+import { NewSessionEntryContext } from "@/features/sessions/new-session/new-session-pane";
 export const Route = createFileRoute("/_session/sessions/$sessionId")({ component: Session });
 function Session() {
   const { sessionId } = Route.useParams();
-  const { choose, sessions, selected, workspaces, t, indexEnabled, excludedSessionIds } =
-    useSession();
+  const {
+    choose,
+    leaveSession,
+    locale,
+    sessions,
+    selected,
+    workspaces,
+    t,
+    indexEnabled,
+    excludedSessionIds,
+  } = useSession();
+  const { onContinueInNewSession } = use(NewSessionEntryContext);
   const navigate = useNavigate();
   const excluded = excludedSessionIds.has(sessionId);
-  const readable = sessions.some(
-    (session) => session.id === sessionId && session.availability === "readable",
-  );
+  const record = sessions.find((session) => session.id === sessionId);
+  const readable = record?.availability === "readable";
+  const metadataOnly =
+    record?.availability === "metadata-only" &&
+    isAntigravityDegradationAgent(record.agent) &&
+    !("remote" in record && record.remote);
   const opened = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (excluded) {
@@ -21,17 +36,42 @@ function Session() {
       void navigate({ to: "/sessions", replace: true });
       return;
     }
+    if (indexEnabled && metadataOnly) {
+      opened.current = undefined;
+      if (selected) leaveSession();
+      return;
+    }
     if (readable && opened.current !== sessionId) {
       opened.current = sessionId;
       void choose(sessionId);
     }
-  }, [sessionId, readable, choose, excluded, navigate]);
+  }, [
+    sessionId,
+    readable,
+    choose,
+    excluded,
+    indexEnabled,
+    leaveSession,
+    metadataOnly,
+    navigate,
+    selected,
+  ]);
   if (excluded) return null;
   if (!workspaces && indexEnabled)
     return (
       <p role="status" className="p-8 text-sm text-muted-foreground">
         {t.loading}
       </p>
+    );
+  if (indexEnabled && metadataOnly)
+    return (
+      <AntigravityMetadataHistory
+        locale={locale}
+        onNewSession={
+          onContinueInNewSession &&
+          (() => onContinueInNewSession({ text: "", files: [], references: [] }))
+        }
+      />
     );
   if (!indexEnabled || !readable)
     return (

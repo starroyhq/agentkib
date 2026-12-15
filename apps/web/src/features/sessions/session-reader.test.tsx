@@ -43,6 +43,51 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+it("marks a partially cached Antigravity history and keeps the known read-only composer closed", () => {
+  state = {
+    ...state,
+    current: { ...state.current!, agent: "antigravity" },
+    message: "",
+    page: { ...state.page!, warnings: ["history.warning.partial"] },
+    live: {
+      sessionId: state.selected,
+      status: "unsupported",
+      revision: 1,
+      sendEnabled: false,
+      reason: "session-read-only",
+      approvals: [],
+      questions: [],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.getByText("First answer")).toBeVisible();
+  expect(screen.getByText("仅显示本地已缓存记录")).toBeVisible();
+  expect(screen.getByText("仅可查看")).toBeVisible();
+  expect(screen.queryByRole("textbox")).toBeNull();
+});
+
+it("does not turn an empty Antigravity cache projection into an empty new session", () => {
+  state = {
+    ...state,
+    current: { ...state.current!, agent: "antigravity" },
+    message: "",
+    page: { events: [], warnings: ["history.warning.partial"] },
+    live: {
+      sessionId: state.selected,
+      status: "unsupported",
+      revision: 1,
+      sendEnabled: false,
+      reason: "control-outcome-unconfirmed",
+      approvals: [],
+      questions: [],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.getByText("为防唤醒未确认的旧任务，暂未加载此记录")).toBeVisible();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByText(/暂无消息/)).toBeNull();
+});
+
 it("clears a transcript line range when the file panel closes or changes scope", async () => {
   const artifact = {
     id: "report",

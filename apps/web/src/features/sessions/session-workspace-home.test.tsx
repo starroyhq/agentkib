@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { type ContextType, use } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationSessionSummary } from "@agentkib/web-client";
 import {
@@ -13,6 +14,8 @@ import { dictionaries } from "@/features/conversation/i18n";
 import { sessionCopyForSurface } from "@/features/conversation/session-copy";
 import { SessionWorkspace } from "./session-workspace";
 import { webSessionPlatform } from "@/features/conversation/session-platform";
+import { NewSessionEntryContext } from "./new-session/new-session-pane";
+import { Route as SessionDetailRoute } from "@/routes/_session.sessions.$sessionId";
 
 const fixture = vi.hoisted(() => ({
   navigate: vi.fn(),
@@ -20,13 +23,24 @@ const fixture = vi.hoisted(() => ({
   pathname: "/sessions",
   wide: false,
   catalog: undefined as { reviewLane?: boolean } | undefined,
+  entry: undefined as ContextType<typeof NewSessionEntryContext> | undefined,
+  renderDetail: false,
 }));
 vi.mock("@tanstack/react-router", () => ({
+  createFileRoute: () => (options: unknown) => ({
+    options,
+    useParams: () => ({ sessionId: fixture.pathname.split("/").at(-1) }),
+  }),
   useLocation: ({ select }: { select: (value: { pathname: string }) => unknown }) =>
     select({ pathname: fixture.pathname }),
   useRouter: () => ({ state: { location: { pathname: fixture.pathname } } }),
   useNavigate: () => fixture.navigate,
-  Outlet: () => <div data-testid="outlet" />,
+  Outlet: () => {
+    fixture.entry = use(NewSessionEntryContext);
+    const Detail = SessionDetailRoute.options.component;
+    if (fixture.renderDetail && Detail) return <Detail />;
+    return <div data-testid="outlet" />;
+  },
 }));
 vi.mock("@/features/conversation/web-session-context", () => ({
   useSession: () => fixture.session,
@@ -65,6 +79,7 @@ function setup(
     sessions?: ConversationSessionSummary[];
     pendingSessions?: Record<string, boolean>;
     indexEnabled?: boolean;
+    selected?: ConversationSessionSummary;
   },
 ) {
   const leaveSession = vi.fn();
@@ -73,7 +88,8 @@ function setup(
     locale: "en-US",
     origin: "http://127.0.0.1:1423",
     client: {},
-    selected: "",
+    selected: overrides?.selected?.id ?? "",
+    current: overrides?.selected,
     modal: undefined,
     live: undefined,
     access: {
@@ -98,12 +114,13 @@ function setup(
     choose: vi.fn(),
     leaveSession,
   };
-  render(
+  const ui = (
     <SessionPlatformProvider platform={webSessionPlatform}>
       <SessionWorkspace />
-    </SessionPlatformProvider>,
+    </SessionPlatformProvider>
   );
-  return { leaveSession };
+  const view = render(ui);
+  return { leaveSession, refreshRoute: () => view.rerender(ui) };
 }
 
 describe("Web home in the workspace", () => {
@@ -112,8 +129,62 @@ describe("Web home in the workspace", () => {
     fixture.navigate.mockReset();
     fixture.pathname = "/sessions";
     fixture.wide = false;
+    fixture.entry = undefined;
+    fixture.renderDetail = false;
   });
   afterEach(cleanup);
+
+  it("keeps the staged continuation through the route change and picks the source workspace", () => {
+    const source = { ...session("legacy"), agent: "antigravity" } as const;
+    fixture.pathname = "/sessions/legacy";
+    const { leaveSession, refreshRoute } = setup(undefined, { selected: source });
+    const file = new File(["bytes"], "original.png", { type: "image/png" });
+    const continueDraft = fixture.entry?.onContinueInNewSession;
+    expect(continueDraft).toBeTypeOf("function");
+    act(() => continueDraft?.({ text: "Draft text", files: [file], references: [] }));
+    expect(leaveSession).toHaveBeenCalledOnce();
+    expect(fixture.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/sessions/new" });
+    fixture.pathname = "/sessions/new";
+    refreshRoute();
+    expect(fixture.entry?.continuedDraft?.read().draft).toMatchObject({
+      text: "Draft text",
+      target: { agent: "antigravity", workspaceId: "north" },
+    });
+    expect(fixture.entry?.continuedDraft?.read().draft.files[0]).toBe(file);
+  });
+
+  it("withholds continuation from a browser that cannot create sessions", () => {
+    fixture.pathname = "/sessions/legacy";
+    setup(
+      { send: true, manage: false },
+      { selected: { ...session("legacy"), agent: "antigravity" } },
+    );
+    expect(fixture.entry?.onContinueInNewSession).toBeUndefined();
+    expect(fixture.navigate).not.toHaveBeenCalled();
+  });
+
+  it("offers creation on a metadata-only Antigravity route without choosing the old session", () => {
+    fixture.pathname = "/sessions/legacy";
+    fixture.renderDetail = true;
+    const coldRecord: ConversationSessionSummary = {
+      ...session("legacy"),
+      title: "CLI session without cached history",
+      agent: "antigravity",
+      availability: "metadata-only",
+    };
+    const { leaveSession } = setup(undefined, { sessions: [coldRecord] });
+    expect(
+      screen.getByRole("heading", { name: "CLI session without cached history" }),
+    ).toBeVisible();
+    expect(
+      screen.getByText("History not loaded to avoid waking unconfirmed prior work"),
+    ).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    expect(fixture.session.choose).not.toHaveBeenCalled();
+    expect(leaveSession).toHaveBeenCalledOnce();
+    expect(fixture.navigate).toHaveBeenCalledExactlyOnceWith({ to: "/sessions/new" });
+  });
 
   it("counts what needs the person beside Home and on the bell", async () => {
     setup();

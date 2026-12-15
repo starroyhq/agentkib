@@ -43,6 +43,10 @@ import {
 } from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
 import {
+  AntigravityDegradationSlot,
+  type AntigravityComposerDegradation,
+} from "../../agents/antigravity/session-degradation-slot";
+import {
   isWorkspaceResumeSend,
   type WorkspaceResumeIntent,
 } from "../../agents/codex/workspace-resume";
@@ -171,6 +175,7 @@ export type SessionComposerProps = {
     fork?: () => Promise<string | undefined>,
   ) => ReactNode;
   retryRef?: { current: (() => Promise<unknown> | void) | null };
+  degradation?: AntigravityComposerDegradation;
   Controls: ComponentType<SessionComposerControlsProps>;
   TurnNotice: ComponentType<{
     live?: Live;
@@ -193,6 +198,7 @@ export function SessionComposer({
   writeLockLabel,
   renderWriteLock,
   retryRef,
+  degradation,
   Controls,
   TurnNotice,
   ContextUsage = SessionContextUsageGauge,
@@ -255,8 +261,10 @@ export function SessionComposer({
       canWriteSend: !settingsOnlyBlocked && !session.blocksOutcome?.("send"),
       canWriteStop: false,
     }).canSend;
-  const canSend = (sessionCanSend || workspaceResume) && !providerDisabled;
-  const canStop = sessionCanStop && !providerDisabled;
+  const degradedReadOnly = degradation?.state.kind === "replacement";
+  const degradedWriteBlocked = degradedReadOnly || degradation?.state.kind === "refused";
+  const canSend = (sessionCanSend || workspaceResume) && !providerDisabled && !degradedWriteBlocked;
+  const canStop = sessionCanStop && !providerDisabled && !degradedWriteBlocked;
   const directSendReady = controlReady || hostAdmitsManagedSend(access, live);
   // U118: Unknown outcomes never lock the composer input, send button, or attachments.
   const sendOutcomePending = false;
@@ -431,6 +439,7 @@ export function SessionComposer({
     online &&
     !busy &&
     !submitted &&
+    !degradedWriteBlocked &&
     !draftUnknown &&
     current?.id === selected &&
     capabilities?.sessionId === selected;
@@ -760,6 +769,7 @@ export function SessionComposer({
               (composerCapabilities.goalDraftOffered &&
                 composerCapabilities.feature("goal-set")?.available !== true))))));
   async function send(action: "send" | "steer" | "queue-add") {
+    if (degradedWriteBlocked) return;
     if (
       providerDisabled ||
       !valid ||
@@ -972,6 +982,7 @@ export function SessionComposer({
     online && directSendReady && canSend && !settingsOnlyBlocked && !readOnlyTerminalWait;
   const canAdvanced = !!(
     !providerDisabled &&
+    !degradedWriteBlocked &&
     access?.device?.advancedControl &&
     controlReady &&
     online &&
@@ -1093,6 +1104,7 @@ export function SessionComposer({
   );
   if (
     !renderWriteLock &&
+    !degradation &&
     loadResumeCommand &&
     display.continuation === "view-only" &&
     !workspaceResume &&
@@ -1248,7 +1260,7 @@ export function SessionComposer({
                 resources={resources}
                 setResources={setResources}
                 openPhoneFiles={() => fileInput.current?.click()}
-                disabled={providerDisabled || busy || submitted || !online}
+                disabled={providerDisabled || degradedWriteBlocked || busy || submitted || !online}
                 action={primaryAction}
                 startupGoal={startupGoal}
                 onStageGoal={stageGoal}
@@ -1355,7 +1367,7 @@ export function SessionComposer({
       {!renderWriteLock && provider && !("controls" in provider) && (
         <TurnNotice live={live} locale={locale} surface={surface} />
       )}
-      {!renderWriteLock && turnNotice && RegisteredTurnNotice && (
+      {!renderWriteLock && !degradation && turnNotice && RegisteredTurnNotice && (
         <RegisteredTurnNotice
           key={selected}
           reason={turnNotice.reason}
@@ -1366,12 +1378,14 @@ export function SessionComposer({
           sessionId={surface === "desktop" ? selected : undefined}
         />
       )}
-      {queuePanel?.surface === "managed" && (
+      {!degradedReadOnly && queuePanel?.surface === "managed" && (
         <SessionSendQueue
           session={session}
           key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
           agent={queuePanel.agent}
-          composerLocked={!!renderWriteLock}
+          composerLocked={
+            !!renderWriteLock || degradedWriteBlocked || degradation?.state.kind === "outcome"
+          }
           onQueueHeld={setHeldQueueSession}
         />
       )}
@@ -1390,7 +1404,24 @@ export function SessionComposer({
               moveToFork(draftKey(id, workspace)),
             )),
       )}
-      {composer}
+      {degradation && degradation.state.kind !== "outcome" && (
+        <div className={degradedReadOnly ? undefined : "absolute inset-x-0 bottom-full z-10 mb-2"}>
+          <AntigravityDegradationSlot
+            locale={locale}
+            degradation={
+              uploads.some(({ file }) => !file)
+                ? { ...degradation, openNewSession: undefined }
+                : degradation
+            }
+            draft={{
+              text: composerValue,
+              files: uploads.flatMap(({ file }) => (file ? [file] : [])),
+              references: historyReferences,
+            }}
+          />
+        </div>
+      )}
+      {!degradedReadOnly && composer}
     </div>
   );
 }

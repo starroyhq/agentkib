@@ -1,4 +1,8 @@
-import { EmbeddedSessionLoading, isBusyRead } from "@agentkib/session-ui";
+import {
+  EmbeddedSessionLoading,
+  isBusyRead,
+  type AntigravityDegradationDraft,
+} from "@agentkib/session-ui";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { EmbeddedConversationHandle } from "./conversation/desktop-embedded-conversation";
 import { createDesktopConversationClient } from "@/core/conversation-bridge";
@@ -21,7 +25,13 @@ const EmbeddedConversation = lazy(() =>
   })),
 );
 
-export function DesktopConversationPane({ sessionId }: { sessionId?: string }) {
+export function DesktopConversationPane({
+  sessionId,
+  onContinueInNewSession,
+}: {
+  sessionId?: string;
+  onContinueInNewSession?: (draft: AntigravityDegradationDraft) => void;
+}) {
   const { locale, tr, localizeMessage } = useI18n();
   const { select, selected, sessions, selectionVersion, conversationRefreshRevision } =
     useSessionHub();
@@ -151,6 +161,7 @@ export function DesktopConversationPane({ sessionId }: { sessionId?: string }) {
           showExecution={showExecution}
           onSessionChange={onSessionChange}
           onCatalogChange={onCatalogChange}
+          onContinueInNewSession={onContinueInNewSession}
         />
       </Suspense>
     </div>

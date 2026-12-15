@@ -56,7 +56,6 @@
   border: 1px solid var(--border);
   background-color: var(--card);
   padding: 10px 12px;
-  transition: border-color 140ms ease-out;
 }
 
 .team-preview-seat-card[data-seat-change="added"] {
@@ -95,7 +94,8 @@
   color: #92400e;
 }
 
-.dark .team-preview-closing-callout {
+.dark .team-preview-closing-callout,
+[data-theme="dark"] .team-preview-closing-callout {
   border-color: #f59e0b;
   background-color: #271b08;
   color: #fde68a;
@@ -105,12 +105,6 @@
   border-color: var(--border);
   background-color: var(--card);
   color: var(--muted-foreground);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .team-preview-seat-card {
-    transition: none;
-  }
 }
 
 @media (prefers-contrast: more) {

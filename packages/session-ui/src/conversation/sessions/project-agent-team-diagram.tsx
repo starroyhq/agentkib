@@ -103,7 +103,7 @@ function TeamSeatCard({
 
   return (
     <div
-      className="team-preview-seat-card"
+      className="team-preview-seat-card transition-colors duration-150 motion-reduce:transition-none"
       data-position-id={node.positionId}
       data-seat-change={node.change}
       data-seat-status={occupied ? occupied.status : "vacant"}

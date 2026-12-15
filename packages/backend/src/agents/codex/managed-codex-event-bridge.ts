@@ -27,17 +27,24 @@ type TurnSource = {
   clock?: TerminalClock;
   conflict?: boolean;
 };
-type StartReply = {
-  threadId: string | null;
-  owner: Owner;
-  priorTurnId: string | undefined;
+type StartWrite = { threadId: string | null; owner: Owner; priorTurnId: string | undefined };
+type StartConfirmation = { turn: unknown; evidence: "start" | "history" };
+type StartReply = StartWrite & {
   received: Promise<void>;
   pending: boolean;
-  turn?: { id: string; startedAt: unknown };
+  turn?: JsonObject;
+  recovered?: boolean;
+  ownerConflict?: boolean;
 };
 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nativeClocksConflict(prior: TerminalClock | undefined, next: TerminalClock) {
+  if (prior?.source !== "native" || next.source !== "native") return false;
+  const precision = Math.max(prior.precisionMs, next.precisionMs);
+  return Math.floor(prior.atMs / precision) !== Math.floor(next.atMs / precision);
 }
 
 export class ManagedCodexEventBridge {
@@ -50,6 +57,7 @@ export class ManagedCodexEventBridge {
   // Intake can reach the next turn before persistence has published this one.
   #terminalIntake = new Map<string, TurnSource>();
   #startReply?: StartReply;
+  #queueAdd?: StartWrite;
 
   constructor(
     readonly session: CodexAppServerSession,
@@ -155,38 +163,61 @@ export class ManagedCodexEventBridge {
           },
           timeoutMs,
         ),
-      (result) => (isObject(result) ? result.turn : undefined),
+      (result) => (isObject(result) ? { turn: result.turn, evidence: "start" } : undefined),
     );
   }
 
-  /** Keep the actual start write's assignment through RPC errors and same-request recovery. */
+  /** Track explicit start and possible automatic start at their respective writes. */
   async withTurnStartEvidence<Result>(
-    dispatch: (recordWrite: () => void) => Promise<Result>,
-    confirmedTurn: (result: Result) => unknown,
+    dispatch: (recordWrite: () => void, recordAdd: () => void) => Promise<Result>,
+    confirmedTurn: (result: Result) => StartConfirmation | undefined,
   ) {
     let finishReply!: () => void;
     const received = new Promise<void>((resolve) => {
       finishReply = resolve;
     });
+    let add: StartWrite | undefined;
     let reply: StartReply | undefined;
     try {
-      const result = await dispatch(() => {
-        reply = this.#startReply = {
-          threadId: this.state.nativeId,
-          owner: this.terminalOwner(),
-          priorTurnId: this.#source?.id ?? this.state.lastTurnId ?? undefined,
-          received,
-          pending: true,
-        };
-      });
-      const turn = confirmedTurn(result);
-      if (reply && isObject(turn) && turn.status === "inProgress" && typeof turn.id === "string")
-        reply.turn = { id: turn.id, startedAt: turn.startedAt };
+      const result = await dispatch(
+        () => {
+          reply = this.#startReply = { ...this.#startWrite(), received, pending: true };
+        },
+        () => {
+          add = this.#queueAdd = this.#startWrite();
+        },
+      );
+      const confirmed = confirmedTurn(result);
+      const turn = confirmed?.turn;
+      if (isObject(turn) && typeof turn.id === "string") {
+        if (!reply && add && confirmed?.evidence === "history")
+          reply = this.#startReply = { ...add, received, pending: false };
+        if (reply) {
+          reply.turn = turn;
+          reply.recovered = confirmed?.evidence === "history";
+          // A matching request proves execution, but cannot identify which
+          // write caused the turn if the assignment changed between writes.
+          reply.ownerConflict =
+            reply.recovered &&
+            (!add || add.threadId !== reply.threadId || add.owner !== reply.owner);
+          const source = this.#terminalIntake.get(turn.id) ?? this.#source;
+          if (source?.id === turn.id && source.threadId === reply.threadId) source.reply ??= reply;
+        }
+      }
       return result;
     } finally {
       if (reply) reply.pending = false;
+      if (add && this.#queueAdd === add) this.#queueAdd = undefined;
       finishReply();
     }
+  }
+
+  #startWrite(): StartWrite {
+    return {
+      threadId: this.state.nativeId,
+      owner: this.terminalOwner(),
+      priorTurnId: this.#source?.id ?? this.state.turnId ?? this.state.lastTurnId ?? undefined,
+    };
   }
 
   observeStartedTurn(
@@ -234,6 +265,16 @@ export class ManagedCodexEventBridge {
     // A command can be in flight while the Worker is reassigned. Keep the
     // request associated and compare its original owner after its turn is known.
     next.reply = this.#matchingStartReply(next);
+    const add = this.#queueAdd;
+    // Automatic start may arrive before add returns. Do not wait on the add
+    // here: the subsequent start preflight needs the event queue to drain.
+    if (
+      !next.reply &&
+      add?.threadId === threadId &&
+      add.priorTurnId !== id &&
+      add.owner !== next.owner
+    )
+      next.conflict = true;
     this.#source = next;
   }
 
@@ -270,7 +311,6 @@ export class ManagedCodexEventBridge {
     this.#recordStart(source, turn.startedAt);
     this.#recordEnd(source, turn, outcome, verified);
     return {
-      reply: source.reply,
       source,
       ownsIntake,
       read: (activeTurn: string | null) =>
@@ -324,20 +364,37 @@ export class ManagedCodexEventBridge {
       source.conflict = true;
       return;
     }
-    if (source.clock?.source === "native" && clock.source === "native") {
-      const precision = Math.max(source.clock.precisionMs, clock.precisionMs);
-      if (Math.floor(source.clock.atMs / precision) !== Math.floor(clock.atMs / precision))
-        source.conflict = true;
-    }
+    if (nativeClocksConflict(source.clock, clock)) source.conflict = true;
     if (!source.clock || clock.source === "native") source.clock = clock;
+  }
+
+  #applyStartConfirmation(source: TurnSource, reply: StartReply) {
+    const turn = reply.turn;
+    if (turn?.id !== source.id || reply.owner !== source.owner || reply.ownerConflict) {
+      source.conflict = true;
+      return;
+    }
+    this.#recordStart(source, turn.startedAt);
+    if (!reply.recovered || turn.status === "inProgress") return;
+    const status = codexTurnMeta(turn)?.outcome;
+    const outcome = status === "aborted" ? "cancelled" : status;
+    if (outcome !== source.outcome) source.conflict = true;
+    if (turn.completedAt == null) return;
+    const clock = nativeEndClock(
+      source.id,
+      outcome ?? "",
+      turn.completedAt,
+      turn.startedAt,
+      "seconds",
+    );
+    if (!clock || nativeClocksConflict(source.clock, clock)) source.conflict = true;
   }
 
   #matchingStartReply(source: TurnSource) {
     const reply = this.#startReply;
     if (
       reply?.threadId === source.threadId &&
-      reply.priorTurnId !== source.id &&
-      (reply.pending || reply.turn?.id === source.id)
+      (reply.turn?.id === source.id || (reply.pending && reply.priorTurnId !== source.id))
     )
       return reply;
   }
@@ -372,7 +429,7 @@ export class ManagedCodexEventBridge {
           : result;
         // The reply and terminal can reach the same stdout read. Settle the
         // clock against the originating request before delivering the terminal.
-        const reply = terminal?.reply;
+        const reply = terminal?.source.reply;
         if (terminal && reply) {
           // Quota and other non-success terminals must reach the control plane
           // even while the RPC is pending. Only a usable success clock can wait.
@@ -383,9 +440,7 @@ export class ManagedCodexEventBridge {
             !terminal.source.conflict
           )
             await reply.received;
-          if (reply.turn?.id === terminal.source.id && reply.owner === terminal.source.owner)
-            this.#recordStart(terminal.source, reply.turn.startedAt);
-          else terminal.source.conflict = true;
+          this.#applyStartConfirmation(terminal.source, reply);
         }
         this.onApplied?.(
           value,

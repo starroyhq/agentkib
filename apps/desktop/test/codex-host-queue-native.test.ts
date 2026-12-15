@@ -77,7 +77,12 @@ describe("managed Codex host queue native handoff", () => {
       ["thread/queue/add", { queuedSubmission: ownRow }],
       ["thread/queue/start", { turn }],
     ]);
-    await expect(f.dispatch()).resolves.toEqual({ outcome: "accepted", turnId: turn.id, turn });
+    await expect(f.dispatch()).resolves.toEqual({
+      outcome: "accepted",
+      turnId: turn.id,
+      turn,
+      evidence: "start",
+    });
     expect(f.frames).toEqual([
       ["thread/queue/add", { threadId, input, clientUserMessageId: requestId }],
       ["thread/queue/start", args],
@@ -149,6 +154,7 @@ describe("managed Codex host queue native handoff", () => {
       ]);
       await expect(f.dispatch()).resolves.toEqual({
         outcome: "accepted",
+        evidence: "history",
         turnId: "host-turn",
         turn: result.thread.turns[1],
       });

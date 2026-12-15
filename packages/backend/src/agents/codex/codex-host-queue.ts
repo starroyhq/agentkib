@@ -371,11 +371,12 @@ export class CodexHostQueue {
       },
     };
     const result = await bridge.withTurnStartEvidence(
-      (recordWrite) =>
+      (recordWrite, recordAdd) =>
         dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {
           beforeAdd: () => {
             checkSettings();
             attempt.beforeWrite();
+            recordAdd();
             this.#nativeAddAttempts.set(session, requestId);
           },
           beforeStart: () => {
@@ -383,7 +384,10 @@ export class CodexHostQueue {
             recordWrite();
           },
         }),
-      (outcome) => (outcome.outcome === "accepted" ? outcome.turn : undefined),
+      (outcome) =>
+        outcome.outcome === "accepted"
+          ? { turn: outcome.turn, evidence: outcome.evidence }
+          : undefined,
     );
     if (result.outcome === "accepted") {
       attempt.started(result.turnId);

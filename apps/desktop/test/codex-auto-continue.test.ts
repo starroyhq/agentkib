@@ -953,168 +953,223 @@ describe("Codex Worker terminal evidence", () => {
     );
   });
 
-  it.each(
-    (["internal error", "missing row"] as const).flatMap((error) =>
-      (["reassigned", "reassigned with late notice", "same owner with early notice"] as const).map(
-        (assignment) => ({ error, assignment }),
-      ),
+  it.each([
+    ...(["internal error", "missing row"] as const).flatMap((error) =>
+      (
+        [
+          { assignment: "after start", notice: "none", history: "active", clock: false },
+          { assignment: "after start", notice: "late", history: "active", clock: false },
+          { assignment: "same", notice: "early", history: "active", clock: true },
+          { assignment: "before start", notice: "none", history: "active", clock: false },
+          { assignment: "before start", notice: "early", history: "active", clock: false },
+          { assignment: "before start", notice: "late", history: "completed", clock: false },
+          { assignment: "after start", notice: "late", history: "completed", clock: false },
+          { assignment: "same", notice: "early", history: "completed", clock: true },
+          { assignment: "same", notice: "during add", history: "completed", clock: true },
+          { assignment: "before start", notice: "during add", history: "completed", clock: false },
+          { assignment: "same", notice: "late", history: "conflicting start", clock: false },
+          { assignment: "same", notice: "late", history: "conflicting end", clock: false },
+          { assignment: "same", notice: "late", history: "failed", clock: false },
+        ] as const
+      ).map((entry) => ({ error, ...entry })),
     ),
-  )("keeps the start owner after a queue $error ($assignment)", async ({ error, assignment }) => {
-    const f = fixture();
-    f.setServerUserAgent("agentkib/0.167.0");
-    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
-    const workerId = f.summary.id;
-    const leadId = "project-agent";
-    const lead = new OrchestrationService(
-      f.root,
-      "fixture-boot",
-      {
-        control: (request) => provider.workerTurnSend(request),
-        live: f.live,
-        events: async () => [],
-        session: (id) =>
-          id === workerId ? { agent: "codex", workspaceId: "workspace", title: null } : null,
-        managed: async () => true,
-        workspaces: () => [{ id: "workspace", name: "Fixture" }],
-      },
-      (id) => id === leadId,
-    );
-    cleanups.push(() => lead.close());
-    const assign = () =>
-      lead.assignWorkers({
-        sessionId: leadId,
-        deviceId: "fixture",
-        workspaceId: "workspace",
-        workers: [workerId],
+    { error: null, assignment: "before start", notice: "late", history: "active", clock: true },
+  ] as const)(
+    "binds hosted Codex ordering to its own start evidence ($error, $assignment, $notice, $history)",
+    async ({ error, assignment, notice, history, clock }) => {
+      const f = fixture();
+      f.setServerUserAgent("agentkib/0.167.0");
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const workerId = f.summary.id;
+      const leadId = "project-agent";
+      const lead = new OrchestrationService(
+        f.root,
+        "fixture-boot",
+        {
+          control: (request) => provider.workerTurnSend(request),
+          live: f.live,
+          events: async () => [],
+          session: (id) =>
+            id === workerId ? { agent: "codex", workspaceId: "workspace", title: null } : null,
+          managed: async () => true,
+          workspaces: () => [{ id: "workspace", name: "Fixture" }],
+        },
+        (id) => id === leadId,
+      );
+      cleanups.push(() => lead.close());
+      const assign = () =>
+        lead.assignWorkers({
+          sessionId: leadId,
+          deviceId: "fixture",
+          workspaceId: "workspace",
+          workers: [workerId],
+        });
+      await assign();
+      expect(await f.send()).toMatchObject({ accepted: true });
+      expect(await f.send({ operation: "queue-add", text: "Next" })).toMatchObject({
+        accepted: true,
       });
-    await assign();
-    expect(await f.send()).toMatchObject({ accepted: true });
-    expect(await f.send({ operation: "queue-add", text: "Next" })).toMatchObject({
-      accepted: true,
-    });
-    const writer = f.servers.at(-1)!;
-    writer.complete();
-    expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+      const writer = f.servers.at(-1)!;
+      writer.complete();
+      expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
 
-    const [row] = await provider.ownerWaitScheduleList();
-    expect(row).toMatchObject({ hostQueue: true, next: { kind: "queue" } });
-    const { itemId, requestId, deviceId } = row!.next!;
-    const request = {
-      agent: "codex",
-      hostQueue: true,
-      sessionId: row!.sessionId,
-      runtimeBootId: row!.runtimeBootId,
-      expectedRevision: row!.revision,
-      itemId,
-      requestId,
-      deviceId,
-    };
-    const permit = await provider.ownerWaitSchedule({ ...request, operation: "schedule-prepare" });
-    expect(permit).toMatchObject({ accepted: true });
+      const [row] = await provider.ownerWaitScheduleList();
+      expect(row).toMatchObject({ hostQueue: true, next: { kind: "queue" } });
+      const { itemId, requestId, deviceId } = row!.next!;
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId,
+        requestId,
+        deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
 
-    const id = "recovered-turn";
-    const startedAt = Math.floor(Date.now() / 1000) - 2;
-    const completedAt = startedAt + 1;
-    const turn = { id, status: "inProgress", startedAt };
-    const observed = workerObserver(() => lead);
-    const owner = observed.terminalOwner!(workerId);
-    expect(owner).toEqual(expect.any(String));
-    type End = Parameters<typeof observed.turnEnded>;
-    const terminal = Promise.withResolvers<End>();
-    const turnEnded = vi.fn((...args: End) => terminal.resolve(args));
-    f.web.observeLanes({ ...observed, turnEnded });
-    const notifyStarted = () =>
-      writer.emit("notification", { method: "turn/started", params: { threadId: nativeId, turn } });
+      const id = "recovered-turn";
+      const startedAt = Math.floor(Date.now() / 1000) - 2;
+      const completedAt = startedAt + 1;
+      const turn = { id, status: "inProgress", startedAt };
+      const observed = workerObserver(() => lead);
+      const owner = observed.terminalOwner!(workerId);
+      expect(owner).toEqual(expect.any(String));
+      type End = Parameters<typeof observed.turnEnded>;
+      const terminal = Promise.withResolvers<End>();
+      const turnEnded = vi.fn((...args: End) => terminal.resolve(args));
+      f.web.observeLanes({ ...observed, turnEnded });
+      const notifyStarted = () =>
+        writer.emit("notification", {
+          method: "turn/started",
+          params: { threadId: nativeId, turn },
+        });
 
-    const written = Promise.withResolvers<void>();
-    const response = Promise.withResolvers<never>();
-    const recovery: string[] = [];
-    f.intercept((method, params) => {
-      if (method === "thread/queue/start") {
-        recovery.push(method);
-        written.resolve();
-        return response.promise;
-      }
-      if (method === "thread/queue/delete") {
-        recovery.push(method);
-        return { deleted: false };
-      }
-      if (method === "thread/read" && recovery.length > 0 && params.includeTurns === true) {
-        recovery.push(method);
-        return {
-          thread: {
-            id: nativeId,
-            turns: [
-              {
-                ...turn,
-                itemsView: "full",
-                items: [{ id: "native-input", type: "userMessage", clientId: requestId }],
-              },
-            ],
-          },
-        };
-      }
-    });
-    const dispatch = provider.ownerWaitSchedule({
-      ...request,
-      operation: "schedule-dispatch",
-      permitId: permit.permitId,
-    });
-    await Promise.race([
-      written.promise,
-      dispatch.then(() => {
-        throw new Error("Host queue settled before writing start");
-      }),
-    ]);
-    const sameOwner = assignment === "same owner with early notice";
-    try {
-      if (sameOwner) {
-        notifyStarted();
-        expect(await f.live()).toMatchObject({ status: "running", turnId: id });
-      } else {
+      const written = Promise.withResolvers<void>();
+      const added = Promise.withResolvers<void>();
+      const addition = Promise.withResolvers<unknown>();
+      const response = Promise.withResolvers<unknown>();
+      const recovery: string[] = [];
+      f.intercept((method, params) => {
+        if (
+          method === "thread/queue/add" &&
+          (assignment === "before start" || notice === "during add")
+        ) {
+          added.resolve();
+          return addition.promise;
+        }
+        if (method === "thread/queue/start") {
+          recovery.push(method);
+          written.resolve();
+          return response.promise;
+        }
+        if (method === "thread/queue/delete") {
+          recovery.push(method);
+          return { deleted: false };
+        }
+        if (method === "thread/read" && recovery.length > 0 && params.includeTurns === true) {
+          recovery.push(method);
+          return {
+            thread: {
+              id: nativeId,
+              turns: [
+                {
+                  ...turn,
+                  ...(history !== "active" && {
+                    status: history === "failed" ? "failed" : "completed",
+                    startedAt: history === "conflicting start" ? startedAt - 2 : startedAt,
+                    completedAt: history === "conflicting end" ? startedAt : completedAt,
+                  }),
+                  itemsView: "full",
+                  items: [{ id: "native-input", type: "userMessage", clientId: requestId }],
+                },
+              ],
+            },
+          };
+        }
+      });
+      const dispatch = provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+      });
+      const beforeSettlement = (signal: Promise<void>) =>
+        Promise.race([
+          signal,
+          dispatch.then(() => {
+            throw new Error("Host queue settled before its expected write");
+          }),
+        ]);
+      const reassign = async () => {
         lead.removeWorker(leadId, workerId);
         await assign();
-        const replaced = observed.terminalOwner!(workerId);
-        expect(replaced).toEqual(expect.any(String));
-        expect(replaced).not.toBe(owner);
-      }
-    } finally {
-      response.reject(
-        new CodexAppServerError(
-          error === "internal error"
-            ? { code: -32603, message: "Internal error" }
-            : { code: -32600, message: "queued submission not found: queued" },
-        ),
-      );
-    }
-    expect(await dispatch).toMatchObject({ accepted: true, controlOutcome: "accepted" });
-    expect(recovery).toEqual([
-      "thread/queue/start",
-      ...(error === "internal error" ? ["thread/queue/delete"] : []),
-      "thread/read",
-    ]);
-    expect(f.requests.filter(({ method }) => method === "thread/queue/add")).toMatchObject([
-      { params: { clientUserMessageId: requestId } },
-    ]);
-    expect(await f.live()).toMatchObject({ status: "running", turnId: id });
-    if (assignment === "reassigned with late notice") notifyStarted();
-    writer.complete({ id, startedAt, completedAt });
-    const args = await terminal.promise;
-    expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
-    expect(turnEnded).toHaveBeenCalledTimes(1);
-    expect(args.slice(0, 3)).toEqual([workerId, id, "completed"]);
-    expect(args[8]).toEqual(
-      sameOwner
-        ? {
-            turnId: id,
-            outcome: "completed",
-            source: "native",
-            precisionMs: 1000,
-            atMs: completedAt * 1000,
+        expect(observed.terminalOwner!(workerId)).not.toBe(owner);
+      };
+      try {
+        if (assignment === "before start" || notice === "during add") {
+          await beforeSettlement(added.promise);
+          if (assignment === "before start") await reassign();
+          if (notice === "during add") {
+            notifyStarted();
+            writer.complete({ id, startedAt, completedAt });
+            expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+            expect(turnEnded).toHaveBeenCalledTimes(1);
           }
-        : undefined,
-    );
-  });
+          addition.resolve({ queuedSubmission: { id: "queued", clientUserMessageId: requestId } });
+        }
+        await beforeSettlement(written.promise);
+        if (notice === "early") {
+          notifyStarted();
+          expect(await f.live()).toMatchObject({ status: "running", turnId: id });
+        }
+        if (assignment === "after start") await reassign();
+      } finally {
+        addition.resolve({ queuedSubmission: { id: "queued", clientUserMessageId: requestId } });
+        if (error)
+          response.reject(
+            new CodexAppServerError(
+              error === "internal error"
+                ? { code: -32603, message: "Internal error" }
+                : { code: -32600, message: "queued submission not found: queued" },
+            ),
+          );
+        else response.resolve({ turn });
+      }
+      expect(await dispatch).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      expect(recovery).toEqual([
+        "thread/queue/start",
+        ...(error === "internal error" ? ["thread/queue/delete"] : []),
+        ...(error ? ["thread/read"] : []),
+      ]);
+      expect(f.requests.filter(({ method }) => method === "thread/queue/add")).toMatchObject([
+        { params: { clientUserMessageId: requestId } },
+      ]);
+      if (notice !== "during add") {
+        if (notice === "late") notifyStarted();
+        expect(await f.live()).toMatchObject({ status: "running", turnId: id });
+        writer.complete({ id, startedAt, completedAt });
+      }
+      const args = await terminal.promise;
+      expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+      expect(turnEnded).toHaveBeenCalledTimes(1);
+      expect(args.slice(0, 3)).toEqual([workerId, id, "completed"]);
+      expect(args[8]).toEqual(
+        clock
+          ? {
+              turnId: id,
+              outcome: "completed",
+              source: "native",
+              precisionMs: 1000,
+              atMs: completedAt * 1000,
+            }
+          : undefined,
+      );
+    },
+  );
 
   it("keeps the native end separate from dispatch time when a verified terminal arrives late", async () => {
     const f = fixture(true);

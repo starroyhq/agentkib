@@ -1523,27 +1523,37 @@ export class DshBridge {
       typeof value.mediaType === "string" ? value.mediaType : undefined,
     );
   }
-  /** Whether the session is in a turn in a running DSH. */
   running(nativeId: string): boolean {
     return this.#state(nativeId).state?.status === "running";
   }
 
-  *runningSessionIds(): Iterable<string> {
+  *runningSessionIds(inspect?: (id: string) => void): Iterable<string> {
+    const eligible = (id: string) => {
+      const row = this.#catalog.get(id);
+      return row && !row.archived && row.origin !== "subagent" ? row : undefined;
+    };
     for (const runtime of this.#online()) {
       const waiting = new Set([...runtime.interactions.values()].map(({ sessionId }) => sessionId));
-      for (const [nativeId, state] of runtime.states) {
-        const row = this.#catalog.get(nativeId);
-        if (
-          state.live &&
-          state.status === "running" &&
-          row &&
-          !row.archived &&
-          row.origin !== "subagent" &&
-          !waiting.has(nativeId)
-        )
-          yield this.options.sessionId(nativeId);
+      const inspectWriter = (id: string) => {
+        if (inspect && this.#state(id).runtime === runtime) inspect(this.options.sessionId(id));
+      };
+      for (const id of waiting) if (eligible(id)) inspectWriter(id);
+      for (const [id, state] of runtime.states) {
+        if (!state.live || waiting.has(id) || !eligible(id)) continue;
+        if (state.status === "running") yield this.options.sessionId(id);
+        else if (state.activity === "compacting") inspectWriter(id);
       }
     }
+    if (inspect)
+      for (const [id, turn] of this.#localTurns) {
+        const row = turn.running && eligible(id);
+        if (row && this.options.workspaceFor(row.cwd) && this.#observedRunning(row))
+          inspect(this.options.sessionId(id));
+      }
+  }
+  #observedRunning(row: CatalogRow, writer = this.#state(row.id).writerStatus) {
+    const turn = this.#localTurns.get(row.id);
+    return !row.archived && writer === "held" && turn?.cwd === row.cwd && turn.running;
   }
   /** Running DSHs that list this session and can read it whole. */
   #readers(nativeId: string): Runtime[] {
@@ -2315,13 +2325,7 @@ export class DshBridge {
     if (unknown) this.#unknownSessions.add(nativeId);
     const controller = runtime?.services.sessionController === true;
     const running = state?.live === true && state.status === "running";
-    const localTurn = this.#localTurns.get(nativeId);
-    const observedRunning =
-      !!workspace &&
-      !row.archived &&
-      writerStatus === "held" &&
-      localTurn?.cwd === row.cwd &&
-      localTurn.running;
+    const observedRunning = !!workspace && this.#observedRunning(row, writerStatus);
     // DSH would take a message during a compaction and hold it until the end; AgentKib waits for
     // the compaction to finish, as it does with the other agents.
     const compacting = state?.live === true && state.activity === "compacting";

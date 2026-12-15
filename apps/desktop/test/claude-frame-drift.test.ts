@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { waitingItems } from "../../../packages/backend/src/worker-report-parts";
+import { nativeClaudeApproval } from "../../../packages/backend/src/agents/claude/claude-managed-interactions";
 import { ClaudeProtocolError } from "../../../packages/backend/src/agents/claude/claude-frame-policy";
 import blockReplay from "../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
 
@@ -79,7 +81,7 @@ const canUse = (id: string, extra: Record<string, unknown> = {}) => ({
   request: {
     subtype: "can_use_tool",
     tool_name: "Write",
-    input: { file_path: "a.txt" },
+    input: { file_path: "a.txt", content: "fixture" },
     tool_use_id: "toolu_1",
     ...extra,
   },
@@ -250,7 +252,7 @@ describe("P3: permission fields this version does not know", () => {
     expect(state.approvals[0]).toMatchObject({
       requestId: "req-1",
       toolName: "Write",
-      input: { file_path: "a.txt" },
+      input: { file_path: "a.txt", content: "fixture" },
       context: {
         title: "Write a file",
         blockedPath: "/tmp/x",
@@ -267,15 +269,89 @@ describe("P3: permission fields this version does not know", () => {
       response: {
         subtype: "success",
         request_id: "req-1",
-        response: { behavior: "allow", updatedInput: { file_path: "a.txt" } },
+        response: { behavior: "allow", updatedInput: { file_path: "a.txt", content: "fixture" } },
       },
     });
     expect(state.diagnostics.snapshot().unknownPermissionFields).toEqual({ mcp_server: 1 });
   });
 
-  it("answers a denial exactly as before", () => {
+  it("keeps denial when an unexplained execution input would be echoed by allow", () => {
+    const state = turn();
+    state.frame(
+      canUse("req-1", { input: { file_path: "a.txt", futureGrant: { scope: "future" } } }),
+    );
+    expect(state.approvals[0]).toMatchObject({ availableDecisions: ["deny"] });
+    expect(nativeClaudeApproval(state.approvals[0]!)).toMatchObject({
+      input: { file_path: "a.txt", futureGrant: { scope: "future" } },
+    });
+    const projected = structuredClone(state.approvals[0]!);
+    expect(nativeClaudeApproval(projected)).toBeUndefined();
+    expect(JSON.stringify(projected)).not.toContain("futureGrant");
+    expect(() => state.approve("req-1", state.turnId, "allow", state.revision)).toThrow(
+      "unsupported Claude approval decision",
+    );
+    expect(state.approve("req-1", state.turnId, "deny", state.revision).response).toMatchObject({
+      response: { behavior: "deny" },
+    });
+  });
+
+  it.each([
+    ["Bash", {}],
+    ["Bash", { command: "pwd", timeout: { seconds: 5 } }],
+    ["Write", { file_path: "a.txt" }],
+    ["Write", { file_path: "a.txt", content: { text: "fixture" } }],
+    ["NotebookEdit", { notebook_path: "a.ipynb", new_source: "fixture", additionalScope: true }],
+    ["Read", { file_path: "a.txt", offset: null }],
+  ])("denies incomplete or conflicting %s input at the response boundary", (tool_name, input) => {
+    const state = turn();
+    state.frame(canUse("req-1", { tool_name, input }));
+    expect(state.approvals[0]!.availableDecisions).toEqual(["deny"]);
+    expect(
+      waitingItems({ approvals: state.approvals }, { approvals: ["command", "file-change"] }),
+    ).toEqual([expect.objectContaining({ youMayDecide: false })]);
+    expect(() => state.approve("req-1", state.turnId, "allow", state.revision)).toThrow(
+      "unsupported Claude approval decision",
+    );
+    const denial = state.approve("req-1", state.turnId, "deny", state.revision);
+    expect(denial.response).toMatchObject({ response: { behavior: "deny" } });
+  });
+
+  it.each(["description", "mcp_server"])(
+    "keeps approval across the raw retention threshold when only %s grows",
+    (field) => {
+      const input = { file_path: "a.txt", offset: 1, limit: 2 };
+      const fixture = (value: string) =>
+        canUse("req-1", { tool_name: "Read", input, [field]: value });
+      const overhead = Buffer.byteLength(JSON.stringify(fixture("").request));
+      for (const bytes of [262_143, 262_144, 262_145]) {
+        const state = turn();
+        state.frame(fixture("x".repeat(bytes - overhead)));
+        expect(state.approvals[0]!.availableDecisions).toEqual(["allow", "deny"]);
+        expect(
+          state.approve("req-1", state.turnId, "allow", state.revision).response,
+        ).toMatchObject({ response: { behavior: "allow", updatedInput: input } });
+      }
+    },
+  );
+
+  it("does not use the display allowance to retain oversized operation input", () => {
+    const state = turn();
+    state.frame(
+      canUse("req-1", {
+        tool_name: "Write",
+        input: { file_path: "a.txt", content: "x".repeat(263_000) },
+      }),
+    );
+    expect(state.approvals[0]!.availableDecisions).toEqual(["deny"]);
+    expect(() => state.approve("req-1", state.turnId, "allow", state.revision)).toThrow(
+      "unsupported Claude approval decision",
+    );
+  });
+
+  it("offers only denial for an unclassified envelope field", () => {
     const state = turn();
     state.frame(canUse("req-1", { future_flag: true }));
+    expect(state.approvals[0]).toMatchObject({ availableDecisions: ["deny"] });
     expect(state.approve("req-1", state.turnId, "deny", state.revision)).toEqual({
       type: "control_response",
       response: {
@@ -320,7 +396,7 @@ describe("P3: permission fields this version does not know", () => {
     expect(state.diagnostics.snapshot()).toEqual({});
   });
 
-  it("keeps 32 unknown fields, drops the rest and illegal names, and leaves the prototype alone", () => {
+  it("keeps unknown envelope fields out of the snapshot and leaves the prototype alone", () => {
     const state = turn();
     const request: Record<string, unknown> = JSON.parse(
       '{"__proto__":{"polluted":true},"constructor":"x","bad-key":1,"blockedPath":"forged"}',
@@ -329,7 +405,8 @@ describe("P3: permission fields this version does not know", () => {
     state.frame(canUse("req-1", request));
     const context = state.approvals[0]!.context as Record<string, unknown>;
     const extras = Object.keys(context).filter((key) => key.startsWith("extra_"));
-    expect(extras).toHaveLength(32);
+    expect(extras).toEqual([]);
+    expect(nativeClaudeApproval(state.approvals[0]!)).toMatchObject({ extra_39: 39 });
     expect(context.blockedPath).toBeNull();
     expect(Object.hasOwn(context, "__proto__")).toBe(false);
     expect(Object.hasOwn(context, "constructor")).toBe(false);
@@ -341,12 +418,11 @@ describe("P3: permission fields this version does not know", () => {
     });
   });
 
-  it("clips a huge value and still honors the pending-interaction budget", () => {
+  it("keeps a large unknown value off the wire and preserves the original input budget", () => {
     const state = turn();
     state.frame(canUse("req-1", { note: "n".repeat(100_000) }));
-    const note = (state.approvals[0]!.context as Record<string, string>).note!;
-    expect(note.endsWith("[truncated]")).toBe(true);
-    expect(Buffer.byteLength(note)).toBeLessThanOrEqual(4096 + 11);
+    expect((state.approvals[0]!.context as Record<string, unknown>).note).toBeUndefined();
+    expect(nativeClaudeApproval(state.approvals[0]!)?.note).toHaveLength(100_000);
     // The input is not clipped, so the shared 1 MiB budget still ends an oversized request.
     const huge = canUse("req-2");
     huge.request.input = { x: "y".repeat(1024 * 1024) };

@@ -26,7 +26,7 @@ const workspaces = [workspaceId];
 describe("user todo choices", () => {
   let root: string;
   let service: UserTodoService;
-  const make = (kind: "action" | "decision" = "decision", createdAt?: string) =>
+  const make = (kind: "action" | "decision" | "authorize" = "decision", createdAt?: string) =>
     service.store.write((writes) =>
       writes.create(
         {
@@ -36,7 +36,7 @@ describe("user todo choices", () => {
           title: "Check",
           body: "Pick a build.",
           urgency: "normal",
-          ...(kind === "decision" && {
+          ...(kind !== "action" && {
             options: [
               { id: "a", label: "Alpha" },
               { id: "b", label: "Beta" },
@@ -117,6 +117,57 @@ describe("user todo choices", () => {
           delivery: { state: "accepted", ...(operation === "queue-add" && { queued: true }) },
         },
       });
+    },
+  );
+
+  it.each([false, true])(
+    "archives an existing choice after reading its accepted send receipt without an outcome (restart: %s)",
+    (restart) => {
+      const todo = make("authorize");
+      const choice = {
+        action: "choose",
+        id: todo.id,
+        revision: todo.revision,
+        requestId: randomUUID(),
+        optionId: "a",
+      };
+      const { requestId } = mutateUserTodo(service, choice, workspaces, device).dispatch!;
+      expect(bindUserTodoReply(service, workspaceId, todo.id, device, requestId, "send")).toBe(
+        true,
+      );
+      expect(settleUserTodoReply(service, service.store.get(todo)!)).toMatchObject({
+        state: "chosen",
+        delivery: { state: "unknown" },
+      });
+
+      const runtimeBootId = "fixture-runtime";
+      claimManagedCommand(root, requestId, leadSessionId, "fixture", device, {
+        operation: "send",
+        runtimeBootId,
+      });
+      finishManagedCommand(root, requestId, {
+        accepted: true,
+        completed: false,
+        requestId,
+        sessionId: leadSessionId,
+        runtimeBootId,
+      });
+
+      const reader = restart ? new UserTodoService(root, service.host) : service;
+      expect(reader.summary(workspaces)).toEqual({ count: 0, entries: [] });
+      expect(reader.history({ workspaceId }, workspaces).entries).toMatchObject([
+        {
+          id: todo.id,
+          kind: "authorize",
+          state: "done",
+          choice: { optionId: "a" },
+          delivery: { state: "accepted" },
+          closedBy: "user",
+        },
+      ]);
+      const repeated = mutateUserTodo(reader, choice, workspaces, device);
+      expect(repeated).toMatchObject({ accepted: true, todo: { state: "done" } });
+      expect(repeated.dispatch).toBeUndefined();
     },
   );
 

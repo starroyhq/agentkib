@@ -1,6 +1,6 @@
 import { useLayoutEffect, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
-import { managedAgentOf, sessionProviderDeclaration } from "@agentkib/web-client";
+import { managedAgentOf } from "@agentkib/web-client";
 import { createPortal } from "react-dom";
 import { PanelRight } from "lucide-react";
 import {
@@ -39,7 +39,7 @@ export function ConversationWindowTools({
   onStatusInToolbarChange: (shown: boolean) => void;
 }) {
   const session = useSession();
-  const { selected, current, access, locale } = session;
+  const { selected, current, access, capabilities, live, locale } = session;
   const setTerminalOpen = useSessionPanels()?.setTerminalOpen;
   const [slots, setSlots] = useState<ToolbarSlots>({ files: null, status: null, activity: null });
   const [openStatusFor, setOpenStatusFor] = useState<string>();
@@ -137,12 +137,8 @@ export function ConversationWindowTools({
         createPortal(
           <SessionHeaderSchedulingStatus
             locale={locale}
-            live={connected && session.live?.sessionId === selected ? session.live : undefined}
-            schedule={
-              connected
-                ? latestSessionSchedule(selected, session.live, session.capabilities)
-                : undefined
-            }
+            live={connected && live?.sessionId === selected ? live : undefined}
+            schedule={connected ? latestSessionSchedule(selected, live, capabilities) : undefined}
             orchestration={current.orchestration}
             recheckQuota={() => void session.refresh(false, true)}
           />,
@@ -217,13 +213,7 @@ export function ConversationWindowTools({
         : null}
       {slots.activity &&
         createPortal(
-          <SessionActivityButton
-            sessionId={selected}
-            locale={locale}
-            capabilities={sessionProviderDeclaration(current.agent)?.activities}
-            live={session.live}
-            Button={Button}
-          />,
+          <SessionActivityButton sessionId={selected} locale={locale} Button={Button} />,
           slots.activity,
         )}
     </>

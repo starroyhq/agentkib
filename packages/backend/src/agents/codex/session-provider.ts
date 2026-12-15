@@ -57,6 +57,7 @@ import {
 } from "./managed-receipt-recovery";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
 import { codexExecutable } from "./codex-executable";
+import { runningCodexSessions } from "./codex-account-activity";
 import { CODEX_PINNED_SECTION, CodexSessions } from "./codex-sessions";
 import {
   CodexAppServerError,
@@ -764,6 +765,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     guard();
     return this.#hostQueue.dispatch({
       session,
+      state: runner.state,
       nativeId,
       id,
       record: selected,
@@ -1015,10 +1017,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     return this.#managedRunners.get(sessionId);
   }
 
-  *runningSessionIds(): Iterable<string> {
-    for (const [id, runner] of new Map([...this.#startingRunners, ...this.#managedRunners]))
-      if (runner.session.connected && !runner.retiring && runner.state.status === "running")
-        yield id;
+  runningSessionIds(inspect?: (id: string) => void) {
+    return runningCodexSessions(this.#startingRunners, this.#managedRunners, inspect);
   }
 
   /** Resident native overlays also seed subscriptions that have not received any events yet. */
@@ -4510,22 +4510,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       let params: unknown;
       let responseId: unknown;
       let restartQueue: string[] | undefined;
-      let localMutation:
-        | Partial<
-            Pick<
-              ManagedRecord,
-              | "model"
-              | "effort"
-              | "service_tier"
-              | "policy_id"
-              | "policy_override"
-              | "mode"
-              | "title"
-              | "goal"
-              | "archived"
-            >
-          >
-        | undefined;
+      let localMutation: Partial<ReturnType<typeof codexSettingsMutation>> | undefined;
       if (request.operation === "send") {
         if (snapshot.status !== "idle" || snapshot.sendEnabled !== true)
           throw new Error("session-busy");
@@ -4859,6 +4844,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         ownerWaitDispatch?.();
         if (report) this.#hostQueue.beforeReportDispatch(request, report);
         dispatchManagedCommand(this.host.dataDir, request.requestId);
+        if (method === "turn/start" || method === "thread/compact/start")
+          dispatchRunner.state.noteTurnDispatch(request.requestId);
       };
       let response: unknown;
       const turnsBefore = runner.state.turnsStarted;
@@ -4926,6 +4913,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   workerRestart ? 4_000 : undefined,
                 );
         } catch (error) {
+          if (
+            error instanceof CodexQuitQueueManual ||
+            (error instanceof CodexAppServerError &&
+              (error.code === -32600 || error.code === -32601 || error.code === -32602))
+          )
+            runner.state.settleTurnDispatch(request.requestId);
           // An invalid request or parameters is an explicit refusal, unlike a lost
           // response or an internal error after execution may already have begun.
           if (
@@ -7504,6 +7497,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
       const unknown = managedSessionHasUnknownCommands(this.host.dataDir, record.id);
       if (runner && !unknown) {
+        for (const { requestId } of resolved) runner.state.settleTurnDispatch(requestId);
         if (runner.state.turnId === null) {
           const hydrated = runner.state.hydrate(thread, true, readRevision);
           runner.state.restoreReconciledTurn();

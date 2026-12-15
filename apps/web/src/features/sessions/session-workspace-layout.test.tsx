@@ -8,7 +8,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useEffect } from "react";
 import { SessionWorkspace } from "./session-workspace";
-import { useSessionPanels, webLayoutCopy } from "@agentkib/session-ui";
+import { ArtifactWorkspace, useSessionPanels, webLayoutCopy } from "@agentkib/session-ui";
 import { SessionComposer } from "@/features/conversation/web-session-composer";
 import { render as renderWeb } from "@/features/conversation/web-reader-test-utils";
 import { dictionaries } from "@/features/conversation/i18n";
@@ -16,6 +16,7 @@ const fixture = vi.hoisted(() => ({
   pathname: "/sessions",
   selected: "",
   mounts: 0,
+  client: { request: vi.fn(async () => ({ artifacts: [] })) },
   files: true,
   offline: false,
   modal: null as string | null,
@@ -34,7 +35,14 @@ vi.mock("@tanstack/react-router", () => ({
   Outlet: () => {
     const panels = useSessionPanels();
     if (fixture.offline) return <SessionComposer />;
-    return <div data-testid="panels">{panels?.filesOpen ? "files-open" : "files-closed"}</div>;
+    const content = (
+      <div data-testid="panels">{panels?.filesOpen ? "files-open" : "files-closed"}</div>
+    );
+    return fixture.activities.length ? (
+      <ArtifactWorkspace browser={null}>{content}</ArtifactWorkspace>
+    ) : (
+      content
+    );
   },
 }));
 vi.mock("@/features/conversation/web-session-context", () => ({
@@ -57,12 +65,22 @@ vi.mock("@/features/conversation/web-session-context", () => ({
       usageLimit: fixture.usageLimit,
     },
     current: fixture.agent
-      ? { id: fixture.selected, agent: fixture.agent, orchestration: fixture.orchestration }
+      ? {
+          id: fixture.selected,
+          agent: fixture.agent,
+          workspace_id: "workspace",
+          availability: "readable",
+          orchestration: fixture.orchestration,
+        }
       : undefined,
-    client: { request: vi.fn() },
+    client: fixture.client,
     message: "",
     setMessage: vi.fn(),
-    access: { experimentalEnabled: true, device: { send: true, files: fixture.files } },
+    access: {
+      status: "approved",
+      experimentalEnabled: true,
+      device: { send: true, files: fixture.files },
+    },
     sessions: [],
     workspaces: [],
     pendingSessions: {},
@@ -227,7 +245,7 @@ describe("workspace navigation", () => {
     fixture.activities = [
       { id: "research", kind: "subagent", title: "Research subagent", status: "running" },
     ];
-    const view = render(<SessionWorkspace />);
+    const view = renderWeb(<SessionWorkspace />);
     const button = screen.getByRole("button", { name: "会话活动" });
     expect(button.closest("header")).toContainElement(
       screen.getByRole("heading", { name: "测试会话" }),
@@ -245,6 +263,8 @@ describe("workspace navigation", () => {
     expect(button).toHaveAttribute("aria-expanded", "false");
 
     fixture.pathname = "/sessions/other";
+    view.rerender(<SessionWorkspace />);
+    expect(screen.queryByRole("button", { name: "会话活动" })).toBeNull();
     fixture.selected = "other";
     view.rerender(<SessionWorkspace />);
     expect(screen.queryByRole("button", { name: "会话活动" })).toBeNull();

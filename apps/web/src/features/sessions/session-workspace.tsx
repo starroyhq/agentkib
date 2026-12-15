@@ -1,5 +1,4 @@
 import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
-import { sessionProviderDeclaration } from "@agentkib/web-client";
 import {
   homeSessionCopy,
   IconAction,
@@ -87,10 +86,11 @@ function WorkspaceShell() {
   const inDetail = creating || reading;
   const disabledSelection = sessionProviderPolicyDisabled(access, session.current?.agent);
   const [filesRequested, setFilesOpen] = useState(false);
+  const currentRoute =
+    reading && !!selected && pathname === `/sessions/${encodeURIComponent(selected)}`;
   const canShowFiles = reading && !!selected && !!access?.device?.files;
   // Navigation and selection can arrive in either order.
-  const filesOpen =
-    filesRequested && canShowFiles && pathname === `/sessions/${encodeURIComponent(selected)}`;
+  const filesOpen = filesRequested && canShowFiles && currentRoute;
   const [actionsOpen, setActionsOpen] = useState(false);
   const requestedActions = useRef<string | undefined>(undefined);
   const [logoutOpen, setLogoutOpen] = useState(false);
@@ -207,15 +207,8 @@ function WorkspaceShell() {
   const copy = webLayoutCopy[locale];
   const status = sessionDisplayState(session, "web");
   const headerSession =
-    reading &&
-    !disabledSelection &&
-    pathname === `/sessions/${encodeURIComponent(selected)}` &&
-    session.current?.id === selected
+    currentRoute && !disabledSelection && session.current?.id === selected
       ? session.current
-      : undefined;
-  const activityCapabilities =
-    session.current?.id === selected
-      ? sessionProviderDeclaration(session.current.agent)?.activities
       : undefined;
   const content = (
     <SessionPanelsContext
@@ -366,8 +359,6 @@ function WorkspaceShell() {
                 <SessionActivityButton
                   sessionId={selected}
                   locale={locale}
-                  capabilities={activityCapabilities}
-                  live={session.live}
                   Button={Button}
                   variant="ghost"
                   className="session-panel-action size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:size-9"
@@ -624,5 +615,9 @@ function WorkspaceShell() {
       </Dialog>
     </SessionPanelsContext>
   );
-  return <SessionActivitiesProvider session={session}>{content}</SessionActivitiesProvider>;
+  return (
+    <SessionActivitiesProvider session={session} visible={currentRoute && !disabledSelection}>
+      {content}
+    </SessionActivitiesProvider>
+  );
 }

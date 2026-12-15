@@ -1,7 +1,11 @@
+import type { SessionOrchestration, SessionSchedule } from "@agentkib/web-client";
+import { catalogCopy } from "../../catalog-copy";
 import { useDelayedBusy } from "../../delayed-busy";
 import { DelayedSpinner } from "../../loading-feedback";
 import type { InteractionLocale } from "../../interaction-model";
 import { sessionTurnStatusLabel, type SessionTurnStatus } from "../../usage-limit-copy";
+import { composerTerm } from "./composer-layout-copy";
+import { sessionAgentCopy } from "./session-agent-copy";
 import type { sessionDisplayState } from "./session-display-state";
 import { webLayoutCopy } from "./web-layout-copy";
 
@@ -16,17 +20,105 @@ export function SessionWriterRestartBadge({ label }: { label: string }) {
   );
 }
 
+export function SessionHeaderIdentity({
+  locale,
+  role,
+}: {
+  locale: InteractionLocale;
+  role?: SessionOrchestration["role"];
+}) {
+  if (role !== "lead" && role !== "worker") return null;
+  const copy = catalogCopy[locale];
+  return (
+    <span className="shrink-0 whitespace-nowrap text-xs font-medium text-muted-foreground">
+      {role === "lead" ? copy.projectAgent : copy.worker}
+    </span>
+  );
+}
+
+type SchedulingStatusProps = {
+  locale: InteractionLocale;
+  live?: SessionTurnStatus | null;
+  schedule?: SessionSchedule;
+  orchestration?: SessionOrchestration;
+};
+
+export function SessionHeaderSchedulingStatus({
+  locale,
+  live,
+  schedule,
+  orchestration,
+}: SchedulingStatusProps) {
+  const delegation = orchestration?.role === "lead" && orchestration.paused ? orchestration : null;
+  const quotaDelegation = delegation?.reason === "usage-limit";
+  const quotaQueue = schedule?.paused === true && schedule.reason === "usage-limit";
+  const queuePaused = schedule?.paused === true && !quotaQueue && schedule.reason !== "released";
+  const delegationLabel = catalogCopy[locale].delegationPaused;
+  const turnLabel = sessionTurnStatusLabel(locale, live);
+  const quotaDuringTurn =
+    live?.status !== "idle" && live?.usageLimit && live.usageLimit.manual !== "stale";
+  const quotaLabel =
+    (live?.status === "idle" ? turnLabel : undefined) ||
+    (quotaDelegation || quotaQueue || quotaDuringTurn
+      ? composerTerm(locale, "usageLimited")
+      : null);
+  const label = quotaDelegation ? `${delegationLabel} · ${quotaLabel}` : quotaLabel;
+  const style = "min-w-0 truncate text-xs text-muted-foreground";
+  return (
+    <>
+      {live?.status !== "idle" && turnLabel && (
+        <span role="status" className={style}>
+          {turnLabel}
+        </span>
+      )}
+      {label && (
+        <span role="status" className={style}>
+          {label}
+        </span>
+      )}
+      {queuePaused && (
+        <span role="status" className={style}>
+          {sessionAgentCopy[locale].queuePaused}
+        </span>
+      )}
+      {delegation && !quotaDelegation && (
+        <span role="status" className={style}>
+          {delegationLabel}
+        </span>
+      )}
+    </>
+  );
+}
+
+type ConnectionStatusProps = {
+  locale: InteractionLocale;
+  status: ReturnType<typeof sessionDisplayState>;
+  reconnecting: boolean;
+};
+
 export function SessionHeaderStatus({
   locale,
   status,
   reconnecting,
   live,
-}: {
-  locale: InteractionLocale;
-  status: ReturnType<typeof sessionDisplayState>;
-  reconnecting: boolean;
-  live?: SessionTurnStatus | null;
-}) {
+  schedule,
+  orchestration,
+}: ConnectionStatusProps & SchedulingStatusProps) {
+  const connected = !status.offline && !reconnecting;
+  return (
+    <>
+      <SessionHeaderConnectionStatus locale={locale} status={status} reconnecting={reconnecting} />
+      <SessionHeaderSchedulingStatus
+        locale={locale}
+        live={connected ? live : undefined}
+        schedule={connected ? schedule : undefined}
+        orchestration={orchestration}
+      />
+    </>
+  );
+}
+
+function SessionHeaderConnectionStatus({ locale, status, reconnecting }: ConnectionStatusProps) {
   const showReconnect = useDelayedBusy(reconnecting, 2000);
   const copy = webLayoutCopy[locale];
   if (reconnecting && status.label !== copy.uncertain)
@@ -41,13 +133,6 @@ export function SessionHeaderStatus({
       </span>
     ) : null;
   if (status.writerRestart) return <SessionWriterRestartBadge label={status.writerRestart} />;
-  const turnLabel = !status.offline && sessionTurnStatusLabel(locale, live);
-  if (turnLabel)
-    return (
-      <span role="status" className="min-w-0 truncate text-muted-foreground">
-        {turnLabel}
-      </span>
-    );
   if (!status.label || status.label === copy.ready) return null;
   // 结果未确认 is said once, in Slot B; the title keeps only its dot.
   if (status.continuation === "status-unknown" || status.label === copy.uncertain)

@@ -137,6 +137,37 @@ describe("session header status", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
+  it("keeps a known quota hold visible during a personal attempt with both manual pauses", () => {
+    render(
+      <SessionHeaderStatus
+        locale={locale}
+        status={ready}
+        reconnecting={false}
+        schedule={{ paused: true, reason: "user-paused", revision: 2 }}
+        orchestration={{ role: "lead", workers: 2, paused: true, reason: "user-paused" }}
+        live={{ status: "running", usageLimit: limit }}
+      />,
+    );
+    expect(screen.getByText("Usage limited")).toBeVisible();
+    expect(screen.getByText("Queue paused")).toBeVisible();
+    expect(screen.getByText("Delegation paused")).toBeVisible();
+  });
+
+  it("shows quota-only delegation and queue holds as one related state", () => {
+    render(
+      <SessionHeaderStatus
+        locale={locale}
+        status={ready}
+        reconnecting={false}
+        schedule={{ paused: true, reason: "usage-limit", revision: 2 }}
+        orchestration={{ role: "lead", workers: 2, paused: true, reason: "usage-limit" }}
+        live={{ status: "idle", usageLimit: limit }}
+      />,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(/^Delegation paused · Quota exhausted$/);
+    expect(screen.queryByText("Queue paused")).not.toBeInTheDocument();
+  });
+
   it("shows the scheduled continuation time in the header and adds the date across days", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 10, 30, 14));

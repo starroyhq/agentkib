@@ -142,6 +142,38 @@ describe("ConversationWindowTools connection status indicator", () => {
     expect(screen.getByRole("button", { name: "已断线" })).toBeInTheDocument();
   });
 
+  it("shows a manual queue pause and delegation pause alongside quota and connection", () => {
+    doubles.session.current = {
+      ...doubles.session.current!,
+      orchestration: { role: "lead", workers: 2, paused: true, reason: "cancelled" },
+    };
+    doubles.session.live = {
+      ...doubles.session.live!,
+      schedule: { paused: true, reason: "cancelled", revision: 1 },
+      usageLimit: {
+        agent: "claude-code",
+        resetsAt: null,
+        kind: "weekly",
+        scope: null,
+        message: "private detail",
+        continueAt: null,
+        manual: "off",
+        autoContinues: 0,
+      },
+    };
+    render(
+      <ConversationWindowTools
+        filesOpen={false}
+        onFilesOpenChange={vi.fn()}
+        onStatusInToolbarChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("排队已暂停")).toBeVisible();
+    expect(screen.getByText("委派已暂停")).toBeVisible();
+    expect(screen.getByText("额度已用完")).toBeVisible();
+    expect(host.querySelector("[data-connection-tone]")).toBeInTheDocument();
+  });
+
   it("renders the quota status next to the connection dot and clears it on session change", () => {
     doubles.session.live = {
       ...doubles.session.live!,

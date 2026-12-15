@@ -3,6 +3,7 @@ import { sessionProviderDeclaration } from "@agentkib/web-client";
 import {
   homeSessionCopy,
   IconAction,
+  latestSessionSchedule,
   newSessionAgentOf,
   newSessionCopy,
   type NewSessionTarget,
@@ -10,6 +11,7 @@ import {
   requestReadStateRefresh,
   SessionActivityButton,
   SessionActivitiesProvider,
+  SessionHeaderIdentity,
   SessionHeaderStatus,
   SessionPanelToolbarEnd,
   subscribeSessionForegroundRefresh,
@@ -204,6 +206,13 @@ function WorkspaceShell() {
   }
   const copy = webLayoutCopy[locale];
   const status = sessionDisplayState(session, "web");
+  const headerSession =
+    reading &&
+    !disabledSelection &&
+    pathname === `/sessions/${encodeURIComponent(selected)}` &&
+    session.current?.id === selected
+      ? session.current
+      : undefined;
   const activityCapabilities =
     session.current?.id === selected
       ? sessionProviderDeclaration(session.current.agent)?.activities
@@ -280,9 +289,15 @@ function WorkspaceShell() {
                 <ArrowLeft />
               </Button>
               <div className="min-w-0 flex-1 py-2">
-                <h1 className="truncate text-sm font-semibold" title={currentTitle}>
-                  {currentTitle}
-                </h1>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <h1 className="min-w-0 truncate text-sm font-semibold" title={currentTitle}>
+                    {currentTitle}
+                  </h1>
+                  <SessionHeaderIdentity
+                    locale={locale}
+                    role={headerSession?.orchestration?.role}
+                  />
+                </div>
                 <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
                   <span className="max-w-[45%] truncate md:max-w-40" title={currentWorkspace?.path}>
                     {currentWorkspace?.name}
@@ -292,6 +307,12 @@ function WorkspaceShell() {
                     status={status}
                     reconnecting={session.streamReconnecting && !session.error}
                     live={session.live?.sessionId === selected ? session.live : undefined}
+                    schedule={
+                      headerSession
+                        ? latestSessionSchedule(selected, session.live, session.capabilities)
+                        : undefined
+                    }
+                    orchestration={headerSession?.orchestration}
                   />
                 </div>
               </div>

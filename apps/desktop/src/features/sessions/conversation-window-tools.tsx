@@ -5,12 +5,13 @@ import { createPortal } from "react-dom";
 import { PanelRight } from "lucide-react";
 import {
   connectionManagementUnavailableReason,
+  latestSessionSchedule,
   requestReadStateRefresh,
   resolveSessionProvider,
   SessionActivityButton,
+  SessionHeaderSchedulingStatus,
   SessionWriterRestartBadge,
   sessionConnectionPanels,
-  sessionTurnStatusLabel,
   useSessionPlatform,
 } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
@@ -92,10 +93,7 @@ export function ConversationWindowTools({
   const status = sessionDisplayState(session);
   const reconnecting = session.streamReconnecting && !session.error;
   const restart = reconnecting ? undefined : status.writerRestart;
-  const turnLabel =
-    session.online && !reconnecting && session.live?.sessionId === selected
-      ? sessionTurnStatusLabel(locale, session.live)
-      : null;
+  const connected = session.online && !reconnecting;
   const showReconnect = useDelayedBusy(reconnecting, 2000);
   const banner = sessionConnectionBanner(session);
   const connectionBanner = banner?.connection ? banner : null;
@@ -136,11 +134,17 @@ export function ConversationWindowTools({
   return (
     <>
       {slots.status &&
-        turnLabel &&
         createPortal(
-          <span role="status" className="min-w-0 truncate text-xs text-muted-foreground">
-            {turnLabel}
-          </span>,
+          <SessionHeaderSchedulingStatus
+            locale={locale}
+            live={connected && session.live?.sessionId === selected ? session.live : undefined}
+            schedule={
+              connected
+                ? latestSessionSchedule(selected, session.live, session.capabilities)
+                : undefined
+            }
+            orchestration={current.orchestration}
+          />,
           slots.status,
         )}
       {slots.files && access?.status === "approved" && access.device?.files

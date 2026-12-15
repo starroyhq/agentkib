@@ -293,83 +293,150 @@ function withoutResizeObserverBoxOptions(path: string, source: string) {
   const { program, errors } = parseSync(path, source);
   if (errors.length) return source;
 
-  const observers = new Map<string, { declaredAt: number; scopeEnd: number }>();
-  const bindings: ESTree.Span[] = [];
-  const identifiers: Pick<ESTree.BindingIdentifier, "name" | "start">[] = [];
-  const calls: ESTree.CallExpression[] = [];
-  const scopes: ESTree.Span[] = [program];
-  const recordBinding = ({ type, start, end }: ESTree.Span & { type: string }) => {
-    // A typed identifier's span also contains its annotation.
-    bindings.push({ start, end: type === "Identifier" ? start + 1 : end });
+  type Binding = {
+    init: ESTree.Expression;
+    scope: Scope;
   };
-  const bindParameters = ({ params }: ESTree.Function | ESTree.ArrowFunctionExpression) => {
-    for (const param of params) recordBinding(param);
+  type Scope = {
+    parent?: Scope;
+    bindings: Map<string, Binding | null>;
+    varScope: boolean;
+  };
+  let scope: Scope = { bindings: new Map(), varScope: true };
+  const calls: { call: ESTree.CallExpression; scope: Scope }[] = [];
+  const enter = (varScope = false) => {
+    scope = { parent: scope, bindings: new Map(), varScope };
+  };
+  const block = () => enter();
+  const leave = () => {
+    scope = scope.parent!;
+  };
+  function bind(node: ESTree.Node, target: Scope, binding: Binding | null = null) {
+    switch (node.type) {
+      case "Identifier":
+        target.bindings.set(node.name, binding);
+        break;
+      case "ObjectPattern":
+        for (const prop of node.properties)
+          bind(prop.type === "RestElement" ? prop.argument : prop.value, target);
+        break;
+      case "ArrayPattern":
+        for (const element of node.elements) if (element) bind(element, target);
+        break;
+      case "AssignmentPattern":
+        bind(node.left, target);
+        break;
+      case "RestElement":
+        bind(node.argument, target);
+        break;
+      case "TSParameterProperty":
+        bind(node.parameter, target);
+    }
+  }
+  const parameters = ({ params }: ESTree.Function | ESTree.ArrowFunctionExpression) => {
+    enter(true);
+    for (const param of params) bind(param, scope);
   };
 
   new Visitor({
-    BlockStatement: (block) => scopes.push(block),
-    "BlockStatement:exit": () => scopes.pop(),
+    BlockStatement: block,
+    "BlockStatement:exit": leave,
+    StaticBlock: () => enter(true),
+    "StaticBlock:exit": leave,
+    SwitchStatement: block,
+    "SwitchStatement:exit": leave,
+    ForStatement: block,
+    "ForStatement:exit": leave,
+    ForInStatement: block,
+    "ForInStatement:exit": leave,
+    ForOfStatement: block,
+    "ForOfStatement:exit": leave,
     FunctionDeclaration(node) {
-      if (node.id) recordBinding(node.id);
-      bindParameters(node);
+      if (node.id) bind(node.id, scope);
+      parameters(node);
     },
-    FunctionExpression: bindParameters,
-    ArrowFunctionExpression: bindParameters,
+    "FunctionDeclaration:exit": leave,
+    FunctionExpression(node) {
+      parameters(node);
+      if (node.id) bind(node.id, scope);
+    },
+    "FunctionExpression:exit": leave,
+    ArrowFunctionExpression: parameters,
+    "ArrowFunctionExpression:exit": leave,
+    ClassDeclaration({ id }) {
+      if (id) bind(id, scope);
+    },
+    ClassExpression({ id }) {
+      enter();
+      if (id) bind(id, scope);
+    },
+    "ClassExpression:exit": leave,
+    TSEnumDeclaration: ({ id }) => bind(id, scope),
+    TSModuleDeclaration: ({ id }) => bind(id, scope),
+    TSModuleBlock: () => enter(true),
+    "TSModuleBlock:exit": leave,
+    TSImportEqualsDeclaration: ({ id }) => bind(id, scope),
     CatchClause({ param }) {
-      if (param) recordBinding(param);
+      enter();
+      if (param) bind(param, scope);
     },
-    ImportSpecifier: ({ local }) => recordBinding(local),
-    ImportDefaultSpecifier: ({ local }) => recordBinding(local),
-    ImportNamespaceSpecifier: ({ local }) => recordBinding(local),
-    Identifier: (identifier) => identifiers.push(identifier),
+    "CatchClause:exit": leave,
+    ImportSpecifier: ({ local }) => bind(local, scope),
+    ImportDefaultSpecifier: ({ local }) => bind(local, scope),
+    ImportNamespaceSpecifier: ({ local }) => bind(local, scope),
     VariableDeclaration({ kind, declarations }) {
+      let target = scope;
+      if (kind === "var") while (!target.varScope) target = target.parent!;
       for (const { id, init } of declarations) {
-        recordBinding(id);
-        if (kind !== "const" || id.type !== "Identifier") continue;
-        let value = init;
-        if (
-          init?.type === "ConditionalExpression" &&
-          ((init.alternate.type === "Literal" && init.alternate.value === null) ||
-            (init.alternate.type === "Identifier" && init.alternate.name === "undefined"))
-        )
-          value = init.consequent;
-        if (
-          value?.type === "NewExpression" &&
-          value.callee.type === "Identifier" &&
-          value.callee.name === "ResizeObserver"
-        )
-          observers.set(id.name, { declaredAt: id.start, scopeEnd: scopes.at(-1)!.end });
+        bind(id, target, kind === "const" && init ? { init, scope } : null);
       }
     },
-    CallExpression: (call) => calls.push(call),
+    CallExpression: (call) => calls.push({ call, scope }),
   }).visit(program);
 
-  const boundNames = identifiers
-    .filter(({ start }) =>
-      bindings.some((binding) => binding.start <= start && start < binding.end),
+  // Scan after collecting declarations so shadowing applies even before a local initializer.
+  function bindingOf(name: string, at: Scope): Binding | null | undefined {
+    for (let current: Scope | undefined = at; current; current = current.parent) {
+      const binding = current.bindings.get(name);
+      if (binding !== undefined) return binding;
+    }
+  }
+  function isNativeObserver(value: ESTree.Expression, at: Scope) {
+    if (
+      value.type === "ConditionalExpression" &&
+      ((value.alternate.type === "Literal" && value.alternate.value === null) ||
+        (value.alternate.type === "Identifier" &&
+          value.alternate.name === "undefined" &&
+          bindingOf("undefined", at) === undefined))
     )
-    .map(({ name }) => name);
-  if (boundNames.includes("ResizeObserver")) return source;
+      value = value.consequent;
+    return (
+      value.type === "NewExpression" &&
+      value.callee.type === "Identifier" &&
+      value.callee.name === "ResizeObserver" &&
+      bindingOf("ResizeObserver", at) === undefined
+    );
+  }
+  function isObserverReceiver(receiver: ESTree.Expression, at: Scope) {
+    if (receiver.type === "NewExpression") return isNativeObserver(receiver, at);
+    if (receiver.type !== "Identifier") return false;
+    const binding = bindingOf(receiver.name, at);
+    return !!binding && isNativeObserver(binding.init, binding.scope);
+  }
 
-  // Leave ambiguous bindings in the original scan, including shadowed observer names.
   const ignored: ESTree.Span[] = [];
-  for (const { callee, arguments: args } of calls) {
+  for (const {
+    call: { callee, arguments: args },
+    scope,
+  } of calls) {
     if (
       callee.type !== "MemberExpression" ||
       callee.computed ||
+      callee.object.type === "Super" ||
       callee.property.type !== "Identifier" ||
       callee.property.name !== "observe" ||
-      callee.object.type !== "Identifier" ||
-      args[1]?.type !== "ObjectExpression"
-    )
-      continue;
-    const receiver = callee.object.name;
-    const observer = observers.get(receiver);
-    if (
-      !observer ||
-      callee.start <= observer.declaredAt ||
-      callee.end > observer.scopeEnd ||
-      boundNames.filter((name) => name === receiver).length !== 1
+      args[1]?.type !== "ObjectExpression" ||
+      !isObserverReceiver(callee.object, scope)
     )
       continue;
     for (const option of args[1].properties) {
@@ -378,8 +445,10 @@ function withoutResizeObserverBoxOptions(path: string, source: string) {
         !option.computed &&
         ((option.key.type === "Identifier" && option.key.name === "box") ||
           (option.key.type === "Literal" && option.key.value === "box")) &&
-        option.value.type === "Literal" &&
-        option.value.value === "border-box"
+        ((option.value.type === "Literal" && option.value.value === "border-box") ||
+          (option.value.type === "TemplateLiteral" &&
+            option.value.expressions.length === 0 &&
+            option.value.quasis[0]?.value.cooked === "border-box"))
       )
         ignored.push(option.value);
     }
@@ -530,9 +599,21 @@ const resizeObservation = `
 it.each([
   resizeObservation,
   'const resize: ResizeObserver = new ResizeObserver(syncLayout); resize.observe(content, { box: "border-box" });',
+  [
+    "function mount() {",
+    resizeObservation,
+    "}",
+    "function measure() {",
+    resizeObservation,
+    "}",
+  ].join("\n"),
+  'new ResizeObserver(syncLayout).observe(content, { "box": "border-box" });',
+  "const other = new ResizeObserver(syncLayout); other.observe(content, { box: `border-box` });",
+  'const start = () => resize.observe(content, { box: "border-box" }); const resize = new ResizeObserver(syncLayout); start();',
+  resizeObservation + "function other(ResizeObserver: typeof LocalClass) {}",
 ])("ignores the box option of a ResizeObserver in %s", async (source) => {
-  const desktop = { name: "desktop", theme: {}, palettes: [] };
-  expect(await missingSharedColors([{ path: "reader.tsx", source }], [desktop])).toEqual([]);
+  const surfaces = ["desktop", "web"].map((name) => ({ name, theme: {}, palettes: [] }));
+  expect(await missingSharedColors([{ path: "reader.tsx", source }], surfaces)).toEqual([]);
 });
 
 it.each([
@@ -541,6 +622,25 @@ it.each([
   'const observer = makeClassObserver(); observer.observe(content, { box: "border-box" });',
   'function render(resize: ClassObserver) { resize.observe(content, { box: "border-box" }); }',
   'const target = active ? new ResizeObserver(fn) : makeObserver(); target.observe(content, { box: "border-box" });',
+  `function render() {
+    class ResizeObserver {
+      observe(_: Element, styles: { box: string }) {
+        return <div className={styles.box} />;
+      }
+    }
+    new ResizeObserver().observe(content, { "box": "border-box" });
+  }`,
+  `function render() {
+    class ResizeObserver {
+      observe(_: Element, styles: { box: string }) {
+        return <div className={styles.box} />;
+      }
+    }
+    const observer = new ResizeObserver();
+    observer.observe(content, { "box": "border-box" });
+  }`,
+  'function render({ ResizeObserver }: Bindings) { const local = new ResizeObserver(); local.observe(content, { box: "border-box" }); }',
+  'function render() { if (bound) { var resize = makeClassObserver(); } resize.observe(content, { box: "border-box" }); }',
 ])("reports a real border color candidate beside observer options: %s", async (style) => {
   const surfaces = ["desktop", "web"].map((name) => ({ name, theme: {}, palettes: [] }));
   expect(
@@ -549,6 +649,23 @@ it.each([
       surfaces,
     ),
   ).toEqual([
+    "desktop @theme is missing --color-box used in reader.tsx",
+    "web @theme is missing --color-box used in reader.tsx",
+  ]);
+});
+
+it("reports a quoted class option passed to a module-local ResizeObserver", async () => {
+  const source = `export {};
+    class ResizeObserver {
+      observe(_: Element, styles: { box: string }) {
+        return <div className={styles.box} />;
+      }
+    }
+    const observer = new ResizeObserver();
+    observer.observe(document.body, { "box": "border-box" });
+  `;
+  const surfaces = ["desktop", "web"].map((name) => ({ name, theme: {}, palettes: [] }));
+  expect(await missingSharedColors([{ path: "reader.tsx", source }], surfaces)).toEqual([
     "desktop @theme is missing --color-box used in reader.tsx",
     "web @theme is missing --color-box used in reader.tsx",
   ]);

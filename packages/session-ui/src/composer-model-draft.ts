@@ -29,7 +29,8 @@ type RefusedField = "model" | "effort" | "settings" | "conflict";
 type DraftEvidence = { revision: number; selection: SessionSettingValues };
 type Draft = {
   fields: ModelFields;
-  evidence?: DraftEvidence | null;
+  evidence: DraftEvidence | null;
+  bound: boolean;
   failed?: "refused" | "unknown";
   failedAtRevision?: number;
   refusedFields?: ModelFields;
@@ -172,7 +173,6 @@ function draftEvidence({ actions, acknowledged }: DraftVisit): DraftEvidence | u
 }
 
 function canApplyDraft(draft: Draft, evidence: DraftEvidence | undefined) {
-  if (draft.evidence === undefined) return true;
   if (!draft.evidence || !evidence || evidence.revision < draft.evidence.revision) return false;
   const before = draft.evidence.selection;
   const now = evidence.selection;
@@ -298,14 +298,15 @@ function useComposerModelDraft(scope: DraftScope, actions: DraftActions) {
         const baseline = visit.actions.observed?.revision;
         const submitted = draft.refusedFields ?? draft.fields;
         const evidence = draftEvidence(visit);
-        if (!canApplyDraft(draft, evidence)) return refuseConflict();
+        const bound = draft.bound || visit.actions.bindRevision;
+        if (bound && !canApplyDraft(draft, evidence)) return refuseConflict();
         let settlement: ModelSettlement | undefined;
         let unconfirmed: Draft | undefined;
         let result = await visit.actions.submit(submitted, {
           detached: visit.detached === true,
           revision: visit.revision,
-          boundRevision: draft.evidence ? evidence?.revision : undefined,
-          readRevision: draft.evidence ? false : visit.readRevision,
+          boundRevision: bound ? evidence?.revision : undefined,
+          readRevision: bound ? false : visit.readRevision,
           settled: (receipt) => {
             settlement = receipt;
             if (!unconfirmed) return;
@@ -317,7 +318,7 @@ function useComposerModelDraft(scope: DraftScope, actions: DraftActions) {
             )
               return;
             if (
-              unconfirmed.evidence &&
+              unconfirmed.bound &&
               receipt.status === "not-dispatched" &&
               settingsEvidenceConflict(receipt.reason)
             ) {
@@ -367,6 +368,7 @@ function useComposerModelDraft(scope: DraftScope, actions: DraftActions) {
                 evidence:
                   pending.evidence &&
                   (ack ? (visit.acknowledged ?? pending.evidence) : pending.evidence),
+                bound: pending.bound || bound,
               }
             : undefined;
         } else {
@@ -380,15 +382,12 @@ function useComposerModelDraft(scope: DraftScope, actions: DraftActions) {
             for (const key of ["model", "effort", "serviceTierId"] as const)
               if (fields[key] === draft.fields[key]) delete fields[key];
             if (Object.keys(fields).length) {
-              visit.draft = { fields, evidence: pending.evidence };
+              visit.draft = { fields, evidence: pending.evidence, bound: pending.bound || bound };
               continue;
             }
           }
           const reason = refusal && (refusal.reason ?? refusal.code).replaceAll("_", "-");
-          if (
-            draft.evidence &&
-            settingsEvidenceConflict(refusal && (refusal.reason ?? refusal.code))
-          )
+          if (bound && settingsEvidenceConflict(refusal && (refusal.reason ?? refusal.code)))
             return refuseConflict();
           if (reason === "unsupported-model" && fields.model === draft.fields.model)
             delete fields.model;
@@ -396,6 +395,7 @@ function useComposerModelDraft(scope: DraftScope, actions: DraftActions) {
             delete fields.effort;
           visit.draft = {
             evidence: pending.evidence,
+            bound: pending.bound || bound,
             fields,
             failed: refused ? "refused" : "unknown",
             failedAtRevision: baseline,
@@ -429,12 +429,9 @@ function useComposerModelDraft(scope: DraftScope, actions: DraftActions) {
   function stage(fields: ModelFields) {
     const visit = current.current;
     const draft = {
-      evidence:
-        visit.draft?.evidence !== undefined
-          ? visit.draft.evidence
-          : visit.actions.bindRevision
-            ? (draftEvidence(visit) ?? null)
-            : undefined,
+      // An idle choice can remain in the debounce window when a turn starts.
+      evidence: visit.draft ? visit.draft.evidence : (draftEvidence(visit) ?? null),
+      bound: visit.draft?.bound === true || visit.actions.bindRevision,
       fields: { ...(visit.draft?.failed === "unknown" ? {} : visit.draft?.fields), ...fields },
     };
     visit.draft = draft;
@@ -501,7 +498,7 @@ export function useSessionComposerModelDraft({
   sessionId,
   historyScope,
   settingsExecutionScope,
-  runtime: { bootId: runtimeBootId, turnActive },
+  runtime: { bootId: runtimeBootId, bindRevision },
   observed,
   ready,
   write,
@@ -516,7 +513,7 @@ export function useSessionComposerModelDraft({
   sessionId: string;
   historyScope: string;
   settingsExecutionScope: string;
-  runtime: { bootId?: string; turnActive: boolean };
+  runtime: { bootId?: string; bindRevision: boolean };
   observed?: SessionSettings;
   ready: boolean;
   write: (fields: Partial<SessionActionBody>, mode?: DraftWrite) => Promise<unknown>;
@@ -540,7 +537,7 @@ export function useSessionComposerModelDraft({
   }, [scope, modelReceiptRevision]);
   return useComposerModelDraft(scope, {
     observed,
-    bindRevision: turnActive,
+    bindRevision,
     refresh: readSettings,
     submit: async (fields, mode) => {
       if (!ready || !Object.keys(fields).length)

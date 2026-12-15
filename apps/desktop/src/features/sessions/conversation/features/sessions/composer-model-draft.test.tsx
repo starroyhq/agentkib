@@ -15,7 +15,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function fixture({ settingsAvailable = true } = {}) {
+function fixture({ settingsAvailable = true, initiallyActive = true, idleGrant = false } = {}) {
   const client = new WebClient();
   const readSettings = vi.fn(async () => {});
   const write = vi.fn<Parameters<typeof useSessionComposerModelDraft>[0]["write"]>(async () => ({
@@ -40,14 +40,19 @@ function fixture({ settingsAvailable = true } = {}) {
     },
     options: { models: [], policies: [], serviceTiers: [] },
   };
+  type Observation = { observed?: SessionSettings; turnActive?: boolean };
+  const initialProps: Observation = {
+    observed: settingsAvailable ? initial : undefined,
+    turnActive: initiallyActive,
+  };
   const view = renderHook(
-    ({ observed }: { observed?: SessionSettings }) =>
+    ({ observed, turnActive = true }: Observation) =>
       useSessionComposerModelDraft({
         client,
         sessionId: initial.sessionId,
         historyScope: "paired-session",
         settingsExecutionScope: "managed-owner",
-        runtime: { bootId: "boot", turnActive: true },
+        runtime: { bootId: "boot", bindRevision: turnActive || idleGrant },
         observed,
         ready: true,
         write,
@@ -57,7 +62,7 @@ function fixture({ settingsAvailable = true } = {}) {
         settingsReadVersion: useRef(0),
         setSettingsSource: () => {},
       }),
-    { initialProps: { observed: settingsAvailable ? initial : undefined } },
+    { initialProps },
   );
   return { ...view, initial, write, readSettings };
 }
@@ -91,6 +96,75 @@ it.each(["model", "effort"] as const)(
       { model: "beta", effort: "low" },
       expect.objectContaining({ boundRevision: 4 }),
     );
+  },
+);
+
+it.each(["model", "effort", "permission", "no evidence"] as const)(
+  "rechecks an idle model choice after the next turn starts (%s)",
+  async (change) => {
+    vi.useFakeTimers();
+    const { result, rerender, initial, write, readSettings } = fixture({
+      initiallyActive: false,
+      settingsAvailable: change !== "no evidence",
+    });
+    act(() => result.current.stage({ model: "beta", effort: "low" }));
+    rerender({ observed: { ...initial, revision: 4 }, turnActive: true });
+    rerender({
+      observed: {
+        ...initial,
+        revision: 5,
+        selected: {
+          modelId: change === "model" ? "nova" : initial.current.modelId,
+          effort: change === "effort" ? "medium" : initial.current.effort,
+          permissionMode: "read-only",
+        },
+      },
+      turnActive: true,
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(300));
+
+    if (change === "permission") {
+      expect(write).toHaveBeenCalledExactlyOnceWith(
+        { model: "beta", effort: "low" },
+        expect.objectContaining({ boundRevision: 5 }),
+      );
+      expect(result.current.refusedField).toBeUndefined();
+    } else {
+      expect(write).not.toHaveBeenCalled();
+      expect(readSettings).toHaveBeenCalledOnce();
+      expect(result.current.refusedField).toBe("conflict");
+    }
+  },
+);
+
+it.each([false, true])(
+  "binds an idle model choice only with the host settings grant (%s)",
+  async (idleGrant) => {
+    vi.useFakeTimers();
+    const { result, rerender, initial, write, readSettings } = fixture({
+      initiallyActive: false,
+      idleGrant,
+    });
+    act(() => result.current.stage({ model: "beta", effort: "low" }));
+    rerender({
+      observed: {
+        ...initial,
+        revision: 4,
+        selected: { ...initial.current, modelId: "nova" },
+      },
+      turnActive: false,
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(300));
+    if (idleGrant) {
+      expect(write).not.toHaveBeenCalled();
+      expect(readSettings).toHaveBeenCalledOnce();
+      expect(result.current.refusedField).toBe("conflict");
+    } else {
+      expect(write).toHaveBeenCalledExactlyOnceWith(
+        { model: "beta", effort: "low" },
+        expect.objectContaining({ boundRevision: undefined }),
+      );
+    }
   },
 );
 

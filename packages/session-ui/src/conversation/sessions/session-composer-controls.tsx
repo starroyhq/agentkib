@@ -357,6 +357,7 @@ export function SessionComposerControls({
   const usesVariants = provider?.models.selection === "variants";
   const preparesSettings = provider?.models.prepare === true;
   const currentLive = live?.sessionId === selected ? live : undefined;
+  const settingsGrant = activeSettingsGrant(currentLive, capabilities);
   const canPrepareSettings =
     preparesSettings &&
     (nativeModels?.managed(currentLive) ||
@@ -805,7 +806,7 @@ export function SessionComposerControls({
     selected,
     load,
     retry: retrySettings,
-    runningSettings: activeSettingsGrant(currentLive, capabilities),
+    runningSettings: settingsGrant,
     desktop,
     desktopGoalDialog: desktop ? goalDialog?.kind : undefined,
     desktopApplyingStartupGoal: desktop && applyingStartupGoal,
@@ -982,7 +983,7 @@ export function SessionComposerControls({
     sessionId: selected,
     historyScope,
     settingsExecutionScope,
-    runtime: { bootId: live?.runtimeBootId, turnActive },
+    runtime: { bootId: live?.runtimeBootId, bindRevision: turnActive || settingsGrant },
     observed: scopedSettings,
     ready: full && controlReady && !settingsWriteLocked,
     write: async (fields, mode) => {

@@ -144,6 +144,7 @@ export function ConversationWindowTools({
                 : undefined
             }
             orchestration={current.orchestration}
+            recheckQuota={() => void session.refresh(false, true)}
           />,
           slots.status,
         )}

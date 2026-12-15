@@ -298,21 +298,26 @@ function WorkspaceShell() {
                     role={headerSession?.orchestration?.role}
                   />
                 </div>
-                <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-                  <span className="max-w-[45%] truncate md:max-w-40" title={currentWorkspace?.path}>
+                <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground [&>[role=status]]:max-w-full [&>[role=status]]:shrink-0 [&>[role=status]]:wrap-anywhere [&>[role=status]]:whitespace-normal">
+                  <span className="max-w-[35%] truncate md:max-w-40" title={currentWorkspace?.path}>
                     {currentWorkspace?.name}
                   </span>
                   <SessionHeaderStatus
                     locale={locale}
                     status={status}
                     reconnecting={session.streamReconnecting && !session.error}
-                    live={session.live?.sessionId === selected ? session.live : undefined}
+                    live={
+                      headerSession && session.live?.sessionId === selected
+                        ? session.live
+                        : undefined
+                    }
                     schedule={
                       headerSession
                         ? latestSessionSchedule(selected, session.live, session.capabilities)
                         : undefined
                     }
                     orchestration={headerSession?.orchestration}
+                    recheckQuota={() => void refresh(false, true)}
                   />
                 </div>
               </div>

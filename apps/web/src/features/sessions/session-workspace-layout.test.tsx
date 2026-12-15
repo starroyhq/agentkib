@@ -1,4 +1,9 @@
-import type { SessionActivity, SessionOrchestration, SessionSchedule } from "@agentkib/web-client";
+import type {
+  SessionActivity,
+  SessionOrchestration,
+  SessionSchedule,
+  UsageLimitNotice,
+} from "@agentkib/web-client";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useEffect } from "react";
@@ -19,6 +24,7 @@ const fixture = vi.hoisted(() => ({
   activities: [] as SessionActivity[],
   orchestration: undefined as SessionOrchestration | undefined,
   schedule: undefined as SessionSchedule | undefined,
+  usageLimit: undefined as UsageLimitNotice | undefined,
 }));
 vi.mock("@tanstack/react-router", () => ({
   useLocation: ({ select }: { select: (v: { pathname: string }) => unknown }) =>
@@ -48,6 +54,7 @@ vi.mock("@/features/conversation/web-session-context", () => ({
       approvals: [],
       activities: fixture.activities,
       schedule: fixture.schedule,
+      usageLimit: fixture.usageLimit,
     },
     current: fixture.agent
       ? { id: fixture.selected, agent: fixture.agent, orchestration: fixture.orchestration }
@@ -90,6 +97,7 @@ afterEach(() => {
   fixture.activities = [];
   fixture.orchestration = undefined;
   fixture.schedule = undefined;
+  fixture.usageLimit = undefined;
 });
 describe("workspace navigation", () => {
   it("keeps one pending center mounted when entering and leaving a session", () => {
@@ -104,18 +112,29 @@ describe("workspace navigation", () => {
     view.rerender(<SessionWorkspace />);
     expect(fixture.mounts).toBe(1);
   });
-  it("keeps the Project Agent identity in the fixed title through delegation and queue pauses", () => {
+  it("keeps the Project Agent identity and the three independent statuses in the fixed title", () => {
     fixture.pathname = "/sessions/s";
     fixture.selected = "s";
     fixture.agent = "codex";
     fixture.orchestration = { role: "lead", workers: 2, paused: true, reason: "manual" };
     fixture.schedule = { paused: true, reason: "cancelled", revision: 3 };
+    fixture.usageLimit = {
+      agent: "codex",
+      kind: "weekly",
+      scope: null,
+      message: "usage limit",
+      resetsAt: null,
+      manual: "off",
+      continueAt: null,
+      autoContinues: 0,
+    };
     const view = renderWeb(<SessionWorkspace />);
     expect(screen.getByRole("heading", { name: "测试会话" }).parentElement).toHaveTextContent(
       "项目 Agent",
     );
     expect(screen.getByText("排队已暂停")).toBeVisible();
     expect(screen.getByText("委派已暂停")).toBeVisible();
+    expect(screen.getByText("额度已用完")).toBeVisible();
 
     fixture.offline = true;
     view.rerender(<SessionWorkspace />);
@@ -126,6 +145,7 @@ describe("workspace navigation", () => {
     view.rerender(<SessionWorkspace />);
     expect(screen.queryByText("项目 Agent")).not.toBeInTheDocument();
     expect(screen.queryByText("委派已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByText("额度已用完")).not.toBeInTheDocument();
 
     fixture.selected = "next";
     fixture.orchestration = undefined;

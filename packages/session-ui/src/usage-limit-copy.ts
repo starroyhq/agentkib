@@ -35,12 +35,27 @@ const TURN_STATUS = {
 } satisfies Record<InteractionLocale, { waiting: string; exhausted: string; retrying: string }>;
 
 export type SessionTurnStatus = Pick<Live, "status" | "usageLimit"> &
-  Partial<Pick<Live, "apiRetry" | "executionMode">>;
+  Partial<Pick<Live, "apiRetry" | "executionMode" | "sessionId">>;
+
+export function usageLimitContinueAt(limit: Live["usageLimit"]): number | null {
+  return limit?.manual === null &&
+    typeof limit.continueAt === "number" &&
+    Number.isFinite(limit.continueAt)
+    ? limit.continueAt
+    : null;
+}
+
+export function hasUsageLimitHold(limit: Live["usageLimit"]): boolean {
+  // An automatic continuation can retain a record solely for its retry counter.
+  return (
+    limit?.manual !== "stale" && (limit?.manual != null || usageLimitContinueAt(limit) !== null)
+  );
+}
 
 export function sessionTurnStatusLabel(
   locale: InteractionLocale,
   live: SessionTurnStatus | null | undefined,
-  now = Date.now(),
+  { mayContinue = true, now = Date.now() } = {},
 ): string | null {
   const copy = TURN_STATUS[locale];
   // A managed turn the CLI is retrying: the detail stays in the conversation.
@@ -51,11 +66,10 @@ export function sessionTurnStatusLabel(
     (live.executionMode === "claude-managed" || live.executionMode === "codex-managed")
   )
     return copy.retrying;
-  if (live?.status !== "idle" || !live.usageLimit) return null;
-  const { continueAt, resetsAt, manual } = live.usageLimit;
-  if (typeof continueAt === "number" && Number.isFinite(continueAt))
+  if (live?.status !== "idle" || !hasUsageLimitHold(live.usageLimit)) return null;
+  const continueAt = usageLimitContinueAt(live.usageLimit);
+  if (mayContinue && continueAt !== null && continueAt > now)
     return `${copy.waiting} · ${usageLimitTime(locale, continueAt, now)}`;
-  if (!manual || manual === "stale") return null;
-  if (resetsAt !== null && resetsAt <= now && manual !== "repeated") return null;
+  // An elapsed deadline is not evidence that the provider removed the hold.
   return copy.exhausted;
 }

@@ -159,13 +159,154 @@ describe("session header status", () => {
         locale={locale}
         status={ready}
         reconnecting={false}
-        schedule={{ paused: true, reason: "usage-limit", revision: 2 }}
+        schedule={{
+          paused: true,
+          reason: "usage-limit",
+          revision: 2,
+          workerQueueRequiresResume: true,
+        }}
         orchestration={{ role: "lead", workers: 2, paused: true, reason: "usage-limit" }}
         live={{ status: "idle", usageLimit: limit }}
       />,
     );
     expect(screen.getByRole("status")).toHaveTextContent(/^Delegation paused · Quota exhausted$/);
     expect(screen.queryByText("Queue paused")).not.toBeInTheDocument();
+  });
+
+  it("clears the quota label when the continuation is dispatched and only its count remains", () => {
+    const continueAt = Date.now() + 60_000;
+    const resumed = {
+      executionMode: "claude-managed" as const,
+      status: "running",
+      usageLimit: { ...limit, continueAt: null, manual: null, autoContinues: 1 },
+    };
+    const header = (live: React.ComponentProps<typeof SessionHeaderStatus>["live"]) => (
+      <SessionHeaderStatus locale={locale} status={ready} reconnecting={false} live={live} />
+    );
+    const view = render(
+      header({ status: "idle", usageLimit: { ...limit, continueAt, manual: null } }),
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for quota");
+    view.rerender(header(resumed));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    view.rerender(
+      header({ ...resumed, apiRetry: { attempt: 1, maxRetries: 3, status: 503, error: null } }),
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(/^Retrying$/);
+    view.rerender(header({ status: "idle", usageLimit: null }));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("shows the independent queue pause when a quota continuation can still run", () => {
+    const live = {
+      status: "idle",
+      usageLimit: { ...limit, continueAt: Date.now() + 60_000, manual: null },
+    };
+    const header = (paused: boolean) => (
+      <SessionHeaderStatus
+        locale={locale}
+        status={ready}
+        reconnecting={false}
+        live={live}
+        schedule={{
+          paused,
+          reason: paused ? "usage-limit" : null,
+          revision: 2,
+          workerQueueRequiresResume: paused,
+        }}
+      />
+    );
+    const view = render(header(false));
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for quota");
+    expect(screen.queryByText("Queue paused")).not.toBeInTheDocument();
+    view.rerender(header(true));
+    expect(screen.getByText(/Waiting for quota/)).toBeVisible();
+    expect(screen.getByText("Queue paused")).toBeVisible();
+    view.rerender(header(false));
+    expect(screen.queryByText("Queue paused")).not.toBeInTheDocument();
+  });
+
+  it.each(["off", null] as const)(
+    "keeps the quota hold with independent pauses when no continuation can run (manual=%s)",
+    (manual) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(2026, 10, 30, 14));
+      const resetsAt = Date.now() + 60_000;
+      const recheckQuota = vi.fn();
+      const live = {
+        status: "idle",
+        usageLimit: { ...limit, resetsAt, manual, continueAt: manual ? null : resetsAt + 30_000 },
+      };
+      const header = () => (
+        <SessionHeaderStatus
+          locale={locale}
+          status={ready}
+          reconnecting={false}
+          live={live}
+          schedule={{
+            paused: true,
+            reason: "user-paused",
+            revision: 2,
+            workerQueueRequiresResume: true,
+          }}
+          orchestration={{ role: "lead", workers: 2, paused: true, reason: "user-paused" }}
+          recheckQuota={recheckQuota}
+        />
+      );
+      const view = render(header());
+      expect(screen.queryByText(/Waiting for quota/)).not.toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(3_600_000));
+      view.rerender(header());
+      expect(screen.getByText("Quota exhausted")).toBeVisible();
+      expect(screen.getByText("Queue paused")).toBeVisible();
+      expect(screen.getByText("Delegation paused")).toBeVisible();
+      expect(recheckQuota).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rechecks once at the continuation deadline and keeps the hold until fresh evidence arrives", () => {
+    vi.useFakeTimers();
+    const continueAt = Date.now() + 60_000;
+    const recheckQuota = vi.fn();
+    const header = (usageLimit: UsageLimitNotice | null) => (
+      <SessionHeaderStatus
+        locale={locale}
+        status={ready}
+        reconnecting={false}
+        live={{ status: "idle", usageLimit }}
+        recheckQuota={recheckQuota}
+      />
+    );
+    const view = render(header({ ...limit, continueAt, manual: null }));
+    expect(screen.getByRole("status")).toHaveTextContent("Waiting for quota");
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(screen.getByRole("status")).toHaveTextContent(/^Quota exhausted$/);
+    expect(recheckQuota).toHaveBeenCalledOnce();
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(recheckQuota).toHaveBeenCalledOnce();
+    view.rerender(header(null));
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("cancels a previous session's deadline when the selected live snapshot changes", () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    const recheckQuota = vi.fn();
+    const header = (sessionId: string, continueAt: number) => (
+      <SessionHeaderStatus
+        locale={locale}
+        status={ready}
+        reconnecting={false}
+        live={{ sessionId, status: "idle", usageLimit: { ...limit, continueAt, manual: null } }}
+        recheckQuota={recheckQuota}
+      />
+    );
+    const view = render(header("first", now + 1000));
+    view.rerender(header("second", now + 2000));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(recheckQuota).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(recheckQuota).toHaveBeenCalledOnce();
   });
 
   it("shows the scheduled continuation time in the header and adds the date across days", () => {

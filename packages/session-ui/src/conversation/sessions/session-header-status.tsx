@@ -1,9 +1,15 @@
 import type { SessionOrchestration, SessionSchedule } from "@agentkib/web-client";
+import { useEffect, useEffectEvent, useReducer } from "react";
 import { catalogCopy } from "../../catalog-copy";
 import { useDelayedBusy } from "../../delayed-busy";
 import { DelayedSpinner } from "../../loading-feedback";
 import type { InteractionLocale } from "../../interaction-model";
-import { sessionTurnStatusLabel, type SessionTurnStatus } from "../../usage-limit-copy";
+import {
+  hasUsageLimitHold,
+  sessionTurnStatusLabel,
+  usageLimitContinueAt,
+  type SessionTurnStatus,
+} from "../../usage-limit-copy";
 import { composerTerm } from "./composer-layout-copy";
 import { sessionAgentCopy } from "./session-agent-copy";
 import type { sessionDisplayState } from "./session-display-state";
@@ -41,6 +47,7 @@ type SchedulingStatusProps = {
   live?: SessionTurnStatus | null;
   schedule?: SessionSchedule;
   orchestration?: SessionOrchestration;
+  recheckQuota?: () => void;
 };
 
 export function SessionHeaderSchedulingStatus({
@@ -48,15 +55,48 @@ export function SessionHeaderSchedulingStatus({
   live,
   schedule,
   orchestration,
+  recheckQuota,
 }: SchedulingStatusProps) {
   const delegation = orchestration?.role === "lead" && orchestration.paused ? orchestration : null;
   const quotaDelegation = delegation?.reason === "usage-limit";
   const quotaQueue = schedule?.paused === true && schedule.reason === "usage-limit";
-  const queuePaused = schedule?.paused === true && !quotaQueue && schedule.reason !== "released";
+  const continueAt = usageLimitContinueAt(live?.usageLimit);
+  // A quota hold with an armed continuation can coexist with a separately stopped queue.
+  const independentResume = schedule?.workerQueueRequiresResume === true && continueAt !== null;
+  const queuePaused =
+    schedule?.paused === true &&
+    schedule.reason !== "released" &&
+    (!quotaQueue || independentResume);
+  const mayContinue =
+    (!schedule?.paused || (quotaQueue && !schedule.requiresReconcile)) &&
+    (!delegation || quotaDelegation);
+  const deadline = live?.status === "idle" && mayContinue ? continueAt : null;
+  const sessionId = live?.sessionId;
+  const [, updateClock] = useReducer((revision: number) => revision + 1, 0);
+  const recheck = useEffectEvent(() => recheckQuota?.());
+  useEffect(() => {
+    if (deadline === null) return;
+    // Re-read once when the shown time is due, without polling a still-held session.
+    let timer: ReturnType<typeof setTimeout>;
+    function arm(at: number) {
+      const wait = Math.max(0, at - Date.now());
+      timer = setTimeout(
+        () => {
+          if (Date.now() < at) arm(at);
+          else {
+            updateClock();
+            recheck();
+          }
+        },
+        Math.min(wait, 2_147_483_647),
+      );
+    }
+    arm(deadline);
+    return () => clearTimeout(timer);
+  }, [deadline, sessionId]);
   const delegationLabel = catalogCopy[locale].delegationPaused;
-  const turnLabel = sessionTurnStatusLabel(locale, live);
-  const quotaDuringTurn =
-    live?.status !== "idle" && live?.usageLimit && live.usageLimit.manual !== "stale";
+  const turnLabel = sessionTurnStatusLabel(locale, live, { mayContinue });
+  const quotaDuringTurn = live?.status !== "idle" && hasUsageLimitHold(live?.usageLimit);
   const quotaLabel =
     (live?.status === "idle" ? turnLabel : undefined) ||
     (quotaDelegation || quotaQueue || quotaDuringTurn
@@ -103,6 +143,7 @@ export function SessionHeaderStatus({
   live,
   schedule,
   orchestration,
+  recheckQuota,
 }: ConnectionStatusProps & SchedulingStatusProps) {
   const connected = !status.offline && !reconnecting;
   return (
@@ -113,6 +154,7 @@ export function SessionHeaderStatus({
         live={connected ? live : undefined}
         schedule={connected ? schedule : undefined}
         orchestration={orchestration}
+        recheckQuota={recheckQuota}
       />
     </>
   );

@@ -1,13 +1,20 @@
 // @vitest-environment node
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
+import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
 import { performance } from "node:perf_hooks";
 import { PassThrough, Writable } from "node:stream";
 import { onTestFinished, expect, it, vi } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
+import { traceAntigravityFrame } from "../../../packages/backend/src/agents/antigravity/admission-trace";
 import {
   AntigravityAcp,
   type AcpId,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import {
+  controlRequestFingerprint,
   currentWorkerSendRequestId,
   withWorkerSendTrace,
 } from "../../../packages/backend/src/control-delivery-trace";
@@ -22,6 +29,7 @@ function peer(
     timeout?: number;
     promptTimeout?: number;
     close?: boolean;
+    useDefault?: true;
     onWrite?: (frame: Record<string, unknown>) => void | Promise<void>;
   } = {},
 ) {
@@ -38,7 +46,8 @@ function peer(
   });
   const client = new AntigravityAcp(reader, output, {
     timeout: shared.timeout ?? 1000,
-    sharedSessions: { promptTimeout: shared.promptTimeout },
+    sharedSessions: shared.useDefault ? undefined : { promptTimeout: shared.promptTimeout },
+    traceRequest: traceAntigravityFrame,
   });
   onTestFinished(() => client.shutdown());
   const send = (frame: Record<string, unknown>) =>
@@ -87,6 +96,89 @@ it("keeps two prompts live, queues a third and settles in response-id order", as
   expect(await f.client.nextEvent()).toMatchObject({ type: "response", sessionId: "C" });
   f.reply(a, endTurn);
   expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: a, sessionId: "A" });
+});
+
+it("keeps management and prompt evidence linked to the initiating request across awaited replies", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "ak-agy-admission-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const f = peer();
+  await f.start("A");
+  const diagnostics = startLocalRuntimeDiagnostics(root);
+  let requestId: string | undefined;
+  try {
+    const business = await withWorkerSendTrace(async () => {
+      requestId = currentWorkerSendRequestId();
+      const management = await f.client.setConfigOption("A", "model", "fixture");
+      await withWorkerSendTrace(async () => {
+        f.reply(management);
+        expect(await f.client.nextEvent()).toMatchObject({ id: management });
+      });
+      return f.client.prompt("A", "private fixture input");
+    });
+    await withWorkerSendTrace(async () => {
+      f.reply(business, endTurn);
+      expect(await f.client.nextEvent()).toMatchObject({ id: business });
+      await expect(
+        f.client.prompt("A", "private fixture input", () => {
+          throw new Error("fixture blocked the native write");
+        }),
+      ).rejects.toThrow("fixture blocked the native write");
+    });
+  } finally {
+    await diagnostics.close();
+  }
+  if (!requestId) throw new Error("missing worker send trace");
+  const fingerprint = controlRequestFingerprint(requestId);
+  expect(fingerprint).toEqual(expect.any(String));
+  const raw = await readFile(localRuntimeTracePaths(root)[0]!, "utf8");
+  const rows = raw
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(rows.filter(({ requestFingerprint }) => requestFingerprint === fingerprint)).toMatchObject(
+    [
+      { stage: "management-frame", result: "possibly-written" },
+      { stage: "management-frame", result: "acknowledged" },
+      { stage: "business-frame", result: "possibly-written" },
+      { stage: "business-frame", result: "acknowledged" },
+    ],
+  );
+  expect(rows).toContainEqual(
+    expect.objectContaining({ stage: "business-frame", result: "not-written" }),
+  );
+  expect(raw).not.toContain(requestId);
+  expect(raw).not.toContain("private fixture input");
+  expect(raw).not.toContain("fixture blocked the native write");
+});
+
+it("records a sent default-library prompt as unconfirmed when ACP disconnects", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "ak-agy-default-disconnect-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const f = peer({ useDefault: true });
+  await f.start("A");
+  const diagnostics = startLocalRuntimeDiagnostics(root);
+  let requestId: string | undefined;
+  try {
+    await withWorkerSendTrace(() => {
+      requestId = currentWorkerSendRequestId();
+      return f.client.prompt("A", "No response expected");
+    });
+    f.client.shutdown();
+  } finally {
+    await diagnostics.close();
+  }
+  expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+  const raw = await readFile(localRuntimeTracePaths(root)[0]!, "utf8");
+  const fingerprint = controlRequestFingerprint(requestId);
+  expect(fingerprint).toEqual(expect.any(String));
+  expect(
+    raw
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((row) => row.requestFingerprint === fingerprint)
+      .map((row) => row.result),
+  ).toEqual(["possibly-written", "unconfirmed"]);
 });
 
 function tracedPeer({ holdFirstWrite = false } = {}) {

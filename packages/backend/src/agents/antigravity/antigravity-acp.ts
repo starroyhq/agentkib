@@ -233,6 +233,10 @@ export class AcpCompactionState {
     this.#records.set(id, record);
   }
 }
+type AcpRequestTrace = (
+  result: "not-written" | "possibly-written" | "acknowledged" | "unconfirmed",
+) => void;
+
 type AcpTransportOptions = {
   timeout?: number;
   deadline?: number;
@@ -242,6 +246,7 @@ type AcpTransportOptions = {
   allowLargeReplayImages?: boolean;
   /** The caller reads history from its store, independently of the load handshake. */
   isolateReplayUpdates?: boolean;
+  traceRequest?(method: string): AcpRequestTrace | undefined;
   stopChild?(pid: number): void;
 };
 
@@ -250,6 +255,7 @@ type PendingRequest = {
   sessionId: string | null;
   generation: number;
   expiresAt: number;
+  trace?: AcpRequestTrace;
   toolProgress?: Map<string, { rank: number; output: number }>;
 };
 
@@ -911,6 +917,8 @@ export class AntigravityAcp {
       return;
     }
     this.#pending.delete(responseId);
+    // A valid RPC response settles transport observability even if its result is unusable.
+    pending.trace?.("acknowledged");
     const session = pending.sessionId;
     let result = value.result;
     if (session !== null) {
@@ -997,6 +1005,7 @@ export class AntigravityAcp {
   #retire(id: AcpId, pending: PendingRequest, reason: "timeout" | "closed" | "connection") {
     this.#pending.delete(id);
     const { method, sessionId, generation } = pending;
+    pending.trace?.("unconfirmed");
     if (sessionId === null && method !== "session/new") return;
     if (sessionId !== null && method === "session/prompt") {
       this.#active.delete(sessionId);
@@ -1103,18 +1112,24 @@ export class AntigravityAcp {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
     if (request === 9223372036854775807n) throw new Error("ACP request id exhausted");
+    const trace = this.options.traceRequest?.(method);
     const pending = () => ({
       method,
+      trace,
       sessionId: session,
       generation: session === null ? 0 : (this.#shared?.generation(session) ?? 0),
       expiresAt: method === "session/prompt" ? this.#promptDeadline() : this.#operationDeadline,
     });
-    await this.#write({ jsonrpc: "2.0", id: request, method, params }, () => {
-      beforeDispatch?.();
-      this.#nextId++;
-      this.#pending.set(request, pending());
-      this.#wakeRead?.();
-    });
+    await this.#write(
+      { jsonrpc: "2.0", id: request, method, params },
+      () => {
+        beforeDispatch?.();
+        this.#nextId++;
+        this.#pending.set(request, pending());
+        this.#wakeRead?.();
+      },
+      trace,
+    );
     return request;
   }
   #activePrompt(session: string) {
@@ -1192,25 +1207,33 @@ export class AntigravityAcp {
     value: unknown,
     beforeDispatch?: () => void,
     onWrite?: (inputBoundary: number) => void,
+    trace?: AcpRequestTrace,
   ): Promise<void> {
-    this.#check();
-    const bytes = Buffer.from(stringifyAcpJson(value) + "\n");
-    if (bytes.length > MAX_ACP_FRAME_BYTES) {
-      if (beforeDispatch) throw new AcpUndispatchedError("attachments_too_large");
-      throw new Error("Outgoing ACP frame exceeds limit");
-    }
-    const remaining = Math.min(
-      this.options.timeout ?? 10_000,
-      (this.options.deadline ?? Infinity) - performance.now(),
-      this.#operationDeadline - performance.now(),
-    );
-    if (remaining <= 0) {
-      if (this.#shared) throw new AcpUndispatchedError("operation-busy");
-      const error = timeoutError();
-      this.#poison(error);
+    let bytes: Buffer;
+    let remaining: number;
+    try {
+      this.#check();
+      bytes = Buffer.from(stringifyAcpJson(value) + "\n");
+      if (bytes.length > MAX_ACP_FRAME_BYTES) {
+        if (beforeDispatch) throw new AcpUndispatchedError("attachments_too_large");
+        throw new Error("Outgoing ACP frame exceeds limit");
+      }
+      remaining = Math.min(
+        this.options.timeout ?? 10_000,
+        (this.options.deadline ?? Infinity) - performance.now(),
+        this.#operationDeadline - performance.now(),
+      );
+      if (remaining <= 0) {
+        if (this.#shared) throw new AcpUndispatchedError("operation-busy");
+        const error = timeoutError();
+        this.#poison(error);
+        throw error;
+      }
+      beforeDispatch?.();
+    } catch (error) {
+      trace?.("not-written");
       throw error;
     }
-    beforeDispatch?.();
     try {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(
@@ -1223,6 +1246,7 @@ export class AntigravityAcp {
         );
         // Frames already received, even a partial one, cannot prove this decision was accepted.
         onWrite?.(this.#readBytes + this.reader.readableLength);
+        trace?.("possibly-written");
         this.writer.write(bytes, (error) => {
           clearTimeout(timer);
           if (error) reject(error);
@@ -1375,6 +1399,8 @@ export class AntigravityAcp {
       this.#shared.shutdown();
       this.#commands.shutdown();
       this.#retiredPrompts.clear();
+    } else {
+      for (const pending of this.#pending.values()) pending.trace?.("unconfirmed");
     }
     this.#permissions.clear();
     this.#pending.clear();

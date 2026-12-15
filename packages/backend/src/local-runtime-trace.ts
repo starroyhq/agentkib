@@ -329,8 +329,15 @@ const antigravityAdmissionResults = {
     "process-table-unverified",
     "ownership-unverified",
   ],
-  "store-evidence": ["unchanged", "version-changed", "identity-changed", "unverified"],
-  "command-claim": ["claimed", "replayed", "refused"],
+  "store-evidence": [
+    "unchanged",
+    "version-changed",
+    "identity-changed",
+    "read-only",
+    "source-conflict",
+    "unverified",
+  ],
+  "command-claim": ["claimed", "replayed", "refused", "unverified"],
   "management-frame": ["not-written", "possibly-written", "acknowledged", "unconfirmed"],
   "business-frame": ["not-written", "possibly-written", "acknowledged", "unconfirmed"],
   recovery: ["resumed", "refused", "unconfirmed"],
@@ -367,6 +374,8 @@ const antigravityAdmissionChecks = [
   "initial-live",
   "eligibility",
   "dispatch-check",
+  "reattach-check",
+  "post-dispatch",
   "history",
 ] as const;
 type AntigravityAdmissionCheck = (typeof antigravityAdmissionChecks)[number];

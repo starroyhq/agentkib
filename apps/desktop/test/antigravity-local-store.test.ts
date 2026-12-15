@@ -27,6 +27,7 @@ import {
 import {
   AntigravityWriter,
   antigravityWriterPresent,
+  antigravityWriterEvidence,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import * as resolution from "../../../packages/backend/src/command-resolution";
@@ -181,6 +182,17 @@ describe("Antigravity App ownership without a per-session lock", () => {
     ).toBe(true);
     expect(antigravityWriterPresent("broken process snapshot", own)).toBeNull();
     expect(antigravityWriterPresent("", own)).toBeNull();
+  });
+
+  it("distinguishes missing process evidence, uncertain ownership, and known CLI ancestry", () => {
+    const own = (pid: number, executable: string) => pid === 101 && executable === "/fixture/agy";
+    const app = "102 1 /fixture/Antigravity.app/Contents/MacOS/Antigravity";
+    const nestedCli = "103 1 /fixture/Antigravity.app/Contents/Resources/bin/agy";
+    expect(antigravityWriterEvidence("malformed", own)).toBe("process-table-unverified");
+    expect(antigravityWriterEvidence(app, own)).toBe("ownership-unverified");
+    expect(antigravityWriterEvidence(app, own, true)).toBe("clear");
+    expect(antigravityWriterEvidence(nestedCli, own, true)).toBe("ownership-unverified");
+    expect(antigravityWriterEvidence(`101 ${process.pid} /fixture/agy`, own, true)).toBe("self");
   });
 
   it("exempts only a continuous chain to a registered CLI with the same executable", () => {

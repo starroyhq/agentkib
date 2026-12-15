@@ -950,6 +950,7 @@ export function SessionDirectory({
       </div>
       <SidebarWorkerDrawer
         model={drawerModel}
+        ready={directoryReady}
         sidebarActions={sidebarActions}
         access={hostAccess}
         directoryRef={directoryRef}

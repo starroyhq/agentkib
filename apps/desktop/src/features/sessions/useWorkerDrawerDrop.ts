@@ -156,6 +156,21 @@ export function useWorkerDrawerDrop({
   const hoverExpandTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mountedRef = useRef(true);
+  const modelKindRef = useRef(model.kind);
+  const ownerLeadId =
+    model.kind === "hidden" || model.kind === "disabled" ? undefined : model.ownerLead.id;
+  const dropScopeKey = ownerLeadId ?? model.kind;
+  const [trackedScopeKey, setTrackedScopeKey] = useState(dropScopeKey);
+  if (trackedScopeKey !== dropScopeKey) {
+    setTrackedScopeKey(dropScopeKey);
+    if (drawerDropState !== "idle") setDrawerDropState("idle");
+    if (dropRefusal !== undefined) setDropRefusal(undefined);
+    if (transientOverTenNotice) setTransientOverTenNotice(false);
+    if (activeDrag?.kind === "remove" && activeDrag.leadId !== ownerLeadId) {
+      setActiveDrag(null);
+      setUpperRemoveActive(false);
+    }
+  }
 
   useEffect(() => {
     mountedRef.current = true;
@@ -188,6 +203,27 @@ export function useWorkerDrawerDrop({
     setDrawerDropState("idle");
     setUpperRemoveActive(false);
   }, [clearHoverExpand]);
+
+  // Cancel stale hover-expand timers, cached assignment checks, and remove drags when the drawer
+  // hides, disables, or switches to another team so exiting drawers never trigger side effects.
+  useEffect(() => {
+    modelKindRef.current = model.kind;
+    clearHoverExpand();
+    clearTimeout(noticeTimerRef.current);
+    if (model.kind === "hidden" || model.kind === "disabled") {
+      assignCheckRef.current = null;
+      if (activeDragRef.current?.kind === "remove") {
+        activeDragRef.current = null;
+      }
+      return;
+    }
+    if (assignCheckRef.current && assignCheckRef.current.leadId !== ownerLeadId) {
+      assignCheckRef.current = null;
+    }
+    if (activeDragRef.current?.kind === "remove" && activeDragRef.current.leadId !== ownerLeadId) {
+      activeDragRef.current = null;
+    }
+  }, [clearHoverExpand, model.kind, ownerLeadId]);
 
   const prefetchAssignOptions = useCallback(
     (leadId: string, candidate: ConversationSessionSummary, dragId: number) => {
@@ -325,6 +361,11 @@ export function useWorkerDrawerDrop({
 
   const handleDrawerDragOver = useCallback(
     (event: DragEvent) => {
+      if (model.kind === "hidden" || model.kind === "disabled") {
+        clearHoverExpand();
+        setDrawerDropState("idle");
+        return;
+      }
       const drag = activeDragRef.current;
       if (!drag) return;
       if (drag.kind === "remove") {
@@ -346,13 +387,18 @@ export function useWorkerDrawerDrop({
       if (!drawerOpen && hoverExpandTimerRef.current === undefined) {
         hoverExpandTimerRef.current = setTimeout(() => {
           hoverExpandTimerRef.current = undefined;
-          if (mountedRef.current && activeDragRef.current?.kind === "assign") {
+          if (
+            mountedRef.current &&
+            activeDragRef.current?.kind === "assign" &&
+            modelKindRef.current !== "hidden" &&
+            modelKindRef.current !== "disabled"
+          ) {
             setDrawerOpen(true);
           }
         }, COLLAPSED_HOVER_EXPAND_MS);
       }
     },
-    [canAcceptCurrentAssign, clearHoverExpand, drawerOpen, setDrawerOpen],
+    [canAcceptCurrentAssign, clearHoverExpand, drawerOpen, model.kind, setDrawerOpen],
   );
 
   const handleDrawerDragLeave = useCallback(

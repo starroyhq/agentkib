@@ -103,14 +103,19 @@ function locationStamp(file: string, trackContents = false) {
   ];
 }
 
-function expandSqliteUserHome(value: string, environment: NodeJS.ProcessEnv) {
-  const windows = process.platform === "win32";
+export function expandSqliteUserHome(
+  value: string,
+  environment: NodeJS.ProcessEnv,
+  platform = process.platform,
+) {
+  const windows = platform === "win32";
+  const paths = windows ? path.win32 : path.posix;
   const prefix = /^~(?:\/+|$)/.exec(value) ?? (windows ? /^~\\+/.exec(value) : null);
   if (!prefix) return value;
   // Codex uses the service's HOME on Unix and the OS user profile on Windows.
   const home = (!windows && environment.HOME) || os.userInfo().homedir;
-  if (!path.isAbsolute(home)) throw new Error("account_unavailable");
-  return path.resolve(home, value.slice(prefix[0].length));
+  if (!paths.isAbsolute(home)) throw new Error("account_unavailable");
+  return paths.resolve(home, value.slice(prefix[0].length));
 }
 
 function accountStateIndexHome(home: string, configFile: string, environment: NodeJS.ProcessEnv) {

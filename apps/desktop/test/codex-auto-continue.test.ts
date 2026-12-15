@@ -43,6 +43,7 @@ import {
   CodexAppServerSession,
   CodexAppServerTimeout,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import { expandSqliteUserHome } from "../../../packages/backend/src/agents/codex/codex-account-activity";
 import { CodexCatalogCache } from "../../../packages/backend/src/agents/codex/codex-catalog-cache";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import {
@@ -1630,10 +1631,28 @@ describe("Codex account launch guard", () => {
     }
   });
 
+  it.each(["~/data", "~\\data"])(
+    "expands Windows SQLite path %s using the OS profile despite an overridden HOME",
+    (configured) => {
+      const profile = String.raw`C:\profile`;
+      const home = String.raw`D:\service`;
+      vi.spyOn(os, "userInfo").mockReturnValue({ ...os.userInfo(), homedir: profile });
+      expect(
+        expandSqliteUserHome(configured, { HOME: home, USERPROFILE: String.raw`E:\env` }, "win32"),
+      ).toBe(String.raw`C:\profile\data`);
+    },
+  );
+
+  it("uses the Codex service HOME for Unix SQLite paths when it differs from the OS profile", () => {
+    vi.spyOn(os, "userInfo").mockReturnValue({ ...os.userInfo(), homedir: "/os-home" });
+    expect(expandSqliteUserHome("~/data", { HOME: "/service-home" }, "linux")).toBe(
+      "/service-home/data",
+    );
+  });
+
   it.each([
     ["TOML", "~/data"],
     ["environment", "~/data"],
-    ...(process.platform === "win32" ? ([["TOML", "~\\data"]] as const) : []),
   ] as const)(
     "checks the %s SQLite directory %s relative to the native user's home",
     async (source, configured) => {
@@ -1642,8 +1661,10 @@ describe("Codex account launch guard", () => {
         undefined,
         source === "environment" ? { CODEX_SQLITE_HOME: configured } : {},
       );
-      if (process.platform === "win32")
-        vi.spyOn(os, "userInfo").mockReturnValue({ ...os.userInfo(), homedir: f.root });
+      vi.spyOn(os, "userInfo").mockReturnValue({
+        ...os.userInfo(),
+        homedir: process.platform === "win32" ? f.root : path.join(f.root, "system-profile"),
+      });
       if (source === "TOML")
         writeFileSync(
           path.join(f.home, "config.toml"),

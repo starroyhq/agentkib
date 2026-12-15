@@ -62,11 +62,12 @@ function observe(
   const identity = JSON.stringify([lead.createdAt, lead.revision, scope, row, dispatch]);
   if (!row) {
     // The host queue and opened turn have independent evidence, even without the dispatch row.
-    const { started, queue } = workerDispatchCounterevidence(db, scope);
+    const counterevidence = dispatch ?? workerDispatchCounterevidence(db, scope);
     if (
       lead.paused ||
-      started ||
-      hasQueueCounterevidence(queue) ||
+      counterevidence.started ||
+      hasQueueCounterevidence(counterevidence.queue) ||
+      (counterevidence.taskSource !== null && counterevidence.taskSource !== scope.source) ||
       (dispatch && dispatch.source !== scope.source) ||
       dispatch?.started ||
       dispatch?.status === "sent" ||
@@ -74,7 +75,10 @@ function observe(
       dispatch?.item
     )
       return;
-    return { identity, receipt: { status: "missing" } };
+    return {
+      identity: JSON.stringify([identity, counterevidence]),
+      receipt: { status: "missing" },
+    };
   }
   if (
     row.device_id !== deviceId ||

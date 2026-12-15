@@ -161,6 +161,8 @@ export async function readWorkerSendReceipt(
     observation?.hasClaim === false &&
     recorded !== undefined &&
     !observation.counterevidence.started &&
+    (observation.counterevidence.taskSource === null ||
+      observation.counterevidence.taskSource === scoped.source) &&
     !hasQueueCounterevidence(observation.counterevidence.queue) &&
     !recorded?.item &&
     lastSend(after)?.outcome === "refused" &&

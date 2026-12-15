@@ -2820,71 +2820,80 @@ it.each([
   },
 );
 
-it("keeps the original review attempt when the refusal is invalidated before replacement", async () => {
-  const f = fixture();
-  const { sessionId } = await f.create();
-  await f.finishTurn(sessionId);
-  const { sessionId: author } = await f.create();
-  await f.finishTurn(author);
-  const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage(), undefined, author);
-  const firstFrame = f.writes.length;
-  worker.control.mockResolvedValueOnce({ accepted: false, controlOutcome: "unknown" });
-  vi.useFakeTimers({ toFake: ["Date"] });
-  try {
-    const exchange = await worker.review();
-    const requestId = String(worker.control.mock.calls[0]?.[0].requestId);
-    const { runtimeBootId } = await f.live(sessionId);
-    claimManagedCommand(f.data, requestId, sessionId, "fixture", deviceId, {
-      operation: "send",
-      workspaceId,
-      runtimeBootId,
-      executionMode: "antigravity-acp-managed",
-    });
-    dispatchManagedCommand(f.data, requestId);
-    finishManagedCommand(f.data, requestId, {
-      accepted: false,
-      controlOutcome: "not-dispatched",
-      requestId,
-      sessionId,
-      runtimeBootId,
-    });
-    const replace = WorkerReviewLedger.prototype.replace;
-    let invalidated = false;
-    vi.spyOn(WorkerReviewLedger.prototype, "replace").mockImplementation(function (
-      this: WorkerReviewLedger,
-      ...args
-    ) {
-      if (
-        args[0].delivery.requestId === requestId &&
-        args[1].delivery.attempt > args[0].delivery.attempt
+it.each(["receipt cleared", "task source changed", "task removed"] as const)(
+  "keeps the original review attempt when its evidence changes before replacement (%s)",
+  async (change) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { sessionId: author } = await f.create();
+    await f.finishTurn(author);
+    const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage(), undefined, author);
+    const firstFrame = f.writes.length;
+    worker.control.mockResolvedValueOnce({ accepted: false, controlOutcome: "unknown" });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const exchange = await worker.review();
+      const requestId = String(worker.control.mock.calls[0]?.[0].requestId);
+      const { runtimeBootId } = await f.live(sessionId);
+      claimManagedCommand(f.data, requestId, sessionId, "fixture", deviceId, {
+        operation: "send",
+        workspaceId,
+        runtimeBootId,
+        executionMode: "antigravity-acp-managed",
+      });
+      dispatchManagedCommand(f.data, requestId);
+      finishManagedCommand(f.data, requestId, {
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        requestId,
+        sessionId,
+        runtimeBootId,
+      });
+      const replace = WorkerReviewLedger.prototype.replace;
+      let invalidated = false;
+      vi.spyOn(WorkerReviewLedger.prototype, "replace").mockImplementation(function (
+        this: WorkerReviewLedger,
+        ...args
       ) {
-        const db = openManagedLedger(f.data)!;
-        try {
-          db.prepare("UPDATE managed_commands SET result=NULL WHERE request_id=?").run(requestId);
-          invalidated = true;
-        } finally {
-          db.close();
+        if (
+          args[0].delivery.requestId === requestId &&
+          args[1].delivery.attempt > args[0].delivery.attempt
+        ) {
+          const db = openManagedLedger(f.data)!;
+          try {
+            const changeSql = {
+              "receipt cleared": "UPDATE managed_commands SET result=NULL WHERE request_id=?",
+              "task source changed":
+                "UPDATE orchestration_worker_tasks SET source='worker-send' WHERE request_id=?",
+              "task removed": "DELETE FROM orchestration_worker_tasks WHERE request_id=?",
+            };
+            expect(db.prepare(changeSql[change]).run(requestId).changes).toBe(1);
+            invalidated = true;
+          } finally {
+            db.close();
+          }
         }
-      }
-      return replace.apply(this, args);
-    });
-    vi.setSystemTime(Date.now() + 20_000);
-    await worker.catchUp();
-    expect(invalidated).toBe(true);
-    expect(await worker.reviewStatus(exchange)).toBe("unknown");
-    vi.setSystemTime(Date.now() + 40_000);
-    await worker.catchUp();
-    expect(worker.control).toHaveBeenCalledOnce();
-    expect(f.writes.slice(firstFrame).filter(({ method }) => method === "session/prompt")).toEqual(
-      [],
-    );
-    expect(await worker.read(requestId)).toMatchObject({
-      receipt: { requestId, controlOutcome: "unknown" },
-    });
-  } finally {
-    vi.useRealTimers();
-  }
-});
+        return replace.apply(this, args);
+      });
+      vi.setSystemTime(Date.now() + 20_000);
+      await worker.catchUp();
+      expect(invalidated).toBe(true);
+      expect(await worker.reviewStatus(exchange)).toBe("unknown");
+      vi.setSystemTime(Date.now() + 40_000);
+      await worker.catchUp();
+      expect(worker.control).toHaveBeenCalledOnce();
+      expect(
+        f.writes.slice(firstFrame).filter(({ method }) => method === "session/prompt"),
+      ).toEqual([]);
+      expect(await worker.read(requestId)).toMatchObject({
+        receipt: { requestId, controlOutcome: "unknown" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it.each([
   { review: false, cold: false, disconnect: false },

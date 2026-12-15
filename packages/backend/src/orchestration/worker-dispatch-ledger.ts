@@ -93,6 +93,7 @@ const MAX_DISPATCHES_PER_LEAD = 2_000;
 type RecordedWorkerDispatch = DispatchEvidence & {
   operation: unknown;
   source: unknown;
+  taskSource: string | null;
 };
 type StoredWorkerDispatch = RecordedWorkerDispatch & {
   lead_id: string;
@@ -130,6 +131,7 @@ export function matchesWorkerControlReceipt(
     typeof receipt.operation === "string" &&
     operations.includes(receipt.operation) &&
     (!scope.source || !dispatch || dispatch.source === scope.source) &&
+    (!dispatch || dispatch.taskSource === null || dispatch.taskSource === dispatch.source) &&
     (scope.agent && readWorkerReceiptOperation(receipt.operation)
       ? !!dispatch &&
         dispatch.operation === receipt.operation &&
@@ -172,6 +174,15 @@ export function workerReceiptVerdict(
     return "unknown";
   const operation = readWorkerReceiptOperation(receipt.operation);
   const { runtimeBootId, executionMode, workspaceId } = receipt;
+  // A settled refusal can permit another review attempt. It must also attest to
+  // the currently registered task, even when the dispatch projection survives.
+  if (
+    operation &&
+    receipt.status === "not-dispatched" &&
+    dispatch?.source === "host-forwarded" &&
+    dispatch.taskSource !== dispatch.source
+  )
+    return "unknown";
   if (
     operation &&
     scope.agent &&
@@ -230,21 +241,23 @@ export function workerDispatchCounterevidence(
   },
   executionId?: string,
 ) {
-  const started =
-    hasWorkerTasksTable(db) &&
-    db
-      .prepare(`SELECT 1 FROM orchestration_worker_tasks
-      WHERE request_id=? AND turn_id IS NOT NULL AND (? IS NULL OR lead_id=?)
-        AND (? IS NULL OR lane_id=?)`)
-      .get(
-        scope.requestId,
-        scope.leadId ?? null,
-        scope.leadId ?? null,
-        scope.laneId ?? null,
-        scope.laneId ?? null,
-      ) !== undefined;
+  const tasks = hasWorkerTasksTable(db)
+    ? db
+        .prepare(`SELECT source, turn_id FROM orchestration_worker_tasks
+        WHERE request_id=? AND (? IS NULL OR lead_id=?) AND (? IS NULL OR lane_id=?)
+        ORDER BY turn_id IS NULL LIMIT 2`)
+        .all(
+          scope.requestId,
+          scope.leadId ?? null,
+          scope.leadId ?? null,
+          scope.laneId ?? null,
+          scope.laneId ?? null,
+        )
+    : [];
+  const source = tasks.length === 1 ? tasks[0]?.source : null;
   return {
-    started,
+    started: tasks.some(({ turn_id }) => turn_id !== null),
+    taskSource: typeof source === "string" ? source : null,
     queue: workerQueueEvidence(db, scope.sessionId, scope.deviceId, scope.requestId, executionId),
   };
 }

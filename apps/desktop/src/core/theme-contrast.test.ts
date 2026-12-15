@@ -304,6 +304,7 @@ function withoutResizeObserverBoxOptions(path: string, source: string) {
   };
   let scope: Scope = { bindings: new Map(), varScope: true };
   const calls: { call: ESTree.CallExpression; scope: Scope }[] = [];
+  const firstCases = new WeakSet<ESTree.SwitchCase>();
   const enter = (varScope = false) => {
     scope = { parent: scope, bindings: new Map(), varScope };
   };
@@ -343,8 +344,16 @@ function withoutResizeObserverBoxOptions(path: string, source: string) {
     "BlockStatement:exit": leave,
     StaticBlock: () => enter(true),
     "StaticBlock:exit": leave,
-    SwitchStatement: block,
-    "SwitchStatement:exit": leave,
+    SwitchStatement({ cases: [first] }) {
+      if (first) firstCases.add(first);
+    },
+    SwitchCase(node) {
+      // The discriminant is visited in the outer scope before entering the shared case scope.
+      if (firstCases.has(node)) block();
+    },
+    "SwitchStatement:exit"({ cases }) {
+      if (cases.length) leave();
+    },
     ForStatement: block,
     "ForStatement:exit": leave,
     ForInStatement: block,
@@ -401,32 +410,56 @@ function withoutResizeObserverBoxOptions(path: string, source: string) {
       if (binding !== undefined) return binding;
     }
   }
-  function isNativeObserver(value: ESTree.Expression, at: Scope) {
-    if (
-      value.type === "ConditionalExpression" &&
-      ((value.alternate.type === "Literal" && value.alternate.value === null) ||
-        (value.alternate.type === "Identifier" &&
-          value.alternate.name === "undefined" &&
-          bindingOf("undefined", at) === undefined))
-    )
-      value = value.consequent;
+  function runtimeExpression(value: ESTree.Expression): ESTree.Expression {
+    switch (value.type) {
+      case "TSAsExpression":
+      case "TSNonNullExpression":
+      case "TSSatisfiesExpression":
+      case "TSTypeAssertion":
+      case "TSInstantiationExpression":
+        return runtimeExpression(value.expression);
+      default:
+        return value;
+    }
+  }
+  function isEmptyBranch(expression: ESTree.Expression, at: Scope) {
+    const value = runtimeExpression(expression);
     return (
-      value.type === "NewExpression" &&
-      value.callee.type === "Identifier" &&
-      value.callee.name === "ResizeObserver" &&
+      (value.type === "Literal" && value.value === null) ||
+      (value.type === "Identifier" &&
+        value.name === "undefined" &&
+        bindingOf("undefined", at) === undefined)
+    );
+  }
+  function isNativeObserver(expression: ESTree.Expression, at: Scope): boolean {
+    const value = runtimeExpression(expression);
+    if (value.type === "ConditionalExpression") {
+      const { consequent, alternate } = value;
+      if (isEmptyBranch(consequent, at)) return isNativeObserver(alternate, at);
+      return isEmptyBranch(alternate, at) && isNativeObserver(consequent, at);
+    }
+    if (value.type !== "NewExpression") return false;
+    const constructor = runtimeExpression(value.callee);
+    return (
+      constructor.type === "Identifier" &&
+      constructor.name === "ResizeObserver" &&
       bindingOf("ResizeObserver", at) === undefined
     );
   }
   function isObserverReceiver(receiver: ESTree.Expression, at: Scope) {
-    if (receiver.type === "NewExpression") return isNativeObserver(receiver, at);
-    if (receiver.type !== "Identifier") return false;
-    const binding = bindingOf(receiver.name, at);
+    const value = runtimeExpression(receiver);
+    if (value.type === "NewExpression") return isNativeObserver(value, at);
+    if (value.type !== "Identifier") return false;
+    const binding = bindingOf(value.name, at);
     return !!binding && isNativeObserver(binding.init, binding.scope);
   }
 
   const ignored: ESTree.Span[] = [];
   for (const {
-    call: { callee, arguments: args },
+    call: {
+      callee,
+      arguments: [, argument],
+    },
     scope,
   } of calls) {
     if (
@@ -435,24 +468,34 @@ function withoutResizeObserverBoxOptions(path: string, source: string) {
       callee.object.type === "Super" ||
       callee.property.type !== "Identifier" ||
       callee.property.name !== "observe" ||
-      args[1]?.type !== "ObjectExpression" ||
+      !argument ||
+      argument.type === "SpreadElement" ||
       !isObserverReceiver(callee.object, scope)
     )
       continue;
-    for (const option of args[1].properties) {
+    const options = runtimeExpression(argument);
+    if (options.type !== "ObjectExpression") continue;
+    for (const option of options.properties) {
       if (
-        option.type === "Property" &&
-        !option.computed &&
-        ((option.key.type === "Identifier" && option.key.name === "box") ||
-          (option.key.type === "Literal" && option.key.value === "box")) &&
-        ((option.value.type === "Literal" && option.value.value === "border-box") ||
-          (option.value.type === "TemplateLiteral" &&
-            option.value.expressions.length === 0 &&
-            option.value.quasis[0]?.value.cooked === "border-box"))
+        option.type !== "Property" ||
+        option.computed ||
+        !(
+          (option.key.type === "Identifier" && option.key.name === "box") ||
+          (option.key.type === "Literal" && option.key.value === "box")
+        )
       )
-        ignored.push(option.value);
+        continue;
+      const value = runtimeExpression(option.value);
+      if (
+        (value.type === "Literal" && value.value === "border-box") ||
+        (value.type === "TemplateLiteral" &&
+          value.expressions.length === 0 &&
+          value.quasis[0]?.value.cooked === "border-box")
+      )
+        ignored.push(value);
     }
   }
+
   for (const { start, end } of ignored.sort((a, b) => b.start - a.start)) {
     source = source.slice(0, start) + source.slice(end);
   }
@@ -622,6 +665,8 @@ it.each([
   'const observer = makeClassObserver(); observer.observe(content, { box: "border-box" });',
   'function render(resize: ClassObserver) { resize.observe(content, { box: "border-box" }); }',
   'const target = active ? new ResizeObserver(fn) : makeObserver(); target.observe(content, { box: "border-box" });',
+  'const target = active ? makeObserver() as ResizeObserver : new ResizeObserver(fn); target.observe(content, { box: "border-box" });',
+  'function render(undefined: ClassObserver) { const target = active ? undefined : new ResizeObserver(fn); target.observe(content, { box: "border-box" }); }',
   `function render() {
     class ResizeObserver {
       observe(_: Element, styles: { box: string }) {
@@ -652,6 +697,60 @@ it.each([
     "desktop @theme is missing --color-box used in reader.tsx",
     "web @theme is missing --color-box used in reader.tsx",
   ]);
+});
+
+it.each([
+  [
+    "native constructor in the second branch, as in windowed-session-rows",
+    'const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(schedule); resize?.observe(scroll, { box: "border-box" });',
+  ],
+  [
+    "null in the first branch",
+    'const resize = unavailable ? null : new ResizeObserver(schedule); resize?.observe(scroll, { box: "border-box" });',
+  ],
+  [
+    "satisfies around the options",
+    'new ResizeObserver(schedule).observe(scroll, { box: "border-box" } satisfies ResizeObserverOptions);',
+  ],
+  [
+    "as const around the box value",
+    'new ResizeObserver(schedule).observe(scroll, { box: "border-box" as const });',
+  ],
+] as const)("ignores native observer options with %s", async (_label, source) => {
+  const surfaces = ["desktop", "web"].map((name) => ({ name, theme: {}, palettes: [] }));
+  expect(await missingSharedColors([{ path: "reader.tsx", source }], surfaces)).toEqual([]);
+});
+
+it("resolves an observer in a switch discriminant outside the shared case scope", async () => {
+  const surfaces = ["desktop", "web"].map((name) => ({ name, theme: {}, palettes: [] }));
+  const source = (outerBox: string) => `
+    const ro = {
+      observe(_target: Element, styles: { box: string }) {
+        return <div className={styles.box} />;
+      },
+    };
+    export function render(content: Element) {
+      const items = [];
+      switch (items.push(ro.observe(content, { "box": "${outerBox}" }))) {
+        case 1:
+          const ro = new ResizeObserver(() => {});
+          ro.observe(content, { box: "border-box" });
+          break;
+      }
+      return items;
+    }
+  `;
+  expect
+    .soft(
+      await missingSharedColors([{ path: "reader.tsx", source: source("border-box") }], surfaces),
+    )
+    .toEqual([
+      "desktop @theme is missing --color-box used in reader.tsx",
+      "web @theme is missing --color-box used in reader.tsx",
+    ]);
+  expect(
+    await missingSharedColors([{ path: "reader.tsx", source: source("regular") }], surfaces),
+  ).toEqual([]);
 });
 
 it("reports a quoted class option passed to a module-local ResizeObserver", async () => {

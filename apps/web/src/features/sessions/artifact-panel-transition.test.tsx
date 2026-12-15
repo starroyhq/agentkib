@@ -73,7 +73,7 @@ function mockDockMotion(reduced = false) {
     value: function (this: HTMLElement) {
       if (this.id !== "conversation-files") return measure.call(this);
       const maxWidth = this.style.maxWidth;
-      return new DOMRect(0, 0, maxWidth.endsWith("px") ? parseFloat(maxWidth) : 360, 800);
+      return new DOMRect(0, 0, maxWidth.endsWith("px") ? parseFloat(maxWidth) : 460, 800);
     },
   });
   const wide = Object.assign(new EventTarget(), { matches: true });
@@ -164,10 +164,10 @@ function mockDockMotion(reduced = false) {
 }
 
 it.each([
-  [1114, false],
-  [1176, true],
+  [1214, false],
+  [1276, true],
 ] as const)(
-  "reserves room for the opening 360px file panel before the first resize at %ipx",
+  "reserves room for the opening 460px file panel before the first resize at %ipx",
   (width, stays) => {
     const slides = mockDockMotion();
     const widths = vi
@@ -295,8 +295,8 @@ it("moves the dock once, even if the file list arrives mid-slide, and keeps it u
     easing: "cubic-bezier(0.22, 1, 0.36, 1)",
   });
   expect(slides[0].frames).toMatchObject({
-    maxWidth: ["0px", "360px"],
-    "--artifact-slide-width": ["360px", "360px"],
+    maxWidth: ["0px", "460px"],
+    "--artifact-slide-width": ["460px", "460px"],
   });
   expect(screen.getByText("Loading")).toBeVisible();
   update(true, "report.txt");
@@ -308,7 +308,7 @@ it("moves the dock once, even if the file list arrives mid-slide, and keeps it u
   expect(screen.getByText("report.txt")).toBeVisible();
   expect(slides[1].element).toBe(column());
   expect(slides[1].timing).toEqual(slides[0].timing);
-  expect(slides[1].frames.maxWidth).toEqual(["360px", "0px"]);
+  expect(slides[1].frames.maxWidth).toEqual(["460px", "0px"]);
   act(() => slides[1].onfinish?.());
   expect(column()).toBeNull();
 });
@@ -366,11 +366,11 @@ function observeDockWidths() {
 }
 
 it.each([
-  { reserved: 12, target: 360, record: true },
-  { reserved: 150, target: 360, record: true },
-  { reserved: 44, target: 360 },
+  { reserved: 12, target: 460, record: true },
+  { reserved: 150, target: 460, record: true },
+  { reserved: 44, target: 460 },
   { reserved: 48, target: 320 },
-  { reserved: 182, target: 360 },
+  { reserved: 182, target: 460 },
   { reserved: 182, target: 320 },
 ])(
   "fades the divider over the visible travel of a $target px dock with $reserved px reserved",
@@ -452,14 +452,14 @@ it("leaves 420px for conversation even during a constrained dock slide", () => {
 });
 
 it.each([
-  { before: 999, after: 1447, step: 160 },
-  { before: 1447, after: 999, step: 140 },
-  { before: 1447, after: 999, step: 380 },
-  { before: 1447, after: 999, step: 380, resizeDuring: 1447 },
-  { before: 1447, after: 999, step: 380, reverseAfter: 1447 },
+  { before: 999, after: 1447, step: 60 },
+  { before: 1447, after: 999, step: 40 },
+  { before: 1447, after: 999, step: 280 },
+  { before: 1447, after: 999, step: 280, resizeDuring: 1447 },
+  { before: 1447, after: 999, step: 280, reverseAfter: 1447 },
   // Returning to the same stage can produce the library's last reported percentage.
-  { before: 999, after: 1447, step: 160, resizeDuring: 999 },
-  { before: 999, after: 1447, step: 160, resizeDuring: 899 },
+  { before: 999, after: 1447, step: 60, resizeDuring: 999 },
+  { before: 999, after: 1447, step: 60, resizeDuring: 899 },
 ])(
   "fits a reopened dock to the same width used by its animation ($before to $after, mid-travel $resizeDuring, reversal $reverseAfter)",
   async ({ before, after, step, resizeDuring, reverseAfter }) => {
@@ -471,15 +471,15 @@ it.each([
     });
     vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
       function (this: HTMLElement) {
-        if (this.id === "conversation") return available - 360;
-        if (this.id === "conversation-files") return 360;
+        if (this.id === "conversation") return available - 460;
+        if (this.id === "conversation-files") return 460;
         return 1;
       },
     );
     vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
       function (this: HTMLElement) {
-        if (this.id === "conversation-files") return available - 359;
-        return this.hasAttribute("data-separator") ? available - 360 : 0;
+        if (this.id === "conversation-files") return available - 459;
+        return this.hasAttribute("data-separator") ? available - 460 : 0;
       },
     );
 
@@ -488,7 +488,7 @@ it.each([
     act(() => slides[0].onfinish?.());
     const dock = column()!;
     const handle = dock.previousElementSibling!;
-    const x = available - 360;
+    const x = available - 460;
     const pointer = { pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: 10 };
     vi.spyOn(handle, "getBoundingClientRect").mockReturnValue(new DOMRect(x, 0, 1, 600));
     const layoutWidth = () => (Number(column()!.style.flexGrow) * available) / 100;
@@ -500,7 +500,7 @@ it.each([
     fireEvent.pointerMove(handle, { ...pointer, clientX: x - step });
     fireEvent.pointerUp(handle, { ...pointer, clientX: x - step, buttons: 0 });
     const preferred = layoutWidth();
-    expect(preferred).toBeCloseTo(360 + step);
+    expect(preferred).toBeCloseTo(460 + step);
     resize(preferred);
 
     update(false);
@@ -891,7 +891,7 @@ it.each(["HTML", "web page"] as const)(
 it.each([815, 816, 817])(
   "reopens a resized file column with %ipx using settled activity hysteresis",
   async (net) => {
-    const available = 1204;
+    const available = 1304;
     vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
       return this.hasAttribute("data-group")
         ? available + 1
@@ -901,14 +901,14 @@ it.each([815, 816, 817])(
     });
     vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
       function (this: HTMLElement) {
-        if (this.id === "conversation-files") return 360;
-        return this.id === "conversation" ? available - 360 : 1;
+        if (this.id === "conversation-files") return 460;
+        return this.id === "conversation" ? available - 460 : 1;
       },
     );
     vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
       function (this: HTMLElement) {
-        if (this.hasAttribute("data-separator")) return available - 360;
-        return this.id === "conversation-files" ? available - 359 : 0;
+        if (this.hasAttribute("data-separator")) return available - 460;
+        return this.id === "conversation-files" ? available - 459 : 0;
       },
     );
     const dock = renderActivityDock({ files: true });
@@ -917,12 +917,12 @@ it.each([815, 816, 817])(
     dock.resize.conversation(available);
     dock.openFileBrowser();
     await settle();
-    dock.resize.conversation(available - 360);
+    dock.resize.conversation(available - 460);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
 
-    const grip = mockDockGrip(dock.column()!, 360, available);
+    const grip = mockDockGrip(dock.column()!, 460, available);
     grip.down();
-    expect(grip.move(available - 360 - net)).toBeCloseTo(available - net, 1);
+    expect(grip.move(available - 460 - net)).toBeCloseTo(available - net, 1);
     grip.up();
     dock.resize.conversation(net);
     expect(toggle).toHaveAttribute("aria-expanded", String(net >= 816));
@@ -951,7 +951,7 @@ it.each(
   "uses the settled file width on Reader remount ($room, reduced motion $reduced)",
   async ({ room, reduced }) => {
     let net = 799;
-    let complete = net + 360;
+    let complete = net + 460;
     vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
       if (this.id === "conversation") return net;
       return this.hasAttribute("data-group") ? complete : 0;
@@ -966,7 +966,7 @@ it.each(
     dock.resize.conversation(799);
     const toggle = screen.getByRole("button", { name: "Session activities" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    complete = room + 360;
+    complete = room + 460;
     net = reduced ? room : complete;
     dock.switchWithFiles("next");
     dock.resize.conversation(net);
@@ -990,9 +990,9 @@ it.each([false, true])(
       expect(slides).toHaveLength(reduced ? 0 : index + 1);
       if (!reduced) {
         expect(slides[index].element).toBe(column());
-        expect(slides[index].frames.maxWidth).toEqual(["0px", "360px"]);
+        expect(slides[index].frames.maxWidth).toEqual(["0px", "460px"]);
         act(() => slides[index].onfinish?.());
-        resize(360);
+        resize(460);
       }
 
       open("Other record");
@@ -1002,10 +1002,10 @@ it.each([false, true])(
       back();
       if (!reduced) {
         const exit = slides[index + 1];
-        expect(exit?.frames.maxWidth).toEqual(["360px", "0px"]);
+        expect(exit?.frames.maxWidth).toEqual(["460px", "0px"]);
         expect(exit.element).toBe(column());
         expect(exit.timing).toEqual(slides[index].timing);
-        expect(toolbarWidth()).toBe("360px");
+        expect(toolbarWidth()).toBe("460px");
         resize(120);
         expect(toolbarWidth()).toBe("120px");
         expect(screen.getByText("Other record", { selector: "h3" })).toBeInTheDocument();
@@ -1033,7 +1033,7 @@ it.each(["revoke access", "switch session"] as const)(
     expect(screen.getByRole("button", { name: "Back" })).toHaveFocus();
     expect(slides[1].cancel).toHaveBeenCalled();
     expect(slides[1].onfinish).toBeNull();
-    expect(slides[2].frames.maxWidth).toEqual(["120px", "360px"]);
+    expect(slides[2].frames.maxWidth).toEqual(["120px", "460px"]);
     column()!.style.removeProperty("max-width");
     act(() => slides[2].onfinish?.());
     back();
@@ -1057,7 +1057,7 @@ it.each([false, true])(
     expect(await screen.findByText("Loaded output body")).toBeVisible();
     if (!reduced) {
       act(() => dock.slides[0].onfinish?.());
-      dock.resize(360);
+      dock.resize(460);
     }
 
     dock.back();
@@ -1065,8 +1065,8 @@ it.each([false, true])(
       expect(dock.slides).toHaveLength(2);
       const exit = dock.slides[1];
       expect(exit.element).toBe(dock.column());
-      expect(exit.frames.maxWidth).toEqual(["360px", "0px"]);
-      expect(dock.toolbarWidth()).toBe("360px");
+      expect(exit.frames.maxWidth).toEqual(["460px", "0px"]);
+      expect(dock.toolbarWidth()).toBe("460px");
       dock.resize(120);
       expect(dock.toolbarWidth()).toBe("120px");
       expect(screen.getByText("Loaded output body")).toBeVisible();
@@ -1111,7 +1111,7 @@ it("keeps the loading frame on Back, drops a late output response and resumes fr
   await dock.openOutput();
   expect(dock.slides[1].cancel).toHaveBeenCalled();
   expect(dock.slides[1].onfinish).toBeNull();
-  expect(dock.slides[2].frames.maxWidth).toEqual(["120px", "360px"]);
+  expect(dock.slides[2].frames.maxWidth).toEqual(["120px", "460px"]);
   expect(await screen.findByText("Reopened output body")).toBeVisible();
   expect(readText).toHaveBeenCalledTimes(2);
   dock.column()!.style.removeProperty("max-width");
@@ -1156,7 +1156,7 @@ it("releases an activity HTML document immediately while the column slides out",
   act(() => dock.slides[0].onfinish?.());
 
   dock.back();
-  expect(dock.slides[1].frames.maxWidth).toEqual(["360px", "0px"]);
+  expect(dock.slides[1].frames.maxWidth).toEqual(["460px", "0px"]);
   expect(dock.column()!.querySelector("iframe")).toBeNull();
   expect(screen.getByText(artifact.name, { selector: "h3" })).toBeVisible();
   expect(dock.request.mock.calls.filter(([path]) => path === "artifact-tickets")).toHaveLength(1);
@@ -1176,11 +1176,11 @@ it.each([
     const reads = () => dock.request.mock.calls.filter(([route]) => route.startsWith(path));
     expect(reads()).toHaveLength(1);
     act(() => dock.slides[0].onfinish?.());
-    dock.resize(360);
+    dock.resize(460);
 
     dock.back();
     const exit = dock.slides[1];
-    expect(exit.frames.maxWidth).toEqual(["360px", "0px"]);
+    expect(exit.frames.maxWidth).toEqual(["460px", "0px"]);
     dock.settings(true);
     expect(dock.column()).toBeNull();
     expect(exit.cancel).toHaveBeenCalledOnce();
@@ -1287,7 +1287,7 @@ it("only mounts HTML for the current opening when the same output is selected du
     await dock.openOutput();
     expect(readTicket).toHaveBeenCalledTimes(2);
     expect(exit.cancel).toHaveBeenCalledOnce();
-    expect(dock.slides[2].frames.maxWidth).toEqual(["120px", "360px"]);
+    expect(dock.slides[2].frames.maxWidth).toEqual(["120px", "460px"]);
     expect(exit.onfinish).toBeNull();
     act(() => finish?.());
     expect(mounted).toEqual([freshTicket("first").url]);
@@ -1311,14 +1311,14 @@ it("returns to the same underlying file tab without animating the column", async
   expect(tab).toHaveAttribute("aria-selected", "true");
   act(() => dock.slides[0].onfinish?.());
   const column = dock.column();
-  dock.resize(360);
+  dock.resize(460);
 
   await dock.openOutput();
   expect(await screen.findByText("Loaded output body")).toBeVisible();
   dock.back();
 
   expect(dock.column()).toBe(column);
-  expect(dock.toolbarWidth()).toBe("360px");
+  expect(dock.toolbarWidth()).toBe("460px");
   expect(dock.slides).toHaveLength(1);
   expect(screen.getByRole("tab", { name: "Project files", selected: true })).toBe(tab);
   expect(screen.queryByText("Loaded output body")).toBeNull();
@@ -1336,7 +1336,7 @@ it("reverses an activity exit when opening the file browser during it", async ()
   dock.openFileBrowser();
   expect(dock.column()).toBe(column);
   expect(dock.slides[1].cancel).toHaveBeenCalled();
-  expect(dock.slides[2].frames.maxWidth).toEqual(["120px", "360px"]);
+  expect(dock.slides[2].frames.maxWidth).toEqual(["120px", "460px"]);
   expect(await screen.findByRole("tab", { name: "Project files" })).toBeVisible();
   expect(screen.queryByText("Loaded output body")).toBeNull();
 });
@@ -1426,7 +1426,7 @@ it.each([
     const original = column();
     original.style.maxWidth = "188.5px";
     show(true, target);
-    expect(slides[2].frames.maxWidth).toEqual(["188.5px", "360px"]);
+    expect(slides[2].frames.maxWidth).toEqual(["188.5px", "460px"]);
     expect(column()).toBe(original);
     expect(slides[1].onfinish).toBeNull();
     expect(preview).not.toBeInTheDocument();
@@ -1456,7 +1456,7 @@ it("takes over an entrance above the minimum only when a claimed grip moves", as
   down();
   await act(async () => {});
   expect(motion.playState).toBe("paused");
-  expect(move(0)).toBeCloseTo(360);
+  expect(move(0)).toBeCloseTo(460);
   expect(motion.cancel).not.toHaveBeenCalled();
   expect(move(80)).toBeCloseTo(415);
   expect(motion.cancel).toHaveBeenCalledOnce();
@@ -1470,15 +1470,15 @@ function mockDockSplitMetrics() {
   });
   vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
     function (this: HTMLElement) {
-      if (this.id === "conversation-files") return 360;
-      if (this.id === "conversation") return 640;
+      if (this.id === "conversation-files") return 460;
+      if (this.id === "conversation") return 540;
       return 1;
     },
   );
   vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
     function (this: HTMLElement) {
-      if (this.hasAttribute("data-separator")) return 640;
-      return this.id === "conversation-files" ? 641 : 0;
+      if (this.hasAttribute("data-separator")) return 540;
+      return this.id === "conversation-files" ? 541 : 0;
     },
   );
 }
@@ -1593,12 +1593,12 @@ it.each([
   "terminates a $phase grip on close after $movement px of movement",
   async ({ phase, movement }) => {
     const { dock, handle, motion, update, down, up, move } = renderEarlyGrip(
-      phase === "entrance" ? 264 : 360,
+      phase === "entrance" ? 264 : 460,
     );
     if (phase === "settled") act(() => motion.onfinish?.());
     down();
     if (movement) {
-      const start = phase === "entrance" ? 264 : 360;
+      const start = phase === "entrance" ? 264 : 460;
       expect(move(movement)).toBeCloseTo(start + movement);
     }
     expect(handle).toHaveAttribute("data-separator", "active");
@@ -1626,20 +1626,20 @@ it("ends a record grip when returning in place to an already open file tab", asy
   act(() => activity.slides[0].onfinish?.());
   const column = activity.column()!;
   activity.open("Activity history");
-  const { handle, down, move, up } = mockDockGrip(column, 360);
+  const { handle, down, move, up } = mockDockGrip(column, 460);
   down();
-  expect(move(100)).toBeCloseTo(460);
+  expect(move(100)).toBeCloseTo(560);
   expect(handle).toHaveAttribute("data-separator", "active");
 
   activity.back();
   expect(screen.getByRole("tab", { name: "Project files", selected: true })).toBe(files);
   expect(activity.column()).toBe(column);
   expect(activity.slides).toHaveLength(1);
-  expect(move(220)).toBeCloseTo(460);
+  expect(move(220)).toBeCloseTo(560);
   expect(handle).not.toHaveAttribute("data-separator", "active");
   up();
   down();
-  expect(move(50)).toBeCloseTo(510);
+  expect(move(50)).toBeCloseTo(1000 - 420);
   up();
 });
 
@@ -1651,15 +1651,15 @@ function prepareRememberedDock(reduced = false) {
   });
   vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
     function (this: HTMLElement) {
-      if (this.id === "conversation") return available - 360;
-      if (this.id === "conversation-files") return 360;
+      if (this.id === "conversation") return available - 460;
+      if (this.id === "conversation-files") return 460;
       return 1;
     },
   );
   vi.spyOn(HTMLElement.prototype, "offsetLeft", "get").mockImplementation(
     function (this: HTMLElement) {
-      if (this.id === "conversation-files") return available - 359;
-      if (this.hasAttribute("data-separator")) return available - 360;
+      if (this.id === "conversation-files") return available - 459;
+      if (this.hasAttribute("data-separator")) return available - 460;
       return 0;
     },
   );
@@ -1697,8 +1697,8 @@ function prepareRememberedDock(reduced = false) {
   open();
   const first = grip();
   first.down();
-  first.move(380);
-  first.up(380);
+  first.move(280);
+  first.up(280);
   expect(layoutWidth()).toBeCloseTo(740, 1);
 
   return { ...dock, open, close, grip, layoutWidth, resize: (room: number) => (available = room) };
@@ -1805,10 +1805,10 @@ it("cancels a grip acquired outside the fine-pointer hit band when the dock clos
   dock.update(false);
   expect(handle).toHaveAttribute("aria-disabled", "true");
   fireEvent.pointerMove(column, { ...press, clientX: 808 });
-  expect(Number(column.style.flexGrow) * 10).toBeCloseTo(360);
+  expect(Number(column.style.flexGrow) * 10).toBeCloseTo(460);
   dock.update(true);
   fireEvent.pointerMove(column, { ...press, clientX: 748 });
-  expect(Number(column.style.flexGrow) * 10).toBeCloseTo(360);
+  expect(Number(column.style.flexGrow) * 10).toBeCloseTo(460);
   fireEvent.pointerUp(column, { ...press, clientX: 748, buttons: 0 });
 });
 

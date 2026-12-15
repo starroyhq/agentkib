@@ -570,11 +570,8 @@ export function ArtifactBrowser({
     };
   }, [open, workspaceId, tab, kind, selected, current?.workspace_id, load, previewOnly, reference]);
   const preview = useCallback(
-    async (item: ArtifactEntry) => {
+    async (item: ArtifactEntry, path?: string[]) => {
       if (!open || previewExiting) return;
-      if (item.kind === "directory") {
-        return load(item.id, undefined, undefined, [...dirTrail, { id: item.id, name: item.name }]);
-      }
       requests.current?.abort();
       const abort = new AbortController();
       requests.current = abort;
@@ -582,20 +579,27 @@ export function ArtifactBrowser({
       setLoading(true);
       setError(undefined);
       resetPreview();
-      if (tab === "files") {
-        setEntryPathSegments([...dirTrail.map((dir) => dir.name), item.name]);
-      }
+      setEntryPathSegments(path);
       try {
         await readPreview(item, abort.signal, g);
       } catch (e) {
         if (g === generation.current && !abort.signal.aborted)
-          setError({ text: message(e), retry: () => void preview(item) });
+          setError({ text: message(e), retry: () => void preview(item, path) });
       } finally {
         if (g === generation.current) setLoading(false);
       }
     },
-    [dirTrail, load, resetPreview, readPreview, message, open, previewExiting, tab],
+    [resetPreview, readPreview, message, open, previewExiting],
   );
+  function openListedEntry(item: ArtifactEntry) {
+    if (!open || previewExiting) return;
+    if (item.kind === "directory") {
+      void load(item.id, undefined, undefined, [...dirTrail, { id: item.id, name: item.name }]);
+      return;
+    }
+    const path = tab === "files" ? [...dirTrail.map((dir) => dir.name), item.name] : undefined;
+    void preview(item, path);
+  }
   useLayoutEffect(() => {
     if (!previewExiting) return;
     // Keep the last rendered state, including a pending spinner.
@@ -1015,7 +1019,7 @@ export function ArtifactBrowser({
                                 className="group flex min-h-11 w-full min-w-0 items-center justify-start gap-2.5 rounded-lg px-2 py-2 text-left font-normal hover:bg-muted/60"
                                 aria-label={item.name}
                                 title={item.name}
-                                onClick={() => void preview(item)}
+                                onClick={() => openListedEntry(item)}
                               >
                                 <Icon
                                   className="size-4 shrink-0 text-muted-foreground"

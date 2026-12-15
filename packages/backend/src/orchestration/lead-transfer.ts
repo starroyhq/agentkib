@@ -8,6 +8,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { beginManagedLedgerWrite, withManagedLedgerReader } from "../managed-ledger";
 import type { Lane, Lead } from "../orchestration-registry";
 import { openReportBatch, sealReportBatch } from "../report-delivery";
+import { writeLeadReportSubmitGate } from "./lead-report-submit-ledger";
 import {
   controlReceiptFingerprint,
   finishControlReceiptInTransaction,
@@ -252,6 +253,8 @@ export function commitLeadTransfer(
     database
       .prepare("INSERT INTO orchestration_leads(session_id,record) VALUES(?,?)")
       .run(targetSessionId, JSON.stringify(next));
+    writeLeadReportSubmitGate(database, source.sessionId, null);
+    writeLeadReportSubmitGate(database, next.sessionId, next, "registration");
     moveLeadChildren(database, source, next, todos);
     // The normal release path withdraws unstarted Worker tasks. Transfer keeps them intact.
     database.prepare("DELETE FROM orchestration_leads WHERE session_id=?").run(sessionId);

@@ -869,24 +869,28 @@ export class OrchestrationService {
     workspaceId?: string,
   ): Lead {
     this.#requireProvider(this.lanes.session(sessionId)?.agent);
-    this.registry.updateReports(sessionId, (lead, keys) => {
-      const scope = this.#effectiveScope(lead, workspaceId);
-      requireLeadWorkspaces(scope, authorizedWorkspaceIds);
-      lead.scope = scope;
-      const report = openReportBatch(lead);
-      if (report && lead.paused)
-        sealReportBatch(report, (batch) => this.#appendLiveReportDetails(lead, keys, batch));
-      restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent));
-      if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
-      else queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
-      lead.paused = false;
-      lead.reason = null;
-      delete lead.resumeOnMessage;
-      clearLeadAutoTurns(lead);
-      // Whoever resumes now answers for what the lead does.
-      lead.deviceId = deviceId;
-      addLeadRecord(lead, "resume", null, null, "resumed");
-    });
+    this.registry.updateReports(
+      sessionId,
+      (lead, keys) => {
+        const scope = this.#effectiveScope(lead, workspaceId);
+        requireLeadWorkspaces(scope, authorizedWorkspaceIds);
+        lead.scope = scope;
+        const report = openReportBatch(lead);
+        if (report && lead.paused)
+          sealReportBatch(report, (batch) => this.#appendLiveReportDetails(lead, keys, batch));
+        restoreParkedProviderReports(lead, (agent) => this.#enabledProvider(agent));
+        if (lead.reason === "usage-limit") this.#sortUsageReports(lead);
+        else queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry));
+        lead.paused = false;
+        lead.reason = null;
+        delete lead.resumeOnMessage;
+        clearLeadAutoTurns(lead);
+        // Whoever resumes now answers for what the lead does.
+        lead.deviceId = deviceId;
+        addLeadRecord(lead, "resume", null, null, "resumed");
+      },
+      "resume",
+    );
     this.#leadUsageHolds.delete(sessionId);
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);

@@ -456,12 +456,52 @@ describe("settings actions and their receipts", () => {
     { writable: true, readRevision: 1, denied: false, accepted: true, boundRevision: 1 },
     { writable: true, readRevision: 1, denied: false, accepted: false, boundRevision: 0 },
     { writable: true, readRevision: 1, denied: false, accepted: false, boundRevision: 2 },
+    {
+      writable: true,
+      readRevision: 2,
+      denied: false,
+      accepted: false,
+      boundRevision: 1,
+      advanced: "confirmed",
+    },
+    {
+      writable: true,
+      readRevision: 2,
+      denied: false,
+      accepted: false,
+      boundRevision: 1,
+      advanced: "unknown",
+    },
+    {
+      writable: true,
+      readRevision: 2,
+      denied: false,
+      accepted: false,
+      boundRevision: 1,
+      advanced: "unavailable",
+    },
+    {
+      writable: true,
+      readRevision: 2,
+      denied: false,
+      accepted: false,
+      boundRevision: 1,
+      advanced: "unreadable",
+    },
+    {
+      writable: true,
+      readRevision: 2,
+      denied: false,
+      accepted: false,
+      boundRevision: 1,
+      advanced: "different owner",
+    },
     { writable: false, readRevision: 1, denied: false, accepted: false },
     { writable: true, readRevision: 0, denied: false, accepted: false },
     { writable: true, readRevision: 1, denied: true, accepted: false },
   ])(
     "checks the active settings write against the current host evidence %o",
-    async ({ writable, readRevision, denied, accepted, boundRevision }) => {
+    async ({ writable, readRevision, denied, accepted, boundRevision, advanced }) => {
       const live = { ...baseIdle("original"), status: "running", sendEnabled: false };
       const host = baseFixture(live, "codex");
       vi.mocked(host.client.sessionCapabilities).mockResolvedValue({
@@ -476,9 +516,10 @@ describe("settings actions and their receipts", () => {
       });
       const settings = vi.spyOn(host.client, "sessionSettings").mockResolvedValue({
         sessionId: live.sessionId,
-        executionMode: live.executionMode,
+        executionMode: advanced === "different owner" ? "codex-follower" : live.executionMode,
         revision: readRevision,
-        available: true,
+        available: advanced !== "unavailable",
+        applicationStatus: advanced === "unknown" ? "unknown" : "confirmed",
         current: { effort: "low" },
         defaults: {},
         writable: {
@@ -491,6 +532,8 @@ describe("settings actions and their receipts", () => {
         },
         options: { models: [], policies: [], serviceTiers: [] },
       } satisfies SessionSettings);
+      if (advanced === "unreadable")
+        settings.mockRejectedValue(new Error("settings lookup failed"));
       const { result } = await open(host);
       host.request.mockImplementationOnce(async (_path, body) => ({
         ...ack((body as SessionActionBody).requestId),
@@ -504,7 +547,13 @@ describe("settings actions and their receipts", () => {
             { detached: false, boundRevision },
           );
           if (accepted) await attempt;
-          else await expect(attempt).rejects.toMatchObject({ controlOutcome: "not-dispatched" });
+          else
+            await expect(attempt).rejects.toMatchObject({
+              controlOutcome: "not-dispatched",
+              ...(advanced !== undefined && {
+                code: advanced === "confirmed" ? "settings-changed" : "session-state-unavailable",
+              }),
+            });
         }
       });
       if (accepted) {

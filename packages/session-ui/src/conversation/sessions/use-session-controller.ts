@@ -110,7 +110,7 @@ import {
 } from "./session-online-degradation";
 import { useSessionAccessSync } from "./use-session-access-sync";
 import { blockedWhileCompacting } from "./session-activity";
-import { settingsTurnLocked } from "../../session-settings-access";
+import { admitSettingsTurn, settingsRejection, settingsTurnLocked } from "../../session-settings-access";
 import {
   checkLiveSession,
   matchesPendingApproval,
@@ -2226,7 +2226,7 @@ export function useSessionController<Words extends ControllerWords>(
       blocksOutcome(selected, action) ||
       hasWriteRefusal(action)
     ) {
-      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+      if (modelDraftWrite) throw settingsRejection();
       return;
     }
     const input = prepareSessionActionInput(
@@ -2303,7 +2303,7 @@ export function useSessionController<Words extends ControllerWords>(
     const checked = queueAppend ? capabilities : await verifyCapabilities();
     const confirmed = draft && modelRevision();
     const expectedRevision = draft?.boundRevision ?? confirmed ?? live.revision ?? 0;
-    const settingsAdmitted =
+    const admission =
       !settingsAction ||
       (await admitSettingsTurn(client, { action, fields, expectedRevision, confirmed }, liveValue, {
         live,
@@ -2339,7 +2339,8 @@ export function useSessionController<Words extends ControllerWords>(
       next?.sessionId !== id ||
       (queueAppend ? !currentQueueScope() : next.status !== live.status) ||
       settingsLocked(next, checked) ||
-      (settingsAction && (!settingsAdmitted || !stillCurrent() || next.activity !== live.activity)) ||
+      (settingsAction &&
+        (admission !== true || !stillCurrent() || next.activity !== live.activity)) ||
       (dismissingOwnerWait && !canDismissOwnerWait(next)) ||
       (next.activity === "compacting" && blockedWhileCompacting(action)) ||
       !checked?.features[action]?.available ||
@@ -2360,7 +2361,7 @@ export function useSessionController<Words extends ControllerWords>(
           ? "steer-turn-ended"
           : (checked?.features[action]?.reason ?? checked?.reason ?? "session-state-unavailable");
         if (settingsContext && (!desktop || !outcomeUnknown))
-          reportSettings("notDispatched", reason);
+          reportSettings("notDispatched", typeof admission === "string" ? admission : reason);
         else if (!settingsContext)
           setActionUnavailable(outcomeUnknown ? undefined : { binding: capabilityScope, reason });
         if (!settingsContext || outcomeUnknown) {
@@ -2375,7 +2376,7 @@ export function useSessionController<Words extends ControllerWords>(
         }
       }
       releaseAction();
-      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+      if (modelDraftWrite) throw settingsRejection(stillCurrent() ? admission : false);
       return;
     }
     if (action === "settings" && Object.keys(fields).length)

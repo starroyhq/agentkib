@@ -1,11 +1,13 @@
-import type {
-  ConversationSessionSummary,
-  WebClient,
-  Live,
-  SessionAction,
-  SessionActionBody,
-  SessionCapabilities,
-  SessionSettings,
+import {
+  ApiError,
+  REMOTE_ERROR_CODES,
+  type ConversationSessionSummary,
+  type WebClient,
+  type Live,
+  type SessionAction,
+  type SessionActionBody,
+  type SessionCapabilities,
+  type SessionSettings,
 } from "@agentkib/web-client";
 import { sessionTurnStatus } from "./session-turn-status";
 import { projectedExecutionMode, settingsAgentForCurrentSession } from "./use-session-capabilities";
@@ -75,6 +77,16 @@ export function settingsTurnLocked(
   );
 }
 
+type SettingsAdmission = boolean | typeof REMOTE_ERROR_CODES.settingsChanged;
+
+export function settingsRejection(admission?: SettingsAdmission) {
+  return new ApiError(
+    409,
+    typeof admission === "string" ? admission : "session-state-unavailable",
+    "not-dispatched",
+  );
+}
+
 /** Revalidate the selected settings against the host before dispatching an active turn save. */
 export async function admitSettingsTurn(
   client: WebClient,
@@ -94,7 +106,7 @@ export async function admitSettingsTurn(
     checked?: SessionCapabilities;
     session?: ConversationSessionSummary;
   },
-) {
+): Promise<SettingsAdmission> {
   const active = (state: Live | undefined) =>
     !!sessionTurnStatus(live.sessionId, state, session?.externalTurn);
   if (!active(live) && !active(liveValue.current)) return true;
@@ -109,20 +121,31 @@ export async function admitSettingsTurn(
     return false;
   const settings = await client.sessionSettings(live.sessionId, agent).catch(() => undefined);
   const current = liveValue.current;
+  if (
+    !current ||
+    current.sessionId !== live.sessionId ||
+    current.turnId !== live.turnId ||
+    current.runtimeBootId !== live.runtimeBootId ||
+    projectedExecutionMode(current) !== projectedExecutionMode(live) ||
+    current.connectionGeneration !== live.connectionGeneration ||
+    current.execution?.owner !== live.execution?.owner
+  )
+    return false;
   // A verified local settings receipt can arrive before the state stream.
   const revision = request.expectedRevision;
   const checkedLive =
-    current && current.revision < revision && request.confirmed === revision
+    current.revision < revision && request.confirmed === revision
       ? { ...current, revision }
       : current;
+  if (
+    settings &&
+    Number.isSafeInteger(settings.revision) &&
+    settings.revision > revision &&
+    activeSettingsEvidence({ ...current, revision: settings.revision }, checked, settings)
+  )
+    return REMOTE_ERROR_CODES.settingsChanged;
   return (
-    !!current &&
-    checkedLive?.revision === revision &&
-    current.turnId === live.turnId &&
-    current.runtimeBootId === live.runtimeBootId &&
-    projectedExecutionMode(current) === projectedExecutionMode(live) &&
-    current.connectionGeneration === live.connectionGeneration &&
-    current.execution?.owner === live.execution?.owner &&
+    checkedLive.revision === revision &&
     !settingsTurnLocked(request.action, request.fields, checkedLive, checked, settings, true)
   );
 }

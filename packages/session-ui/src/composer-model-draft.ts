@@ -9,7 +9,6 @@ import {
 } from "react";
 import {
   ApiError,
-  REMOTE_ERROR_CODES,
   type Access,
   type ControlReceipt,
   type Live,
@@ -20,7 +19,7 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 import { sameModelSendState } from "./agents/session-turn-controls";
-import { verifySettingsWrite } from "./session-control-receipts";
+import { settingsEvidenceConflict, verifySettingsWrite } from "./session-control-receipts";
 import { settingsTurnLocked } from "./session-settings-access";
 import { sessionTurnStatus } from "./session-turn-status";
 import { forgetPending, rememberPending } from "./conversation/sessions/pending-controls";
@@ -191,14 +190,6 @@ function acknowledgedModelFields(ack: SettingsAck, fields: ModelFields): ModelFi
     effort: fields.effort === undefined ? undefined : (ack.settings.effort ?? null),
     serviceTierId: fields.serviceTierId,
   };
-}
-
-function settingsEvidenceConflict(reason: string | undefined) {
-  return (
-    reason === REMOTE_ERROR_CODES.staleState ||
-    reason === REMOTE_ERROR_CODES.staleClaudeRevision ||
-    reason === REMOTE_ERROR_CODES.settingsChanged
-  );
 }
 
 const savedNotices = new WeakMap<WebClient, Map<string, DraftNotice>>();

@@ -74,6 +74,33 @@ function receiptQuery(queueItems: boolean): string {
 const READ_BATCH = 32;
 const MAX_DISPATCHES_PER_LEAD = 2_000;
 
+/** The retained dispatch row can attest to a review's origin after task cleanup. */
+export function hasForwardedWorkerDispatch(
+  dataDir: string,
+  lead: Lead,
+  lane: Lane,
+  requestId: string,
+): boolean {
+  try {
+    return (
+      withManagedLedgerReader(
+        dataDir,
+        (db) =>
+          db
+            .prepare(`SELECT 1 FROM worker_dispatches
+              WHERE request_id=? AND lead_id=? AND worker_id=? AND workspace_id=?
+                AND device_id=? AND source='host-forwarded'`)
+            .get(requestId, lead.sessionId, lane.sessionId, lane.workspaceId, lead.deviceId) !==
+          undefined,
+        "no-wait",
+      ) === true
+    );
+  } catch {
+    // An older or unreadable ledger cannot attest to a locally generated review request.
+    return false;
+  }
+}
+
 function receiptOutcome({ result, operation }: DispatchReceipt): DispatchOutcome | undefined {
   if (result === null)
     return { status: "unknown", reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed };

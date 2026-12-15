@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
   mkdtempSync,
@@ -123,6 +123,7 @@ import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/
 import {
   createWorkerReview,
   finishWorkerReview,
+  reviewRequestId,
 } from "../../../packages/backend/src/worker-review/state";
 import { withSessionDeleteAdmission } from "../../../packages/backend/src/sessions/routing";
 
@@ -3362,6 +3363,195 @@ describe("Project Agent notification projection", () => {
 });
 
 describe("Worker control outcomes", () => {
+  it.each([
+    { agent: "antigravity", occupied: false },
+    { agent: "antigravity", occupied: true },
+    { agent: "codex", occupied: false },
+    { agent: "codex", occupied: true },
+  ] as const)(
+    "refuses a blank Worker title before reading $agent (occupied: $occupied)",
+    async ({ agent, occupied }) => {
+      const { lanes, calls } = host({ antigravityAcpEnabled: true });
+      const session = lanes.session;
+      lanes.session = (id) =>
+        id === WORKER ? { agent, workspaceId: "w1", title: null } : session(id);
+      const live = lanes.live;
+      const sendReads = vi.fn();
+      lanes.live = (id, intent) => {
+        if (intent === "send") {
+          sendReads();
+          if (occupied) return Promise.reject(new Error("session-open-elsewhere"));
+        }
+        return live(id, intent);
+      };
+      const orchestration = service(lanes);
+      await assignWorker(orchestration);
+      const endpoint = await openLeadEndpoint({
+        serverName: "agentkib_workers",
+        instructions: "Isolated fixture",
+        tools: orchestration.tools(),
+        call: (name, input, callerWait) => orchestration.call(LEAD, name, input, { callerWait }),
+      });
+      cleanups.push(() => endpoint.close());
+      const client = new Client({ name: "blank-worker-title", version: "0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url)));
+      cleanups.push(() => client.close());
+
+      const reply = await client.callTool({
+        name: "worker_send",
+        arguments: { worker: "worker-1", text: "synthetic task", title: " " },
+      });
+      expect(reply.isError).toBe(true);
+      expect(parse(reply.content[0])).toEqual({
+        accepted: false,
+        reason: "invalid-title",
+        controlOutcome: "not-dispatched",
+      });
+      expect(sendReads).not.toHaveBeenCalled();
+      expect(calls).toEqual([]);
+      expect(orchestration.registry.get(LEAD)?.records.some(({ kind }) => kind === "send")).toBe(
+        false,
+      );
+    },
+  );
+
+  it.each(["preflight", "dispatch"] as const)(
+    "correlates an AGY review refusal at %s using only its internal request fingerprint",
+    async (refusedAt) => {
+      const root = directory();
+      const diagnostics = runtimeActivity.startLocalRuntimeDiagnostics(root);
+      cleanups.push(() => diagnostics.close());
+      const sessionIds = ["fixture-reviewer", "fixture-author"];
+      const control = vi.fn<LaneHost["control"]>(async () => {
+        for (const check of ["eligibility", "eligibility", "dispatch-check"] as const)
+          traceAntigravityAdmission(
+            { stage: "writer-evidence", check, result: "external-writer" },
+            performance.now(),
+          );
+        return {
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "session-open-elsewhere",
+        };
+      });
+      const { lanes } = host({
+        antigravityAcpEnabled: true,
+        session: (id) =>
+          sessionIds.includes(id) ? { agent: "antigravity", workspaceId: "w1", title: null } : null,
+        managed: async () => true,
+        control,
+      });
+      const live = lanes.live;
+      lanes.live = (id, intent) => {
+        if (intent === "send") {
+          traceAntigravityAdmission(
+            { stage: "writer-evidence", check: "initial-live", result: "process-table-unverified" },
+            performance.now(),
+          );
+          traceAntigravityAdmission(
+            { stage: "initial-live", result: refusedAt === "preflight" ? "refused" : "read" },
+            performance.now(),
+          );
+          if (refusedAt === "preflight") return Promise.reject(new Error("session-open-elsewhere"));
+        }
+        return live(id, intent);
+      };
+      const orchestration = service(lanes, root);
+      await orchestration.assignWorkers({ ...OWNER, workers: sessionIds });
+      const reply = parse(
+        await orchestration.call(LEAD, "worker_review", {
+          reviewer: "worker-1",
+          author: "worker-2",
+          subject: "Synthetic review",
+          text: "private review prompt",
+        }),
+      );
+      await orchestration.catchUp();
+      const requestId = reviewRequestId({ leadId: LEAD, exchange: reply.exchange }, "reviewer", 1);
+      expect(requestId.at(14)).toBe("8");
+      expect(controlRequestFingerprint(requestId)).toBeUndefined();
+      expect(control).toHaveBeenCalledTimes(refusedAt === "dispatch" ? 1 : 0);
+      if (refusedAt === "dispatch")
+        expect(control).toHaveBeenCalledWith(
+          expect.objectContaining({ requestId }),
+          undefined,
+          undefined,
+          expect.any(Function),
+        );
+
+      const read = async (worker: string) =>
+        parse(await orchestration.call(LEAD, "worker_read", { worker, requestId }));
+      expect(await read("worker-2")).toMatchObject({ reason: "session-unavailable" });
+      expect(await read("worker-1")).toMatchObject(
+        refusedAt === "dispatch"
+          ? { receipt: { requestId, controlOutcome: "not-dispatched" } }
+          : { reason: "session-unavailable" },
+      );
+      if (refusedAt === "dispatch") {
+        const db = openManagedLedger(root)!;
+        try {
+          const changed = db
+            .prepare("UPDATE worker_dispatches SET source='worker-send' WHERE request_id=?")
+            .run(requestId);
+          expect(changed.changes).toBe(1);
+        } finally {
+          db.close();
+        }
+        expect(await read("worker-1")).toMatchObject({
+          receipt: { requestId, controlOutcome: "not-dispatched" },
+        });
+      }
+      const review = parse(
+        await orchestration.call(LEAD, "worker_review", { exchange: reply.exchange }),
+      );
+      expect(review.deliveryRefusalReason).toBe("session-open-elsewhere");
+
+      await diagnostics.close();
+      const contents = readFileSync(localRuntimeTracePaths(root)[0]!, "utf8");
+      expect(contents).not.toContain(requestId);
+      expect(contents).not.toContain("private review prompt");
+      const fingerprint = createHash("sha256").update(requestId).digest("hex").slice(0, 16);
+      const rows = contents
+        .trim()
+        .split("\n")
+        .map((row) => JSON.parse(row));
+      const events = rows.filter(({ kind }) => kind === "antigravity-worker-admission");
+      expect(events.map(({ requestFingerprint }) => requestFingerprint)).toEqual(
+        Array(refusedAt === "dispatch" ? 5 : 2).fill(fingerprint),
+      );
+      expect(
+        events.filter(({ stage }) => stage === "writer-evidence").map(({ check }) => check),
+      ).toEqual(
+        refusedAt === "dispatch"
+          ? ["initial-live", "eligibility", "dispatch-check"]
+          : ["initial-live"],
+      );
+      expect(rows.filter(({ stage }) => stage === "worker-receipt")).toEqual(
+        refusedAt === "dispatch"
+          ? [
+              expect.objectContaining({
+                requestFingerprint: fingerprint,
+                state: "not-dispatched",
+                evidence: "orchestration-refusal",
+              }),
+            ]
+          : [],
+      );
+      expect(rows.filter(({ stage }) => stage === "worker-control")).toEqual(
+        refusedAt === "dispatch"
+          ? [
+              expect.objectContaining({
+                requestFingerprint: fingerprint,
+                operation: "worker_send",
+                outcome: "refused",
+                reason: "session-open-elsewhere",
+              }),
+            ]
+          : [],
+      );
+    },
+  );
+
   it.each(["eligibility", "pre-send", "native"] as const)(
     "records the Devin %s refusal evidence only in diagnostics",
     async (stage) => {

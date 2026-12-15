@@ -13,7 +13,12 @@ import {
 import { readControlReceipt } from "./control-receipt";
 import { recordLocalRuntimeTrace } from "./local-runtime-activity";
 import { isTraceWorkerWrite, LOCAL_RUNTIME_TRACE_WORKER_METHOD } from "./local-runtime-trace";
-import { addLeadRecord, discardWorkerTaskTitle, type LeadRegistry } from "./orchestration-registry";
+import {
+  addLeadRecord,
+  discardWorkerTaskTitle,
+  type LaneAgent,
+  type LeadRegistry,
+} from "./orchestration-registry";
 import type { EndpointResult } from "./orchestration-endpoint";
 import type { LaneHost } from "./orchestration-service";
 import { workerToolReadOnly } from "./orchestration-tools";
@@ -21,7 +26,7 @@ import { isObject } from "./orchestration-worker-state";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
 import {
   matchesWorkerControlReceipt,
-  readRecordedWorkerDispatch,
+  observeWorkerControlReceipt,
   workerReceiptVerdict,
 } from "./orchestration/worker-dispatch-ledger";
 
@@ -41,6 +46,10 @@ type ControlRequest = {
   deviceId: string;
   workspaceId?: string;
   runtimeBootId?: unknown;
+  agent?: LaneAgent;
+  leadId?: string;
+  laneId?: string;
+  source?: "worker-send" | "host-forwarded";
 };
 
 export type WorkerStopResult = Omit<Response, "controlOutcome"> & {
@@ -268,18 +277,13 @@ export function workerControlResult(
   } else {
     phase = REMOTE_CONTROL_OUTCOMES.unknown;
     try {
-      const receipt = readControlReceipt(dataDir, {
-        requestId: request.requestId,
-        deviceId: request.deviceId,
-      });
-      const recorded = request.workspaceId
-        ? readRecordedWorkerDispatch(
-            dataDir,
-            { deviceId: request.deviceId },
-            { sessionId: request.sessionId, workspaceId: request.workspaceId },
-            request.requestId,
-          )
-        : null;
+      const snapshot = request.workspaceId
+        ? observeWorkerControlReceipt(dataDir, { ...request, workspaceId: request.workspaceId })
+        : undefined;
+      const receipt = request.workspaceId
+        ? snapshot?.receipt
+        : readControlReceipt(dataDir, { requestId: request.requestId, deviceId: request.deviceId });
+      const recorded = request.workspaceId ? snapshot?.dispatch : null;
       if (matchesWorkerControlReceipt(receipt, request, [request.operation], recorded)) {
         phase = workerReceiptVerdict(receipt, request, recorded);
         if (phase !== "unknown" && isObject(receipt.ack))

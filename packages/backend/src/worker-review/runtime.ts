@@ -36,6 +36,7 @@ import { reviewLeadPause, type ReviewParticipant, type WorkerReview } from "./mo
 import {
   createWorkerReview,
   finishWorkerReview,
+  hasCurrentReviewAttempt,
   holdForParticipantQuota,
   observeWorkerReviewEnd,
   observeWorkerReviewStart,
@@ -119,7 +120,19 @@ export class WorkerReviewRuntime {
         active: () => this.#read((ledger) => ledger.active()) ?? [],
         unreported: () => this.#read((ledger) => ledger.unreported()) ?? [],
         replace: (previous, next, confirm) =>
-          this.#write((ledger) => ledger.replace(previous, next, confirm)),
+          this.#write((ledger) => {
+            const uncertain =
+              previous.delivery.status === "dispatching" || previous.delivery.status === "unknown";
+            if (!uncertain && previous.finishedAt === undefined)
+              return ledger.replace(previous, next, confirm);
+            return ledger.replace(previous, next, (database) => {
+              const lead = this.registry.observeLead(previous.leadId, database);
+              return (
+                this.#maySettleDelivery(previous, lead) &&
+                (confirm === undefined || confirm(database))
+              );
+            });
+          }),
         prune: (now) => {
           if (this.#read(() => true)) this.#write((ledger) => ledger.prune(now));
         },
@@ -132,8 +145,9 @@ export class WorkerReviewRuntime {
             this.validAssignment(lead, review),
           ),
         report: async (review, report) => {
-          if (!this.registry.get(review.leadId)) return;
           this.registry.updateReports(review.leadId, (lead, keys) => {
+            if (!this.#maySettleDelivery(review, lead))
+              throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
             const lanes = [review.participants.author, review.participants.reviewer]
               .map(({ laneId }) => lead.lanes.find(({ id }) => id === laneId))
               .filter((lane) => lane !== undefined);
@@ -187,10 +201,25 @@ export class WorkerReviewRuntime {
             lane.id === participant.laneId &&
             lane.sessionId === participant.sessionId &&
             lane.workspaceId === participant.workspaceId &&
+            (lane.agent ?? "codex") === (participant.agent ?? "codex") &&
             this.options.inAssignedWorkspace(lane),
         ),
       )
     );
+  }
+
+  #maySettleDelivery(review: WorkerReview, lead: Lead | null) {
+    if (
+      !lead ||
+      lead.reason === "authorization-changed" ||
+      (review.delivery.deviceId && lead.deviceId !== review.delivery.deviceId) ||
+      !hasCurrentReviewAttempt(review)
+    )
+      return false;
+    // An already committed result may still report to its original lead after members leave.
+    return review.finishedAt === undefined
+      ? this.validAssignment(lead, review)
+      : !this.options.closed() && this.options.enabledLead(lead.sessionId);
   }
 
   async #reviewPreflight(
@@ -346,6 +375,7 @@ export class WorkerReviewRuntime {
       !!current &&
       current.finishedAt === undefined &&
       current.delivery.status === "dispatching" &&
+      hasCurrentReviewAttempt(current) &&
       current.delivery.requestId === claim.delivery.requestId &&
       current.delivery.deviceId === lead.deviceId
     );

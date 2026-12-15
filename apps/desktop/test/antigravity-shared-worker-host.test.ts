@@ -53,6 +53,7 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { reviewRequestId } from "../../../packages/backend/src/worker-review/state";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { antigravityActivityOwner } from "../../../packages/backend/src/sessions/activity-identities";
 import { readManagedActivity } from "../../../packages/backend/src/sessions/activity-ledger";
@@ -2662,6 +2663,7 @@ async function assignedWorker(
   expect(lane?.sessionId).toBe(sessionId);
   const worker = lane!.name;
   return {
+    service,
     control,
     catchUp: () => service.catchUp(),
     reviewStatus: async (exchange: string) =>
@@ -2711,6 +2713,12 @@ it.each([
   { conflict: "request", outcome: "not-dispatched" },
   { conflict: "empty-result", outcome: "not-dispatched" },
   { conflict: "contradictory-result", outcome: "not-dispatched" },
+  { conflict: "missing-dispatch", outcome: "not-dispatched" },
+  { conflict: "wrong-source", outcome: "not-dispatched" },
+  { conflict: "wrong-mode", outcome: "not-dispatched" },
+  { conflict: "missing-mode", outcome: "not-dispatched" },
+  { conflict: "missing-command-boot", outcome: "not-dispatched" },
+  { conflict: "missing-ack-boot", outcome: "not-dispatched" },
 ] as const)(
   "gates an AGY review retry on its own late receipt ($conflict, $outcome)",
   async ({ conflict, outcome }) => {
@@ -2739,8 +2747,13 @@ it.each([
       claimManagedCommand(f.data, requestId, sessionId, "fixture", deviceId, {
         operation: conflict === "operation" ? "queue-add" : "send",
         workspaceId: conflict === "workspace" ? "another-workspace" : workspaceId,
-        runtimeBootId,
-        executionMode: "antigravity-acp-managed",
+        runtimeBootId: conflict === "missing-command-boot" ? undefined : runtimeBootId,
+        executionMode:
+          conflict === "wrong-mode"
+            ? "codex-managed"
+            : conflict === "missing-mode"
+              ? undefined
+              : "antigravity-acp-managed",
       });
       dispatchManagedCommand(f.data, requestId);
       finishManagedCommand(
@@ -2753,10 +2766,22 @@ it.each([
               controlOutcome: outcome,
               requestId: conflict === "request" ? randomUUID() : requestId,
               sessionId,
-              runtimeBootId,
+              runtimeBootId: conflict === "missing-ack-boot" ? undefined : runtimeBootId,
               ...(conflict === "contradictory-result" && { outcome: "unknown" }),
             },
       );
+      if (conflict === "missing-dispatch" || conflict === "wrong-source") {
+        const db = openManagedLedger(f.data)!;
+        try {
+          db.prepare(
+            conflict === "missing-dispatch"
+              ? "DELETE FROM worker_dispatches WHERE request_id=?"
+              : "UPDATE worker_dispatches SET source='worker-send' WHERE request_id=?",
+          ).run(requestId);
+        } finally {
+          db.close();
+        }
+      }
       const expected = conflict ? "unknown" : outcome;
       expect(await worker.read(requestId)).toMatchObject({
         receipt: { requestId, controlOutcome: expected },
@@ -3720,5 +3745,252 @@ it.each(["removed", "unreadable", "temporarily missing"] as const)(
     expect(readFileSync(localRuntimeTracePaths(f.data)[0]!, "utf8")).not.toContain(
       "private-invalid-catalog-value",
     );
+  },
+);
+
+it.each(["revoked", "removed", "new device"] as const)(
+  "keeps an uncertain review untouched after its original authority is %s",
+  async (authority) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { sessionId: author } = await f.create();
+    await f.finishTurn(author);
+    const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage(), undefined, author);
+    const leadId = "fixture-lead";
+    const db = openManagedLedger(f.data)!;
+    onTestFinished(() => db.close());
+    const ledger = new WorkerReviewLedger(db);
+    const frameCount = f.writes.length;
+    worker.control.mockImplementationOnce(async (request) => {
+      const refusal = await f.web.managedControl(request, false, {
+        delegated: true,
+        beforeWorkerDispatch: () => {
+          throw new Error("session-open-elsewhere");
+        },
+      });
+      expect(refusal).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      return { accepted: false, controlOutcome: "unknown", requestId: request.requestId };
+    });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const exchange = await worker.review();
+      const before = ledger.get(leadId, exchange)!;
+      expect(before.delivery).toMatchObject({ status: "unknown", attempt: 0 });
+      if (authority === "revoked") worker.service.invalidateDevice(deviceId);
+      else if (authority === "removed") worker.service.removeWorker(leadId, sessionId);
+      else worker.service.resume(leadId, "new-device");
+      const reports = worker.service.registry.observeLead(leadId)!.pendingReports;
+
+      vi.setSystemTime(Date.now() + 20_000);
+      await worker.catchUp();
+      expect.soft(ledger.get(leadId, exchange)).toEqual(before);
+      vi.setSystemTime(Date.now() + 31 * 60_000);
+      await worker.catchUp();
+      expect(ledger.get(leadId, exchange)).toEqual(before);
+      expect(worker.service.registry.observeLead(leadId)!.pendingReports).toEqual(reports);
+      expect(worker.control).toHaveBeenCalledOnce();
+      expect(
+        f.writes.slice(frameCount).filter(({ method }) => method === "session/prompt"),
+      ).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["before lookup", "before settlement"] as const)(
+  "never uses a prior review refusal to settle the current accepted attempt (%s)",
+  async (when) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { sessionId: author } = await f.create();
+    await f.finishTurn(author);
+    const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage(), undefined, author);
+    const control = worker.control.getMockImplementation()!;
+    const db = openManagedLedger(f.data)!;
+    onTestFinished(() => db.close());
+    const ledger = new WorkerReviewLedger(db);
+    const leadId = "fixture-lead";
+    const frameCount = f.writes.length;
+    worker.control.mockImplementationOnce(async (request) => {
+      expect(
+        await f.web.managedControl(request, false, {
+          delegated: true,
+          beforeWorkerDispatch: () => {
+            throw new Error("session-open-elsewhere");
+          },
+        }),
+      ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      return { accepted: false, controlOutcome: "unknown", requestId: request.requestId };
+    });
+    worker.control.mockImplementationOnce(async (...args) => {
+      expect(await control(...args)).toMatchObject({ accepted: true });
+      return { accepted: false, controlOutcome: "unknown", requestId: args[0].requestId };
+    });
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const exchange = await worker.review();
+      const first = ledger.get(leadId, exchange)!;
+      expect(first.delivery).toMatchObject({ status: "unknown", attempt: 0 });
+      vi.setSystemTime(Date.now() + 20_000);
+      await worker.catchUp();
+      const second = ledger.get(leadId, exchange)!;
+      const secondId = reviewRequestId(second, second.waitingFor, second.round, 1);
+      expect(second.delivery).toMatchObject({ requestId: secondId, status: "pending", attempt: 1 });
+      expect(secondId).not.toBe(first.delivery.requestId);
+      vi.setSystemTime(Date.now() + 40_000);
+      await worker.catchUp();
+      await f.finishTurn(sessionId);
+      expect(await worker.read(first.delivery.requestId)).toMatchObject({
+        receipt: { controlOutcome: "not-dispatched" },
+      });
+      expect(await worker.read(secondId)).toMatchObject({
+        receipt: { controlOutcome: "accepted" },
+      });
+      let corrupted = false;
+      const corrupt = () => {
+        // Both real receipts stay valid. The revision does not detect the changed request ID.
+        expect(
+          db
+            .prepare(`UPDATE orchestration_worker_reviews SET record=json_set(record,'$.delivery.requestId',?)
+            WHERE lead_id=? AND exchange=?`)
+            .run(first.delivery.requestId, leadId, exchange).changes,
+        ).toBe(1);
+        corrupted = true;
+      };
+      if (when === "before lookup") corrupt();
+      else {
+        const replace = WorkerReviewLedger.prototype.replace;
+        vi.spyOn(WorkerReviewLedger.prototype, "replace").mockImplementation(function (
+          this: WorkerReviewLedger,
+          ...args
+        ) {
+          if (
+            !corrupted &&
+            args[0].delivery.requestId === secondId &&
+            args[1].delivery.status === "queued"
+          )
+            corrupt();
+          return replace.apply(this, args);
+        });
+      }
+
+      vi.setSystemTime(Date.now() + 80_000);
+      await Promise.all([worker.catchUp(), worker.catchUp()]);
+      vi.setSystemTime(Date.now() + 160_000);
+      await Promise.all([worker.catchUp(), worker.catchUp()]);
+      expect(corrupted).toBe(true);
+      expect(ledger.get(leadId, exchange)!.delivery).toMatchObject({
+        status: "unknown",
+        attempt: 1,
+        requestId: first.delivery.requestId,
+      });
+      expect(worker.control).toHaveBeenCalledTimes(2);
+      expect(
+        f.writes
+          .slice(frameCount)
+          .filter(({ method }) => method === "session/prompt")
+          .map(({ params }) => params.sessionId),
+      ).toEqual([f.nativeId(sessionId)]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["missing projection", "crossed execution"] as const)(
+  "keeps a queued Worker receipt unknown when the host has %s",
+  async (scenario) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
+    const worker = await assignedWorker(f, sessionId, phase);
+    expect(await worker.send()).toMatchObject({ accepted: true, operation: "send" });
+    const db = openManagedLedger(f.data)!;
+    try {
+      const first = await worker.send();
+      expect(first).toMatchObject({ accepted: true, operation: "queue-add" });
+      const second = await worker.send();
+      expect(second).toMatchObject({ accepted: true, operation: "queue-add" });
+      const result = (id: string) =>
+        JSON.parse(
+          String(
+            db.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id)?.result,
+          ),
+        );
+      const firstAck = result(first.requestId);
+      const secondAck = result(second.requestId);
+      const work = db
+        .prepare("SELECT record FROM claude_host_states")
+        .all()
+        .flatMap(({ record }) => JSON.parse(String(record)).work);
+      expect(work).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            originRequestId: first.requestId,
+            status: "pending",
+            id: firstAck.queuedSubmission.id,
+            requestId: firstAck.queuedSubmission.requestId,
+          }),
+          expect.objectContaining({
+            originRequestId: second.requestId,
+            status: "pending",
+            id: secondAck.queuedSubmission.id,
+            requestId: secondAck.queuedSubmission.requestId,
+          }),
+        ]),
+      );
+      const setResult = (ack: object) =>
+        db
+          .prepare("UPDATE managed_commands SET result=? WHERE request_id=?")
+          .run(JSON.stringify(ack), first.requestId);
+      const before = f.writes.length;
+      const read = async (expected: "accepted" | "unknown") =>
+        expect(await worker.read(first.requestId)).toMatchObject({
+          receipt: { requestId: first.requestId, controlOutcome: expected },
+        });
+      await read("accepted");
+      if (scenario === "missing projection") {
+        db.prepare("DELETE FROM worker_dispatch_queue_items WHERE dispatch_id=?").run(
+          first.requestId,
+        );
+        setResult({
+          ...firstAck,
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "session-open-elsewhere",
+          queuedSubmission: undefined,
+        });
+        await read("unknown");
+        await worker.catchUp();
+        await read("unknown");
+        expect(
+          db
+            .prepare("SELECT status FROM worker_dispatches WHERE request_id=?")
+            .get(first.requestId),
+        ).toMatchObject({ status: "queued" });
+      } else {
+        for (const executionId of [
+          second.requestId,
+          secondAck.queuedSubmission.id,
+          secondAck.queuedSubmission.requestId,
+          " ",
+        ]) {
+          setResult({
+            ...firstAck,
+            queuedSubmission: { ...firstAck.queuedSubmission, requestId: executionId },
+          });
+          await read("unknown");
+        }
+      }
+      expect(f.writes.slice(before)).toEqual([]);
+    } finally {
+      db.close();
+    }
   },
 );

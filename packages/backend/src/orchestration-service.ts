@@ -119,6 +119,7 @@ import { workerTaskTerminalKey, workerTaskUnknownKey } from "./orchestration-wor
 import {
   readWorkerSendReceipt,
   refuseWorkerQueueAppendWithoutScope,
+  sendReceiptScope,
 } from "./orchestration/worker-send-receipt";
 import {
   bounded,
@@ -2573,7 +2574,7 @@ export class OrchestrationService {
       : desktopOwnerHandoff
         ? "desktop-owner-handoff"
         : undefined;
-    const receiptRequest = { ...request, workspaceId: assigned.workspaceId };
+    const receiptRequest = sendReceiptScope(request, lead, assigned, live, !!review);
     const { raw, result } = await workerControl(this.registry.dataDir, receiptRequest, async () => {
       const remember = this.#dispatches.registerTask(
         lead,

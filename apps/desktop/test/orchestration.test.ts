@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { turnReport } from "../../../packages/backend/src/orchestration-report-content";
+import { bindWorkerDispatchQueueItem } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 
 // Time the computer slept, as the runtime's heartbeat would report it; zero unless a test sets it.
 const sleep = vi.hoisted(() => ({
@@ -2285,10 +2286,15 @@ it("projects a reconciled Claude refusal to the review query and scoped overview
       claimManagedCommand(root, requestId, "claude-other", "fixture", DEVICE, {
         operation: "send",
         workspaceId: "w1",
+        executionMode: "claude-managed",
+        runtimeBootId: value.runtimeBootId,
       });
       finishManagedCommand(root, requestId, {
         accepted: false,
         controlOutcome: "not-dispatched",
+        requestId,
+        sessionId: "claude-other",
+        runtimeBootId: value.runtimeBootId,
         error: reason,
       });
       return { accepted: false, controlOutcome: "unknown" };
@@ -3486,7 +3492,7 @@ describe("Worker control outcomes", () => {
           controlOutcome: "not-dispatched",
           reason: "session-open-elsewhere",
         })
-        .mockImplementationOnce(async ({ requestId, operation }) => {
+        .mockImplementationOnce(async ({ requestId, operation, runtimeBootId }) => {
           expect(operation).toBe(queued ? "queue-add" : "send");
           entered.resolve(String(requestId));
           await release.promise;
@@ -3495,11 +3501,33 @@ describe("Worker control outcomes", () => {
             claimManagedCommand(root, String(requestId), WORKER, "fixture", DEVICE, {
               operation,
               workspaceId: "w1",
+              executionMode: "antigravity-acp-managed",
+              runtimeBootId,
             });
+            const item = queued
+              ? {
+                  id: randomUUID(),
+                  requestId: randomUUID(),
+                  clientUserMessageId: requestId,
+                  status: "pending",
+                }
+              : undefined;
+            if (item) {
+              const db = openManagedLedger(root)!;
+              try {
+                bindWorkerDispatchQueueItem(db, WORKER, DEVICE, String(requestId), item.id);
+              } finally {
+                db.close();
+              }
+            }
             dispatchManagedCommand(root, String(requestId));
             finishManagedCommand(root, String(requestId), {
               accepted: true,
               controlOutcome: "accepted",
+              sessionId: WORKER,
+              requestId,
+              runtimeBootId,
+              ...(item && { queuedSubmission: item }),
             });
           }
           return {
@@ -3536,7 +3564,14 @@ describe("Worker control outcomes", () => {
         ).receipt;
       await orchestration.catchUp();
       expect(await receipt()).toMatchObject({ requestId, controlOutcome: "not-dispatched" });
-      if (queued) lives.set(WORKER, { status: "running", queueEnabled: true, turnId: "busy" });
+      if (queued)
+        lives.set(WORKER, {
+          status: "running",
+          queueEnabled: true,
+          turnId: "busy",
+          runtimeBootId: "boot",
+          revision: 3,
+        });
       vi.setSystemTime(Date.now() + 20_000);
       const retry = orchestration.catchUp();
       try {
@@ -3603,18 +3638,28 @@ describe("Worker control outcomes", () => {
       });
       lanes.control = control;
       if (reconciled)
-        lanes.workerReceipt = vi.fn(async (receipt) => ({
-          ...(receipt as Record<string, unknown>),
-          operation: reconciled,
-          status: "accepted",
-          ack: {
-            accepted: true,
-            controlOutcome: "accepted",
+        lanes.workerReceipt = vi.fn(async (receipt) => {
+          const requestId = String((receipt as Record<string, unknown>).requestId);
+          if (reconciled === recorded)
+            finishManagedCommand(root, requestId, {
+              accepted: true,
+              controlOutcome: "accepted",
+              requestId,
+              sessionId: WORKER,
+            });
+          return {
+            ...(receipt as Record<string, unknown>),
             operation: reconciled,
-            requestId: (receipt as Record<string, unknown>).requestId,
-            sessionId: WORKER,
-          },
-        }));
+            status: "accepted",
+            ack: {
+              accepted: true,
+              controlOutcome: "accepted",
+              operation: reconciled,
+              requestId: (receipt as Record<string, unknown>).requestId,
+              sessionId: WORKER,
+            },
+          };
+        });
       const attempted = parse(
         await orchestration.call(LEAD, "worker_send", {
           worker: "worker-1",

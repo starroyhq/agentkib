@@ -3061,6 +3061,34 @@ describe("a Codex Project Agent's thread", () => {
     });
   });
 
+  it("confirms the original receipt of a native Codex Worker queue without sending again", async () => {
+    const { f, lead } = await queuedWorker(() => {});
+    const count = () => f.methods.filter((method) => method === "thread/queue/add").length;
+    const before = count();
+    const sent = JSON.parse(
+      (
+        await lead.call("project-agent", "worker_send", {
+          worker: "worker-1",
+          text: "Synthetic queued task",
+        })
+      ).text,
+    );
+    expect(sent).toMatchObject({ accepted: true, operation: "queue-add" });
+    expect(
+      readControlReceipt(f.root, { requestId: sent.requestId, deviceId: "fixture" }),
+    ).toMatchObject({ status: "accepted", operation: "queue-add" });
+    for (let read = 0; read < 3; read++) {
+      const receipt = await lead.call("project-agent", "worker_read", {
+        worker: "worker-1",
+        requestId: sent.requestId,
+      });
+      expect(JSON.parse(receipt.text)).toMatchObject({
+        receipt: { requestId: sent.requestId, controlOutcome: "accepted" },
+      });
+    }
+    expect(count()).toBe(before + 1);
+  });
+
   it.each(["queued", "already started", "assignment removed"] as const)(
     "checks a lost Worker queue acknowledgement when %s",
     async (evidence) => {

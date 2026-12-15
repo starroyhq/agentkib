@@ -6,7 +6,6 @@ import {
   projectControlDeliveryTrace,
   workerReviewRequestFingerprint,
 } from "../control-delivery-trace";
-import { readControlReceipt } from "../control-receipt";
 import { recordLocalRuntimeTrace } from "../local-runtime-activity";
 import { withManagedLedgerReader } from "../managed-ledger";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
@@ -21,11 +20,29 @@ import { workerReason } from "../orchestration-worker-state";
 import { reviewDispatchUnsettled } from "../worker-review/ledger";
 import {
   matchesWorkerControlReceipt,
-  readRecordedWorkerDispatch,
+  observeWorkerControlReceipt,
   workerReceiptVerdict,
 } from "./worker-dispatch-ledger";
+import { hasQueueCounterevidence } from "./worker-receipt-evidence";
 
 type Context = Pick<OrchestrationService, "registry" | "lanes">;
+
+export function sendReceiptScope<T extends Record<string, unknown>>(
+  request: T,
+  lead: Lead,
+  lane: Lane,
+  live: Record<string, unknown>,
+  review: boolean,
+) {
+  return {
+    ...request,
+    workspaceId: lane.workspaceId,
+    agent: typeof live.executionMode === "string" ? (lane.agent ?? ("codex" as const)) : undefined,
+    leadId: lead.sessionId,
+    laneId: lane.id,
+    source: review ? ("host-forwarded" as const) : ("worker-send" as const),
+  };
+}
 
 export function refuseWorkerQueueAppendWithoutScope(
   registry: LeadRegistry,
@@ -102,42 +119,50 @@ export async function readWorkerSendReceipt(
   if (!registered) return refuse(codes.sessionUnavailable);
 
   const { dataDir } = registry;
-  const original = (() => {
-    try {
-      return readControlReceipt(dataDir, { requestId, deviceId: lead.deviceId });
-    } catch {
-      return undefined;
-    }
-  })();
-  const dispatch = readRecordedWorkerDispatch(dataDir, lead, lane, requestId);
   const scope = {
     requestId,
     sessionId: lane.sessionId,
     workspaceId: lane.workspaceId,
     deviceId: lead.deviceId,
+    leadId: lead.sessionId,
+    laneId: lane.id,
   };
-  const matches = (value: unknown, recorded: typeof dispatch) =>
-    matchesWorkerControlReceipt(value, scope, ["send", "queue-add", "steer"], recorded);
-  const receipt =
-    matches(original, dispatch) && "status" in original && original.status === "unknown"
-      ? ((await lanes.workerReceipt?.(original, lead.deviceId)) ?? original)
-      : original;
+  const initial = observeWorkerControlReceipt(dataDir, scope);
+  const original = initial?.receipt;
+  const reviewFingerprint = workerReviewRequestFingerprint(requestId);
+  const scoped = {
+    ...scope,
+    // Existing deployments can have receipts predating execution-mode evidence.
+    ...(reviewFingerprint ||
+    (original && "executionMode" in original && typeof original.executionMode === "string")
+      ? { agent: lane.agent ?? ("codex" as const) }
+      : {}),
+    source: reviewFingerprint ? ("host-forwarded" as const) : ("worker-send" as const),
+  };
+  const matches = (value: unknown, recorded: NonNullable<typeof initial>["dispatch"]) =>
+    matchesWorkerControlReceipt(value, scoped, ["send", "queue-add", "steer"], recorded);
+  const reconcile =
+    matches(original, initial?.dispatch) &&
+    original.status === "unknown" &&
+    lanes.workerReceipt !== undefined;
+  if (reconcile) await lanes.workerReceipt?.(original, lead.deviceId);
   const after = assignedLead();
   if (!after) return refuse(codes.workerNotAssigned);
-  const reconciled = receipt !== original;
-  const recorded = reconciled
-    ? readRecordedWorkerDispatch(dataDir, lead, lane, requestId)
-    : dispatch;
+  const observation = reconcile ? observeWorkerControlReceipt(dataDir, scope) : initial;
+  const receipt = observation?.receipt;
+  const recorded = observation?.dispatch;
   const status =
-    matches(receipt, recorded) &&
-    (!reconciled ||
-      (original && "operation" in original && receipt.operation === original.operation))
-      ? workerReceiptVerdict(receipt, scope, recorded)
+    matches(receipt, recorded) && (!reconcile || receipt.operation === original.operation)
+      ? workerReceiptVerdict(receipt, scoped, recorded)
       : undefined;
-  const reviewFingerprint = workerReviewRequestFingerprint(requestId);
-  // A refusal only proves no dispatch until that review claims another attempt with the same ID.
+  const reconciled = reconcile && status === "accepted";
   const recordedRefusal =
-    original?.found === false &&
+    receipt?.found === false &&
+    observation?.hasClaim === false &&
+    recorded !== undefined &&
+    !observation.counterevidence.started &&
+    !hasQueueCounterevidence(observation.counterevidence.queue) &&
+    !recorded?.item &&
     lastSend(after)?.outcome === "refused" &&
     (!reviewFingerprint || !reviewDispatchUnsettled(dataDir, lead, lane, requestId));
   const outcome =

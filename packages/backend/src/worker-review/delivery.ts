@@ -14,6 +14,7 @@ import {
 } from "./model";
 import {
   finishWorkerReview,
+  hasCurrentReviewAttempt,
   holdForParticipantQuota,
   quotaHoldStartedAt,
   reviewRequestId,
@@ -36,7 +37,7 @@ export type ReviewDispatch =
 
 type ConfirmReceipt = (db: DatabaseSync) => boolean;
 export type ReviewReceipt = (
-  | { status: "missing" | "pending" | "accepted" | "unconfirmed" }
+  | { status: "missing" | "pending" | "accepted" | "unconfirmed" | "blocked" }
   | { status: "not-dispatched"; reason: string }
 ) & { confirm?: ConfirmReceipt };
 
@@ -52,7 +53,7 @@ export type ReviewDeliveryOptions = {
     participant: ReviewParticipant,
     placement: "send" | "queue",
   ): Promise<ReviewDispatch>;
-  /** Match the exact request, device and session. `unconfirmed` means reconciliation retired it. */
+  /** Match the exact attempt. `blocked` means the original authority or attempt no longer holds. */
   readReceipt(review: WorkerReview, participant: ReviewParticipant): Promise<ReviewReceipt>;
   /** Enqueue using report.id as the idempotency key, including across host generations. */
   report(review: WorkerReview, report: ReviewReport): Promise<void>;
@@ -121,6 +122,7 @@ export class WorkerReviewDeliveryPump {
   }
 
   async #advance(review: WorkerReview) {
+    if (!hasCurrentReviewAttempt(review)) return;
     const participant = review.participants[review.waitingFor];
     const { delivery: original } = review;
     const now = this.#now();
@@ -197,6 +199,7 @@ export class WorkerReviewDeliveryPump {
     if (result.outcome !== "not-dispatched")
       return this.#defer(claim, { ...claim.delivery, status: "unknown" });
     const receipt = await this.#readReceipt(claim, participant);
+    if (receipt.status === "blocked") return;
     if (receipt.status === "accepted") return this.#accept(claim, receipt.confirm);
     if (receipt.status === "unconfirmed")
       return this.#finish(claim, "delivery-unconfirmed", undefined, receipt.confirm);
@@ -216,6 +219,7 @@ export class WorkerReviewDeliveryPump {
 
   async #reconcile(review: WorkerReview, participant: ReviewParticipant, deadline: number) {
     const receipt = await this.#readReceipt(review, participant);
+    if (receipt.status === "blocked") return;
     if (receipt.status === "accepted") return this.#accept(review, receipt.confirm);
     if (receipt.status === "not-dispatched")
       return this.#refuse(review, receipt.reason, true, receipt.confirm);

@@ -1,16 +1,19 @@
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { withManagedLedgerReader } from "../managed-ledger";
-import type { Lead, LeadRegistry } from "../orchestration-registry";
+import { isLaneAgent, type Lead, type LeadRegistry } from "../orchestration-registry";
 import { workerToolReason } from "../orchestration-tool-results";
 import { isObject } from "../orchestration-worker-state";
 import {
   matchesWorkerControlReceipt,
   readRecordedWorkerDispatch,
+  workerDispatchCounterevidence,
   workerReceiptVerdict,
 } from "../orchestration/worker-dispatch-ledger";
+import { hasQueueCounterevidence } from "../orchestration/worker-receipt-evidence";
 import type { ReviewReceipt } from "./delivery";
 import type { ReviewParticipant, WorkerReview } from "./model";
+import { hasCurrentReviewAttempt } from "./state";
 
 type Source = { identity: string; receipt: ReviewReceipt };
 
@@ -20,34 +23,51 @@ function observe(
   review: WorkerReview,
   worker: ReviewParticipant,
   checkAssignment: (lead: Lead) => boolean,
-): Source | undefined {
+): Source | "blocked" | undefined {
   const { requestId, deviceId } = review.delivery;
   const lead = registry.observeLead(review.leadId, db);
   if (
+    !hasCurrentReviewAttempt(review) ||
     !deviceId ||
     lead?.deviceId !== deviceId ||
     lead.reason === "authorization-changed" ||
     !checkAssignment(lead)
   )
-    return;
+    return "blocked";
+  const agent = worker.agent ?? "codex";
+  if (!isLaneAgent(agent)) return "blocked";
   const scope = {
     requestId,
     deviceId,
     sessionId: worker.sessionId,
     workspaceId: worker.workspaceId,
+    agent,
+    source: "host-forwarded" as const,
+    leadId: lead.sessionId,
+    laneId: worker.laneId,
   };
   const row = db
     .prepare(
       "SELECT request_id,session_id,device_id,phase,result,evidence,fingerprint FROM managed_commands WHERE request_id=?",
     )
     .get(requestId);
-  const dispatch = readRecordedWorkerDispatch(registry.dataDir, lead, worker, requestId, db);
+  const dispatch = readRecordedWorkerDispatch(
+    registry.dataDir,
+    lead,
+    { ...worker, id: worker.laneId },
+    requestId,
+    db,
+  );
   if (dispatch === undefined) return;
   const identity = JSON.stringify([lead.createdAt, lead.revision, scope, row, dispatch]);
   if (!row) {
-    // A known acceptance may precede the late receipt. Absence cannot override it.
+    // The host queue and opened turn have independent evidence, even without the dispatch row.
+    const { started, queue } = workerDispatchCounterevidence(db, scope);
     if (
       lead.paused ||
+      started ||
+      hasQueueCounterevidence(queue) ||
+      (dispatch && dispatch.source !== scope.source) ||
       dispatch?.started ||
       dispatch?.status === "sent" ||
       dispatch?.status === "queued" ||
@@ -75,6 +95,8 @@ function observe(
     operation: evidence.operation,
     executionMode: evidence.executionMode,
     runtimeBootId: evidence.runtimeBootId,
+    expectedRevision: evidence.expectedRevision,
+    turnId: evidence.turnId,
     // The actual result is classified below. The resolved phase alone proves no outcome.
     status:
       ack.accepted === true ? "accepted" : ack.accepted === false ? "not-dispatched" : "unknown",
@@ -92,7 +114,13 @@ function observe(
           workerToolReason(ack.error) ?? workerToolReason(ack.reason) ?? codes.workerActionFailed,
       },
     };
-  if (ack.recovery === "orphaned-claude-command" && ack.controlOutcome === "unknown")
+  if (
+    ack.recovery === "orphaned-claude-command" &&
+    ack.controlOutcome === "unknown" &&
+    typeof evidence.runtimeBootId === "string" &&
+    evidence.runtimeBootId.trim() &&
+    ack.runtimeBootId === evidence.runtimeBootId
+  )
     return { identity, receipt: { status: "unconfirmed" } };
 }
 
@@ -115,6 +143,7 @@ export function readReviewReceipt(
     },
     "no-wait",
   );
+  if (first === "blocked") return { status: first };
   if (!first) return { status: "pending" };
   return {
     ...first.receipt,
@@ -122,7 +151,9 @@ export function readReviewReceipt(
       try {
         const current = read(db);
         return (
-          current?.identity === first.identity && current.receipt.status === first.receipt.status
+          typeof current === "object" &&
+          current.identity === first.identity &&
+          current.receipt.status === first.receipt.status
         );
       } catch {
         return false;

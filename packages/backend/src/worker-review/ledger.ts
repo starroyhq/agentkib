@@ -3,6 +3,7 @@ import { beginManagedLedgerWrite, withManagedLedgerReader } from "../managed-led
 import { withdrawWorkerQueue } from "../sessions/worker-queue-withdrawal";
 import type { Lane, Lead } from "../orchestration-registry";
 import type { WorkerReview } from "./model";
+import { hasCurrentReviewAttempt } from "./state";
 
 const MAX_ACTIVE_REVIEWS = 16;
 const MAX_ARCHIVED_REVIEWS = 50;
@@ -144,7 +145,17 @@ export class WorkerReviewLedger {
     )
       return false;
     return this.#write(() => {
-      if (confirmReceipt && !confirmReceipt(this.database)) return false;
+      if (confirmReceipt) {
+        const current = this.get(previous.leadId, previous.exchange);
+        if (
+          !current ||
+          !hasCurrentReviewAttempt(current) ||
+          current.delivery.requestId !== previous.delivery.requestId ||
+          current.delivery.deviceId !== previous.delivery.deviceId ||
+          !confirmReceipt(this.database)
+        )
+          return false;
+      }
       if (
         previous.delivery.status === "pending" &&
         next.delivery.status === "dispatching" &&

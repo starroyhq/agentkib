@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -286,6 +286,7 @@ async function fixture(
   };
   const commands = new Commands();
   cleanups.push(() => commands.close());
+  const policy = new ProviderPolicy(root, environment);
   const readers = new SessionReaders(
     store.sessions,
     commands,
@@ -293,10 +294,12 @@ async function fixture(
     { profiles: () => [] },
     undefined,
     undefined,
-    new ProviderPolicy(root, environment),
+    policy,
   );
   cleanups.push(() => readers.close());
   const outsideWriter = vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
+  const local = new AntigravityLocalStore(environment);
+  const originalDefaultTrajectory = AntigravityLocalStore.prototype.defaultCliTrajectoryVersion;
   const trajectory = vi
     .spyOn(AntigravityLocalStore.prototype, "trajectoryVersion")
     .mockReturnValue({
@@ -304,6 +307,13 @@ async function fixture(
       cliDatabaseIdentity: "fixture-cli-db",
       appIde: null,
     });
+  vi.spyOn(AntigravityLocalStore.prototype, "defaultCliTrajectoryVersion").mockImplementation(
+    function (id) {
+      return trajectory.getMockImplementation()
+        ? this.trajectoryVersion(id)
+        : originalDefaultTrajectory.call(this, id);
+    },
+  );
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(
     join(root, "unexecutable-fake-agy"),
   );
@@ -316,7 +326,19 @@ async function fixture(
     const native = natives[ids.indexOf(id)];
     const summary = store.sessions.get(id);
     if (!native || !summary) throw new Error("unknown fixture session");
-    return { summary, native, workspace, proof: "antigravity-default-cli" };
+    return {
+      summary,
+      native,
+      workspace,
+      proof: "antigravity-default-cli",
+      antigravityDefaultSource: {
+        nativeRef: native.native_ref,
+        workspace,
+        library: local.defaultCliIdentity(),
+        trajectory: local.trajectoryVersion(native.native_ref),
+        launchRevision: policy.launchRevision("antigravity") ?? 0,
+      },
+    };
   });
   const peers: Peer[] = [];
   const nativeConfig: Record<string, string> = { model: "native-model", mode: "request-review" };
@@ -1330,6 +1352,130 @@ it("revalidates the default CLI directory proof at the resume write", async () =
     ["initialize", "session/list"],
     ["initialize", "session/list"],
     ["initialize"],
+  ]);
+});
+
+it.each(["settings read", "settings", "send", "resident reload"] as const)(
+  "refuses an unhinted default CLI target replaced after the final native list during %s",
+  async (operation) => {
+    const nativeId = randomUUID();
+    const f = await fixture({ offlineLead: true, workerRef: nativeId });
+    f.trajectory.mockRestore();
+    const dir = join(f.root, ".gemini", "antigravity-cli", "conversations");
+    await mkdir(dir, { recursive: true });
+    const trajectory = join(dir, `${nativeId}.db`);
+    await writeFile(trajectory, "Initial trajectory");
+    const directory = await f.useDirectoryPeer();
+    directory.setListing((cwd) => [{ sessionId: nativeId, cwd }]);
+    const run = f.makeRuntime("unhinted-source-fence");
+    if (operation === "resident reload") {
+      expect(await run.direct(f.workerId, "settings", { permissionMode: "plan" })).toMatchObject({
+        accepted: true,
+      });
+      await writeFile(trajectory, "Resident needs reload");
+    }
+    const list = AntigravitySessions.prototype.list;
+    let listed = 0;
+    let replaced = false;
+    const cut = operation === "settings read" ? 1 : operation === "settings" ? 3 : 2;
+    vi.spyOn(AntigravitySessions.prototype, "list").mockImplementation(async function (...args) {
+      const listing = await list.apply(this, args);
+      if (++listed === cut) {
+        expect(listing.sessions).toMatchObject([
+          { native_ref: nativeId, availability: "readable" },
+        ]);
+        await writeFile(`${trajectory}.new`, "Replacement trajectory");
+        await rename(`${trajectory}.new`, trajectory);
+        replaced = true;
+      }
+      return listing;
+    });
+    const hint = f.store.sessions.nativeRefHint.bind(f.store.sessions);
+    vi.spyOn(f.store.sessions, "nativeRefHint").mockImplementation((id) =>
+      id === f.workerId ? undefined : hint(id),
+    );
+    const frames = () => f.peers.flatMap((peer) => peer.frames.map(({ method }) => method));
+    const start = frames().length;
+    const result =
+      operation === "settings read"
+        ? await run.web.sessionProviderSettingsState({ sessionId: f.workerId })
+        : await run.direct(
+            f.workerId,
+            operation === "settings" ? "settings" : "send",
+            operation === "settings"
+              ? { permissionMode: "plan" }
+              : { text: "Do not send on a replaced source" },
+          );
+    expect(replaced).toBe(true);
+    expect(result).toMatchObject(
+      operation === "settings read"
+        ? { available: false }
+        : { accepted: false, controlOutcome: "not-dispatched" },
+    );
+    expect(
+      frames()
+        .slice(start)
+        .filter((method) => method !== "initialize" && method !== "session/list"),
+    ).toEqual([]);
+  },
+);
+
+it.each([false, true])(
+  "revalidates unbound settings at the native write (resident=%s)",
+  async (resident) => {
+    const nativeId = randomUUID();
+    const f = await fixture({ offlineLead: true, workerRef: nativeId });
+    const directory = await f.useDirectoryPeer();
+    directory.setListing((cwd) => [{ sessionId: nativeId, cwd }]);
+    const run = f.makeRuntime("settings-target-at-write");
+    if (resident)
+      expect(await run.web.sessionProviderSettingsState({ sessionId: f.workerId })).toMatchObject({
+        available: true,
+      });
+    const set = AntigravityAcp.prototype.setConfigOption;
+    vi.spyOn(AntigravityAcp.prototype, "setConfigOption").mockImplementation(function (...args) {
+      if (args[2] === "plan") {
+        f.store.sessions.sync(workspaceId, "antigravity", [
+          { ...f.natives[1]!, availability: "metadata-only" },
+        ]);
+        expect(f.store.sessions.get(f.workerId)?.availability).toBe("metadata-only");
+      }
+      return set.apply(this, args);
+    });
+    await expect(
+      run.direct(f.workerId, "settings", { permissionMode: "plan" }),
+    ).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(
+      f.peers.flatMap(({ frames }) =>
+        frames.filter(({ method }) => method === "session/set_config_option"),
+      ),
+    ).toEqual([]);
+  },
+);
+
+it("does not allow a metadata-only native list row to be assigned", async () => {
+  const nativeId = randomUUID();
+  const f = await fixture({ offlineLead: true, workerRef: nativeId });
+  const directory = await f.useDirectoryPeer({ loadSession: false });
+  directory.setListing((cwd) => [{ sessionId: nativeId, cwd }]);
+  const run = f.makeRuntime("metadata-worker-eligibility");
+  expect(
+    await run.orchestration.assignmentOptions(f.leadId, workspaceId, [f.workerId]),
+  ).toMatchObject({
+    candidates: [
+      { reason: "session-unavailable", eligibility: { availability: { available: false } } },
+    ],
+  });
+  await expect(run.assign()).rejects.toThrow("session-unavailable");
+  expect(run.orchestration.status(f.leadId)?.lanes ?? []).toEqual([]);
+  expect(f.peers.flatMap(({ frames }) => frames.map(({ method }) => method))).toEqual([
+    "initialize",
+    "session/list",
+    "initialize",
+    "session/list",
   ]);
 });
 

@@ -1,5 +1,8 @@
 import type { SessionCollection, SubagentCatalog } from "@agentkib/runtime-protocol";
-import type { AntigravityHistory } from "../agents/antigravity/antigravity-history";
+import type {
+  AntigravityDefaultSource,
+  AntigravityHistory,
+} from "../agents/antigravity/antigravity-history";
 import type { ClaudeSessions } from "../agents/claude/claude-sessions";
 import type { CodexSessions } from "../agents/codex/codex-sessions";
 import type { CodexRolloutProof } from "../agents/codex/codex-rollout-proof";
@@ -69,6 +72,7 @@ export type HistorySource = {
   transcript?: string;
   /** Opaque, request-scoped evidence for a provider-bound source. */
   proof?: string;
+  antigravityDefaultSource?: AntigravityDefaultSource;
 };
 
 export type HistoryEventRead = HistorySource & {

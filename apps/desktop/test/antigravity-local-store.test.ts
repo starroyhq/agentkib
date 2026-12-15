@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import {
   AntigravityHistory,
@@ -36,6 +36,11 @@ import { Commands } from "../../../packages/backend/src/commands";
 import { executeHandoffRead } from "../../../packages/backend/src/handoff-read-tasks";
 import { HandoffWork } from "../../../packages/backend/src/handoff-work";
 import { readHistorySearchSource } from "../../../packages/backend/src/history-search-source";
+import {
+  HistorySearchStore,
+  type SearchSession,
+} from "../../../packages/backend/src/history-search-store";
+import { HistorySearchWorker } from "../../../packages/backend/src/history-search-worker";
 import { prepareSessionHandoff } from "../../../packages/backend/src/session-continuation";
 import { planSessionHandoff } from "../../../packages/backend/src/session-handoff-plan";
 import { SessionIndex } from "../../../packages/backend/src/session-index";
@@ -124,7 +129,11 @@ function fixture() {
   });
   return { home, workspace, app, ide, file, db, store, add, chunk };
 }
-function replayFixture(f: ReturnType<typeof fixture>, other: string) {
+function replayFixture(
+  f: ReturnType<typeof fixture>,
+  other: string,
+  options: { nativeId?: string; reply?: string; updates?: Record<string, unknown>[] } = {},
+) {
   const log = path.join(f.home, "acp.log");
   const script = path.join(f.home, "agy");
   writeFileSync(
@@ -133,9 +142,11 @@ function replayFixture(f: ReturnType<typeof fixture>, other: string) {
 const fs = require('node:fs');
 const readline = require('node:readline');
 const log = ${JSON.stringify(log)};
-const id = ${JSON.stringify(ID)};
+const id = ${JSON.stringify(options.nativeId ?? ID)};
 const cwd = ${JSON.stringify(f.workspace)};
 const other = ${JSON.stringify(other)};
+const replyFile = ${JSON.stringify(options.reply ?? null)};
+const updates = ${JSON.stringify(options.updates ?? [])};
 const send = (frame) => process.stdout.write(JSON.stringify({jsonrpc:'2.0', ...frame}) + '\\n');
 readline.createInterface({input:process.stdin}).on('line', (line) => {
   const request = JSON.parse(line);
@@ -146,8 +157,9 @@ readline.createInterface({input:process.stdin}).on('line', (line) => {
   if (method === 'session/list') reply({sessions:[{sessionId:id,cwd,title:'App thread'},...(cwd === other ? [] : [{sessionId:id,cwd:other,title:'Other thread'}])]});
   if (method === 'session/load') {
 const own = request.params.cwd === cwd;
-for (const [sessionUpdate, text] of [['user_message_chunk', own ? '你好' : 'Foreign'], ['agent_message_chunk', own ? 'Replay answer' : 'Foreign reply']])
+for (const [sessionUpdate, text] of [['user_message_chunk', own ? '你好' : 'Foreign'], ['agent_message_chunk', own ? (replyFile ? fs.readFileSync(replyFile, 'utf8') : 'Replay answer') : 'Foreign reply']])
   send({method:'session/update',params:{sessionId:id,update:{sessionUpdate,content:{type:'text',text}}}});
+for (const update of updates) send({method:'session/update',params:{sessionId:id,update}});
 reply({});
   }
 });
@@ -196,6 +208,276 @@ function addDefaultCliRecords(
   }
   return { root, summary };
 }
+
+function defaultCliSearchInput(
+  f: ReturnType<typeof fixture>,
+  nativeId: string,
+  environment: NodeJS.ProcessEnv,
+) {
+  const backend = new BackendStore(path.join(f.home, "search-state.db"));
+  cleanup.push(() => backend.close());
+  const workspaceId = "workspace";
+  const identitySalt = backend.sessions.identitySalt();
+  const sessionId = backend.sessions.id("antigravity", nativeId);
+  const source = {
+    sessionId,
+    summary: {
+      id: sessionId,
+      agent: "antigravity" as const,
+      workspace_id: workspaceId,
+      title: "Default CLI history",
+      created_at: null,
+      updated_at: null,
+      git_branch: null,
+      availability: "readable" as const,
+      origin: "interactive" as const,
+      archived: false,
+      message_count: null,
+      sidechain: false,
+      collection: null,
+      spawned_by_session_id: null,
+      forked_from_session_id: null,
+    },
+    workspacePath: f.workspace,
+    environment,
+    identitySalt,
+    providerPolicyDataDir: f.home,
+    profiles: [],
+  };
+  const session: SearchSession = {
+    sessionId,
+    workspaceId,
+    agent: "antigravity",
+    title: source.summary.title,
+    updatedAt: null,
+    archived: false,
+    ownerKey: "synthetic-default-CLI-owner",
+  };
+  return { source, session };
+}
+
+describe("default CLI search identity and coverage", () => {
+  it.runIf(process.platform !== "win32").each([
+    { kind: "stable UUID", nativeId: ID },
+    { kind: "UUID swapped after selection", nativeId: ID },
+    { kind: "UUID replaced immediately before publish", nativeId: ID },
+    { kind: "opaque ID without a file", nativeId: "synthetic-session" },
+    { kind: "opaque ID with a decoy file", nativeId: "synthetic-session" },
+    { kind: "unknown nested tool block", nativeId: ID },
+    { kind: "missing nested tool type", nativeId: ID },
+    { kind: "supported attachment exclusions", nativeId: ID },
+  ])(
+    "indexes the original source and reports its coverage for $kind",
+    async ({ kind, nativeId }) => {
+      const f = fixture();
+      const swapped = kind === "UUID swapped after selection";
+      const changedAtCommit = kind === "UUID replaced immediately before publish";
+      const partial = kind === "unknown nested tool block" || kind === "missing nested tool type";
+      const toolBlocks = [
+        { type: "content", content: { type: "text", text: "Searchable tool reply" } },
+        ...(kind === "unknown nested tool block"
+          ? [{ type: "content", content: { type: "future", text: "UNKNOWN_TOOL_BODY" } }]
+          : kind === "missing nested tool type"
+            ? [{ type: "content", content: { text: "UNKNOWN_TOOL_BODY" } }]
+            : []),
+        { type: "content", content: { type: "image", data: "ATTACHMENT_BODY" } },
+        {
+          type: "content",
+          content: {
+            type: "resource",
+            resource: { uri: "file:///fixture", text: "ATTACHMENT_BODY" },
+          },
+        },
+      ];
+      if (nativeId === ID || kind === "opaque ID with a decoy file")
+        addDefaultCliRecords(f, [{ id: nativeId, workspace: f.workspace, title: "CLI" }]);
+      const reply = path.join(f.home, "default-reply");
+      writeFileSync(reply, "Original CLI answer");
+      const { environment, log } = replayFixture(f, f.workspace, {
+        nativeId,
+        reply,
+        updates: [
+          { sessionUpdate: "tool_call", toolCallId: "t", title: "read" },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "t",
+            status: "completed",
+            content: toolBlocks,
+          },
+        ],
+      });
+      cleanup.push(() => vi.restoreAllMocks());
+      vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
+      const resolve = SessionReaders.prototype.resolve;
+      const swap = () => {
+        const root = path.join(f.home, ".gemini/antigravity-cli");
+        renameSync(root, root + ".previous");
+        addDefaultCliRecords(f, [{ id: nativeId, workspace: f.workspace, title: "CLI" }]);
+        writeFileSync(reply, "Replacement CLI answer");
+      };
+      if (swapped)
+        vi.spyOn(SessionReaders.prototype, "resolve").mockImplementationOnce(async function (
+          this: SessionReaders,
+          ...args
+        ) {
+          const source = await resolve.apply(this, args);
+          expect(source.native.native_ref).toBe(nativeId);
+          swap();
+          return source;
+        });
+      const cache = new HistorySearchStore(path.join(f.home, "search-cache.db"), true);
+      cleanup.push(() => cache.close());
+      const { source, session } = defaultCliSearchInput(f, nativeId, environment);
+      const { sessionId } = session;
+      const generation = cache.begin(session);
+      const index = async () => {
+        let verifySource: (() => void) | undefined;
+        const snapshot = await readHistorySearchSource(
+          source,
+          (record) => {
+            cache.append(sessionId, generation, record, () => {});
+          },
+          {
+            captureSourceVerification: (verify) => {
+              verifySource = verify;
+            },
+          },
+        );
+        if (changedAtCommit) swap();
+        verifySource?.();
+        cache.finish(
+          sessionId,
+          generation,
+          snapshot.sourceRevision,
+          snapshot.status,
+          snapshot.limitations,
+        );
+        return snapshot;
+      };
+      const query = (text: string) => cache.query({ query: text }, [sessionId], () => {});
+      const loaded = () =>
+        readFileSync(log, "utf8")
+          .split("\n")
+          .filter((method) => method === "session/load");
+      if (swapped || changedAtCommit) {
+        await expect(index()).rejects.toThrow("history-source-changed");
+        expect(loaded()).toEqual(changedAtCommit ? ["session/load"] : []);
+        expect(query("Original CLI answer").hits).toEqual([]);
+        expect(query("Replacement CLI answer").hits).toEqual([]);
+        return;
+      }
+      expect(await index()).toMatchObject({
+        status: partial ? "partial" : "ready",
+        limitations: partial ? ["unsupported-tool-content"] : [],
+      });
+      expect(loaded()).toEqual(["session/load"]);
+      expect(query("Original CLI answer").hits).toHaveLength(1);
+      expect(query("Searchable tool reply").hits).toHaveLength(1);
+      expect(query("ATTACHMENT_BODY").hits).toEqual([]);
+      expect(query("UNKNOWN_TOOL_BODY").hits).toEqual([]);
+    },
+  );
+
+  it.runIf(process.platform === "darwin").each(["index", "locate", "references"] as const)(
+    "rejects a source replacement at the packaged search worker's final %s check",
+    async (operation) => {
+      const f = fixture();
+      const { root } = addDefaultCliRecords(f, [{ id: ID, workspace: f.workspace, title: "CLI" }]);
+      const { environment, log } = replayFixture(f, f.workspace);
+      const { source, session } = defaultCliSearchInput(f, ID, environment);
+      const { sessionId } = session;
+      const entry = path.join(f.home, "history-search-fixture.cjs");
+      // Stub the platform probes in this isolated worker. The real ACP child and SQLite store
+      // are used, and the native launch can only open this fixture's executable.
+      writeFileSync(
+        entry,
+        `
+const children = require('node:child_process');
+const { PassThrough } = require('node:stream');
+const { EventEmitter } = require('node:events');
+const execFile = children.execFile;
+children.execFile = (file, args, options, callback) => {
+  if (file === '/usr/bin/codesign' && args.at(-1) === ${JSON.stringify(environment.AGENTKIB_ANTIGRAVITY_ACP_BIN)}) {
+    queueMicrotask(() => callback(null, '', ''));
+    return;
+  }
+  return execFile(file, args, options, callback);
+};
+const spawn = children.spawn;
+children.spawn = (file, args, options) => {
+  if (file !== '/bin/ps') return spawn(file, args, options);
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  queueMicrotask(() => {
+    child.stdout.end('1 0 /fixture/launchd\\n');
+    child.stderr.end();
+    child.emit('close', 0);
+  });
+  return child;
+};
+require('node:module').syncBuiltinESMExports();
+require(${JSON.stringify(path.resolve("dist-electron/backend-history-search.cjs"))});
+`,
+      );
+      const cache = new HistorySearchWorker(
+        path.join(f.home, "search-cache.db"),
+        true,
+        32 * 1024 * 1024,
+        {
+          workerFilename: entry,
+        },
+      );
+      onTestFinished(() => cache.close());
+      const scope = { owners: [session], allowedSessionIds: [sessionId] };
+      const query = () =>
+        cache.request<{ hits: Array<{ location: object }> }>("query", {
+          ...scope,
+          query: { query: "Replay answer" },
+        });
+      const replaceAfterVerification = () => {
+        expect(readFileSync(log, "utf8")).toContain("session/load");
+        renameSync(root, root + ".previous");
+        addDefaultCliRecords(f, [{ id: ID, workspace: f.workspace, title: "CLI" }]);
+        return true;
+      };
+      const options = { verify: replaceAfterVerification };
+      if (operation === "index") {
+        await expect(cache.request("index", { session, source }, options)).rejects.toThrow(
+          "history-source-changed",
+        );
+        expect((await query()).hits).toEqual([]);
+      } else {
+        await cache.request("index", { session, source });
+        const { hits } = await query();
+        expect(hits).toHaveLength(1);
+        const location = hits[0]!.location;
+        const locate = { ...scope, location, source };
+        if (operation === "locate") {
+          await expect(cache.request("locate", locate, options)).rejects.toThrow(
+            "history-source-changed",
+          );
+        } else {
+          const record = await cache.request<{ contentHash: string; content: string }>(
+            "locate",
+            locate,
+          );
+          const references = [
+            { ...location, contentHash: record.contentHash, start: 0, end: record.content.length },
+          ];
+          await expect(
+            cache.request(
+              "references",
+              { ...scope, references, sources: { [sessionId]: source } },
+              options,
+            ),
+          ).rejects.toThrow("history-source-changed");
+        }
+      }
+      expect(existsSync(root + ".previous")).toBe(true);
+    },
+  );
+});
 
 function useDefaultCliListing(f: ReturnType<typeof fixture>, revision = () => 1) {
   const history = new AntigravityHistory(

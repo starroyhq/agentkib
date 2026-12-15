@@ -551,6 +551,13 @@ export class AntigravityManagedRunner {
     }
   }
 
+  async closeSharedForReload(verify: () => void, observe: () => Promise<void>): Promise<boolean> {
+    const hadReference = this.#shared?.transportOpen === true;
+    if (hadReference && this.#sharedClose) throw new AcpUndispatchedError("operation-busy");
+    await this.closeShared(verify, observe);
+    return hadReference;
+  }
+
   async closeAfterFailedWrite() {
     const shared = this.#shared;
     if (!shared) {

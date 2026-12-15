@@ -72,6 +72,7 @@ import {
   currentRunner,
   readableRunner,
   sameTarget,
+  unavailableAntigravityAttachment,
   type AntigravityRunnerRecord,
   type AntigravityTarget,
   type LookupTarget,
@@ -223,8 +224,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.#targets = new AntigravityTargets(host, {
       enabled: () => this.acpEnabled,
       runner: (id) => this.#runners.get(id),
-      checkWritable: (binding) =>
-        this.#checkWritable(false, binding?.storageScope === "shared-slot"),
+      deleting: (id) => this.#deletion.active(id),
+      checkWritable: (binding, fresh = false) =>
+        this.#checkWritable(fresh, binding?.storageScope === "shared-slot"),
       checkTrajectory: (nativeId, binding) => this.#trajectoryVersion(nativeId, false, binding),
     });
     this.#listRecovery = new AntigravityListRecovery(
@@ -416,6 +418,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let created: string | null = null;
     let runner: AntigravityManagedRunner | undefined;
     let record: AntigravityRunnerRecord | undefined;
+    let verifyCreatedAttachment: (() => void) | undefined;
     let dispatched = false;
     let registered = false;
     const launchRevision = this.host.launchRevision?.();
@@ -431,6 +434,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     try {
       this.#settings.read();
       const shared = useShared ? this.#shared.connection(executable) : undefined;
+      const verifyCreation = this.#targets.creationCheck(
+        request.workspaceId,
+        workspace,
+        launchRevision,
+      );
       runner = await AntigravityManagedRunner.connect(
         executable,
         workspace,
@@ -467,14 +475,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           },
           launchRevision: this.host.launchRevision,
           beforeAttach: () => this.#checkWritable(true, useShared),
+          verifySharedRecovery: () =>
+            (verifyCreatedAttachment ?? unavailableAntigravityAttachment)(),
           verifyManagedWrite: useShared
             ? (operation) => {
-                if (
-                  !this.acpEnabled ||
-                  this.host.launchRevision?.() !== launchRevision ||
-                  canonicalize(this.host.store.workspacePath(request.workspaceId)) !== workspace
-                )
-                  throw new AcpUndispatchedError("stale-or-disabled-control");
+                (verifyCreatedAttachment ?? verifyCreation)();
                 // Creation holds the same host admission needed to answer approvals.
                 if (operation === "attach" && shared?.owner.allSlotsAwaitingApproval)
                   throw new AcpUndispatchedError(REMOTE_ERROR_CODES.sessionBusy);
@@ -488,11 +493,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       );
       if (request.requireInteractivePermission) requireInteractiveMode(runner);
       const nativeId = runner.sessionId;
+      // Registration can commit before its projection returns. Do not fall back to create checks.
+      if (useShared) verifyCreatedAttachment = unavailableAntigravityAttachment;
       const registeredShared = await this.#shared.register(runner, request.workspaceId, workspace);
       const binding = registeredShared?.binding;
       let lease;
-      if (binding) {
-        created = binding.sessionId;
+      if (registeredShared) {
+        created = registeredShared.binding.sessionId;
+        verifyCreatedAttachment = this.#targets.createdAttachmentCheck(
+          registeredShared,
+          launchRevision,
+        );
         lease = new AntigravitySessionLease(
           acquireAntigravitySessionLease(this.host.dataDir, created),
         );
@@ -582,8 +593,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (!registered) {
         settleFirstSend(false);
         if (created && this.#runners.get(created) === record) this.#runners.delete(created);
-        if (runner?.sharedLease) await runner.closeShared().catch(() => undefined);
-        else runner?.close();
+        await runner?.closeAfterFailedWrite();
       }
     }
   }
@@ -667,7 +677,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     sessionId: string,
     supervision: boolean,
     attachments = false,
-    onTarget?: (target: AntigravityTarget) => void,
+    onTarget?: (target: LookupTarget) => void,
   ): Promise<Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport }> {
     try {
       return await this.#targets.read(sessionId, true, async (target) => {
@@ -933,13 +943,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const pending = this.#runnerFlights.get(sessionId);
     if (pending) return pending;
     const initialRevision = this.#inactiveRevision(sessionId, cached);
-    if (cached) {
-      this.#retiredRevisions.set(sessionId, initialRevision - 1);
-      this.#runners.delete(sessionId);
-    }
     const flight = (async () => {
-      if (cached?.binding?.storageScope === "shared-slot") await cached.runner.closeShared();
-      else cached?.runner.close();
+      if (cached) {
+        if (cached.binding?.storageScope === "shared-slot")
+          target = await this.#targets.closeForReload(sessionId, cached, target);
+        else cached.runner.close();
+        this.#retiredRevisions.set(sessionId, initialRevision - 1);
+        this.#runners.delete(sessionId);
+      }
       return this.#connectRunner(sessionId, target, initialRevision, leadTools);
     })();
     this.#runnerFlights.set(sessionId, flight);
@@ -995,17 +1006,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         attachmentVersion.cli !== version.cli)
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
-    const verifyAttachment = () => {
-      if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
-      this.#targets.verifyBinding(sessionId, target);
-      if (this.host.launchRevision?.() !== launchRevision)
-        throw new AcpUndispatchedError("stale-or-disabled-control");
-      const current = this.#trajectoryVersion(nativeId, false, binding);
-      // Resume can change the database's contents, but must stay on the same file.
-      if (current.cliDatabaseIdentity !== version.cliDatabaseIdentity)
-        throw new AcpUndispatchedError("session-open-elsewhere");
-      return current;
-    };
+    const verifyAttachment = this.#targets.attachmentCheck(
+      sessionId,
+      target,
+      launchRevision,
+      version.cliDatabaseIdentity,
+    );
     let expectedVersion = version.cli;
     const verifyResume = () => {
       if (verifyAttachment().cli !== expectedVersion)
@@ -1262,7 +1268,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         if (this.#deletion.active(request.sessionId)) throw new Error("session-busy");
         if (this.#runners.get(request.sessionId) !== record)
           throw new Error("stale-or-disabled-control");
-        if (request.operation === "send" || record.binding) {
+        if (request.operation === "send" || request.operation === "settings" || record.binding) {
           this.#targets.verifyBinding(request.sessionId, record);
           if (record.launchRevision !== this.host.launchRevision?.())
             throw new AcpUndispatchedError("stale-or-disabled-control");
@@ -1383,13 +1389,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             revision,
             (id, value) => {
               verify();
-              const summary = this.host.store.sessions.get(request.sessionId);
-              const nativeRef = this.host.store.sessions.nativeRefHint(request.sessionId);
-              if (
-                summary?.workspace_id !== record.workspaceId ||
-                (nativeRef && nativeRef !== record.nativeId)
-              )
-                throw new AcpUndispatchedError("stale-or-disabled-control");
               if (
                 id === "mode" &&
                 restrictNativePolicy &&

@@ -51,7 +51,18 @@ export interface HistorySourceOptions {
   signal?: AbortSignal;
   checkpoint?: () => void;
   readDshPage?: ReadDshSearchPage;
+  captureSourceVerification?: (verify: () => void) => void;
 }
+
+const unindexedAcpContent = new Set([
+  "image",
+  "audio",
+  "resource",
+  "resource_link",
+  "thinking",
+  "reasoning",
+  "redacted_thinking",
+]);
 
 function verifyOpenClawSearchBinding(
   input: HistorySourceInput,
@@ -491,10 +502,12 @@ export async function readHistorySearchSource(
         }
         // The raw default replay keeps resource attachments separate from searchable tool text.
         verifyReadSource = replay.verify;
+        sink.fingerprint(replay.identity);
         const snapshot = await readSourceSnapshot(sink, replay.read);
         if (pathIdentity(snapshot.session.workspace) !== pathIdentity(canonicalize(workspace)))
           throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
         // Resource bodies are attachments, even when ACP exposes them as readable text.
+        let unknownToolContent = false;
         const updates = snapshot.updates.map((update) => {
           if (
             ["user_message_chunk", "agent_message_chunk"].includes(String(update.sessionUpdate))
@@ -504,16 +517,8 @@ export async function readHistorySearchSource(
             // Only unrecognized body structures reduce the searchable text coverage.
             if (
               typeof content.type === "string" &&
-              ![
-                "text",
-                "image",
-                "audio",
-                "resource",
-                "resource_link",
-                "thinking",
-                "reasoning",
-                "redacted_thinking",
-              ].includes(content.type)
+              content.type !== "text" &&
+              !unindexedAcpContent.has(content.type)
             )
               sink.limit("unsupported-text-content");
           }
@@ -526,10 +531,20 @@ export async function readHistorySearchSource(
             ...update,
             content: update.content.filter((raw) => {
               const block = object(raw);
-              return block.type !== "content" || object(block.content).type !== "resource";
+              if (block.type !== "content") return true;
+              const { type } = object(block.content);
+              if (type === "text") return true;
+              if (typeof type !== "string" || !unindexedAcpContent.has(type))
+                unknownToolContent = true;
+              return false;
             }),
           };
         });
+        if (unknownToolContent) {
+          sink.limit("unsupported-tool-content");
+          // With identical searchable text a coverage change still needs a new cache generation.
+          sink.fingerprint("unsupported-tool-content");
+        }
         sink.fingerprint(stringifyAcpJson(updates));
         const parsed = await readSourceSnapshot(sink, () =>
           parseAntigravityReplay(updates, deadline),
@@ -596,6 +611,7 @@ export async function readHistorySearchSource(
       throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
     verifyReadSource?.();
     check();
+    if (verifyReadSource) options.captureSourceVerification?.(verifyReadSource);
     return {
       sourceRevision: hash.digest("hex"),
       recordCount: count,

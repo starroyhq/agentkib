@@ -21,14 +21,20 @@ import {
 } from "../../../../packages/backend/src/session-provider";
 import { SessionReaders } from "../../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../../packages/backend/src/session-store";
+import { ProviderPolicy } from "../../../../packages/backend/src/sessions/provider-policy";
 import { SerialSessionQueue } from "../../../../packages/backend/src/sessions/serial-session-queue";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
 import { startBackend, startHost } from "./harness";
 
-const nativeId = "baseline-antigravity-acp";
+const nativeId = "d07a490c-aed0-4130-86a2-bb9f0eb789a1";
 const localId = "antigravity-local-v1-app-baseline";
 const allowed = { available: true };
+const defaultTrajectory = {
+  cli: "fixture",
+  cliDatabaseIdentity: "fixture-cli-db",
+  appIde: null,
+};
 
 it.each([
   ["darwin", true],
@@ -162,11 +168,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   beforeEach(async () => {
     vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
-    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
-      cli: "fixture",
-      cliDatabaseIdentity: "fixture-cli-db",
-      appIde: null,
-    });
+    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue(
+      defaultTrajectory,
+    );
     root = await realpath(await mkdtemp(join(tmpdir(), "ak-baseline-acp-")));
     workspace = join(root, "workspace");
     const data = join(root, "backend");
@@ -185,12 +189,27 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       sidechain: false,
       availability: "readable",
     }));
+    const fixturePolicy = new ProviderPolicy(data, {}, projectAgentPlatform);
     const read = SessionReaders.prototype.list;
     vi.spyOn(SessionReaders.prototype, "list").mockImplementation(
       function (this: SessionReaders, agent, cwd, selection) {
-        if (agent === "antigravity")
-          return Promise.resolve({ sessions: nativeSessions, incomplete: false });
-        return read.call(this, agent, cwd, selection);
+        if (agent !== "antigravity") return read.call(this, agent, cwd, selection);
+        const sessions = cwd === workspace ? nativeSessions : [];
+        const target = sessions.find(
+          ({ native_ref }) =>
+            !native_ref.startsWith("antigravity-local-v1-") && selection?.matches?.(native_ref),
+        );
+        // Only a matching default CLI row gets the listing's native source evidence.
+        const launchRevision = fixturePolicy.launchRevision("antigravity");
+        if (target && launchRevision !== undefined)
+          selection?.antigravityResolve?.acceptNativeSource({
+            nativeRef: target.native_ref,
+            workspace: cwd,
+            library: null,
+            trajectory: defaultTrajectory,
+            launchRevision,
+          });
+        return Promise.resolve({ sessions, incomplete: false });
       },
     );
     vi.spyOn(SessionReaders.prototype, "antigravityControlExecutable").mockReturnValue(
@@ -238,9 +257,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   const live = (id = sessionId) => host.http(`/live?sessionId=${id}`);
 
   it("starts a ninth resumed session while the earlier turns are still running", async () => {
-    const others = Array.from({ length: 8 }, (_, index) => ({
+    const others = Array.from({ length: 8 }, () => ({
       ...nativeSessions[0]!,
-      native_ref: `antigravity-concurrency-${index}`,
+      native_ref: randomUUID(),
     }));
     nativeSessions.push(...others);
     const store = new BackendStore(join(root, "backend", "agentkib.db"));

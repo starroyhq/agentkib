@@ -2,7 +2,12 @@ import { pathIdentity } from "../../paths";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { traceAntigravityAdmission } from "./admission-trace";
 import { AntigravityLocalHistoryRequired, AntigravitySessions } from "./antigravity-sessions";
-import { AntigravityLocalStore, type AntigravityLocalRecord } from "./antigravity-local-store";
+import {
+  AntigravityLocalStore,
+  isAntigravityLocalTrajectoryId,
+  type AntigravityLocalRecord,
+  type AntigravityTrajectoryVersion,
+} from "./antigravity-local-store";
 import {
   PREFIX,
   antigravityLocalRef,
@@ -27,6 +32,14 @@ export { antigravityLocalRef };
 const defaultCliHistory = "antigravity-default-cli";
 const localHistory = "antigravity-app-ide";
 type ResolvedHistorySource = typeof defaultCliHistory | typeof localHistory;
+
+export type AntigravityDefaultSource = {
+  nativeRef: string;
+  workspace: string;
+  library: string | null;
+  trajectory: AntigravityTrajectoryVersion | null;
+  launchRevision: number;
+};
 
 export function isAntigravityResolvedHistorySource(proof?: string): proof is ResolvedHistorySource {
   return proof === defaultCliHistory || proof === localHistory;
@@ -137,37 +150,51 @@ export class AntigravityHistory {
   }
   defaultSearchReplay(
     proof: string | undefined,
+    source: AntigravityDefaultSource | undefined,
     ref: string,
     workspace: string,
     deadline: number,
     verifyOwnership: () => void,
   ) {
     if (!isAntigravityDefaultHistorySource(proof)) return;
-    const permit = this.#readPermit();
-    const identity = () => [
-      this.#local.defaultCliIdentity(),
-      this.#local.trajectoryVersion(ref, true, false).cliDatabaseIdentity,
-    ];
-    const [library, trajectory] = identity();
-    const verify = () => {
-      if (permit === undefined || permit !== this.#readPermit())
-        throw new Error(ANTIGRAVITY_ACP_DISABLED);
+    if (
+      !source ||
+      source.nativeRef !== ref ||
+      pathIdentity(source.workspace) !== pathIdentity(workspace)
+    )
+      throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
+    const verify = (requireVersion = false) => {
       verifyOwnership();
       if (this.isAppIdeReference(ref)) throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
-      const [currentLibrary, currentTrajectory] = identity();
-      if (currentLibrary !== library || currentTrajectory !== trajectory)
-        throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
+      this.verifyDefaultSource(source, requireVersion);
     };
+    const beforeLoad = () => verify(true);
+    beforeLoad();
     return {
-      verify,
+      identity: JSON.stringify([source.library, source.trajectory?.cliDatabaseIdentity ?? null]),
+      verify: () => verify(),
       read: () =>
         this.#readDefaultHistory(ref, async () => {
-          verify();
-          const replay = await this.#acp.readReplay(ref, deadline, workspace, false, verify);
+          beforeLoad();
+          const replay = await this.#acp.readReplay(ref, deadline, workspace, false, beforeLoad);
           verify();
           return replay;
         }),
     };
+  }
+
+  verifyDefaultSource(source: AntigravityDefaultSource, requireVersion = false): void {
+    if (source.launchRevision !== this.#readPermit()) throw new Error(ANTIGRAVITY_ACP_DISABLED);
+    const { trajectory } = source;
+    if (this.#local.defaultCliIdentity() !== source.library)
+      throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
+    const current = this.#local.defaultCliTrajectoryVersion(source.nativeRef);
+    if (current?.appIde) throw new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
+    if (
+      (current?.cliDatabaseIdentity ?? null) !== (trajectory?.cliDatabaseIdentity ?? null) ||
+      (requireVersion && (current?.cli ?? null) !== (trajectory?.cli ?? null))
+    )
+      throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
   }
   async readLocalDocument(
     ref: string,
@@ -183,7 +210,10 @@ export class AntigravityHistory {
   async list(
     workspace: string,
     matches?: (nativeRef: string) => boolean,
-    resolve?: { hint: string | undefined; acceptNativeSource(nativeRef: string): void },
+    resolve?: {
+      hint: string | undefined;
+      acceptNativeSource(source: AntigravityDefaultSource): void;
+    },
     permitted: () => boolean = () => true,
     refresh?: bigint,
     preserveAlias?: (nativeRef: string) => string | undefined,
@@ -307,6 +337,14 @@ export class AntigravityHistory {
     }
     try {
       if (!current()) return obsolete();
+      // Capture the actual store before asking ACP. An unhinted catalog can match
+      // a candidate file by ID, but that candidate does not satisfy the native list.
+      const library = resolve && this.#local.defaultCliIdentity();
+      const candidate =
+        resolve &&
+        matches &&
+        (hint && matches(hint) ? hint : this.#local.defaultCliTrajectoryFor(matches));
+      const trajectory = candidate ? this.#local.defaultCliTrajectoryVersion(candidate) : null;
       const acp = await this.#acp.list(workspace, undefined, current);
       if (!current()) return obsolete();
       if (matches)
@@ -348,7 +386,17 @@ export class AntigravityHistory {
       });
       if (resolve) {
         const target = eligibleNative.find(({ native_ref }) => matches?.(native_ref));
-        if (target) resolve.acceptNativeSource(target.native_ref);
+        if (target && policy !== undefined) {
+          const source = {
+            nativeRef: target.native_ref,
+            workspace,
+            library: library ?? null,
+            trajectory: target.native_ref === candidate ? trajectory : null,
+            launchRevision: policy,
+          };
+          this.verifyDefaultSource(source, true);
+          resolve.acceptNativeSource(source);
+        }
       }
       return {
         ...(retained.size && { retainedSessionIds: [...retained] }),
@@ -357,7 +405,14 @@ export class AntigravityHistory {
         incomplete: projection.incomplete || acp.incomplete,
         ...(issues.length ? { issues } : {}),
       };
-    } catch {
+    } catch (error) {
+      if (
+        resolve &&
+        error instanceof Error &&
+        (error.message === REMOTE_ERROR_CODES.historySourceChanged ||
+          error.message === REMOTE_ERROR_CODES.transcriptUnreadable)
+      )
+        throw error;
       traceAntigravityAdmission({ stage: "native-list", result: "unavailable" }, started);
       return localListing();
     }
@@ -400,7 +455,7 @@ export class AntigravityHistory {
   isAppIdeReference(ref: string): boolean {
     return (
       ref.startsWith(PREFIX) ||
-      (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(ref) &&
+      (isAntigravityLocalTrajectoryId(ref) &&
         this.#local.trajectoryVersion(ref, false).appIde !== null)
     );
   }

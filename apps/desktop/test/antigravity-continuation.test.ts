@@ -13,6 +13,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { homeSessionGroups, workStoppedByQuit, type HomeSession } from "@agentkib/session-catalog";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
+import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { Commands } from "../../../packages/backend/src/commands";
 import {
   claimManagedCommand,
@@ -20,6 +21,7 @@ import {
 } from "../../../packages/backend/src/managed-ledger";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
+import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 
@@ -68,19 +70,35 @@ function fixture() {
   };
   const commands = new Commands();
   cleanups.push(() => commands.close());
-  const readers = new SessionReaders(store.sessions, commands, environment, { profiles: () => [] });
+  const readers = new SessionReaders(
+    store.sessions,
+    commands,
+    environment,
+    { profiles: () => [] },
+    undefined,
+    undefined,
+    new ProviderPolicy(root, environment),
+  );
   cleanups.push(() => readers.close());
   vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
   const directory = path.join(root, ".gemini", "antigravity-cli", "conversations");
   const database = path.join(directory, `${native.native_ref}.db`);
   mkdirSync(directory, { recursive: true });
   writeFileSync(database, "Before the first prompt");
-  vi.spyOn(readers, "resolve").mockResolvedValue({
+  const cliStore = new AntigravityLocalStore(environment);
+  vi.spyOn(readers, "resolve").mockImplementation(async () => ({
     summary: store.sessions.get(id)!,
     native,
     workspace,
     proof: "antigravity-default-cli",
-  });
+    antigravityDefaultSource: {
+      nativeRef: native.native_ref,
+      workspace,
+      library: cliStore.defaultCliIdentity(),
+      trajectory: cliStore.trajectoryVersion(native.native_ref),
+      launchRevision: 0,
+    },
+  }));
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue("/synthetic/acp");
   const state = { status: "idle", reason: null as string | null, revision: 0, connected: false };
   let onIdle: (() => void) | undefined;

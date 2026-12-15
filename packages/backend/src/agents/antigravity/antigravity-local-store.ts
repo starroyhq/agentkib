@@ -6,6 +6,7 @@ import {
   constants,
   fstatSync,
   lstatSync,
+  opendirSync,
   openSync,
   readSync,
   realpathSync,
@@ -44,6 +45,7 @@ const MAX_METADATA = 2 * 1024 * 1024;
 const MAX_TOTAL = 32 * 1024 * 1024;
 const MAX_RECORDS = 10_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const isAntigravityLocalTrajectoryId = (id: string) => UUID.test(id);
 const decoder = new TextDecoder("utf-8", { fatal: true });
 type Field = { number: number; value: Buffer | bigint };
 type Metadata = Omit<AntigravityLocalRecord, "surface" | "workspace" | "availability"> & {
@@ -429,6 +431,37 @@ export class AntigravityLocalStore {
 
   defaultCliIdentity() {
     return this.#defaultCliSource()?.identity ?? null;
+  }
+
+  defaultCliTrajectoryVersion(id: string): AntigravityTrajectoryVersion | null {
+    return UUID.test(id) ? this.trajectoryVersion(id) : null;
+  }
+
+  /** On a cold catalog, find the target by identity without treating filenames as list results. */
+  defaultCliTrajectoryFor(matches: (id: string) => boolean): string | undefined {
+    const root = this.#cliRoot();
+    if (!root) return;
+    const folder = path.join(root, "conversations");
+    let entries;
+    try {
+      if (!lstatSync(folder).isDirectory()) throw new Error("Unsafe Antigravity history root");
+      entries = opendirSync(folder);
+    } catch (error) {
+      if (absent(error)) return;
+      throw error;
+    }
+    try {
+      for (let seen = 0; ; seen++) {
+        const entry = entries.readSync();
+        if (!entry) return;
+        if (seen >= MAX_RECORDS * 4) throw new Error("Antigravity trajectory scan exceeds limit");
+        if (!entry.name.endsWith(".db")) continue;
+        const id = entry.name.slice(0, -3);
+        if (UUID.test(id) && matches(id)) return id;
+      }
+    } finally {
+      entries.closeSync();
+    }
   }
 
   /** Workspaces are filtered by the caller after taking one read-only default CLI snapshot. */

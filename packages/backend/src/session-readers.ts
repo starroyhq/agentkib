@@ -23,7 +23,10 @@ import { GrokSessions } from "./grok-sessions";
 import { OpenClawSessions } from "./openclaw-sessions";
 import { HermesSessions } from "./hermes-sessions";
 import { OpenCodeSessions } from "./opencode-sessions";
-import { AntigravityHistory } from "./agents/antigravity/antigravity-history";
+import {
+  AntigravityHistory,
+  type AntigravityDefaultSource,
+} from "./agents/antigravity/antigravity-history";
 import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
 import { ProviderPolicy, type SwitchableProvider } from "./sessions/provider-policy";
 import { CursorSessions } from "./cursor-sessions";
@@ -434,6 +437,9 @@ export class SessionReaders {
   antigravityIsAppIdeReference(ref: string) {
     return this.#antigravity.isAppIdeReference(ref);
   }
+  verifyAntigravityDefaultSource(source: AntigravityDefaultSource, requireVersion = false) {
+    this.#antigravity.verifyDefaultSource(source, requireVersion);
+  }
   antigravityLocalDocument(
     ref: string,
     source: Parameters<AntigravityHistory["readLocalDocument"]>[1],
@@ -830,7 +836,7 @@ export class SessionReaders {
       catalogScan?: { generation: bigint; current: () => boolean };
       antigravityResolve?: {
         hint: string | undefined;
-        acceptNativeSource(nativeRef: string): void;
+        acceptNativeSource(source: AntigravityDefaultSource): void;
       };
     } = {},
   ): Promise<NativeListing> {
@@ -952,7 +958,7 @@ export class SessionReaders {
     reader?.assertCatalogReadable?.(id, summary);
     const antigravity = agent === "antigravity";
     const matches = (nativeRef: string) => this.store.id(agent, nativeRef) === id;
-    let listedNativeRef: string | undefined;
+    let defaultSource: AntigravityDefaultSource | undefined;
     let listing;
     try {
       listing = await this.list(
@@ -963,15 +969,21 @@ export class SessionReaders {
               matches,
               antigravityResolve: {
                 hint: this.store.nativeRefHint?.(id),
-                acceptNativeSource: (nativeRef) => {
-                  listedNativeRef = nativeRef;
+                acceptNativeSource: (source) => {
+                  defaultSource = source;
                 },
               },
             }
           : undefined,
       );
     } catch (error) {
-      if (!antigravity) throw error;
+      if (
+        !antigravity ||
+        (error instanceof Error &&
+          (error.message === REMOTE_ERROR_CODES.historySourceChanged ||
+            error.message === REMOTE_ERROR_CODES.transcriptUnreadable))
+      )
+        throw error;
       throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
     }
     verifyIndexedBinding(workspace);
@@ -984,14 +996,22 @@ export class SessionReaders {
         throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
       throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
     }
+    const antigravityDefaultSource =
+      defaultSource?.nativeRef === native.native_ref ? defaultSource : undefined;
     const proof = antigravity
       ? this.#antigravity.resolvedHistorySource(
           native.native_ref,
           cursor,
-          native.native_ref !== listedNativeRef,
+          !antigravityDefaultSource,
         )
       : undefined;
-    return { summary, native, workspace, ...(proof && { proof }) };
+    return {
+      summary,
+      native,
+      workspace,
+      ...(proof && { proof }),
+      ...(antigravityDefaultSource && { antigravityDefaultSource }),
+    };
   }
   /** Read a verified local transcript without retaining a client history cursor. */
   async workerEvidenceEvents(
@@ -1340,10 +1360,11 @@ export class SessionReaders {
     source: HistorySource & { summary: HistorySummary },
     deadline: number,
   ) {
-    const { native, workspace, summary, proof } = source;
+    const { native, workspace, summary, proof, antigravityDefaultSource } = source;
     const reader = this.#history.get(native.agent);
     return this.#antigravity.defaultSearchReplay(
       proof,
+      antigravityDefaultSource,
       native.native_ref,
       workspace,
       deadline,

@@ -60,14 +60,26 @@ function fixture(nativeRef: string) {
   cleanups.push(() => commands.close());
   const readers = new SessionReaders(store.sessions, commands, environment, { profiles: () => [] });
   cleanups.push(() => readers.close());
-  vi.spyOn(readers, "resolve").mockResolvedValue({
+  const cliStore = new AntigravityLocalStore(environment);
+  const local = nativeRef.startsWith("antigravity-local-v1-");
+  vi.spyOn(readers, "verifyAntigravityDefaultSource").mockImplementation(() => {});
+  vi.spyOn(readers, "resolve").mockImplementation(async () => ({
     summary: store.sessions.get(id)!,
     native,
     workspace,
-    proof: nativeRef.startsWith("antigravity-local-v1-")
-      ? "antigravity-app-ide"
-      : "antigravity-default-cli",
-  });
+    proof: local ? "antigravity-app-ide" : "antigravity-default-cli",
+    ...(local
+      ? {}
+      : {
+          antigravityDefaultSource: {
+            nativeRef,
+            workspace,
+            library: cliStore.defaultCliIdentity(),
+            trajectory: cliStore.trajectoryVersion(nativeRef),
+            launchRevision: 0,
+          },
+        }),
+  }));
   const executable = vi
     .spyOn(readers, "antigravityControlExecutable")
     .mockReturnValue("/synthetic/acp");

@@ -88,11 +88,20 @@ async function validateSource(
   checkpoint: () => void,
 ) {
   try {
-    return await readHistorySearchSource(sourceWithCachedBinding(source, session), () => {}, {
-      commands,
-      signal: task.signal,
-      checkpoint,
-    });
+    let verifySource: (() => void) | undefined;
+    const snapshot = await readHistorySearchSource(
+      sourceWithCachedBinding(source, session),
+      () => {},
+      {
+        commands,
+        signal: task.signal,
+        checkpoint,
+        captureSourceVerification: (verify) => {
+          verifySource = verify;
+        },
+      },
+    );
+    return { sourceRevision: snapshot.sourceRevision, verifySource };
   } catch (error) {
     if (
       error instanceof Error &&
@@ -189,11 +198,15 @@ port.on(
                 };
                 break;
               }
+              let verifySource: (() => void) | undefined;
               const sourceOptions = {
                 commands,
                 signal: task.signal,
                 checkpoint,
                 readDshPage: message.streamDsh ? readDshPage : undefined,
+                captureSourceVerification: (verify: () => void) => {
+                  verifySource = verify;
+                },
               };
               const hasRoom = !db.budgetExceeded() || db.canMakeRoom(session);
               if (
@@ -209,6 +222,7 @@ port.on(
                 checkpoint();
                 await verify();
                 checkpoint();
+                verifySource?.();
                 if (snapshot.sourceRevision === previousRevision) {
                   if (snapshot.stamp)
                     db.rememberStamp(session.sessionId, previousRevision, snapshot.stamp);
@@ -223,6 +237,7 @@ port.on(
                 throw new Error("history-search-budget-exceeded");
               }
               generation = db.begin(session);
+              verifySource = undefined;
               const snapshot = await readHistorySearchSource(
                 source,
                 async (record) => {
@@ -234,7 +249,8 @@ port.on(
               checkpoint();
               await verify();
               checkpoint();
-              await task.commit(() =>
+              await task.commit(() => {
+                verifySource?.();
                 db.finish(
                   session.sessionId,
                   generation!,
@@ -243,8 +259,8 @@ port.on(
                   snapshot.limitations,
                   snapshot.openClawBinding,
                   snapshot.stamp,
-                ),
-              );
+                );
+              });
               value = { ...snapshot, sessionId: session.sessionId, rebuilt: true };
             } catch (error) {
               if (settled) throw error;
@@ -307,6 +323,7 @@ port.on(
             checkpoint();
             await verify();
             checkpoint();
+            snapshot.verifySource?.();
             value = result;
             break;
           }
@@ -316,7 +333,7 @@ port.on(
               .max(HISTORY_REFERENCE_LIMIT)
               .parse(input.references);
             const sources = input.sources as Record<string, HistorySourceInput>;
-            const snapshots = new Map<string, string>();
+            const snapshots = new Map<string, Awaited<ReturnType<typeof validateSource>>>();
             const references: ResolvedHistoryReference[] = [];
             let bytes = 0;
             for (const reference of refs) {
@@ -331,10 +348,10 @@ port.on(
                   task,
                   checkpoint,
                 );
-                snapshots.set(reference.sessionId, source.sourceRevision);
+                snapshots.set(reference.sessionId, source);
               }
               if (
-                snapshots.get(reference.sessionId) !== reference.sourceRevision ||
+                snapshots.get(reference.sessionId)?.sourceRevision !== reference.sourceRevision ||
                 record.contentHash !== reference.contentHash
               )
                 throw new Error(REMOTE_ERROR_CODES.historySourceStale);
@@ -359,6 +376,7 @@ port.on(
             }
             await verify();
             checkpoint();
+            for (const snapshot of snapshots.values()) snapshot.verifySource?.();
             value = { references, text: formatHistoryReferences(references) };
             break;
           }

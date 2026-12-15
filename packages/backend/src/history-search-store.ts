@@ -187,7 +187,7 @@ function nullableSqliteText(value: unknown): string | null {
   return value === null ? null : sqliteText(value);
 }
 
-const SOURCE_VALIDATION_VERSION = "9";
+const SOURCE_VALIDATION_VERSION = "10";
 // Casing tables can change with the bundled Node runtime as well as this algorithm.
 const NORMALIZATION_VERSION = `1:${process.versions.unicode}`;
 const openClawBindingSchema = z.object({
@@ -283,12 +283,13 @@ export class HistorySearchStore {
         if (!currentTextFormat || sourceValidationVersion !== SOURCE_VALIDATION_VERSION)
           this.transaction(() => {
             // Source validation version compatibility: older AGY caches could include a
-            // same-ID body from another library or a tool attachment. Keep other generations.
+            // same-ID body from a replaced library or a tool attachment. Keep other generations.
             if (
               currentTextFormat &&
               (sourceValidationVersion === "6" ||
                 sourceValidationVersion === "7" ||
-                sourceValidationVersion === "8")
+                sourceValidationVersion === "8" ||
+                sourceValidationVersion === "9")
             ) {
               this.db.exec("DELETE FROM sessions WHERE agent='antigravity'");
               // v6 also predates the Devin clipboard ownership check.

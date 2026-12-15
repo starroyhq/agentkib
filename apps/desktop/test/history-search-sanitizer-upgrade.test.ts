@@ -136,6 +136,7 @@ describe("history search sanitizer upgrades", () => {
   it.each([
     ["7", "synthetic same-id body from the wrong Antigravity library"],
     ["8", "synthetic Antigravity tool resource body"],
+    ["9", "synthetic replacement library text chosen after Antigravity resolution"],
   ])(
     "withdraws v%s Antigravity text while retaining other search generations",
     (version, wrongBody) => {

@@ -2698,3 +2698,192 @@ it("quarantines a recovered session if an explicit settings change loses authori
   expect(f.writes.slice(start).every(({ params }) => params.sessionId === nativeId)).toBe(true);
   await f.finishTurn(sessionId);
 });
+
+it.each(
+  [false, true].flatMap((borrowed) =>
+    (["replacement", "retired binding", "App trajectory", "external writer"] as const).map(
+      (conflict) => ({ borrowed, conflict }),
+    ),
+  ),
+)(
+  "guards original shared connection cleanup after $conflict (borrowed=$borrowed)",
+  async ({ borrowed, conflict }) => {
+    const f = fixture(false, true);
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const nativeId = f.nativeId(sessionId);
+    const read = () => f.readers.events({ sessionId, limit: 10 });
+    if (borrowed)
+      await expect(read()).resolves.toMatchObject({
+        events: [{ content: "Stored shared reply" }],
+      });
+    const binding = f.binding(sessionId);
+    expect(binding.status).toBe("active");
+    if (binding.status !== "active") throw new Error("missing fixture binding");
+
+    const start = f.writes.length;
+    const frames = () => f.writes.slice(start);
+    let injected = false;
+    let retiredStatus: string | undefined;
+    let writerPresent = false;
+    vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockRestore();
+    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+    vi.spyOn(Commands.prototype, "run").mockImplementation(async (command) => {
+      expect(command).toBe("/bin/ps");
+      if (
+        !injected &&
+        frames().some(
+          ({ method, params }) =>
+            method === "session/set_config_option" && (params as SettingFrame).value === "second",
+        )
+      ) {
+        injected = true;
+        if (conflict === "replacement") f.replaceTrajectory(nativeId);
+        else if (conflict === "retired binding") {
+          const { retiredAt: _, createdAt: __, ...identity } = binding.binding;
+          retiredStatus = retireManagedBinding(f.web.dataDir, identity).status;
+        } else if (conflict === "App trajectory") f.addAppTrajectory(nativeId);
+        else writerPresent = true;
+      }
+      return {
+        success: true,
+        truncated: false,
+        bytes: Buffer.from(
+          writerPresent ? "1 0 /system/init\n908821 1 /usr/local/bin/agy" : "1 0 /system/init",
+        ),
+      };
+    });
+
+    const settingsRequestId = randomUUID();
+    const run = async (operation: "settings" | "send", requestId = randomUUID()) => {
+      const live = await f.live(sessionId);
+      return f.web.managedControl({
+        operation,
+        sessionId,
+        requestId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        deviceId,
+        ...(operation === "settings"
+          ? { model: "second", effort: "high" }
+          : { text: "Independent input" }),
+      });
+    };
+    await expect(run("settings", settingsRequestId)).resolves.toMatchObject({
+      accepted: false,
+      controlOutcome: "unknown",
+    });
+    expect(injected).toBe(true);
+    if (conflict === "retired binding") {
+      expect(retiredStatus).toBe("retired");
+      expect(f.binding(sessionId).status).toBe("retired");
+    }
+    expect(frames()).toMatchObject([
+      {
+        method: "session/set_config_option",
+        params: { sessionId: nativeId, configId: "model", value: "second" },
+      },
+    ]);
+    expect(f.receipt(settingsRequestId)).toMatchObject({ found: true, status: "unknown" });
+
+    if (conflict !== "external writer") return;
+    await expect(read()).rejects.toThrow("session-open-elsewhere");
+    await expect(run("send")).resolves.toMatchObject({ controlOutcome: "not-dispatched" });
+    expect(frames()).toHaveLength(1);
+
+    writerPresent = false;
+    await expect(read()).resolves.toMatchObject({
+      events: [{ content: "Stored shared reply" }],
+    });
+    await expect(run("send")).resolves.toMatchObject({ accepted: true });
+    expect(frames().map(({ method }) => method)).toEqual([
+      "session/set_config_option",
+      "session/close",
+      "session/load",
+      "session/close",
+      "session/resume",
+      "session/set_config_option",
+      "session/set_config_option",
+      "session/prompt",
+    ]);
+    expect(frames().every(({ params }) => params.sessionId === nativeId)).toBe(true);
+    expect(f.receipt(settingsRequestId)).toMatchObject({ found: true, status: "unknown" });
+    expect(f.launches()).toBe(1);
+    await f.finishTurn(sessionId);
+  },
+);
+
+it.each(["writer", "replaced trajectory", "new launch generation", "valid close"] as const)(
+  "rechecks the original reference before a shared runner reload (%s)",
+  async (conflict) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const nativeId = f.nativeId(sessionId);
+    if (conflict === "new launch generation")
+      vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockReturnValue(1);
+    else f.appendTrajectory(nativeId);
+    const start = f.writes.length;
+    const hold = Promise.withResolvers<void>();
+    const queued = Promise.withResolvers<void>();
+    const commands = AcpSessionCommandQueue.prototype.run;
+    let held = false;
+    vi.spyOn(AcpSessionCommandQueue.prototype, "run").mockImplementation(
+      function (this: AcpSessionCommandQueue, scope, deadline, run, options) {
+        if (scope === nativeId && !options.event && !held) {
+          held = true;
+          void commands.call(this, null, Infinity, () => hold.promise, { event: true });
+          queued.resolve();
+        }
+        return commands.call(this, scope, deadline, run, options);
+      },
+    );
+    const send = async () => {
+      const live = await f.live(sessionId);
+      return f.web.managedControl({
+        sessionId,
+        operation: "send",
+        deviceId,
+        requestId: randomUUID(),
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: "Independent input after reload",
+      });
+    };
+    const request = send();
+    try {
+      expect(await Promise.race([queued.promise, request])).toBeUndefined();
+      if (conflict === "writer")
+        vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(
+          "session-open-elsewhere",
+        );
+      else if (conflict === "replaced trajectory") f.replaceTrajectory(nativeId);
+      else f.changeOnClose(() => f.appendTrajectory(nativeId));
+    } finally {
+      hold.resolve();
+    }
+    const frames = () =>
+      f.writes.slice(start).map(({ method, params }) => [method, params.sessionId]);
+    if (conflict === "writer" || conflict === "replaced trajectory") {
+      await expect(request).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+      expect(frames()).toEqual([]);
+      if (conflict === "replaced trajectory") return;
+      vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockResolvedValue(null);
+      await expect(send()).resolves.toMatchObject({ accepted: true });
+    } else await expect(request).resolves.toMatchObject({ accepted: true });
+    expect(frames()).toEqual([
+      ["session/close", nativeId],
+      ["session/resume", nativeId],
+      ["session/set_config_option", nativeId],
+      ["session/set_config_option", nativeId],
+      ["session/prompt", nativeId],
+    ]);
+    expect(f.launches()).toBe(1);
+    await f.finishTurn(sessionId);
+  },
+);

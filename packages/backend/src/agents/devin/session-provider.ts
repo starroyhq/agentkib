@@ -1,7 +1,7 @@
 import type { ProviderRolePurpose } from "../project-agent-role-adapters";
 import { withPersonStop } from "../../sessions/person-stop";
 import { REMOTE_ERROR_CODES, type ConversationReadResult } from "@agentkib/runtime-protocol";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { acpAttachmentFeature, acpPromptInput } from "../../acp-prompt-attachments";
 import type { ContextUsage } from "../../context-usage";

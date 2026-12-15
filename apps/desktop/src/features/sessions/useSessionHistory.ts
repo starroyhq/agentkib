@@ -85,6 +85,8 @@ export function useSessionHistory(
   const historyDetailTurnId = oldestIncompleteHistoryTurn(oldestPage && { ...oldestPage, events });
   return {
     key: sessionId ? JSON.stringify([session?.workspace_id, sessionId, revision]) : "",
+    paginationScope: scope,
+    pageCount: pages.length,
     events,
     warnings,
     loading: !!sessionId && query.isPending,

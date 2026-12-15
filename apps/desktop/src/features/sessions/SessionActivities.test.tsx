@@ -440,6 +440,79 @@ describe("session activities", () => {
     expect(screen.queryByRole("dialog", { name: label })).toBeNull();
   });
 
+  it.each([0, 240, 600])(
+    "keeps the current child record in view after a delayed prepend at scrollTop %s",
+    async (position) => {
+      const started = deferred<void>();
+      const older = deferred<Response>();
+      const response = (first: number, count: number, cursor: string | null) =>
+        Response.json({
+          version: 1,
+          sessionId: parentId,
+          subagentId: childId,
+          epoch: "fixture-epoch",
+          events: Array.from({ length: count }, (_, index) => ({
+            id: `row-${first + index}`,
+            kind: "agent-message",
+            content: `History row ${first + index}`,
+            attachment_count: 0,
+            truncated: false,
+          })),
+          next_cursor: cursor,
+          warnings: [],
+        });
+      const fetchHistory = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+        if (String(url).includes("cursor=c1")) {
+          started.resolve();
+          return older.promise;
+        }
+        return response(100, 20, "c1");
+      });
+      const client = new WebClient(fetchHistory);
+      render(activities({ client, live: { sessionId: parentId, activities: [child] } }));
+      fireEvent.click(screen.getByRole("button", { name: label }));
+      fireEvent.click(screen.getByRole("button", { name: "View history · Check references" }));
+      const oldest = await screen.findByText("History row 100");
+      const viewport = oldest.closest<HTMLElement>("section[aria-label]")!;
+      const row = screen
+        .getByText(`History row ${100 + Math.floor(position / 80)}`)
+        .closest<HTMLElement>("[data-event-id]")!;
+      const originalRect = HTMLElement.prototype.getBoundingClientRect;
+      const measure = vi
+        .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+        .mockImplementation(function (this: HTMLElement) {
+          if (this === viewport) return new DOMRect(0, 0, 760, 460);
+          const rows = [...viewport.querySelectorAll("[data-event-id]")];
+          const index = rows.indexOf(this);
+          if (index >= 0) return new DOMRect(0, 12 + index * 80 - viewport.scrollTop, 760, 80);
+          return originalRect.call(this);
+        });
+      vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+      try {
+        fireEvent.wheel(viewport, { deltaY: -50 });
+        await act(async () => vi.advanceTimersByTimeAsync(180));
+        await started.promise;
+        await act(async () => vi.advanceTimersByTimeAsync(710));
+        if (position > 0) {
+          fireEvent.wheel(viewport, { deltaY: position });
+          viewport.scrollTop = position;
+          fireEvent.scroll(viewport);
+        }
+        const before = row.getBoundingClientRect().top;
+        await act(async () => older.resolve(response(96, 4, "c2")));
+
+        expect(screen.getByText("History row 96")).toBeVisible();
+        expect(row.getBoundingClientRect().top).toBe(before);
+        expect(viewport.scrollTop).toBe(position + 320);
+        await act(async () => vi.advanceTimersByTimeAsync(500));
+        expect(fetchHistory).toHaveBeenCalledTimes(2);
+      } finally {
+        measure.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("restores the same child history after a session modal closes", async () => {
     const client = new WebClient(
       vi.fn<typeof fetch>().mockImplementation(async () => childPage("References checked")),

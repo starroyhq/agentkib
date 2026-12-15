@@ -1,0 +1,70 @@
+.session-panel-toolbar-end {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.session-panel-toolbar-space,
+.session-panel-toolbar-end:not(:has(button)) {
+  display: none;
+}
+
+@media (min-width: 1280px) {
+  /* Web's rem-based breakpoints and spacing vary with the browser font.
+     Match the dock's CSS pixels, including when only the toggle is visible. */
+  .session-panel-actions {
+    gap: 8px;
+    padding-right: 12px;
+    margin-top: 1px; /* Center across the header's bottom border. */
+  }
+
+  .session-panel-actions .session-panel-action {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+  }
+
+  .session-panel-actions .session-panel-action::after {
+    display: none;
+  }
+
+  [data-right-panel-docked] .session-panel-toolbar-end {
+    /* The row already supplies 12px at the window edge. Complete its 8px gap
+       to 12px before the 1px resize handle, which is outside the measured panel. */
+    --panel-room: calc(var(--right-panel-width, 0px) - var(--window-controls-right));
+    display: flex;
+    min-width: calc(max(44px, var(--panel-room) + 4px + 1px) - 12px);
+  }
+
+  /* Records can open without a file toggle. Cancel the row gap and let the
+     1px handle enter with the column, starting at zero behind the window controls. */
+  [data-right-panel-docked] .session-panel-toolbar-end:not(:has(button)) {
+    --travel: max(0px, var(--panel-room));
+    margin-left: -8px;
+    min-width: calc(var(--travel) + min(1px, var(--travel)));
+  }
+
+  .session-panel-toolbar-end:not(:has(button)) [data-session-panel-divider] {
+    margin-left: 12px;
+  }
+
+  [data-right-panel-docked] .session-panel-toolbar-space {
+    display: block;
+    flex: 1 1 0;
+    width: 0;
+    height: 24px;
+    overflow: clip;
+    -webkit-app-region: drag;
+  }
+
+  [data-session-panel-divider] {
+    display: block;
+    width: 1px;
+    height: 24px;
+    margin-left: 4px;
+    background: var(--border-subtle);
+    opacity: var(--right-panel-divider-opacity, 0);
+    pointer-events: none;
+  }
+}

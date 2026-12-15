@@ -1,17 +1,15 @@
-import { useQueries } from "@tanstack/react-query";
 import { useI18n } from "@/core/useI18n";
 import type { WorkspaceSummary } from "@/core/types";
 import { useOptionalQueryClient } from "@/features/home/home-query";
-import { sortSessions } from "@/features/sessions/session-catalog";
-import { sessionListOptions } from "@/features/sessions/session-query";
+import { useWorkspaceSessionLists } from "@/features/sessions/useWorkspaceSessionLists";
 
 export function useSearchSessions(workspaces: WorkspaceSummary[], enabled: boolean) {
   const { localizeMessage } = useI18n();
   const client = useOptionalQueryClient();
   const ids = enabled ? [...new Set(workspaces.map(({ id }) => id))].sort() : [];
-  const queries = useQueries({ queries: ids.map((id) => sessionListOptions(client, id)) }, client);
+  const { lists: queries, records } = useWorkspaceSessionLists(client, ids);
   return {
-    sessions: sortSessions(queries.flatMap((query) => query.data ?? [])),
+    sessions: records,
     errors: Object.fromEntries(
       queries.flatMap((query, index) =>
         query.error ? [[ids[index], localizeMessage(query.error)]] : [],

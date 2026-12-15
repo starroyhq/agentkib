@@ -87,6 +87,24 @@ describe("SessionWindowToolbar", () => {
     expect(screen.getByRole("button", { name: label })).toBeDisabled();
   });
 
+  it("keeps collapsed-sidebar and conversation actions on the conversation side of the divider", () => {
+    const hub = vi.mocked(useSessionHub)();
+    vi.mocked(useSessionHub).mockReturnValue({ ...hub, selected: session });
+    const { container } = render(<SessionWindowToolbar sidebarVisible={false} />);
+    const divider = container.querySelector<HTMLElement>("[data-session-panel-divider]");
+    expect(divider).toHaveAttribute("aria-hidden", "true");
+    const end = container.querySelector("[data-session-window-files-slot]");
+    expect(end).toContainElement(divider);
+    for (const control of [
+      screen.getByRole("button", { name: tr("sessions.newConversation") }),
+      container.querySelector("[data-session-window-pending-slot]"),
+      screen.getByRole("button", { name: tr("common.moreActions") }),
+      container.querySelector("[data-session-window-activity-slot]"),
+    ]) {
+      expect(control?.compareDocumentPosition(end!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+  });
+
   it("places the connection status slot directly beside the session title", () => {
     vi.mocked(useSessionHub).mockReturnValue({
       localEnabled: true,

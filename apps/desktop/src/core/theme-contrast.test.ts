@@ -299,7 +299,9 @@ async function missingSharedColors(
 
   for (const { path, source } of sources) {
     for (const [, token] of source.matchAll(/(--[\w-]+)["']?\s*:/g)) localTokens.add(token);
-    for (const [, utility, name] of source.matchAll(namedColorUtilities)) {
+    // Skip the ResizeObserver option here while still checking a real border-box class.
+    const utilitySource = source.replace(/([{,]\s*box\s*:\s*)(["'`])border-box\2/g, "$1");
+    for (const [, utility, name] of utilitySource.matchAll(namedColorUtilities)) {
       // These literals are a live event type and the empty-state copy, respectively.
       if (
         (utility === "text-delta" && path.endsWith("use-session-live.ts")) ||
@@ -415,6 +417,19 @@ it("requires a separate Tailwind color mapping on each surface", async () => {
     "desktop @theme is missing --color-popover used in panel.tsx",
     "web @theme is missing --color-popover used in panel.tsx",
   ]);
+});
+
+it("ignores ResizeObserver box options without exempting a border color utility", async () => {
+  const desktop = { name: "desktop", theme: {}, palettes: [] };
+  const observer = 'resize.observe(content, { box: "border-box" });';
+  const source = { path: "reader.tsx", source: observer };
+  expect(await missingSharedColors([source], [desktop])).toEqual([]);
+  expect(
+    await missingSharedColors(
+      [{ ...source, source: observer + '\n<div className="border-box" />' }],
+      [desktop],
+    ),
+  ).toEqual(["desktop @theme is missing --color-box used in reader.tsx"]);
 });
 
 it("checks parentheses shorthand and direct references to Tailwind color variables", async () => {

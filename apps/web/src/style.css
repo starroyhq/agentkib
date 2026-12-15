@@ -66,6 +66,7 @@
 :root {
   color-scheme: light;
   --radius: 0.625rem;
+  --window-controls-right: 0px;
   /* Layer 1: unified neutral surfaces & text (matches Desktop) */
   --background: #f7f8fa;
   --foreground: #111318;
@@ -77,6 +78,7 @@
   --muted-foreground: #59606e;
   --tab-inactive-foreground: var(--muted-foreground);
   --border: #e4e6eb;
+  --border-subtle: color-mix(in oklch, var(--border) 64%, var(--background));
   --surface-subtle: #f1f2f5;
   /* Layer 2: locked 4-state semantic colors (independent of accent theme) */
   --status-running: #2563eb;
@@ -133,6 +135,7 @@
   --muted-foreground: #9ca3af;
   --tab-inactive-foreground: var(--muted-foreground);
   --border: #2a2d36;
+  --border-subtle: color-mix(in oklch, var(--border) 64%, var(--background));
   --surface-subtle: #1d2026;
   /* Layer 2: locked 4-state semantic colors */
   --status-running: #60a5fa;
@@ -296,6 +299,13 @@
   --accent: #38202a;
   --accent-foreground: var(--primary-text);
   --ring: #f4729e;
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root,
+  .dark {
+    --border-subtle: var(--border);
+  }
 }
 
 @media (prefers-reduced-transparency: reduce) {

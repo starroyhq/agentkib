@@ -13,6 +13,7 @@ import {
 import { Bot, File, ListTodo, LoaderCircle, Square, SquareTerminal } from "lucide-react";
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useId,
@@ -228,10 +229,19 @@ type ActivitySession = {
   modal?: unknown;
 };
 
+type ActivityPresentation = { id: number; entry: SidebarEntry; exiting: boolean };
+
+function activityEntryKey(entry: SidebarEntry) {
+  return entry.kind === "subagent" ? `record:${entry.childId}` : `output:${entry.artifact.id}`;
+}
+
 const ActivityContext = createContext<{
   outputs: readonly ArtifactEntry[];
   selected?: SidebarEntry;
+  presentation?: ActivityPresentation;
   select: (entry?: SidebarEntry) => void;
+  returnFrom: (id: number) => void;
+  finishExit: (id: number) => void;
 } | null>(null);
 const noOutputs: readonly ArtifactEntry[] = [];
 
@@ -262,7 +272,33 @@ export function SessionActivitiesProvider({
   ]);
   const scope = useMemo(() => ({ client, authority }), [client, authority]);
   const [listing, setListing] = useState<{ scope: typeof scope; outputs: ArtifactEntry[] }>();
-  const [selection, setSelection] = useState<{ scope: typeof scope; entry: SidebarEntry }>();
+  const [selection, setSelection] = useState<ActivityPresentation & { scope: typeof scope }>();
+  const openingId = useRef(0);
+  const select = useCallback(
+    (entry?: SidebarEntry) => {
+      if (!entry) {
+        setSelection(undefined);
+        return;
+      }
+      const id = ++openingId.current;
+      setSelection((current) => {
+        const sameOpening =
+          current?.scope === scope &&
+          !current.exiting &&
+          activityEntryKey(current.entry) === activityEntryKey(entry);
+        return { scope, entry, id: sameOpening ? current.id : id, exiting: false };
+      });
+    },
+    [scope],
+  );
+  const returnFrom = useCallback((id: number) => {
+    setSelection((current) =>
+      current?.id === id && !current.exiting ? { ...current, exiting: true } : current,
+    );
+  }, []);
+  const finishExit = useCallback((id: number) => {
+    setSelection((current) => (current?.id === id && current.exiting ? undefined : current));
+  }, []);
   const outputs = listing?.scope === scope && canReadOutputs ? listing.outputs : noOutputs;
 
   useEffect(() => {
@@ -321,16 +357,19 @@ export function SessionActivitiesProvider({
           (row) =>
             row.kind === "subagent" && row.id === proposed.id && row.childId === proposed.childId,
         );
-  const active = valid ? proposed : undefined;
-  useEffect(() => {
-    if (selection && !active) setSelection(undefined);
-  }, [active, selection]);
+  // A modal may temporarily hide an active selection. An exit is only a drawing
+  // of a closed selection and can be discarded as soon as it can no longer be shown.
+  if (selection && (!valid || (modal && selection.exiting))) setSelection(undefined);
+  const presentation = !modal && valid ? selection : undefined;
   return (
     <ActivityContext
       value={{
         outputs,
-        selected: modal ? undefined : active,
-        select: (entry) => setSelection(entry ? { scope, entry } : undefined),
+        presentation,
+        selected: presentation?.exiting ? undefined : presentation?.entry,
+        select,
+        returnFrom,
+        finishExit,
       }}
     >
       {children}

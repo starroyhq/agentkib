@@ -365,8 +365,11 @@ export const useSessionViewStore = create<{
     }),
   setSessionOrder: (workspaceId, order) =>
     set((state) => {
-      const sessionOrder = { ...state.sessionOrder, [workspaceId]: order };
-      persistSessionDirectoryOrder(state.workspaceOrder, sessionOrder);
+      const sessionOrder = { ...state.sessionOrder };
+      if (order.length) sessionOrder[workspaceId] = order;
+      else delete sessionOrder[workspaceId];
+      if (isLocalDirectoryId(workspaceId))
+        persistSessionDirectoryOrder(state.workspaceOrder, sessionOrder);
       return { sessionOrder };
     }),
   setScrollTop: (scrollTop) => set({ scrollTop }),

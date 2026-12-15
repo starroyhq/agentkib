@@ -1,6 +1,8 @@
 import { cn } from "cn";
 import {
   SessionActivityButton,
+  SessionHeaderIdentity,
+  SessionHeaderSchedulingStatus,
   SessionPanelToolbarEnd,
   useDelayedBusy,
 } from "@agentkib/session-ui";
@@ -88,11 +90,14 @@ export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible
         >
           {displaySessionTitle(selected.title, tr)}
         </h1>
-        {interactive && (
+        <SessionHeaderIdentity locale={locale} role={selected.orchestration?.role} />
+        {interactive ? (
           <div
             data-session-window-status-slot
-            className="flex shrink-0 items-center [-webkit-app-region:no-drag] empty:hidden"
+            className="flex min-w-0 items-center gap-1.5 [-webkit-app-region:no-drag] empty:hidden"
           />
+        ) : (
+          <SessionHeaderSchedulingStatus locale={locale} orchestration={selected.orchestration} />
         )}
       </div>
       <div className="session-window-actions flex shrink-0 items-center gap-2 empty:hidden">

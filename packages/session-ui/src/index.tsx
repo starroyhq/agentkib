@@ -195,6 +195,8 @@ export {
 export { SessionReadOnly } from "./conversation/sessions/session-read-only";
 export { webLayoutCopy } from "./conversation/sessions/web-layout-copy";
 export {
+  SessionHeaderIdentity,
+  SessionHeaderSchedulingStatus,
   SessionHeaderStatus,
   SessionWriterRestartBadge,
 } from "./conversation/sessions/session-header-status";

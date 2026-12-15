@@ -148,29 +148,159 @@ export function resolveWorkerDrawerHeight(
     : defaultWorkerDrawerHeight(bounds);
 }
 
-/**
- * Resolve the displayed height during an active pointer drag under the current layout bounds.
- * Both render preview and release commit call this helper so they always share one baseline:
- * downward drags follow the pointer target (`startHeight + deltaY`), while upward or zero-net
- * drags never display shorter than the current resting baseline under relaxed bounds, preventing
- * a release-time jump when the upper bound grows mid-drag.
- */
-export function resolveWorkerDrawerDragHeight({
-  startHeight,
-  deltaY,
-  baselineAtCurrentBounds,
+export interface WorkerDrawerDragState {
+  startY: number;
+  anchorY: number;
+  anchorHeight: number;
+  currentY: number;
+  hasMoved: boolean;
+  detachedBelowBaseline: boolean;
+  animatedHeight?: number;
+  lastUpperBound: number;
+}
+
+function dragBaselineAtBounds(
+  savedHeight: number | undefined,
+  animatedHeight: number | undefined,
+  bounds: WorkerDrawerLayoutBounds,
+): number {
+  return animatedHeight !== undefined
+    ? clampWorkerDrawerHeight(animatedHeight, bounds)
+    : resolveWorkerDrawerHeight(savedHeight, bounds);
+}
+
+export function createWorkerDrawerDragState({
+  startY,
+  savedHeight,
+  animatedHeight,
   bounds,
 }: {
-  startHeight: number;
-  deltaY: number;
-  baselineAtCurrentBounds: number;
+  startY: number;
+  savedHeight: number | undefined;
+  animatedHeight?: number;
   bounds: WorkerDrawerLayoutBounds;
-}): number {
-  const pointerRequested = Math.max(WORKER_DRAWER_MIN_HEIGHT, Math.round(startHeight + deltaY));
-  const roundedDeltaY = Math.round(deltaY);
-  const effectiveRequested =
-    roundedDeltaY >= 0 ? Math.max(pointerRequested, baselineAtCurrentBounds) : pointerRequested;
-  return clampWorkerDrawerHeight(effectiveRequested, bounds);
+}): WorkerDrawerDragState {
+  const startHeight = dragBaselineAtBounds(savedHeight, animatedHeight, bounds);
+  return {
+    startY,
+    anchorY: startY,
+    anchorHeight: startHeight,
+    currentY: startY,
+    hasMoved: false,
+    detachedBelowBaseline: false,
+    animatedHeight,
+    lastUpperBound: workerDrawerHeightUpperBound(bounds),
+  };
+}
+
+/**
+ * Reconcile an active drag anchor when layout bounds change mid-drag (for example, a filter bar
+ * appears or disappears, or the window resizes):
+ * - Before any pointer movement (`!hasMoved`), re-anchor upward when a relaxed ceiling lets a
+ *   taller saved preference expand (or track the new default height when no height is saved),
+ *   while keeping the press anchor on downward ceiling tightening so small moves inside the
+ *   clamped zone still preserve the saved height.
+ * - After movement starts, only re-anchor upward if the pointer never detached below the baseline
+ *   and was pushing at/above the previous ceiling when the ceiling relaxed. Once the user has
+ *   detached below the baseline (e.g. pulled down before relaxation), keep the anchor fixed so
+ *   dragging back across the press origin moves continuously 1:1 through every reachable pixel.
+ */
+export function reconcileWorkerDrawerDragBounds(
+  drag: WorkerDrawerDragState,
+  {
+    savedHeight,
+    bounds,
+  }: {
+    savedHeight: number | undefined;
+    bounds: WorkerDrawerLayoutBounds;
+  },
+): WorkerDrawerDragState {
+  const nextUpperBound = workerDrawerHeightUpperBound(bounds);
+  const nextBaseline = dragBaselineAtBounds(savedHeight, drag.animatedHeight, bounds);
+
+  if (!drag.hasMoved) {
+    const nextAnchorHeight =
+      nextBaseline > drag.anchorHeight || savedHeight === undefined
+        ? nextBaseline
+        : drag.anchorHeight;
+    if (nextAnchorHeight === drag.anchorHeight && nextUpperBound === drag.lastUpperBound) {
+      return drag;
+    }
+    return {
+      ...drag,
+      anchorHeight: nextAnchorHeight,
+      lastUpperBound: nextUpperBound,
+    };
+  }
+
+  const currentRequested = Math.round(drag.anchorHeight + (drag.anchorY - drag.currentY));
+  if (
+    !drag.detachedBelowBaseline &&
+    nextBaseline > drag.anchorHeight &&
+    currentRequested >= drag.lastUpperBound
+  ) {
+    return {
+      ...drag,
+      anchorY: drag.currentY,
+      anchorHeight: nextBaseline,
+      lastUpperBound: nextUpperBound,
+    };
+  }
+
+  if (nextUpperBound === drag.lastUpperBound) return drag;
+  return {
+    ...drag,
+    lastUpperBound: nextUpperBound,
+  };
+}
+
+export function advanceWorkerDrawerDrag(
+  drag: WorkerDrawerDragState,
+  {
+    clientY,
+    savedHeight,
+    bounds,
+  }: {
+    clientY: number;
+    savedHeight: number | undefined;
+    bounds: WorkerDrawerLayoutBounds;
+  },
+): WorkerDrawerDragState {
+  const reconciled = reconcileWorkerDrawerDragBounds(drag, { savedHeight, bounds });
+  if (!reconciled.hasMoved && Math.abs(reconciled.startY - clientY) < 1) {
+    return reconciled;
+  }
+  const baseline = dragBaselineAtBounds(savedHeight, reconciled.animatedHeight, bounds);
+  const requested = Math.round(reconciled.anchorHeight + (reconciled.anchorY - clientY));
+  return {
+    ...reconciled,
+    currentY: clientY,
+    hasMoved: true,
+    detachedBelowBaseline: reconciled.detachedBelowBaseline || requested < baseline,
+  };
+}
+
+/**
+ * Resolve the displayed height during an active pointer drag under the current layout bounds.
+ * Both render preview and release commit evaluate the exact same continuous 1:1 anchor formula
+ * (`anchorHeight + (anchorY - currentY)` clamped to current bounds), guaranteeing no step jump
+ * when crossing the press origin after a mid-drag ceiling change.
+ */
+export function resolveWorkerDrawerDragHeight(
+  drag: WorkerDrawerDragState,
+  {
+    savedHeight,
+    bounds,
+  }: {
+    savedHeight: number | undefined;
+    bounds: WorkerDrawerLayoutBounds;
+  },
+): number {
+  const reconciled = reconcileWorkerDrawerDragBounds(drag, { savedHeight, bounds });
+  return clampWorkerDrawerHeight(
+    reconciled.anchorHeight + (reconciled.anchorY - reconciled.currentY),
+    bounds,
+  );
 }
 
 /**
@@ -179,24 +309,32 @@ export function resolveWorkerDrawerDragHeight({
  * layout bounds at commit time (`resolveWorkerDrawerHeight(savedHeight, releaseBounds)` for
  * normal drags, or the clamped takeover height for mid-animation drags), so mid-drag layout
  * changes (growing or shrinking headers, window resizes) are never mistaken for user intent.
- * A zero net displacement (`direction === "none"`) never commits, and an upward resize
- * intent never lowers an already taller saved preference.
+ * A zero net displacement (`direction === "none"`) never commits, and an upward-only drag
+ * never lowers an already taller saved preference.
  */
 export function resolveWorkerDrawerResizeCommit({
   startDisplayHeight,
   nextDisplayHeight,
   savedHeight,
   direction,
+  allowAdjustedDownward = false,
 }: {
   startDisplayHeight: number;
   nextDisplayHeight: number;
   savedHeight: number | undefined;
   direction?: "up" | "down" | "none";
+  /**
+   * True when the pointer detached below the baseline before a mid-drag ceiling relaxation and
+   * then adjusted smoothly into the newly available range below `startDisplayHeight`.
+   */
+  allowAdjustedDownward?: boolean;
 }): number | undefined {
   if (direction === "none") return undefined;
   if (nextDisplayHeight === startDisplayHeight) return undefined;
   if (savedHeight !== undefined && nextDisplayHeight === savedHeight) return undefined;
-  if (direction === "up" && nextDisplayHeight < startDisplayHeight) return undefined;
+  if (direction === "up" && nextDisplayHeight < startDisplayHeight && !allowAdjustedDownward) {
+    return undefined;
+  }
   if (direction === "down" && nextDisplayHeight > startDisplayHeight) return undefined;
   return nextDisplayHeight;
 }

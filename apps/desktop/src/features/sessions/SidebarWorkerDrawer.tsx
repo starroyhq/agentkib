@@ -39,22 +39,20 @@ import { useWorkerDrawerMotion, type WorkerDrawerSnapshot } from "./useWorkerDra
 import { workerDrawerCopy } from "./worker-drawer-copy";
 import type { DrawerProviderAccess, WorkerDrawerModel } from "./worker-drawer-dnd";
 import {
+  advanceWorkerDrawerDrag,
   clampWorkerDrawerHeight,
+  createWorkerDrawerDragState,
   measureWorkerDrawerLayout,
+  reconcileWorkerDrawerDragBounds,
   resolveWorkerDrawerDragHeight,
   resolveWorkerDrawerHeight,
   resolveWorkerDrawerResizeCommit,
   UNMEASURED_WORKER_DRAWER_LAYOUT,
   WORKER_DRAWER_EMPTY_HEIGHT,
   WORKER_DRAWER_KEYBOARD_STEP,
+  type WorkerDrawerDragState,
   type WorkerDrawerLayoutBounds,
 } from "./worker-drawer-height";
-
-interface ActiveDrawerDrag {
-  startHeight: number;
-  deltaY: number;
-  animatedHeight?: number;
-}
 
 function noop() {}
 
@@ -149,10 +147,16 @@ export function SidebarWorkerDrawer({
   }>();
   const [localStatusRevision, setLocalStatusRevision] = useState(0);
   const [stoppingWorkerId, setStoppingWorkerId] = useState<string>();
-  const [activeDrag, setActiveDrag] = useState<ActiveDrawerDrag>();
+  const [activeDrag, setActiveDrag] = useState<WorkerDrawerDragState>();
+  const activeDragRef = useRef<WorkerDrawerDragState | undefined>(undefined);
+  const savedHeightRef = useRef(savedHeight);
   const [layoutBounds, setLayoutBounds] = useState<WorkerDrawerLayoutBounds>(
     UNMEASURED_WORKER_DRAWER_LAYOUT,
   );
+
+  useLayoutEffect(() => {
+    savedHeightRef.current = savedHeight;
+  }, [savedHeight]);
 
   const liveOwnerLeadId =
     model.kind === "hidden" || model.kind === "disabled" ? undefined : model.ownerLead.id;
@@ -174,6 +178,16 @@ export function SidebarWorkerDrawer({
           ? prev
           : next,
       );
+      if (activeDragRef.current) {
+        const reconciled = reconcileWorkerDrawerDragBounds(activeDragRef.current, {
+          savedHeight: savedHeightRef.current,
+          bounds: next,
+        });
+        if (reconciled !== activeDragRef.current) {
+          activeDragRef.current = reconciled;
+          setActiveDrag(reconciled);
+        }
+      }
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
@@ -262,15 +276,7 @@ export function SidebarWorkerDrawer({
   const liveExpandedHeight = liveIsEmpty
     ? WORKER_DRAWER_EMPTY_HEIGHT
     : activeDrag !== undefined
-      ? resolveWorkerDrawerDragHeight({
-          startHeight: activeDrag.startHeight,
-          deltaY: activeDrag.deltaY,
-          baselineAtCurrentBounds:
-            activeDrag.animatedHeight !== undefined
-              ? clampWorkerDrawerHeight(activeDrag.animatedHeight, layoutBounds)
-              : resolveWorkerDrawerHeight(savedHeight, layoutBounds),
-          bounds: layoutBounds,
-        })
+      ? resolveWorkerDrawerDragHeight(activeDrag, { savedHeight, bounds: layoutBounds })
       : resolveWorkerDrawerHeight(savedHeight, layoutBounds);
   const liveOverTen =
     model.kind !== "hidden" &&
@@ -348,16 +354,16 @@ export function SidebarWorkerDrawer({
 
     const currentBounds = readLayoutBounds();
     syncLayoutBounds(currentBounds);
-    const startY = event.clientY;
     const animatedHeight = takeOverForDrag();
-    const startHeight =
-      animatedHeight !== undefined
-        ? clampWorkerDrawerHeight(animatedHeight, currentBounds)
-        : resolveWorkerDrawerHeight(savedHeight, currentBounds);
-    let latestDeltaY = 0;
-    let hasMoved = false;
     let finished = false;
-    setActiveDrag({ startHeight, deltaY: 0, animatedHeight });
+    const initialDrag = createWorkerDrawerDragState({
+      startY: event.clientY,
+      savedHeight,
+      animatedHeight,
+      bounds: currentBounds,
+    });
+    activeDragRef.current = initialDrag;
+    setActiveDrag(initialDrag);
 
     const removeListeners = () => {
       window.removeEventListener("pointermove", handleMove);
@@ -373,17 +379,22 @@ export function SidebarWorkerDrawer({
       if (activeResizeDragRef.current === abortDrag) {
         activeResizeDragRef.current = null;
       }
+      activeDragRef.current = undefined;
       setActiveDrag(undefined);
     };
 
     const handleMove = (moveEvent: globalThis.PointerEvent) => {
-      if (finished) return;
-      const deltaY = startY - moveEvent.clientY;
-      if (!hasMoved && Math.abs(deltaY) < 1) return;
-      hasMoved = true;
-      latestDeltaY = deltaY;
-      syncLayoutBounds(readLayoutBounds());
-      setActiveDrag({ startHeight, deltaY, animatedHeight });
+      if (finished || !activeDragRef.current) return;
+      const nextBounds = readLayoutBounds();
+      syncLayoutBounds(nextBounds);
+      const nextDrag = advanceWorkerDrawerDrag(activeDragRef.current, {
+        clientY: moveEvent.clientY,
+        savedHeight,
+        bounds: nextBounds,
+      });
+      if (nextDrag === activeDragRef.current) return;
+      activeDragRef.current = nextDrag;
+      setActiveDrag(nextDrag);
     };
 
     const handleUp = () => {
@@ -393,26 +404,31 @@ export function SidebarWorkerDrawer({
       if (activeResizeDragRef.current === abortDrag) {
         activeResizeDragRef.current = null;
       }
+      const finalDrag = activeDragRef.current;
+      activeDragRef.current = undefined;
       setActiveDrag(undefined);
-      if (!hasMoved) return;
+      if (!finalDrag || !finalDrag.hasMoved) return;
       const releaseBounds = readLayoutBounds();
       syncLayoutBounds(releaseBounds);
+      const reconciled = reconcileWorkerDrawerDragBounds(finalDrag, {
+        savedHeight,
+        bounds: releaseBounds,
+      });
       const startDisplayAtRelease =
         animatedHeight !== undefined
           ? clampWorkerDrawerHeight(animatedHeight, releaseBounds)
           : resolveWorkerDrawerHeight(savedHeight, releaseBounds);
-      const nextDisplayAtRelease = resolveWorkerDrawerDragHeight({
-        startHeight,
-        deltaY: latestDeltaY,
-        baselineAtCurrentBounds: startDisplayAtRelease,
+      const nextDisplayAtRelease = resolveWorkerDrawerDragHeight(reconciled, {
+        savedHeight,
         bounds: releaseBounds,
       });
-      const roundedDeltaY = Math.round(latestDeltaY);
+      const roundedNetDelta = Math.round(reconciled.startY - reconciled.currentY);
       const nextToSave = resolveWorkerDrawerResizeCommit({
         startDisplayHeight: startDisplayAtRelease,
         nextDisplayHeight: nextDisplayAtRelease,
         savedHeight,
-        direction: roundedDeltaY > 0 ? "up" : roundedDeltaY < 0 ? "down" : "none",
+        direction: roundedNetDelta > 0 ? "up" : roundedNetDelta < 0 ? "down" : "none",
+        allowAdjustedDownward: reconciled.detachedBelowBaseline,
       });
       if (nextToSave !== undefined) {
         setSavedHeight(nextToSave);

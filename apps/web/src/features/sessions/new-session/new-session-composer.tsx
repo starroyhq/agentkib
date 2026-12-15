@@ -134,7 +134,7 @@ export function NewSessionComposer({
   const targets = [target, initial, saved];
   const enabled = NEW_SESSION_AGENTS.filter((item) => !access?.disabledSessionProviders?.[item]);
   const agent: ManagedAgent = continuedDraft
-    ? "antigravity"
+    ? (target?.agent ?? DEFAULT_NEW_SESSION_AGENT)
     : (targets.map((item) => item?.agent).find((item) => item && enabled.includes(item)) ??
       enabled[0] ??
       DEFAULT_NEW_SESSION_AGENT);
@@ -274,6 +274,7 @@ export function NewSessionComposer({
   const resourceNeedsReselection = resources.some((item) => !item.available);
   const sendLabel = goal && !hasMessage ? conversationCopy.goalCreate : copy.send;
   const canSend =
+    (!continuedDraft || !!target?.agent) &&
     !disabled &&
     sessionMessageFits(
       text.trim(),

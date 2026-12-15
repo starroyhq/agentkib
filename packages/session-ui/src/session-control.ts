@@ -50,11 +50,7 @@ import {
   sessionControlAvailability,
   sessionStopCapabilityAllows,
 } from "./agents/session-turn-controls";
-import {
-  isAntigravityDegradationAgent,
-  isAntigravityWriteRefusal,
-  type AntigravityWriteRefusal,
-} from "./agents/antigravity/session-degradation";
+import { sessionDegradationEntry, type DegradedWriteRefusal } from "./agents/session-degradation";
 import {
   matchingSendSettings,
   sameRetrySendSettings,
@@ -145,8 +141,7 @@ const attachmentRefusals: ReadonlySet<string> = new Set<AttachmentRefusal>([
 type DshCommandReason = DshCommandRefusal | "dsh-command-unavailable";
 /** A reason a rejected request is explained with instead of the generic notice. */
 export type NotDispatchedReason =
-  | AntigravityWriteRefusal
-  | "antigravity-usage-limited"
+  | DegradedWriteRefusal
   | CodexSettingsRecoveryReason
   | ClaudeCommandRefusal
   | ClaudeSettingsReason
@@ -180,11 +175,8 @@ export function sessionControlRefusalReason(
     (reason): reason is AttachmentRefusal => !!reason && attachmentRefusals.has(reason),
   );
   if (image) return image;
-  if (isAntigravityDegradationAgent(agent))
-    return (
-      reasons.find(isAntigravityWriteRefusal) ??
-      reasons.find((reason) => reason === "antigravity-usage-limited")
-    );
+  const degradation = sessionDegradationEntry(agent);
+  if (degradation) return degradation.refusal(reasons);
   if (agent === "claude-code") {
     // A slash command Claude Code was not sent; the host names which rule refused it.
     const refusal = reasons.find(isClaudeCommandRefusal);

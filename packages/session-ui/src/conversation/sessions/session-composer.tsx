@@ -43,9 +43,9 @@ import {
 } from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
 import {
-  AntigravityDegradationSlot,
-  type AntigravityComposerDegradation,
-} from "../../agents/antigravity/session-degradation-slot";
+  SessionDegradationSlot,
+  type ComposerDegradation,
+} from "../../agents/session-degradation-slot";
 import {
   isWorkspaceResumeSend,
   type WorkspaceResumeIntent,
@@ -175,7 +175,7 @@ export type SessionComposerProps = {
     fork?: () => Promise<string | undefined>,
   ) => ReactNode;
   retryRef?: { current: (() => Promise<unknown> | void) | null };
-  degradation?: AntigravityComposerDegradation;
+  degradation?: ComposerDegradation;
   Controls: ComponentType<SessionComposerControlsProps>;
   TurnNotice: ComponentType<{
     live?: Live;
@@ -1406,8 +1406,7 @@ export function SessionComposer({
       )}
       {degradation && degradation.state.kind !== "outcome" && (
         <div className={degradedReadOnly ? undefined : "absolute inset-x-0 bottom-full z-10 mb-2"}>
-          <AntigravityDegradationSlot
-            locale={locale}
+          <SessionDegradationSlot
             degradation={
               uploads.some(({ file }) => !file)
                 ? { ...degradation, openNewSession: undefined }

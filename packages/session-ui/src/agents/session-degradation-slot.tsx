@@ -1,53 +1,56 @@
-import type { InteractionLocale } from "../../interaction-model";
-import { SessionStatusSlot } from "../../session-status-slot";
+import type { InteractionLocale } from "../interaction-model";
+import { SessionStatusSlot } from "../session-status-slot";
 import {
-  antigravityDegradationCopy,
-  type AntigravityDegradation,
-  type AntigravityDegradationDraft,
+  sessionDegradationEntry,
+  type SessionDegradationCopy,
+  type SessionDegradationState,
+  type SessionDegradationDraft,
 } from "./session-degradation";
-import "./session-degradation.css";
+import "./antigravity/session-degradation.css";
 
-export type AntigravityComposerDegradation = {
-  state: AntigravityDegradation;
-  openNewSession?: (draft: AntigravityDegradationDraft) => void;
+export type ComposerDegradation = {
+  state: SessionDegradationState;
+  copy: SessionDegradationCopy;
+  openNewSession?: (draft: SessionDegradationDraft) => void;
 };
 
-export function AntigravityMetadataHistory({
+export function MetadataOnlySessionHistory({
   locale,
+  agent,
   onNewSession,
 }: {
   locale: InteractionLocale;
+  agent: string;
   onNewSession?: () => void;
 }) {
+  const copy = sessionDegradationEntry(agent)?.copy[locale];
+  if (!copy) return null;
   return (
     <div className="px-4 pt-4 md:px-8">
-      <AntigravityDegradationSlot
-        locale={locale}
+      <SessionDegradationSlot
         degradation={{
+          copy,
           state: { kind: "replacement", label: "viewOnly" },
           openNewSession: onNewSession,
         }}
-        label={antigravityDegradationCopy[locale].cold}
+        label={copy.cold}
         draft={{ text: "", files: [], references: [] }}
       />
     </div>
   );
 }
 
-export function AntigravityDegradationSlot({
-  locale,
+export function SessionDegradationSlot({
   degradation,
   draft,
   label,
 }: {
-  locale: InteractionLocale;
-  degradation: AntigravityComposerDegradation;
-  draft: AntigravityDegradationDraft;
+  degradation: ComposerDegradation;
+  draft: SessionDegradationDraft;
   label?: string;
 }) {
-  const { state, openNewSession } = degradation;
+  const { state, copy, openNewSession } = degradation;
   if (state.kind === "outcome") return null;
-  const copy = antigravityDegradationCopy[locale];
   const saved = !!(draft.text.length || draft.files.length || draft.references.length);
   const replacement = state.kind === "replacement";
   return (

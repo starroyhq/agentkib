@@ -26,6 +26,7 @@ import {
   ComposerGoalFields,
   ComposerPrimaryAction,
   continuedFirstMessageCopy,
+  DEFAULT_NEW_SESSION_AGENT,
   HistoryReferenceChips,
   SessionPlatformProvider,
   SessionComposerToolbar,
@@ -128,7 +129,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const connection = useDesktopNewSessionAccess();
   const platform = useDesktopSessionPlatform(connection.client);
   const agent = continuedDraft
-    ? "antigravity"
+    ? (target?.agent ?? DEFAULT_NEW_SESSION_AGENT)
     : defaultDesktopNewSessionAgent(
         [target?.agent, initial?.agent, savedTarget?.agent],
         notInstalled,
@@ -316,6 +317,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const goalNeedsMessage = !!goal && !hasMessage && planning && planField === "mode";
   const sendLabel = goal && !hasMessage ? sessionCopy[locale].goalCreate : copy.send;
   const canSend =
+    (!continuedDraft || !!target?.agent) &&
     !agentNotInstalled &&
     sessionMessageFits(
       text.trim(),

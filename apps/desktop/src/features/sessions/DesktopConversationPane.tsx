@@ -1,7 +1,7 @@
 import {
   EmbeddedSessionLoading,
   isBusyRead,
-  type AntigravityDegradationDraft,
+  type SessionDegradationDraft,
 } from "@agentkib/session-ui";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { EmbeddedConversationHandle } from "./conversation/desktop-embedded-conversation";
@@ -30,7 +30,7 @@ export function DesktopConversationPane({
   onContinueInNewSession,
 }: {
   sessionId?: string;
-  onContinueInNewSession?: (draft: AntigravityDegradationDraft) => void;
+  onContinueInNewSession?: (draft: SessionDegradationDraft) => void;
 }) {
   const { locale, tr, localizeMessage } = useI18n();
   const { select, selected, sessions, selectionVersion, conversationRefreshRevision } =

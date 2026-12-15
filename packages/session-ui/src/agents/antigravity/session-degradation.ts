@@ -6,30 +6,35 @@ import type {
 } from "@agentkib/web-client";
 import type { InteractionLocale } from "../../interaction-model";
 
-export type AntigravityDegradationDraft = {
+export type SessionDegradationDraft = {
   text: string;
   files: File[];
   references: readonly ResolvedHistoryReference[];
 };
 
-export function isAntigravityDegradationAgent(agent: string | undefined): agent is "antigravity" {
-  return agent === "antigravity";
-}
-
-export type AntigravityWriteRefusal =
+export type DegradedWriteRefusal =
   | "control-outcome-unconfirmed"
   | "session-read-only"
   | "session-open-elsewhere"
   | "session-unavailable"
-  | "control_preflight_rejected";
+  | "control_preflight_rejected"
+  | "antigravity-usage-limited";
 
-export function isAntigravityWriteRefusal(reason: unknown): reason is AntigravityWriteRefusal {
+function isWriteRefusal(reason: unknown): reason is DegradedWriteRefusal {
   return (
     reason === "control-outcome-unconfirmed" ||
     reason === "session-read-only" ||
     reason === "session-open-elsewhere" ||
     reason === "session-unavailable" ||
     reason === "control_preflight_rejected"
+  );
+}
+
+export function antigravityWriteRefusal(
+  reasons: (string | undefined)[],
+): DegradedWriteRefusal | undefined {
+  return (
+    reasons.find(isWriteRefusal) ?? reasons.find((reason) => reason === "antigravity-usage-limited")
   );
 }
 
@@ -108,9 +113,9 @@ export const antigravityDegradationCopy = {
   },
 } satisfies Record<InteractionLocale, Record<string, string>>;
 
-type Copy = (typeof antigravityDegradationCopy)["en-US"];
+export type SessionDegradationCopy = (typeof antigravityDegradationCopy)["en-US"];
 
-export type AntigravityDegradation =
+export type SessionDegradationState =
   | { kind: "replacement"; label: "stopped" | "viewOnly" | "unverifiedStatus" }
   | { kind: "refused"; label: "stoppedSend" | "external" | "unverified" }
   | { kind: "outcome"; send: boolean }
@@ -138,15 +143,15 @@ export function antigravityDegradation({
   noticeSource,
   hasSendOutcome,
   waitingForSendOutcome,
-}: Source): AntigravityDegradation | undefined {
-  if (!current || current.id !== selected || !isAntigravityDegradationAgent(current.agent)) return;
+}: Source): SessionDegradationState | undefined {
+  if (!current || current.id !== selected || current.agent !== "antigravity") return;
   const observed = live?.sessionId === selected ? live : undefined;
   const capability = capabilities?.sessionId === selected ? capabilities : undefined;
   const reason = observed?.reason || capability?.features.send?.reason || capability?.reason;
   const send = noticeSource === "send" || noticeSource === "steer" || noticeSource === "queue-add";
   if (hasSendOutcome || (send && notice === "uncertain")) return { kind: "outcome", send: true };
   if (waitingForSendOutcome) return { kind: "outcome", send: false };
-  if (send && notice === "notDispatched" && isAntigravityWriteRefusal(noticeReason)) {
+  if (send && notice === "notDispatched" && isWriteRefusal(noticeReason)) {
     if (noticeReason === "session-read-only") return { kind: "replacement", label: "viewOnly" };
     if (noticeReason === "control-outcome-unconfirmed")
       return { kind: "refused", label: "stoppedSend" };
@@ -161,7 +166,7 @@ export function antigravityDegradation({
     return { kind: "replacement", label: "stopped" };
   if (current.availability === "metadata-only" || reason === "session-read-only")
     return { kind: "replacement", label: "viewOnly" };
-  if (observed?.status === "unsupported" && isAntigravityWriteRefusal(reason))
+  if (observed?.status === "unsupported" && isWriteRefusal(reason))
     return { kind: "replacement", label: "unverifiedStatus" };
   if (
     (send && notice === "notDispatched" && noticeReason === "antigravity-usage-limited") ||
@@ -173,8 +178,11 @@ export function antigravityDegradation({
 }
 
 export function antigravityDegradationBadge(
-  state: AntigravityDegradation,
-): keyof Pick<Copy, "viewOnly" | "unverifiedStatus" | "paused" | "outcome" | "limited"> {
+  state: SessionDegradationState,
+): keyof Pick<
+  SessionDegradationCopy,
+  "viewOnly" | "unverifiedStatus" | "paused" | "outcome" | "limited"
+> {
   if (state.kind === "usage") return "limited";
   if (state.kind === "outcome") return "outcome";
   if (state.label === "viewOnly") return "viewOnly";

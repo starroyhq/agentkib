@@ -3,7 +3,7 @@ import {
   catalogCopy,
   newSessionCopy,
   NEW_SESSION_AGENTS,
-  type AntigravityDegradationDraft,
+  type SessionDegradationDraft,
   type NewSessionDraftStore,
   type NewSessionTarget,
 } from "@agentkib/session-ui";
@@ -15,7 +15,7 @@ import { useOpenWhenListed } from "./use-open-when-listed";
 export const NewSessionEntryContext = createContext<{
   initial?: Partial<NewSessionTarget>;
   continuedDraft?: NewSessionDraftStore;
-  onContinueInNewSession?: (draft: AntigravityDegradationDraft) => void;
+  onContinueInNewSession?: (draft: SessionDegradationDraft) => void;
 }>({});
 
 export function newSessionEntryStatus({

@@ -21,11 +21,9 @@ import { managedControlCopyForSurface } from "./managed-control-copy";
 import type { SessionController } from "./use-session-controller";
 import { webLayoutCopy } from "./web-layout-copy";
 import {
-  antigravityDegradation,
-  antigravityDegradationBadge,
-  antigravityDegradationCopy,
-  type AntigravityDegradation,
-} from "../../agents/antigravity/session-degradation";
+  sessionDegradationEntry,
+  type SessionDegradationState,
+} from "../../agents/session-degradation";
 
 type State = Pick<
   SessionController,
@@ -55,7 +53,7 @@ type DisplayState = {
   loading?: boolean;
   offline?: boolean;
   writerRestart?: string;
-  degradation?: AntigravityDegradation["kind"];
+  degradation?: SessionDegradationState["kind"];
   continuation?:
     | "idle"
     | "starting"
@@ -97,15 +95,16 @@ export function sessionDisplayState(
     )
   )
     return { label: "", reason: "", tone: "muted" };
-  const agy = online ? antigravityDegradation(state) : undefined;
-  if (agy) {
-    const badge = antigravityDegradationBadge(agy);
+  const degradation = online ? sessionDegradationEntry(state.current?.agent) : undefined;
+  const degraded = degradation?.resolve(state);
+  if (degradation && degraded) {
+    const badge = degradation.badge(degraded);
     return {
-      label: antigravityDegradationCopy[locale][badge],
+      label: degradation.copy[locale][badge],
       reason: "",
       tone: badge === "viewOnly" ? "muted" : "warning",
-      degradation: agy.kind,
-      continuation: agy.kind === "outcome" ? "status-unknown" : undefined,
+      degradation: degraded.kind,
+      continuation: degraded.kind === "outcome" ? "status-unknown" : undefined,
     };
   }
   // An explicit fence classification excludes pending message outcomes. Only controllers without

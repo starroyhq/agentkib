@@ -1,5 +1,5 @@
 import { use, useEffect, useRef } from "react";
-import { AntigravityMetadataHistory, isAntigravityDegradationAgent } from "@agentkib/session-ui";
+import { MetadataOnlySessionHistory, hasMetadataOnlySessionHistory } from "@agentkib/session-ui";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
 import { buttonVariants } from "@agentkib/ui/button";
@@ -26,9 +26,7 @@ function Session() {
   const record = sessions.find((session) => session.id === sessionId);
   const readable = record?.availability === "readable";
   const metadataOnly =
-    record?.availability === "metadata-only" &&
-    isAntigravityDegradationAgent(record.agent) &&
-    !("remote" in record && record.remote);
+    record && hasMetadataOnlySessionHistory(record) && !("remote" in record && record.remote);
   const opened = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (excluded) {
@@ -63,9 +61,10 @@ function Session() {
         {t.loading}
       </p>
     );
-  if (indexEnabled && metadataOnly)
+  if (indexEnabled && metadataOnly && record)
     return (
-      <AntigravityMetadataHistory
+      <MetadataOnlySessionHistory
+        agent={record.agent}
         locale={locale}
         onNewSession={
           onContinueInNewSession &&

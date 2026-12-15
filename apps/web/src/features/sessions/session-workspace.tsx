@@ -2,11 +2,12 @@ import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
 import {
   homeSessionCopy,
   IconAction,
-  isAntigravityDegradationAgent,
+  hasMetadataOnlySessionHistory,
+  sessionDegradationEntry,
   newSessionAgentOf,
   createNewSessionDraftStore,
   newSessionCopy,
-  type AntigravityDegradationDraft,
+  type SessionDegradationDraft,
   type NewSessionDraftStore,
   type NewSessionTarget,
   PendingCenter,
@@ -90,8 +91,7 @@ function WorkspaceShell() {
     indexEnabled && reading
       ? sessions.find(
           (record) =>
-            record.availability === "metadata-only" &&
-            isAntigravityDegradationAgent(record.agent) &&
+            hasMetadataOnlySessionHistory(record) &&
             !("remote" in record && record.remote) &&
             !session.excludedSessionIds.has(record.id) &&
             pathname === `/sessions/${encodeURIComponent(record.id)}`,
@@ -133,6 +133,7 @@ function WorkspaceShell() {
   const [phoneView, setPhoneView] = useState<"home" | "all">("home");
   const [newTarget, setNewTarget] = useState<Partial<NewSessionTarget>>();
   const [continuedDraft, setContinuedDraft] = useState<{
+    agent: NonNullable<NewSessionTarget["agent"]>;
     scope: string;
     client: typeof session.client;
     store: NewSessionDraftStore;
@@ -141,8 +142,16 @@ function WorkspaceShell() {
   const canCreate = canStartSessions(access);
   const newEntryStatus = newSessionEntryStatus(session);
   const newEntryDisabled = !!newEntryStatus || !!session.error;
+  const current =
+    metadataSession ??
+    (currentRoute && session.current?.id === selected ? session.current : undefined);
+  const continuingAgent = sessionDegradationEntry(current?.agent)?.agent;
+  const scopedAgent = continuingAgent ?? continuedDraft?.agent;
   const continuationScope =
-    canCreate && access?.device?.id && !access.disabledSessionProviders?.antigravity
+    canCreate &&
+    access?.device?.id &&
+    scopedAgent &&
+    !access.disabledSessionProviders?.[scopedAgent]
       ? JSON.stringify([
           access.bootId,
           access.device.id,
@@ -187,21 +196,18 @@ function WorkspaceShell() {
     leaveSession();
     void navigate({ to: "/sessions/new" });
   }
-  const current =
-    metadataSession ??
-    (currentRoute && session.current?.id === selected ? session.current : undefined);
   const continueInNewSession =
     !newEntryDisabled &&
     continuationScope &&
     current &&
-    isAntigravityDegradationAgent(current.agent) &&
+    continuingAgent &&
     !("remote" in current && current.remote) &&
     workspaces?.some(
       (workspace) =>
         workspace.id === current.workspace_id && !("remote" in workspace && workspace.remote),
     )
-      ? (draft: AntigravityDegradationDraft) => {
-          const target = { agent: "antigravity", workspaceId: current.workspace_id } as const;
+      ? (draft: SessionDegradationDraft) => {
+          const target = { agent: continuingAgent, workspaceId: current.workspace_id };
           const store = createNewSessionDraftStore();
           store.update(() => ({
             target,
@@ -209,7 +215,12 @@ function WorkspaceShell() {
             files: [...draft.files],
             historyReferences: [...draft.references],
           }));
-          setContinuedDraft({ scope: continuationScope, client: session.client, store });
+          setContinuedDraft({
+            agent: continuingAgent,
+            scope: continuationScope,
+            client: session.client,
+            store,
+          });
           setNewTarget(target);
           leaveSession();
           void navigate({ to: "/sessions/new" });
@@ -553,11 +564,7 @@ function WorkspaceShell() {
               onAgentFilterChange={setAgentFilter}
               onSelect={(id) => {
                 const record = sessions.find((candidate) => candidate.id === id);
-                if (
-                  record?.availability !== "metadata-only" ||
-                  !isAntigravityDegradationAgent(record.agent)
-                )
-                  void choose(id);
+                if (!hasMetadataOnlySessionHistory(record)) void choose(id);
                 void navigate({
                   to: "/sessions/$sessionId",
                   params: { sessionId: id },

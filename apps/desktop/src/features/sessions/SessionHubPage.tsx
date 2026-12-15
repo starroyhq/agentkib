@@ -1,15 +1,16 @@
 import { useI18n } from "@/core/useI18n";
-import { isLiveSessionAgent } from "@agentkib/web-client";
+import { isLiveSessionAgent, type ManagedAgent } from "@agentkib/web-client";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, CircleAlert, Database, Monitor } from "lucide-react";
 import {
-  AntigravityMetadataHistory,
+  MetadataOnlySessionHistory,
   createNewSessionDraftStore,
   DelayedSpinner,
   EmbeddedSessionLoading,
-  isAntigravityDegradationAgent,
+  hasMetadataOnlySessionHistory,
+  sessionDegradationEntry,
   SessionPlatformProvider,
-  type AntigravityDegradationDraft,
+  type SessionDegradationDraft,
   type NewSessionDraftStore,
 } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
@@ -48,13 +49,21 @@ export function SessionHubPage() {
   const selected = hub.selected;
   const showNewSession = entry.state === "ready" && creating;
   const access = entry.access;
+  const [continuedDraft, setContinuedDraft] = useState<{
+    agent: ManagedAgent;
+    scope: string;
+    store: NewSessionDraftStore;
+  }>();
+  const continuingAgent = sessionDegradationEntry(selected?.agent)?.agent;
+  const scopedAgent = continuingAgent ?? continuedDraft?.agent;
   const continuationScope =
     access?.status === "approved" &&
     access.experimentalEnabled &&
     access.device?.manage &&
     access.device.send &&
-    !entry.disabled?.antigravity &&
-    entry.antigravityInstalled
+    scopedAgent &&
+    !entry.disabled?.[scopedAgent] &&
+    entry.installed.has(scopedAgent)
       ? JSON.stringify([
           access.bootId,
           access.device.id,
@@ -64,10 +73,6 @@ export function SessionHubPage() {
       : undefined;
   const continuationScopeRef = useRef(continuationScope);
   continuationScopeRef.current = continuationScope;
-  const [continuedDraft, setContinuedDraft] = useState<{
-    scope: string;
-    store: NewSessionDraftStore;
-  }>();
   useEffect(() => {
     if (!creating || continuedDraft?.scope !== continuationScope) setContinuedDraft(undefined);
   }, [creating, continuedDraft?.scope, continuationScope]);
@@ -75,12 +80,12 @@ export function SessionHubPage() {
     entry.state === "ready" &&
     continuationScope &&
     selected &&
-    isAntigravityDegradationAgent(selected.agent) &&
+    continuingAgent &&
     !selected.remote &&
     hub.workspaces.some(
       (workspace) => workspace.id === selected.workspace_id && isNewSessionWorkspace(workspace),
     )
-      ? (draft: AntigravityDegradationDraft) => {
+      ? (draft: SessionDegradationDraft) => {
           const selection = hub.selectionVersion();
           startDesktopNewSession({
             selected,
@@ -99,12 +104,12 @@ export function SessionHubPage() {
             select: () => {
               const store = createNewSessionDraftStore();
               store.update(() => ({
-                target: { agent: "antigravity", workspaceId: selected.workspace_id },
+                target: { agent: continuingAgent, workspaceId: selected.workspace_id },
                 text: draft.text,
                 files: [...draft.files],
                 historyReferences: [...draft.references],
               }));
-              setContinuedDraft({ scope: continuationScope, store });
+              setContinuedDraft({ agent: continuingAgent, scope: continuationScope, store });
               hub.select();
             },
           });
@@ -141,10 +146,7 @@ export function SessionHubPage() {
     !hub.selected?.remote &&
     hub.selected?.availability === "readable" &&
     isLiveSessionAgent(hub.selected.agent);
-  const metadataOnly =
-    selected?.availability === "metadata-only" &&
-    !selected.remote &&
-    isAntigravityDegradationAgent(selected.agent);
+  const metadataOnly = selected && !selected.remote && hasMetadataOnlySessionHistory(selected);
   const history = useSessionHistory(
     hub.selected,
     hub.enabled && !interactive && !metadataOnly && !showNewSession,
@@ -240,7 +242,8 @@ export function SessionHubPage() {
         />
       ) : metadataOnly ? (
         <SessionPlatformProvider platform={platform}>
-          <AntigravityMetadataHistory
+          <MetadataOnlySessionHistory
+            agent={selected.agent}
             locale={locale}
             onNewSession={
               continueInNewSession &&

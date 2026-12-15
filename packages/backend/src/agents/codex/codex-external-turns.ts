@@ -16,6 +16,7 @@ import { CodexSessions } from "./codex-sessions";
 import { within } from "../../files";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
 import { isReparseOrSymlink } from "../../native-files";
+import { pathIdentity } from "../../paths";
 import { sanitizeSessionText } from "../../session-handoff";
 import { Sql } from "../../sql";
 import { timestamp } from "../../timestamps";
@@ -316,7 +317,12 @@ export class CodexExternalTurns {
       (key) => !this.#threads.has(key) && now >= (this.#missingUntil.get(key) ?? 0),
     );
     if (!wanted.length) return;
-    const retrySoon = readThreadIndex(home, wanted, this.#threads, "display");
+    const retrySoon = readThreadIndex(
+      codex.stateIndexFiles(home),
+      wanted,
+      this.#threads,
+      "display",
+    );
     for (const key of wanted)
       if (this.#threads.has(key)) this.#missingUntil.delete(key);
       else this.#missingUntil.set(key, now + (retrySoon ? LOOKUP_RETRY_MS : MISSING_TTL_MS));
@@ -709,13 +715,12 @@ async function lockFiles(home: string) {
 }
 
 function readThreadIndex(
-  home: string,
+  files: string[],
   wanted: string[],
   threads: Map<string, Thread>,
   purpose: "display" | "account",
 ) {
   const strict = purpose === "account";
-  const files = codex.stateIndexFiles(home);
   // Match indexedHistoryRollout: the latest index wins, and a busy
   // preferred index must not be masked by an older idle row.
   if (strict) files.reverse();
@@ -783,7 +788,11 @@ function displayTurn(turn: Turn | null | undefined, lock: Stats): ExternalTurn |
 
 /** Account handoff must not join a display scan, reuse a negative lookup or
  * treat a failed read as an idle profile. A writer lock alone can be idle. */
-export async function activeAccountThreads(home: string, excluded: ReadonlySet<string>) {
+export async function activeAccountThreads(
+  home: string,
+  sqliteHome: string,
+  excluded: ReadonlySet<string>,
+) {
   const active = new Set<string>();
   try {
     const locks = await lockFiles(home);
@@ -792,9 +801,26 @@ export async function activeAccountThreads(home: string, excluded: ReadonlySet<s
         locks.delete(key);
     }
     if (!locks.size) return active;
-    const threads = new Map<string, Thread>();
-    readThreadIndex(home, [...locks.keys()], threads, "account");
+    const redirected = pathIdentity(sqliteHome) !== pathIdentity(home);
+    const configured = redirected ? codex.databases(sqliteHome) : [];
+    const configuredFiles = new Set(configured.map(pathIdentity));
+    const defaultFiles = codex
+      .stateIndexFiles(home)
+      .filter((file) => !configuredFiles.has(pathIdentity(file)));
+    const threads: [string, Thread][] = [];
+    const seen = new Set<string>();
+    // An older client may still be using the default store. A row in one store
+    // cannot mask the preferred row in the other, even for the same thread ID.
+    for (const files of [configured, defaultFiles]) {
+      const indexed = new Map<string, Thread>();
+      readThreadIndex(files, [...locks.keys()], indexed, "account");
+      for (const [key, thread] of indexed) {
+        threads.push([key, thread]);
+        seen.add(key);
+      }
+    }
     for (const [key, thread] of threads) {
+      if (active.has(key)) continue;
       const lock = path.join(home, LOCK_DIRECTORY, locks.get(key)!);
       const file = resolveRollout(
         path.isAbsolute(thread.recorded) ? thread.recorded : path.join(home, thread.recorded),
@@ -823,6 +849,8 @@ export async function activeAccountThreads(home: string, excluded: ReadonlySet<s
         await handle.close();
       }
     }
+    if (!active.size && redirected && (!configured.length || seen.size !== locks.size))
+      throw new Error("account_unavailable");
     return active;
   } catch {
     throw new Error("account_unavailable");

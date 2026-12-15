@@ -1,5 +1,6 @@
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
+import { parse as parseToml } from "smol-toml";
 import type { LocalAgentAccountStatus } from "../../local-runtime-ipc";
 import { canonicalize, pathIdentity } from "../../paths";
 import type { BackendStore } from "../../store";
@@ -86,6 +87,26 @@ function locationStamp(file: string, trackContents = false) {
   ];
 }
 
+function accountStateIndexHome(home: string, configFile: string, environment: NodeJS.ProcessEnv) {
+  try {
+    const config = statSync(configFile, { throwIfNoEntry: false });
+    if (config) {
+      if (!config.isFile()) throw new Error("account_unavailable");
+      const { sqlite_home } = parseToml(readFileSync(configFile, "utf8"));
+      if (sqlite_home !== undefined) {
+        if (typeof sqlite_home !== "string" || !sqlite_home.trim())
+          throw new Error("account_unavailable");
+        return path.resolve(home, sqlite_home);
+      }
+    }
+    const sqliteHome = environment.CODEX_SQLITE_HOME?.trim();
+    if (sqliteHome && !path.isAbsolute(sqliteHome)) throw new Error("account_unavailable");
+    return sqliteHome || home;
+  } catch {
+    throw new Error("account_unavailable");
+  }
+}
+
 function collectQueueTargets(
   {
     dataDir,
@@ -99,27 +120,29 @@ function collectQueueTargets(
   const bySession = new Map(catalog.records.map((record) => [record.id, record]));
   const cold = new Map<
     string,
-    { sessionId: string; workspaceId: string; workspace: string; cwd?: string }
+    { threadId: string; sessionId: string; workspaceId: string; workspace: string; cwd?: string }
   >();
   const archived = new Set<string>();
+  const claimed = new Set<string>();
   const home = codexSessionHome(environment);
   if (!path.isAbsolute(home)) throw new Error("account_unavailable");
-  const sqliteHome = environment.CODEX_SQLITE_HOME;
-  if (sqliteHome !== undefined && !path.isAbsolute(sqliteHome))
-    throw new Error("account_unavailable");
+  const configFile = path.join(home, "config.toml");
+  const sqliteHome = accountStateIndexHome(home, configFile, environment);
   const executable = codexExecutable(environment);
   const configuration = [
     locationStamp(home),
-    locationStamp(path.join(home, "config.toml"), true),
-    sqliteHome && locationStamp(sqliteHome),
+    locationStamp(configFile, true),
+    locationStamp(sqliteHome),
     executable && locationStamp(executable, true),
   ];
   let unresolved = false;
   for (const record of catalog.records) {
     const id = record.native_id;
-    if (id == null || record.released || record.snapshot?.unwrittenNativeThread === true) continue;
+    if (id == null || record.released) continue;
+    const key = id.toLowerCase();
     if (record.archived) {
-      if (sameCodexHome(record.home, () => home)) archived.add(id.toLowerCase());
+      if (record.snapshot?.unwrittenNativeThread !== true && sameCodexHome(record.home, () => home))
+        archived.add(key);
       continue;
     }
     try {
@@ -129,10 +152,13 @@ function collectQueueTargets(
       unresolved = true;
       continue;
     }
-    if (!id.trim() || !hasManagedCatalogWorkspace(store, record) || cold.has(id)) {
+    claimed.add(key);
+    if (record.snapshot?.unwrittenNativeThread === true) continue;
+    if (!id.trim() || !hasManagedCatalogWorkspace(store, record) || cold.has(key)) {
       unresolved = true;
     } else {
-      cold.set(id, {
+      cold.set(key, {
+        threadId: id,
         sessionId: record.id,
         workspaceId: record.workspace_id,
         workspace: record.workspace,
@@ -140,6 +166,8 @@ function collectQueueTargets(
       });
     }
   }
+  // Archived records can share a native ID with a separate, still active owner.
+  for (const key of claimed) archived.delete(key);
   // A warm service's thread ID cannot establish that a cold read uses the same store.
   const connected = new Map<string, { threadId: string; server: CodexAppServerSession }>();
   for (const [sessionId, runner] of runners) {
@@ -157,10 +185,11 @@ function collectQueueTargets(
       unresolved = true;
       continue;
     }
-    const expected = cold.get(nativeId);
+    const key = nativeId.toLowerCase();
+    const expected = cold.get(key);
     const persisted = bySession.get(sessionId);
     if (
-      persisted?.native_id !== nativeId ||
+      persisted?.native_id?.toLowerCase() !== key ||
       persisted.workspace_id !== binding.data.workspace_id ||
       !sameCodexHome(persisted.home, () => home) ||
       persisted.archived ||
@@ -171,7 +200,7 @@ function collectQueueTargets(
     connected.set(sessionId, { threadId: nativeId, server: runner.session });
   }
   const fingerprint = JSON.stringify([configuration, [...archived].sort(), [...cold].sort()]);
-  return { home, archived, cold, connected, executable, unresolved, fingerprint };
+  return { home, sqliteHome, archived, cold, connected, executable, unresolved, fingerprint };
 }
 
 export async function codexAccountBlock(
@@ -197,7 +226,7 @@ export async function codexAccountBlock(
   const activity = async () => {
     const excluded = new Set(targets.archived);
     for (const { threadId } of targets.connected.values()) excluded.add(threadId.toLowerCase());
-    const active = await activeAccountThreads(targets.home, excluded);
+    const active = await activeAccountThreads(targets.home, targets.sqliteHome, excluded);
     host.assertOpen();
     for (const id of follower.activeThreadIds()) {
       if (!targets.archived.has(id.toLowerCase())) active.add(id.toLowerCase());
@@ -224,7 +253,8 @@ export async function codexAccountBlock(
   };
   if (await checkConnected()) return blocked;
   const checkCold = async (reader?: CodexAppServerSession) => {
-    if (reader) for (const id of cold.keys()) if (await inspect(reader, id)) return true;
+    if (reader)
+      for (const { threadId } of cold.values()) if (await inspect(reader, threadId)) return true;
     return false;
   };
   const diagnose = async (reader?: CodexAppServerSession) => {
@@ -268,7 +298,8 @@ export async function codexAccountBlock(
   )
     throw new Error("account_unavailable");
   assertCurrent();
-  // Login accepts empty queues from every observed service. In the earlier probe, an external
-  // write landed 18–31 ms before simulated terminal handoff. Undiscovered stores can also hold
-  // work. This check covers current observations within the host's local handoff gate.
+  // Login accepts empty queues from every observed service. External writes were confirmed
+  // 18–31 ms before simulated terminal handoff in earlier probes and up to 91.97 ms in review.
+  // These are samples, not a bound. Tasks can run during login after a late write or in an
+  // undiscovered store, and changing accounts can affect which account accrues their usage.
 }

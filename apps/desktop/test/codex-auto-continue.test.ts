@@ -1540,6 +1540,152 @@ describe("Codex account launch guard", () => {
       );
   }
 
+  it.each([
+    ["environment", "running"],
+    ["config", "running"],
+    ["config overrides environment", "running"],
+    ["environment", "idle"],
+    ["config", "idle"],
+    ["config", "unreadable"],
+    ["config", "missing index"],
+    ["environment", "running in the previous store"],
+    ["environment", "starts while checking queues"],
+  ] as const)("checks the %s SQLite location with a %s writer", async (location, activity) => {
+    const sqliteHome = mkdtempSync(path.join(tmpdir(), "agentkib-codex-state-"));
+    cleanups.push(() => rmSync(sqliteHome, { recursive: true, force: true }));
+    const ignored = path.join(sqliteHome, "ignored");
+    const f = fixture(
+      true,
+      undefined,
+      location === "config"
+        ? {}
+        : { CODEX_SQLITE_HOME: location === "environment" ? sqliteHome : ignored },
+    );
+    if (location === "config overrides environment") {
+      mkdirSync(ignored);
+      writeFileSync(path.join(ignored, "state_5.sqlite"), "not SQLite");
+    }
+    if (location !== "environment") {
+      writeFileSync(
+        path.join(f.home, "config.toml"),
+        `sqlite_home = ${JSON.stringify(sqliteHome)}\n`,
+      );
+    }
+    writer(f);
+    externalTurn(f);
+    const rollout = path.join(f.home, "sessions", `rollout-${nativeId}.jsonl`);
+    const idle = path.join(f.home, "sessions", "idle.jsonl");
+    writeFileSync(idle, f.history);
+    const lateStart = activity === "starts while checking queues";
+    const runningHistory = readFileSync(rollout, "utf8");
+    if (lateStart) {
+      writeFileSync(rollout, f.history);
+      f.setServerUserAgent("agentkib/0.167.0");
+      saveManagedRecord(f.root, managedThread(f));
+    }
+    const previousStoreRunning = activity === "running in the previous store";
+    if (!previousStoreRunning) {
+      const old = new DatabaseSync(path.join(f.home, "state_5.sqlite"));
+      try {
+        old.prepare("UPDATE threads SET rollout_path=?").run(idle);
+      } finally {
+        old.close();
+      }
+    }
+    const index = path.join(sqliteHome, "state_5.sqlite");
+    if (activity === "unreadable") writeFileSync(index, "not SQLite");
+    else if (activity !== "missing index") {
+      const db = new DatabaseSync(index);
+      try {
+        db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)");
+        db.prepare("INSERT INTO threads VALUES(?, ?)").run(
+          nativeId,
+          activity === "running" || lateStart ? rollout : idle,
+        );
+      } finally {
+        db.close();
+      }
+    }
+
+    const launch = vi.fn(async () => undefined);
+    const request = accountFixture(f, launch);
+    const status = await request("status");
+    if (lateStart) {
+      f.intercept((method) => {
+        if (method === "thread/queue/list") writeFileSync(rollout, runningHistory);
+      });
+    }
+    if (activity === "idle") {
+      await expect(request("login")).resolves.toEqual({ started: "terminal" });
+      expect(status).toMatchObject({ loginAvailable: true });
+      expect(launch).toHaveBeenCalledOnce();
+    } else {
+      await expect(request("login")).rejects.toThrow(
+        activity === "running" || previousStoreRunning || lateStart
+          ? "running-turn"
+          : "account_unavailable",
+      );
+      expect(status).toMatchObject({ loginAvailable: lateStart });
+      expect(launch).not.toHaveBeenCalled();
+    }
+  });
+
+  it("checks an external writer despite a same-thread archived record", async () => {
+    const f = fixture(true);
+    writer(f);
+    externalTurn(f);
+    const record = managedThread(f);
+    saveManagedRecord(f.root, record);
+    saveManagedRecord(f.root, {
+      ...record,
+      id: randomUUID(),
+      native_id: nativeId.toUpperCase(),
+      archived: true,
+    });
+    f.setServerUserAgent("agentkib/0.167.0");
+    const launch = vi.fn(async () => undefined);
+    const request = accountFixture(f, launch);
+    const status = await request("status");
+    await expect(request("login")).rejects.toThrow("running-turn");
+    expect(status).toMatchObject({
+      loginAvailable: false,
+      blocking: { reason: "running-turn", count: 1 },
+    });
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it.each(["exact ID", "different case", "different thread"] as const)(
+    "checks competing managed owners by native identity (%s)",
+    async (ownership) => {
+      const f = fixture(true);
+      const record = managedThread(f);
+      saveManagedRecord(f.root, record);
+      saveManagedRecord(f.root, {
+        ...record,
+        id: randomUUID(),
+        native_id:
+          ownership === "exact ID"
+            ? nativeId
+            : ownership === "different case"
+              ? nativeId.toUpperCase()
+              : randomUUID(),
+      });
+      f.setServerUserAgent("agentkib/0.167.0");
+      const launch = vi.fn(async () => undefined);
+      const request = accountFixture(f, launch);
+      const status = await request("status");
+      if (ownership === "different thread") {
+        await expect(request("login")).resolves.toEqual({ started: "terminal" });
+        expect(status).toMatchObject({ loginAvailable: true });
+        expect(launch).toHaveBeenCalledOnce();
+      } else {
+        await expect(request("login")).rejects.toThrow("account_unavailable");
+        expect(status).toMatchObject({ loginAvailable: false });
+        expect(launch).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   it.each(["observed", "missed by the last read", "empty"] as const)(
     "applies Codex login queue evidence when the other client's entry is %s",
     async (outcome) => {

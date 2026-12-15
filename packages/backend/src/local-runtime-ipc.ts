@@ -32,9 +32,22 @@ export type LocalAgentAccountRequest = {
   agent: LocalAgentAccountProvider;
   action: "status" | "login";
 };
+export type LocalAgentAccountBlockingReason =
+  | "running-turn"
+  | "active-lease"
+  | "intent-unsettled"
+  | "codex-native-queue"
+  | "login-in-progress";
 export type LocalAgentAccountStatus = {
   state: "signed-in" | "signed-out" | "external" | "unknown" | "unsupported";
   loginAvailable: boolean;
+  /** Directory presence only. Neither credentials nor a path leave the host. */
+  authRoot?: {
+    present: boolean;
+    source: "default-gemini-dir" | "custom-gemini-dir";
+    leaseState?: "none" | "intent" | "active" | "retired";
+  };
+  blocking?: { reason: LocalAgentAccountBlockingReason; count?: number };
 };
 export type LocalAgentAccountLaunch = { started: "terminal" | "application" };
 

@@ -44,15 +44,24 @@ export class AntigravityLoginHandoff {
 
   available(lease: Omit<LoginLease, "reserve">) {
     try {
-      return (
-        !this.#handoff &&
-        !this.#isPending() &&
-        !lease.busy() &&
-        (this.#clients.size !== 0 || !lease.hasClients?.()) &&
-        [...this.#clients].every(({ retire }) => retire?.() !== undefined)
-      );
+      return this.blockingReason(lease) === undefined;
     } catch {
       return false;
+    }
+  }
+
+  blockingReason(
+    lease: Omit<LoginLease, "reserve">,
+  ): "login-in-progress" | "active-lease" | undefined {
+    try {
+      if (this.#handoff || this.#isPending() || lease.busy()) return "login-in-progress";
+      if (
+        (!this.#clients.size && lease.hasClients?.()) ||
+        [...this.#clients].some(({ retire }) => retire?.() === undefined)
+      )
+        return "active-lease";
+    } catch {
+      throw new Error("account_unavailable");
     }
   }
 
@@ -154,7 +163,7 @@ export function antigravityLoginGate(environment: NodeJS.ProcessEnv) {
       return existingFileLeaseBusy(file, shared);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-      return true;
+      throw new Error("session-unavailable");
     }
   };
   return {

@@ -49,15 +49,18 @@ function launcherScript(command: InteractiveCommand, folder: string): string {
     const invocation = `${needsCall ? "call " : ""}${[command.executable, ...command.arguments].map(batchQuote).join(" ")}`;
     return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n${environment}cd /d ${batchQuote(command.cwd)} || exit /b 1\r\n${invocation}\r\ndel "%~f0" >nul 2>&1\r\nrmdir ${batchQuote(folder)} >nul 2>&1\r\n`;
   }
-  const invocation = [command.executable, ...command.arguments].map(shellQuote).join(" ");
-  const check = command.check
-    ? `${[command.check.executable, ...command.check.arguments].map(shellQuote).join(" ")} || exit 1\n`
-    : "";
+  // Validate external words separately. The lockf child receives one command
+  // line, with separators supplied only by this fixed sequence of steps.
+  const steps = [];
+  if (command.lease) steps.push(`/bin/rmdir -- ${shellQuote(command.lease.pending)} || exit 1`);
+  if (command.check)
+    steps.push(
+      `${[command.check.executable, ...command.check.arguments].map(shellQuote).join(" ")} || exit 1`,
+    );
+  steps.push(`exec ${[command.executable, ...command.arguments].map(shellQuote).join(" ")}`);
   const run = command.lease
-    ? `exec /usr/bin/lockf -ksn -t 5 ${shellQuote(command.lease.file)} /bin/sh -c ${shellQuote(
-        `/bin/rmdir -- ${shellQuote(command.lease.pending)} || exit 1\n${check}exec ${invocation}`,
-      )}`
-    : `${check}exec ${invocation}`;
+    ? `exec /usr/bin/lockf -ksn -t 5 ${shellQuote(command.lease.file)} /bin/sh -c ${shellQuote(steps.join("; "))}`
+    : steps.join("\n");
   return `#!/bin/sh\nlauncher=$0\nrm -f -- "$launcher"\nrmdir -- ${shellQuote(folder)} 2>/dev/null || true\n${environment}cd -- ${shellQuote(command.cwd)} || exit 1\n${run}\n`;
 }
 

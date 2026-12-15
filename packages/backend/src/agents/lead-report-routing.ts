@@ -35,6 +35,8 @@ export function routeLeadReports(routes: LeadReportRoutes): SendLeadReport {
       );
       return prior ?? bridge.queueReport(sessionId, text, reportId, timing, options);
     }
+    if (bridge?.blocksAlternateReportDelivery(sessionId))
+      throw new LeadReportNotDispatched("claude-terminal-report-unconfirmed");
     // A quit report can arrive before the session catalog initializes the providers.
     if (!routes.managedClaude.hasManagedSession(sessionId) && !routes.usesDsh(sessionId)) {
       const load = routes.loadWebIfNeeded();

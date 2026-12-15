@@ -160,6 +160,7 @@ export function projectTerminalHandoverSource(
   revision: number,
   last: { leaseId: string; instanceId: string } | undefined,
   model: string | null | undefined,
+  reportCustody = false,
 ): ClaudeTerminalHandoverSource {
   return {
     bindingId: row.bindingId,
@@ -167,7 +168,9 @@ export function projectTerminalHandoverSource(
     ...(last ? { lastLeaseId: last.leaseId, lastInstanceId: last.instanceId } : {}),
     target: row.target,
     reports,
-    reason: terminalHandoverBlockReason(dataDir, row, handoverRequestId, leaseActive, reports),
+    reason:
+      terminalHandoverBlockReason(dataDir, row, handoverRequestId, leaseActive, reports) ??
+      (reportCustody ? "claude-terminal-report-unconfirmed" : null),
     revision,
     ...(model ? { model } : {}),
   };

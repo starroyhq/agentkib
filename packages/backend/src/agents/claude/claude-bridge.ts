@@ -25,7 +25,6 @@ import { nextReportOfferAt, trackReportRecovery } from "../../report-delivery";
 import {
   CLAUDE_BRIDGE_CLI_VERSION,
   CLAUDE_BRIDGE_COMPATIBILITY,
-  claudeBridgeFeatures,
   CLAUDE_BRIDGE_PATHS,
   CLAUDE_BRIDGE_LONG_MESSAGES_FEATURE,
   SESSION_MESSAGE_LIMITS,
@@ -42,10 +41,8 @@ import {
   bridgeEventsSchema,
   bridgePollSchema,
   bridgeResultSchema,
-  AUTO_STATE_LIMIT,
   autoStateSchema,
   terminalAttachmentInputSchema,
-  terminalExitModelsSchema,
 } from "./claude-bridge-schema";
 import {
   claudeBridgeToolEvent,
@@ -57,6 +54,8 @@ import {
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import {
   bindingRegistrySchema,
+  writeTerminalBridgeCredential,
+  saveTerminalBridgeAutoState,
   privateJson,
   privatePath,
   readPrivateBridgeJson,
@@ -133,7 +132,7 @@ import { sanitizeSessionText } from "../../session-handoff";
 import { terminalSubagentActivities } from "../../session-activities";
 import type { ClaudeTranscriptObservation } from "./claude-context-usage";
 import {
-  contextWindowRegistrySchema,
+  restoreTerminalDisplayCaches,
   saveTerminalExitModels,
   saveContextWindows,
   observedContextWindow,
@@ -144,6 +143,11 @@ import {
   type ContextWindowEntry,
 } from "./claude-bridge-context-window";
 import { ClaudeTerminalDisplay, unchangedTerminalSnapshot } from "./claude-terminal-display";
+import {
+  ClaudeTerminalReportSubmission,
+  leadReportSubmitPath,
+  terminalReportBridgeFeatures,
+} from "./claude-bridge-report-submit";
 import type { ContextUsage } from "../../context-usage";
 import type { ClaudeObservedPermissionMode } from "./claude-managed-runner";
 import type { WorkerObserver } from "../../orchestration-service";
@@ -152,7 +156,7 @@ import {
   bindOfferedTerminalReportMessage,
   ClaudeBridgeReportStore,
   reconcileTerminalReports,
-  recordTerminalReportMessages,
+  retireUnprotectedPolledReports,
   pendingTerminalReportTiming,
   type NativeTerminalReport,
   type QueuedReport,
@@ -273,13 +277,20 @@ export class ClaudeBridge {
   #legacyBindings: Binding[] = [];
   #legacyUnresolved = new Set<string>();
   #releaseLegacyLock?: () => void;
-  /** Reports for terminal Project Agents, by session, until their plugin takes them. */
   #reportStore: ClaudeBridgeReportStore;
+  #reportSubmit?: ClaudeTerminalReportSubmission;
   #workerObserver?: WorkerObserver;
 
   constructor(readonly options: BridgeOptions) {
     this.root = path.join(options.dataDir, "claude-bridge");
     this.#reportStore = new ClaudeBridgeReportStore(this.root, options.dataDir);
+    if (options.lead?.reportSubmission)
+      this.#reportSubmit = new ClaudeTerminalReportSubmission(
+        options.dataDir,
+        options.bootId,
+        this.#reportStore,
+        options.lead.reportSubmission,
+      );
     const registry = path.join(this.root, "bindings-v1.json");
     try {
       privatePath(registry);
@@ -323,29 +334,14 @@ export class ClaudeBridge {
     } catch {
       // Unreadable preferences fall back to the default: automatic connection on.
     }
-    try {
-      const file = path.join(this.root, "context-usage-v1.json");
-      const { observations } = contextWindowRegistrySchema.parse(
-        readPrivateBridgeJson(file, MAX_BODY),
-      );
-      const bindings = new Set(
-        [...this.#bindings.values()].filter((row) => !row.revoked).map((row) => row.bindingId),
-      );
-      for (const entry of observations)
-        if (bindings.has(entry.bindingId)) this.#contextWindows.set(entry.bindingId, entry);
-    } catch {
-      // Optional display data cannot keep the broker from starting.
-    }
-    try {
-      const file = path.join(this.root, "terminal-exit-models-v1.json");
-      const { models } = terminalExitModelsSchema.parse(readPrivateBridgeJson(file, MAX_BODY));
-      const current = new Set([...this.#bindings.values()].map(({ bindingId }) => bindingId));
-      for (const [bindingId, model] of models)
-        if (current.has(bindingId)) this.#terminalExitModels.set(bindingId, model);
-    } catch {
-      // Model observations are optional for older sessions and brokers.
-    }
+    restoreTerminalDisplayCaches(
+      this.root,
+      this.#bindings,
+      this.#contextWindows,
+      this.#terminalExitModels,
+    );
     this.#readLegacyBindings();
+    for (const row of this.#bindings.values()) this.#reportSubmit?.track(row, true);
     this.#timer = setInterval(() => {
       for (const [id, connection] of this.#connections)
         if (Date.now() - connection.lastSeen > HEARTBEAT_MS) this.#disconnect(id);
@@ -408,15 +404,13 @@ export class ClaudeBridge {
     this.#publish(sessionId);
   }
   #saveAuto(): void {
-    const bound = new Set([...this.#bindings.values()].map((row) => row.bindingId));
-    for (const id of this.#autoBindings) if (!bound.has(id)) this.#autoBindings.delete(id);
-    const recent = (values: Set<string>) => [...values].slice(-AUTO_STATE_LIMIT);
-    privateJson(path.join(this.root, "auto-v1.json"), {
-      version: 1,
-      disabledWorkspaces: recent(this.#disabledWorkspaces),
-      declined: recent(this.#declined),
-      autoBindings: [...this.#autoBindings],
-    });
+    saveTerminalBridgeAutoState(
+      this.root,
+      this.#bindings,
+      this.#autoBindings,
+      this.#disabledWorkspaces,
+      this.#declined,
+    );
   }
   #writeDiscovery(): void {
     const file = this.options.discoveryFile;
@@ -495,6 +489,7 @@ export class ClaudeBridge {
       connection && !connection.gap && this.#online(id)
         ? connection.snapshot?.model
         : this.#terminalExitModels.get(row.bindingId),
+      this.#reportSubmit?.hasUnsettled(row),
     );
   }
 
@@ -632,6 +627,9 @@ export class ClaudeBridge {
       owned: () => this.#ownedReports(id),
       transcript: () => this.options.validate(row.target, true, row.bindingId, true),
       verifyNoOwner,
+      ...(this.#reportSubmit && {
+        verifiedExit: () => this.#reportSubmit?.reconcilePriorExit(row),
+      }),
       isCurrent: () =>
         !!this.#releaseLock &&
         !this.#closed &&
@@ -648,21 +646,14 @@ export class ClaudeBridge {
   #retireReports(
     row: Binding,
     queued: QueuedReport[],
-    acknowledged: QueuedReport[],
-    nativeMessages: ReadonlyMap<string, NativeTerminalReport>,
+    reports: QueuedReport[],
+    messages: ReadonlyMap<string, NativeTerminalReport>,
   ): void {
-    if (!acknowledged.length) return;
-    const id = row.target.sessionId;
-    const changed = recordTerminalReportMessages(
-      this.options.dataDir,
-      id,
-      acknowledged,
-      nativeMessages,
-    );
-    this.#reportStore.acknowledge(row.bindingId, acknowledged);
-    this.#reportStore.remove(row.bindingId, queued, acknowledged);
-    if (changed)
-      this.options.publish(id, "invalidate", { domains: ["history"] }, this.live(id, true));
+    if (this.#reportStore.retireReports(row, queued, reports, messages))
+      this.#publishReportHistory(row);
+  }
+  #publishReportHistory({ target: { sessionId: id } }: Binding) {
+    this.options.publish(id, "invalidate", { domains: ["history"] }, this.live(id, true));
   }
 
   #saveContextWindows(): void {
@@ -790,6 +781,7 @@ export class ClaudeBridge {
         this.options.validate(target, false);
         const row = existing ?? { ...legacy, target };
         if (!existing) {
+          this.#reportSubmit?.track(row, true);
           this.#bindings.set(target.sessionId, row);
           try {
             this.#save();
@@ -879,7 +871,7 @@ export class ClaudeBridge {
         row.revoked = true;
         this.#save();
         if (hosted) this.#restoreUnofferedReports(row);
-        else this.#reportStore.forget(row.bindingId);
+        else if (!this.#reportSubmit?.hasUnsettled(row)) this.#reportStore.forget(row.bindingId);
         if (this.#contextWindows.delete(row.bindingId)) this.#saveContextWindows();
         rmSync(this.#credentialPath(row.bindingId), { force: true });
         // Respect the disconnect: automatic pairing must not reconnect this session.
@@ -1917,6 +1909,7 @@ export class ClaudeBridge {
     this.#assertLegacySettled(target.sessionId);
     const old = this.#bindings.get(target.sessionId);
     if (
+      (old && this.#reportSubmit?.hasUnsettled(old)) ||
       old?.inflight ||
       readUnknownManagedCommands(this.options.dataDir, target.sessionId).length > 0
     )
@@ -1926,6 +1919,7 @@ export class ClaudeBridge {
     for (const [id, binding] of this.#bindings) {
       if (
         binding.revoked &&
+        !this.#reportSubmit?.hasUnsettled(binding) &&
         !binding.inflight &&
         readUnknownManagedCommands(this.options.dataDir, id).length === 0
       ) {
@@ -1952,6 +1946,7 @@ export class ClaudeBridge {
       if (queued.length) this.#reportStore.saveQueue(row.bindingId, queued);
       if (receipts.size) this.#reportStore.saveReceipts(row.bindingId, receipts);
     }
+    this.#reportSubmit?.track(row, false);
     this.#disconnect(target.sessionId);
     this.#bindings.set(target.sessionId, row);
     this.#save();
@@ -1974,7 +1969,7 @@ export class ClaudeBridge {
       token: row.token,
       leaseId: connection.leaseId,
       credentialPath: this.#credentialPath(row.bindingId),
-      features: claudeBridgeFeatures(!!this.options.lead, hello.clientFeatures),
+      features: terminalReportBridgeFeatures(this.options.lead, hello, this.#reportSubmit),
     };
   }
 
@@ -2102,7 +2097,6 @@ export class ClaudeBridge {
     connection?.wake?.();
   }
 
-  /** The registered workspace of a connected session. */
   workspaceOf(sessionId: string): string | null {
     return this.#bindings.get(sessionId)?.target.workspaceId ?? null;
   }
@@ -2118,6 +2112,10 @@ export class ClaudeBridge {
   queuedReportTiming = (id: string, pending: ReadonlySet<string>) =>
     pendingTerminalReportTiming(this.#reportQueue(id), pending);
 
+  blocksAlternateReportDelivery(id: string): boolean {
+    const row = this.#bindings.get(id);
+    return !!row && this.#reportSubmit?.hasUnsettled(row) === true;
+  }
   reportReceipt(sessionId: string, reportId?: string): boolean | undefined {
     if (!reportId) return;
     const binding = this.#bindings.get(sessionId);
@@ -2146,6 +2144,7 @@ export class ClaudeBridge {
     for (const [id, row] of this.#bindings) {
       if (
         !this.#autoBindings.has(row.bindingId) ||
+        this.#reportSubmit?.hasUnsettled(row) ||
         row.inflight ||
         this.#connections.has(id) ||
         this.#reportQueue(id).length > 0 ||
@@ -2220,19 +2219,7 @@ export class ClaudeBridge {
     return this.#listening;
   }
   #writeCredential(row: Binding, file = this.#credentialPath(row.bindingId)): void {
-    privateJson(file, {
-      protocol: 1,
-      socketPath: this.#socketPath,
-      bindingId: row.bindingId,
-      token: row.token,
-      nativeId: row.target.nativeId,
-      cwd: row.target.workspace,
-      // Registries written before B2 could only contain the exactly pinned CLI.
-      cliVersion: row.cliVersion ?? CLAUDE_BRIDGE_CLI_VERSION,
-      // Plugin 0.4.0 reconnects only with a credential naming its own version. Naming the oldest
-      // plugin this Runtime takes keeps that plugin working; later plugins take any supported one.
-      pluginVersion: CLAUDE_BRIDGE_COMPATIBILITY.minimumPluginVersion,
-    });
+    writeTerminalBridgeCredential(file, this.#socketPath, row);
   }
   async #http(request: IncomingMessage, response: ServerResponse): Promise<void> {
     let attemptedChallenge: Challenge | undefined;
@@ -2519,7 +2506,11 @@ export class ClaudeBridge {
                 token: row.token,
                 leaseId: connection.leaseId,
                 credentialPath: this.#credentialPath(row.bindingId),
-                features: claudeBridgeFeatures(!!this.options.lead, hello.clientFeatures),
+                features: terminalReportBridgeFeatures(
+                  this.options.lead,
+                  hello,
+                  this.#reportSubmit,
+                ),
               };
             },
           );
@@ -2564,6 +2555,20 @@ export class ClaudeBridge {
         return;
       }
       connection.lastSeen = Date.now();
+      if (request.url === leadReportSubmitPath && this.#reportSubmit)
+        return reply(
+          200,
+          this.#reportSubmit.request(
+            row,
+            connection,
+            value,
+            () => this.#connections.get(row.target.sessionId) === connection && !row.revoked,
+            (report, message) => {
+              if (this.#reportStore.bindProtectedReport(row, report, message))
+                this.#publishReportHistory(row);
+            },
+          ),
+        );
       if (request.url === CLAUDE_BRIDGE_PATHS.reportMessage)
         return reply(200, {
           bound: bindOfferedTerminalReportMessage(
@@ -2617,24 +2622,15 @@ export class ClaudeBridge {
         const nativeOffers = nativeReceipts
           ? (connection.nativeReportOffers ??= new Map())
           : undefined;
-        const nativeTaken = new Set(nativeReceipts ? input.reportAckIds : undefined);
-        const legacyTaken = new Set(input.takenReports);
-        if (nativeTaken.size || legacyTaken.size) {
-          const nativeMessages = new Map(
-            input.reportAckMessages?.map(({ reportId, messageId }) => [reportId, { messageId }]),
+        if (input.takenReports?.length || input.reportAckIds?.length) {
+          const queue = this.#reportQueue(sessionId);
+          retireUnprotectedPolledReports(
+            queue,
+            input,
+            nativeOffers,
+            (id) => this.#reportSubmit?.taken(row, connection, id),
+            (retired, messages) => this.#retireReports(row, queue, retired, messages),
           );
-          const queued = this.#reportQueue(sessionId);
-          this.#retireReports(
-            row,
-            queued,
-            queued.filter(
-              (report) =>
-                !!report.offered &&
-                (report.nativeReceipt ? nativeTaken : legacyTaken).has(report.id),
-            ),
-            nativeMessages,
-          );
-          for (const id of nativeTaken) nativeOffers?.delete(id);
         }
         if (connection.returnedReports)
           connection.returnedReports = this.options.lead?.drainReturnedReports?.(
@@ -2674,12 +2670,19 @@ export class ClaudeBridge {
           const reports =
             stopping || connection.leadReportsPaused || handover
               ? []
-              : this.#reportStore.offer(
-                  row.bindingId,
-                  this.#reportQueue(sessionId),
-                  reportCandidates(paused),
-                  nativeOffers,
-                );
+              : this.#reportSubmit
+                ? this.#reportSubmit.offer(
+                    row,
+                    connection,
+                    reportCandidates(paused),
+                    nativeReceipts,
+                  )
+                : this.#reportStore.offer(
+                    row.bindingId,
+                    this.#reportQueue(sessionId),
+                    reportCandidates(paused),
+                    nativeOffers,
+                  );
           return { lead: { tools, reports, paused, toolsRegistrationId } };
         };
         connection.pollActive = true;

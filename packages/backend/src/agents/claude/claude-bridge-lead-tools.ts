@@ -1,3 +1,4 @@
+import type { TerminalReportSubmissionAuthority } from "./claude-bridge-report-submit";
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { OPTIONAL_LEAD_TOOLS, type ClaudeBridgeCommandsRequest } from "@agentkib/runtime-protocol";
@@ -12,6 +13,7 @@ import { bridgeLeadCallSchema } from "./claude-bridge-schema";
 
 /** A Project Agent in a terminal (docs/agents/project-agent.md); `orchestration-service.ts`. */
 export interface BridgeLead {
+  reportSubmission?: TerminalReportSubmissionAuthority;
   /** Its worker tools, or null when the session directs none. */
   tools(sessionId: string): Array<{
     name: string;

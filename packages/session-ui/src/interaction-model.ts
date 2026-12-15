@@ -90,7 +90,8 @@ const copy = {
     sending: "正在发送",
     commandTitle: "是否要让 {agent} 运行此命令？",
     longRuleOnce: "命令可以执行一次。",
-    longRuleUnavailable: "规则参数过长，本次不能保存规则。",
+    longRuleUnavailable: "规则参数过长，本次不能保存规则",
+    longRuleCancel: "取消并停止本轮",
     filesTitle: "允许 {agent} 编辑以下文件吗？",
     networkTitle: "允许 {agent} 与 {host} 建立连接？",
     permissionsTitle: "{agent} 请求权限",
@@ -173,7 +174,8 @@ const copy = {
     sending: "正在傳送",
     commandTitle: "你想要 {agent} 執行此命令嗎？",
     longRuleOnce: "指令可以執行一次。",
-    longRuleUnavailable: "規則參數過長，這次無法儲存規則。",
+    longRuleUnavailable: "規則參數過長，這次無法儲存規則",
+    longRuleCancel: "取消並停止本輪",
     filesTitle: "是否允許 {agent} 編輯下列檔案？",
     networkTitle: "允許 {agent} 連線到 {host} 嗎？",
     permissionsTitle: "{agent} 請求權限",
@@ -256,7 +258,8 @@ const copy = {
     sending: "Sending",
     commandTitle: "Do you want {agent} to run this command?",
     longRuleOnce: "You can run the command once. ",
-    longRuleUnavailable: "A rule argument is too long to save the rule.",
+    longRuleUnavailable: "A rule argument is too long to save the rule",
+    longRuleCancel: "Cancel and stop this turn",
     filesTitle: "Allow {agent} to edit the following files?",
     networkTitle: "Allow {agent} to connect to {host}?",
     permissionsTitle: "{agent} is asking for permissions",
@@ -340,7 +343,8 @@ const copy = {
     sending: "送信中",
     commandTitle: "{agent} にこのコマンドを実行させますか？",
     longRuleOnce: "このコマンドは一度だけ実行できます。",
-    longRuleUnavailable: "ルールの引数が長すぎるため、今回はルールを保存できません。",
+    longRuleUnavailable: "ルールの引数が長すぎるため、今回はルールを保存できません",
+    longRuleCancel: "キャンセルしてこのターンを停止",
     filesTitle: "{agent} に次のファイルの編集を許可しますか？",
     networkTitle: "{agent} が {host} に接続することを許可しますか？",
     permissionsTitle: "{agent} が権限を求めています",
@@ -595,8 +599,8 @@ export interface ApprovalCardContext {
   agent: string;
   workspacePath?: string;
   /**
-   * Whether the composer offers Stop for this turn. Cancelling a turn is the composer's job, so
-   * the card only offers it as "deny and stop" when Stop is not available.
+   * Whether the composer offers Stop for this turn. Ordinary cards omit cancel when Stop is
+   * available. A full card with a withdrawn rule keeps the original cancellation decision.
    */
   canStop: boolean;
 }
@@ -647,9 +651,10 @@ export function approvalCardModel(
   const input = object(approval.input);
   const { kind, legacy, nativeToolCall } = resolveApprovalPresentation(approval);
   const fullCard = approvalRequiresFullCard(approval);
+  const omitCancel = context.canStop && !fullCard;
   const choices = approval.decisionOptions?.length
-    ? nativeApprovalChoices(approval, t, context.canStop, kind)
-    : basicChoices(approval, t, context.canStop, kind, legacy);
+    ? nativeApprovalChoices(approval, t, omitCancel, kind)
+    : basicChoices(approval, t, omitCancel, kind, legacy);
   let icon: InteractionIcon = "unknown";
   let title = fillCopy(t.unknownTitle, { agent });
   let block: ApprovalCardModel["block"];
@@ -754,7 +759,11 @@ export function approvalCardModel(
     }
   }
   if (fullCard) {
-    for (const choice of choices) delete choice.quick;
+    for (const choice of choices) {
+      delete choice.quick;
+      if (choice.decision === "cancel" || choice.nativeDecision === "cancel")
+        choice.label = t.longRuleCancel;
+    }
     message =
       (approval.availableDecisions.includes("accept") ? t.longRuleOnce : "") +
       t.longRuleUnavailable;

@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
+export const CODEX_RULE_ARGUMENT_LIMIT = 4096;
+
 const commandFields = new Set([
   "threadId",
   "turnId",
@@ -36,7 +38,10 @@ function bounded(value: unknown, maximum: number): value is string {
 }
 
 /** Only the optional policy can be removed. The original request must prove the other choices. */
-export function longCommandDecisions(details: Record<string, unknown>): string[] | undefined {
+export function longCommandDecisions(
+  details: Record<string, unknown>,
+  exceedsRuleArgumentLimit = (argument: string) => argument.length > CODEX_RULE_ARGUMENT_LIMIT,
+): string[] | undefined {
   const {
     command,
     cwd,
@@ -45,7 +50,7 @@ export function longCommandDecisions(details: Record<string, unknown>): string[]
   } = details;
   if (
     !Array.isArray(proposal) ||
-    !proposal.some((arg) => typeof arg === "string" && arg.length > 4096)
+    !proposal.some((arg) => typeof arg === "string" && exceedsRuleArgumentLimit(arg))
   )
     return;
   if (

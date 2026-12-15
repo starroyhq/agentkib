@@ -613,6 +613,46 @@ describe("Codex command approval with an oversized persistence rule", () => {
     return state.approvals(controls)[0];
   }
 
+  it.each([
+    ["exactly 4096 UTF-8 bytes", "東".repeat(1365) + "x", false],
+    ["one byte over", "東".repeat(1365) + "xx", true],
+    ["mixed characters at the JavaScript limit", "x".repeat(4095) + "我", true],
+    ["multibyte characters at the JavaScript limit", "東".repeat(4096), true],
+  ] as const)("uses the follower rule argument byte limit for %s", (_name, argument, oversized) => {
+    const command = `/bin/zsh -lc '${argument}'`;
+    const proposal = ["/bin/zsh", "-lc", argument];
+    const decisions = ["accept", "cancel"];
+    const details = { ...params(4096), command, commandActions: [{ type: "unknown", command }] };
+    const control = project("follower", {
+      ...details,
+      proposedExecpolicyAmendment: null,
+      availableDecisions: decisions,
+    });
+    expect(control).toMatchObject({ command, supported: true, availableDecisions: decisions });
+    const follower = project("follower", {
+      ...details,
+      proposedExecpolicyAmendment: proposal,
+      availableDecisions: [
+        "accept",
+        { acceptWithExecpolicyAmendment: { execpolicy_amendment: proposal } },
+        "cancel",
+      ],
+    });
+    expect(follower).toMatchObject({
+      command,
+      supported: true,
+      availableDecisions: decisions,
+      proposedExecpolicyAmendment: oversized ? null : proposal,
+    });
+    if (oversized) {
+      expect(follower?.unsupportedMetadata).toContainEqual({
+        field: "proposedExecpolicyAmendment",
+        type: "array",
+      });
+      expect(JSON.stringify(follower)).not.toContain("acceptWithExecpolicyAmendment");
+    }
+  });
+
   describe.each(["managed", "follower"])("%s", (mode) => {
     it.each([4096, 4097, 7043])(
       "keeps the complete command and its offered safe choices (%s)",

@@ -10930,62 +10930,70 @@ describe("Codex Desktop follow", () => {
     expect(f.start).not.toHaveBeenCalled();
   });
 
-  it("writes one independent approval to the follower owner and no withdrawn decisions", async () => {
-    const script = "x".repeat(4097);
-    const command = "/bin/zsh -lc '" + script + "'";
-    const proposal = ["/bin/zsh", "-lc", script];
-    const nativeDecision = { acceptWithExecpolicyAmendment: { execpolicy_amendment: proposal } };
-    const { f, bridge } = followerFixture({
-      revision: 4,
-      approval: {
-        itemId: "command-item",
-        command,
-        proposedExecpolicyAmendment: proposal,
-        availableDecisions: ["accept", nativeDecision, "cancel"],
-      },
-    });
-    const state = await f.live();
-    expect(state).toMatchObject({
-      approvals: [
-        {
-          requestId: "approval-1",
-          supported: true,
+  it.each([
+    ["ASCII accept", "x".repeat(4097), "accept"],
+    ["UTF-8 accept", "x".repeat(4095) + "我", "accept"],
+    ["UTF-8 cancel", "東".repeat(4096), "cancel"],
+  ] as const)(
+    "writes only the offered one-time decision for %s",
+    async (_kind, script, decision) => {
+      const command = "/bin/zsh -lc '" + script + "'";
+      const proposal = ["/bin/zsh", "-lc", script];
+      const safe = decision === "cancel" ? ["cancel"] : ["accept", "cancel"];
+      const nativeDecision = { acceptWithExecpolicyAmendment: { execpolicy_amendment: proposal } };
+      const { f, bridge } = followerFixture({
+        revision: 4,
+        approval: {
+          itemId: "command-item",
           command,
-          availableDecisions: ["accept", "cancel"],
+          proposedExecpolicyAmendment: proposal,
+          availableDecisions: [...safe, nativeDecision],
         },
-      ],
-    });
-    const binding = {
-      operation: "approve",
-      sessionId: f.summary.id,
-      deviceId: "fixture",
-      experimentalEnabled: true,
-      runtimeBootId: state.runtimeBootId,
-      expectedRevision: state.revision,
-      turnId: "followed-turn",
-      approvalId: "approval-1",
-    };
-    for (const fields of [
-      { decision: "acceptForSession" },
-      { decision: "acceptWithExecpolicyAmendment" },
-      { nativeDecision, decision: "native" },
-      { decision: "decline" },
-    ]) {
-      expect(
-        await f.web.managedControl({ ...binding, ...fields, requestId: randomUUID() }),
-      ).toMatchObject({ controlOutcome: "not-dispatched" });
-    }
-    expect(bridge.mutate).not.toHaveBeenCalled();
-    const request = { ...binding, decision: "accept", requestId: randomUUID() };
-    await expect(f.web.managedControl(request)).resolves.toMatchObject({ accepted: true });
-    await expect(f.web.managedControl(request)).resolves.toMatchObject({ accepted: true });
-    expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
-      "thread-follower-command-approval-decision",
-      { conversationId: nativeId, requestId: "approval-1", decision: "accept" },
-      4,
-      expect.any(Function),
-    );
-  });
+      });
+      const state = await f.live();
+      expect(state).toMatchObject({
+        approvals: [
+          {
+            requestId: "approval-1",
+            supported: true,
+            command,
+            availableDecisions: safe,
+          },
+        ],
+      });
+      const binding = {
+        operation: "approve",
+        sessionId: f.summary.id,
+        deviceId: "fixture",
+        experimentalEnabled: true,
+        runtimeBootId: state.runtimeBootId,
+        expectedRevision: state.revision,
+        turnId: "followed-turn",
+        approvalId: "approval-1",
+      };
+      for (const fields of [
+        { decision: "acceptForSession" },
+        { decision: "acceptWithExecpolicyAmendment" },
+        { nativeDecision, decision: "native" },
+        { decision: "decline" },
+        ...(decision === "cancel" ? [{ decision: "accept" }] : []),
+      ]) {
+        expect(
+          await f.web.managedControl({ ...binding, ...fields, requestId: randomUUID() }),
+        ).toMatchObject({ controlOutcome: "not-dispatched" });
+      }
+      expect(bridge.mutate).not.toHaveBeenCalled();
+      const request = { ...binding, decision, requestId: randomUUID() };
+      await expect(f.web.managedControl(request)).resolves.toMatchObject({ accepted: true });
+      await expect(f.web.managedControl(request)).resolves.toMatchObject({ accepted: true });
+      expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
+        "thread-follower-command-approval-decision",
+        { conversationId: nativeId, requestId: "approval-1", decision },
+        4,
+        expect.any(Function),
+      );
+    },
+  );
 
   it.each(["settings", "archive", "compact", "steer", "answer"])(
     "rejects %s while following without dispatching",

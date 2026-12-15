@@ -1,4 +1,4 @@
-import { longCommandDecisions } from "./long-command-approval";
+import { CODEX_RULE_ARGUMENT_LIMIT, longCommandDecisions } from "./long-command-approval";
 import { randomUUID } from "node:crypto";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import { codexItemTool } from "../../conversation-tools";
@@ -968,7 +968,10 @@ function projectFollowerApproval(
   controls: boolean,
 ): JsonRecord {
   const commandRequest = method === "item/commandExecution/requestApproval";
-  const degraded = commandRequest ? longCommandDecisions(details) : undefined;
+  const ruleArgumentFits = (value: unknown) => bounded(value, CODEX_RULE_ARGUMENT_LIMIT);
+  const degraded = commandRequest
+    ? longCommandDecisions(details, (argument) => !ruleArgumentFits(argument))
+    : undefined;
   const validMetadata =
     !commandRequest ||
     ((details.kind == null || details.kind === "command") &&
@@ -981,7 +984,7 @@ function projectFollowerApproval(
         (Array.isArray(details.proposedExecpolicyAmendment) &&
           details.proposedExecpolicyAmendment.length > 0 &&
           details.proposedExecpolicyAmendment.length <= 100 &&
-          details.proposedExecpolicyAmendment.every((item) => bounded(item, 4096)))));
+          details.proposedExecpolicyAmendment.every(ruleArgumentFits))));
   const complete = commandRequest
     ? degraded !== undefined ||
       (bounded(details.command, 16 * 1024) &&

@@ -10,6 +10,7 @@ import {
   displayCommand,
   interactionCardCopy,
   InteractionDock,
+  SessionInteractionDock,
   sessionInteractionItems,
   terminalGoneAuthScope,
   type AnswerContext,
@@ -967,6 +968,67 @@ describe("approval card", () => {
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["codex-managed", ["accept", "cancel"]],
+    ["codex-follower", ["cancel"]],
+  ] as const)(
+    "keeps native cancellation on the full %s card when Stop is available",
+    (mode, offered) => {
+      const approval: Approval = {
+        ...command,
+        command: "/bin/zsh -lc '" + "echo test\n".repeat(117) + " true  '",
+        decisionOptions: undefined,
+        requestContext: undefined,
+        unsupportedMetadata: [{ field: "proposedExecpolicyAmendment", type: "array" }],
+        availableDecisions: [...offered],
+      };
+      const control = vi.fn(() => true);
+      render(
+        <SessionInteractionDock
+          agent="Codex"
+          surface="web"
+          session={{
+            selected: "session",
+            current: { id: "session", agent: "codex" },
+            locale: "en-US",
+            online: true,
+            controlReady: true,
+            busy: false,
+            canStop: true,
+            setModal: vi.fn(),
+            control,
+            access: {
+              status: "approved",
+              protocolVersion: 2,
+              experimentalEnabled: true,
+              bootId: "boot",
+              csrfToken: "fixture",
+              device: { id: "device", name: "Fixture", approve: true, send: true },
+            },
+            live: {
+              sessionId: "session",
+              executionMode: mode,
+              status: "awaiting-approval",
+              revision: 3,
+              sendEnabled: false,
+              stopEnabled: true,
+              approvals: [approval],
+            },
+          }}
+        />,
+      );
+      const card = screen.getByRole("region", { name: "Approval required" });
+      expect(within(card).queryAllByRole("button", { name: "Allow once" })).toHaveLength(
+        offered[0] === "accept" ? 1 : 0,
+      );
+      expect(within(card).queryByRole("button", { name: "Deny" })).not.toBeInTheDocument();
+      const cancel = within(card).getByRole("button", { name: "Cancel and stop this turn" });
+      expect(cancel).toBeEnabled();
+      fireEvent.click(cancel);
+      expect(control).toHaveBeenCalledExactlyOnceWith("approve", approval, "cancel");
+    },
+  );
+
   it("uses the reported presentation while preserving the choices and their native decisions", () => {
     const approval: Approval = {
       ...command,
@@ -1445,15 +1507,18 @@ describe("approval card model", () => {
       unsupportedMetadata: [{ field: "proposedExecpolicyAmendment", type: "array" }],
       availableDecisions: ["accept", "cancel"],
     };
-    const card = model(approval, "zh-CN", false);
+    const card = model(approval, "zh-CN", true);
     expect(card.block?.lines).toEqual([original]);
     expect(card.choices.map(({ decision, quick }) => [decision, quick])).toEqual([
       ["accept", undefined],
       ["cancel", undefined],
     ]);
-    expect(card.message).toBe("命令可以执行一次。规则参数过长，本次不能保存规则。");
-    const cancelOnly = model({ ...approval, availableDecisions: ["cancel"] }, "zh-CN", false);
-    expect(cancelOnly.message).toBe("规则参数过长，本次不能保存规则。");
+    expect(card.message).toBe("命令可以执行一次。规则参数过长，本次不能保存规则");
+    for (const locale of ["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const) {
+      const cancelOnly = model({ ...approval, availableDecisions: ["cancel"] }, locale);
+      expect(cancelOnly.message).toBe(interactionCardCopy(locale).longRuleUnavailable);
+      expect(cancelOnly.message).not.toMatch(/[.。]$/u);
+    }
   });
 
   it("drops the shell wrapper Codex adds around commands", () => {

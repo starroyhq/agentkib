@@ -840,20 +840,20 @@ describe("Codex session baseline through HTTP and backend RPC", () => {
       proposedExecpolicyAmendment: proposal,
       availableDecisions: ["accept", nativeDecision, "cancel"],
     });
-    await expect
-      .poll(() => live(sessionId))
-      .toMatchObject({
-        approvals: [
-          { requestId: 71, supported: true, command, availableDecisions: ["accept", "cancel"] },
-        ],
-      });
+    // The offline app-server emits serverRequest synchronously.
+    const pending = await live(sessionId);
+    expect(pending).toMatchObject({
+      approvals: [
+        { requestId: 71, supported: true, command, availableDecisions: ["accept", "cancel"] },
+      ],
+    });
 
     const binding = {
       sessionId,
       approvalId: 71,
       turnId,
       bootId: host.bootId,
-      expectedRevision: (await live(sessionId)).revision,
+      expectedRevision: pending.revision,
     };
     const responses = () => nativeCalls.filter(({ method }) => method === "response");
     for (const fields of [

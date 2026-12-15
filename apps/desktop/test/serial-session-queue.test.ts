@@ -1863,6 +1863,39 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     },
   );
 
+  it.each(["devin", "antigravity"] as const)(
+    "checks the send guard before appending a busy %s send and leaves its receipt unset",
+    async (agent) => {
+      const f = await fixture(agent);
+      f.live({ status: "running" });
+      const request = {
+        operation: "send",
+        sessionId: f.sessionId,
+        requestId: randomUUID(),
+        deviceId: "device-a",
+        runtimeBootId: f.queue.bootId,
+        expectedRevision: 4,
+        experimentalEnabled: true,
+        text: "Keep in draft",
+      } as const;
+      const guard = vi.fn(() => {
+        throw new Error("binding-changed");
+      });
+      const enqueue = async (check?: () => void) =>
+        f.queue.tryQueueAcpSend(request, "pinned-acp-send", undefined, check);
+
+      await expect(enqueue(guard)).rejects.toThrow("binding-changed");
+      expect(guard).toHaveBeenCalledOnce();
+      expect(f.queue.list(f.sessionId).data).toEqual([]);
+      const { requestId, deviceId } = request;
+      expect(readControlReceipt(f.directory, { requestId, deviceId })).toMatchObject({
+        found: false,
+      });
+      await expect(enqueue()).resolves.toMatchObject({ status: "queued" });
+      expect(f.queue.list(f.sessionId).data).toMatchObject([{ text: "Keep in draft" }]);
+    },
+  );
+
   it.each([
     null,
     "scheduled-dispatch-refused",

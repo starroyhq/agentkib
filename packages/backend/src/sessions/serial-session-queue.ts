@@ -589,6 +589,7 @@ export class SerialSessionQueue {
     request: ManagedControlRequest,
     fingerprint: string,
     blocksQueueAdd?: (id: string) => boolean,
+    assertEnqueue?: () => void,
   ) {
     const scope = this.#requireScope(request.sessionId);
     const executionMode = executionModes[scope.agent];
@@ -612,10 +613,9 @@ export class SerialSessionQueue {
           request.historyInputHash
         )
           throw new Error("invalid-queue-input");
-        return {
-          input: serialQueueInput(request.input, request.text, false),
-          requiresAttachments: false,
-        };
+        const input = serialQueueInput(request.input, request.text, false);
+        assertEnqueue?.();
+        return { input, requiresAttachments: false };
       },
       {
         preservePause: true,

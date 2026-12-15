@@ -149,7 +149,8 @@ export function admitAcpSend(
   return admit(
     direct,
     async (request, fingerprint) =>
-      (await queue.tryQueueAcpSend(request, fingerprint, blocksQueueAdd)) ?? send(direct, guard),
+      (await queue.tryQueueAcpSend(request, fingerprint, blocksQueueAdd, beforeDispatch)) ??
+      send(direct, guard),
   );
 }
 

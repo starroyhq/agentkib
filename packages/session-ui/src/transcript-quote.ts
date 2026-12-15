@@ -393,68 +393,153 @@ function rangeIntersectsNode(range: Range, node: Node): boolean {
   );
 }
 
+function findFirstBubbleForRange(range: Range, transcriptRoot: HTMLElement): HTMLElement | null {
+  const startBubble = closestMessageBody(range.startContainer, transcriptRoot);
+  if (startBubble) return startBubble;
+  const bodies = transcriptRoot.querySelectorAll<HTMLElement>("[data-message-body]");
+  for (const body of bodies) {
+    if (rangeIntersectsNode(range, body)) {
+      return body;
+    }
+  }
+  return null;
+}
+
+function clipRangeToBubble(range: Range, bubbleRange: Range): Range | null {
+  if (
+    range.compareBoundaryPoints(Range.START_TO_END, bubbleRange) <= 0 ||
+    range.compareBoundaryPoints(Range.END_TO_START, bubbleRange) >= 0
+  ) {
+    return null;
+  }
+  const startsBefore = range.compareBoundaryPoints(Range.START_TO_START, bubbleRange) < 0;
+  const endsAfter = range.compareBoundaryPoints(Range.END_TO_END, bubbleRange) > 0;
+  if (!startsBefore && !endsAfter) {
+    return range.collapsed ? null : range;
+  }
+  const clipped = range.cloneRange();
+  if (startsBefore) {
+    clipped.setStart(bubbleRange.startContainer, bubbleRange.startOffset);
+  }
+  if (endsAfter) {
+    clipped.setEnd(bubbleRange.endContainer, bubbleRange.endOffset);
+  }
+  return clipped.collapsed ? null : clipped;
+}
+
+function joinSelectedSegments(parts: readonly string[]): string {
+  let combined = "";
+  for (const part of parts) {
+    if (!combined) {
+      combined = part;
+    } else if (combined.endsWith("\n") || part.startsWith("\n")) {
+      combined += part;
+    } else {
+      combined += `\n${part}`;
+    }
+  }
+  return combined;
+}
+
 /**
  * Resolve a non-collapsed browser selection inside the transcript's message bubbles.
  * Cross-bubble selections are clipped to the first intersected bubble (v1 rule).
+ * Multi-range selections (e.g. Firefox Cmd/Ctrl-drag) evaluate every range inside that
+ * bubble independently for text extraction and visible geometry without pulling unselected
+ * text between disjoint ranges.
  */
 export function resolveTranscriptQuoteSelection(
   selection: Selection | null,
   transcriptRoot: HTMLElement | null,
   viewport: HTMLElement | null = null,
 ): TranscriptQuoteSelection | null {
-  if (!selection || !transcriptRoot || selection.rangeCount === 0 || selection.isCollapsed) {
-    return null;
-  }
-  const range = selection.getRangeAt(0);
   if (
-    !transcriptRoot.contains(range.startContainer) ||
-    !transcriptRoot.contains(range.endContainer)
+    !selection ||
+    !transcriptRoot ||
+    selection.rangeCount === 0 ||
+    (selection.rangeCount === 1 && selection.isCollapsed)
   ) {
     return null;
   }
 
-  const startBubble = closestMessageBody(range.startContainer, transcriptRoot);
-  const endBubble = closestMessageBody(range.endContainer, transcriptRoot);
-  let firstBubble = startBubble;
-  if (!firstBubble && endBubble) {
-    const bodies = transcriptRoot.querySelectorAll<HTMLElement>("[data-message-body]");
-    for (const body of bodies) {
-      if (rangeIntersectsNode(range, body)) {
-        firstBubble = body;
-        break;
-      }
+  const transcriptRanges: Range[] = [];
+  for (let index = 0; index < selection.rangeCount; index += 1) {
+    const range = selection.getRangeAt(index);
+    if (
+      range.collapsed ||
+      !transcriptRoot.contains(range.startContainer) ||
+      !transcriptRoot.contains(range.endContainer)
+    ) {
+      continue;
     }
+    transcriptRanges.push(range);
+  }
+  if (transcriptRanges.length === 0) return null;
+
+  if (transcriptRanges.length > 1) {
+    transcriptRanges.sort(
+      (a, b) =>
+        a.compareBoundaryPoints(Range.START_TO_START, b) ||
+        a.compareBoundaryPoints(Range.END_TO_END, b),
+    );
+  }
+
+  let firstBubble: HTMLElement | null = null;
+  for (const range of transcriptRanges) {
+    firstBubble = findFirstBubbleForRange(range, transcriptRoot);
+    if (firstBubble) break;
   }
   if (!firstBubble) return null;
 
-  const needsClip = startBubble !== firstBubble || endBubble !== firstBubble;
-  const targetRange = needsClip ? range.cloneRange() : range;
-  if (needsClip) {
-    const bubbleRange = document.createRange();
-    bubbleRange.selectNodeContents(firstBubble);
-    if (targetRange.compareBoundaryPoints(Range.START_TO_START, bubbleRange) < 0) {
-      targetRange.setStart(bubbleRange.startContainer, bubbleRange.startOffset);
+  const bubbleRange = document.createRange();
+  bubbleRange.selectNodeContents(firstBubble);
+
+  const bubbleRanges: Range[] = [];
+  let previousRange: Range | null = null;
+  for (const range of transcriptRanges) {
+    let clipped = clipRangeToBubble(range, bubbleRange);
+    if (!clipped) continue;
+    if (previousRange && clipped.compareBoundaryPoints(Range.END_TO_START, previousRange) < 0) {
+      if (clipped.compareBoundaryPoints(Range.END_TO_END, previousRange) <= 0) continue;
+      const trimmed = clipped === range ? clipped.cloneRange() : clipped;
+      trimmed.setStart(previousRange.endContainer, previousRange.endOffset);
+      if (trimmed.collapsed) continue;
+      clipped = trimmed;
     }
-    if (targetRange.compareBoundaryPoints(Range.END_TO_END, bubbleRange) > 0) {
-      targetRange.setEnd(bubbleRange.endContainer, bubbleRange.endOffset);
-    }
+    bubbleRanges.push(clipped);
+    previousRange = clipped;
+  }
+  if (bubbleRanges.length === 0) return null;
+
+  const geometry = measureSelection(viewport);
+  const parts: string[] = [];
+  let allInCodeBlock = true;
+  for (const targetRange of bubbleRanges) {
+    const startPre = closestPreElement(targetRange.startContainer, firstBubble);
+    const endPre = closestPreElement(targetRange.endContainer, firstBubble);
+    const rangeInCodeBlock = Boolean(startPre && startPre === endPre);
+    const partText = extractRangeText(
+      targetRange,
+      rangeInCodeBlock,
+      firstBubble,
+      geometry.forRange(targetRange),
+    );
+    if (!partText.trim()) continue;
+    parts.push(partText);
+    if (!rangeInCodeBlock) allInCodeBlock = false;
   }
 
-  const startPre = closestPreElement(targetRange.startContainer, firstBubble);
-  const endPre = closestPreElement(targetRange.endContainer, firstBubble);
-  const inCodeBlock = Boolean(startPre && startPre === endPre);
-  const geometry = measureSelection(targetRange, viewport);
-  const text = extractRangeText(targetRange, inCodeBlock, firstBubble, geometry.addText);
   const rect = geometry.visibleRect();
-  if (!text.trim() || !rect) return null;
+  if (parts.length === 0 || !rect) return null;
 
+  const text = joinSelectedSegments(parts);
   const role: QuoteMessageRole = firstBubble.dataset.quoteRole === "user" ? "user" : "assistant";
   const timestamp = firstBubble.dataset.quoteTimestamp || undefined;
   return {
     text,
     role,
     timestamp,
-    inCodeBlock,
+    inCodeBlock: allInCodeBlock,
     rect,
   };
 }
@@ -528,7 +613,7 @@ function computeVisibleClipRect(
   } as DOMRect;
 }
 
-function measureSelection(selection: Range, viewport: HTMLElement | null) {
+function measureSelection(viewport: HTMLElement | null) {
   const fragment = document.createRange();
   const clips = new Map<Element, DOMRect | null>();
   let left = Infinity;
@@ -536,37 +621,41 @@ function measureSelection(selection: Range, viewport: HTMLElement | null) {
   let right = -Infinity;
   let bottom = -Infinity;
   return {
-    addText(text: Text, start: number, end: number) {
-      const parent = text.parentElement;
-      if (!parent) return;
-      if (!clips.has(parent)) {
-        clips.set(
-          parent,
-          computeVisibleClipRect(parent, viewport, window.innerWidth, window.innerHeight),
-        );
-      }
-      const clip = clips.get(parent);
-      if (!clip) return;
+    forRange(selection: Range): MeasureSelectedText {
+      return (text: Text, start: number, end: number) => {
+        const parent = text.parentElement;
+        if (!parent) return;
+        if (!clips.has(parent)) {
+          clips.set(
+            parent,
+            computeVisibleClipRect(parent, viewport, window.innerWidth, window.innerHeight),
+          );
+        }
+        const clip = clips.get(parent);
+        if (!clip) return;
 
-      // A range over elements includes their boxes. Measure only the selected text
-      // so neither element boxes nor gaps between rendered fragments count as visible.
-      const range =
-        selection.startContainer === text && selection.endContainer === text ? selection : fragment;
-      if (range === fragment) {
-        range.setStart(text, start);
-        range.setEnd(text, end);
-      }
-      for (const rect of range.getClientRects()) {
-        const visibleLeft = Math.max(rect.left, clip.left);
-        const visibleTop = Math.max(rect.top, clip.top);
-        const visibleRight = Math.min(rect.right, clip.right);
-        const visibleBottom = Math.min(rect.bottom, clip.bottom);
-        if (visibleLeft >= visibleRight || visibleTop >= visibleBottom) continue;
-        left = Math.min(left, visibleLeft);
-        top = Math.min(top, visibleTop);
-        right = Math.max(right, visibleRight);
-        bottom = Math.max(bottom, visibleBottom);
-      }
+        // A range over elements includes their boxes. Measure only the selected text
+        // so neither element boxes nor gaps between rendered fragments count as visible.
+        const range =
+          selection.startContainer === text && selection.endContainer === text
+            ? selection
+            : fragment;
+        if (range === fragment) {
+          range.setStart(text, start);
+          range.setEnd(text, end);
+        }
+        for (const rect of range.getClientRects()) {
+          const visibleLeft = Math.max(rect.left, clip.left);
+          const visibleTop = Math.max(rect.top, clip.top);
+          const visibleRight = Math.min(rect.right, clip.right);
+          const visibleBottom = Math.min(rect.bottom, clip.bottom);
+          if (visibleLeft >= visibleRight || visibleTop >= visibleBottom) continue;
+          left = Math.min(left, visibleLeft);
+          top = Math.min(top, visibleTop);
+          right = Math.max(right, visibleRight);
+          bottom = Math.max(bottom, visibleBottom);
+        }
+      };
     },
     visibleRect() {
       return right > left && bottom > top

@@ -48,7 +48,18 @@ function selectText(element: HTMLElement, text: string, rect = makeRect(200)) {
   throw new Error(`Could not find text ${JSON.stringify(text)}`);
 }
 
+const originalClientRects = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
+
 beforeEach(() => {
+  Object.defineProperty(Range.prototype, "getClientRects", {
+    configurable: true,
+    writable: true,
+    value() {
+      const selection = document.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
+      return range && Object.hasOwn(range, "getClientRects") ? range.getClientRects() : [];
+    },
+  });
   document.documentElement.dataset.platform = "macos";
   document.getSelection()?.removeAllRanges();
 });
@@ -58,6 +69,11 @@ afterEach(() => {
   document.getSelection()?.removeAllRanges();
   delete document.documentElement.dataset.platform;
   vi.restoreAllMocks();
+  if (originalClientRects) {
+    Object.defineProperty(Range.prototype, "getClientRects", originalClientRects);
+  } else {
+    Reflect.deleteProperty(Range.prototype, "getClientRects");
+  }
 });
 
 it("quotes selected transcript text into the Paired Web composer via button or Option/Alt+Shift+Q without hijacking Cmd+L or Cmd+Shift+L", () => {
@@ -304,4 +320,156 @@ it("keeps the quote toolbar inactive in a read-only Paired Web session", () => {
   selectText(bubble, "Read only response");
   fireEvent.mouseUp(bubble);
   expect(screen.queryByRole("toolbar", { name: "Quote selection" })).toBeNull();
+});
+
+it("F7 multi-range: keeps Paired Web toolbar and quotes both segments when first range scrolls out in Firefox multi-range selection", () => {
+  const control = vi.fn();
+  const timestamp = "2026-12-15T07:15:00.000Z";
+  const expectedTime = new Date(timestamp).toLocaleTimeString("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+  function Harness() {
+    const [message, setMessage] = useState("KEEP");
+    vi.mocked(useSession).mockReturnValue({
+      selected: "session-web-multi",
+      current: { id: "session-web-multi", agent: "codex" },
+      client: {},
+      locale: "en-US",
+      t: dictionaries["en-US"],
+      access: {
+        status: "approved",
+        protocolVersion: 2,
+        experimentalEnabled: true,
+        device: { accessMode: "full", send: true, approve: true, files: false },
+      },
+      page: {
+        events: [
+          {
+            id: "a-multi",
+            kind: "agent-message",
+            timestamp,
+            content: "```ts\nconst alpha = item.status;\n```",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ],
+        warnings: [],
+        next_cursor: null,
+      },
+      live: {
+        sessionId: "session-web-multi",
+        status: "idle",
+        revision: 1,
+        sendEnabled: true,
+        approvals: [],
+      },
+      liveContentVersion: 1,
+      online: true,
+      controlReady: true,
+      busy: false,
+      canSend: true,
+      canStop: false,
+      message,
+      setMessage,
+      scroll: { current: null },
+      setModal: vi.fn(),
+      control,
+      earlier: vi.fn(),
+      historyReferences: [],
+      setHistoryReferences: vi.fn(),
+      refresh: vi.fn(),
+      sourceTitle: vi.fn(),
+      historySearchOpen: false,
+    } as unknown as Session);
+    return <SessionReader />;
+  }
+
+  const view = render(<Harness />);
+  const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+  viewport.getBoundingClientRect = () => makeRect(0, 0, 1280, 720);
+  const pre = view.container.querySelector<HTMLElement>("pre.session-code-block-content")!;
+  pre.style.overflowX = "auto";
+  pre.getBoundingClientRect = () => makeRect(180, 257, 766, 80); // [257, 1023]
+
+  const findText = (needle: string): Text => {
+    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      if (node.textContent?.includes(needle)) return node as Text;
+    }
+    throw new Error(`Missing text ${needle}`);
+  };
+  const firstNode = findText("const");
+  const itemNode = findText("item");
+  const statusNode = findText("status");
+
+  let firstRect = makeRect(200, 271, 39.17, 20);
+  let secondRect = makeRect(200, 686.17, 86.16, 20);
+
+  const range1 = document.createRange();
+  range1.setStart(firstNode, firstNode.data.indexOf("const"));
+  range1.setEnd(firstNode, firstNode.data.indexOf("const") + "const".length);
+  range1.getBoundingClientRect = () => firstRect;
+  range1.getClientRects = () => [firstRect] as unknown as DOMRectList;
+
+  const range2 = document.createRange();
+  range2.setStart(itemNode, itemNode.data.indexOf("item"));
+  range2.setEnd(statusNode, statusNode.data.indexOf("status") + "status".length);
+  range2.getBoundingClientRect = () => secondRect;
+  range2.getClientRects = () => [secondRect] as unknown as DOMRectList;
+
+  vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (this: Range) {
+    if (this.startContainer === firstNode) return [firstRect] as unknown as DOMRectList;
+    if (this.startContainer === itemNode || this.startContainer === statusNode) {
+      return [secondRect] as unknown as DOMRectList;
+    }
+    return [] as unknown as DOMRectList;
+  });
+
+  const activeRanges = [range1, range2];
+  vi.spyOn(document, "getSelection").mockReturnValue({
+    get rangeCount() {
+      return activeRanges.length;
+    },
+    get isCollapsed() {
+      return activeRanges.length === 0;
+    },
+    getRangeAt(index: number) {
+      return activeRanges[index]!;
+    },
+    removeAllRanges() {
+      activeRanges.length = 0;
+    },
+  } as unknown as Selection);
+
+  // Horizontal scroll moves range1 out to [21, 60.17] while range2 stays visible at [436.17, 522.33]
+  fireEvent.mouseUp(pre);
+  expect(screen.getByRole("toolbar", { name: "Quote selection" })).toBeInTheDocument();
+  firstRect = makeRect(200, 21, 39.17, 20);
+  secondRect = makeRect(200, 436.17, 86.16, 20);
+  fireEvent.scroll(pre);
+  expect(screen.getByRole("toolbar", { name: "Quote selection" })).toBeInTheDocument();
+
+  // Option+Shift+Q inserts both selected segments without unselected gap text and zero control calls
+  fireEvent.keyDown(window, { key: "Œ", code: "KeyQ", altKey: true, shiftKey: true });
+  const textarea = view.container.querySelector<HTMLTextAreaElement>(
+    '[data-slot="session-composer"] > textarea[data-slot="textarea"]',
+  )!;
+  expect(textarea.value).toBe(`KEEP\n\n> const\n> item.status\n>\n> — Codex · ${expectedTime}\n\n`);
+  expect(textarea.value).not.toContain("alpha");
+  expect(control).not.toHaveBeenCalled();
+
+  // When both ranges scroll out of [257, 1023], toolbar withdraws and Option+Shift+Q leaves draft untouched
+  fireEvent.change(textarea, { target: { value: "KEEP" } });
+  activeRanges.splice(0, activeRanges.length, range1, range2);
+  fireEvent.mouseUp(pre);
+  expect(screen.getByRole("toolbar", { name: "Quote selection" })).toBeInTheDocument();
+  secondRect = makeRect(200, 1100, 86.16, 20);
+  fireEvent.scroll(pre);
+  expect(screen.queryByRole("toolbar", { name: "Quote selection" })).toBeNull();
+  fireEvent.keyDown(window, { key: "Œ", code: "KeyQ", altKey: true, shiftKey: true });
+  expect(textarea.value).toBe("KEEP");
+  expect(control).not.toHaveBeenCalled();
 });

@@ -69,6 +69,46 @@ function selectDomRange(
   return range;
 }
 
+function createDomRange(
+  startNode: Node,
+  startOffset: number,
+  endNode: Node,
+  endOffset: number,
+  getRect: () => DOMRect,
+) {
+  const range = document.createRange();
+  range.setStart(startNode, startOffset);
+  range.setEnd(endNode, endOffset);
+  range.getBoundingClientRect = () => getRect();
+  range.getClientRects = () => [getRect()] as unknown as DOMRectList;
+  return range;
+}
+
+function mockMultiRangeSelection(ranges: Range[]) {
+  const activeRanges = [...ranges];
+  const selection = {
+    get rangeCount() {
+      return activeRanges.length;
+    },
+    get isCollapsed() {
+      return activeRanges.length === 0 || activeRanges.every((item) => item.collapsed);
+    },
+    getRangeAt(index: number) {
+      return activeRanges[index]!;
+    },
+    removeAllRanges() {
+      activeRanges.length = 0;
+    },
+  } as unknown as Selection;
+  vi.spyOn(document, "getSelection").mockReturnValue(selection);
+  return {
+    selection,
+    setRanges(next: Range[]) {
+      activeRanges.splice(0, activeRanges.length, ...next);
+    },
+  };
+}
+
 function clearDomSelection() {
   document.getSelection()?.removeAllRanges();
 }
@@ -1021,6 +1061,226 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
       expect(onSend).not.toHaveBeenCalled();
     },
   );
+
+  it("F7 multi-range: keeps toolbar when first range scrolls out while second range in same bubble stays visible, quotes all selected segments without gap text, and withdraws when all ranges scroll out", () => {
+    const onSend = vi.fn(async () => {});
+    const timestamp = "2026-12-15T10:30:00.000Z";
+    const expectedTime = new Date(timestamp).toLocaleTimeString("zh-CN", {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    const view = render(
+      <DemoReader
+        initialDraft="KEEP"
+        onSend={onSend}
+        events={[
+          {
+            id: "a-multi",
+            kind: "agent-message",
+            timestamp,
+            content: "```ts\nconst alpha = item.status;\n```",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 1280, 720);
+    const pre = view.container.querySelector<HTMLElement>("pre.session-code-block-content")!;
+    pre.style.overflowX = "auto";
+    pre.getBoundingClientRect = () => makeRect(180, 257, 766, 80); // x in [257, 1023]
+
+    const firstNode = findTextNode(pre, "const");
+    const secondNode = findTextNode(pre, "item");
+    const statusNode = findTextNode(pre, "status");
+    const firstStart = firstNode.data.indexOf("const");
+    const secondStart = secondNode.data.indexOf("item");
+    const statusEnd = statusNode.data.indexOf("status") + "status".length;
+
+    let firstRect = makeRect(200, 271, 39.17, 20);
+    let secondRect = makeRect(200, 686.17, 86.16, 20);
+
+    const range1 = createDomRange(
+      firstNode,
+      firstStart,
+      firstNode,
+      firstStart + "const".length,
+      () => firstRect,
+    );
+    const range2 = createDomRange(secondNode, secondStart, statusNode, statusEnd, () => secondRect);
+    vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (this: Range) {
+      if (this.startContainer === firstNode) return [firstRect] as unknown as DOMRectList;
+      if (this.startContainer === secondNode || this.startContainer === statusNode) {
+        return [secondRect] as unknown as DOMRectList;
+      }
+      return [] as unknown as DOMRectList;
+    });
+
+    const mocked = mockMultiRangeSelection([range1, range2]);
+
+    // Case 1: Both ranges visible (even if provided in reverse order) -> toolbar activates
+    // and Cmd+L quotes BOTH segments in document order without unselected gap text
+    mocked.setRanges([range2, range1]);
+    fireEvent.mouseUp(pre);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "l", metaKey: true });
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    expect(textarea.value).toBe(
+      `KEEP\n\n> const\n> item.status\n>\n> — Agent Alpha · ${expectedTime}\n\n`,
+    );
+    expect(textarea.value).not.toContain("alpha");
+    expect(onSend).not.toHaveBeenCalled();
+
+    // Reset draft and re-select both ranges
+    fireEvent.change(textarea, { target: { value: "KEEP" } });
+    mocked.setRanges([range1, range2]);
+    fireEvent.mouseUp(pre);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+
+    // Case 2: Scroll horizontally 250px right -> range1 at [21, 60.17] is clipped out,
+    // range2 at [436.17, 522.33] stays fully visible -> toolbar remains anchored to range2 and still quotes both
+    firstRect = makeRect(200, 21, 39.17, 20);
+    secondRect = makeRect(200, 436.17, 86.16, 20);
+    fireEvent.scroll(pre);
+    const toolbarAfterScroll = screen.getByRole("toolbar", { name: "引用选中内容" });
+    expect(toolbarAfterScroll).toBeInTheDocument();
+    const toolbarLeft = Number.parseFloat(toolbarAfterScroll.style.left);
+    expect(toolbarLeft).toBeCloseTo((436.17 + 522.33) / 2, 1);
+
+    fireEvent.keyDown(window, { key: "l", metaKey: true });
+    expect(textarea.value).toBe(
+      `KEEP\n\n> const\n> item.status\n>\n> — Agent Alpha · ${expectedTime}\n\n`,
+    );
+    expect(textarea.value).not.toContain("alpha");
+
+    // Case 3: First range is ALREADY scrolled out when user Cmd-drags second visible range -> activates immediately
+    fireEvent.change(textarea, { target: { value: "KEEP" } });
+    mocked.setRanges([range1]);
+    fireEvent.mouseUp(pre);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+    mocked.setRanges([range1, range2]);
+    fireEvent.mouseUp(pre);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+
+    // Case 4: Second range also scrolls out -> toolbar disappears and shortcut leaves draft untouched
+    secondRect = makeRect(200, 1100, 86.16, 20);
+    fireEvent.scroll(pre);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+    fireEvent.keyDown(window, { key: "l", metaKey: true });
+    expect(textarea.value).toBe("KEEP");
+    expect(onSend).not.toHaveBeenCalled();
+
+    // Case 5: Pre-commit re-check when both ranges leave viewport before scroll event fires
+    secondRect = makeRect(200, 436.17, 86.16, 20);
+    fireEvent.mouseUp(pre);
+    const quoteButton = screen.getByRole("button", { name: /引用/ });
+    secondRect = makeRect(200, 1100, 86.16, 20);
+    fireEvent.click(quoteButton);
+    expect(textarea.value).toBe("KEEP");
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("F7 multi-range: enforces first-bubble boundary and ignores code-block chrome ranges", () => {
+    const view = render(
+      <DemoReader
+        initialDraft="KEEP"
+        events={[
+          {
+            id: "a-first",
+            kind: "agent-message",
+            content: "```ts\nconst one = 1;\n```",
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "a-second",
+            kind: "agent-message",
+            content: "Second bubble visible text",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 1280, 720);
+    const bubbles = view.container.querySelectorAll<HTMLElement>("[data-message-body]");
+    const firstBubble = bubbles[0]!;
+    const secondBubble = bubbles[1]!;
+    const pre = firstBubble.querySelector<HTMLElement>("pre.session-code-block-content")!;
+    pre.style.overflowX = "auto";
+    pre.getBoundingClientRect = () => makeRect(180, 257, 766, 80);
+
+    const codeNode = findTextNode(pre, "const");
+    const chromeToolbar = firstBubble.querySelector<HTMLElement>(".session-code-block-toolbar")!;
+    const chromeNode = findTextNode(chromeToolbar, "TypeScript");
+    const secondNode = findTextNode(secondBubble, "Second bubble");
+
+    let codeRect = makeRect(200, 300, 60, 20);
+    const chromeRect = makeRect(160, 300, 80, 20);
+    const secondRect = makeRect(320, 300, 140, 20);
+
+    const codeRange = createDomRange(
+      codeNode,
+      codeNode.data.indexOf("const"),
+      codeNode,
+      codeNode.data.indexOf("const") + "const".length,
+      () => codeRect,
+    );
+    const chromeRange = createDomRange(
+      chromeNode,
+      0,
+      chromeNode,
+      chromeNode.data.length,
+      () => chromeRect,
+    );
+    const secondRange = createDomRange(
+      secondNode,
+      0,
+      secondNode,
+      "Second bubble".length,
+      () => secondRect,
+    );
+
+    vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (this: Range) {
+      if (this.startContainer === codeNode) return [codeRect] as unknown as DOMRectList;
+      if (this.startContainer === chromeNode) return [chromeRect] as unknown as DOMRectList;
+      if (this.startContainer === secondNode) return [secondRect] as unknown as DOMRectList;
+      return [] as unknown as DOMRectList;
+    });
+
+    // Cross-bubble multi-range: only first bubble is quoted; when first bubble's range scrolls out,
+    // second bubble's visibility must NOT keep toolbar active.
+    const mocked = mockMultiRangeSelection([codeRange, secondRange]);
+    fireEvent.mouseUp(secondBubble);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "l", metaKey: true });
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    expect(textarea.value).toContain("> const");
+    expect(textarea.value).not.toContain("Second bubble");
+
+    fireEvent.change(textarea, { target: { value: "KEEP" } });
+    codeRect = makeRect(200, 10, 60, 20); // offscreen relative to [257, 1023]
+    mocked.setRanges([codeRange, secondRange]);
+    fireEvent.mouseUp(secondBubble);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // Ignored chrome visible + code offscreen in same bubble -> must NOT keep toolbar active
+    mocked.setRanges([chromeRange, codeRange]);
+    fireEvent.mouseUp(firstBubble);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // Ignored chrome + visible code in same bubble -> quotes only code, never chrome text
+    codeRect = makeRect(200, 300, 60, 20);
+    mocked.setRanges([chromeRange, codeRange]);
+    fireEvent.mouseUp(firstBubble);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "l", metaKey: true });
+    expect(textarea.value).toContain("> const");
+    expect(textarea.value).not.toContain("TypeScript");
+  });
 
   it("S1: blocks underlying quote shortcut when a real ShortcutHelpDialog modal is open", () => {
     initializeI18n("zh-CN");

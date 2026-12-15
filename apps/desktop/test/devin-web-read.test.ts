@@ -2629,11 +2629,15 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         reason: null,
         scope: defaultLeadScope(["workspace"]),
       });
+      const manualLimit = Promise.withResolvers<void>();
       const observe = (turnEnded: () => void = () => {}) =>
         f.web.observeLanes({
           waiting: vi.fn(),
           turnEnded,
-          usageChanged: (id) => orchestration.usageChanged(id),
+          usageChanged: (id) => {
+            orchestration.usageChanged(id);
+            if (id === f.id && f.web.leadUsage(id) === "manual") manualLimit.resolve();
+          },
           limitEnded: (id) => void orchestration.limitEnded(id),
         });
       const run = async (send: () => Promise<unknown>) => {
@@ -2650,7 +2654,16 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         });
         return reportId;
       };
-      return { f, orchestration, reports, stage, observe, live, run };
+      return {
+        f,
+        orchestration,
+        reports,
+        stage,
+        observe,
+        live,
+        run,
+        manualLimit: manualLimit.promise,
+      };
     }
 
     it.each([
@@ -2662,7 +2675,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     ] as const)(
       "keeps the Devin Project Agent recoverable with %s",
       async (_name, serial, pending) => {
-        const { f, orchestration, stage, live, run } = quotaProject();
+        const { f, orchestration, stage, live, run, manualLimit } = quotaProject();
         f.turn({ hold: serial, stderr: DAILY_QUOTA, code: 1 });
         await run(async () => {
           const result = await f.send("Initial");
@@ -2672,11 +2685,10 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
           }
           return result;
         });
-        await vi.waitFor(async () => {
-          const overview = await orchestration.overview(f.id);
-          expect(overview).toMatchObject({ paused: true, reason: "usage-limit" });
-          expect(overview?.recovering).toBeUndefined();
-        });
+        await manualLimit;
+        const overview = await orchestration.overview(f.id);
+        expect(overview).toMatchObject({ paused: true, reason: "usage-limit" });
+        expect(overview?.recovering).toBeUndefined();
         expect(live).not.toHaveBeenCalled();
         const ids = pending.map(stage);
         await orchestration.catchUp();

@@ -1,5 +1,9 @@
 import { cn } from "cn";
-import { SessionActivityButton, useDelayedBusy } from "@agentkib/session-ui";
+import {
+  SessionActivityButton,
+  SessionPanelToolbarEnd,
+  useDelayedBusy,
+} from "@agentkib/session-ui";
 import { isLiveSessionAgent } from "@agentkib/web-client";
 import { navigationStyles } from "@/components/navigationStyles";
 import {
@@ -73,7 +77,7 @@ export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible
       data-session-window-session={interactive ? selected.id : undefined}
       className={cn(
         navigationStyles.appToolbarContent,
-        "session-window-toolbar gap-2 [&>button]:shrink-0 [&>div]:shrink-0",
+        "session-window-toolbar gap-2 [&>button]:shrink-0",
       )}
     >
       <div className="flex min-w-0 flex-1 shrink items-center gap-1.5 [-webkit-app-region:drag]">
@@ -186,9 +190,7 @@ export function SessionWindowToolbar({ sidebarVisible = true }: { sidebarVisible
       ) : (
         <SessionActivityButton sessionId={selected.id} locale={locale} Button={Button} />
       )}
-      {interactive && (
-        <div data-session-window-files-slot className="flex shrink-0 items-center empty:hidden" />
-      )}
+      {interactive && <SessionPanelToolbarEnd />}
     </div>
   );
 }

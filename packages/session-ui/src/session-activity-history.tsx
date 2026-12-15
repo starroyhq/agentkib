@@ -7,10 +7,11 @@ import {
 } from "@agentkib/web-client";
 import { Button } from "@base-ui/react/button";
 import { ArrowLeft } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { InteractionLocale } from "./interaction-model";
 import { LoadingSkeleton } from "./loading-feedback";
 import { SessionTranscript } from "./session-transcript";
+import { useArtifactPanelOpen } from "./artifact-panel";
 
 const historyCopy = {
   "zh-CN": {
@@ -91,14 +92,18 @@ export function SessionActivityHeading({
   title,
   locale,
   onBack,
+  exiting = false,
 }: {
   id: string;
   title: string;
   locale: InteractionLocale;
   onBack: () => void;
+  exiting?: boolean;
 }) {
   const back = useRef<HTMLButtonElement>(null);
-  useEffect(() => back.current?.focus(), []);
+  useEffect(() => {
+    if (!exiting) back.current?.focus();
+  }, [exiting]);
   const copy = historyCopy[locale];
   return (
     <header className="sticky top-0 z-10 flex shrink-0 min-w-0 items-center gap-2 bg-background px-2 py-1">
@@ -128,6 +133,7 @@ export function SessionActivityHistory({
 }: HistoryScope & { title: string; locale: InteractionLocale }) {
   const copy = historyCopy[locale];
   const pending = useRef<AbortController | undefined>(undefined);
+  const panelOpen = useArtifactPanelOpen();
   const [view, setView] = useState<HistoryView>();
   const current =
     view?.client === client && view.sessionId === sessionId && view.childId === childId
@@ -138,7 +144,7 @@ export function SessionActivityHistory({
 
   const read = useCallback(
     async (previous?: ActivityPage) => {
-      if (pending.current) return;
+      if (!panelOpen || pending.current) return;
       const request = new AbortController();
       pending.current = request;
       const scope = { client, sessionId, childId };
@@ -194,16 +200,19 @@ export function SessionActivityHistory({
         if (pending.current === request) pending.current = undefined;
       }
     },
-    [client, childId, sessionId],
+    [client, childId, sessionId, panelOpen],
   );
 
-  useEffect(() => {
-    void read();
-    return () => {
+  useLayoutEffect(
+    () => () => {
       pending.current?.abort();
       pending.current = undefined;
-    };
-  }, [read]);
+    },
+    [read],
+  );
+  useEffect(() => {
+    if (panelOpen) void read();
+  }, [panelOpen, read]);
 
   return (
     <section aria-label={title} className="min-h-0 min-w-0 flex-1 overflow-y-auto">

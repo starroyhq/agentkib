@@ -595,6 +595,7 @@ export {
   type ArtifactBrowserControls,
   type SessionArtifactBrowserProps,
 } from "./artifact-browser";
+export { SessionPanelToolbarEnd } from "./session-panel-toolbar-end";
 export { ArtifactPanel, ArtifactWorkspace, type ArtifactPanelsUI } from "./artifact-panel";
 export { isTranscriptLoopback, transcriptWebUrl } from "./transcript-file-links";
 export {

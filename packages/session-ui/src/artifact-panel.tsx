@@ -1,6 +1,7 @@
 import {
   memo,
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -13,14 +14,23 @@ import {
   type RefObject,
 } from "react";
 import type { Dialog } from "@base-ui/react/dialog";
-import type { GroupProps, PanelProps, SeparatorProps } from "react-resizable-panels";
+import type {
+  GroupImperativeHandle,
+  GroupProps,
+  PanelProps,
+  SeparatorProps,
+} from "react-resizable-panels";
 import { useSessionPlatform } from "./session-platform";
 import { TranscriptFileLinks, type TranscriptLinkActivation } from "./transcript-file-links";
 import {
+  conversationMinWidth,
+  dockAvailableWidth,
   dockResizeTarget,
   fileDockMaxPercent,
   fileDockMinWidth,
+  resolveDockWidth,
   useArtifactDockMotion,
+  type ArtifactDockWidth,
 } from "./use-artifact-dock-motion";
 
 export interface ArtifactPanelsUI {
@@ -39,16 +49,25 @@ export interface ArtifactPanelsUI {
 export interface ArtifactPanelProps {
   children: ReactNode;
   alternate?: ReactNode;
+  onAlternateExit?: () => void;
   labelledBy: string;
   open?: boolean;
   releaseOnClose?: boolean;
   onClose: () => void;
 }
 
+const ArtifactPanelOpenContext = createContext(true);
+
+export function useArtifactPanelOpen() {
+  return useContext(ArtifactPanelOpenContext);
+}
+
 type PreviewPlacement = "overlay" | "center" | "pinned";
+type PanelLayout = PreviewPlacement | "dock" | "sheet";
+type PanelView = "files" | "alternate";
 const previewWidth = 360;
 const ArtifactWidthContext = createContext<{
-  width: RefObject<number>;
+  width: RefObject<ArtifactDockWidth>;
   dockOpen: RefObject<boolean>;
   previewPlacement?: PreviewPlacement;
 } | null>(null);
@@ -75,10 +94,19 @@ export function ArtifactWorkspace({
   webPreviewOpen?: boolean;
 }) {
   const { ResizablePanelGroup, ResizablePanel } = useSessionPlatform().components;
-  const width = useRef(360);
   // Only a change to the column should slide, never a change to its contents.
   const dockOpen = useRef(false);
   const stage = useRef<HTMLDivElement>(null);
+  const group = useRef<HTMLDivElement>(null);
+  const groupApi = useRef<GroupImperativeHandle>(null);
+  const fittedDock = useRef<HTMLElement | null>(null);
+  const width = useRef<ArtifactDockWidth>({
+    preferred: 360,
+    readAllocation: (panel) =>
+      fittedDock.current === panel
+        ? groupApi.current?.getLayout()["conversation-files"]
+        : undefined,
+  });
   const [placement, setPlacement] = useState<PreviewPlacement>("overlay");
   useLayoutEffect(() => {
     if (!webPreviewOpen || !stage.current) return;
@@ -90,6 +118,25 @@ export function ArtifactWorkspace({
     return () => observer.disconnect();
   }, [webPreviewOpen]);
   const previewPlacement = webPreviewOpen ? placement : undefined;
+  const onLayoutChanged: GroupProps["onLayoutChanged"] = (layout) => {
+    const panel = group.current?.querySelector<HTMLElement>("#conversation-files");
+    const percent = layout["conversation-files"];
+    if (!panel || percent === undefined || previewPlacement) {
+      fittedDock.current = null;
+      return;
+    }
+    if (!dockOpen.current) return;
+    const available = dockAvailableWidth(panel);
+    if (available <= 0) return;
+    if (fittedDock.current === panel) return;
+    fittedDock.current = panel;
+    // A fresh registration may restore an old percentage. Start this column
+    // at the remembered pixel preference, fitted to the current stage.
+    const fitted = (resolveDockWidth(width.current.preferred, available) / available) * 100;
+    groupApi.current?.setLayout({ conversation: 100 - fitted, "conversation-files": fitted });
+    // The first setLayout can run before the group subscribes to layout changes.
+    width.current.syncEntrance?.();
+  };
   return (
     <ArtifactWidthContext value={{ width, dockOpen, previewPlacement }}>
       <div
@@ -98,13 +145,16 @@ export function ArtifactWorkspace({
       >
         <ResizablePanelGroup
           orientation="horizontal"
+          elementRef={group}
+          groupRef={groupApi}
+          onLayoutChanged={onLayoutChanged}
           resizeTargetMinimumSize={dockResizeTarget}
           className="mx-auto min-h-0 min-w-0 flex-1 overflow-clip!"
           style={previewPlacement === "center" ? { maxWidth: 768 + previewWidth + 24 } : undefined}
         >
           <ResizablePanel
             id="conversation"
-            minSize="35%"
+            minSize={conversationMinWidth}
             className="flex min-h-0 min-w-0 flex-col overflow-hidden!"
           >
             <TranscriptFileLinks value={{ ...onOpenFile, openWeb: onOpenWeb, canPreviewWeb }}>
@@ -132,6 +182,7 @@ const FileContents = memo(
 export function ArtifactPanel({
   children,
   alternate,
+  onAlternateExit,
   labelledBy,
   open = true,
   releaseOnClose,
@@ -142,27 +193,36 @@ export function ArtifactPanel({
   const width = geometry?.width;
   const placement = geometry?.previewPlacement;
   const [host, setHost] = useState<HTMLDivElement | null>(null);
-  const [present, setPresent] = useState(false);
+  const [present, setPresent] = useState<{ view: PanelView; layout: PanelLayout }>();
+  const release = useCallback(() => setPresent(undefined), []);
   const [wide, setWide] = useState(
     () => window.matchMedia?.("(min-width: 1280px)")?.matches === true,
   );
-  const docked = placement ? placement !== "overlay" : wide;
-  const isFilePanel = !alternate;
-  const dockWidth = wide && !placement && (open || present) ? width : undefined;
+  const layout = placement ?? (wide ? "dock" : "sheet");
+  const docked = layout !== "overlay" && layout !== "sheet";
+  const view = alternate ? "alternate" : "files";
+  const dock = layout === "dock" ? width : undefined;
+  const samePresentation = present?.view === view && present.layout === layout;
+  const retained = samePresentation && (view === "files" || (!!dock && !!onAlternateExit));
+  const dockWidth = open || retained ? dock : undefined;
   // Changing defaultSize re-registers the panel and cancels an active grip.
   // Remember resizes for the next mount, even when a file arrives during this one.
-  const initialWidth = useMemo(() => dockWidth?.current, [dockWidth]);
-  const { panel, panelApi, moving } = useArtifactDockMotion(
+  const initialWidth = useMemo(() => dockWidth?.current.preferred, [dockWidth]);
+  const { panel, panelApi } = useArtifactDockMotion(
     open,
+    view,
     dockWidth,
     geometry?.dockOpen,
-    setPresent,
+    release,
   );
   useLayoutEffect(() => {
-    // Activity selection has its own lifetime. Closing it must not flash the file tab.
-    // A sheet first mounted closed has no exit animation to release its width.
-    if (open && host) setPresent(isFilePanel);
-  }, [host, isFilePanel, open]);
+    // An exit can hold its existing placement, but must not create a new column.
+    if (open && host && !samePresentation) setPresent({ view, layout });
+    else if (!open && !retained) release();
+  }, [host, layout, open, release, retained, samePresentation, view]);
+  useLayoutEffect(() => {
+    if (!alternate || !retained) onAlternateExit?.();
+  }, [alternate, onAlternateExit, retained]);
   useEffect(() => {
     const query = window.matchMedia?.("(min-width: 1280px)");
     if (!query) return;
@@ -175,8 +235,8 @@ export function ArtifactPanel({
     const popup = host.querySelector<HTMLElement>('[data-slot="sheet-content"]');
     if (popup && !popup.contains(document.activeElement)) popup.focus();
   }, [docked, host, open]);
-  if (!open && !present) return null;
-  const reservesWidth = placement ? placement === "center" : wide;
+  if (!open && !retained) return null;
+  const reservesWidth = layout === "dock" || layout === "center";
   const content = (
     <>
       <div
@@ -190,13 +250,13 @@ export function ArtifactPanel({
       />
       {host && (
         <Sheet
-          open={open || (!!dockWidth && present)}
+          open={open || (!!dockWidth && retained)}
           onOpenChangeComplete={(shown) => {
-            if (!shown && !open) setPresent(false);
+            if (!shown && !open) release();
           }}
           modal={!docked}
           disablePointerDismissal={docked}
-          onOpenChange={(open) => !open && onClose()}
+          onOpenChange={(shown) => open && !shown && onClose()}
         >
           <SheetContent
             container={host}
@@ -213,13 +273,15 @@ export function ArtifactPanel({
             role={docked ? "complementary" : "dialog"}
             aria-modal={docked ? undefined : true}
             aria-labelledby={labelledBy}
+            aria-hidden={!open || undefined}
+            inert={!open}
             finalFocus={() => {
               const active = document.activeElement;
               if (active && active !== document.body && !host.contains(active)) return false;
               return true;
             }}
           >
-            {alternate}
+            <ArtifactPanelOpenContext value={open}>{alternate}</ArtifactPanelOpenContext>
             <div className={alternate ? "hidden" : "contents"} inert={!open}>
               <FileContents open={open} releaseOnClose={releaseOnClose}>
                 {children}
@@ -235,6 +297,8 @@ export function ArtifactPanel({
     <>
       <ResizableHandle
         aria-labelledby={labelledBy}
+        disabled={!open}
+        aria-disabled={!open || undefined}
         className={
           placement === "center"
             ? "w-6 pointer-events-none"
@@ -253,10 +317,6 @@ export function ArtifactPanel({
         groupResizeBehavior="preserve-pixel-size"
         style={{ overflow: reservesWidth && !placement ? "clip" : "visible" }}
         className="h-full min-h-0 min-w-0"
-        onResize={(size) => {
-          if (!placement && wide && !moving.current && open && size.inPixels >= fileDockMinWidth)
-            width.current = panel.current?.getBoundingClientRect().width || size.inPixels;
-        }}
       >
         {content}
       </ResizablePanel>

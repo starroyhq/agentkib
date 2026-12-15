@@ -11,6 +11,7 @@ import {
   accountBlocking,
   AccountLoginBlocked,
   type AccountRuntime,
+  withAccountHandoff,
   withAccountLaunch,
 } from "./account-blocking";
 import { launchAccountTerminal } from "./interactive-terminal";
@@ -170,31 +171,37 @@ type AccountAdapter = {
 
 const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter> = {
   codex: {
-    async status({ environment }) {
+    async status({ environment, runtime }) {
       const executable = codexExecutable(environment);
       if (!path.isAbsolute(codexSessionHome(environment)))
         return { state: "unknown", loginAvailable: false };
       return {
         state: executable ? await readCodexAccountState(executable, environment) : "unknown",
-        loginAvailable: executable !== null,
+        loginAvailable: executable !== null && !!runtime.accountBlock,
       };
     },
     login: ({ commands, environment, runtime }, assertEnabled) =>
-      launchAccountTerminal(commands, environment, async () => {
-        assertEnabled();
-        const executable = codexExecutable(environment);
-        const home = codexSessionHome(environment);
-        if (!executable || !path.isAbsolute(home)) throw new Error("account_unavailable");
-        const blocked = await runtime.accountBlock?.();
-        assertEnabled();
-        if (blocked) throw new AccountLoginBlocked(blocked.reason);
-        return {
-          executable,
-          arguments: ["login"],
-          cwd: userHome(environment),
-          environment: { CODEX_HOME: home },
-        };
-      }),
+      launchAccountTerminal(
+        commands,
+        environment,
+        async () => {
+          assertEnabled();
+          const executable = codexExecutable(environment);
+          const home = codexSessionHome(environment);
+          if (!executable || !path.isAbsolute(home) || !runtime.accountBlock)
+            throw new Error("account_unavailable");
+          const blocked = await runtime.accountBlock();
+          assertEnabled();
+          if (blocked) throw new AccountLoginBlocked(blocked.reason);
+          return {
+            executable,
+            arguments: ["login"],
+            cwd: userHome(environment),
+            environment: { CODEX_HOME: home },
+          };
+        },
+        (handoff) => withAccountHandoff(runtime, handoff),
+      ),
   },
   "claude-code": {
     async status({ commands, environment }) {

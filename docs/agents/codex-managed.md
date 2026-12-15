@@ -47,6 +47,8 @@ Goal 使用 `thread/goal/get/set/clear` 和原生事件。`goal-set` 的 `intent
 
 用哪一份 Codex CLI：依次是 PATH 找到的、其他常见安装位置的、Codex 桌面端自带的（仅 macOS：`/Applications` 或 `~/Applications` 下 `ChatGPT.app`、`Codex.app` 包里的 `Contents/Resources/codex-cli/bin/codex`，旧版 Codex.app 的 `Contents/Resources/codex`）。逐个读 `--version`，取第一份不低于写锁起始版本 `0.147.0` 的；PATH 上那份能用时不运行其他的。首行提到 codex 并带三段版本号即可识别（`codex-cli 0.167.0`、`codex 1.0.0 (…)`、`Codex CLI v1.2.3`）。没有一份能确认可用、但有一份读不出版本号时，照常试用它：不带写锁的旧版本都打印 `codex-cli X.Y.Z`，读不出的只会是之后的格式；runner 启动后再按 app-server `initialize` 回包 `userAgent`（`agentkib/0.167.0 (…)`）里的版本核对一次，低于 `0.147.0` 就在第一轮之前停下，报 `codex-cli-version-too-old`。每一份都版本过低或运行失败时才保持只读，原因取排在最前那份的。读历史、技能、上下文、目标等不需要写锁的请求用最近一次检查选中的那份，还没有时用 PATH 找到的或桌面端那份，不为此运行 `--version`。最低版本实测及能力限制见[第 1 阶段 QA](../../qa/session-continue-stage-1-validation-2026-10-19.md)。官方 thread/start/resume 回包还必须确认 cwd、sandbox、reviewer、可写根及本地环境。版本门槛不表示每个版本或可选能力都已验收；模型、Plan、Goal 等仍分别核验原生能力。Plan 和原生待发队列在 runner 启动时探测：0.147.0 没有 `thread/queue/*`（0.148.0 加入），对 `thread/queue/list` 回 -32600 “unknown variant” 并保持连接，该版本由 AgentKib 保存托管待发，空闲后按宿主队列派发。追加指令（`turn/steer`）沿用原生路径。探测在 thread/resume 之后进行，因为 0.163.0 不能列出未加载线程的队列。CI 每天检查最低版本与最新版的协议，见下文“协议检查”。
 
+AgentKib 从桌面发起 Codex 登录前会检查受管会话和原生待发。查到原生待发时会提示用户在 Codex 查看。存在相关原生线程且无法确认交接受到保护时，AgentKib 会停用这个登录入口，空队列也适用。仍可从 Codex 官方客户端自行发起登录。
+
 目录刷新共享已有的全局 CLI 版本探测与缓存，不逐条会话启动探针。已核实版本过低时，桌面和 Web 列表标记“仅可查看”；全局版本原因不携带原生路径，也不将未登记集合加入 Web 历史授权范围。“设置是否生效尚未确认”仅在当前页面确实发起过设置更改后显示，不将未更改设置的初始 unknown 状态作为失败提示。
 
 ### 默认 Auto 会话的工作区内续接

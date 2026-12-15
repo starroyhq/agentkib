@@ -163,21 +163,25 @@ export async function launchAccountTerminal(
   commands: Commands,
   env: NodeJS.ProcessEnv,
   prepare: () => InteractiveCommand | Promise<InteractiveCommand>,
+  protect?: (handoff: () => Promise<{ terminal: string }>) => Promise<{ terminal: string }>,
 ): Promise<{ terminal: string }> {
   const terminal = await resolveTerminal(commands, env);
-  const command = await prepare();
-  if (terminal.kind === "windows" && command.check) throw new Error("platform-unsupported");
-  await openTerminal(
-    terminal,
-    {
-      ...command,
-      environment: {
-        ...(env.HOME && { HOME: env.HOME }),
-        ...(env.USERPROFILE && { USERPROFILE: env.USERPROFILE }),
-        ...command.environment,
+  const handoff = async () => {
+    const command = await prepare();
+    if (terminal.kind === "windows" && command.check) throw new Error("platform-unsupported");
+    await openTerminal(
+      terminal,
+      {
+        ...command,
+        environment: {
+          ...(env.HOME && { HOME: env.HOME }),
+          ...(env.USERPROFILE && { USERPROFILE: env.USERPROFILE }),
+          ...command.environment,
+        },
       },
-    },
-    env,
-  );
-  return { terminal: terminalName(terminal) };
+      env,
+    );
+    return { terminal: terminalName(terminal) };
+  };
+  return protect ? protect(handoff) : handoff();
 }

@@ -95,6 +95,8 @@ import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
+import { requestProviderAccount } from "../../../packages/backend/src/sessions/providers";
+import * as accountTerminal from "../../../packages/backend/src/sessions/interactive-terminal";
 import { Commands } from "../../../packages/backend/src/commands";
 import { nativeBindings } from "../../../packages/backend/src/native-files";
 import { BackendStore } from "../../../packages/backend/src/store";
@@ -1499,17 +1501,152 @@ describe("Codex account launch guard", () => {
         return { data: [{ id: "new-queue-item" }], nextCursor: null };
       });
       const result = f.web.codexSessionProvider().accountBlock!();
-      if (firstQueue === "unconfirmed") await expect(result).rejects.toThrow();
-      else
-        await expect(result).resolves.toEqual(
-          firstQueue === "new entry" ? { reason: "codex-native-queue" } : undefined,
-        );
-      expect(reads).toHaveLength(4);
-      expect(reads.at(0)).toBe(reads.at(-1));
+      if (firstQueue === "new entry") {
+        await expect(result).resolves.toEqual({ reason: "codex-native-queue" });
+        expect(reads).toHaveLength(3);
+      } else {
+        await expect(result).rejects.toThrow("account_unavailable");
+        expect(reads).toHaveLength(4);
+      }
+      expect(reads[2]).toBe(first);
       expect(f.methods).not.toContain("thread/resume");
       expect(f.servers).toHaveLength(1);
     },
   );
+
+  function accountFixture(f: ReturnType<typeof fixture>, launch: () => Promise<void>) {
+    const provider = f.web.codexSessionProvider();
+    vi.spyOn(accountTerminal, "launchAccountTerminal").mockImplementation(
+      async (_commands, _environment, prepare, protect) => {
+        const handoff = async () => {
+          await prepare();
+          await launch();
+          return { terminal: "fixture" };
+        };
+        return protect ? protect(handoff) : handoff();
+      },
+    );
+    return (action: "login" | "status") =>
+      requestProviderAccount(
+        { agent: "codex", action },
+        {
+          commands: new Commands(),
+          runtime: provider,
+          policy: { dataDir: f.root, isEnabled: () => true, launchRevision: () => 1 },
+          environment: { PATH: f.bin, CODEX_HOME: f.home, HOME: f.home },
+          launchClaude: async () => undefined,
+        },
+      );
+  }
+
+  it.each(["observed", "missed by the last read", "empty"] as const)(
+    "refuses an unprotected account handoff when the other client's queue entry is %s",
+    async (outcome) => {
+      const f = fixture(true);
+      const record = managedThread(f);
+      saveManagedRecord(f.root, record);
+      saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: randomUUID() });
+      f.setServerUserAgent("agentkib/0.167.0");
+
+      const queuePath = path.join(f.home, "queue_1.sqlite");
+      const external = new DatabaseSync(queuePath);
+      cleanups.push(() => external.close());
+      external.exec("PRAGMA journal_mode=WAL; CREATE TABLE pending_input(thread_id TEXT, id TEXT)");
+      const queue = new DatabaseSync(queuePath, { readOnly: true });
+      cleanups.push(() => queue.close());
+      const reads: string[] = [];
+      const finalRead = Promise.withResolvers<void>();
+      const releaseFinalRead = Promise.withResolvers<void>();
+      f.intercept((method, params) => {
+        if (method !== "thread/queue/list") return;
+        const id = String(params.threadId);
+        const read = () => ({
+          data: queue.prepare("SELECT id FROM pending_input WHERE thread_id = ?").all(id),
+          nextCursor: null,
+        });
+        reads.push(id);
+        if (reads.length !== 4) return read();
+        finalRead.resolve();
+        return releaseFinalRead.promise.then(read);
+      });
+      const launch = vi.fn(async () => undefined);
+      const request = accountFixture(f, launch);
+      const account = request("login");
+      try {
+        await Promise.race([
+          finalRead.promise,
+          account.then(() => {
+            throw new Error("Login finished before the final queue read");
+          }),
+        ]);
+        if (outcome !== "empty") {
+          // In the original reverse review, the other client wrote to the thread
+          // read second, which was also the thread just reviewed in the third read.
+          const other = outcome === "observed" ? reads[1]! : reads[2]!;
+          if (outcome === "missed by the last read") expect(other).not.toBe(reads[3]);
+          external.prepare("INSERT INTO pending_input VALUES (?, ?)").run(other, "new-item");
+          expect(queue.prepare("SELECT id FROM pending_input").get()).toMatchObject({
+            id: "new-item",
+          });
+        }
+      } finally {
+        releaseFinalRead.resolve();
+      }
+      await expect
+        .soft(account)
+        .rejects.toThrow(outcome === "observed" ? "codex-native-queue" : "account_unavailable");
+      expect(launch).not.toHaveBeenCalled();
+      expect(f.methods).not.toContain("thread/resume");
+      if (outcome === "empty")
+        await expect(request("status")).resolves.toEqual({
+          state: "signed-in",
+          loginAvailable: false,
+        });
+    },
+  );
+
+  it.each([
+    ["an invalid home", { home: "relative-home" }],
+    ["an unresolved workspace", { workspace_id: "missing-workspace" }],
+    ["a blank native ID", { native_id: "" }],
+  ])("refuses a Codex handoff with %s in the managed ledger", async (_scenario, fields) => {
+    const f = fixture(true);
+    saveManagedRecord(f.root, { ...managedThread(f), ...fields });
+    const launch = vi.fn(async () => undefined);
+    const request = accountFixture(f, launch);
+    await expect(request("login")).rejects.toThrow("account_unavailable");
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("holds Codex creation until a first-use account handoff finishes", async () => {
+    const f = fixture(true);
+    const handedOff = Promise.withResolvers<void>();
+    const finishHandoff = Promise.withResolvers<void>();
+    const request = accountFixture(f, async () => {
+      handedOff.resolve();
+      await finishHandoff.promise;
+    });
+    const create = () =>
+      f.web.codexSessionProvider().create({
+        operation: "create",
+        workspaceId: f.summary.workspace_id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        policyId: "workspace-write-on-request",
+        model: "model-a",
+      });
+    const login = request("login");
+    try {
+      await Promise.race([handedOff.promise, login]);
+      await expect(create()).rejects.toThrow("operation_busy");
+      await expect(request("login")).rejects.toThrow("login-in-progress");
+      expect(f.methods).not.toContain("thread/start");
+    } finally {
+      finishHandoff.resolve();
+    }
+    await expect(login).resolves.toEqual({ started: "terminal" });
+    await expect(create()).resolves.toMatchObject({ accepted: true });
+  });
 
   it.each(["released lock", "absent index row"] as const)(
     "rechecks the %s without reusing a recent empty observation",
@@ -1618,7 +1755,7 @@ describe("Codex account launch guard", () => {
       nativeId,
     ]);
     f.setServerUserAgent("agentkib/0.147.0 (Mac OS 26.0.0; arm64) fixture");
-    await expect(provider.accountBlock!()).resolves.toBeUndefined();
+    await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
     expect(f.requests).toHaveLength(2);
   });
 
@@ -1632,17 +1769,19 @@ describe("Codex account launch guard", () => {
     const response: { data?: unknown[]; nextCursor?: string } = { data: [{ id: "queued" }] };
     f.intercept((method) => (method === "thread/queue/list" ? response : undefined));
     await expect(provider.accountBlock!()).resolves.toEqual({ reason: "codex-native-queue" });
+    response.data = [null];
+    await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
     response.data = [];
     writer(f);
     externalTurn(f);
     // A managed runner's own writer lock is not evidence of a second turn.
-    await expect(provider.accountBlock!()).resolves.toBeUndefined();
+    await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
     response.nextCursor = "more";
     await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
     delete response.nextCursor;
     delete response.data;
     await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
-    expect(f.servers).toHaveLength(serverCount);
+    expect(f.servers.slice(serverCount).every((server) => server.closed)).toBe(true);
     expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
   });
 });

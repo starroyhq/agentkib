@@ -45,7 +45,7 @@ function fixture() {
   });
   const context = {
     commands,
-    runtime: { runningSessionIds: () => [] },
+    runtime: { runningSessionIds: () => [], accountBlock: async () => undefined },
     environment: { HOME: home, CODEX_HOME: config },
     policy: { dataDir: home, isEnabled: vi.fn(() => true), launchRevision: vi.fn(() => 1) },
     launchClaude: vi.fn(async () => ({})),
@@ -86,6 +86,17 @@ it("starts Codex login in the host's scope and leaves the terminal interaction t
   expect(result.stdout.trimEnd().split("\n")).toEqual([config, home, home, "login"]);
   expect(existsSync(script())).toBe(false);
   expect(spawn.mock.calls[0]?.[2]).toMatchObject({ stdio: "ignore" });
+});
+
+it("refuses a Codex login without an account evidence reader", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const { context } = fixture();
+  const runtime = { runningSessionIds: () => [] };
+  captureTerminalScript();
+  await expect(
+    requestProviderAccount({ agent: "codex", action: "login" }, { ...context, runtime }),
+  ).rejects.toThrow("account_unavailable");
+  expect(spawn).not.toHaveBeenCalled();
 });
 
 it("rejects a failed macOS terminal handoff and removes the launcher", async () => {

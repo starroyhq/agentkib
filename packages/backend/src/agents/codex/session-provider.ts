@@ -15,6 +15,7 @@ import {
   type ApplyManagedControl,
   managedControlSchema,
 } from "../../sessions/control-admission";
+import { trackAccountMutation } from "../../sessions/account-blocking";
 import { sessionIdentity, type NativeSession } from "../../session-store";
 import type { BackendStore } from "../../store";
 import type { LeadReportDispatch } from "../../message-lead-reports";
@@ -549,7 +550,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   readonly #ownerWait: CodexOwnerWait;
   readonly #hostQueue: CodexHostQueue;
 
-  constructor(private readonly host: CodexSessionHost) {
+  private readonly host: CodexSessionHost;
+
+  constructor(context: CodexSessionHost) {
+    const host = (this.host = {
+      ...context,
+      runOperation: (run) => trackAccountMutation(this, () => context.runOperation(run)),
+    });
     retirePreviousCodexFollowerRenames(host.dataDir, host.runtimeBootId);
     this.#codex = new CodexAppServerReader(host.environment);
     this.#preflight = new CodexRuntimePreflight(host.environment);
@@ -825,20 +832,22 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     report?: LeadReportDispatch,
     beforeDecisionDispatch?: () => void,
   ) {
-    const enqueue = () =>
-      this.#assertHostQueueEnqueue(String(value.sessionId), restrictNativePolicy);
-    const queued = this.#hostQueue.control(value, false, enqueue, report);
-    if (queued) return queued;
-    const result = this.host.admitControl(value, (request, fingerprint) =>
-      this.#codexControl(request, fingerprint, {
-        restrictNativePolicy,
-        report,
-        beforeDecisionDispatch,
-      }),
-    );
-    return value.operation === "settings" && typeof value.sessionId === "string"
-      ? this.#hostQueue.serial.observeSettings(value.sessionId, result)
-      : result;
+    return this.host.runOperation(async () => {
+      const enqueue = () =>
+        this.#assertHostQueueEnqueue(String(value.sessionId), restrictNativePolicy);
+      const queued = this.#hostQueue.control(value, false, enqueue, report);
+      if (queued) return queued;
+      const result = this.host.admitControl(value, (request, fingerprint) =>
+        this.#codexControl(request, fingerprint, {
+          restrictNativePolicy,
+          report,
+          beforeDecisionDispatch,
+        }),
+      );
+      return value.operation === "settings" && typeof value.sessionId === "string"
+        ? this.#hostQueue.serial.observeSettings(value.sessionId, result)
+        : result;
+    });
   }
   deferCodexSend(
     value: Record<string, unknown>,
@@ -905,15 +914,17 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   workerTurnSend(value: Record<string, unknown>) {
     if (value.operation !== "steer" && value.operation !== "queue-add")
       throw new Error("stale-or-disabled-control");
-    const queued = this.#hostQueue.control(value, true, () =>
-      this.#assertHostQueueEnqueue(String(value.sessionId), false),
-    );
-    if (queued) return queued;
-    return this.host.runOperation(() =>
-      this.host.admitControl(value, (request, fingerprint) =>
-        this.#codexControl(request, fingerprint, { workerTurn: true }),
-      ),
-    );
+    return this.host.runOperation(async () => {
+      const queued = this.#hostQueue.control(value, true, () =>
+        this.#assertHostQueueEnqueue(String(value.sessionId), false),
+      );
+      return (
+        queued ??
+        this.host.admitControl(value, (request, fingerprint) =>
+          this.#codexControl(request, fingerprint, { workerTurn: true }),
+        )
+      );
+    });
   }
 
   updateSettings(value: Record<string, unknown>) {

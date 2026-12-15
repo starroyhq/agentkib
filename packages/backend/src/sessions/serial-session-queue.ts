@@ -272,6 +272,7 @@ export class SerialSessionQueue {
   #store: ClaudeHostStateStore;
   #permits = new Map<string, Permit>();
   #quotaRetries = new Map<string, PersonalQueueRetry>();
+  #quotaSettings = new WeakMap<object, { previousRevision: number; revision: number }>();
   #codexDispatches = new Set<string>();
   #codexStarts = new Set<string>();
   #codexRecovering = new Set<string>();
@@ -336,26 +337,38 @@ export class SerialSessionQueue {
     );
   }
 
-  #retryQuota(scope: QueueScope, live: State, itemId: string) {
+  #retryQuota(scope: QueueScope, live: State, itemId: string, prior?: PersonalQuotaProof) {
     if (live.executionMode !== executionModes.devin || !live.usageLimit || !ready(live, true))
       return;
     const state = this.#state(scope);
     if (!state || state.paused || typeof live.revision !== "number") return;
+    const proof = this.personalQuotaProof?.(scope.sessionId);
+    if (this.personalQuotaProof && !proof) return;
+    if (prior && (!prior.current() || prior.generation !== proof?.generation)) return;
+    // Only a verified chain of saves in the same quota window can advance this admission.
+    const settings = prior && this.#quotaSettings.get(prior.generation);
+    const revision =
+      settings && live.revision >= settings.previousRevision && live.revision < settings.revision
+        ? settings.revision
+        : live.revision;
     let retry = this.#quotaRetries.get(scope.key);
-    if (!retry || retry.revision !== live.revision || !retry.current()) {
-      const proof = this.personalQuotaProof?.(scope.sessionId);
-      if (this.personalQuotaProof && !proof) return;
-      retry = new PersonalQueueRetry(live.revision, proof);
+    if (!retry || retry.revision !== revision || !retry.current()) {
+      retry = new PersonalQueueRetry(revision, proof);
       this.#quotaRetries.set(scope.key, retry);
     }
     retry.add(state, itemId);
   }
 
-  #dispatchReady(scope: QueueScope, live: State, expected?: PersonalQueueRetry): boolean {
+  #dispatchReady(
+    scope: QueueScope,
+    live: State,
+    observed: PersonalQueueRetry | undefined,
+  ): boolean {
     if (this.codex)
       return live.usageLimitPending !== true && (this.codex?.canDispatch?.(live) ?? ready(live));
     const retry = this.#quotaRetries.get(scope.key);
-    if (expected && retry !== expected) return false;
+    // The live read cannot invalidate a retry admitted or transferred while it was pending.
+    if (retry !== observed) return false;
     if (!retry) return ready(live);
     const state = this.#state(scope);
     if (live.usageLimit && retry.revision === live.revision) {
@@ -615,6 +628,7 @@ export class SerialSessionQueue {
     const scope = this.#requireScope(request.sessionId);
     const executionMode = executionModes[scope.agent];
     if (!serialQueueMode(executionMode)) throw new Error("session-unavailable");
+    const quotaProof = this.personalQuotaProof?.(scope.sessionId);
     const live = await this.live(scope.sessionId);
     this.#assertLive(scope, live, request.expectedRevision);
     if (!request.experimentalEnabled || request.runtimeBootId !== this.bootId)
@@ -650,7 +664,7 @@ export class SerialSessionQueue {
           recordActivationQueueItem(database, scope, state.work.at(-1)!),
       },
     );
-    if (queued?.appended) this.#retryQuota(scope, live, queued.itemId);
+    if (queued?.appended) this.#retryQuota(scope, live, queued.itemId, quotaProof);
     return queued?.ack;
   }
 
@@ -679,6 +693,10 @@ export class SerialSessionQueue {
     const structured = codex || structuredQueueOptions[scope.agent] !== undefined;
     if (!structured && (request.input || request.historyReferences || request.historyInputHash))
       throw new Error("invalid-queue-input");
+    const quotaProof =
+      request.operation === "queue-add" && !delegated && !report
+        ? this.personalQuotaProof?.(scope.sessionId)
+        : undefined;
     const live = await this.live(scope.sessionId);
     if (this.scope(scope.sessionId)?.key !== scope.key)
       throw new Error("session-workspace-mismatch");
@@ -919,7 +937,8 @@ export class SerialSessionQueue {
         (request.operation === "queue-reorder" && this.#quotaRetries.has(scope.key))
       )
         this.#releasePermits(scope);
-      if (addedItemId && !delegated && !report) this.#retryQuota(scope, live, addedItemId);
+      if (addedItemId && !delegated && !report)
+        this.#retryQuota(scope, live, addedItemId, quotaProof);
     }
     return result;
   }
@@ -994,10 +1013,11 @@ export class SerialSessionQueue {
       try {
         if (!this.#state(scope)?.work.some(isPendingWork)) continue;
         if (this.codex) await this.#recoverCodexDispatch(scope);
+        const quotaRetry = this.#quotaRetries.get(scope.key);
         const live = await this.live(scope.sessionId);
         this.#assertLive(scope, live);
         const next =
-          this.#dispatchReady(scope, live) && nativeQueueEmpty(scope, live)
+          this.#dispatchReady(scope, live, quotaRetry) && nativeQueueEmpty(scope, live)
             ? this.#store.next(scope.key)
             : null;
         const state = this.#state(scope);
@@ -1040,11 +1060,22 @@ export class SerialSessionQueue {
     const state = scope && this.#state(scope);
     if (
       !scope ||
-      !state ||
-      state.queueResumeRequired ||
-      state.work.some(({ status }) => status === "dispatched" || status === "unknown")
+      state?.queueResumeRequired ||
+      state?.work.some(({ status }) => status === "dispatched" || status === "unknown")
     )
       return;
+    if (saved.quotaGeneration) {
+      const previous = this.#quotaSettings.get(saved.quotaGeneration);
+      if (!previous || saved.revision > previous.revision)
+        this.#quotaSettings.set(saved.quotaGeneration, {
+          previousRevision:
+            previous?.revision === saved.previousRevision
+              ? previous.previousRevision
+              : saved.previousRevision,
+          revision: saved.revision,
+        });
+    }
+    if (!state) return;
     if (isActionPause(state) && fixesQueuedSetting(state.reason, saved))
       this.#store.update(scope.key, (current) => {
         if (current.revision === state.revision && current.reason === state.reason)
@@ -1136,13 +1167,14 @@ export class SerialSessionQueue {
         return permit;
     };
     let live: State;
+    const observed = this.#quotaRetries.get(scope.key);
     try {
       live = await this.live(scope.sessionId);
       this.#assertLive(scope, live, request.expectedRevision);
       const prepared = preparedPermit();
       if (
-        (prepared && prepared.quotaRetry !== this.#quotaRetries.get(scope.key)) ||
-        !this.#dispatchReady(scope, live, prepared?.quotaRetry)
+        (prepared && prepared.quotaRetry !== observed) ||
+        !this.#dispatchReady(scope, live, observed)
       )
         throw new Error("session-busy");
     } catch (error) {

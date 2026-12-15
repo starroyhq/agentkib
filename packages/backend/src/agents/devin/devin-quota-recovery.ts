@@ -156,7 +156,7 @@ export class DevinQuotaRecovery {
 
   generation(id: string): object | undefined {
     const hold = this.#limits.get(id);
-    return hold && !this.#writtenAttempt(id, hold) ? hold : undefined;
+    return hold && !this.#writtenAttempt(id, hold) ? hold.personalEpoch : undefined;
   }
 
   view(id: string): UsageLimitView | null {
@@ -281,7 +281,7 @@ export class DevinQuotaRecovery {
         return false;
       }
     };
-    return current() ? { generation: hold, current } : undefined;
+    return current() ? { generation: hold.personalEpoch, current } : undefined;
   }
 
   async withPersonalSend<T>(id: string, run: () => Promise<T>): Promise<T> {

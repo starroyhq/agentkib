@@ -3440,6 +3440,84 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       return f.web.serialSchedule(await prepareNext(f));
     }
 
+    it.each(["list", "schedule-prepare", "schedule-dispatch", "queue-add", "send"] as const)(
+      "keeps the limited Devin FIFO attempt when saving settings overlaps %s",
+      async (operation) => {
+        vi.spyOn(devinUsage, "readDevinUsage").mockResolvedValue(null);
+        const { f, next } = await devinFifoQueue();
+        const queue = () => f.web.managedQueueList({ operation: "queue-list", sessionId: f.id });
+        const earlier = (await queue())!.data[0]!.id;
+        const adding = operation === "queue-add" || operation === "send";
+        if (!adding) {
+          expect(await f.control("send", { text: "Later", allowQueue: true })).toMatchObject({
+            accepted: true,
+          });
+          expect(await next()).toMatchObject({ itemId: earlier });
+        }
+        const original = await next();
+        const permit = operation === "schedule-dispatch" ? await prepareNext(f) : undefined;
+        const live = await f.live();
+        const scope = {
+          sessionId: f.id,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+        };
+        const save = f.web.managedControl({
+          ...scope,
+          operation: "settings",
+          deviceId: "phone",
+          requestId: randomUUID(),
+          experimentalEnabled: true,
+          permissionMode: "auto",
+        });
+        const concurrent = adding
+          ? f.web.managedControl({
+              ...scope,
+              operation,
+              deviceId: "phone",
+              requestId: randomUUID(),
+              experimentalEnabled: true,
+              text: "Later",
+              ...(operation === "send" && { allowQueue: true }),
+            })
+          : operation === "list"
+            ? f.web.serialScheduleList()
+            : f.web
+                .serialSchedule(
+                  permit ?? {
+                    ...scope,
+                    operation,
+                    itemId: original!.itemId,
+                    deviceId: original!.deviceId,
+                    requestId: original!.requestId,
+                  },
+                )
+                .catch((error: unknown) => {
+                  if (operation !== "schedule-prepare" || !(error instanceof Error)) throw error;
+                  expect(error.message).toBe("session-busy");
+                });
+
+        const [saved, result] = await Promise.all([save, concurrent]);
+        expect(saved).toMatchObject({ accepted: true });
+        if (adding) expect(result).toMatchObject({ accepted: true });
+        if (permit) expect(result).toMatchObject({ controlOutcome: "not-dispatched" });
+        expect(f.log("prompts.log")).toBe("Initial\n");
+        expect(await queue()).toMatchObject({
+          data: [
+            { id: earlier, text: "Earlier", status: "pending" },
+            { text: "Later", status: "pending" },
+          ],
+        });
+
+        expect(await next()).toMatchObject({ itemId: earlier });
+        f.turn();
+        await runTurn(f, () => dispatchNext(f));
+        expect(f.log("prompts.log")).toBe("Initial\nEarlier\n");
+        expect(f.log("permissions.log")).toBe("auto\n");
+        expect(await queue()).toMatchObject({ data: [{ text: "Later", status: "pending" }] });
+      },
+    );
+
     it.each([
       ["Error: not logged in", "devin-login-required"],
       ["Error: this workspace is untrusted", "devin-workspace-untrusted"],

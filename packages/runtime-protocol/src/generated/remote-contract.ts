@@ -31,6 +31,7 @@ export const REMOTE_VERSIONS = {
     taskSummaryVersion: 1,
     sendAdmissionVersion: 1,
     sendQueueVersion: 1,
+    sendScopeVersion: 1,
     approvalRulesVersion: 1,
     approvalAuditVersion: 1,
     pushPolicyVersion: 2,
@@ -54,6 +55,7 @@ export const REMOTE_FEATURE_VERSIONS = {
   taskSummaryVersion: 1,
   sendAdmissionVersion: 1,
   sendQueueVersion: 1,
+  sendScopeVersion: 1,
   approvalRulesVersion: 1,
   approvalAuditVersion: 1,
   pushPolicyVersion: 2,
@@ -84,6 +86,7 @@ export const REMOTE_CAPABILITIES = {
     taskSummaryVersion: "taskSummaryVersion",
     sendAdmissionVersion: "sendAdmissionVersion",
     sendQueueVersion: "sendQueueVersion",
+    sendScopeVersion: "sendScopeVersion",
     approvalRulesVersion: "approvalRulesVersion",
     approvalAuditVersion: "approvalAuditVersion",
     pushPolicyVersion: "pushPolicyVersion",
@@ -100,6 +103,7 @@ export const REMOTE_CAPABILITIES = {
   },
   live: {
     blockIdentityProjection: "blockIdentityProjection",
+    sendScope: "sendScope",
   },
   session: {
     stopPausesQueue: "stop-pauses-queue",
@@ -301,6 +305,45 @@ export const REMOTE_SEND_QUEUE_CONTRACT = {
             const: "pending",
           },
         },
+      },
+    },
+  },
+} as const;
+
+export const REMOTE_SEND_SCOPE_CONTRACT = {
+  accessField: "sendScopeVersion",
+  liveField: "sendScope",
+  operations: ["send", "queue-add"],
+  requestFields: {
+    type: "object",
+    additionalProperties: false,
+    required: [],
+    properties: {
+      expectedSendScope: {
+        $ref: "#/$defs/SendScope",
+        description: "The send scope captured when the user chose to send or queue the message.",
+      },
+    },
+  },
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["workspaceId", "runtimeBootId", "bindingId"],
+    properties: {
+      workspaceId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+      },
+      runtimeBootId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
+      },
+      bindingId: {
+        type: "string",
+        minLength: 1,
+        maxLength: 256,
       },
     },
   },
@@ -10542,6 +10585,17 @@ export type QueuedSendAck = {
   };
 };
 
+export type SendScope = {
+  workspaceId: string;
+  runtimeBootId: string;
+  bindingId: string;
+};
+
+export type SendScopeRequestFields = {
+  /** The send scope captured when the user chose to send or queue the message. */
+  expectedSendScope?: SendScope;
+};
+
 export type ConversationBlockIdentity = {
   /** Opaque transcript generation within this runtime. */
   scope: string;
@@ -10766,6 +10820,34 @@ export type SessionState = {
 
 export type RemoteErrorCode = (typeof REMOTE_ERROR_CODES)[keyof typeof REMOTE_ERROR_CODES];
 export type RemoteErrorRetry = (typeof REMOTE_ERROR_RETRY_POLICIES)[number];
+
+/** Parse a complete wire scope without changing any identifier. */
+export function parseSendScope(value: unknown): SendScope | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const properties = REMOTE_SEND_SCOPE_CONTRACT.schema.properties;
+  if (Reflect.ownKeys(value).length !== Object.keys(properties).length) return undefined;
+
+  const scope = value as Record<keyof SendScope, unknown>;
+  const valid = (key: keyof SendScope, identifier: unknown): identifier is string => {
+    const { minLength, maxLength } = properties[key];
+    if (
+      !Object.hasOwn(scope, key) ||
+      typeof identifier !== "string" ||
+      identifier.length > maxLength * 2
+    )
+      return false;
+    const length = [...identifier].length;
+    return length >= minLength && length <= maxLength;
+  };
+  const { workspaceId, runtimeBootId, bindingId } = scope;
+  if (
+    !valid("workspaceId", workspaceId) ||
+    !valid("runtimeBootId", runtimeBootId) ||
+    !valid("bindingId", bindingId)
+  )
+    return undefined;
+  return { workspaceId, runtimeBootId, bindingId };
+}
 
 type SessionStateSchema = {
   $ref?: string;

@@ -36,6 +36,7 @@ abstract final class AgentKibRemoteContract {
       "taskSummaryVersion": 1,
       "sendAdmissionVersion": 1,
       "sendQueueVersion": 1,
+      "sendScopeVersion": 1,
       "approvalRulesVersion": 1,
       "approvalAuditVersion": 1,
       "pushPolicyVersion": 2,
@@ -59,6 +60,7 @@ abstract final class AgentKibRemoteContract {
     "taskSummaryVersion": 1,
     "sendAdmissionVersion": 1,
     "sendQueueVersion": 1,
+    "sendScopeVersion": 1,
     "approvalRulesVersion": 1,
     "approvalAuditVersion": 1,
     "pushPolicyVersion": 2,
@@ -89,6 +91,7 @@ abstract final class AgentKibRemoteContract {
       "taskSummaryVersion": "taskSummaryVersion",
       "sendAdmissionVersion": "sendAdmissionVersion",
       "sendQueueVersion": "sendQueueVersion",
+      "sendScopeVersion": "sendScopeVersion",
       "approvalRulesVersion": "approvalRulesVersion",
       "approvalAuditVersion": "approvalAuditVersion",
       "pushPolicyVersion": "pushPolicyVersion",
@@ -105,6 +108,7 @@ abstract final class AgentKibRemoteContract {
     },
     "live": {
       "blockIdentityProjection": "blockIdentityProjection",
+      "sendScope": "sendScope",
     },
     "session": {
       "stopPausesQueue": "stop-pauses-queue",
@@ -333,6 +337,52 @@ abstract final class AgentKibRemoteContract {
               "const": "pending",
             },
           },
+        },
+      },
+    },
+  };
+
+  static const remoteSendScopeContract = {
+    "accessField": "sendScopeVersion",
+    "liveField": "sendScope",
+    "operations": [
+      "send",
+      "queue-add",
+    ],
+    "requestFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "expectedSendScope": {
+          "\$ref": "#/\$defs/SendScope",
+          "description": "The send scope captured when the user chose to send or queue the message.",
+        },
+      },
+    },
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workspaceId",
+        "runtimeBootId",
+        "bindingId",
+      ],
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "runtimeBootId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+        },
+        "bindingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
         },
       },
     },
@@ -10483,6 +10533,45 @@ abstract final class AgentKibRemoteContract {
         "reason": "workspace-unavailable",
       },
     },
+  };
+}
+
+final class SendScope {
+  const SendScope({
+    required this.workspaceId,
+    required this.runtimeBootId,
+    required this.bindingId,
+  });
+
+  final String workspaceId;
+  final String runtimeBootId;
+  final String bindingId;
+
+  static SendScope? tryParse(Object? value) {
+    if (value is! Map || value.length != 3) return null;
+    bool fits(String identifier, int minLength, int maxLength) {
+      if (identifier.length > maxLength * 2) return false;
+      final length = identifier.runes.length;
+      return length >= minLength && length <= maxLength;
+    }
+
+    final workspaceId = value['workspaceId'];
+    if (workspaceId is! String || !fits(workspaceId, 1, 256)) return null;
+    final runtimeBootId = value['runtimeBootId'];
+    if (runtimeBootId is! String || !fits(runtimeBootId, 1, 256)) return null;
+    final bindingId = value['bindingId'];
+    if (bindingId is! String || !fits(bindingId, 1, 256)) return null;
+    return SendScope(
+      workspaceId: workspaceId,
+      runtimeBootId: runtimeBootId,
+      bindingId: bindingId,
+    );
+  }
+
+  Map<String, String> toJson() => {
+    'workspaceId': workspaceId,
+    'runtimeBootId': runtimeBootId,
+    'bindingId': bindingId,
   };
 }
 

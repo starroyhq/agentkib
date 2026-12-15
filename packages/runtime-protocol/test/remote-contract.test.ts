@@ -31,6 +31,7 @@ import {
   REMOTE_ROUTE_SPECS,
   REMOTE_SENT_ATTACHMENT_CONTRACT,
   REMOTE_SEND_QUEUE_CONTRACT,
+  REMOTE_SEND_SCOPE_CONTRACT,
   REMOTE_SESSION_ACTIVITIES_CONTRACT,
   REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT,
   REMOTE_SESSION_QUESTION_CONTRACT,
@@ -41,6 +42,7 @@ import {
   REMOTE_WORKER_ROLE_CONTRACT,
   SESSION_HISTORY_LIMITS,
   SESSION_MESSAGE_LIMITS,
+  parseSendScope,
   parseSessionState,
   type ConversationBlockIdentity,
   type ProjectAgentNotice,
@@ -67,6 +69,7 @@ import type {
   ConversationEventPage,
 } from "../../web-client/src/conversation-event.ts";
 import type {
+  Access,
   ControlReceipt,
   Live,
   ProjectAgentState,
@@ -1292,6 +1295,68 @@ test("queue opt-in is negotiated and a queued acknowledgement settles the origin
   assert.equal(receipt.sessionId, wire.optedInSend.sessionId);
   assert.equal(receipt.requestId, wire.optedInSend.requestId);
   assert.deepEqual(receipt.ack, wire.queuedAck);
+});
+
+test("send scope is optional, strict, and limited to send and queue-add", () => {
+  const samples = JSON.parse(
+    readFileSync(new URL("./fixtures/send-scope.json", import.meta.url), "utf8"),
+  ) as {
+    legacy: {
+      access: Pick<Access, "sendScopeVersion">;
+      live: Pick<Live, "sessionId" | "sendScope">;
+      send: Pick<SessionActionBody, "expectedSendScope">;
+      queueAdd: Pick<SessionActionBody, "expectedSendScope">;
+    };
+    scoped: {
+      access: Required<Pick<Access, "sendScopeVersion">>;
+      live: Required<Pick<Live, "sessionId" | "sendScope">>;
+      send: Required<Pick<SessionActionBody, "expectedSendScope">>;
+      queueAdd: Required<Pick<SessionActionBody, "expectedSendScope">>;
+    };
+    invalid: unknown[];
+  };
+  const contract = REMOTE_SEND_SCOPE_CONTRACT;
+  const capability = REMOTE_CAPABILITIES.access.sendScopeVersion;
+  assert.equal(samples.legacy.access[capability], undefined);
+  assert.equal(samples.scoped.access[capability], REMOTE_FEATURE_VERSIONS.sendScopeVersion);
+  assert.equal(REMOTE_FEATURE_VERSIONS.sendScopeVersion, 1);
+  assert.equal(fixture.access.unpaired[capability], undefined);
+  assert.deepEqual(contract.operations, ["send", "queue-add"]);
+
+  const { accessField, liveField, requestFields, schema } = contract;
+  assert.equal(accessField, capability);
+  assert.equal(liveField, REMOTE_CAPABILITIES.live.sendScope);
+  const definitions = { SendScope: schema };
+  assert.deepEqual(requestFields.required, []);
+  assert.equal(parseSendScope(samples.legacy.live[liveField]), undefined);
+  const scope = samples.scoped.live[liveField];
+  assert.ok(matchesBodySchema(scope, schema, definitions));
+  const parsed = parseSendScope(scope);
+  assert.deepEqual(parsed, scope);
+  assert.notEqual(parsed, scope);
+
+  const requestField = "expectedSendScope";
+  for (const operation of ["send", "queueAdd"] as const) {
+    assert.equal(samples.legacy[operation][requestField], undefined);
+    assert.ok(matchesBodySchema({}, requestFields, definitions));
+    assert.deepEqual(samples.scoped[operation][requestField], scope);
+    assert.ok(matchesBodySchema({ [requestField]: scope }, requestFields, definitions));
+  }
+  for (const key of Object.keys(schema.properties)) {
+    const maxLength = schema.properties[key as keyof typeof schema.properties].maxLength;
+    assert.equal(maxLength, 256);
+    const atLimit = { ...scope, [key]: "𐐀".repeat(maxLength) };
+    assert.ok(matchesBodySchema(atLimit, schema, definitions));
+    assert.deepEqual(parseSendScope(atLimit), atLimit);
+    samples.invalid.push({ ...scope, [key]: "𐐀".repeat(maxLength + 1) });
+  }
+  for (const value of samples.invalid) {
+    assert.ok(!matchesBodySchema({ [requestField]: value }, requestFields, definitions));
+    assert.equal(parseSendScope(value), undefined);
+  }
+  const inheritedScope = Object.assign(Object.create(scope), { first: 1, second: 2, third: 3 });
+  assert.equal(parseSendScope(inheritedScope), undefined);
+  assert.equal(parseSendScope({ ...scope, [Symbol("extra")]: true }), undefined);
 });
 
 type BodySchema = {

@@ -65,6 +65,14 @@ CI 把错误条目与基准提交逐项对比。只有内容未变且仍未分�
 
 直接发送仍可返回原有回执。只有带有效 `queuedSubmission` 的 `status: "queued"` 回执表示宿主已收下待发项，客户端结束发送预览并刷新待发队列。查原请求时，外层仍是 `status: "accepted"`，已排队回执在 `ack` 内。普通回执按原有发送路径结清。同一原请求号重放返回原回执，`allowQueue` 不参与输入指纹。结果未知时只核对原请求。
 
+### 点击发送时的工作区和会话绑定
+
+只有宿主、桥和实际运行时都能在受理及最终写入时核对发送范围，且对应执行路径通过验收，宿主才在 `/access` 返回 `sendScopeVersion: 1`。当前会话获授权且能提供有效绑定时，`Live.sendScope` 携带 `workspaceId`、`runtimeBootId` 和 `bindingId`。三项均为不透明的非空字符串，每项最多 256 个 Unicode 码点，不接受其他键。运行时启动号与 `/access` 的启动号分别核对。
+
+`send` 和 `queue-add` 可以用 `expectedSendScope` 回送点击时取到的原始三项。客户端在保存设置、上传附件或读取引用之前取值。自动补交至多一次，只能在原请求确定未派发且原范围仍有效时进行。首笔和补交使用相同的范围，补交可用新请求号和轮次修订。缺少版本公告或有效快照时仍可手动发送。已带范围的请求失败后，只允许保留原条件核对原请求或由用户再次确认。
+
+旧客户端省略这些字段，手动发送沿用既有受理和回执。新版条件参与同号请求的输入核对，旧请求的指纹格式保持原样。目标或绑定变化使用已有的 `409 stale_state` 和 `binding-changed`，运行时代变化用 `runtime-restarted`。只在确定未写入时返回 `not-dispatched`，结果未知时继续核对原请求号。`sendQueueVersion` 和 Claude 的 `expectedQueueAppendScope` 仍分别适用。手机生成协议可解析样例，客户端在验收后才启用补交。
+
 ### 流重连和限流
 
 SSE 握手继续使用原 HTTP 状态和错误码。Web 客户端以 `ApiError.retryAfterMs` 提供响应中的 `Retry-After`，支持秒数和 HTTP 日期。普通 API 的 429 也提供该字段，调用仍只发送一次。

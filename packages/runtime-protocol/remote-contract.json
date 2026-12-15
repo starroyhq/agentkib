@@ -32,6 +32,7 @@
       "taskSummaryVersion": 1,
       "sendAdmissionVersion": 1,
       "sendQueueVersion": 1,
+      "sendScopeVersion": 1,
       "approvalRulesVersion": 1,
       "approvalAuditVersion": 1,
       "pushPolicyVersion": 2,
@@ -2892,6 +2893,7 @@
       "taskSummaryVersion": "taskSummaryVersion",
       "sendAdmissionVersion": "sendAdmissionVersion",
       "sendQueueVersion": "sendQueueVersion",
+      "sendScopeVersion": "sendScopeVersion",
       "approvalRulesVersion": "approvalRulesVersion",
       "approvalAuditVersion": "approvalAuditVersion",
       "pushPolicyVersion": "pushPolicyVersion",
@@ -2907,7 +2909,8 @@
       "directConnection": "directConnection"
     },
     "live": {
-      "blockIdentityProjection": "blockIdentityProjection"
+      "blockIdentityProjection": "blockIdentityProjection",
+      "sendScope": "sendScope"
     },
     "session": {
       "stopPausesQueue": "stop-pauses-queue"
@@ -3032,6 +3035,32 @@
             "status": { "const": "pending" }
           }
         }
+      }
+    }
+  },
+  "sendScope": {
+    "accessField": "sendScopeVersion",
+    "liveField": "sendScope",
+    "operations": ["send", "queue-add"],
+    "requestFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "expectedSendScope": {
+          "$ref": "#/$defs/SendScope",
+          "description": "The send scope captured when the user chose to send or queue the message."
+        }
+      }
+    },
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspaceId", "runtimeBootId", "bindingId"],
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "runtimeBootId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "bindingId": { "type": "string", "minLength": 1, "maxLength": 256 }
       }
     }
   },

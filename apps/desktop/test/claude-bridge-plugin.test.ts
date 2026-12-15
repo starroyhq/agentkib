@@ -617,6 +617,8 @@ describe("Claude Code native session plugin as a Project Agent", () => {
   async function leading(
     options: {
       feature?: boolean;
+      permitFeature?: boolean;
+      permit?(request: Value): Value | Promise<Value>;
       register?: boolean;
       rateLimitFeature?: boolean;
       durableReports?: boolean;
@@ -638,10 +640,27 @@ describe("Claude Code native session plugin as a Project Agent", () => {
     let lead: Value | null = options.resume?.lead ?? null;
     let ignoreTakenReports = false;
     let answer: Value = { text: '{"workers":[]}', isError: false };
+    const attempts = new Map<string, string>();
+    const protectedReports = options.permitFeature !== false;
+    const offerReport = (report: Value) => {
+      if (!protectedReports || report.submitAttemptId) return report;
+      let attemptId = attempts.get(report.id);
+      if (!attemptId) {
+        attemptId = randomUUID();
+        attempts.set(report.id, attemptId);
+      }
+      return { ...report, submitAttemptId: attemptId };
+    };
     const f = await fixture({
       connect: options.resume ? false : undefined,
       storedCredential: options.resume !== undefined,
-      sleep: options.resume?.sleep,
+      sleep:
+        options.resume?.sleep &&
+        ((ms) =>
+          ms === 2_500
+            ? new Promise<void>((resolve) => setTimeout(resolve, 20))
+            : options.resume!.sleep!(ms)),
+
       configure(api) {
         api.ui = { ...api.ui, log: (text: string) => void logs.push(text) };
         if (options.register !== false)
@@ -660,6 +679,7 @@ describe("Claude Code native session plugin as a Project Agent", () => {
           if ((url.endsWith("/pair") || url.endsWith("/reconnect")) && options.feature !== false) {
             const reply = (await options.resume?.reconnect?.(value)) ?? value;
             const features = ["lead-tools"];
+            if (protectedReports) features.push("lead-report-submit-permit");
             if (options.resume || options.durableReports) features.push("lead-report-acks");
             if (options.rateLimitFeature) features.push("lead-rate-limit-pause");
             if (options.workerSettingsFeature) features.push(CLAUDE_BRIDGE_WORKER_SETTINGS_FEATURE);
@@ -682,7 +702,22 @@ describe("Claude Code native session plugin as a Project Agent", () => {
                 ...lead,
                 reports: lead.reports.filter(({ id }: Value) => !taken.includes(id)),
               };
-            return { ...response, text: JSON.stringify({ ...value, lead }) };
+            return {
+              ...response,
+              text: JSON.stringify({
+                ...value,
+                lead: { ...lead, reports: lead.reports.map(offerReport) },
+              }),
+            };
+          }
+          if (url.endsWith("/report-submit")) {
+            const body = JSON.parse(init.body);
+            const reply = options.permit
+              ? await options.permit(body)
+              : body.action === "grant"
+                ? { allowed: true }
+                : { recorded: true };
+            return { ...response, text: JSON.stringify(reply) };
           }
           if (url.endsWith("/lead-call")) return { ...response, text: JSON.stringify(answer) };
           return response;
@@ -720,6 +755,146 @@ describe("Claude Code native session plugin as a Project Agent", () => {
     description: "List your workers.",
     inputSchema: { type: "object", properties: {} },
   };
+
+  it.each([false, true])(
+    "keeps waiting when host admission closes before the outbox timer (durable: %s)",
+    async (durableReports) => {
+      const writeAttempts: Value[] = [];
+      const l = await leading({
+        durableReports,
+        permitFeature: true,
+        permit(value) {
+          writeAttempts.push(value);
+          return value.action === "grant" ? { allowed: false } : { recorded: true };
+        },
+      });
+      const report = {
+        id: randomUUID(),
+        text: "[AgentKib report] synthetic",
+        submitAttemptId: randomUUID(),
+      };
+      const turnId = randomUUID();
+      await l.f.run("turn.start", { turnId, text: "existing turn" });
+      l.setLead({ tools: [tool], reports: [report], paused: null });
+      await l.f.tick();
+      await l.f.tick();
+      await l.f.run("turn.complete", { turnId, isAborted: false });
+      // The normal command poll still reports the old state.
+      await l.f.tick();
+      expect(writeAttempts).toContainEqual(
+        expect.objectContaining({
+          action: "grant",
+          attemptId: report.submitAttemptId,
+        }),
+      );
+      expect(l.f.dispatches).toBe(0);
+    },
+  );
+
+  it.each([false, true])(
+    "abandons an allowed reply overtaken by a local pause and uses a new attempt after resume (%s)",
+    async (durableReports) => {
+      const requested = deferred<void>();
+      const allowed = deferred<Value>();
+      const actions: Value[] = [];
+      const report = {
+        id: randomUUID(),
+        text: "[AgentKib report] keep original",
+        submitAttemptId: randomUUID(),
+      };
+      const l = await leading({
+        durableReports,
+        async permit(message) {
+          actions.push(message);
+          if (message.action !== "grant") return { recorded: true };
+          if (message.attemptId !== report.submitAttemptId) return { allowed: true };
+          requested.resolve();
+          return allowed.promise;
+        },
+      });
+      const submitted = watchReportSubmissions(l.f);
+      const turnId = randomUUID();
+      await l.f.run("turn.start", { turnId, text: "existing turn" });
+      l.setLead({ tools: [tool], reports: [report], paused: null });
+      await l.f.tick();
+      await l.f.tick();
+      await l.f.run("turn.complete", { turnId, isAborted: false });
+      const pending = l.f.tick();
+      await requested.promise;
+      l.setLead({ tools: [tool], reports: [], paused: "user-paused" });
+      await l.f.tick();
+      allowed.resolve({ allowed: true });
+      await pending;
+      await l.f.tick();
+      expect(submitted).toEqual([]);
+      expect(actions).toContainEqual(
+        expect.objectContaining({
+          action: "abandoned",
+          attemptId: report.submitAttemptId,
+        }),
+      );
+      l.setLead({ tools: [tool], reports: [report], paused: null });
+      await l.f.tick();
+      await l.f.tick();
+      expect(submitted).toEqual([]);
+      const replacement = { ...report, submitAttemptId: randomUUID() };
+      l.setLead({ tools: [tool], reports: [replacement], paused: null });
+      await l.f.tick();
+      await l.f.tick();
+      expect(submitted).toEqual([
+        durableReports ? `${report.text}\n\n[AgentKib report ID: ${report.id}]` : report.text,
+      ]);
+    },
+  );
+
+  it.each([false, true])(
+    "expires a hung write permission and ignores its later allowed reply (%s)",
+    async (durableReports) => {
+      const requested = deferred<void>();
+      const deadline = deferred<void>();
+      const delayed = deferred<Value>();
+      const actions: Value[] = [];
+      const l = await leading({
+        durableReports,
+        permit(message) {
+          actions.push(message);
+          if (message.action !== "grant") return { recorded: true };
+          requested.resolve();
+          return delayed.promise;
+        },
+      });
+      const sleep = l.f.api.clock.sleep;
+      l.f.api.clock.sleep = (ms: number) => (ms === 2_500 ? deadline.promise : sleep(ms));
+      const report = { id: randomUUID(), text: "cannot use a late permission" };
+      const turnId = randomUUID();
+      await l.f.run("turn.start", { turnId, text: "existing turn" });
+      l.setLead({ tools: [tool], reports: [report], paused: null });
+      await l.f.tick();
+      await l.f.tick();
+      await l.f.run("turn.complete", { turnId, isAborted: false });
+      const ticking = l.f.tick();
+      await requested.promise;
+      deadline.resolve();
+      // If the grant can keep the outbox held, this second tick cannot publish abandonment.
+      await l.f.tick();
+      const abandonedOnTime = actions.some(({ action }) => action === "abandoned");
+      delayed.resolve({ allowed: true });
+      await ticking;
+      await l.f.tick();
+      expect(abandonedOnTime || actions.some(({ action }) => action === "abandoned")).toBe(true);
+      expect(l.f.dispatches).toBe(0);
+    },
+  );
+
+  it("keeps an old host's unprotected offer out of the outbox without acknowledging it", async () => {
+    const l = await leading({ permitFeature: false });
+    const report = { id: randomUUID(), text: "[AgentKib report] old host" };
+    l.setLead({ tools: [tool], reports: [report], paused: null });
+    await l.f.tick();
+    await l.f.tick();
+    expect(l.f.dispatches).toBe(0);
+    expect(l.polls().flatMap(({ takenReports }) => takenReports ?? [])).toEqual([]);
+  });
 
   async function appendNativeReport(f: Awaited<ReturnType<typeof fixture>>, text: string) {
     // Native re-entry skips this Mod's prompt.submit hook, but still exposes the entry

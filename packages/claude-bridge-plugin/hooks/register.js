@@ -13,6 +13,7 @@ import {
 // Host calls stay explicit for Claude Code's static plugin validation.
 import {
   CLAUDE_BRIDGE_COMPATIBILITY,
+  LEAD_REPORT_SUBMIT_PERMIT,
   CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
   CLAUDE_BRIDGE_RELOAD_PLUGINS_FEATURE,
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
@@ -56,6 +57,15 @@ import {
   publishNativePromptAppend,
   recordInputMessage,
 } from "./native-input-receipts.js";
+import {
+  canAcceptReportAttempt,
+  reportSubmitAttempt,
+  flushProtectedReportEvidence,
+  leadReportSubmitPath,
+  protectedReportRoundTrip,
+  protectedReportTurn,
+} from "./lead-report-submit.js";
+import { dispatchOutbox } from "./lead-report-dispatch.js";
 import { appendNativeSteer, outboxItem } from "./outbox.js";
 import { safeTerminalSubagentTitle } from "./terminal-subagents.js";
 import { terminalCommandFingerprint, terminalInputFeatures, validSend } from "./message-input.js";
@@ -67,6 +77,7 @@ const CLIENT_FEATURES = [
   ...terminalInputFeatures(),
   CLAUDE_BRIDGE_STEER_STARTED_FEATURE,
   ...NATIVE_INPUT_FEATURES,
+  LEAD_REPORT_SUBMIT_PERMIT,
 ];
 const CLI_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.minimumCliVersion;
 const PLUGIN_VERSION = CLAUDE_BRIDGE_COMPATIBILITY.pluginVersion;
@@ -556,9 +567,19 @@ async function applyLead($, state, lead, connection, previousPause) {
   if (state.connection !== connection) return;
   const durable = leadReportAcks(state);
   for (const report of Array.isArray(lead.reports) ? lead.reports : []) {
-    if (typeof report?.id !== "string" || state.takenReports.has(report.id)) continue;
+    const submitAttemptId = reportSubmitAttempt(connection, report);
+    if (!submitAttemptId || !canAcceptReportAttempt(state, submitAttemptId)) continue;
+    if (typeof report?.id !== "string") continue;
     const existing = state.outbox.find((item) => item.id === report.id);
-    if (existing) {
+    if (
+      existing &&
+      existing.submitAttemptId !== submitAttemptId &&
+      existing.status === "pending" &&
+      !existing.submitConsumed
+    ) {
+      state.outbox = state.outbox.filter((item) => item !== existing);
+      state.takenReports.delete(existing.id);
+    } else if (existing) {
       if (existing.reportReceiptKey && existing.status === "unknown")
         await recoverReportReceipt(
           state,
@@ -568,6 +589,7 @@ async function applyLead($, state, lead, connection, previousPause) {
         );
       continue;
     }
+    if (state.takenReports.has(report.id)) continue;
     const valid = durable
       ? /^[A-Za-z0-9_-]{1,128}$/.test(report.id) &&
         typeof report.text === "string" &&
@@ -582,6 +604,9 @@ async function applyLead($, state, lead, connection, previousPause) {
     const item = {
       ...outboxItem({ commandId: report.id, text: report.text }, "queue", null),
       leadReport: true,
+      submitAttemptId,
+      submitBindingId: connection.bindingId,
+      submitNativeId: state.identity?.nativeId,
       // Compatibility: Older hosts omit the briefing marker on report offers.
       independent: report.independent === true,
     };
@@ -1925,149 +1950,6 @@ function reportDispatchPaused(state, pending) {
   return true;
 }
 
-/** Submits the next waiting message once the terminal is verified idle: steers, then the queue. */
-async function dispatchOutbox($, state) {
-  if (
-    state.dispatching ||
-    state.pendingSend ||
-    state.unconfirmedReport ||
-    !writable(state) ||
-    !state.connection ||
-    state.connection.initialSnapshot ||
-    state.connection.leaseId === "reconnecting" ||
-    state.currentTurnId ||
-    !state.activityVerified ||
-    state.nativeWorking !== false
-  )
-    return;
-  const ready = (item) =>
-    item.status === "pending" &&
-    item.retryRevision !== state.revision &&
-    (!item.leadReport || !terminalReportHeld(state, item)) &&
-    (!item.reportReceiptKey || (!waitingState(state) && (item.retryReportAt ?? 0) <= Date.now()));
-  const item =
-    state.outbox.find((entry) => entry.kind === "steer" && entry.turnId === null && ready(entry)) ??
-    state.outbox.find((entry) => entry.kind === "queue" && ready(entry));
-  // Older Runtimes keep the intake acknowledgment protocol. New ones keep the
-  // report until the plugin sends a durable, verified native-turn receipt.
-  if (!item || (item.leadReport && state.takenReports.has(item.id))) return;
-  const connection = state.connection;
-  try {
-    await identity($, state);
-  } catch {
-    return;
-  }
-  if (
-    state.connection !== connection ||
-    state.dispatching ||
-    state.pendingSend ||
-    state.unconfirmedReport ||
-    !writable(state) ||
-    state.currentTurnId ||
-    !state.activityVerified ||
-    state.nativeWorking !== false ||
-    !state.outbox.includes(item) ||
-    !ready(item)
-  )
-    return;
-  const pending = {
-    text: item.nativeReportText ?? item.text,
-    requestId: item.requestId,
-    expectedRevision: state.revision,
-    observed: false,
-    competing: false,
-    turnId: null,
-    report: item.leadReport ? item : null,
-    reportAppended: false,
-  };
-  state.pendingSend = pending;
-  state.dispatching = item;
-  item.status = "dispatching";
-  state.dirty = true;
-  let nativeInvoked = false;
-  try {
-    if (item.reportReceiptKey) {
-      const receipt = await $.store.get(item.reportReceiptKey);
-      if (receipt === "delivered") {
-        await loadReportMessageId(state, item, (key) => $.store.get(key));
-        acknowledgeReport(state, item);
-        return;
-      }
-      if (
-        receipt != null &&
-        receipt !== "ready" &&
-        !(receipt === "submitting" && item.reportNotSubmitted)
-      ) {
-        markOutboxUnknown(state, item, pending);
-        return;
-      }
-      item.reportNotSubmitted = true;
-      await $.store.set(item.reportReceiptKey, "submitting");
-      if (
-        state.connection !== connection ||
-        state.revision !== pending.expectedRevision ||
-        pending.competing ||
-        !writable(state) ||
-        waitingState(state) ||
-        terminalReportHeld(state, item)
-      ) {
-        await $.store.set(item.reportReceiptKey, "ready");
-        item.status = "pending";
-        return;
-      }
-      item.reportNotSubmitted = false;
-    }
-    nativeInvoked = true;
-    const submitted = await $.prompt.submit({ text: pending.text, asUser: true });
-    if (!state.outbox.includes(item)) return;
-    if (
-      submitted?.drop &&
-      !item.reportTurnVerified &&
-      !item.nativeReportAppended &&
-      !pending.reportAppended &&
-      (!pending.report || !pending.turnId)
-    ) {
-      // A terminal prompt entered first or a hook refused it. Try again once the
-      // session has changed since this attempt, never in a loop against the same
-      // state. A terminal turn that ran first has already changed it.
-      if (item.reportReceiptKey) {
-        item.reportNotSubmitted = true;
-        await $.store.set(item.reportReceiptKey, "ready");
-      }
-      item.status = "pending";
-      item.retryRevision = pending.reportHeld ? null : pending.expectedRevision;
-    } else if (
-      state.pendingSend === pending &&
-      pending.observed &&
-      !pending.competing &&
-      pending.turnId &&
-      submitted?.text === pending.text
-    ) {
-      if (item.reportReceiptKey) {
-        // The new protocol needs native row attribution as well as turn start.
-        markOutboxUnknown(state, item, pending);
-      } else {
-        if (item.kind === "steer")
-          recordInputMessage(state, item.id, item.requestId, pending.messageId);
-        state.outbox = state.outbox.filter((entry) => entry !== item);
-      }
-    } else {
-      markOutboxUnknown(state, item, pending);
-    }
-  } catch {
-    if (state.outbox.includes(item)) {
-      if (item.reportReceiptKey && (!nativeInvoked || item.reportNotSubmitted)) {
-        item.status = "pending";
-        item.retryReportAt = Date.now() + 5_000;
-      } else markOutboxUnknown(state, item, pending);
-    }
-  } finally {
-    if (state.pendingSend === pending) state.pendingSend = null;
-    if (state.dispatching === item) state.dispatching = null;
-    state.dirty = true;
-  }
-}
-
 async function reportResult($, state, result) {
   if (!state.connection || state.closed) return;
   await request($, state, "/v1/results", {
@@ -2243,6 +2125,12 @@ async function pump($, state, nativeEvent = false) {
       await reportResult($, state, result);
       if (!current()) return;
     }
+    await flushProtectedReportEvidence(state, connection, (body) =>
+      protectedReportRoundTrip($, () =>
+        request($, state, leadReportSubmitPath, { ...lease(state), ...body }),
+      ),
+    );
+    if (!current()) return;
     const lead = leadFeature(state);
     const durableReports = leadReportAcks(state);
     const reportsPaused = leadReportsPaused(state);
@@ -2809,7 +2697,18 @@ async function startBridge($, state) {
   $.clock.every(250, () => flush($, state));
   $.clock.every(250, () => pump($, state));
   // A native submit waits for the turn ending in its hook, so dispatch outside that hook.
-  $.clock.every(250, () => dispatchOutbox($, state));
+  $.clock.every(250, () =>
+    dispatchOutbox($, state, {
+      identity,
+      writable,
+      waitingState,
+      terminalReportHeld,
+      submitRequest: (body) =>
+        protectedReportRoundTrip($, () =>
+          request($, state, leadReportSubmitPath, { ...lease(state), ...body }),
+        ),
+    }),
+  );
   $.clock.every(1_000, () => {
     void refreshTerminalSubagents($, state);
   });
@@ -3015,7 +2914,8 @@ export function register(on) {
         : {}),
     });
     state.dirty = true;
-    if (verifiedReport)
+    protectedReportTurn(state, verifiedReport ?? (matchedPending && pending.report), e.turnId);
+    if (verifiedReport?.reportReceiptKey)
       await confirmReportReceipt(state, verifiedReport, (key, value) => $.store.set(key, value));
     if (state.needsReconnect) void pump($, state, true);
     return next(e);

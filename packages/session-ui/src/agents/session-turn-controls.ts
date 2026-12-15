@@ -181,7 +181,7 @@ export function steerRefusalEndsTurn(
   );
 }
 
-export function sameModelSendState(previous: Live, current: Live) {
+export function sameModelSendOwner(previous: Live, current: Live) {
   return (
     previous.sessionId === current.sessionId &&
     previous.runtimeBootId === current.runtimeBootId &&
@@ -189,7 +189,13 @@ export function sameModelSendState(previous: Live, current: Live) {
     previous.execution?.owner === current.execution?.owner &&
     previous.connectionGeneration === current.connectionGeneration &&
     previous.executionLocation === current.executionLocation &&
-    previous.ownershipReason === current.ownershipReason &&
+    previous.ownershipReason === current.ownershipReason
+  );
+}
+
+export function sameModelSendState(previous: Live, current: Live) {
+  return (
+    sameModelSendOwner(previous, current) &&
     previous.status === current.status &&
     previous.turnId === current.turnId
   );

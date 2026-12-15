@@ -101,6 +101,20 @@ function fixture(serialQueueSupported = true) {
 }
 
 describe("serial send route", () => {
+  it("proves that a Devin send from the previously idle revision never dispatches", async () => {
+    const f = fixture();
+    f.updateLive({
+      revision: f.body.expectedRevision + 1,
+      status: "running",
+      sendEnabled: false,
+    });
+    expect(await f.post({ allowQueue: true })).toMatchObject({
+      status: 409,
+      body: { error: "stale_state", controlOutcome: "not-dispatched" },
+    });
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
   it("forwards the negotiated opt-in even when the runner is already busy", async () => {
     const f = fixture();
     f.updateLive({ status: "running", sendEnabled: false });

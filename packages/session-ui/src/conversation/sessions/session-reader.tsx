@@ -63,6 +63,7 @@ import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-out
 import { isSessionInputControl } from "./pending-controls";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
 import { InlineQueueRecoveryContext } from "./dsh-queue";
+import { sessionAgentCopy } from "./session-agent-copy";
 import type { SessionComposerProps } from "./session-composer";
 import {
   isSessionCodexFollowUnavailable,
@@ -76,6 +77,13 @@ const codexTurnStartRejected = {
   "zh-CN": "Codex 无法开始本轮。",
   "zh-Hant": "Codex 無法開始這一輪。",
   "ja-JP": "Codex がターンを開始できませんでした。",
+};
+
+const queuedSendLabel = {
+  "en-US": "Queued",
+  "zh-CN": "已排队",
+  "zh-Hant": "已加入佇列",
+  "ja-JP": "キューに追加済み",
 };
 
 type ReadState = Parameters<typeof useSessionDetailReadState>[0];
@@ -328,12 +336,18 @@ export function SessionReader({
   const turnStartError =
     !pendingMessage &&
     (!notice ||
-      notice === "accepted" ||
+      (notice === "accepted" && session.noticeSource !== "queue-add") ||
       (notice === "notDispatched" && session.noticeSource === "send" && !noticeReason))
       ? selectedLive?.turnStartError
       : null;
   const queueAgent = managedAgentOf(current?.agent);
   const queueSchedule = latestSessionSchedule(selected, selectedLive, session.capabilities);
+  const queuedNotice =
+    notice === "accepted" && session.noticeSource === "queue-add"
+      ? showsPausedSessionQueue(queueSchedule, selectedLive)
+        ? `${queuedSendLabel[locale]} · ${sessionAgentCopy[locale].queuePaused}`
+        : queuedSendLabel[locale]
+      : undefined;
   const queueProbe =
     online &&
     access?.device?.advancedControl &&
@@ -662,7 +676,8 @@ export function SessionReader({
                 noticeSource={session.noticeSource}
                 noticeReason={turnStartError?.reason ?? noticeReason}
                 noticeText={
-                  turnStartError
+                  queuedNotice ??
+                  (turnStartError
                     ? [codexTurnStartRejected[locale], turnStartError.message]
                         .filter(Boolean)
                         .join(" ")
@@ -673,7 +688,7 @@ export function SessionReader({
                           notice === "uncertain" ||
                           notice === "accepted"
                         ? t[notice]
-                        : undefined
+                        : undefined)
                 }
                 hasSeparateBanner={!!banner}
               />

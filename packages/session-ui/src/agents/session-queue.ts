@@ -24,6 +24,8 @@ export type QueuePanelDescriptor = {
   serial: boolean;
   pendingWithoutStatus: boolean;
   legacyRead?: "approved" | "features";
+  /** This registered queue accepts attachments and history references. */
+  structuredInput?: true;
   automatic?: boolean;
   /** Apply the same item-level action gates as the operations queue. */
   strictItemActions?: true;
@@ -126,6 +128,29 @@ export function queueActionGranted(
       !["add", "update", "resume"].includes(action) ||
       access?.device?.send === true)
   );
+}
+
+export async function readQueueAppendGrant(
+  agent: string | undefined,
+  live: Live,
+  access: Access,
+  read: (agent: LiveSessionAgent) => Promise<SessionCapabilities | undefined>,
+) {
+  if (
+    !isLiveSessionAgent(agent) ||
+    !queueActionGranted(registeredSessionQueue(agent), "add", access)
+  )
+    return;
+  const grants = await read(agent);
+  const queue = registeredSessionQueue(agent, grants?.provider, live.executionMode);
+  const add = grants?.features["queue-add"];
+  if (
+    grants?.sessionId === live.sessionId &&
+    grants.executionMode === live.executionMode &&
+    queueActionGranted(queue, "add", access) &&
+    add?.available === true
+  )
+    return { queue, add, grants };
 }
 
 export function canReadSessionQueue(

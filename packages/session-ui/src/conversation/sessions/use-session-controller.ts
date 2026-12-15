@@ -19,7 +19,6 @@ import {
   isQueuedSendAcknowledgement,
   sessionControlRefusalReason,
   sendAfterSteerTurn,
-  type ControlKind,
   type ControlNotice,
   type SessionMutation,
   type NotDispatchedReason,
@@ -2634,6 +2633,11 @@ export function useSessionController<Words extends ControllerWords>(
     keepOutcomeDraft,
     detachOutcomeDraft,
     settleResources,
+    appendRefusedSend: (agent, state, body) =>
+      dispatchSessionAction(client, agent, "queue-add", {
+        ...body,
+        ...queueAppendEvidence(state, desktop),
+      }),
     setBusy,
     setControlReady,
     setPendingSend,

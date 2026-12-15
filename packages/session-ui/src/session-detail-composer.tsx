@@ -159,7 +159,7 @@ export function SessionDetailComposerNotices({
 }) {
   const showNotice =
     notice &&
-    notice !== "accepted" &&
+    (notice !== "accepted" || noticeSource === "queue-add") &&
     noticeReason !== "antigravity-acp-disabled" &&
     !noticeHandledExternally({
       agent,

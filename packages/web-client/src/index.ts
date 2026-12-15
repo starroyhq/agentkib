@@ -63,6 +63,7 @@ export {
 import { accessRequestPath, readAccessWithStartupRetry, type AccessOptions } from "./access";
 export type { AccessOptions } from "./access";
 export { sessionMessageFits, sessionMessageLimit };
+export { sessionTurnInProgress } from "@agentkib/runtime-protocol";
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
 export { hasOnlyCatalogScanProgress, type IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";

@@ -3992,6 +3992,107 @@ describe("session refresh ownership", () => {
 });
 
 describe("shared embedded conversation", () => {
+  it.each([
+    { paused: false, status: "running" },
+    { paused: true, status: "running" },
+    { paused: true, status: "idle" },
+  ] as const)(
+    "labels a Devin send recovered into the queue ($status, paused=$paused)",
+    async ({ paused, status }) => {
+      const { client, sessions } = fixture(false, {
+        executionMode: "devin-print",
+        runtimeBootId: "runtime",
+        executionLocation: "agentkib",
+      });
+      sessions[0].agent = "devin";
+      const access = client.access.bind(client);
+      vi.spyOn(client, "access").mockImplementation(async (...args) => {
+        const current = await access(...args);
+        return { ...current, device: { ...current.device!, advancedControl: true } };
+      });
+      let changed = false;
+      const readLive = client.live.bind(client);
+      vi.spyOn(client, "live").mockImplementation(async (...args) => {
+        const shown = await readLive(...args);
+        return changed
+          ? {
+              ...shown,
+              status,
+              revision: 2,
+              turnId: status === "running" ? "report" : undefined,
+              sendEnabled: status === "idle",
+              schedule: { revision: 2, paused, reason: paused ? "user-paused" : null },
+            }
+          : shown;
+      });
+      vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
+        sessionId,
+        runtimeBootId: "runtime",
+        executionMode: "devin-print",
+        status: changed ? status : "idle",
+        features: {
+          send: { available: !changed || status === "idle" },
+          "queue-add": { available: true },
+        },
+      }));
+      vi.spyOn(client, "sessionQueue").mockImplementation(async (sessionId) => ({
+        sessionId,
+        data: [],
+        paused,
+        requiresResume: paused,
+      }));
+      const first = deferred<never>();
+      const entered = deferred<void>();
+      const writes: Array<{ path: string; body: unknown }> = [];
+      const perform = client.request.bind(client);
+      vi.spyOn(client, "request").mockImplementation(
+        async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
+          if (path === "send") {
+            writes.push({ path, body });
+            entered.resolve();
+            return first.promise;
+          }
+          if (
+            path === "managed/action" &&
+            (body as { operation?: string })?.operation === "queue-add"
+          )
+            writes.push({ path, body });
+          return perform<T>(path, body, signal);
+        },
+      );
+      render(
+        <EmbeddedConversation
+          client={client}
+          sessionId="first"
+          locale="en-US"
+          onSessionChange={vi.fn()}
+        />,
+      );
+      await screen.findByText("first history");
+      const draft = screen.getByRole("textbox", { name: dictionaries["en-US"].message });
+      fireEvent.change(draft, { target: { value: "Follow up on the report" } });
+      const send = screen.getByRole("button", { name: "Send" });
+      await waitFor(() => expect(send).toBeEnabled());
+      fireEvent.click(send);
+      await entered.promise;
+      await act(async () => {
+        changed = true;
+        first.reject(new ApiError(409, "stale_state", "not-dispatched"));
+      });
+      expect(
+        await screen.findByText(paused ? "Queued · Queue paused" : "Queued", { selector: "p" }),
+      ).toBeVisible();
+      expect(draft).toHaveValue("");
+      expect(writes).toMatchObject([
+        { path: "send", body: { expectedRevision: 1 } },
+        {
+          path: "managed/action",
+          body: { operation: "queue-add", expectedRevision: 2, text: "Follow up on the report" },
+        },
+      ]);
+    },
+  );
+
   it("clears the host selection after archive and can reopen that same record", async () => {
     const { client, sessions } = fixture();
     sessions[0].agent = "codex";

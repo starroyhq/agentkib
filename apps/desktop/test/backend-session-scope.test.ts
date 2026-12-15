@@ -162,6 +162,83 @@ function holdOperation(method: "get" | "update", failure?: Error) {
   };
 }
 
+describe("pinned send on a runtime without send-scope admission", () => {
+  const expectedSendScope = {
+    workspaceId: "origin",
+    runtimeBootId: "runtime-boot",
+    bindingId: "binding",
+  };
+  const scope = { workspaces: ["origin"], expect: { workspaceId: "origin" } };
+
+  it.each(["send", "queue-add"])(
+    "does not pass %s to an adapter that cannot enforce the condition",
+    async (operation) => {
+      const f = await fixture();
+      const handler = vi.spyOn(WebReadRequests.prototype, "managedControl").mockResolvedValue({
+        accepted: true,
+      });
+      const request = { operation, sessionId: f.sessionId, expectedSendScope };
+      const reply = await f.request(request, scope);
+
+      expect(reply.result).toBeUndefined();
+      expect(reply.error?.data).toMatchObject({
+        detail: "runtime_unavailable",
+        stage: "not-dispatched",
+      });
+      expect(handler).not.toHaveBeenCalled();
+
+      const unpinned = await f.request({ operation, sessionId: f.sessionId });
+      expect(unpinned.result).toEqual({ accepted: true });
+      expect(handler).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    { scope: undefined, value: expectedSendScope, detail: "workspace_not_authorized" },
+    {
+      scope: { workspaces: ["origin"], expect: { workspaceId: "destination" } },
+      value: expectedSendScope,
+      detail: "workspace_not_authorized",
+    },
+    {
+      scope,
+      value: { ...expectedSendScope, bindingId: "" },
+      detail: "invalid-request",
+    },
+    {
+      scope,
+      value: { ...expectedSendScope, unexpected: true },
+      detail: "invalid-request",
+    },
+  ])("refuses untrusted or malformed conditions before invoking Claude", async (test) => {
+    const f = await fixture({ sourceAgent: "claude-code" });
+    const handler = vi.spyOn(ClaudeSessionProvider.prototype, "legacy");
+    const reply = await f.request(
+      { operation: "send", sessionId: f.sessionId, expectedSendScope: test.value },
+      test.scope,
+      "claude-code",
+    );
+    expect(reply.result).toBeUndefined();
+    expect(reply.error?.data).toMatchObject({ detail: test.detail, stage: "not-dispatched" });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("refuses a pinned request on the legacy direct RPC channel", async () => {
+    const f = await fixture();
+    const handler = vi.spyOn(WebReadRequests.prototype, "managedControl");
+    const reply = await f.rpc(RUNTIME_METHODS.webRequest, {
+      operation: "send",
+      sessionId: f.sessionId,
+      expectedSendScope,
+    });
+    expect(reply.error?.data).toMatchObject({
+      detail: "workspace_not_authorized",
+      stage: "not-dispatched",
+    });
+    expect(handler).not.toHaveBeenCalled();
+  });
+});
+
 describe("host scope route coverage", () => {
   it.each(["queue-steer", "open-model-picker", "usage-limit-continue", "usage-limit-cancel"])(
     "keeps the legacy %s dispatch and checks its single session for a scoped call",

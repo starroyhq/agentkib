@@ -2853,7 +2853,7 @@ export class TypeScriptBackend {
   #routeSession(method: SessionMethod, params: Record<string, unknown>) {
     const host = readHostSessionRequest(method, params);
     const hostOperation = host?.request.operation;
-    requireHostSessionMethod(method, hostOperation);
+    requireHostSessionMethod(method, host?.request ?? params, host?.scope);
     if (host?.request.operation === "observe-worker" && !host.target && !host.scope)
       return observeOpenedWorker(
         host.request,

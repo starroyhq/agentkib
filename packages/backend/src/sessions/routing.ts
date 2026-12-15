@@ -1,5 +1,6 @@
 import { workspaceResumeConsentSchema } from "../agents/codex/workspace-resume";
 import {
+  parseSendScope,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   REMOTE_CONTROL_OUTCOMES,
@@ -45,7 +46,12 @@ export function isSessionMethod(method: string): method is SessionMethod {
   return sessionMethods.has(method);
 }
 
-export function requireHostSessionMethod(method: SessionMethod, operation: unknown) {
+export function requireHostSessionMethod(
+  method: SessionMethod,
+  request: Record<string, unknown>,
+  scope?: HostSessionRequest["scope"],
+) {
+  const { operation } = request;
   if (
     method !== RUNTIME_METHODS.sessionRequest &&
     (operation === "approval-audit-list" ||
@@ -57,6 +63,25 @@ export function requireHostSessionMethod(method: SessionMethod, operation: unkno
       operation === "codex-workspace-resume-preview")
   )
     throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");
+  if (!Object.hasOwn(request, "expectedSendScope")) return;
+  const expected = parseSendScope(request.expectedSendScope);
+  const refuse = (detail: string) => {
+    throw new RpcFault(
+      REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+      "AgentKib command failed",
+      {
+        detail,
+        stage: REMOTE_CONTROL_OUTCOMES.notDispatched,
+      },
+    );
+  };
+  if (!expected || (operation !== "send" && operation !== "queue-add"))
+    return refuse(REMOTE_ERROR_CONTRACT.invalidInput.ipc.detail);
+  if (scope?.expect?.workspaceId !== expected.workspaceId)
+    return refuse(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc.detail);
+  // The runtime cannot accept a pinned request until the target can enforce it
+  // both at direct dispatch and in the queue transaction.
+  return refuse(REMOTE_ERROR_CODES.runtimeUnavailable);
 }
 
 const hostSessionEnvelope = z.strictObject({

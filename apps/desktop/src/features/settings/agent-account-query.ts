@@ -1,4 +1,4 @@
-import { createContext, useCallback, useMemo, useRef } from "react";
+import { createContext, useCallback, useEffect, useMemo, useRef } from "react";
 import { useQueries, type QueryClient } from "@tanstack/react-query";
 import type {
   LocalAgentAccountLaunch,
@@ -11,9 +11,15 @@ import {
   AGENT_ACCOUNT_PROFILES,
   AGENT_ACCOUNT_PROVIDERS,
   isAgentAccountProvider,
+  resolveUnavailableHintKey,
 } from "./agent-account-login-reasons";
 
-export { AGENT_ACCOUNT_PROFILES, AGENT_ACCOUNT_PROVIDERS, isAgentAccountProvider };
+export {
+  AGENT_ACCOUNT_PROFILES,
+  AGENT_ACCOUNT_PROVIDERS,
+  isAgentAccountProvider,
+  resolveUnavailableHintKey,
+};
 
 export type AgentAccountBlockingReason =
   | "running-turn"
@@ -236,34 +242,63 @@ export function useAgentAccountStatuses({
     return entries;
   }, [providers, queries]);
 
-  const refreshingRef = useRef(false);
-  const refreshAll = useCallback(async () => {
-    if (!available || refreshingRef.current) return;
-    refreshingRef.current = true;
-    try {
-      await Promise.allSettled(
-        providers.map((agent) =>
-          queryClient.refetchQueries(
-            { queryKey: agentAccountKeys.provider(agent), exact: true },
-            { cancelRefetch: false },
-          ),
-        ),
-      );
-    } finally {
-      refreshingRef.current = false;
-    }
-  }, [available, providers, queryClient]);
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef(new Map<LocalAgentAccountProvider, Promise<unknown>>());
+  const queuedFollowUpRef = useRef(new Set<LocalAgentAccountProvider>());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const queued = queuedFollowUpRef.current;
+    return () => {
+      mountedRef.current = false;
+      queued.clear();
+    };
+  }, []);
 
   const refreshProvider = useCallback(
     async (agent: LocalAgentAccountProvider) => {
-      if (!available) return;
-      await queryClient.refetchQueries(
-        { queryKey: agentAccountKeys.provider(agent), exact: true },
-        { cancelRefetch: false },
-      );
+      if (!available || !mountedRef.current) return;
+      const existing = inFlightRef.current.get(agent);
+      if (existing) {
+        // Queue one follow-up read whose start is strictly after this trigger once the in-flight read settles.
+        queuedFollowUpRef.current.add(agent);
+        await existing;
+        return;
+      }
+
+      const loop = (async () => {
+        const key = agentAccountKeys.provider(agent);
+        while (available && mountedRef.current) {
+          const alreadyFetching = queryClient.getQueryState(key)?.fetchStatus === "fetching";
+          await queryClient.refetchQueries(
+            { queryKey: key, exact: true },
+            { cancelRefetch: false },
+          );
+          if (!mountedRef.current) break;
+          // If refetch joined an earlier in-flight read, run one fresh read now.
+          if (alreadyFetching) {
+            queuedFollowUpRef.current.delete(agent);
+            continue;
+          }
+          if (!queuedFollowUpRef.current.delete(agent)) break;
+        }
+      })();
+      inFlightRef.current.set(agent, loop);
+      try {
+        await loop;
+      } finally {
+        if (inFlightRef.current.get(agent) === loop) {
+          inFlightRef.current.delete(agent);
+        }
+      }
     },
     [available, queryClient],
   );
+
+  const refreshAll = useCallback(async () => {
+    if (!available || !mountedRef.current) return;
+    await Promise.allSettled(providers.map((agent) => refreshProvider(agent)));
+  }, [available, providers, refreshProvider]);
 
   const isFetchingAny = queries.some((query) => query.isFetching);
 

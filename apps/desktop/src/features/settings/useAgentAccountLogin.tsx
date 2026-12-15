@@ -19,15 +19,17 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { AGENT_LABELS } from "@/core/agents";
-import type { ConversationSessionSummary } from "@/core/types";
+import type { AgentInstallation, ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
+import { homeKeys } from "@/features/home/home-query";
 import {
   AGENT_ACCOUNT_PROFILES,
   AccountLoginScope,
   agentAccountKeys,
   invalidateAgentAccountStatuses,
   resolveAccountActionState,
+  resolveUnavailableHintKey,
   useAgentAccountStatuses,
   EMPTY_LOCAL_SESSIONS,
   hasDesktopAgentAccount,
@@ -87,7 +89,7 @@ export function useAgentAccountLogin({
 }: {
   sessions?: readonly ConversationSessionSummary[];
   disabledProviders?: ReadonlySet<string>;
-  onLaunchRequested?: () => void;
+  onLaunchRequested?: (agent: LocalAgentAccountProvider) => void;
   onLaunched?: (
     agent: LocalAgentAccountProvider,
     launch: LocalAgentAccountLaunch,
@@ -147,6 +149,8 @@ export function useAgentAccountLogin({
       status,
       loading: false,
     });
+    const installations = client.getQueryData<AgentInstallation[]>(homeKeys.installations());
+    const installed = installations?.find((item) => item.agent === agent)?.installed;
     if (action.kind === "ready") return true;
     if (action.kind === "blocked-running") {
       toast.warning(blockingDescription(action.reason, action.count, tr));
@@ -156,7 +160,7 @@ export function useAgentAccountLogin({
         tr(
           action.kind === "disabled-policy"
             ? "settings.accounts.hint.disabled"
-            : AGENT_ACCOUNT_PROFILES[agent].unavailableHintKey,
+            : resolveUnavailableHintKey(agent, status, installed),
         ),
       );
     }
@@ -177,7 +181,7 @@ export function useAgentAccountLogin({
     setPending(null);
     if (!canLaunch(agent)) return;
     // External login can take focus or unmount the composer before the launch settles.
-    onLaunchRequested?.();
+    onLaunchRequested?.(agent);
     let result: LocalAgentAccountLaunch;
     try {
       result = await launch.mutateAsync(agent);
@@ -234,6 +238,7 @@ export function InlineAccountLoginButton({
   busy?: boolean;
 }) {
   const { tr } = useI18n();
+  const client = useOptionalQueryClient();
   const runningCount = login.runningCountFor(agent);
   const disabledByPolicy = !!login.disabled?.has(agent);
   const providers = useMemo(() => [agent], [agent]);
@@ -244,6 +249,8 @@ export function InlineAccountLoginButton({
     [refreshProvider, agent],
   );
   const entry = byAgent[agent];
+  const installations = client.getQueryData<AgentInstallation[]>(homeKeys.installations());
+  const installed = installations?.find((item) => item.agent === agent)?.installed;
   const action = resolveAccountActionState({
     runningCount,
     disabledByPolicy,
@@ -259,7 +266,7 @@ export function InlineAccountLoginButton({
   const reason = blocked
     ? blockingDescription(action.reason, action.count, tr)
     : action.kind === "unavailable"
-      ? tr(profile.unavailableHintKey)
+      ? tr(resolveUnavailableHintKey(agent, entry?.data, installed))
       : action.kind === "disabled-policy"
         ? tr("settings.accounts.hint.disabled")
         : undefined;

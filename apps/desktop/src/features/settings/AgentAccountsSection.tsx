@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useMemo, useRef } from "react";
 import {
   Check,
   CircleAlert,
@@ -20,6 +20,7 @@ import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import { useDisabledLocalSessionProviders } from "@/features/agents/agent-provider-policy";
+import { useHomeInstallations } from "@/features/home/home-query";
 import { useConversationCatalog } from "@/features/sessions/conversation-catalog";
 import { cn } from "cn";
 import {
@@ -27,6 +28,7 @@ import {
   AGENT_ACCOUNT_PROVIDERS,
   hasDesktopAgentAccount,
   resolveAccountActionState,
+  resolveUnavailableHintKey,
   useAgentAccountStatuses,
   type AgentAccountStatusSnapshot,
 } from "./agent-account-query";
@@ -34,6 +36,10 @@ import { settingsTargetId } from "./components/SettingsLayout";
 import { blockingDescription, useAgentAccountLogin } from "./useAgentAccountLogin";
 
 const FOREGROUND_REFRESH_THROTTLE_MS = 2_000;
+
+function hasDesktopAgentInstallations(): boolean {
+  return typeof globalThis.window?.agentkibDesktop?.home?.agentInstallations === "function";
+}
 
 export function AgentAccountsSection({
   sessions: explicitSessions,
@@ -65,6 +71,14 @@ function DesktopAgentAccountsSection({
   const sessions = explicitSessions ?? catalog.sessions;
   const policyDisabled = useDisabledLocalSessionProviders(explicitDisabledProviders === undefined);
   const disabledProviders = explicitDisabledProviders ?? policyDisabled;
+  const installations = useHomeInstallations(hasDesktopAgentInstallations());
+  const installedByAgent = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const item of installations.data ?? []) {
+      map.set(item.agent, item.installed);
+    }
+    return map;
+  }, [installations.data]);
 
   const { byAgent, isFetchingAny, refreshAll } = useAgentAccountStatuses();
   const showRefreshing = useDelayedBusy(isFetchingAny);
@@ -74,6 +88,9 @@ function DesktopAgentAccountsSection({
   const login = useAgentAccountLogin({
     sessions,
     disabledProviders,
+    onLaunchRequested: () => {
+      pendingForegroundRefresh.current = true;
+    },
     onLaunched: () => {
       pendingForegroundRefresh.current = true;
     },
@@ -140,6 +157,7 @@ function DesktopAgentAccountsSection({
               key={agent}
               agent={agent}
               status={status}
+              installed={installedByAgent.get(agent)}
               loading={loading}
               failed={Boolean(entry?.isError && !status)}
               actionState={actionState}
@@ -162,6 +180,7 @@ function DesktopAgentAccountsSection({
 function AgentAccountRow({
   agent,
   status,
+  installed,
   loading,
   failed,
   actionState,
@@ -170,6 +189,7 @@ function AgentAccountRow({
 }: {
   agent: LocalAgentAccountProvider;
   status?: AgentAccountStatusSnapshot;
+  installed?: boolean;
   loading: boolean;
   failed: boolean;
   actionState: ReturnType<typeof resolveAccountActionState>;
@@ -177,11 +197,12 @@ function AgentAccountRow({
   onSignIn: (trigger?: HTMLElement) => void;
 }) {
   const { tr } = useI18n();
+  const subtextId = useId();
   const profile = AGENT_ACCOUNT_PROFILES[agent];
   const isApp = profile.launcher === "application";
   const showSpinner = useDelayedBusy(loading || launching);
   const badge = statusPresentation(agent, status, loading, failed, tr);
-  const subtext = rowSubtext(agent, status, actionState, tr);
+  const subtext = rowSubtext(agent, status, installed, actionState, tr);
   const blocked = actionState.kind === "blocked-running";
   const buttonDisabled = actionState.kind !== "ready" || launching;
   const actionLabel = isApp ? tr("settings.accounts.openApp") : tr("settings.accounts.signIn");
@@ -203,6 +224,7 @@ function AgentAccountRow({
           <h3 className="truncate font-heading text-sm font-semibold">{AGENT_LABELS[agent]}</h3>
           {subtext && (
             <p
+              id={subtextId}
               className={cn(
                 "truncate text-xs",
                 blocked ? "text-amber-800 dark:text-amber-300" : "text-muted-foreground",
@@ -231,6 +253,7 @@ function AgentAccountRow({
           className="h-8 px-2.5 text-xs"
           variant={status?.state === "signed-out" ? "default" : "outline"}
           disabled={buttonDisabled}
+          aria-describedby={subtext ? subtextId : undefined}
           aria-label={tr("settings.accounts.actionAria", {
             action: actionLabel,
             agent: AGENT_LABELS[agent],
@@ -336,6 +359,7 @@ function statusPresentation(
 function rowSubtext(
   agent: LocalAgentAccountProvider,
   status: AgentAccountStatusSnapshot | undefined,
+  installed: boolean | undefined,
   actionState: ReturnType<typeof resolveAccountActionState>,
   tr: ReturnType<typeof useI18n>["tr"],
 ): string | undefined {
@@ -347,7 +371,7 @@ function rowSubtext(
     return blockingDescription(actionState.reason, actionState.count, tr);
   }
   if (actionState.kind === "unavailable") {
-    return tr(profile.unavailableHintKey);
+    return tr(resolveUnavailableHintKey(agent, status, installed));
   }
   if (profile.idleHintKey) {
     return tr(profile.idleHintKey);

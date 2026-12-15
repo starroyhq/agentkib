@@ -19,15 +19,15 @@ afterEach(async () => {
   for (const close of cleanup.splice(0)) await close();
 });
 
-function account(userId: string) {
+function account(userId: string, workspaceId = "workspace", sessionId = "login") {
   return {
-    activeSessionId: "login",
+    activeSessionId: sessionId,
     sessions: [
       {
-        sessionId: "login",
+        sessionId,
         isActive: true,
         userId,
-        selectedWorkspaceAccountId: "workspace",
+        selectedWorkspaceAccountId: workspaceId,
       },
     ],
   };
@@ -53,7 +53,18 @@ async function fixture(
       limitEnded: () => undefined,
       home: () => dataDir,
       readAccountLimit,
-      ...(withAccount && { readAccount, accountSalt: () => "fixture-local-salt" }),
+      ...(withAccount && {
+        readAccount,
+        accountSalt: () => "fixture-local-salt",
+        readColdLeadQuota: async (id: string) => {
+          const readIdentity = options.readAccount ?? readAccount;
+          const readQuota = options.readAccountLimit ?? readAccountLimit;
+          const before = await readIdentity(id);
+          const quota = await readQuota(id);
+          const after = await readIdentity(id);
+          return { before, quota, after };
+        },
+      }),
       reloadIdleRunner: async () => undefined,
       ...options,
     });
@@ -125,7 +136,7 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
     await expect(noAccount.limits.refreshWorker("session", "cold-lead")).resolves.toBe(false);
     const current = await fixture(true);
     await expect(current.limits.refreshWorker("session", "cold-lead")).resolves.toBe(true);
-    expect(current.readAccount).toHaveBeenCalledTimes(1);
+    expect(current.readAccount).toHaveBeenCalledTimes(2);
     expect(current.readAccountLimit).toHaveBeenCalledTimes(1);
     expect(current.controlSession).not.toHaveBeenCalled();
   });
@@ -146,6 +157,77 @@ describe("Codex quota reads after a terminal usage-limit error", () => {
     await expect(result).resolves.toBe(false);
     expect(current.controlSession).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["wrong workspace", "other-workspace"],
+    ["empty quota account", ""],
+    ["unknown quota account shape", {}],
+  ])("keeps a cold lead paused when quota has %s", async (_label, accountId) => {
+    const current = await fixture(true, {
+      readAccountLimit: async () => ({ ordinaryUsageAllowed: true, accountId }),
+    });
+    await expect(current.limits.refreshWorker("session", "cold-lead")).resolves.toBe(false);
+    expect(current.controlSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no account field on an older CLI", {}],
+    ["null account field", { accountId: null }],
+    ["matching workspace account", { accountId: "workspace" }],
+  ])("accepts ordinary usage when stable account evidence has %s", async (_label, extra) => {
+    const current = await fixture(true, {
+      readAccountLimit: async () => ({ ordinaryUsageAllowed: true, ...extra }),
+    });
+    await expect(current.limits.refreshWorker("session", "cold-lead")).resolves.toBe(true);
+    expect(current.readAccount).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["blank active session", account("user", "workspace", " ")],
+    ["empty user", account("")],
+    ["blank workspace account", account("user", "  ")],
+  ])("rejects a cold quota check with a %s", async (_label, identity) => {
+    const current = await fixture(true, { readAccount: async () => identity });
+    await expect(current.limits.refreshWorker("session", "cold-lead")).resolves.toBe(false);
+  });
+
+  it.each([
+    ["session", account("fixture-original", "workspace", "new-login")],
+    ["user", account("different-user")],
+    ["workspace", account("fixture-original", "changed-workspace")],
+  ])("does not use a quota read spanning a change of %s", async (_label, newAccount) => {
+    const readAccount = vi
+      .fn()
+      .mockResolvedValueOnce(account("fixture-original"))
+      .mockResolvedValueOnce(newAccount);
+    const current = await fixture(true, { readAccount });
+    await expect(current.limits.refreshWorker("session", "cold-lead")).resolves.toBe(false);
+  });
+
+  it.each([
+    ["account switch", "unknown", false],
+    ["unspecified update", undefined, false],
+    ["routing discovery", "workspaceRoutingReady", true],
+  ])(
+    "binds a pending cold check across a native %s notification",
+    async (_label, reason, allowed) => {
+      const started = Promise.withResolvers<void>();
+      const quota = Promise.withResolvers<{ ordinaryUsageAllowed: boolean }>();
+      const current = await fixture(true, {
+        readAccountLimit: () => {
+          started.resolve();
+          return quota.promise;
+        },
+      });
+      const result = current.limits.refreshWorker("session", "cold-lead");
+      await started.promise;
+      current.limits.observeAccountUpdate(reason);
+      quota.resolve({ ordinaryUsageAllowed: true });
+      await expect(result).resolves.toBe(allowed);
+      if (!allowed)
+        await expect(current.limits.refreshWorker("session", "cold-lead")).resolves.toBe(true);
+    },
+  );
 
   it("keeps a cold lead paused through an incomplete or quota-blocked account response", async () => {
     for (const quota of [{}, { ordinaryUsageAllowed: false }]) {

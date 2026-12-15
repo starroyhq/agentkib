@@ -2581,7 +2581,6 @@ export class TypeScriptBackend {
       return result;
     });
   }
-
   readonly #workerObserver = workerObserver(() => this.#orchestration);
 
   #laneHost(store: BackendStore, dataDir: string, claudeBootId: string): LaneHost {
@@ -2690,6 +2689,8 @@ export class TypeScriptBackend {
         ),
       refreshWorkerUsageLimit: (id, scope) =>
         this.#withWebRead((owner) => owner.refreshWorkerUsageLimit(id, session(id)?.agent, scope)),
+      coldLeadQuotaAvailable: (id) =>
+        !!this.#webRead?.sessionProviders.get(session(id)?.agent)?.refreshWorkerUsageLimit,
       observe: async (sessionId) => {
         const bridge = dsh(sessionId);
         if (bridge) return bridge.live(sessionId, false);

@@ -24,7 +24,13 @@ import {
   type UsageLimitView,
 } from "../../usage-limit";
 import { usageLimitAccountChanged, usageLimitAccountKey } from "../../sessions/usage-limit-account";
-import type { CodexAppServerSession } from "./codex-app-server";
+import {
+  CODEX_ACCOUNT_LIMIT_METHOD,
+  CODEX_ACCOUNT_LIMIT_PARAMS,
+  CODEX_ACCOUNT_SESSIONS_METHOD,
+  codexAccountUpdateChangesIdentity,
+  type CodexAppServerSession,
+} from "./codex-app-server";
 import type { EndedTurn } from "./codex-external-turns";
 import { codexUserTaskRequestId } from "./codex-worker-command";
 import { codexCredentialVersion } from "./codex-send-auth";
@@ -50,15 +56,14 @@ type CodexUsageLimitDependencies = {
   home(): string;
   readAccountLimit(sessionId: string): Promise<unknown>;
   readAccount?(sessionId: string): Promise<unknown>;
+  readColdLeadQuota?(sessionId: string): Promise<unknown>;
   accountSalt?(): string;
   target?(sessionId: string): { stored: object | null; indexed?: { archived?: boolean } | null };
   endedTurns?(sessionId: string): Promise<EndedTurn[]>;
   reloadIdleRunner(sessionId: string): Promise<void>;
 };
 
-export const CODEX_ACCOUNT_LIMIT_METHOD = "account/rateLimits/read";
-export const CODEX_ACCOUNT_LIMIT_PARAMS = { excludeResetCreditDetails: true };
-export const CODEX_ACCOUNT_SESSIONS_METHOD = "accountSession/list";
+export { CODEX_ACCOUNT_LIMIT_METHOD, CODEX_ACCOUNT_LIMIT_PARAMS, CODEX_ACCOUNT_SESSIONS_METHOD };
 const localUsageLimitOwner = (deviceId: string): boolean =>
   isLocalCodexSender(deviceId || undefined) || deviceId === PROJECT_AGENT_LOCAL_OWNER;
 const THIRTY_MINUTES_MS = 30 * 60_000;
@@ -84,17 +89,55 @@ type HostQueueSender = {
   revoked?: true;
 };
 
-export function codexUsageLimitAccount(read: unknown, salt: () => string): string | null {
-  if (!isObject(read) || typeof read.activeSessionId !== "string" || !Array.isArray(read.sessions))
-    return null;
-  const current = read.sessions.find(
+function nonblankAccountField(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function activeCodexUsageAccount(read: unknown) {
+  if (
+    !isObject(read) ||
+    !nonblankAccountField(read.activeSessionId) ||
+    !Array.isArray(read.sessions)
+  )
+    return;
+  const [current, duplicate] = read.sessions.filter(
     (value: unknown) =>
       isObject(value) && value.sessionId === read.activeSessionId && value.isActive === true,
   );
-  return typeof current?.userId === "string" &&
-    typeof current.selectedWorkspaceAccountId === "string"
-    ? usageLimitAccountKey(salt(), "codex", [current.userId, current.selectedWorkspaceAccountId])
+  if (
+    duplicate ||
+    !nonblankAccountField(current?.userId) ||
+    !nonblankAccountField(current.selectedWorkspaceAccountId)
+  )
+    return;
+  return {
+    sessionId: read.activeSessionId,
+    userId: current.userId,
+    workspace: current.selectedWorkspaceAccountId,
+  };
+}
+
+export function codexUsageLimitAccount(read: unknown, salt: () => string): string | null {
+  const current = activeCodexUsageAccount(read);
+  return current
+    ? usageLimitAccountKey(salt(), "codex", [current.userId, current.workspace])
     : null;
+}
+
+function coldLeadQuotaAllowed(evidence: unknown): boolean {
+  if (!isObject(evidence) || !isObject(evidence.quota)) return false;
+  const before = activeCodexUsageAccount(evidence.before);
+  const after = activeCodexUsageAccount(evidence.after);
+  // A reply without an accountId still needs matching active identities on the same connection.
+  return (
+    !!before &&
+    !!after &&
+    before.sessionId === after.sessionId &&
+    before.userId === after.userId &&
+    before.workspace === after.workspace &&
+    (evidence.quota.accountId == null || evidence.quota.accountId === after.workspace) &&
+    evidence.quota.ordinaryUsageAllowed === true
+  );
 }
 
 export class CodexUsageLimits {
@@ -406,6 +449,12 @@ export class CodexUsageLimits {
     }
   }
 
+  observeAccountUpdate(reason: unknown): void {
+    // Keychain changes can leave the credentials file watermark unchanged.
+    if (codexAccountUpdateChangesIdentity(reason)) this.#emptyLeadChecks.clear();
+    this.observeAccount(true);
+  }
+
   observeAccount(nativeUpdate = false): void {
     try {
       this.#restore();
@@ -449,13 +498,15 @@ export class CodexUsageLimits {
     const check = {
       version,
       retryAt: Infinity,
-      result: (async () => {
-        const [quota, key] = await Promise.all([
-          this.dependencies.readAccountLimit(id).catch(() => null),
-          this.#readAccountKey(id, version),
-        ]);
-        return !!key && isObject(quota) && quota.ordinaryUsageAllowed === true && current();
-      })().catch(() => false),
+      result: Promise.resolve()
+        .then(async (): Promise<boolean> => {
+          if (this.#emptyLeadChecks.get(id) !== check || !current()) return false;
+          const evidence = await this.dependencies.readColdLeadQuota?.(id);
+          return (
+            this.#emptyLeadChecks.get(id) === check && current() && coldLeadQuotaAllowed(evidence)
+          );
+        })
+        .catch(() => false),
     };
     this.#emptyLeadChecks.set(id, check);
     void check.result.then((matched) => {
@@ -686,6 +737,7 @@ export class CodexUsageLimits {
       saveManagedUsageLimit(this.dependencies.dataDir, sessionId, stored, savedAt);
     }
     clearTimeout(held?.timer);
+    if (limit) this.#emptyLeadChecks.delete(sessionId);
     if (!limit) this.#limits.delete(sessionId);
     else {
       const timer =

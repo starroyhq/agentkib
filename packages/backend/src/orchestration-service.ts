@@ -1,4 +1,9 @@
-import { verifyColdCodexQuota } from "./orchestration/codex-quota-recovery";
+import {
+  needsColdCodexProof,
+  recoverCodexLeadQuota,
+  retainColdQuotaPause,
+  type LeadUsageHold,
+} from "./orchestration/codex-quota-recovery";
 import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
@@ -364,10 +369,7 @@ export class OrchestrationService {
   #missingTerminalSamples = new Map<string, number>();
 
   /** Usage-limit holds observed in this host run. */
-  #leadUsageHolds = new Map<
-    string,
-    { resumeWhen: "native-reset" | "user" | "native-ready"; needsUser: boolean }
-  >();
+  #leadUsageHolds = new Map<string, LeadUsageHold>();
 
   constructor(
     dataDir: string,
@@ -847,7 +849,8 @@ export class OrchestrationService {
     });
     this.#reportWake.schedule(sessionId);
     if (reason !== "usage-limit") {
-      this.#leadUsageHolds.delete(sessionId);
+      if (this.#leadUsageHolds.get(sessionId)?.coldUntil === undefined)
+        this.#leadUsageHolds.delete(sessionId);
       this.#readyUsageHolds.delete(sessionId);
       this.#endedUsageHolds.delete(sessionId);
     }
@@ -868,10 +871,18 @@ export class OrchestrationService {
     workspaceId?: string,
   ): Lead {
     this.#requireProvider(this.lanes.session(sessionId)?.agent);
-    this.registry.updateReports(sessionId, (lead, keys) => {
+    const hold = this.#leadUsageHolds.get(sessionId);
+    const recheckQuota = this.registry.updateReports(sessionId, (lead, keys) => {
       const scope = this.#effectiveScope(lead, workspaceId);
       requireLeadWorkspaces(scope, authorizedWorkspaceIds);
       lead.scope = scope;
+      if (
+        (lead.reason === "usage-limit" || hold?.coldUntil !== undefined) &&
+        needsColdCodexProof(this.lanes, sessionId, hold)
+      ) {
+        lead.deviceId = deviceId;
+        return retainColdQuotaPause(lead);
+      }
       const report = openReportBatch(lead);
       if (report && lead.paused)
         sealReportBatch(report, (batch) => this.#appendLiveReportDetails(lead, keys, batch));
@@ -890,7 +901,8 @@ export class OrchestrationService {
     this.#readyUsageHolds.delete(sessionId);
     this.#endedUsageHolds.delete(sessionId);
     this.lanes.resumeDueUsageLimit?.(sessionId);
-    this.#kickReports(sessionId, Date.now(), true, true);
+    if (recheckQuota) void this.#checkReportRecovery(sessionId).catch(() => undefined);
+    else this.#kickReports(sessionId, Date.now(), true, true);
     this.#kickReviews();
     return this.registry.get(sessionId)!;
   }
@@ -921,11 +933,14 @@ export class OrchestrationService {
     const current = this.registry.get(sessionId);
     void this.#reportTransfers?.recheck(current).catch(() => undefined);
     if (current?.reason !== "usage-limit") return;
-    if (this.#endedUsageHolds.delete(sessionId)) {
+    const hold = this.#leadUsageHolds.get(sessionId);
+    if (
+      this.#endedUsageHolds.delete(sessionId) &&
+      !needsColdCodexProof(this.lanes, sessionId, hold)
+    ) {
       this.#releaseUsageHold(sessionId, Date.now());
       return;
     }
-    const hold = this.#leadUsageHolds.get(sessionId);
     const live = await this.#state(sessionId);
     if (this.#closed || this.#leadUsageHolds.get(sessionId) !== hold) return;
     if (live?.executionMode === "dsh-follower") {
@@ -949,22 +964,7 @@ export class OrchestrationService {
       this.#releaseUsageHold(sessionId, Date.now());
       return;
     }
-    if (live?.executionMode !== "codex-managed") return;
-    const limit = workerLimit(live);
-    if (limit) {
-      const needsUser = limit.continueAt === null && limit.manual !== null;
-      if (!hold || hold.needsUser !== needsUser) {
-        this.#leadUsageHolds.set(sessionId, {
-          resumeWhen: needsUser ? "user" : "native-reset",
-          needsUser,
-        });
-        this.delegationChanged();
-      }
-      return;
-    }
-    if (live.usageLimit !== null || live.ownershipReason != null) return;
-    if (live.sendEnabled !== true && live.stopEnabled !== true) return;
-    if (!hold && !(await verifyColdCodexQuota(this.lanes, this.registry, current))) return;
+    if (!(await recoverCodexLeadQuota(this, current, live, this.#leadUsageHolds))) return;
     if (!this.#closed && !this.leadLimited(sessionId))
       this.#releaseUsageHold(sessionId, Date.now());
   }
@@ -994,6 +994,7 @@ export class OrchestrationService {
       )
         return false;
       // Wait for the person's native send before using its next control revision.
+      if (hold?.coldUntil !== undefined) return retainColdQuotaPause(lead);
       if (lead.reason === "usage-limit") return true;
       resumeAfterStop = lead.resumeOnMessage === true;
       lead.paused = false;
@@ -1005,6 +1006,7 @@ export class OrchestrationService {
     });
     if (resumeAfterStop) this.lanes.resumeDueUsageLimit?.(sessionId);
     if (waitForUsage) {
+      if (needsColdCodexProof(this.lanes, sessionId, hold)) return;
       this.#leadUsageHolds.set(sessionId, {
         resumeWhen: dsh ? "native-ready" : "native-reset",
         needsUser: false,

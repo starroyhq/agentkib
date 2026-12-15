@@ -2685,6 +2685,198 @@ describe("a Codex Project Agent's thread", () => {
     });
   }
 
+  async function coldCodexLeadWithReports(userId = "test-user", workspaceId = "test-account") {
+    const f = fixture();
+    const id = f.summary.id;
+    const device = "fixture";
+    writeFileSync(path.join(f.home, "auth.json"), "isolated synthetic login");
+    f.intercept((method) => {
+      if (method === "accountSession/list")
+        return {
+          activeSessionId: "login",
+          sessions: [
+            {
+              sessionId: "login",
+              isActive: true,
+              userId,
+              selectedWorkspaceAccountId: workspaceId,
+            },
+          ],
+        };
+    });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.servers.at(-1)!.complete();
+    await f.live();
+    const reportId = randomUUID();
+    const registry = new LeadRegistry(f.root, "before-restart");
+    registry.create({
+      sessionId: id,
+      deviceId: device,
+      createdAt: new Date().toISOString(),
+      paused: true,
+      reason: "usage-limit",
+      scope: defaultLeadScope([f.summary.workspace_id]),
+    });
+    registry.update(id, (lead) => {
+      lead.reportDeliveries = [{ reportId, text: "Retained Worker report" }];
+    });
+    await f.web.closeAsync();
+    const web = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
+      CODEX_HOME: f.home,
+      HOME: f.root,
+      PATH: f.bin,
+    });
+    cleanups.push(() => web.closeAsync());
+    const live = () => web.request({ operation: "live", sessionId: id, experimentalEnabled: true });
+    const delivered = Promise.withResolvers<void>();
+    const reports = reportControls({ ...f, web, live });
+    const service = new OrchestrationService(
+      f.root,
+      "after-restart",
+      {
+        live,
+        control: (value) => web.managedControl(value),
+        events: async () => [],
+        session: (sessionId) =>
+          sessionId === id
+            ? { agent: "codex", workspaceId: f.summary.workspace_id, title: null }
+            : null,
+        managed: async () => true,
+        workspaces: () => [{ id: f.summary.workspace_id, name: "Fixture" }],
+        refreshWorkerUsageLimit: (sessionId, scope) =>
+          web.refreshWorkerUsageLimit(sessionId, "codex", scope),
+        coldLeadQuotaAvailable: (sessionId) => sessionId === id,
+      },
+      (sessionId) => sessionId === id,
+      (sessionId, deviceId, text, guard, reportId, _timing, options) =>
+        reports.send(sessionId, deviceId, text, guard, reportId, options),
+      undefined,
+      undefined,
+      () => {
+        if (
+          !service.registry
+            .get(id)
+            ?.reportDeliveries?.some((report) => report.reportId === reportId)
+        )
+          delivered.resolve();
+      },
+    );
+    cleanups.push(() => service.close());
+    const waiting = () =>
+      service.registry.get(id)?.reportDeliveries?.map((report) => report.reportId);
+    const nativeStarts = () => f.requests.filter(({ method }) => method === "turn/start").slice(1);
+    return {
+      f,
+      id,
+      device,
+      web,
+      live,
+      service,
+      nativeStarts,
+      waiting,
+      reportId,
+      delivered: delivered.promise,
+    };
+  }
+
+  it.each([
+    { userId: "test-user", workspace: "test-account", quotaAccount: "other-account" },
+    { userId: "", workspace: "test-account", quotaAccount: "test-account" },
+    { userId: "test-user", workspace: "", quotaAccount: "test-account" },
+  ])(
+    "keeps cold Codex reports held without matching identity ($userId, $workspace, $quotaAccount)",
+    async ({ userId, workspace, quotaAccount }) => {
+      const { f, id, service, nativeStarts, waiting, reportId } = await coldCodexLeadWithReports(
+        userId,
+        workspace,
+      );
+      f.setRateLimits({ ordinaryUsageAllowed: true, accountId: quotaAccount });
+      await service.catchUp();
+      expect(service.leadPauseReason(id)).toBe("usage-limit");
+      expect(waiting()).toEqual([reportId]);
+      expect(nativeStarts()).toHaveLength(0);
+    },
+  );
+
+  it.each(["send", "queue-add"] as const)(
+    "keeps cold Codex reports held after a personal %s was not dispatched",
+    async (operation) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const { f, id, device, web, live, service, nativeStarts, waiting, reportId, delivered } =
+        await coldCodexLeadWithReports();
+      const coldReads = vi.spyOn(web, "refreshWorkerUsageLimit");
+      f.setRateLimits({ ordinaryUsageAllowed: false, accountId: "test-account" });
+      if (operation === "queue-add") await service.catchUp();
+      expect(waiting()).toEqual([reportId]);
+      const state = await live();
+      service.laneControlled(id, operation);
+      expect(
+        await web.managedControl({
+          operation,
+          sessionId: id,
+          requestId: randomUUID(),
+          deviceId: device,
+          runtimeBootId: state.runtimeBootId,
+          expectedRevision: Number(state.revision) + 1_000,
+          experimentalEnabled: true,
+          text: "Personal test message",
+        }),
+      ).toMatchObject({ controlOutcome: "not-dispatched" });
+      await service.catchUp();
+      expect(coldReads).toHaveBeenCalledTimes(operation === "queue-add" ? 2 : 1);
+      expect(service.leadPauseReason(id)).toBe("usage-limit");
+      expect(waiting()).toEqual([reportId]);
+      expect(nativeStarts()).toEqual([]);
+
+      f.setRateLimits({ ordinaryUsageAllowed: true, accountId: "test-account" });
+      vi.setSystemTime(Date.now() + 61_000);
+      await service.catchUp();
+      await delivered;
+      expect(nativeStarts()).toEqual([
+        expect.objectContaining({
+          params: expect.objectContaining({
+            clientUserMessageId: reportId,
+          }),
+        }),
+      ]);
+      await service.catchUp();
+      expect(nativeStarts()).toHaveLength(1);
+      expect(waiting()).toEqual([]);
+    },
+  );
+
+  it("shows a user action when cold Codex quota checks expire and rechecks before releasing reports", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { f, id, device, service, nativeStarts, waiting, reportId, delivered } =
+      await coldCodexLeadWithReports();
+    f.setRateLimits({ ordinaryUsageAllowed: false, accountId: "test-account" });
+    await service.catchUp();
+    expect(await service.overview(id)).toMatchObject({ recovering: true });
+    const reads = () => f.methods.filter((method) => method === "account/rateLimits/read").length;
+    const opened = Date.now();
+    vi.setSystemTime(opened + 60_000);
+    await service.catchUp();
+    expect(reads()).toBe(2);
+    vi.setSystemTime(opened + 5 * 60_000);
+    await service.catchUp();
+    expect(service.roles().get(id)).toMatchObject({ paused: true, requiresUser: true });
+    expect(await service.overview(id)).not.toHaveProperty("recovering");
+    vi.setSystemTime(opened + 24 * 60 * 60_000);
+    await service.catchUp();
+    expect(reads()).toBe(2);
+    expect(nativeStarts()).toHaveLength(0);
+    expect(waiting()).toEqual([reportId]);
+
+    f.setRateLimits({ ordinaryUsageAllowed: true, accountId: "test-account" });
+    expect(service.resume(id, device).reason).toBe("usage-limit");
+    await delivered;
+    expect(reads()).toBe(3);
+    expect(nativeStarts()).toHaveLength(1);
+    await service.catchUp();
+    expect(nativeStarts()).toHaveLength(1);
+    expect(waiting()).toEqual([]);
+  });
+
   it("queues an idle Codex Lead report after native input on the authorized connection", async () => {
     const f = fixture(true);
     const sessionId = f.summary.id;

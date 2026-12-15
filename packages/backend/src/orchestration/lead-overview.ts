@@ -1,3 +1,4 @@
+import type { ProjectAgentWorkerEligibility } from "@agentkib/runtime-protocol";
 import { ANTIGRAVITY_ACP_DISABLED } from "../agents/antigravity/acp-enabled";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "../orchestration-service";
@@ -13,7 +14,7 @@ type OverviewSource = {
   matchesWorkspace(lane: Lane, live?: Live): boolean;
   enabledProvider(agent: Lane["agent"]): boolean;
   readState(id: string): Promise<{ live: Live; reason?: string }>;
-  eligibility(lane: Lane, live: Live): Promise<unknown>;
+  eligibility(lane: Lane, live: Live): Promise<ProjectAgentWorkerEligibility>;
   settings(lane: Lane, live: Live): Promise<unknown>;
   leadLimitNeedsUser(sessionId: string): boolean;
   reportWait(lead: Lead, visibleLaneIds?: ReadonlySet<string>): LeadReportWait | undefined;
@@ -50,6 +51,14 @@ export async function leadOverview(
           ? await source.readState(lane.sessionId)
           : { live: null, reason: undefined };
       if (authorized && !source.matchesWorkspace(lane, live)) return;
+      const eligibility =
+        enabled && lanes.projectAgentRole ? await source.eligibility(lane, live) : undefined;
+      const stopEnabled =
+        eligibility &&
+        !eligibility.availability.available &&
+        eligibility.availability.reason === ANTIGRAVITY_ACP_DISABLED
+          ? eligibility.actions.stop === true
+          : typeof live?.turnId === "string" && live.stopEnabled === true;
       return {
         lane,
         live,
@@ -59,11 +68,8 @@ export async function leadOverview(
           status: workerStatus(live, "panel"),
           ...(stateReason ? { stateReason } : {}),
           // Whether a turn runs that the person can stop from the panel.
-          stopEnabled: typeof live?.turnId === "string" && live.stopEnabled === true,
-          ...(enabled &&
-            lanes.projectAgentRole && {
-              eligibility: await source.eligibility(lane, live),
-            }),
+          stopEnabled,
+          ...(eligibility && { eligibility }),
           ...(enabled &&
             lanes.personSend && {
               continuation: await workerContinuation(registry, lanes, lead, lane, live).catch(

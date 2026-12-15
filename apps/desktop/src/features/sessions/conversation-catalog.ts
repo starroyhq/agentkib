@@ -26,6 +26,7 @@ import { applySessionTitlePreview, subscribeSessionTitlePreviews } from "./sessi
 import {
   isStaleCatalogRead,
   mergeCatalogSessions,
+  withoutCatalogReadScope,
   retryStaleCatalogRead,
   SESSION_CATALOG_RUNTIME_CHANGED,
   SESSION_CATALOG_TODOS_CHANGED,
@@ -147,8 +148,8 @@ function resetConversationCatalog() {
 function keepCatalogScope() {
   if (stopReadScope) return;
   stopReadScope = subscribeDesktopReadScope(() => {
-    // Local history remains readable on this computer. Only account-owned
-    // receipts and obsolete responses must disappear at the identity boundary.
+    // Keep local history visible but discard receipts and the previous scope's
+    // activity baseline. A normal catalog merge would restore the old time.
     generation++;
     invalidation++;
     pending = undefined;
@@ -157,12 +158,7 @@ function keepCatalogScope() {
     resetBackgroundRefresh();
     observationError = undefined;
     useConversationCatalogStore.setState((current) => ({
-      sessions: mergeCatalogSessions(
-        current.sessions,
-        current.sessions.map((session) =>
-          session.readState ? { ...session, readState: undefined } : session,
-        ),
-      ),
+      sessions: current.sessions.map(withoutCatalogReadScope),
       ready: false,
       refreshing: false,
       failure: undefined,

@@ -189,6 +189,16 @@ export class SessionStore {
         );
     return rows.map(sessionRow);
   }
+  indexedSessionIds(workspaceId: string, agent: Agent): string[] {
+    const table = sessionTable(workspaceId);
+    return this.sql
+      .rows(
+        `SELECT id FROM ${table} WHERE workspace_id=? AND agent=? AND ${visibleClassification(table)}`,
+        workspaceId,
+        agent,
+      )
+      .map((row) => String(row.id));
+  }
   registeredCatalogScope(id: string) {
     const row = this.sql.one(
       `SELECT s.workspace_id,w.canonical_path,s.agent,s.availability

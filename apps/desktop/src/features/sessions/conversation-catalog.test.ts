@@ -799,6 +799,74 @@ describe("desktop conversation catalog", () => {
     expectRows();
   });
 
+  it.each(["continuous", "recreated", "reclassified"])(
+    "replays activity against a slow desktop snapshot only for a continuous identity (%s)",
+    async (change) => {
+      const { bridge, emit } = fixture();
+      const early = "2026-12-14T01:00:00Z";
+      const late = "2026-12-14T09:00:00Z";
+      const scope = { sessionId: "s", workspaceId: "workspace", auxiliary: false };
+      const row = {
+        id: "s",
+        workspace_id: "workspace",
+        title: "Current",
+        agent: "codex" as const,
+        availability: "readable" as const,
+        archived: false,
+        sidechain: false,
+        updated_at: early,
+      };
+      const response = (record: typeof row) =>
+        snapshot([], { workspaces: [{ id: "workspace" }], sessions: [record], indexEnabled: true });
+      const original = {
+        ...row,
+        title: "Original",
+        origin: change === "reclassified" ? "auxiliary" : "interactive",
+        updated_at: change === "recreated" ? late : early,
+      };
+      vi.mocked(bridge.request).mockResolvedValue(response(original));
+      const view = renderHook(() => useConversationCatalog(true));
+      await act(async () => {
+        await refreshConversationCatalog({ joinPending: true });
+      });
+      let finish!: (response: DesktopConversationResponse) => void;
+      vi.mocked(bridge.request).mockReturnValueOnce(new Promise((done) => (finish = done)));
+      let read!: Promise<unknown>;
+      act(() => {
+        read = refreshConversationCatalog();
+      });
+      const publish = (seq: number, update: ConversationCatalogPatch["updates"][number]) =>
+        act(() =>
+          emit(
+            catalogInvalidation(seq, {
+              domains: ["catalog"],
+              catalogPatch: { updates: [update] },
+            }),
+          ),
+        );
+      if (change === "recreated") {
+        publish(1, { ...scope, removed: true });
+        expect(view.result.current.sessions).toEqual([]);
+        publish(2, { ...scope, row });
+        expect(view.result.current.sessions[0]).toMatchObject(row);
+      } else {
+        publish(1, { ...scope, auxiliary: change === "reclassified", updatedAt: late });
+        expect(view.result.current.sessions[0]?.updated_at).toBe(late);
+      }
+      await act(async () => {
+        finish(response(change === "recreated" ? original : row));
+        await read;
+      });
+      const expected = { ...row, updated_at: change === "continuous" ? late : early };
+      expect(view.result.current.sessions[0]).toMatchObject(expected);
+      vi.mocked(bridge.request).mockResolvedValue(response(row));
+      await act(async () => {
+        await refreshConversationCatalog();
+      });
+      expect(view.result.current.sessions[0]).toMatchObject(expected);
+    },
+  );
+
   it("keeps scoped upserts and tombstones across an older partial snapshot", async () => {
     const { bridge, emit } = fixture();
     const workspaces = [{ id: "workspace", name: "Workspace", path: "/workspace" }];
@@ -1297,7 +1365,10 @@ it("clears account read cursors immediately and refuses an old catalog after swi
           id: "s",
           workspace_id: "w",
           agent: "codex",
-          title: "Same session",
+          title: version,
+          updated_at: version.startsWith("account-a")
+            ? "2026-12-14T09:00:00Z"
+            : "2026-12-14T01:00:00Z",
           availability: "readable",
           archived: false,
           sidechain: false,
@@ -1343,7 +1414,11 @@ it("clears account read cursors immediately and refuses an old catalog after swi
       finish(response("account-a-late"));
       await prior;
     });
-    expect(view.result.current.sessions[0]?.readState?.version).toBe("account-b");
+    expect(view.result.current.sessions[0]).toMatchObject({
+      title: "account-b",
+      readState: { version: "account-b" },
+      updated_at: "2026-12-14T01:00:00Z",
+    });
     view.unmount();
     act(() => {
       status = profile("account-c");

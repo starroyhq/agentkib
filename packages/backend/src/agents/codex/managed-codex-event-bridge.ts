@@ -26,6 +26,14 @@ type TurnSource = {
   clock?: TerminalClock;
   conflict?: boolean;
 };
+type StartReply = {
+  threadId: string | null;
+  owner: Owner;
+  priorSource: TurnSource | undefined;
+  received: Promise<void>;
+  pending: boolean;
+  turn?: JsonObject;
+};
 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -38,6 +46,7 @@ export class ManagedCodexEventBridge {
   #streamDirty = false;
   #checkpointTimer?: ReturnType<typeof setTimeout>;
   #source?: TurnSource;
+  #startReply?: StartReply;
 
   constructor(
     readonly session: CodexAppServerSession,
@@ -126,18 +135,78 @@ export class ManagedCodexEventBridge {
     }
   }
 
-  acceptStartedTurn(id: string, revision: number, startedAt?: unknown) {
+  async requestTurnStart(params: unknown, beforeDispatch: () => void, timeoutMs?: number) {
+    let finishReply!: () => void;
+    const received = new Promise<void>((resolve) => {
+      finishReply = resolve;
+    });
+    let reply: StartReply | undefined;
+    try {
+      const result = await this.session.request(
+        "turn/start",
+        params,
+        () => {
+          beforeDispatch();
+          reply = this.#startReply = {
+            threadId: this.state.nativeId,
+            owner: this.terminalOwner(),
+            priorSource: this.#source,
+            received,
+            pending: true,
+          };
+        },
+        timeoutMs,
+      );
+      if (reply && isObject(result) && isObject(result.turn) && result.turn.status === "inProgress")
+        reply.turn = result.turn;
+      return result;
+    } finally {
+      if (reply) reply.pending = false;
+      finishReply();
+    }
+  }
+
+  observeStartedTurn(
+    turn: { id?: unknown; status?: unknown; startedAt?: unknown },
+    revision = this.state.revision,
+  ) {
+    const { id, status, startedAt } = turn;
+    if (typeof id !== "string" || status !== "inProgress") return;
+    const threadId = this.state.nativeId;
+    if (this.state.turnId === id) {
+      const source = this.#source;
+      if (
+        source?.id === id &&
+        source.threadId === threadId &&
+        source.owner === this.terminalOwner()
+      )
+        this.#recordStart(source, startedAt);
+      return;
+    }
+    if (
+      this.state.turnId !== null ||
+      this.state.status !== "idle" ||
+      this.state.lastTurnId === id ||
+      this.state.revision !== revision
+    )
+      return;
     this.state.acceptStartedTurn(id, revision);
-    if (this.state.nativeId) this.#start(this.state.nativeId, id, startedAt);
+    if (threadId) this.#start(threadId, id, startedAt);
   }
 
   #start(threadId: string, id: string, startedAt: unknown) {
     const source = this.#source;
     if (source && source.id === id && source.threadId === threadId) {
-      source.startedAt ??= startedAt;
+      if (source.owner === this.terminalOwner()) this.#recordStart(source, startedAt);
       return;
     }
     this.#source = { id, threadId, startedAt, owner: this.terminalOwner() };
+  }
+
+  #recordStart(source: TurnSource, startedAt: unknown) {
+    if (startedAt == null) return;
+    if (source.startedAt == null) source.startedAt = startedAt;
+    else if (source.startedAt !== startedAt) source.conflict = true;
   }
 
   /** Capture at intake, before a queued write can outlive the assignment. All
@@ -187,29 +256,46 @@ export class ManagedCodexEventBridge {
         source.conflict = true;
     }
     if (!source.clock || clock.source === "native") source.clock = clock;
-    return (activeTurn: string | null) =>
-      activeTurn === source.id &&
-      !source.conflict &&
-      !this.#closed &&
-      (!verified || verified.ownerCurrent()) &&
-      this.session.connected &&
-      this.state.nativeId === threadId &&
-      this.state.turnId === null &&
-      this.state.lastTurnId === source.id &&
-      this.state.lastTurnOutcome === status &&
-      source.owner === this.terminalOwner() &&
-      (source.startedAt == null ||
-        (typeof source.startedAt === "number" &&
-          source.startedAt >= 0 &&
-          source.clock &&
-          Math.floor(source.startedAt) <= Math.floor(source.clock.atMs / 1000)))
-        ? source.clock
-        : undefined;
+    const reply = this.#matchingStartReply(source);
+    if (reply) this.#recordStart(source, turn.startedAt);
+    return {
+      reply,
+      source,
+      read: (activeTurn: string | null) =>
+        activeTurn === source.id &&
+        !source.conflict &&
+        !this.#closed &&
+        (!verified || verified.ownerCurrent()) &&
+        this.session.connected &&
+        this.state.nativeId === threadId &&
+        this.state.turnId === null &&
+        this.state.lastTurnId === source.id &&
+        this.state.lastTurnOutcome === status &&
+        source.owner === this.terminalOwner() &&
+        (source.startedAt == null ||
+          (typeof source.startedAt === "number" &&
+            source.startedAt >= 0 &&
+            source.clock &&
+            Math.floor(source.startedAt) <= Math.floor(source.clock.atMs / 1000)))
+          ? source.clock
+          : undefined,
+    };
+  }
+
+  #matchingStartReply(source: TurnSource) {
+    const reply = this.#startReply;
+    if (
+      reply?.threadId === source.threadId &&
+      reply.owner === source.owner &&
+      reply.priorSource !== source &&
+      (reply.pending || reply.turn?.id === source.id)
+    )
+      return reply;
   }
 
   #enqueue(value: unknown, verified?: VerifiedEnd): void {
     if (this.#closed || this.ignore?.(value)) return;
-    const readClock = this.#capture(value, verified);
+    const terminal = this.#capture(value, verified);
     this.#queue(async () => {
       if (this.ignore?.(value) || (verified && (this.#closed || !verified.current()))) return;
       const activeTurn = this.state.turnId;
@@ -232,13 +318,22 @@ export class ManagedCodexEventBridge {
         const observed = verified?.replyText
           ? { ...result, turnReply: verified.replyText }
           : result;
+        // The reply and terminal can reach the same stdout read. Settle the
+        // clock against the originating request before delivering the terminal.
+        const reply = terminal?.reply;
+        if (terminal && reply) {
+          if (reply.pending) await reply.received;
+          if (reply.turn?.id === terminal.source.id)
+            this.#recordStart(terminal.source, reply.turn.startedAt);
+          else terminal.source.conflict = true;
+        }
         this.onApplied?.(
           value,
-          readClock
+          terminal
             ? {
                 ...observed,
                 get terminalClock() {
-                  return readClock(activeTurn);
+                  return terminal.read(activeTurn);
                 },
               }
             : observed,

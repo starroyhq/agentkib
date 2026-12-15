@@ -115,7 +115,6 @@ export function SessionDirectoryTrailing({
         remoteReadStateMarkSupported={remoteReadStateMarkSupported}
         sidebar={{
           local,
-          isMacOS: document.documentElement.dataset.platform === "macos",
           onOpenWorkspace,
           onOpenFork,
         }}

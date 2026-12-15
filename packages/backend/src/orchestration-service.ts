@@ -55,7 +55,8 @@ import {
   boundRoleProbe,
   externalWorker,
   leadEligibility,
-  readWorkerEligibility,
+  readWorkerRole,
+  workerEligibility,
 } from "./project-agent-eligibility";
 import { reviewLeadPause, type WorkerReview } from "./worker-review/model";
 import { WorkerReviewRuntime } from "./worker-review/runtime";
@@ -488,12 +489,12 @@ export class OrchestrationService {
     return leadEligibility(facts);
   }
 
-  #workerEligibility = (
+  #workerEligibility = async (
     id: string,
     agent: LaneAgent | undefined,
     purpose: ProviderRolePurpose,
     live?: Record<string, unknown> | null,
-  ) => readWorkerEligibility(this.lanes, id, agent, purpose, live);
+  ) => workerEligibility(agent, await readWorkerRole(this.lanes, id, agent, purpose, live), live);
 
   designate(input: {
     sessionId: string;
@@ -583,9 +584,9 @@ export class OrchestrationService {
       workers.map(async (id) => {
         access.require(id);
         const summary = this.#workerSession(id);
-        const { availability } = await this.#workerEligibility(id, summary.agent, "assign");
-        if (!availability.available) throw new Error(availability.reason);
-        return { ...summary, id };
+        const role = await readWorkerRole(this.lanes, id, summary.agent, "assign");
+        if (role.reason) throw new Error(role.reason);
+        return { ...summary, id, verifyAssignment: role.verifyAssignment };
       }),
     );
     admission?.throwIfAborted();
@@ -615,6 +616,7 @@ export class OrchestrationService {
             const current = this.#workerSession(worker.id);
             if (current.agent !== worker.agent || current.workspaceId !== worker.workspaceId)
               throw new Error(REMOTE_ERROR_CODES.workerAssignmentChanged);
+            worker.verifyAssignment?.();
             while (names.has(`worker-${number}`)) number++;
             const name = `worker-${number++}`;
             return this.#newLane(name, worker.id, worker.workspaceId, worker.agent);

@@ -44,7 +44,11 @@ export function workerEligibility(
       !["unsupported", "disconnected", "outcome-unknown"].includes(String(live.status)),
   };
   for (const operation of supported)
-    actions[operation] = reason ? false : live ? enabled[operation] : null;
+    actions[operation] = reason
+      ? operation === "stop" && facts.canStopCurrentTurn === true && enabled.stop
+      : live
+        ? enabled[operation]
+        : null;
   return { executionSide, actions, availability: roleAvailability(reason) };
 }
 
@@ -68,17 +72,17 @@ export function externalWorker(live: Record<string, unknown> | null): boolean {
   );
 }
 
-export async function readWorkerEligibility(
+export async function readWorkerRole(
   lanes: Pick<LaneHost, "projectAgentRole" | "managed">,
   id: string,
   agent: LaneAgent | undefined,
   purpose: ProviderRolePurpose,
   live?: Record<string, unknown> | null,
-) {
+): Promise<ProviderRoleFacts> {
   const read = lanes.projectAgentRole?.(id, "worker", live, purpose);
-  const facts = read
-    ? await boundRoleProbe(read)
-    : await boundRoleProbe(
+  return read
+    ? boundRoleProbe(read)
+    : boundRoleProbe(
         (WORKER_CAPABILITIES[agent ?? "codex"].requiresReachability
           ? (lanes.managed?.(id) ?? Promise.resolve(false))
           : Promise.resolve(true)
@@ -87,5 +91,4 @@ export async function readWorkerEligibility(
           reason: managed ? undefined : codes.workerNotControllable,
         })),
       );
-  return workerEligibility(agent, facts, live);
 }

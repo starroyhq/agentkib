@@ -147,7 +147,9 @@ async function setup(workers: string[]) {
       workers,
     });
   await assign();
-  const nativeId = vi.fn((id: string) => (id === workerA ? "native-a" : undefined));
+  const nativeId = vi.fn((id: string): string | undefined =>
+    id === workerA ? "native-a" : undefined,
+  );
   const bridge = {
     nativeId,
     endedTurns: history,

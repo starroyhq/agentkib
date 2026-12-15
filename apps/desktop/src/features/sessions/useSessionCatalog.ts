@@ -5,10 +5,10 @@ import { api } from "@/core/api";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { homeKeys, useOptionalQueryClient } from "@/features/home/home-query";
 import { catalogReadError } from "./catalog-read-error";
-import { sortSessions } from "./session-catalog";
 import {
   isStaleCatalogRead,
   mergeCatalogSessions,
+  withoutCatalogReadScope,
   queuedSessionRead,
   sessionListOptions,
   sessionStatusOptions,
@@ -16,17 +16,13 @@ import {
   advanceSessionQueryGeneration,
   sessionQueryGeneration,
 } from "./session-query";
-import {
-  desktopReadScope,
-  subscribeDesktopReadScope,
-  useDesktopReadScope,
-} from "./read-state-scope";
+import { subscribeDesktopReadScope } from "./read-state-scope";
+import { useWorkspaceSessionLists } from "./useWorkspaceSessionLists";
 
 const indexContexts = new WeakMap<
   object,
   {
     host: unknown;
-    identityKey?: string;
     scanned: Map<string, number>;
   }
 >();
@@ -49,22 +45,14 @@ export function useSessionCatalog(
   const { tr } = useI18n();
   const client = useOptionalQueryClient();
   const [runtimeRevision, setRuntimeRevision] = useState(0);
-  const scope = useDesktopReadScope();
-  const host = globalThis.window?.desktopConversation ?? globalThis.window?.agentkibDesktop;
   const workspaceKey = JSON.stringify([...new Set(workspaces.map(({ id }) => id))].sort());
-  const key = JSON.stringify([workspaceKey, scope.key, runtimeRevision]);
   const ids = useMemo(() => JSON.parse(workspaceKey) as string[], [workspaceKey]);
-  const context = indexContexts.get(client);
-  const sameHost = !context || context.host === host;
-  const sameIdentity = context?.identityKey === scope.identityKey;
-  const observedIds = enabled && indexEnabled && sameHost ? ids : [];
-  const lists = useQueries(
-    {
-      queries: observedIds.map((id) => sessionListOptions(client, id)),
-    },
+  const { scope, host, sameHost, sameScope, lists, records } = useWorkspaceSessionLists(
     client,
+    enabled && indexEnabled ? ids : [],
   );
-  const records = sortSessions(lists.flatMap((query) => query.data ?? []));
+  const key = JSON.stringify([workspaceKey, scope.key, runtimeRevision]);
+  const observedIds = enabled && indexEnabled && sameHost ? ids : [];
   const statuses = useQueries(
     { queries: observedIds.map((id) => sessionStatusOptions(client, id)) },
     client,
@@ -72,6 +60,14 @@ export function useSessionCatalog(
   const controller = useRef<AbortController | undefined>(undefined);
   const operation = useRef<Promise<void> | undefined>(undefined);
   const [completed, setCompleted] = useState({ key: "", workspaces: new Set<string>() });
+  const [snapshot, setSnapshot] = useState(() => ({
+    host,
+    runtimeRevision,
+    indexEnabled,
+    scopeKey: scope.key,
+    sessions: records,
+    usable: records.length > 0,
+  }));
   useEffect(() => {
     if (!indexEnabled) {
       advanceSessionQueryGeneration(client);
@@ -82,50 +78,17 @@ export function useSessionCatalog(
       return;
     }
     const old = indexContexts.get(client);
-    if (old && old.host !== host) {
-      advanceSessionQueryGeneration(client);
+    if (!old || old.host !== host) indexContexts.set(client, { host, scanned: new Map() });
+    const stopScope = subscribeDesktopReadScope(() => {
+      // Scans are owned by each observer and may outlive a cancelled list read.
       controller.current?.abort();
-      void client.cancelQueries({ queryKey: homeKeys.continuationsRoot() });
-      client.removeQueries({ queryKey: homeKeys.continuationsRoot() });
-    }
-    const current = {
-      host,
-      identityKey: desktopReadScope().identityKey,
-      scanned: old && old.host === host ? old.scanned : new Map<string, number>(),
-    };
-    indexContexts.set(client, current);
-    const scrub = (restartReads = true) => {
-      if (restartReads) {
-        advanceSessionQueryGeneration(client);
-        controller.current?.abort();
-        operation.current = undefined;
-        void client.cancelQueries({ queryKey: homeKeys.continuationsRoot() });
-      }
-      current.identityKey = desktopReadScope().identityKey;
-      for (const query of client
-        .getQueryCache()
-        .findAll({ queryKey: homeKeys.continuationsRoot() })) {
-        const data = query.state.data;
-        if (Array.isArray(data))
-          query.setData(
-            data.map((session: unknown) =>
-              session && typeof session === "object" && "readState" in session
-                ? { ...session, readState: undefined }
-                : session,
-            ),
-            { updatedAt: query.state.dataUpdatedAt, manual: true },
-          );
-        query.setState({ error: null, status: data === undefined ? "pending" : "success" });
-      }
-    };
-    if (!old) scrub(false);
-    else if (old.identityKey !== current.identityKey) scrub();
-    const stopScope = subscribeDesktopReadScope(scrub);
+      operation.current = undefined;
+    });
     const resetRuntime = () => {
       advanceSessionQueryGeneration(client);
       controller.current?.abort();
       operation.current = undefined;
-      current.scanned.clear();
+      indexContexts.get(client)?.scanned.clear();
       void client.cancelQueries({ queryKey: homeKeys.continuationsRoot() });
       for (const query of client
         .getQueryCache()
@@ -267,7 +230,7 @@ export function useSessionCatalog(
       current.abort();
       operation.current = undefined;
     };
-  }, [enabled, indexEnabled, ids, key, mutateAsync, performSync]);
+  }, [enabled, indexEnabled, host, ids, key, mutateAsync, performSync]);
   const errors: Record<string, string> = {};
   let errorUpdatedAt = 0;
   for (const [index, id] of observedIds.entries()) {
@@ -276,7 +239,7 @@ export function useSessionCatalog(
         error: sync.variables?.key === key && !sync.isPending ? sync.data?.[id] : undefined,
         at: sync.submittedAt,
       },
-      ...(sameIdentity
+      ...(sameScope
         ? [statuses[index], lists[index]].map((query) => ({
             error: query?.error,
             at: query?.errorUpdatedAt ?? 0,
@@ -333,23 +296,21 @@ export function useSessionCatalog(
   const incompleteSources = indexStatuses
     .filter((status) => status.freshness !== "fresh")
     .map((status) => ({ workspaceId: status.workspace_id, agent: status.agent }));
-  const [snapshot, setSnapshot] = useState(() => ({
-    host,
-    runtimeRevision,
-    indexEnabled,
-    sessions: records as ConversationSessionSummary[],
-    usable: records.length > 0,
-  }));
   const sameSnapshot =
     snapshot.host === host &&
     snapshot.runtimeRevision === runtimeRevision &&
     snapshot.indexEnabled &&
     indexEnabled;
-  const retained = sameSnapshot
-    ? snapshot.sessions.every((session) => ids.includes(session.workspace_id))
+  // A partial read retains private rows outside the shared query cache.
+  // Both merges must start from the same reader's baseline.
+  const baseline = !sameSnapshot
+    ? emptySessions
+    : snapshot.scopeKey === scope.key
       ? snapshot.sessions
-      : snapshot.sessions.filter((session) => ids.includes(session.workspace_id))
-    : emptySessions;
+      : snapshot.sessions.map(withoutCatalogReadScope);
+  const retained = baseline.every((session) => ids.includes(session.workspace_id))
+    ? baseline
+    : baseline.filter((session) => ids.includes(session.workspace_id));
   const pendingSources = retained
     .filter(
       (session) =>
@@ -364,14 +325,7 @@ export function useSessionCatalog(
       : indexEnabled && sameHost
         ? mergeCatalogSessions(retained, records, [...incompleteSources, ...pendingSources])
         : emptySessions;
-  const safeSessions = mergeCatalogSessions(
-    sameSnapshot ? snapshot.sessions : emptySessions,
-    projected.map((session) =>
-      (scope.ready && sameIdentity) || !session.readState
-        ? session
-        : { ...session, readState: undefined },
-    ),
-  );
+  const safeSessions = mergeCatalogSessions(baseline, projected);
   const trustedUsable =
     indexEnabled &&
     sameHost &&
@@ -387,6 +341,7 @@ export function useSessionCatalog(
     snapshot.host !== host ||
     snapshot.runtimeRevision !== runtimeRevision ||
     snapshot.indexEnabled !== indexEnabled ||
+    snapshot.scopeKey !== scope.key ||
     snapshot.sessions !== safeSessions ||
     snapshot.usable !== trustedUsable
   )
@@ -394,6 +349,7 @@ export function useSessionCatalog(
       host,
       runtimeRevision,
       indexEnabled,
+      scopeKey: scope.key,
       sessions: safeSessions,
       usable: trustedUsable,
     });

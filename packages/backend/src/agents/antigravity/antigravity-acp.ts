@@ -461,6 +461,13 @@ export class AntigravityAcp {
       !this.#shared || this.#shared.busy || this.#pending.size > 0 || this.#permissions.size > 0
     );
   }
+  get allSlotsAwaitingApproval(): boolean {
+    return (
+      this.#shared?.allSlotsHeldBy((id) =>
+        [...this.#permissions.values()].some((p) => p.sessionId === id),
+      ) ?? false
+    );
+  }
   /** An unidentified native session is never adopted by retrying its create. */
   get unconfirmedCreate(): boolean {
     return this.#newUnconfirmed;
@@ -820,17 +827,18 @@ export class AntigravityAcp {
         if (this.#shared) {
           const session = fields.sessionId;
           if (!this.#acceptUpdate(session, update)) return;
-          // Limit silence, not total turn length. A pending permission owns an infinite deadline.
           const prompt = this.#activePrompt(session);
           if (
             prompt &&
             prompt.generation === this.#shared.generation(session) &&
             !this.#cancelled.has(session) &&
-            Number.isFinite(prompt.expiresAt) &&
-            prompt.expiresAt > performance.now() &&
-            promptProgress(prompt, update)
-          )
-            prompt.expiresAt = this.#promptDeadline();
+            prompt.expiresAt > performance.now()
+          ) {
+            // Approval pauses the clock, but repeated tool snapshots must still be recognized afterward.
+            const progressed = promptProgress(prompt, update);
+            if (progressed && Number.isFinite(prompt.expiresAt))
+              prompt.expiresAt = this.#promptDeadline();
+          }
           return {
             type: "session-update",
             sessionId: fields.sessionId,

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { managedSessionHasPendingCommands } from "../../managed-ledger";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import type { AntigravityAttachOptions } from "./antigravity-managed-runner";
 import { isRecord } from "./antigravity-frame-value";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import { duringAntigravityAttachment } from "./attachment-gate";
@@ -293,6 +294,29 @@ export class AntigravityAttachmentLifecycle {
         throw new AcpUndispatchedError("session-open-elsewhere");
       return current;
     };
+    const recoveryWrite: AntigravityAttachOptions["recoveryWrite"] =
+      target.closedLease && recovery
+        ? (operation, lease) => {
+            if (lease !== target.closedLease) throw new AcpUndispatchedError("session-unavailable");
+            const guard = recovery.continuation(
+              lease,
+              () => {
+                verifyAttachment();
+                if (operation === "attach") verify();
+              },
+              recovery.deadline,
+            );
+            if (operation !== "attach") return guard;
+            return {
+              ...guard,
+              submit: (write) =>
+                guard.submit(() => {
+                  write();
+                  recovery.markResume();
+                }),
+            };
+          }
+        : undefined;
     let record: AntigravityRunnerRecord | undefined;
     const { runner, lease } = await connectAntigravityWithLease(
       this.host.dataDir,
@@ -316,30 +340,7 @@ export class AntigravityAttachmentLifecycle {
         leadTools: leadTools ?? undefined,
         config: this.state.settings.saved(nativeId),
         confirmSettings: true,
-        recoveryWrite:
-          target.closedLease && recovery
-            ? (operation, lease) => {
-                if (lease !== target.closedLease)
-                  throw new AcpUndispatchedError("session-unavailable");
-                const guard = recovery.continuation(
-                  lease,
-                  () => {
-                    verifyAttachment();
-                    if (operation === "attach") verify();
-                  },
-                  recovery.deadline,
-                );
-                if (operation !== "attach") return guard;
-                return {
-                  ...guard,
-                  submit: (write) =>
-                    guard.submit(() => {
-                      write();
-                      recovery.markResume();
-                    }),
-                };
-              }
-            : undefined,
+        recoveryWrite,
         verifyManagedWrite: target.binding
           ? (operation) => {
               verifyAttachment();
@@ -388,7 +389,19 @@ export class AntigravityAttachmentLifecycle {
       this.#runners.set(sessionId, record);
       return record;
     } catch (error) {
-      runner.close();
+      if (!recoveryWrite) runner.close();
+      else if (runner.sharedLease) {
+        try {
+          // An unpublished attachment still needs a fresh permit for its cleanup frame.
+          await runner.closeShared(
+            undefined,
+            undefined,
+            recoveryWrite("settings", runner.sharedLease),
+          );
+        } catch {
+          // Keep the session lease for an unconfirmed attachment until transport exit.
+        }
+      }
       throw error;
     }
   }

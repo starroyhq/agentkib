@@ -19,8 +19,10 @@ import { pathToFileURL } from "node:url";
 import { expect, it, vi, onTestFinished } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravityCreationCapacity } from "../../../packages/backend/src/agents/antigravity/creation-capacity";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
+import { AntigravitySessionSettings } from "../../../packages/backend/src/agents/antigravity/session-settings-store";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
@@ -34,6 +36,7 @@ import {
   dispatchManagedCommand,
   finishManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
+import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
 import {
   defaultLeadScope,
   LeadRegistry,
@@ -2772,6 +2775,101 @@ it.each([
         .entries.flatMap(({ attempts }) => attempts.map(({ status }) => status)),
     ).toEqual([accepted ? "confirmed" : method === "session/resume" ? "closed" : "unknown"]);
     if (accepted) await f.finishTurn(sessionId);
+  },
+);
+
+it.each([
+  ["expired ticket", "operation-busy"],
+  ["retired lease", "session-open-elsewhere"],
+  ["settings save failure", "session-unavailable"],
+] as const)(
+  "checks cleanup authority after successful settings readback and %s",
+  async (failure, reason) => {
+    const f = fixture(false, false, undefined, 5_000);
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const neighbor = await f.create();
+    const neighborId = f.nativeId(neighbor.sessionId);
+    const neighborTurn = (await f.live(neighbor.sessionId)).turnId;
+    expect(neighborTurn).not.toBeNull();
+    f.appendTrajectory(f.nativeId(sessionId));
+    const live = await f.live(sessionId);
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("fixture binding is not active");
+
+    const clock = vi.spyOn(performance, "now");
+    const reserveSend = AntigravitySharedProcess.prototype.reserveSend;
+    let deadline: number | undefined;
+    vi.spyOn(AntigravitySharedProcess.prototype, "reserveSend").mockImplementationOnce(
+      async function (this: AntigravitySharedProcess, ...args: Parameters<typeof reserveSend>) {
+        const held = await reserveSend.apply(this, args);
+        deadline = held.ticket.deadline;
+        return held;
+      },
+    );
+    const start = f.writes.length;
+    const frames = () => f.writes.slice(start).map(({ method }) => method);
+    const initialized = [
+      "session/close",
+      "session/resume",
+      "session/set_config_option",
+      "session/set_config_option",
+    ];
+    const connect = AntigravityManagedRunner.connect;
+    vi.spyOn(AntigravityManagedRunner, "connect").mockImplementationOnce(async (...args) => {
+      const runner = await connect.apply(AntigravityManagedRunner, args);
+      expect(frames()).toEqual(initialized);
+      if (failure === "expired ticket") {
+        if (deadline === undefined) throw new Error("fixture did not reserve a send ticket");
+        clock.mockReturnValue(deadline);
+      } else if (failure === "retired lease") {
+        expect(competingRecoveryWrite(f, sessionId, "lease")).toBe("available");
+        expect(f.activeLease()?.state).toBe("retired");
+      } else {
+        vi.spyOn(AntigravitySessionSettings.prototype, "save").mockImplementationOnce(() => {
+          throw new Error("session-unavailable");
+        });
+      }
+      return runner;
+    });
+
+    try {
+      await expect(sendDuringSharedReload(f, sessionId, live)).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason,
+      });
+    } finally {
+      clock.mockRestore();
+    }
+    const progressed = Promise.withResolvers<void>();
+    f.publish.mockImplementation((id, type, payload) => {
+      if (
+        id === neighbor.sessionId &&
+        type === "text-delta" &&
+        payload.text === "Neighbor still runs"
+      )
+        progressed.resolve();
+    });
+    f.reply(neighborId, "Neighbor still runs");
+    await progressed.promise;
+    expect(await f.live(neighbor.sessionId)).toMatchObject({
+      status: "running",
+      turnId: neighborTurn,
+    });
+    expect(f.launches()).toBe(1);
+    expect(frames()).toEqual(
+      failure === "settings save failure" ? [...initialized, "session/close"] : initialized,
+    );
+    expect(f.binding(sessionId)).toEqual(binding);
+    expect(
+      new AntigravityRecoveryLedger(f.web.dataDir)
+        .list({ bindingHostId: binding.binding.hostId })
+        .entries.flatMap(({ attempts }) => attempts.map(({ status }) => status)),
+    ).toEqual(["unknown"]);
+    const acquire = () => acquireManagedSessionLease(f.web.dataDir, sessionId)();
+    if (failure === "settings save failure") expect(acquire).not.toThrow();
+    else expect(acquire).toThrow("session-managed-by-another-runtime");
   },
 );
 

@@ -78,13 +78,26 @@ import {
   readWorkerReportMessageIds,
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
+import { ownFixturePtys } from "./fixtures/owned-pty-fixture";
 import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
 
 const cleanups: (() => void | Promise<void>)[] = [];
+const ptyScopes: ReturnType<typeof ownFixturePtys>[] = [];
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  const errors: unknown[] = [];
+  // Stop the independent REPLs even if closing the Web facade fails or is still waiting for one.
+  for (const entry of await Promise.allSettled(ptyScopes.splice(0).map((scope) => scope.close())))
+    if (entry.status === "rejected") errors.push(entry.reason);
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    try {
+      await cleanup();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
   vi.restoreAllMocks();
   vi.useRealTimers();
+  if (errors.length) throw new AggregateError(errors, "Devin fixture cleanup failed");
 });
 
 type Event = { sessionId: string; type: string; payload: Record<string, unknown> };
@@ -129,6 +142,8 @@ function fixture(
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-devin-web-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const ptys = ownFixturePtys(root);
+  ptyScopes.push(ptys);
   const workspace = path.join(root, "workspace"),
     bin = path.join(root, "bin");
   mkdirSync(workspace);
@@ -155,7 +170,7 @@ if [ "$1" = "acp" ]; then
   echo "$*" >> "$dir/acp-argv.log"
   exec "${process.execPath}" "$dir/acp.cjs"
 fi
-if [ $# -eq 0 ]; then echo start >> "$dir/usage.log"; exec "${process.execPath}" "$dir/repl.mjs"; fi
+if [ $# -eq 0 ]; then echo start >> "$dir/usage.log"; exec ${ptys.command} "$dir/repl.mjs"; fi
 while [ $# -gt 0 ]; do
   if [ "$1" = "--prompt-file" ]; then cat "$2" >> "$dir/prompts.log"; echo >> "$dir/prompts.log"; shift; fi
   if [ "$1" = "--model" ]; then echo "$2" >> "$dir/models.log"; shift; fi
@@ -3045,9 +3060,9 @@ describe.runIf(process.platform !== "win32")("restart of a managed Devin Worker"
     const { lease: previous, registry } = reserveColdWorkerRestart(f.root, f.id, "devin");
     const provider = f.web.devinSessionProvider();
     const sessionHome = path.join(f.environment.DEVIN_SESSIONS_DIR, "cli");
-    const writer = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    const writer = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
       detached: true,
-      stdio: "ignore",
+      stdio: ["pipe", "ignore", "ignore"],
     });
     const exited = once(writer, "exit");
     cleanups.push(async () => {

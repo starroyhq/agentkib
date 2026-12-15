@@ -62,6 +62,7 @@
   "apps/desktop/test/claude-managed-turn-duration.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-mcp-global-config.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-native-import.test.ts": {"jobs": ["desktop"]},
+  "apps/desktop/test/claude-native-pty-fixture.test.ts": {"jobs": ["macos"]},
   "apps/desktop/test/claude-permission-mode.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-plan-progress.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/claude-read-performance.test.ts": {"jobs": ["desktop"]},

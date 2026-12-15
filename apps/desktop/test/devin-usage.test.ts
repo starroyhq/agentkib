@@ -1,5 +1,6 @@
 // @vitest-environment node
 import childProcesses from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -12,11 +13,16 @@ import {
   readDevinUsage,
 } from "../../../packages/backend/src/agents/devin/devin-usage";
 import * as runtimeDiagnostics from "../../../packages/backend/src/local-runtime-activity";
+import { ownFixturePtys } from "./fixtures/owned-pty-fixture";
 
-const roots: string[] = [];
-afterEach(() => {
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
   vi.restoreAllMocks();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  const results = await Promise.allSettled(cleanups.splice(0).map((cleanup) => cleanup()));
+  const errors = results
+    .filter((result) => result.status === "rejected")
+    .map(({ reason }) => reason);
+  if (errors.length) throw new AggregateError(errors, "Devin PTY fixture cleanup failed");
 });
 
 // What Devin CLI 3000.12.59 printed in its terminal: the status line it shows from the start,
@@ -105,13 +111,22 @@ describe("Devin's /usage panel", () => {
  * A stand-in for Devin's interactive CLI in a pseudo-terminal: it marks itself idle as Devin
  * does (OSC 7501), answers `/usage` typed and then entered, and logs the keys it got.
  */
-function fakeRepl(mode: "panel" | "silent" | "logged-out" | "logged-out-start") {
+function fakeRepl(
+  mode: "panel" | "silent" | "logged-out" | "logged-out-start" | "held",
+  ownerPid?: number,
+) {
   const root = mkdtempSync(path.join(tmpdir(), "agentkib-devin-usage-"));
-  roots.push(root);
+  const ptys = ownFixturePtys(root, ownerPid);
+  const close = async () => {
+    await ptys.close();
+    rmSync(root, { recursive: true, force: true });
+  };
+  cleanups.push(close);
   const log = path.join(root, "keys.log");
   writeFileSync(
     path.join(root, "repl.mjs"),
     `import { appendFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 const log = (line) => appendFileSync(${JSON.stringify(log)}, line + "\\n");
 // The terminal adds a carriage return to each line feed, also to Devin's own "\\r\\n".
 const out = (text) => process.stdout.write(text);
@@ -119,6 +134,11 @@ writeFileSync(${JSON.stringify(path.join(root, "pid"))}, String(process.pid));
 log("start " + process.stdin.isTTY + " " + process.stdout.columns);
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 const mode = ${JSON.stringify(mode)};
+if (mode === "held") {
+  const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"], { stdio: "ignore" });
+  writeFileSync(${JSON.stringify(path.join(root, "descendant"))}, String(descendant.pid));
+  setTimeout(() => process.exit(0), 8_000);
+}
 if (mode === "logged-out-start") {
   process.stdout.write(" Not logged in.\\n", () => process.exit(0));
 }
@@ -140,7 +160,7 @@ process.on("SIGHUP", () => process.exit(0));
 `,
   );
   const executable = path.join(root, "devin");
-  writeFileSync(executable, `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/repl.mjs"\n`);
+  writeFileSync(executable, `#!/bin/sh\nexec ${ptys.command} "$(dirname "$0")/repl.mjs"\n`);
   chmodSync(executable, 0o755);
   const keys = () => (existsSync(log) ? readFileSync(log, "utf8") : "");
   const alive = () => {
@@ -151,7 +171,7 @@ process.on("SIGHUP", () => process.exit(0));
       return false;
     }
   };
-  return { root, executable, keys, alive };
+  return { root, executable, keys, alive, close };
 }
 
 const ended = async (alive: () => boolean) => {
@@ -183,6 +203,103 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
   "reading /usage",
   { timeout: 20_000 },
   () => {
+    it.each([
+      "pass",
+      "failure",
+      "timeout",
+      "owner crash",
+      "REPL crash",
+      "supervisor crash",
+    ] as const)("releases the test REPL and its descendant on %s", async (scenario) => {
+      const owner =
+        scenario === "owner crash"
+          ? childProcesses.spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+              stdio: "pipe",
+            })
+          : undefined;
+      const ownerExited = owner && once(owner, "close");
+      const devin = fakeRepl("held", owner?.pid);
+      // No PTY is needed to exercise the out-of-band guard or the independently owned group.
+      const child = childProcesses.spawn(devin.executable, [], {
+        detached: true,
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      const exited = once(child, "close");
+      try {
+        await once(child.stdout!, "data", { signal: AbortSignal.timeout(3_000) });
+        const replPid = Number(readFileSync(path.join(devin.root, "pid"), "utf8"));
+        const descendant = Number(readFileSync(path.join(devin.root, "descendant"), "utf8"));
+        expect(replPid).toBeGreaterThan(1);
+        expect(descendant).toBeGreaterThan(1);
+        process.kill(descendant, 0);
+        if (scenario === "owner crash") {
+          owner!.kill("SIGKILL");
+          await ownerExited;
+        } else if (scenario === "REPL crash") {
+          process.kill(replPid, "SIGKILL");
+        } else if (scenario === "supervisor crash") {
+          child.kill("SIGKILL");
+        } else {
+          const failure = new Error("synthetic test assertion");
+          const timeout = AbortSignal.abort(new Error("synthetic test timeout"));
+          const attempt = async () => {
+            try {
+              if (scenario === "failure") throw failure;
+              if (scenario === "timeout") timeout.throwIfAborted();
+            } finally {
+              await devin.close();
+            }
+          };
+          if (scenario === "pass") await attempt();
+          else
+            await expect(attempt()).rejects.toBe(scenario === "failure" ? failure : timeout.reason);
+        }
+        await expect.poll(() => child.exitCode ?? child.signalCode).not.toBeNull();
+        await expect
+          .poll(() => {
+            try {
+              process.kill(descendant, 0);
+              return true;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+              return false;
+            }
+          })
+          .toBe(false);
+      } finally {
+        owner?.stdin.end();
+        // Test-owned emergency bound even if the guard implementation regresses.
+        if (child.pid) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+          }
+        }
+        await Promise.all([exited, ownerExited]);
+      }
+    });
+
+    it("preserves a supervised native command's exit code and drains its group", async () => {
+      const root = mkdtempSync(path.join(tmpdir(), "agentkib-devin-usage-"));
+      const scope = ownFixturePtys(root);
+      cleanups.push(async () => {
+        await scope.close();
+        rmSync(root, { recursive: true, force: true });
+      });
+      const child = childProcesses.spawn(
+        process.execPath,
+        scope.nativeCommand(process.execPath, ["-e", 'process.stdout.write("finished");']),
+        { detached: true, stdio: ["ignore", "pipe", "ignore"] },
+      );
+      const exited = once(child, "close");
+      const output: Buffer[] = [];
+      child.stdout!.on("data", (chunk: Buffer) => output.push(chunk));
+      expect(await exited).toEqual([0, null]);
+      expect(Buffer.concat(output).toString()).toBe("finished");
+      await scope.close();
+    });
+
     it("types /usage in Devin's terminal once it is idle, reads the panel and closes it", async () => {
       const devin = fakeRepl("panel");
       const windows = await readDevinUsage(devin.executable, devin.root, { ...process.env });
@@ -271,21 +388,38 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       expect(await ended(devin.alive)).toBe(true);
     });
 
-    it("stops when AgentKib no longer waits for it", async () => {
+    it("stops a REPL in its own PTY group when the caller cancels", async () => {
       const devin = fakeRepl("silent");
       const abort = new AbortController();
+      const launch = vi.spyOn(childProcesses, "spawn");
+      syncBuiltinESMExports();
       const read = readDevinUsage(
         devin.executable,
         devin.root,
         { ...process.env },
-        {
-          signal: abort.signal,
-        },
+        { signal: abort.signal },
       );
-      for (let attempt = 0; attempt < 100 && !devin.keys(); attempt++)
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      abort.abort();
-      expect(await read).toBeNull();
+      try {
+        await expect.poll(devin.keys).toContain("start true");
+        const wrapper = launch.mock.results[0]?.value;
+        const pid = readFileSync(path.join(devin.root, "pid"), "utf8");
+        const group = Number(
+          childProcesses
+            .execFileSync("ps", ["-o", "pgid=", "-p", pid], {
+              encoding: "utf8",
+            })
+            .trim(),
+        );
+        expect(group).toBeGreaterThan(1);
+        expect(wrapper?.pid).toEqual(expect.any(Number));
+        expect(group).not.toBe(wrapper.pid);
+      } finally {
+        abort.abort();
+        await read;
+        launch.mockRestore();
+        syncBuiltinESMExports();
+      }
+      await expect(read).resolves.toBeNull();
       expect(await ended(devin.alive)).toBe(true);
     });
   },

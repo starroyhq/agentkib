@@ -35,7 +35,15 @@ if (args[0] === "--version") { console.log("devin 3000.14.30833 (a165b2eb0a68)")
 if (args[0] === "auth") { console.log(${JSON.stringify(loggedIn ? "Logged in as tester" : "Not logged in.")}); process.exit(0); }
 if (args[0] === "models") { const value = ${JSON.stringify(JSON.stringify(models))}; if (value === "null") process.exit(1); console.log(value); process.exit(0); }
 if (args[0] !== "acp") process.exit(2);
-if (${holdSessionLock}) setInterval(() => {}, 60000);
+if (${holdSessionLock}) {
+  setInterval(() => {}, 60000);
+  // Keep the deliberate lock holder alive across protocol EOF, but not across its test owner.
+  const check = setInterval(() => {
+    try { process.kill(${process.pid}, 0); } catch { process.exit(0); }
+  }, 100);
+  check.unref();
+  setTimeout(() => process.exit(0), 60_000).unref();
+}
 const config = { mode: "accept-edits", model: "swe-2-high", thought_level: "high", speed: "standard" };
 const allowed = ${strictConfig} ? {
   mode: ["ask", "accept-edits", "smart", "dangerous"],

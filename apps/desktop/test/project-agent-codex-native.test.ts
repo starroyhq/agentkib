@@ -29,6 +29,8 @@ import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 
 type Json = Record<string, any>;
+import { ownFixturePtys } from "./fixtures/owned-pty-fixture";
+
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -262,20 +264,36 @@ describe.skipIf(process.platform !== "darwin" || process.env.AGENTKIB_CODEX_WORK
       reader = new WebReadRequests(store, readers, root, () => 0n, environment);
       cleanups.push(() => reader.closeAsync());
       // Not spawnSync: the provider answering it runs in this process.
-      const resumed = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
-        const child = spawn(
-          wrapper,
-          ["exec", "--skip-git-repo-check", "resume", "--last", "BRIEF-2: add a second line"],
-          { env: environment, cwd: workspace, stdio: ["ignore", "ignore", "pipe"] },
-        );
-        let stderr = "";
-        child.stderr.on("data", (chunk) => (stderr += chunk));
-        const timer = setTimeout(() => child.kill("SIGTERM"), 90_000);
-        child.on("exit", (code) => {
-          clearTimeout(timer);
-          resolve({ code, stderr });
-        });
-      });
+      const replayProcess = ownFixturePtys(root);
+      cleanups.push(() => replayProcess.close());
+      const resumed = await new Promise<{ code: number | null; stderr: string }>(
+        (resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            replayProcess.nativeCommand(wrapper, [
+              "exec",
+              "--skip-git-repo-check",
+              "resume",
+              "--last",
+              "BRIEF-2: add a second line",
+            ]),
+            {
+              env: environment,
+              cwd: workspace,
+              detached: true,
+              stdio: ["ignore", "ignore", "pipe"],
+            },
+          );
+          child.once("error", reject);
+          let stderr = "";
+          child.stderr.on("data", (chunk) => (stderr += chunk));
+          const timer = setTimeout(() => child.kill("SIGTERM"), 90_000);
+          child.once("close", (code) => {
+            clearTimeout(timer);
+            resolve({ code, stderr });
+          });
+        },
+      );
       expect(resumed.code, resumed.stderr.slice(-2000)).toBe(0);
       expect(model.inputs.some((input) => input.includes("BRIEF-2"))).toBe(true);
       await orchestration.catchUp(Date.now() + 60_000);

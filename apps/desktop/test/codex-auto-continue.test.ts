@@ -1760,8 +1760,8 @@ describe("Codex account launch guard", () => {
     "error",
     "temporary error",
     "ambiguous cursor",
-    "missing data",
     "known pending",
+    "known pending after a damaged empty page",
   ] as const)("uses every candidate's queue response for Codex login (%s)", async (result) => {
     const f = fixture(true);
     const record = managedThread(f);
@@ -1770,8 +1770,15 @@ describe("Codex account launch guard", () => {
     saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: another });
     f.setServerUserAgent("agentkib/0.167.0");
     let firstRead = true;
+    let sawDamagedPage = false;
+    const pending =
+      result === "known pending" || result === "known pending after a damaged empty page";
     f.intercept((method, params) => {
       if (method !== "thread/queue/list") return;
+      if (result === "known pending after a damaged empty page" && !sawDamagedPage) {
+        sawDamagedPage = true;
+        return { data: [] };
+      }
       if (params.threadId === another) {
         if (result === "error" || result === "known pending") return new CodexAppServerTimeout();
         if (result === "temporary error" && firstRead) {
@@ -1779,9 +1786,8 @@ describe("Codex account launch guard", () => {
           return new CodexAppServerTimeout();
         }
         if (result === "ambiguous cursor") return { data: [], nextCursor: "more" };
-        if (result === "missing data") return { nextCursor: null };
       }
-      if (result === "known pending") return { data: [{ id: "queued" }], nextCursor: null };
+      if (pending) return { data: [{ id: "queued" }], nextCursor: null };
       return { data: [], nextCursor: null };
     });
     const launch = vi.fn(async () => undefined);
@@ -1791,13 +1797,126 @@ describe("Codex account launch guard", () => {
       await expect(login).resolves.toEqual({ started: "terminal" });
       expect(launch).toHaveBeenCalledOnce();
     } else {
-      await expect(login).rejects.toThrow(
-        result === "known pending" ? "codex-native-queue" : "account_unavailable",
-      );
+      await expect(login).rejects.toThrow(pending ? "codex-native-queue" : "account_unavailable");
       expect(launch).not.toHaveBeenCalled();
     }
     expect(f.methods).not.toContain("thread/resume");
   });
+
+  it.each([
+    ["explicit empty with an extension", { data: [], nextCursor: null, extra: true }, null],
+    ["empty without a cursor", { data: [] }, "account_unavailable"],
+    ["empty with undefined", { data: [], nextCursor: undefined }, "account_unavailable"],
+    [
+      "empty with an inherited null",
+      Object.assign(Object.create({ nextCursor: null }), { data: [] }),
+      "account_unavailable",
+    ],
+    ["empty with an empty cursor", { data: [], nextCursor: "" }, "account_unavailable"],
+    ["empty with a continuation", { data: [], nextCursor: "more" }, "account_unavailable"],
+    ["empty with the wrong cursor type", { data: [], nextCursor: false }, "account_unavailable"],
+    [
+      "one item on the last page",
+      { data: [{ id: "queued" }], nextCursor: null },
+      "codex-native-queue",
+    ],
+    [
+      "one item with a continuation",
+      { data: [{ id: "queued" }], nextCursor: "more" },
+      "codex-native-queue",
+    ],
+    ["one item without a cursor", { data: [{ id: "queued" }] }, "codex-native-queue"],
+    [
+      "one item with undefined",
+      { data: [{ id: "queued" }], nextCursor: undefined },
+      "account_unavailable",
+    ],
+    [
+      "one item with an empty cursor",
+      { data: [{ id: "queued" }], nextCursor: "" },
+      "account_unavailable",
+    ],
+    [
+      "one item with the wrong cursor type",
+      { data: [{ id: "queued" }], nextCursor: 0 },
+      "account_unavailable",
+    ],
+    [
+      "too many items",
+      { data: [{ id: "one" }, { id: "two" }], nextCursor: null },
+      "account_unavailable",
+    ],
+    ["a missing item", { data: [null], nextCursor: null }, "account_unavailable"],
+    ["a blank item ID", { data: [{ id: " " }], nextCursor: null }, "account_unavailable"],
+    [
+      "an inherited item ID",
+      { data: [Object.create({ id: "queued" })], nextCursor: null },
+      "account_unavailable",
+    ],
+    ["an absent result", null, "account_unavailable"],
+    ["missing data", { nextCursor: null }, "account_unavailable"],
+    [
+      "inherited data",
+      Object.assign(Object.create({ data: [] }), { nextCursor: null }),
+      "account_unavailable",
+    ],
+    ["the wrong data type", { data: {}, nextCursor: null }, "account_unavailable"],
+  ] as const)("classifies a Codex login queue reply with %s", async (_case, page, reason) => {
+    const f = fixture(true);
+    saveManagedRecord(f.root, managedThread(f));
+    f.setServerUserAgent("agentkib/0.167.0");
+    f.intercept((method, params) => {
+      if (method !== "thread/queue/list") return;
+      expect(params).toEqual({ threadId: nativeId, limit: 1 });
+      return page;
+    });
+    const launch = vi.fn(async () => undefined);
+    const request = accountFixture(f, launch);
+    const status = await request("status");
+    if (reason) {
+      await expect(request("login")).rejects.toThrow(reason);
+      expect(launch).not.toHaveBeenCalled();
+    } else {
+      await expect(request("login")).resolves.toEqual({ started: "terminal" });
+      expect(launch).toHaveBeenCalledOnce();
+    }
+    expect(status).toMatchObject({ loginAvailable: reason === null });
+    if (reason === "codex-native-queue") expect(status).toHaveProperty("blocking.reason", reason);
+    else expect(status).not.toHaveProperty("blocking");
+  });
+
+  it.each(["first read", "repeat read"] as const)(
+    "invalidates a batch when only its %s omits the empty cursor",
+    async (phase) => {
+      const f = fixture(true);
+      const record = managedThread(f);
+      saveManagedRecord(f.root, record);
+      saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: randomUUID() });
+      f.setServerUserAgent("agentkib/0.167.0");
+      let reads = 0;
+      const missingAt = phase === "first read" ? 1 : 3;
+      let omitCursor = false;
+      f.intercept((method) => {
+        if (method !== "thread/queue/list") return;
+        if (++reads === missingAt && omitCursor) return { data: [] };
+        return { data: [], nextCursor: null };
+      });
+      const launch = vi.fn(async () => undefined);
+      const request = accountFixture(f, launch);
+      await expect(request("status")).resolves.toMatchObject({ loginAvailable: true });
+      expect(reads).toBe(4);
+      omitCursor = true;
+      reads = 0;
+      await expect(request("login")).rejects.toThrow("account_unavailable");
+      expect(reads).toBe(4);
+      expect(launch).not.toHaveBeenCalled();
+      omitCursor = false;
+      reads = 0;
+      await expect(request("login")).resolves.toEqual({ started: "terminal" });
+      expect(reads).toBe(4);
+      expect(launch).toHaveBeenCalledOnce();
+    },
+  );
 
   it.each([
     "add a target",
@@ -1838,6 +1957,8 @@ describe("Codex account launch guard", () => {
     "both empty",
     "cold pending",
     "cold failure",
+    "cold missing cursor",
+    "warm missing cursor",
     "warm disconnected",
     "warm CLI predates queues",
     "binding changed",
@@ -1858,12 +1979,13 @@ describe("Codex account launch guard", () => {
         if (server !== warm) {
           if (scenario === "cold pending") return { data: [{ id: "pending" }], nextCursor: null };
           if (scenario === "cold failure") return new CodexAppServerTimeout();
+          if (scenario === "cold missing cursor") return { data: [] };
           if (scenario === "warm disconnected") warm.connected = false;
           if (scenario === "binding changed") {
             const binding = readManagedRecord(f.root, f.summary.id)!;
             saveManagedRecord(f.root, { ...binding, native_id: randomUUID() });
           }
-        }
+        } else if (scenario === "warm missing cursor") return { data: [] };
         return { data: [], nextCursor: null };
       });
       const launch = vi.fn(async () => undefined);
@@ -2036,28 +2158,20 @@ describe("Codex account launch guard", () => {
     expect(f.requests).toHaveLength(2);
   });
 
-  it("uses the connected runner and fails closed for a malformed queue reply", async () => {
+  it("allows an explicitly empty queue when only the connected runner owns the write lock", async () => {
     const f = fixture(true);
     expect(await f.send()).toMatchObject({ accepted: true });
     f.servers[0]!.complete();
     await f.live();
     const provider = f.web.codexSessionProvider();
     const serverCount = f.servers.length;
-    const response: { data?: unknown[]; nextCursor?: string } = { data: [{ id: "queued" }] };
-    f.intercept((method) => (method === "thread/queue/list" ? response : undefined));
-    await expect(provider.accountBlock!()).resolves.toEqual({ reason: "codex-native-queue" });
-    response.data = [null];
-    await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
-    response.data = [];
+    f.intercept((method) =>
+      method === "thread/queue/list" ? { data: [], nextCursor: null } : undefined,
+    );
     writer(f);
     externalTurn(f);
     // A managed runner's own writer lock is not evidence of a second turn.
     await expect(provider.accountBlock!()).resolves.toBeUndefined();
-    response.nextCursor = "more";
-    await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
-    delete response.nextCursor;
-    delete response.data;
-    await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
     expect(f.servers.slice(serverCount).every((server) => server.closed)).toBe(true);
     expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
   });

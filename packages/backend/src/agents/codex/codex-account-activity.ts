@@ -63,15 +63,30 @@ async function readQueueEvidence(session: CodexAppServerSession, threadId: strin
   // Skipping this service's RPC contributes no proof about other writers.
   if (codexServerVersion(session.userAgent) === MINIMUM_CODEX_WRITER_VERSION) return "unavailable";
   const page = await session.request("thread/queue/list", { threadId, limit: 1 }, undefined, 650);
-  if (!page || typeof page !== "object" || !("data" in page) || !Array.isArray(page.data))
+  if (
+    !page ||
+    typeof page !== "object" ||
+    Array.isArray(page) ||
+    !("data" in page) ||
+    !Object.hasOwn(page, "data") ||
+    !Array.isArray(page.data)
+  )
     return "unavailable";
-  const cursor = "nextCursor" in page ? page.nextCursor : undefined;
-  if (page.data.length === 0) return cursor == null ? "empty" : "unavailable";
-  if (cursor != null && (typeof cursor !== "string" || !cursor)) return "unavailable";
-  const [item] = page.data;
-  return page.data.length === 1 &&
-    item != null &&
+  const hasCursor = "nextCursor" in page && Object.hasOwn(page, "nextCursor");
+  const cursor = hasCursor ? page.nextCursor : undefined;
+  // An empty first page needs explicit end-of-list evidence from this service.
+  if (page.data.length === 0) return cursor === null ? "empty" : "unavailable";
+  if (
+    page.data.length !== 1 ||
+    (hasCursor && cursor !== null && (typeof cursor !== "string" || !cursor))
+  )
+    return "unavailable";
+  const item: unknown = page.data[0];
+  return item != null &&
     typeof item === "object" &&
+    !Array.isArray(item) &&
+    "id" in item &&
+    Object.hasOwn(item, "id") &&
     typeof item.id === "string" &&
     item.id.trim().length > 0
     ? "pending"

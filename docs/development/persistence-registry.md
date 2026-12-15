@@ -104,7 +104,7 @@ macOS 的 `~/.agentkib/antigravity-launch/account.lock` 是一个空文件，供
 | `conversation_read_*`、`claude_turn_meta`                                              | `read-state-ledger.ts`、`managed-ledger.ts`                    | 可补表和列，主要影响已读、终态和用时统计。                                           |
 | `worker_report_*`                                                                      | `managed-ledger.ts`、`orchestration-service.ts`                | 可补表和列，主要影响报告卡和回放。                                                   |
 | `managed_sessions`                                                                     | `agents/codex/managed-records.ts`                              | 未知键按现有 schema 丢弃，未知枚举可能仅该会话不可用。                               |
-| `managed_usage_limits`                                                                 | `managed-ledger.ts`                                            | 保存额度保持，字段校验不符时旧版可能读取为无保持。                                   |
+| `managed_usage_limits`                                                                 | `managed-ledger.ts`                                            | 保存额度保持，字段校验不符时旧版可能读取为无保持。 Antigravity 在同表保存 v1 私有标记（目标摘要、命中请求、限制类别和空排期），没有自动提交权。命中同一标记的人工尝试成功，或已确认退役后清理。回退宿主忽略此标记，回退前需先暂停待发并核对未决写入。                                   |
 | `provider_activation_work` | `provider-policy-work.ts`、`provider-activation-work.ts` | Provider 激活隔离的旁表。0.37.4 忽略该表，仍能读镜像的队列暂停和额度保持；停放的汇报留在该版不消费的字段里。再次启用时按新出现的条目重做隔离。 |
 
 `claude_host_states` 中的串行队列把明确未派发、需用户处理的拒因写入原有的 `paused` 和字符串 `reason`。旧版按暂停读取，可手动恢复。

@@ -18,6 +18,7 @@ import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import { HostScopeReplica } from "./scope-replica";
 import { HOSTED_ORIGIN, WebAccessService, type HostSessionRequest } from "./service";
 import { SessionScopeShadow } from "./session-scope-shadow";
+import { projectUsageFields } from "./session-projection";
 
 const boot = "scope-fixture-runtime";
 const sessionId = "s";
@@ -83,6 +84,8 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
     scopeReason: undefined as SessionScopeRefusalReason | undefined,
     nativeUnavailable: false,
     eventsFailure: undefined as string | undefined,
+    usageLimit: undefined as Record<string, unknown> | undefined,
+    executionMode: "codex-managed",
   };
   const peer = { workspaceId: alsoAllowed, registered: true };
   let events: unknown[] = [];
@@ -182,7 +185,11 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
         sessionId,
         workspaceId: row?.workspace_id,
         status: "idle",
-        executionMode: "codex-managed",
+        executionMode: state.executionMode,
+        ...(state.usageLimit && {
+          usageLimit: state.usageLimit,
+          reason: "antigravity-usage-limited",
+        }),
       },
       capabilities: {
         status: "idle",
@@ -581,6 +588,29 @@ it.each(["read-state", "events", "session-image"] as const)(
     expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
   },
 );
+
+it("keeps the existing AGY refusal on paired snapshots until they support the notice", async () => {
+  const host = await fixture("restricted");
+  const usageLimit = {
+    agent: "antigravity",
+    kind: "quota",
+    resetsAt: null,
+    scope: null,
+    message: "Antigravity reported a usage limit.",
+    continueAt: null,
+    manual: "reset-unknown",
+    autoContinues: 0,
+  };
+  Object.assign(host.state, { agent: "antigravity", executionMode: "acp-managed", usageLimit });
+  const response = await host.get("live");
+  expect(response.status).toBe(200);
+  const remote = JSON.parse(response.body);
+  expect(remote).toMatchObject({ reason: "antigravity-usage-limited" });
+  expect(remote).not.toHaveProperty("usageLimit");
+  expect(projectUsageFields(host.service, { usageLimit }, host.service.localDevice)).toEqual({
+    usageLimit,
+  });
+});
 
 it("reports a temporary history conflict with the existing busy response and can retry", async () => {
   const host = await fixture("restricted");

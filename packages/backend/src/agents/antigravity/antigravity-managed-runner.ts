@@ -13,7 +13,8 @@ import { safeWebField, projectPermissionToolCall, visible } from "./runner-permi
 import { AntigravityRunnerUpdates } from "./runner-updates";
 import type { SharedSlotLeaseHandle } from "../../sessions/shared-slot-leases";
 import type { AntigravityReservedSend, AntigravitySharedProcess } from "./shared-process";
-import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-turn-failure";
+import { antigravityAttachFailure, antigravityPromptFailure } from "./antigravity-turn-failure";
+import type { AntigravityPromptTerminal } from "./usage-limit-state";
 import { isAntigravityPromptEnd, isRecord, textUpdate } from "./antigravity-frame-value";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
@@ -64,6 +65,7 @@ type PermissionState = AcpPermission & {
 type ReportableSend = {
   requestId: string;
   reservation?: AntigravityReservedSend;
+  retryOf?: string;
   writeGuard?: AcpWriteGuard;
   accepted: Promise<boolean>;
   onNativeUserMessage?: (id: string) => void;
@@ -95,6 +97,7 @@ export type AntigravityAttachOptions = {
   config?: Record<string, string>;
   confirmSettings?: boolean;
   onIdle?(): void;
+  onPromptTerminal?(terminal: AntigravityPromptTerminal): void;
   onNativeMode?(mode: string): void;
   canRetireForLogin?(runner: AntigravityManagedRunner): boolean;
 };
@@ -110,6 +113,7 @@ export class AntigravityManagedRunner {
   #confirmedConfig: readonly JsonRecord[] = [];
   #expectedSettings?: Record<string, string>;
   #onIdle?: () => void;
+  #onPromptTerminal?: AntigravityAttachOptions["onPromptTerminal"];
   #onNativeMode?: (mode: string) => void;
   #settingOptions = false;
   #settingWrite?: AntigravityOptionWrite;
@@ -420,6 +424,7 @@ export class AntigravityManagedRunner {
       this.#expectedSettings = settings;
     }
     this.#onIdle = options.onIdle;
+    this.#onPromptTerminal = options.onPromptTerminal;
     this.#onNativeMode = options.onNativeMode;
     // Attachment replays native history. It establishes the baseline, not a live turn.
     this.#items.clear();
@@ -1021,10 +1026,22 @@ export class AntigravityManagedRunner {
       if (!event.error && !isAntigravityPromptEnd(result))
         throw new Error("Antigravity prompt response has no valid stop reason");
       if (!replay && !event.error) this.#reportableTurn?.nativeStart(undefined, result.stopReason);
-      if (event.error) {
-        this.#reason = antigravityTurnFailure(event.error.message);
-        outcome = this.#reason === "antigravity-usage-limited" ? "usage-limit" : "failed";
+      const failure = event.error && antigravityPromptFailure(event.error.message);
+      const turn = this.#reportableTurn;
+      if (failure) {
+        this.#reason = failure.reason;
+        outcome = failure.limit ? "usage-limit" : "failed";
       } else outcome = result.stopReason === "end_turn" ? "completed" : String(result.stopReason);
+      // Make the hold visible before idle can wake the queue or publish a new dispatch revision.
+      if (!replay && turn) {
+        const limit = failure && failure.limit;
+        if (limit || (outcome === "completed" && this.#cancellingAt === null && turn.retryOf))
+          this.#onPromptTerminal?.({
+            requestId: turn.requestId,
+            outcome: limit ? limit.kind : "completed",
+            retryOf: turn.retryOf,
+          });
+      }
       this.#completedTurn = this.#turnId;
       this.#turnId = null;
       this.#status = "idle";

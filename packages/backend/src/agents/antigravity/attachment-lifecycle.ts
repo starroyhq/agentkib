@@ -1,3 +1,4 @@
+import type { AntigravityUsageLimits } from "./usage-limit-state";
 import { randomUUID } from "node:crypto";
 import { managedSessionHasPendingCommands } from "../../managed-ledger";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
@@ -55,6 +56,7 @@ export class AntigravityAttachmentLifecycle {
       initialRevision: number;
       targets: AntigravityTargets;
       settings: AntigravitySessionSettings;
+      usageLimits: AntigravityUsageLimits;
       shared: AntigravitySharedBindings;
       deleting(sessionId: string): boolean;
       leadCapable(sessionId: string): boolean;
@@ -327,7 +329,14 @@ export class AntigravityAttachmentLifecycle {
       nativeId,
       { ...process.env, ...this.host.environment },
       (type, payload, live) => {
-        const current = { ...live, sessionId, runtimeBootId: this.host.runtimeBootId, workspaceId };
+        const current = {
+          ...(type === "snapshot" || type === "state"
+            ? this.state.usageLimits.project(sessionId, target, live)
+            : live),
+          sessionId,
+          runtimeBootId: this.host.runtimeBootId,
+          workspaceId,
+        };
         const eventPayload = isRecord(payload.live) ? { ...payload, live: current } : payload;
         this.host.publishConversationEvent?.(sessionId, type, eventPayload, current);
       },
@@ -354,8 +363,11 @@ export class AntigravityAttachmentLifecycle {
           this.state.trajectoryVersion(nativeId, false, binding).cliDatabaseIdentity ===
             record.idleCliVersion.cliDatabaseIdentity,
         onNativeMode: (mode) => this.saveNativeMode(record, mode),
+        onPromptTerminal: (terminal) =>
+          this.state.usageLimits.terminal(sessionId, target, terminal),
         onIdle: () => {
           if (record) this.state.targets.rememberIdleVersion(record);
+          this.host.publishConversationEvent?.(sessionId, "invalidate", { domains: ["queue"] });
         },
         beforeAttach: async () => {
           await this.state.checkWritable(true, shared);

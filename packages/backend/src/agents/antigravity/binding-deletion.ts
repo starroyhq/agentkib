@@ -100,6 +100,7 @@ export class AntigravityBindingDeletion {
       trajectory(nativeId: string, binding?: ManagedBinding): AntigravityTrajectoryVersion;
       withSlotCustody?<T>(slotId: string, nativeId: string, run: () => T): T | undefined;
       runner(id: string): AntigravityRunnerRecord | undefined;
+      forgetUsageLimit(sessionId: string): void;
       forgetRunner(id: string, record: AntigravityRunnerRecord): void;
     },
   ) {}
@@ -345,6 +346,7 @@ export class AntigravityBindingDeletion {
         ? this.state.withSlotCustody?.(binding.slotId, binding.nativeId, retire)
         : retire();
       if (retired?.status !== "retired") return refused("session-unavailable");
+      this.state.forgetUsageLimit(sessionId);
       try {
         this.host.forgetSession(sessionId);
       } catch {

@@ -496,9 +496,9 @@ export interface UserQuestionRequest {
   unsupportedReason?: string | null;
   questions: SessionInteractionQuestion[];
 }
-/** A usage limit an agent's account met (Claude Code, Codex, DeepSeek Harness, Devin). */
+/** A usage limit reported by the session provider. */
 export interface UsageLimitNotice {
-  agent: "claude-code" | "codex" | "deepseek-harness" | "devin";
+  agent: "claude-code" | "codex" | "deepseek-harness" | "devin" | "antigravity";
   /** When the limit resets, ms since the epoch; null when the agent did not say. */
   resetsAt: number | null;
   /** `model`: a model's own limit, named by `scope`; `quota`: an API balance. */

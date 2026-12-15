@@ -486,10 +486,11 @@ export function saveManagedUsageLimit(
   sessionId: string,
   limit: Record<string, unknown> | null,
   savedAt = Date.now(),
+  mode?: "no-wait",
 ): void {
   // Nothing to clear in a ledger that was never written.
   if (!limit && !existsSync(path.join(dataDir, "codex-managed", "executions.sqlite"))) return;
-  const database = openManagedLedger(dataDir, true);
+  const database = openManagedLedger(dataDir, true, mode === "no-wait" ? 0 : undefined);
   if (!database) throw new Error("session-unavailable");
   try {
     database.exec(
@@ -511,8 +512,9 @@ export function saveManagedUsageLimit(
 export function readManagedUsageLimit(
   dataDir: string,
   sessionId: string,
+  strict = false,
 ): { limit: Record<string, unknown>; savedAt: number } | null {
-  const database = openManagedLedgerForRead(dataDir);
+  const database = openManagedLedgerForRead(dataDir, strict ? "no-wait" : "retained");
   if (!database) return null;
   try {
     if (!hasLedgerTable(database, "managed_usage_limits")) return null;
@@ -521,9 +523,29 @@ export function readManagedUsageLimit(
       .get(sessionId) as { record: string; saved_at: number } | undefined;
     if (!row) return null;
     const limit: unknown = JSON.parse(row.record);
+    if (strict && !isObject(limit)) throw new Error("invalid-managed-usage-limit");
     return isObject(limit) ? { limit, savedAt: row.saved_at } : null;
   } finally {
     releaseManagedLedgerReader(database);
+  }
+}
+
+/** A terminal for an earlier attempt must not remove a newer, independently recorded hold. */
+export function clearManagedUsageLimitIfCurrent(
+  dataDir: string,
+  sessionId: string,
+  previous: Record<string, unknown>,
+): boolean {
+  const database = openManagedLedger(dataDir, false, 0);
+  if (!database) return false;
+  try {
+    return (
+      database
+        .prepare("DELETE FROM managed_usage_limits WHERE session_id=? AND record=?")
+        .run(sessionId, JSON.stringify(previous)).changes === 1
+    );
+  } finally {
+    database.close();
   }
 }
 

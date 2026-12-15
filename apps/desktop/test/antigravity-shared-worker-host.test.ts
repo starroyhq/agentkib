@@ -2177,8 +2177,15 @@ it.each(["unchanged", "identity-changed", "version-changed"] as const)(
     expect(frames.every(({ params }) => params.sessionId === nativeId)).toBe(true);
     const trace = readAdmissionTrace(f.data, worker.traceId());
     const evidence = trace.filter(({ stage }) => stage === "store-evidence");
-    expect(evidence.map(({ result }) => result)).toEqual(
-      change === "unchanged" ? ["unchanged"] : [change, "unchanged", "unchanged"],
+    expect(evidence.map(({ check, result }) => [check, result])).toEqual(
+      change === "unchanged"
+        ? [["dispatch-check", "unchanged"]]
+        : [
+            ["dispatch-check", change],
+            ["reattach-check", change],
+            ["dispatch-check", "unchanged"],
+            ["dispatch-check", "unchanged"],
+          ],
     );
     if (change !== "unchanged") {
       expect(evidence[0]).toMatchObject({ check: "dispatch-check" });
@@ -2188,5 +2195,208 @@ it.each(["unchanged", "identity-changed", "version-changed"] as const)(
         ),
       );
     }
+  },
+);
+
+it.each([1, 2] as const)(
+  "records binding loss when the %s workspace lookup after the writer sample fails",
+  async (lookup) => {
+    const f = fixture(false, false, undefined, true);
+    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+    const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
+    let sampled = false;
+    vi.spyOn(Commands.prototype, "run").mockImplementation(async (command) => {
+      expect(command).toBe("/bin/ps");
+      sampled ||= phase.getStore() === "initial-live";
+      return { success: true, truncated: false, bytes: Buffer.from("1 0 /system/init") };
+    });
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const worker = await assignedWorker(f, sessionId, phase);
+    const workspacePath = f.store.workspacePath.bind(f.store);
+    let checks = 0;
+    vi.spyOn(f.store, "workspacePath").mockImplementation((id) => {
+      if (sampled && phase.getStore() === "initial-live" && ++checks === lookup)
+        return workspacePath("unregistered-workspace");
+      return workspacePath(id);
+    });
+    const start = f.writes.length;
+    const diagnostics = startLocalRuntimeDiagnostics(f.data);
+    try {
+      await expect(worker.send()).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: lookup === 1 ? "worker-not-controllable" : "session-unavailable",
+      });
+    } finally {
+      await diagnostics.close();
+    }
+    expect(checks).toBe(lookup);
+    expect(worker.control).not.toHaveBeenCalled();
+    expect(f.writes.slice(start)).toEqual([]);
+    expect(
+      readAdmissionTrace(f.data, worker.traceId())
+        .filter(({ stage }) => stage === "binding-evidence" || stage === "initial-live")
+        .map(({ stage, check, result }) => [stage, check, result]),
+    ).toEqual([
+      ["binding-evidence", "initial-live", "verified"],
+      ["binding-evidence", "initial-live", "unverified"],
+      ["initial-live", undefined, "refused"],
+    ]);
+  },
+);
+
+it.each([
+  ["file replaced before first turn settles", "identity-changed"],
+  ["launch revision and replaced file", "identity-changed"],
+  ["launch revision and updated database", "version-changed"],
+  ["App appeared after target lookup", "source-conflict"],
+  ["IDE appeared after target lookup", "source-conflict"],
+  ["database lost after target lookup", "unverified"],
+] as const)(
+  "traces the last store evidence when a resident send must reattach: %s",
+  async (scenario, evidence) => {
+    const f = fixture(false, false, undefined, true);
+    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+    vi.spyOn(Commands.prototype, "run").mockImplementation(async (command) => {
+      expect(command).toBe("/bin/ps");
+      return { success: true, truncated: false, bytes: Buffer.from("1 0 /system/init") };
+    });
+    const { sessionId } = await f.create();
+    const nativeId = f.nativeId(sessionId);
+    if (scenario === "file replaced before first turn settles") f.replaceTrajectory(nativeId);
+    await f.finishTurn(sessionId);
+    const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
+    const losesSource = scenario.endsWith("after target lookup");
+    const worker = await assignedWorker(f, sessionId, phase, () => {
+      if (scenario.startsWith("launch revision")) {
+        vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockReturnValue(42);
+        if (evidence === "identity-changed") f.replaceTrajectory(nativeId);
+      }
+      if (evidence === "version-changed" || losesSource) f.appendTrajectory(nativeId);
+    });
+    const executable = f.readers.antigravityControlExecutable.bind(f.readers);
+    let changedAfterLookup = false;
+    vi.spyOn(f.readers, "antigravityControlExecutable").mockImplementation(() => {
+      if (losesSource && phase.getStore() === "control" && !changedAfterLookup) {
+        changedAfterLookup = true;
+        if (scenario.startsWith("App")) f.addLocalTrajectory(nativeId, "app");
+        else if (scenario.startsWith("IDE")) f.addLocalTrajectory(nativeId, "ide");
+        else f.removeTrajectory(nativeId);
+      }
+      return executable();
+    });
+    const start = f.writes.length;
+    const diagnostics = startLocalRuntimeDiagnostics(f.data);
+    try {
+      const result = await worker.send();
+      expect(result).toMatchObject(
+        losesSource
+          ? {
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              reason:
+                evidence === "unverified" ? "session-unavailable" : "antigravity-acp-disabled",
+            }
+          : { accepted: true, controlOutcome: "accepted" },
+      );
+      expect(result.requestId).toBe(worker.traceId());
+      await expect(worker.read(result.requestId)).resolves.toMatchObject({
+        receipt: { requestId: result.requestId, controlOutcome: result.controlOutcome },
+      });
+      if (!losesSource) await f.finishTurn(sessionId);
+    } finally {
+      await diagnostics.close();
+    }
+    const frames = f.writes.slice(start);
+    expect(frames.map(({ method }) => method)).toEqual(
+      losesSource
+        ? []
+        : [
+            "session/close",
+            "session/resume",
+            "session/set_config_option",
+            "session/set_config_option",
+            "session/prompt",
+          ],
+    );
+    expect(frames.every(({ params }) => params.sessionId === nativeId)).toBe(true);
+    const trace = readAdmissionTrace(f.data, worker.traceId());
+    const observed = trace.findIndex(
+      ({ stage, check, result }) =>
+        stage === "store-evidence" && check === "reattach-check" && result === evidence,
+    );
+    expect(observed).toBeGreaterThanOrEqual(0);
+    const boundary = trace.findIndex(({ stage, result }) =>
+      losesSource
+        ? stage === "dispatch-check" && result === "refused"
+        : stage === "management-frame" && result === "possibly-written",
+    );
+    expect(observed).toBeLessThan(boundary);
+  },
+);
+
+it.each(["during send", "after receipt"] as const)(
+  "records truncated writer evidence %s as observation after the prompt writes",
+  async (timing) => {
+    const f = fixture(false, false, undefined, true);
+    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+    const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
+    let promptStart = Infinity;
+    const sampled = Promise.withResolvers<void>();
+    const releaseProbe = Promise.withResolvers<void>();
+    const observed = Promise.withResolvers<void>();
+    const promptWritten = () =>
+      f.writes.slice(promptStart).some(({ method }) => method === "session/prompt");
+    vi.spyOn(Commands.prototype, "run").mockImplementation(async (command) => {
+      expect(command).toBe("/bin/ps");
+      const afterWrite = phase.getStore() === "control" && promptWritten();
+      if (afterWrite) {
+        sampled.resolve();
+        if (timing === "after receipt") await releaseProbe.promise;
+      }
+      return { success: true, truncated: afterWrite, bytes: Buffer.from("1 0 /system/init") };
+    });
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const worker = await assignedWorker(f, sessionId, phase);
+    const original = f.readers.antigravityWriter.sharedRefusal.bind(f.readers.antigravityWriter);
+    vi.spyOn(f.readers.antigravityWriter, "sharedRefusal").mockImplementation(async (...args) => {
+      const afterWrite = phase.getStore() === "control" && promptWritten();
+      const result = await original(...args);
+      if (afterWrite) observed.resolve();
+      return result;
+    });
+    promptStart = f.writes.length;
+    const diagnostics = startLocalRuntimeDiagnostics(f.data);
+    try {
+      const sending = worker.send();
+      await sampled.promise;
+      const result = await sending;
+      expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      await expect(worker.read(result.requestId)).resolves.toMatchObject({
+        receipt: { requestId: result.requestId, controlOutcome: "accepted" },
+      });
+      releaseProbe.resolve();
+      await observed.promise;
+      await f.finishTurn(sessionId);
+    } finally {
+      releaseProbe.resolve();
+      await diagnostics.close();
+    }
+    expect(f.writes.slice(promptStart).map(({ method }) => method)).toEqual(["session/prompt"]);
+    expect(
+      readAdmissionTrace(f.data, worker.traceId())
+        .filter(
+          ({ stage, result }) =>
+            stage === "business-frame" ||
+            (stage === "writer-evidence" && result === "process-table-unverified"),
+        )
+        .map(({ stage, check, result }) => [stage, check, result]),
+    ).toEqual([
+      ["business-frame", undefined, "possibly-written"],
+      ["writer-evidence", "post-dispatch", "process-table-unverified"],
+      ["business-frame", undefined, "acknowledged"],
+    ]);
   },
 );

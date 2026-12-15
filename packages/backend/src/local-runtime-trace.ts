@@ -368,6 +368,8 @@ const antigravityAdmissionChecks = [
   "initial-live",
   "eligibility",
   "dispatch-check",
+  "reattach-check",
+  "post-dispatch",
   "history",
 ] as const;
 type AntigravityAdmissionCheck = (typeof antigravityAdmissionChecks)[number];

@@ -1,5 +1,6 @@
 import path from "node:path";
 import { Commands } from "../../commands";
+import { currentWorkerAdmissionFingerprint } from "../../control-delivery-trace";
 import { isOwnedAcpProcess } from "../acp/native-launch";
 import { traceAntigravityAdmission, type AntigravityAdmissionCheck } from "./admission-trace";
 
@@ -120,8 +121,11 @@ export class AntigravityWriter {
     check?: AntigravityAdmissionCheck,
   ) {
     const started = performance.now();
+    // A background sample can finish after the request's control context has closed.
+    const fingerprint = check === "post-dispatch" ? currentWorkerAdmissionFingerprint() : undefined;
     const result = await evidence;
-    if (check) traceAntigravityAdmission({ stage: "writer-evidence", result, check }, started);
+    if (check)
+      traceAntigravityAdmission({ stage: "writer-evidence", result, check }, started, fingerprint);
     if (result === "process-table-unverified") return "session-unavailable";
     return result === "ownership-unverified" ? "session-open-elsewhere" : null;
   }

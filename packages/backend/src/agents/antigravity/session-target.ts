@@ -611,6 +611,18 @@ export class AntigravityTargets {
     }
   }
 
+  #residentWithinRegisteredWorkspace(target: LookupTarget) {
+    try {
+      return within(
+        target.workspace,
+        canonicalize(this.host.store.workspacePath(target.workspaceId)),
+      );
+    } catch (error) {
+      if (target.binding) this.#traceBinding("initial-live", "unverified");
+      throw error;
+    }
+  }
+
   async read<T>(
     sessionId: string,
     allowActiveRunner: boolean,
@@ -630,7 +642,7 @@ export class AntigravityTargets {
           ? !resident.runner.running
           : resident.launchRevision !== this.host.launchRevision?.() ||
             this.host.store.sessions.nativeRefHint(sessionId) !== target.nativeId) ||
-        !within(target.workspace, canonicalize(this.host.store.workspacePath(target.workspaceId)))
+        !this.#residentWithinRegisteredWorkspace(target)
       ) {
         // Use fresh directory evidence after invalidating a resident read.
         target = await this.lookup(sessionId, false, "read-refresh");

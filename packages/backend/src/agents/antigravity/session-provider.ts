@@ -767,7 +767,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
 
   async #observeDispatch(record: AntigravityRunnerRecord) {
     try {
-      await this.#checkWritable(true, record.binding?.storageScope === "shared-slot");
+      await this.#checkWritable(
+        true,
+        record.binding?.storageScope === "shared-slot",
+        "post-dispatch",
+      );
       if (this.#dispatchStore.appIdePresent(record.nativeId)) record.reloadBeforeNextTurn = true;
     } catch {
       // Input already went out. Keep its receipt and reload native history before another turn.
@@ -897,11 +901,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     )
       throw new Error("stale-or-disabled-control");
     if (cached && current) {
+      const baseline = cached.idleCliVersion;
+      const reattachCheck = operation === "send" ? "reattach-check" : undefined;
       const latest = current.sendEnabled
-        ? (residentVersion ?? this.#dispatchStore.version(nativeId, false, cached.binding))
-        : cached.idleCliVersion;
-      const sameDatabase = latest.cliDatabaseIdentity === cached.idleCliVersion.cliDatabaseIdentity;
-      if (cached.idleCliVersion.cli !== latest.cli) cached.reloadBeforeNextTurn = true;
+        ? (residentVersion ??
+          this.#dispatchStore.version(nativeId, false, cached.binding, reattachCheck))
+        : baseline;
+      const sameDatabase = latest.cliDatabaseIdentity === baseline.cliDatabaseIdentity;
+      const sameVersion = latest.cli === baseline.cli;
+      if (reattachCheck && (!sameDatabase || !sameVersion))
+        traceAntigravityStoreCheck(baseline, latest, reattachCheck);
+      if (!sameVersion) cached.reloadBeforeNextTurn = true;
       // Ordinary WAL/DB updates need a history reload before a turn, not before settings.
       const reloadForTurn =
         operation !== "settings" &&

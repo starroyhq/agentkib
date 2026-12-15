@@ -225,7 +225,7 @@ function Surface({ dock, previewInset }: { dock: Dock; previewInset?: number }) 
       inert={!mode}
       data-mode={display}
       data-compressed={!dock.canDock && !floating ? "" : undefined}
-      className="session-activity-surface"
+      className={floating ? "session-activity-surface shadow-lg" : "session-activity-surface"}
       style={{
         marginRight: previewInset,
         // Resolve against this frame's column width. Mirroring a ResizeObserver value

@@ -44,7 +44,6 @@
   border-radius: 12px;
   background: var(--popover);
   background: light-dark(#fff, #1d2026);
-  box-shadow: var(--shadow-lg);
   transition:
     translate 180ms ease-out,
     opacity 180ms ease-out;

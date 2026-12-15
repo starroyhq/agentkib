@@ -1,3 +1,4 @@
+import { continuedCreateReceiptPlaceholder } from "./agents/session-creation";
 import { useSyncExternalStore } from "react";
 import type {
   ApiError,
@@ -204,7 +205,7 @@ export function isConfirmedNewSessionCreate(
     result.requestId === requestId &&
     typeof result.sessionId === "string" &&
     result.sessionId.trim().length > 0 &&
-    result.sessionId !== `antigravity-create:${requestId}` &&
+    result.sessionId !== continuedCreateReceiptPlaceholder(requestId) &&
     (!("workspaceId" in result) || result.workspaceId === workspaceId) &&
     (result.live === undefined ||
       (result.live.sessionId === result.sessionId &&
@@ -223,7 +224,7 @@ export function isConfirmedNewSessionCreateRefusal(
     requestId,
     workspaceId,
     operation: "create",
-    sessionId: `antigravity-create:${requestId}`,
+    sessionId: continuedCreateReceiptPlaceholder(requestId),
   };
   return Object.entries(expected).every(
     ([key, value]) => !Object.hasOwn(binding, key) || binding[key] === value,
@@ -257,7 +258,7 @@ export function settleNewSessionCreateReceipt(
     receipt.ack.controlOutcome === "accepted" &&
     receipt.ack.accepted === true &&
     receipt.sessionId &&
-    receipt.sessionId !== `antigravity-create:${requestId}` &&
+    receipt.sessionId !== continuedCreateReceiptPlaceholder(requestId) &&
     receipt.ack.sessionId === receipt.sessionId
   ) {
     continuation.settle(requestId, "accepted");

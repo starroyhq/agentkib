@@ -74,12 +74,18 @@ import {
 } from "./conversation/sessions/session-control-notice";
 export {
   classifyInteractionRefusal,
-  clearNoticeOnHealthyRefresh,
   retryDraftItems,
   trackSessionInput,
   type ControlNotice,
   type InteractionRefusalCardState,
 } from "./conversation/sessions/session-control-notice";
+
+import type {
+  ActiveControlReceipt,
+  LastControlReceipt,
+  SessionControlPending,
+} from "./conversation/sessions/session-controller-types";
+export type { SessionControlPending } from "./conversation/sessions/session-controller-types";
 
 export interface OutcomeDraftItems {
   continuationInput?: SourceSessionInputClaim;
@@ -230,23 +236,17 @@ export function isQueuedSendAcknowledgement(
   );
 }
 
-export interface SessionControlPending {
-  requestId: string;
-  sessionId?: string;
-  kind: string;
-}
-
-interface ActiveControlReceipt {
-  scope: string;
-  generation: number;
-  bootId?: string;
-}
-
-interface LastControlReceipt {
-  sessionId: string;
-  requestId: string;
-  turnId?: string;
-  observedActive: boolean;
+export function clearNoticeOnHealthyRefresh<
+  T extends { notice?: ControlNotice; reason?: NotDispatchedReason; source?: string },
+>(previous: T, live: { sessionId?: string; reason?: string } | undefined, selected: string): T {
+  const clear =
+    previous.notice === "uncertain" ||
+    (previous.notice === "notDispatched" &&
+      previous.reason === "codex-desktop-ipc-unavailable" &&
+      (!live || live.sessionId !== selected || live.reason !== "codex-desktop-ipc-unavailable"));
+  return clear
+    ? { ...previous, notice: undefined, reason: undefined, source: undefined }
+    : previous;
 }
 
 type SendPreviewEntry = {

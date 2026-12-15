@@ -66,3 +66,8 @@ const descriptions: Partial<Record<ManagedAgent, SessionCreationDescription>> = 
 export function sessionCreationDescription(agent: ManagedAgent) {
   return descriptions[agent];
 }
+
+// Antigravity records the create request before the provider assigns the real session ID.
+export function continuedCreateReceiptPlaceholder(requestId: string) {
+  return `antigravity-create:${requestId}`;
+}

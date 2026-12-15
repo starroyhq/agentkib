@@ -46,3 +46,22 @@ export type SessionOptions = {
   /** Also list and open program-started sessions (the directory option). */
   showExecution?: boolean;
 };
+
+export interface SessionControlPending {
+  requestId: string;
+  sessionId?: string;
+  kind: string;
+}
+
+export interface ActiveControlReceipt {
+  scope: string;
+  generation: number;
+  bootId?: string;
+}
+
+export interface LastControlReceipt {
+  sessionId: string;
+  requestId: string;
+  turnId?: string;
+  observedActive: boolean;
+}

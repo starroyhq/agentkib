@@ -11,7 +11,12 @@ type Guards = {
 type WithdrawalProof = "immediate" | "history" | "none";
 
 export type CodexHostQueueOutcome =
-  | { outcome: "accepted"; turnId: string; turn: Record<string, unknown> }
+  | {
+      outcome: "accepted";
+      turnId: string;
+      turn: Record<string, unknown>;
+      evidence: "start" | "history";
+    }
   | { outcome: "not-dispatched"; reason?: string }
   | { outcome: "unknown" };
 
@@ -29,9 +34,12 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-function acceptedTurn(turn: unknown): CodexHostQueueOutcome | undefined {
+function acceptedTurn(
+  turn: unknown,
+  evidence: "start" | "history",
+): CodexHostQueueOutcome | undefined {
   if (isObject(turn) && typeof turn.id === "string" && turn.id)
-    return { outcome: "accepted", turnId: turn.id, turn };
+    return { outcome: "accepted", turnId: turn.id, turn, evidence };
 }
 
 function fullTurnHistory(turn: unknown): boolean {
@@ -70,7 +78,8 @@ async function proofOfTurn<Missing extends "not-dispatched" | "retired-unconfirm
             (item) => isObject(item) && item.type === "userMessage" && item.clientId === requestId,
           ),
       );
-      if (matched.length === 1) return acceptedTurn(matched[0]) ?? { outcome: "unknown" };
+      if (matched.length === 1)
+        return acceptedTurn(matched[0], "history") ?? { outcome: "unknown" };
       if (matched.length === 0 && onCompleteAbsence && thread.turns.every(fullTurnHistory)) {
         const outcome = onCompleteAbsence();
         if (outcome) return { outcome };
@@ -157,7 +166,7 @@ export async function dispatchCodexHostQueue(
         startDispatched = true;
       },
     );
-    const started = acceptedTurn(isObject(result) && result.turn);
+    const started = acceptedTurn(isObject(result) && result.turn, "start");
     if (started) return started;
   } catch (error) {
     const invalidRequest =

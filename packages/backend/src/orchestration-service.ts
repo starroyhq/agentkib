@@ -1,3 +1,6 @@
+import { displayTerminalTime, verifiedEnd } from "./orchestration/report-order";
+import type { LaneObserver } from "./sessions/lane-observer";
+import { terminalOwnerKey, type TerminalClock } from "./sessions/event-clock";
 import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
@@ -233,6 +236,7 @@ export type LaneTurnEnd = {
 };
 
 export type LaneEndedTurn = LaneTurnEnd & {
+  clockConflict?: true;
   /** This native input UUID identifies the completion without a time match. */
   exactNativeTurn?: true;
   /** Provisional time pairing. The assignment's native receipt can override this. */
@@ -246,26 +250,10 @@ export type LaneEndedTurn = LaneTurnEnd & {
   superseded?: boolean;
 };
 
-export interface WorkerObserver {
-  taskStarted?(
-    sessionId: string,
-    requestId: string,
-    turnId?: string,
-    updateTitle?: boolean,
-    continuation?: boolean,
-    queueItemId?: string,
-  ): void;
-  turnEnded(
-    sessionId: string,
-    turnId: string,
-    outcome: string,
-    durationMs: number | null,
-    historyTurnId?: string,
-    replyText?: string | null,
-    occurredAt?: number,
-    residentTerminal?: true,
-  ): void;
-  waiting(sessionId: string, turnId: string | null, status: string): void;
+export interface WorkerObserver extends Pick<
+  LaneObserver,
+  "taskStarted" | "turnEnded" | "waiting" | "terminalOwner"
+> {
   controlled(sessionId: string, operation: string, nativeDispatched?: boolean): void;
   isWorker(sessionId: string): boolean;
 }
@@ -1107,6 +1095,7 @@ export class OrchestrationService {
     replyText?: string | null,
     occurredAt?: number,
     residentTerminal?: true,
+    clock?: TerminalClock,
   ): Promise<void> {
     if (this.#closed) return;
     const owner = this.registry.leadOfLane(sessionId);
@@ -1135,6 +1124,7 @@ export class OrchestrationService {
       );
       return;
     }
+    const eventClock = verifiedEnd(turnId, outcome, now, clock);
     const history =
       now - endedAt >= CATCH_UP_GRACE_MS
         ? await lateWorkerTurn(this.lanes, this.registry, owner.lead.sessionId, owner.lane, turnId)
@@ -1164,6 +1154,8 @@ export class OrchestrationService {
           this.#reportBatch(owner.lead.sessionId, [
             {
               ...report,
+              clock: history?.clockConflict ? undefined : eventClock,
+              clockOwner: terminalOwnerKey(owner),
               residentTerminal: true,
               ...(history && {
                 turnKeys: [turnId, history.turnId, ...(history.reportTurnIds ?? [])],
@@ -1618,10 +1610,11 @@ export class OrchestrationService {
           }
           if (keys.has(lane, report.key) || (!report.quotaEnd && keys.hasQuotaTurn(lane, turnKeys)))
             continue;
-          ready.push({ ...report, turnKeys });
+          ready.push(displayTerminalTime({ ...report, turnKeys }, { lead, lane }));
         }
         const parts: ReportPart[] = [];
         const records: Array<{ laneId: string; key: string }> = [];
+        const clocks: (TerminalClock | undefined)[] = [];
         const readyKeys = readyReportKeysByLane(ready);
         ready.sort((a, b) => a.occurredAt - b.occurredAt);
         for (const report of ready) {
@@ -1689,6 +1682,7 @@ export class OrchestrationService {
           };
           const recordKey = report.quotaKey ?? (missingTerminalTask ? key : (turnId ?? key));
           records.push({ laneId, key: recordKey ?? "notice" });
+          clocks.push(review || report.reviewReply || report.quotaEnd ? undefined : report.clock);
           parts.push({
             ...content,
             ...(review?.annotation && { text: `${review.annotation}\n\n${content.text}` }),
@@ -1699,6 +1693,7 @@ export class OrchestrationService {
         const batchIds = recordReports(lead, randomUUID(), parts, lead.paused, now, (batch) =>
           this.#appendLiveReportDetails(lead, keys, batch),
         );
+        this.registry.reportOrder.observe(lead, parts, batchIds, clocks);
         records.forEach(({ laneId, key }, index) =>
           addLeadRecord(lead, "report", laneId, batchIds[index] ?? null, key),
         );
@@ -1923,16 +1918,19 @@ export class OrchestrationService {
         let priorAttemptsRefused = false;
         try {
           if (!canSend()) return;
-          priorAttemptsRefused = this.registry.beginReportAttempt(leadId, report);
+          const attempt = this.registry.beginReportAttempt(leadId, report, lead);
+          if (!attempt) continue;
+          const { delivery } = attempt;
+          priorAttemptsRefused = attempt.priorAttemptsRefused;
           if (!report.quitLaneId) this.#reservingReportTurn.add(leadId);
-          rememberWorkerReport(this.registry.dataDir, leadId, report);
+          if (!attempt.viewStored) rememberWorkerReport(this.registry.dataDir, leadId, delivery);
           const result = this.sendReport(
             ...leadReportDeliveryArgs(
               leadId,
               lead.deviceId,
-              report,
+              delivery,
               canSend,
-              leadReportDispatchOptions(this.registry.dataDir, lead, report)[0],
+              leadReportDispatchOptions(this.registry.dataDir, lead, delivery)[0],
             ),
           );
           const merged = typeof result === "boolean" ? result : await result;

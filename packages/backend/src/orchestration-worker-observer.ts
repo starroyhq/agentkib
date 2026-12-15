@@ -1,3 +1,4 @@
+import { terminalOwnerKey } from "./sessions/event-clock";
 import type { OrchestrationService, WorkerObserver } from "./orchestration-service";
 import { preserveWorkerOutcome } from "./orchestration-tool-results";
 
@@ -19,6 +20,7 @@ export function workerObserver(
         );
       });
     },
+    terminalOwner: (id) => terminalOwnerKey(orchestration()?.registry.leadOfLane(id)),
     turnEnded: (sessionId, turnId, outcome, durationMs, historyTurnId, replyText, ...evidence) => {
       void orchestration()
         ?.laneTurnEnded(

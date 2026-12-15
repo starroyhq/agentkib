@@ -60,6 +60,7 @@ import {
   idleAdmissionSchema,
   idlePromptReply,
 } from "./dsh-idle-admission";
+import type { DshEndedTurn } from "./dsh-lanes";
 import { nativeTurn, turnIdOf } from "./dsh-turn-id";
 import { dshActivityCatalog, dshSubagentCatalog } from "./dsh-catalog";
 import {
@@ -1428,20 +1429,11 @@ export class DshBridge {
    * read from the DSH that has the session (`LaneHost.endedTurns`). It never starts DSH: with
    * none running there is nothing new. A turn begun before the page read has no start.
    */
-  async endedTurns(
-    id: string,
-  ): Promise<
-    Array<{ turnId: string; outcome: string; startedAt: string | null; endedAt: string | null }>
-  > {
+  async endedTurns(id: string): Promise<DshEndedTurn[]> {
     const records = await this.#latestHistory(id);
     if (!records) return [];
     const started = new Map<number, number | null>();
-    const ended: Array<{
-      turnId: string;
-      outcome: string;
-      startedAt: string | null;
-      endedAt: string | null;
-    }> = [];
+    const ended: DshEndedTurn[] = [];
     for (const record of records)
       if (record.kind === "turn-start") started.set(record.turn, record.time);
       // The exit journal reports this exact cancellation after reopening.
@@ -1452,7 +1444,10 @@ export class DshBridge {
           startedAt: iso(started.get(record.turn) ?? null),
           endedAt: iso(record.time),
         });
-    return ended.slice(-20);
+    // Keep all evidence on this bounded page for the selected turns. A cutoff
+    // between conflicting terminals must not turn the last one into a fact.
+    const recent = new Set(ended.slice(-20).map((turn) => turn.turnId));
+    return ended.filter((turn) => recent.has(turn.turnId));
   }
   /**
    * Where a turn of a session came from, from DSH's history (`dshTurnOrigin`): a person's message

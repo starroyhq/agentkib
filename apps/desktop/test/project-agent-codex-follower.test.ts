@@ -1814,7 +1814,9 @@ it("sends after the lock clears with fresh policy and reports intervening deskto
   );
   const turnEnded = vi.spyOn(f.orchestration, "laneTurnEnded");
   const reply = "The worker finished the task after the lock cleared.";
+  const beforeCompletion = Date.now();
   f.completeWorkerTurn(reply);
+  const afterCompletion = Date.now();
   await vi.waitFor(() => {
     expect(turnEnded).toHaveBeenCalledWith(
       f.workerId,
@@ -1823,6 +1825,15 @@ it("sends after the lock clears with fresh policy and reports intervening deskto
       null,
       undefined,
       reply,
+      undefined,
+      undefined,
+      {
+        turnId: "dispatched-turn",
+        outcome: "completed",
+        source: "observed",
+        precisionMs: 1,
+        atMs: expect.any(Number),
+      },
     );
     expect(transport).toHaveBeenCalledWith(
       leadId,
@@ -1839,6 +1850,9 @@ it("sends after the lock clears with fresh policy and reports intervening deskto
       },
     );
   });
+  const observedAt = turnEnded.mock.calls.find(([, id]) => id === "dispatched-turn")?.[8]?.atMs;
+  expect(observedAt).toBeGreaterThanOrEqual(beforeCompletion);
+  expect(observedAt).toBeLessThanOrEqual(afterCompletion);
   expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toHaveLength(1);
 });
 

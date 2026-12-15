@@ -109,7 +109,7 @@ describe("Worker report projection after Lead transfer", () => {
 
   function attempt() {
     const delivery = registry.get(source)!.reportDeliveries![0]!;
-    registry.beginReportAttempt(source, delivery);
+    registry.beginReportAttempt(source, delivery, registry.get(source)!);
     rememberWorkerReport(root, source, delivery);
     expect(
       bindWorkerReportMessage(
@@ -229,6 +229,83 @@ describe("Worker report projection after Lead transfer", () => {
       await service.close();
     }
   }
+
+  it.each([
+    { remove: true, lost: null },
+    { remove: false, lost: null },
+    { remove: false, lost: "source row" },
+    { remove: false, lost: "source table" },
+    { remove: false, lost: "target row" },
+    { remove: false, lost: "target table" },
+  ] as const)(
+    "delivers the committed permutation when remove=$remove, lost=$lost",
+    async ({ remove, lost }) => {
+      const loseView = (id: string) => {
+        const database = openManagedLedger(root, true)!;
+        try {
+          if (lost?.endsWith("table")) database.exec("DROP TABLE worker_report_deliveries");
+          else
+            database
+              .prepare("DELETE FROM worker_report_deliveries WHERE session_id=? AND report_id=?")
+              .run(id, reportId);
+        } finally {
+          database.close();
+        }
+      };
+      const rows = parts.map((p, i) =>
+        i === 1 ? { ...completion(lanes[1]!, -1), occurredAt: p.occurredAt } : p,
+      );
+      registry.update(source, (lead) => {
+        const batch = lead.reportDeliveries![0]!;
+        batch.parts = rows;
+        batch.text = rows.map((p) => p.text).join("\n\n");
+        registry.reportOrder.observe(
+          lead,
+          rows,
+          rows.map(() => reportId),
+          rows.map((p) => ({
+            turnId: p.meta!.workerTurnId!,
+            outcome: "completed",
+            atMs: Date.parse(p.meta!.occurredAt),
+            precisionMs: 1,
+            source: "native",
+          })),
+        );
+      });
+      const lead = registry.get(source)!;
+      const { delivery } = registry.beginReportAttempt(source, lead.reportDeliveries![0]!, lead)!;
+      const ordered = [rows[1]!, rows[0]!, rows[2]!];
+      const text = ordered.map((p) => p.text).join("\n\n");
+      expect(delivery.text).toBe(text);
+      expect(
+        bindWorkerReportMessage(root, source, { type: "request", id: reportId }, [reportId], text),
+      ).toBe(true);
+      claimManagedCommand(root, reportId, source, "fixture", deviceId, { operation: "send" });
+      refuse();
+      const originalReceipt = readControlReceipt(root, { requestId: reportId, deviceId });
+      if (lost?.startsWith("source")) loseView(source);
+      const requestId = await transfer();
+      if (lost?.startsWith("target")) loseView(target);
+      if (remove) removeC(target);
+      const expected = remove ? rows.slice(0, 2) : ordered;
+      const body = expected.map((p) => p.text).join("\n\n");
+      const calls = await dispatch();
+      expect(calls).toHaveLength(1);
+      expect(calls).toMatchObject([{ operation: "send", requestId, text: body }]);
+      const projected = project(target, requestId, body);
+      if (lost) {
+        expect(projected).not.toHaveProperty("worker_reports");
+        expect(readWorkerReportMessageIds(root, target, requestId, body)).toEqual([]);
+      } else {
+        expect(projected).toMatchObject({ worker_reports: { parts: expected.map((p) => p.meta) } });
+        expect(projected).not.toHaveProperty("worker_reports.omittedDetails");
+        expect(project(source, reportId, text)).toMatchObject({
+          worker_reports: { parts: ordered.map((p) => p.meta) },
+        });
+      }
+      expect(readControlReceipt(root, { requestId: reportId, deviceId })).toEqual(originalReceipt);
+    },
+  );
 
   it.each([
     { removal: "before", attempted: false },
@@ -423,6 +500,33 @@ describe("Worker report projection after Lead transfer", () => {
       }
     },
   );
+
+  it("rebuilds a lost view with omitted details when the formatter actually cut the body", async () => {
+    const long = { ...parts[0]!, text: parts[0]!.text + "\n" + "x".repeat(16_001) };
+    registry.update(source, (lead) => {
+      lead.reportDeliveries = [];
+      recordReports(lead, reportId, [long], false, long.occurredAt);
+      sealReportBatch(lead.reportDeliveries[0]!);
+    });
+    const body = registry.get(source)!.reportDeliveries![0]!.text;
+    expect(body).toContain("Some report details were omitted.");
+    expect(body).not.toContain("x".repeat(32));
+    const requestId = await transfer();
+    const database = openManagedLedger(root, true)!;
+    try {
+      database
+        .prepare("DELETE FROM worker_report_deliveries WHERE session_id=? AND report_id=?")
+        .run(target, reportId);
+    } finally {
+      database.close();
+    }
+    const calls = await dispatch();
+    expect(calls).toHaveLength(1);
+    expect(calls).toMatchObject([{ operation: "send", requestId, text: body }]);
+    expect(project(target, requestId, body)).toMatchObject({
+      worker_reports: { parts: [long.meta], omittedDetails: true },
+    });
+  });
 
   it("delivers only the remaining text when a surviving part lacks metadata", async () => {
     registry.update(source, (lead) => {

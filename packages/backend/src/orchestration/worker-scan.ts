@@ -21,6 +21,7 @@ import {
   canRecoverWorkerTaskTerminal,
   interruptedTaskReports,
 } from "../orchestration-worker-task-recovery";
+import { terminalConflicts } from "../sessions/event-clock";
 import { resolvedLeadDeletions } from "./deleted-leads";
 import type { WorkerQuotaReports } from "./worker-quota-reports";
 
@@ -185,7 +186,11 @@ export async function scanWorkers(
         }
         const joined = Date.parse(lane.createdAt);
         const activeTurn = observedTurn(live);
+        // Count contradictory rows as seen for interruption recovery, but never
+        // let an arbitrary terminal claim its key or supply a catch-up deadline.
+        const conflicts = terminalConflicts(turns);
         for (const turn of turns) {
+          if (conflicts.has(turn.turnId)) continue;
           const started = turn.startedAt === null ? Number.NaN : Date.parse(turn.startedAt);
           const ended = turn.endedAt === null ? Number.NaN : Date.parse(turn.endedAt);
           if (

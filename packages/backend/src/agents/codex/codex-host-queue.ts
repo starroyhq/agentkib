@@ -6,6 +6,7 @@ import { readManagedRecord } from "../../managed-ledger";
 import { SCHEDULE_DISPATCH_REFUSED } from "../../schedule-rejection";
 import { managedRecordSchema } from "./managed-session-catalog";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
+import type { ManagedCodexEventBridge } from "./managed-codex-event-bridge";
 import type { ManagedRecord } from "./managed-records";
 import { persistIdleCodexRetirement } from "./idle-retirement";
 import { managedTurnSettings } from "./managed-policy";
@@ -278,6 +279,7 @@ export class CodexHostQueue {
     currentRunner: () =>
       | {
           session: CodexAppServerSession;
+          bridge: Pick<ManagedCodexEventBridge, "recoverQueuedStart">;
           state: DispatchState & { nativeId: string | null };
           retiring?: boolean;
           leaseReleased?: boolean;
@@ -303,6 +305,12 @@ export class CodexHostQueue {
       requestId,
       () => !!ownsThread() && this.#nativeAddAttempts.get(runner.session) !== requestId,
     );
+    if (ownsThread() && proof.outcome !== "unknown")
+      runner.bridge.recoverQueuedStart(
+        requestId,
+        nativeId,
+        proof.outcome === "accepted" ? proof.turn : undefined,
+      );
     if (
       ownsThread() &&
       (proof.outcome === "not-dispatched" ||
@@ -316,6 +324,7 @@ export class CodexHostQueue {
 
   async dispatch({
     session,
+    bridge,
     state,
     nativeId,
     id,
@@ -332,6 +341,10 @@ export class CodexHostQueue {
     idle,
   }: {
     session: CodexAppServerSession;
+    bridge: Pick<
+      ManagedCodexEventBridge,
+      "requestTurnStart" | "withTurnStartEvidence" | "recoverQueuedStart"
+    >;
     state: DispatchState;
     nativeId: string;
     id: string;
@@ -344,7 +357,7 @@ export class CodexHostQueue {
     attempt: ReturnType<CodexUsageLimits["hostQueueAttempt"]>;
     flush: () => Promise<void>;
     currentRecord: () => ManagedRecord;
-    onTurn: (turn: { id: string; status: unknown }) => void;
+    onTurn: (turn: { id: string; status: unknown; startedAt: unknown }) => void;
     idle: () => boolean;
   }) {
     let dispatched = false;
@@ -356,14 +369,14 @@ export class CodexHostQueue {
     };
     const started = (id: string, turn: Record<string, unknown>) => {
       attempt.started(id);
-      onTurn({ id, status: turn.status });
+      onTurn({ id, status: turn.status, startedAt: turn.startedAt });
       if (state.lastTurnId === id || codexTurnMeta(turn)) state.settleTurnDispatch(requestId);
       return { accepted: true, controlOutcome: "accepted" };
     };
     if (!hasNativeQueue) {
       let response: unknown;
       try {
-        response = await session.request(
+        response = await bridge.requestTurnStart(
           "turn/start",
           {
             threadId: nativeId,
@@ -404,16 +417,29 @@ export class CodexHostQueue {
         return session.request(...args);
       },
     };
-    const result = await dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {
-      beforeAdd: () => {
-        checkSettings();
-        begin();
-        this.#nativeAddAttempts.set(session, requestId);
-      },
-      beforeStart: checkSettings,
-    });
+    const result = await bridge.withTurnStartEvidence(
+      (recordWrite, recordAdd) =>
+        dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {
+          beforeAdd: () => {
+            checkSettings();
+            begin();
+            recordAdd();
+            this.#nativeAddAttempts.set(session, requestId);
+          },
+          beforeStart: () => {
+            checkSettings();
+            recordWrite();
+          },
+        }),
+      (outcome) =>
+        outcome.outcome === "accepted"
+          ? { turn: outcome.turn, evidence: outcome.evidence }
+          : undefined,
+      requestId,
+    );
     if (result.outcome === "accepted") return started(result.turnId, result.turn);
     if (result.outcome === "not-dispatched") {
+      bridge.recoverQueuedStart(requestId, nativeId);
       if (dispatched) state.settleTurnDispatch(requestId);
       attempt.refused();
       if (result.reason === REMOTE_ERROR_CODES.workerBusy) this.waitForIdle(id, generation);

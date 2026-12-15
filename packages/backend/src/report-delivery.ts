@@ -12,7 +12,8 @@ import {
 } from "./local-runtime-trace";
 import type { Lead } from "./orchestration-registry";
 import { pendingReportSources } from "./orchestration/report-sources";
-import { workerTurnCompleted } from "./worker-turn-reply";
+import { joinReports, MAX_REPORT_BYTES, reportIsUrgent } from "./orchestration/report-batch-text";
+export { MAX_REPORT_BYTES } from "./orchestration/report-batch-text";
 import { LeadReportNotDispatched, LeadReportUsageLimit } from "./message-lead-reports";
 
 const failureCodes = [
@@ -160,13 +161,6 @@ export class ReportWakeTimers {
     for (const { timer } of this.#timers.values()) clearTimeout(timer);
     this.#timers.clear();
   }
-}
-
-function reportIsUrgent(part: ReportPart): boolean {
-  return (
-    part.urgent ??
-    !(part.meta?.kind === "turn-ended" && workerTurnCompleted(part.meta.outcome ?? ""))
-  );
 }
 
 export function openReportBatch(lead: Lead): ReportDelivery | undefined {
@@ -356,8 +350,6 @@ export function nextReportOfferAt(
   );
 }
 
-const MAX_REPORT_BYTES = 16_000;
-
 function fitsReportBatch(first: string, second: string): boolean {
   return Buffer.byteLength(first) + Buffer.byteLength(second) + 2 <= MAX_REPORT_BYTES;
 }
@@ -390,33 +382,6 @@ export function compactHeldReports(lead: Lead, targetBatches: number): void {
   }
   lead.pendingReports = texts;
   lead.pendingReportParts = parts;
-}
-
-/** Keep a combined report within the message limit, even with several long Worker replies. */
-function joinReports(reports: string[], urgent: (index: number) => boolean = () => false): string {
-  const full = reports.join("\n\n");
-  if (Buffer.byteLength(full) <= MAX_REPORT_BYTES) return full;
-  const note = "Some report details were omitted. Use worker_list and worker_read for more.";
-  const lines: string[] = [];
-  let bytes = Buffer.byteLength(note);
-  for (const report of reports) {
-    const header = report.split("\n", 1)[0]!;
-    const size = Buffer.byteLength(header) + 2;
-    if (bytes + size > MAX_REPORT_BYTES) break;
-    bytes += size;
-    lines.push(header);
-  }
-  // Keep the headers in chronological order, reserving room for urgent details first.
-  const detailsOrder = [...lines.keys()].sort((a, b) => Number(urgent(b)) - Number(urgent(a)));
-  for (const index of detailsOrder) {
-    const report = reports[index]!;
-    const details = Buffer.byteLength(report) - Buffer.byteLength(lines[index]!);
-    if (bytes + details <= MAX_REPORT_BYTES) {
-      lines[index] = report;
-      bytes += details;
-    }
-  }
-  return [...lines, note].join("\n\n");
 }
 
 export function queueHeldReports(lead: Lead, enabled: (delivery: ReportPart) => boolean): void {

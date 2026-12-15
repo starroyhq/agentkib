@@ -1,5 +1,7 @@
 import { publishRoleChanges, roleSnapshot } from "./orchestration/role-changes";
-import { reconcileTransferredView } from "./worker-report-ledger";
+import { isDeepStrictEqual } from "node:util";
+import { ReportOrder } from "./orchestration/report-order";
+import { reconcileTransferredView, reserveFirstReportView } from "./worker-report-ledger";
 import { leadReportRequestId } from "./orchestration/lead-report-identities";
 import {
   bindReleasedWorkerTurn,
@@ -824,24 +826,45 @@ export class LeadRegistry {
     );
   }
 
-  beginReportAttempt(sessionId: string, report: ReportDelivery): boolean {
-    // A pending attempt cannot count as a refusal. After a restart or an unknown
-    // result, later explicit refusals cannot establish the outcome of earlier attempts.
-    if (report.attempted) return this.#refusedReports.delete(report.reportId);
-    this.updateReports(sessionId, (lead, _keys, database) => {
-      const entry = lead.reportDeliveries?.find(({ reportId }) => reportId === report.reportId);
-      if (entry) {
-        if (lead.transferredAt)
-          reconcileTransferredView(
-            database,
-            lead,
-            entry,
-            leadReportRequestId(entry.reportId, lead),
-          );
+  readonly reportOrder = new ReportOrder();
+
+  beginReportAttempt(sessionId: string, report: ReportDelivery, expected: Lead) {
+    const committed = this.#transaction<
+      { delivery: ReportDelivery; viewStored: boolean } | undefined
+    >(sessionId, (lead, database) => {
+      const entry = lead?.reportDeliveries?.find((item) => item.reportId === report.reportId);
+      if (
+        !lead ||
+        lead.createdAt !== expected.createdAt ||
+        lead.deviceId !== expected.deviceId ||
+        lead.revision !== expected.revision ||
+        lead.paused !== expected.paused ||
+        lead.reason !== expected.reason ||
+        lead.reason === "authorization-changed" ||
+        !entry ||
+        entry.verifyTarget ||
+        !isDeepStrictEqual(entry, report)
+      )
+        return { lead, value: undefined };
+      let viewStored = false;
+      if (!entry.attempted) {
+        const requestId = leadReportRequestId(entry.reportId, lead);
+        if (lead.transferredAt) reconcileTransferredView(database, lead, entry, requestId);
+        const ordered = this.reportOrder.ordered(lead, entry);
+        if (ordered && reserveFirstReportView(database, sessionId, ordered, requestId)) {
+          // Pruning, quota interleaving and routing continue to use scheduling order.
+          entry.text = ordered.text;
+          viewStored = true;
+        }
         entry.attempted = true;
+        lead.revision++;
       }
+      return { lead, value: { delivery: entry, viewStored } };
     });
-    return true;
+    if (!committed) return;
+    // After restart or an unknown result, a later refusal cannot clear the earlier attempt.
+    const priorAttemptsRefused = !report.attempted || this.#refusedReports.delete(report.reportId);
+    return { ...committed, priorAttemptsRefused };
   }
 
   noteReportRefusal(report: ReportDelivery): void {

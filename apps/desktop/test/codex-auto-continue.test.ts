@@ -106,6 +106,7 @@ import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
 import {
   defaultLeadScope,
   LeadRegistry,
@@ -647,6 +648,733 @@ function fixture(
     },
   };
 }
+
+describe("Codex Worker terminal evidence", () => {
+  const end = Date.parse("2026-12-01T10:00:59Z");
+
+  it.each(
+    (["thread/queue/start", "turn/start"] as const).flatMap((rpc) =>
+      (["none", "missing", "null", "late"] as const).map((notification) => ({ rpc, notification })),
+    ),
+  )(
+    "retains the hosted $rpc reply start with $notification start notification",
+    async ({ rpc, notification }) => {
+      const f = fixture();
+      f.setServerUserAgent(rpc === "turn/start" ? "agentkib/0.147.0" : "agentkib/0.167.0");
+      if (rpc === "turn/start") f.withoutQueue();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      for (const text of ["Inverted clock", "Valid clock"])
+        expect(await f.send({ operation: "queue-add", text })).toMatchObject({ accepted: true });
+      const writer = f.servers.at(-1)!;
+      writer.complete();
+      const firstEnd = Math.floor(Date.now() / 1000) - 2;
+      const ended = vi.fn();
+      f.web.observeLanes({ turnEnded: ended, waiting: () => {} });
+      for (const offset of [0, 2]) {
+        const [row] = await provider.ownerWaitScheduleList();
+        expect(row).toMatchObject({ hostQueue: true, next: { kind: "queue" } });
+        const { itemId, requestId, deviceId } = row!.next!;
+        const request = {
+          agent: "codex",
+          hostQueue: true,
+          sessionId: row!.sessionId,
+          runtimeBootId: row!.runtimeBootId,
+          expectedRevision: row!.revision,
+          itemId,
+          requestId,
+          deviceId,
+        };
+        const permit = await provider.ownerWaitSchedule({
+          ...request,
+          operation: "schedule-prepare",
+        });
+        expect(permit).toMatchObject({ accepted: true });
+        const turn = { id: "host-turn-" + offset, status: "inProgress", startedAt: firstEnd + 1 };
+        const notify = () =>
+          writer.emit("notification", {
+            method: "turn/started",
+            params: {
+              threadId: nativeId,
+              turn: {
+                id: turn.id,
+                status: turn.status,
+                ...(notification === "null" && { startedAt: null }),
+              },
+            },
+          });
+        f.intercept((method) => {
+          if (method !== rpc) return;
+          if (notification === "missing" || notification === "null") notify();
+          return { turn };
+        });
+        expect(
+          await provider.ownerWaitSchedule({
+            ...request,
+            operation: "schedule-dispatch",
+            permitId: permit.permitId,
+          }),
+        ).toMatchObject({ accepted: true });
+        const signal = Promise.withResolvers<unknown[]>();
+        ended.mockImplementation((...args: unknown[]) => {
+          if (args[1] === turn.id) signal.resolve(args);
+        });
+        if (notification === "late") notify();
+        writer.complete({ id: turn.id, completedAt: firstEnd + offset });
+        const args = await signal.promise;
+        expect(args[8]).toEqual(
+          offset === 0
+            ? undefined
+            : {
+                turnId: turn.id,
+                outcome: "completed",
+                source: "native",
+                atMs: (firstEnd + 2) * 1000,
+                precisionMs: 1000,
+              },
+        );
+      }
+    },
+  );
+
+  it.each([
+    { notification: "missing", sameBatch: false },
+    { notification: "null", sameBatch: false },
+    { notification: "late", sameBatch: false },
+    { notification: "conflicting", sameBatch: false },
+    { notification: "missing", sameBatch: true },
+    { notification: "null", sameBatch: true },
+    { notification: "conflicting", sameBatch: true },
+  ])(
+    "checks the direct reply start with $notification notification (same batch: $sameBatch)",
+    async ({ notification, sameBatch }) => {
+      const f = fixture();
+      const start = Math.floor(Date.now() / 1000) - 2;
+      for (const delta of [-1, 1]) {
+        const id = "direct-turn-" + delta;
+        const notified = (server: (typeof f.servers)[number]) =>
+          server.emit("notification", {
+            method: "turn/started",
+            params: {
+              threadId: nativeId,
+              turn: {
+                id,
+                status: "inProgress",
+                ...(notification === "null" && { startedAt: null }),
+                ...(notification === "conflicting" && { startedAt: start - 2 }),
+              },
+            },
+          });
+        f.intercept((method, _, server) => {
+          if (method !== "turn/start") return;
+          if (notification !== "late") notified(server);
+          // The transport can resolve the RPC and emit its terminal frame in
+          // one stdout callback, before the send continuation observes the reply.
+          if (sameBatch) queueMicrotask(() => server.complete({ id, completedAt: start + delta }));
+          return { turn: { id, status: "inProgress", startedAt: start } };
+        });
+        const signal = Promise.withResolvers<unknown[]>();
+        const ended = vi.fn((...args: unknown[]) => {
+          if (args[1] === id) signal.resolve(args);
+        });
+        f.web.observeLanes({
+          turnEnded: ended,
+          waiting: () => {},
+        });
+        expect(await f.send()).toMatchObject({ accepted: true });
+        const writer = f.servers.at(-1)!;
+        if (notification === "late") notified(writer);
+        if (!sameBatch) writer.complete({ id, completedAt: start + delta });
+        expect((await signal.promise)[8]).toEqual(
+          delta < 0 || notification === "conflicting"
+            ? undefined
+            : {
+                turnId: id,
+                outcome: "completed",
+                source: "native",
+                precisionMs: 1000,
+                atMs: (start + delta) * 1000,
+              },
+        );
+        expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+        expect(ended).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
+
+  const hostedEvidenceCases = [
+    "inverted",
+    "inverted-null",
+    "reply-conflict",
+    "terminal-conflict",
+    "valid",
+    "same-second",
+  ] as const;
+  const sharedEvidenceCases = [
+    "reassigned",
+    "late-closed-before-reply",
+    "late-closed-after-reply",
+  ] as const;
+  it.each(
+    (["direct", "fallback", "atomic"] as const).flatMap((pathway) =>
+      (pathway === "direct"
+        ? sharedEvidenceCases
+        : [...hostedEvidenceCases, ...sharedEvidenceCases]
+      ).map((evidence) => ({ pathway, evidence })),
+    ),
+  )("binds $pathway terminal evidence when $evidence", async ({ pathway, evidence }) => {
+    const f = fixture();
+    const hosted = pathway !== "direct";
+    const lateClosed = evidence.startsWith("late-closed");
+    if (pathway === "fallback") f.withoutQueue();
+    if (hosted)
+      f.setServerUserAgent(pathway === "fallback" ? "agentkib/0.147.0" : "agentkib/0.167.0");
+    if (hosted || lateClosed) {
+      expect(await f.send()).toMatchObject({ accepted: true });
+      if (hosted)
+        expect(await f.send({ operation: "queue-add", text: "Next" })).toMatchObject({
+          accepted: true,
+        });
+      f.servers.at(-1)!.complete();
+      expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+    }
+
+    const id = "clock-target";
+    const start = Math.floor(Date.now() / 1000) - 2;
+    const completedAt = evidence.startsWith("inverted")
+      ? start - 1
+      : start + Number(evidence !== "same-second");
+    const notificationStart =
+      evidence === "inverted"
+        ? undefined
+        : evidence === "inverted-null"
+          ? null
+          : evidence === "reply-conflict"
+            ? start - 2
+            : start;
+    const terminalStart = evidence === "terminal-conflict" ? start - 2 : undefined;
+    let owner = "assigned-before-write";
+    const signal = Promise.withResolvers<unknown[]>();
+    const ended = vi.fn((...args: unknown[]) => {
+      if (args[1] === id) signal.resolve(args);
+    });
+    f.web.observeLanes({ terminalOwner: () => owner, turnEnded: ended, waiting: () => {} });
+
+    const target = pathway === "atomic" ? "thread/queue/start" : "turn/start";
+    const startFrame = (turnId: string, startedAt: number | null | undefined) => ({
+      method: "turn/started",
+      params: { threadId: nativeId, turn: { id: turnId, status: "inProgress", startedAt } },
+    });
+    f.intercept((method, params, server) => {
+      if (method !== target) return;
+      const stdout = new EventEmitter();
+      const write = (...frames: unknown[]) =>
+        stdout.emit(
+          "data",
+          Buffer.from(frames.map((frame) => JSON.stringify(frame) + "\n").join("")),
+        );
+      const stdin = Object.assign(new EventEmitter(), {
+        writable: true,
+        write: (bytes: Buffer) => {
+          const { id: rpcId } = JSON.parse(bytes.toString());
+          if (evidence === "reassigned") owner = "assigned-after-write";
+          setImmediate(() => {
+            write(startFrame(id, notificationStart));
+            setImmediate(() => {
+              const reply = {
+                id: rpcId,
+                result: { turn: { id, status: "inProgress", startedAt: start } },
+              };
+              const old = startFrame("new-turn", start - 10);
+              const terminal = {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeId,
+                  turn: { id, status: "completed", startedAt: terminalStart, completedAt },
+                },
+              };
+              if (evidence === "late-closed-before-reply") write(old, reply, terminal);
+              else if (evidence === "late-closed-after-reply") write(reply, old, terminal);
+              else if (evidence === "terminal-conflict") {
+                write(reply);
+                setImmediate(() => write(terminal));
+              } else write(reply, terminal);
+            });
+          });
+          return true;
+        },
+      });
+      const child = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        exitCode: null,
+        signalCode: null,
+      });
+      const session: CodexAppServerSession = Reflect.construct(CodexAppServerSession, [child]);
+      session.on("notification", (frame) => server.emit("notification", frame));
+      return session.request(method, params);
+    });
+
+    if (hosted) {
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const [row] = await provider.ownerWaitScheduleList();
+      expect(row).toMatchObject({ hostQueue: true, next: { kind: "queue" } });
+      const { itemId, requestId, deviceId } = row!.next!;
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId,
+        requestId,
+        deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
+      expect(
+        await provider.ownerWaitSchedule({
+          ...request,
+          operation: "schedule-dispatch",
+          permitId: permit.permitId,
+        }),
+      ).toMatchObject({ accepted: true });
+    } else {
+      expect(await f.send()).toMatchObject({ accepted: true });
+    }
+
+    const args = await signal.promise;
+    expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+    expect(ended).toHaveBeenCalledTimes(1);
+    expect(args[8]).toEqual(
+      lateClosed || evidence === "valid" || evidence === "same-second"
+        ? {
+            turnId: id,
+            outcome: "completed",
+            source: "native",
+            precisionMs: 1000,
+            atMs: completedAt * 1000,
+          }
+        : undefined,
+    );
+  });
+
+  it.each([
+    ...(["internal error", "missing row"] as const).flatMap((error) =>
+      (
+        [
+          { assignment: "after start", notice: "none", history: "active", clock: false },
+          { assignment: "after start", notice: "late", history: "active", clock: false },
+          { assignment: "same", notice: "early", history: "active", clock: true },
+          { assignment: "before start", notice: "none", history: "active", clock: false },
+          { assignment: "before start", notice: "early", history: "active", clock: false },
+          { assignment: "before start", notice: "late", history: "completed", clock: false },
+          { assignment: "after start", notice: "late", history: "completed", clock: false },
+          { assignment: "same", notice: "early", history: "completed", clock: true },
+          { assignment: "same", notice: "during add", history: "completed", clock: true },
+          { assignment: "before start", notice: "during add", history: "completed", clock: false },
+          { assignment: "same", notice: "late", history: "conflicting start", clock: false },
+          { assignment: "same", notice: "late", history: "conflicting end", clock: false },
+          { assignment: "same", notice: "late", history: "failed", clock: false },
+          {
+            assignment: "after start",
+            notice: "after neighbor",
+            history: "completed",
+            clock: false,
+          },
+          { assignment: "same", notice: "after neighbor", history: "completed", clock: true },
+          {
+            assignment: "after start",
+            notice: "before recovery",
+            history: "completed",
+            clock: false,
+          },
+          {
+            assignment: "after start",
+            notice: "after recovery",
+            history: "completed",
+            clock: false,
+          },
+          { assignment: "same", notice: "after recovery", history: "completed", clock: true },
+          { assignment: "same", notice: "before recovery", history: "completed", clock: true },
+        ] as const
+      ).map((entry) => ({ error, ...entry })),
+    ),
+    { error: null, assignment: "before start", notice: "late", history: "active", clock: true },
+  ] as const)(
+    "binds hosted Codex ordering to its own start evidence ($error, $assignment, $notice, $history)",
+    async ({ error, assignment, notice, history, clock }) => {
+      const f = fixture();
+      f.setServerUserAgent("agentkib/0.167.0");
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const workerId = f.summary.id;
+      const leadId = "project-agent";
+      const lead = new OrchestrationService(
+        f.root,
+        "fixture-boot",
+        {
+          control: (request) => provider.workerTurnSend(request),
+          live: f.live,
+          events: async () => [],
+          session: (id) =>
+            id === workerId ? { agent: "codex", workspaceId: "workspace", title: null } : null,
+          managed: async () => true,
+          workspaces: () => [{ id: "workspace", name: "Fixture" }],
+        },
+        (id) => id === leadId,
+      );
+      cleanups.push(() => lead.close());
+      const assign = () =>
+        lead.assignWorkers({
+          sessionId: leadId,
+          deviceId: "fixture",
+          workspaceId: "workspace",
+          workers: [workerId],
+        });
+      await assign();
+      expect(await f.send()).toMatchObject({ accepted: true });
+      expect(await f.send({ operation: "queue-add", text: "Next" })).toMatchObject({
+        accepted: true,
+      });
+      const writer = f.servers.at(-1)!;
+      writer.complete();
+      expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+
+      const [row] = await provider.ownerWaitScheduleList();
+      expect(row).toMatchObject({ hostQueue: true, next: { kind: "queue" } });
+      const { itemId, requestId, deviceId } = row!.next!;
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId,
+        requestId,
+        deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
+
+      const id = "recovered-turn";
+      const startedAt = Math.floor(Date.now() / 1000) - 2;
+      const completedAt = startedAt + 1;
+      const turn = { id, status: "inProgress", startedAt };
+      const observed = workerObserver(() => lead);
+      const owner = observed.terminalOwner!(workerId);
+      expect(owner).toEqual(expect.any(String));
+      type End = Parameters<typeof observed.turnEnded>;
+      const terminal = Promise.withResolvers<End>();
+      const turnEnded = vi.fn((...args: End) => {
+        if (args[1] === id) terminal.resolve(args);
+      });
+      f.web.observeLanes({ ...observed, turnEnded });
+      const notifyStarted = () =>
+        writer.emit("notification", {
+          method: "turn/started",
+          params: { threadId: nativeId, turn },
+        });
+
+      const written = Promise.withResolvers<void>();
+      const added = Promise.withResolvers<void>();
+      const addition = Promise.withResolvers<unknown>();
+      const response = Promise.withResolvers<unknown>();
+      const recovery: string[] = [];
+      const unknownFirst = notice === "before recovery" || notice === "after recovery";
+      let historyAvailable = !unknownFirst;
+      f.intercept((method, params) => {
+        if (
+          method === "thread/queue/add" &&
+          (assignment === "before start" || notice === "during add")
+        ) {
+          added.resolve();
+          return addition.promise;
+        }
+        if (method === "thread/queue/start") {
+          recovery.push(method);
+          written.resolve();
+          return response.promise;
+        }
+        if (method === "thread/queue/delete") {
+          recovery.push(method);
+          return { deleted: false };
+        }
+        if (method === "thread/read" && recovery.length > 0 && params.includeTurns === true) {
+          recovery.push(method);
+          if (!historyAvailable) return { thread: { id: nativeId, turns: [] } };
+          return {
+            thread: {
+              id: nativeId,
+              turns: [
+                {
+                  ...turn,
+                  ...(history !== "active" && {
+                    status: history === "failed" ? "failed" : "completed",
+                    startedAt: history === "conflicting start" ? startedAt - 2 : startedAt,
+                    completedAt: history === "conflicting end" ? startedAt : completedAt,
+                  }),
+                  itemsView: "full",
+                  items: [{ id: "native-input", type: "userMessage", clientId: requestId }],
+                },
+              ],
+            },
+          };
+        }
+      });
+      const dispatch = provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+      });
+      const beforeSettlement = (signal: Promise<void>) =>
+        Promise.race([
+          signal,
+          dispatch.then(() => {
+            throw new Error("Host queue settled before its expected write");
+          }),
+        ]);
+      const reassign = async () => {
+        lead.removeWorker(leadId, workerId);
+        await assign();
+        expect(observed.terminalOwner!(workerId)).not.toBe(owner);
+      };
+      try {
+        if (assignment === "before start" || notice === "during add") {
+          await beforeSettlement(added.promise);
+          if (assignment === "before start") await reassign();
+          if (notice === "during add") {
+            notifyStarted();
+            writer.complete({ id, startedAt, completedAt });
+            expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+            expect(turnEnded).toHaveBeenCalledTimes(1);
+          }
+          addition.resolve({ queuedSubmission: { id: "queued", clientUserMessageId: requestId } });
+        }
+        await beforeSettlement(written.promise);
+        if (notice === "early") {
+          notifyStarted();
+          expect(await f.live()).toMatchObject({ status: "running", turnId: id });
+        }
+        if (assignment === "after start") await reassign();
+      } finally {
+        addition.resolve({ queuedSubmission: { id: "queued", clientUserMessageId: requestId } });
+        if (error)
+          response.reject(
+            new CodexAppServerError(
+              error === "internal error"
+                ? { code: -32603, message: "Internal error" }
+                : { code: -32600, message: "queued submission not found: queued" },
+            ),
+          );
+        else response.resolve({ turn });
+      }
+      expect(await dispatch).toMatchObject({
+        accepted: !unknownFirst,
+        controlOutcome: unknownFirst ? "unknown" : "accepted",
+      });
+      expect(recovery).toEqual([
+        "thread/queue/start",
+        ...(error === "internal error" ? ["thread/queue/delete"] : []),
+        ...(error ? ["thread/read"] : []),
+      ]);
+      expect(f.requests.filter(({ method }) => method === "thread/queue/add")).toMatchObject([
+        { params: { clientUserMessageId: requestId } },
+      ]);
+      if (notice === "after neighbor") {
+        const other = { id: "independent-turn", status: "inProgress", startedAt: completedAt };
+        f.intercept((method) => (method === "turn/start" ? { turn: other } : undefined));
+        expect(await f.send()).toMatchObject({ accepted: true });
+        writer.complete({ id: other.id, startedAt: completedAt, completedAt });
+        expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+        expect(turnEnded.mock.calls[0]?.[8]).toMatchObject({
+          turnId: other.id,
+          atMs: completedAt * 1000,
+        });
+      }
+      const reconcile = async () => {
+        historyAvailable = true;
+        await provider.ownerWaitScheduleList();
+        expect(recovery.at(-1)).toBe("thread/read");
+        expect(recovery.filter((method) => method === "thread/read")).toHaveLength(2);
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: workerId }),
+        ).toMatchObject({ data: [] });
+      };
+      if (notice === "after recovery") await reconcile();
+      if (notice !== "during add") {
+        if (["late", "after neighbor", "before recovery", "after recovery"].includes(notice))
+          notifyStarted();
+        expect(await f.live()).toMatchObject({ status: "running", turnId: id });
+        writer.complete({ id, startedAt, completedAt });
+      }
+      const args = await terminal.promise;
+      expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+      if (notice === "before recovery") await reconcile();
+      expect(turnEnded).toHaveBeenCalledTimes(notice === "after neighbor" ? 2 : 1);
+      expect(args.slice(0, 3)).toEqual([workerId, id, "completed"]);
+      expect(args[8]).toEqual(
+        clock
+          ? {
+              turnId: id,
+              outcome: "completed",
+              source: "native",
+              precisionMs: 1000,
+              atMs: completedAt * 1000,
+            }
+          : undefined,
+      );
+    },
+  );
+
+  it.each([
+    "same block",
+    "new end later",
+    "old start later",
+    "new start later",
+    "no replay",
+  ] as const)(
+    "preserves the next native turn's clock after a hydrated turn closes (%s)",
+    async (timing) => {
+      const f = fixture();
+      f.setServerUserAgent("agentkib/0.168.0");
+      const previous = "resumed-turn";
+      const next = "native-queue-turn";
+      const time = Math.floor(Date.now() / 1000) - 6;
+      f.setPolicyReply({
+        thread: { id: nativeId, cwd: f.workspace, status: { type: "active" }, turns: [] },
+        initialTurnsPage: {
+          data: [{ id: previous, status: "inProgress", startedAt: time, items: [] }],
+          nextCursor: "older-turns",
+        },
+      });
+      const turnEnded = vi.fn();
+      f.web.observeLanes({ terminalOwner: () => "assigned", turnEnded, waiting: () => {} });
+      expect(await f.send()).toMatchObject({
+        accepted: false,
+        error: "session-busy",
+        controlOutcome: "not-dispatched",
+      });
+      expect(await f.live()).toMatchObject({ status: "running", turnId: previous });
+      expect(
+        await f.send({ operation: "queue-add", text: "Next", turnId: previous }),
+      ).toMatchObject({
+        accepted: true,
+      });
+
+      const writer = f.servers.at(-1)!;
+      const started = (id: string, startedAt: number) =>
+        writer.emit("notification", {
+          method: "turn/started",
+          params: { threadId: nativeId, turn: { id, status: "inProgress", startedAt } },
+        });
+      writer.complete({ id: previous, startedAt: time, completedAt: time + 1 });
+      if (timing === "new start later")
+        expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+      started(next, time + 2);
+      if (timing === "old start later")
+        expect(await f.live()).toMatchObject({ status: "running", turnId: next });
+      if (timing !== "no replay") started(previous, time);
+      if (timing === "new end later")
+        expect(await f.live()).toMatchObject({ status: "running", turnId: next });
+      writer.complete({ id: next, startedAt: time + 2, completedAt: time + 3 });
+
+      expect(await f.live()).toMatchObject({ status: "idle", turnId: null });
+      expect(turnEnded.mock.calls.map((args) => [args[1], args[2], args[8]])).toEqual([
+        [previous, "completed", undefined],
+        [
+          next,
+          "completed",
+          {
+            turnId: next,
+            outcome: "completed",
+            source: "native",
+            atMs: (time + 3) * 1000,
+            precisionMs: 1000,
+          },
+        ],
+      ]);
+      expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(1);
+      expect(f.methods).not.toContain("turn/start");
+    },
+  );
+
+  it("keeps the native end separate from dispatch time when a verified terminal arrives late", async () => {
+    const f = fixture(true);
+    const signal = Promise.withResolvers<unknown[]>();
+    f.web.observeLanes({ turnEnded: (...args) => signal.resolve(args), waiting: () => {} });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(end + 2_000);
+      f.servers[0]!.complete({
+        startedAt: (end - 8_000) / 1000,
+        completedAt: end / 1000,
+        durationMs: 8_000,
+      });
+      expect(await signal.promise).toEqual([
+        f.summary.id,
+        "new-turn",
+        "completed",
+        8_000,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          turnId: "new-turn",
+          outcome: "completed",
+          atMs: end,
+          precisionMs: 1000,
+          source: "native",
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { completedAt: end / 1000, startedAt: end / 1000 + 1 },
+    { completedAt: end / 1000 + 3 },
+    { completedAt: end / 1000 + 0.123 },
+    { completedAt: String(end / 1000) },
+    { completedAt: 1e20 },
+  ])("keeps the completion without forwarding a suspect clock %j", async (terminal) => {
+    const f = fixture(true);
+    const signal = Promise.withResolvers<unknown[]>();
+    f.web.observeLanes({ turnEnded: (...args) => signal.resolve(args), waiting: () => {} });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(end + 2_000);
+      f.servers[0]!.complete({ ...terminal, durationMs: 8_000 });
+      expect(await signal.promise).toEqual([f.summary.id, "new-turn", "completed", 8_000]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the original control arguments after reassignment of a running turn", async () => {
+    const f = fixture(true);
+    const signal = Promise.withResolvers<unknown[]>();
+    let owner = "first";
+    f.web.observeLanes({
+      terminalOwner: () => owner,
+      turnEnded: (...args) => signal.resolve(args),
+      waiting: () => {},
+    });
+    expect(await f.send()).toMatchObject({ accepted: true });
+    owner = "second";
+    f.servers[0]!.complete({ completedAt: end / 1000, durationMs: 8_000 });
+    expect(await signal.promise).toEqual([f.summary.id, "new-turn", "completed", 8_000]);
+  });
+});
 
 describe("cold Codex Worker dispatch from an HTTP lead bridge", () => {
   const deviceId = "agentkib-local-owner";
@@ -6631,8 +7359,10 @@ describe("Codex Plan mode", () => {
           params: { threadId: nativeId, threadSettings: { model: "model-b" } },
         });
       } else if (change === "turn") {
+        const turn = { id: "next-native-turn", status: "inProgress" };
+        f.intercept((method) => (method === "turn/start" ? { turn } : undefined));
         expect(await control(f, "send")).toMatchObject({ accepted: true });
-        server.complete();
+        server.complete({ id: turn.id });
       } else {
         const record = readManagedRecord(f.root, f.summary.id)!;
         if (change === "owner") saveManagedRecord(f.root, { ...record, released: true });
@@ -13517,6 +14247,7 @@ describe("a managed Codex turn that meets the usage limit", () => {
       if (mode === "legacy start") f.withoutQueue();
       f.setRateLimits(windows(Math.floor(Date.now() / 1000) + 3600));
       const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      f.web.observeLanes({ terminalOwner: () => "assigned", waiting: vi.fn(), turnEnded: vi.fn() });
       expect(await f.send({ deviceId: "device-a", text: "First" })).toMatchObject({
         accepted: true,
       });

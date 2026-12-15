@@ -59,6 +59,7 @@ import {
 import { correlateSendPreviews } from "./send-preview-correlation";
 import {
   isHostQueuedSend,
+  isUnexecutedStaleControl,
   readBeforeSend,
   recoverRefusedSend,
   type SendAcknowledgement,
@@ -150,6 +151,7 @@ export type NotDispatchedReason =
   | ClaudeCommandRefusal
   | ClaudeSettingsReason
   | AttachmentRefusal
+  | "queue-text-only"
   | DshCommandReason
   | DevinRefusal;
 /** Devin CLI's own refusals, explained under its composer (`DEVIN_TURN_REASONS`). */
@@ -632,20 +634,6 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   readPending: (scope: string) => Pending[];
 }
 
-function isUnexecutedStaleControl(error: unknown, hostAdmission: boolean) {
-  return (
-    error instanceof ApiError &&
-    error.status === 409 &&
-    error.code === REMOTE_ERROR_CODES.staleState &&
-    error.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched &&
-    (hostAdmission
-      ? error.reason === REMOTE_ERROR_CODES.sendAdmissionUnsettled
-      : error.reason === undefined ||
-        error.reason === REMOTE_ERROR_CODES.staleState ||
-        error.reason === REMOTE_ERROR_CODES.staleClaudeRevision)
-  );
-}
-
 function matchesManagedClaudeApproval(previous: Live, next: Live, approval: Approval) {
   return (
     next.sessionId === previous.sessionId &&
@@ -1033,7 +1021,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
     if (scope && sendingPreview && canRetainPreview) sendPreviews.put(scope, id, sendingPreview);
     if (preview) setPendingSend({ sessionId: id, ...(sendingPreview ?? preview) });
     let enteredTransport = false;
-    const retry: { queueState?: Live } = {};
+    const retry: { queueState?: Live; refusal?: "queue-text-only" } = {};
     try {
       if (
         !hostAdmission &&
@@ -1219,6 +1207,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
         });
       };
       const sentSession = sessions.find((session) => session.id === id);
+      const sameSendWorkspace = (state: Live | undefined) =>
+        state?.workspaceId === undefined || state.workspaceId === sentSession?.workspace_id;
       const sameAccess = (value: Access | undefined) =>
         capabilityAccessBinding(value) === accessBinding &&
         value?.historySearchScope === access.historySearchScope &&
@@ -1231,6 +1221,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
         !!sentSession &&
         !excludedIds.current.has(id) &&
         sameAccess(accessRef.current) &&
+        (kind !== "send" ||
+          (sameSendWorkspace(sentState) && sameSendWorkspace(liveValue.current))) &&
         catalogSessions.current.some(
           (row) =>
             row.id === id &&
@@ -1283,6 +1275,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           !checked ||
           !sameAccess(checked.currentAccess) ||
           !stillCurrent() ||
+          (kind === "send" && !sameSendWorkspace(checked.next)) ||
           blocksOutcome(id, kind)
         )
           throw error;
@@ -1325,6 +1318,10 @@ export function createSessionControl<Pending extends SessionControlPending>({
                 () => undefined,
               ),
           });
+          if (next === "queue-text-only") {
+            retry.refusal = next;
+            throw error;
+          }
           if (!next || !stillCurrent() || blocksOutcome(id, next)) throw error;
           if (next === "queue-add") retry.queueState = checked.next;
         } else if (
@@ -1468,11 +1465,12 @@ export function createSessionControl<Pending extends SessionControlPending>({
           } else if (refused) {
             setNotice(
               "notDispatched",
-              sessionControlRefusalReason(
-                catalogSessions.current.find((session) => session.id === id)?.agent,
-                e instanceof ApiError ? e.reason : undefined,
-                e instanceof ApiError ? e.code : undefined,
-              ),
+              retry.refusal ??
+                sessionControlRefusalReason(
+                  catalogSessions.current.find((session) => session.id === id)?.agent,
+                  e instanceof ApiError ? e.reason : undefined,
+                  e instanceof ApiError ? e.code : undefined,
+                ),
               kind,
             );
             // A local refusal has already settled. A recovery read may itself be blocked.

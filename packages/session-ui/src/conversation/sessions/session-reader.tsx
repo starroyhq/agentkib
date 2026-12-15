@@ -451,14 +451,19 @@ export function SessionReader({
     !codexFollowUnavailable &&
     notice === "notDispatched" &&
     noticeReason !== "antigravity-acp-disabled" &&
+    noticeReason !== "queue-text-only" &&
     !noticeExternallyHandled;
+  const refusalReason =
+    noticeReason === "queue-text-only"
+      ? noticeReason
+      : session.actionUnavailableReason || noticeReason;
   const slotNotDispatchedIsSend =
     session.noticeSource === "send" ||
     session.noticeSource === "steer" ||
     session.noticeSource === "queue-add";
   const slotNotDispatchedText =
-    slotNotDispatched && (session.actionUnavailableReason || noticeReason)
-      ? explainReason((session.actionUnavailableReason || noticeReason)!)
+    slotNotDispatched && refusalReason
+      ? explainReason(refusalReason)
       : slotNotDispatched && slotNotDispatchedIsSend
         ? t.notDispatched
         : undefined;
@@ -681,9 +686,8 @@ export function SessionReader({
                     ? [codexTurnStartRejected[locale], turnStartError.message]
                         .filter(Boolean)
                         .join(" ")
-                    : notice === "notDispatched" &&
-                        (session.actionUnavailableReason || noticeReason)
-                      ? explainReason((session.actionUnavailableReason || noticeReason)!)
+                    : notice === "notDispatched" && refusalReason
+                      ? explainReason(refusalReason)
                       : notice === "notDispatched" ||
                           notice === "uncertain" ||
                           notice === "accepted"

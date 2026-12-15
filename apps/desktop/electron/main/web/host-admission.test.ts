@@ -1,4 +1,11 @@
-// @vitest-environment node
+// @vitest-environment jsdom
+import { act, cleanup, renderHook } from "@testing-library/react";
+import {
+  decodeApiError,
+  WebClient,
+  type ConversationClientBridge,
+  type Live,
+} from "@agentkib/web-client";
 import {
   validateEmbeddedControl,
   type HostControlValidationCall,
@@ -17,6 +24,7 @@ import { REMOTE_CAPABILITIES, REMOTE_FEATURE_VERSIONS } from "@agentkib/runtime-
 import { ClaudeHostScheduler, type ClaudeScheduledSession } from "./claude-scheduler";
 import { CLAUDE_LOCAL_OWNER } from "./local-claude";
 import { ownsScheduledDevice } from "./local-desktop";
+import { useSessionController } from "../../../src/features/sessions/conversation/desktop-session-controller";
 import {
   createWebControlState,
   HOSTED_ORIGIN,
@@ -51,6 +59,9 @@ function deferred() {
   return { promise, resolve };
 }
 afterEach(async () => {
+  cleanup();
+  sessionStorage.clear();
+  localStorage.clear();
   try {
     for (const cleanup of fixtures.splice(0).reverse()) await cleanup();
   } finally {
@@ -71,6 +82,7 @@ async function fixture({
   onAcpCapabilityRead,
   onSendWait,
   onDispatch,
+  liveObservation,
   claudeQueueRefusal,
   traceRequest,
   scheduler,
@@ -101,6 +113,7 @@ async function fixture({
   onDispatch?: (
     input: HostSessionRequest["host"]["request"],
   ) => Promise<Record<string, unknown> | void> | undefined;
+  liveObservation?: () => Partial<Live>;
   claudeQueueRefusal?: "correlated" | "wrong-runtime";
   traceRequest?: (event: LocalRuntimeTraceEvent) => void;
   scheduler?: ClaudeHostScheduler;
@@ -206,9 +219,16 @@ async function fixture({
           acpCapabilityReads++;
           await onAcpCapabilityRead?.();
         }
+        const live = liveObservation?.();
         return {
+          ...(live && {
+            sessionId: session.id,
+            status: live.status ?? "idle",
+            runtimeBootId: live.runtimeBootId ?? "fixture-runtime",
+          }),
           executionMode: session.executionMode,
           features: {
+            ...(live && { send: { available: live.sendEnabled ?? true } }),
             "queue-add": { available: true },
             compact: { available: true },
             ...(codexSettings &&
@@ -238,7 +258,10 @@ async function fixture({
           runtimeBootId: "fixture-runtime",
           revision: session.executionMode === "codex-managed" ? (codexSettings?.revision ?? 4) : 4,
           status: "idle",
+          approvals: [],
+          questions: [],
           sendEnabled: true,
+          ...liveObservation?.(),
           ...(session.executionMode === "claude-managed" && {
             executionLocation: "agentkib",
             ownershipReason: null,
@@ -479,6 +502,250 @@ function acpSettingsFixture() {
     writable: { model: { available: true }, permissionMode: { available: true } },
   };
 }
+
+describe("send recovery through the host admission routes", () => {
+  const channels = ["desktop", "paired Web"] as const;
+  const normalInterleavings = ["report", "another input", "idle", "revoke", "unknown"] as const;
+  const liveChanges = [
+    "moved while busy",
+    "moved while idle",
+    "revoked workspace",
+    "new boot",
+  ] as const;
+  const refusalReplies = [
+    "same session",
+    "different session",
+    "different request",
+    "different boot",
+    "missing receipt",
+  ] as const;
+  const cases = channels.flatMap((channel) =>
+    providers.flatMap((provider) => [
+      ...normalInterleavings.map((scenario) => ({ channel, provider, scenario })),
+      ...(provider.needsSend
+        ? liveChanges
+            .filter((scenario) => scenario !== "revoked workspace" || channel === "paired Web")
+            .map((scenario) => ({ channel, provider, scenario }))
+        : []),
+      ...(provider.executionMode === "claude-managed"
+        ? refusalReplies.map((scenario) => ({ channel, provider, scenario }))
+        : []),
+    ]),
+  );
+
+  it.each(cases)("$channel $provider.agent: $scenario", async ({ channel, provider, scenario }) => {
+    const sessionId = `${provider.agent}:allowed`;
+    const text = "Follow up on the fixture";
+    const livePath = `/live?sessionId=${encodeURIComponent(sessionId)}`;
+    let live: Partial<Live> = {};
+    const startTurn = () => {
+      live = {
+        revision: 5,
+        status: "running",
+        turnId: scenario === "another input" ? "other-input-turn" : "report-turn",
+        sendEnabled: false,
+      };
+    };
+    const runtimeRefuses =
+      refusalReplies.some((entry) => entry === scenario) || scenario === "unknown";
+    const host = await fixture({
+      liveObservation: () => live,
+      onDispatch: async (body) => {
+        if (!runtimeRefuses || body.operation !== "send") return;
+        startTurn();
+        if (scenario === "missing receipt") return {};
+        return {
+          accepted: false,
+          completed: false,
+          requestId: scenario === "different request" ? randomUUID() : body.requestId,
+          sessionId: scenario === "different session" ? "claude-code:other" : body.sessionId,
+          runtimeBootId: scenario === "different boot" ? "other-runtime" : body.runtimeBootId,
+          controlOutcome: scenario === "unknown" ? "unknown" : "not-dispatched",
+          reason: "stale-Claude-revision",
+        };
+      },
+    });
+    const device =
+      channel === "paired Web"
+        ? await host.device(scenario === "revoked workspace" ? "restricted" : "full")
+        : undefined;
+    const http = (path: string, body?: Record<string, unknown>) =>
+      device ? device.http(path, body) : host.service.localRequest(path, body);
+    const initial = await http(livePath);
+    expect(initial.status).toBe(200);
+    const writes: Array<{
+      operation: string;
+      body: Record<string, unknown>;
+      status: number;
+      response: ResponseBody;
+    }> = [];
+    const reads: Array<{ route: string; body: ResponseBody }> = [];
+    const catalogRead = deferred();
+    const selectedLiveRead = deferred();
+    const bridge: ConversationClientBridge = {
+      async request<T>(path: string, body?: unknown) {
+        const route = path.split("?")[0]!;
+        if (route === "catalog") {
+          catalogRead.resolve();
+          return {
+            indexEnabled: true,
+            sessions: [
+              {
+                id: sessionId,
+                agent: provider.agent,
+                workspace_id: "allowed",
+                availability: "readable",
+                archived: false,
+                sidechain: false,
+              },
+            ],
+          } as T;
+        }
+        if (route === "events") return { events: [], warnings: [] } as T;
+        if (!["send", "access", "live", "managed/capabilities", "managed/action"].includes(route))
+          return { available: false } as T;
+
+        const first = route === "send" && writes.length === 0;
+        if (first && !runtimeRefuses) startTurn();
+        if (route === "managed/capabilities" && writes.length && scenario === "new boot")
+          live = { ...live, runtimeBootId: "next-runtime" };
+        const input = body as Record<string, unknown> | undefined;
+        const result = await http(`/${path}`, input);
+        const response = result.body as ResponseBody;
+        if (input && (route === "send" || input.operation === "queue-add"))
+          writes.push({
+            operation: route === "send" ? "send" : "queue-add",
+            body: input,
+            status: result.status!,
+            response,
+          });
+        else if (writes.length) reads.push({ route, body: response });
+        if (route === "live") selectedLiveRead.resolve();
+
+        if (first && !runtimeRefuses) {
+          if (scenario === "revoke" && device)
+            await host.service.request({ operation: "set-access", id: device.id, access: "read" });
+          if (
+            scenario === "moved while busy" ||
+            scenario === "moved while idle" ||
+            scenario === "revoked workspace"
+          )
+            host.moveSession(sessionId, "other");
+          if (scenario === "idle" || scenario === "moved while idle")
+            live = { revision: 6, status: "idle", sendEnabled: true };
+        }
+        if (typeof result.status !== "number" || result.status !== 200)
+          throw decodeApiError(result.status ?? 500, response, { path: route });
+        if (route === "access" && writes.length && scenario === "revoke" && !device)
+          return { ...response, device: { ...(response.device as object), send: false } } as T;
+        return response as T;
+      },
+      stream(id, handlers) {
+        let closed = false;
+        queueMicrotask(() => {
+          if (closed) return;
+          handlers.open();
+          if (id)
+            handlers.event(
+              "session-event",
+              JSON.stringify({
+                protocolVersion: 2,
+                subscriptionId: "fixture-stream",
+                sessionId: id,
+                runtimeBootId: "fixture-runtime",
+                epoch: "fixture",
+                seq: 0,
+                cursor: "fixture-cursor",
+                type: "snapshot",
+                payload: { live: initial.body },
+              }),
+            );
+        });
+        return () => {
+          closed = true;
+        };
+      },
+      uploadAttachment: vi.fn(),
+    };
+    const client = new WebClient(undefined, { type: "same-origin" }, bridge);
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await act(async () => catalogRead.promise);
+    act(() => {
+      view.result.current.choose(sessionId);
+    });
+    await act(async () => selectedLiveRead.promise);
+    expect(view.result.current.controlReady).toBe(true);
+    act(() => view.result.current.setMessage(text));
+    await act(async () => {
+      await view.result.current.control("send", undefined, undefined, undefined, undefined, {
+        draft: { message: text, references: [], preserveText: false },
+      });
+    });
+
+    const [first, second] = writes;
+    expect(first).toMatchObject({
+      operation: "send",
+      body: { sessionId, text, expectedRevision: 4 },
+    });
+    const followUp =
+      scenario === "idle"
+        ? "send"
+        : scenario === "same session" || scenario === "another input" || scenario === "report"
+          ? "queue-add"
+          : undefined;
+    if (runtimeRefuses && !followUp) {
+      expect(first).toMatchObject({ status: 502, response: { error: "outcome_unknown" } });
+      expect(writes).toHaveLength(1);
+      expect(host.dispatched).toMatchObject([
+        { operation: "send", requestId: first!.body.requestId },
+      ]);
+      expect(view.result.current.notice).toBe("uncertain");
+      return;
+    }
+    expect(first).toMatchObject({
+      status: 409,
+      response: {
+        error: "stale_state",
+        controlOutcome: "not-dispatched",
+      },
+    });
+    if (followUp) {
+      expect(writes).toHaveLength(2);
+      expect(second).toMatchObject({
+        operation: followUp,
+        body: { sessionId, text, expectedRevision: followUp === "send" ? 6 : 5 },
+        status: 200,
+        response: { accepted: true },
+      });
+      expect(second!.body.requestId).not.toBe(first!.body.requestId);
+      expect(host.dispatched).toMatchObject([
+        ...(runtimeRefuses ? [{ operation: "send", requestId: first!.body.requestId }] : []),
+        { operation: followUp, requestId: second!.body.requestId, text },
+      ]);
+      expect(view.result.current.message).toBe("");
+      expect(view.result.current.noticeSource).toBe(followUp);
+      return;
+    }
+    if (scenario === "new boot")
+      expect(reads).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            route: "live",
+            body: expect.objectContaining({ runtimeBootId: "fixture-runtime", revision: 5 }),
+          }),
+          expect.objectContaining({
+            route: "managed/capabilities",
+            body: expect.objectContaining({ runtimeBootId: "next-runtime" }),
+          }),
+        ]),
+      );
+    if (scenario === "moved while busy" || scenario === "moved while idle")
+      expect(reads.find(({ route }) => route === "live")?.body.workspaceId).toBe("other");
+    expect(writes).toHaveLength(1);
+    expect(host.dispatched).toHaveLength(0);
+    expect(view.result.current.message).toBe(text);
+  });
+});
 
 function codexHostSchedule(onPrepare?: () => void | Promise<unknown>) {
   const session: ClaudeScheduledSession = {

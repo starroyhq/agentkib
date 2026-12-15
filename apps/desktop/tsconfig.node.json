@@ -17,5 +17,6 @@
     "electron/**/*.ts",
     "src/core/types.ts",
     "src/core/remote-types.ts"
-  ]
+  ],
+  "exclude": ["electron/main/web/host-admission.test.ts"]
 }

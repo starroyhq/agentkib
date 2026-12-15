@@ -813,6 +813,7 @@ export async function handleControlPost(
       result.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched &&
       "requestId" in result &&
       result.requestId === requestId &&
+      (!("sessionId" in result) || result.sessionId === sessionId) &&
       "runtimeBootId" in result &&
       result.runtimeBootId === snapshot.runtimeBootId
     ) {

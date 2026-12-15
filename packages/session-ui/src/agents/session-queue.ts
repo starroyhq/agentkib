@@ -147,6 +147,7 @@ export async function readQueueAppendGrant(
   if (
     grants?.sessionId === live.sessionId &&
     grants.executionMode === live.executionMode &&
+    (grants.runtimeBootId === undefined || grants.runtimeBootId === live.runtimeBootId) &&
     queueActionGranted(queue, "add", access) &&
     add?.available === true
   )

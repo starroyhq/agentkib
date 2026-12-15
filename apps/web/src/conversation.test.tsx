@@ -3993,22 +3993,77 @@ describe("session refresh ownership", () => {
 
 describe("shared embedded conversation", () => {
   it.each([
-    { paused: false, status: "running" },
-    { paused: true, status: "running" },
-    { paused: true, status: "idle" },
+    {
+      agent: "devin",
+      executionMode: "devin-print",
+      paused: false,
+      status: "running",
+      draft: "text",
+    },
+    {
+      agent: "devin",
+      executionMode: "devin-print",
+      paused: true,
+      status: "running",
+      draft: "text",
+    },
+    { agent: "devin", executionMode: "devin-print", paused: true, status: "idle", draft: "text" },
+    {
+      agent: "devin",
+      executionMode: "devin-print",
+      paused: false,
+      status: "running",
+      draft: "image",
+    },
+    {
+      agent: "antigravity",
+      executionMode: "acp-managed",
+      paused: false,
+      status: "running",
+      draft: "image and text",
+    },
+    {
+      agent: "antigravity",
+      executionMode: "acp-managed",
+      paused: false,
+      status: "running",
+      draft: "reference",
+    },
   ] as const)(
-    "labels a Devin send recovered into the queue ($status, paused=$paused)",
-    async ({ paused, status }) => {
-      const { client, sessions } = fixture(false, {
-        executionMode: "devin-print",
+    "labels a refused $agent send ($status, paused=$paused, draft=$draft)",
+    async ({ agent, executionMode, paused, status, draft: content }) => {
+      const live: Partial<Live> = {
+        executionMode,
         runtimeBootId: "runtime",
         executionLocation: "agentkib",
-      });
-      sessions[0].agent = "devin";
+      };
+      const reference = content === "reference";
+      const image = content === "image" || content === "image and text";
+      const message =
+        content === "text" || content === "image and text" ? "Follow up on the report" : "";
+      const { client, sessions, bridge } = reference
+        ? historyFixture({ initialLive: live })
+        : fixture(false, live);
+      sessions[0].agent = agent;
+      vi.mocked(bridge.uploadAttachment).mockImplementation(async (_sessionId, file) => ({
+        id: "fixture-image",
+        name: file.name,
+        mime: file.type,
+        size: file.size,
+        version: "v1",
+      }));
       const access = client.access.bind(client);
       vi.spyOn(client, "access").mockImplementation(async (...args) => {
         const current = await access(...args);
-        return { ...current, device: { ...current.device!, advancedControl: true } };
+        return {
+          ...current,
+          device: {
+            ...current.device!,
+            accessMode: "full",
+            attachments: true,
+            advancedControl: true,
+          },
+        };
       });
       let changed = false;
       const readLive = client.live.bind(client);
@@ -4028,9 +4083,11 @@ describe("shared embedded conversation", () => {
       vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
         sessionId,
         runtimeBootId: "runtime",
-        executionMode: "devin-print",
+        executionMode,
         status: changed ? status : "idle",
         features: {
+          context: { available: reference },
+          attachments: { available: !changed },
           send: { available: !changed || status === "idle" },
           "queue-add": { available: true },
         },
@@ -4043,6 +4100,9 @@ describe("shared embedded conversation", () => {
       }));
       const first = deferred<never>();
       const entered = deferred<void>();
+      const historyRead = deferred<void>();
+      const append = deferred<{ accepted: true }>();
+      const appendEntered = deferred<void>();
       const writes: Array<{ path: string; body: unknown }> = [];
       const perform = client.request.bind(client);
       vi.spyOn(client, "request").mockImplementation(
@@ -4055,32 +4115,111 @@ describe("shared embedded conversation", () => {
           if (
             path === "managed/action" &&
             (body as { operation?: string })?.operation === "queue-add"
-          )
+          ) {
             writes.push({ path, body });
-          return perform<T>(path, body, signal);
+            appendEntered.resolve();
+            return (await append.promise) as T;
+          }
+          const result = await perform<T>(path, body, signal);
+          if (path.startsWith("events?")) historyRead.resolve();
+          return result;
         },
       );
-      render(
-        <EmbeddedConversation
-          client={client}
-          sessionId="first"
-          locale="en-US"
-          onSessionChange={vi.fn()}
-        />,
-      );
-      await screen.findByText("first history");
+      await act(async () => {
+        render(
+          <EmbeddedConversation
+            client={client}
+            sessionId="first"
+            locale="en-US"
+            onSessionChange={vi.fn()}
+          />,
+        );
+      });
+      await act(async () => historyRead.promise);
+      expect(screen.getByText("first history")).toBeVisible();
       const draft = screen.getByRole("textbox", { name: dictionaries["en-US"].message });
-      fireEvent.change(draft, { target: { value: "Follow up on the report" } });
+      fireEvent.change(draft, { target: { value: message } });
+      if (reference) {
+        await act(async () => {
+          fireEvent.click(
+            screen.getAllByRole("button", { name: "Search conversation content" })[0],
+          );
+        });
+        const query = screen.getByRole<HTMLInputElement>("textbox", {
+          name: "Search messages and tool records",
+        });
+        await act(async () => {
+          fireEvent.change(query, { target: { value: "private" } });
+        });
+        await act(async () => {
+          fireEvent.submit(query.form!);
+        });
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: /Read-only history/ }));
+        });
+        await act(async () => {
+          fireEvent.click(
+            screen.getByRole("button", { name: "Reference in current conversation" }),
+          );
+        });
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        });
+      }
+      if (image)
+        await act(async () => {
+          fireEvent.paste(draft, {
+            clipboardData: {
+              files: [new File(["preview"], "collision.png", { type: "image/png" })],
+            },
+          });
+        });
       const send = screen.getByRole("button", { name: "Send" });
-      await waitFor(() => expect(send).toBeEnabled());
+      expect(send).toBeEnabled();
       fireEvent.click(send);
       await entered.promise;
       await act(async () => {
         changed = true;
         first.reject(new ApiError(409, "stale_state", "not-dispatched"));
+        await first.promise.catch(() => undefined);
+      });
+      if (image || reference) {
+        expect(writes).toMatchObject([
+          {
+            path: "send",
+            body: {
+              expectedRevision: 1,
+              text: message,
+              ...(image && { attachmentIds: ["fixture-image"] }),
+              ...(reference && { historyReferences: [historyReference.reference] }),
+            },
+          },
+        ]);
+        expect(draft).toHaveValue(message);
+        if (image)
+          expect(
+            screen.getByRole("button", { name: "Preview attachment: collision.png" }),
+          ).toBeVisible();
+        if (reference)
+          expect(screen.getByRole("region", { name: "History references" })).toHaveTextContent(
+            "Read-only history",
+          );
+        expect(
+          screen.getByText(
+            "The queue only accepts plain text. Your draft is kept. Send it after this turn.",
+            { selector: "p" },
+          ),
+        ).toBeVisible();
+        expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+        return;
+      }
+      await act(async () => {
+        await appendEntered.promise;
+        append.resolve({ accepted: true });
+        await append.promise;
       });
       expect(
-        await screen.findByText(paused ? "Queued · Queue paused" : "Queued", { selector: "p" }),
+        screen.getByText(paused ? "Queued · Queue paused" : "Queued", { selector: "p" }),
       ).toBeVisible();
       expect(draft).toHaveValue("");
       expect(writes).toMatchObject([
@@ -5311,9 +5450,10 @@ function historyFixture(
   options: {
     references?: Array<ResolvedHistoryReference & { workspaceId?: string }>;
     workspaces?: Array<{ id: string; name: string }>;
+    initialLive?: Partial<Live>;
   } = {},
 ) {
-  const f = fixture();
+  const f = fixture(false, options.initialLive);
   const references: Array<ResolvedHistoryReference & { workspaceId?: string }> =
     options.references ?? [historyReference];
   const grant = { scope: "allowed", send: true, search: true };

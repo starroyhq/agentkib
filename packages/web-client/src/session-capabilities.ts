@@ -11,6 +11,8 @@ import type { SessionAction } from "./index";
 
 export interface SessionCapabilities {
   sessionId: string;
+  /** Backend incarnation that supplied these grants. */
+  runtimeBootId?: string;
   /** The current provider mode can report a native turn plan. */
   planProgress?: { live: true };
   /** This managed session was explicitly adopted from the original Claude terminal. */

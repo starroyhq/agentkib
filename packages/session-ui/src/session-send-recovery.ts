@@ -1,5 +1,7 @@
 import {
   ApiError,
+  REMOTE_CONTROL_OUTCOMES,
+  REMOTE_ERROR_CODES,
   type ControlReceipt,
   sessionTurnInProgress,
   type Access,
@@ -24,6 +26,20 @@ export function isHostQueuedSend(value: SendAcknowledgement | null | undefined):
     value.queuedSubmission?.status === "pending" &&
     !!value.queuedSubmission.id &&
     !!value.queuedSubmission.clientUserMessageId
+  );
+}
+
+export function isUnexecutedStaleControl(error: unknown, hostAdmission: boolean) {
+  return (
+    error instanceof ApiError &&
+    error.status === 409 &&
+    error.code === REMOTE_ERROR_CODES.staleState &&
+    error.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched &&
+    (hostAdmission
+      ? error.reason === REMOTE_ERROR_CODES.sendAdmissionUnsettled
+      : error.reason === undefined ||
+        error.reason === REMOTE_ERROR_CODES.staleState ||
+        error.reason === REMOTE_ERROR_CODES.staleClaudeRevision)
   );
 }
 
@@ -73,7 +89,7 @@ export async function recoverRefusedSend({
   observedLive: () => Live | undefined;
   queueBlocked: () => boolean;
   readCapabilities: (agent: LiveSessionAgent) => Promise<SessionCapabilities | undefined>;
-}): Promise<"send" | "queue-add" | undefined> {
+}): Promise<"send" | "queue-add" | "queue-text-only" | undefined> {
   const sameOwnerAndSettings = (state: Live) =>
     sameModelSendOwner(sent, state) &&
     sameRetrySendSettings(sent, state) &&
@@ -111,13 +127,15 @@ export async function recoverRefusedSend({
   if (!grant || !currentRead() || queueBlocked()) return;
   const { queue, add, grants } = grant;
   // Compatibility: Keep structured drafts when queue-add has only text support.
-  if (input.historyReferences?.length && !queue?.structuredInput) return;
+  if (input.historyReferences?.length && !queue?.structuredInput) return "queue-text-only";
+  const acceptsAttachments = add.attachmentKinds
+    ? add.attachmentKinds.image || add.attachmentKinds.files
+    : queue?.structuredInput;
+  if (input.attachmentIds?.length && !acceptsAttachments && !queue?.structuredInput)
+    return "queue-text-only";
   if (
     input.attachmentIds?.length &&
-    (grants.features.attachments?.available !== true ||
-      (add.attachmentKinds
-        ? !add.attachmentKinds.image && !add.attachmentKinds.files
-        : !queue?.structuredInput))
+    (!acceptsAttachments || grants.features.attachments?.available !== true)
   )
     return;
   return "queue-add";

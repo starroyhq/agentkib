@@ -11,7 +11,12 @@ import {
   resolveRefreshedManifest,
 } from "@/features/workspace/manifest-draft";
 import type { Manifest, RefreshKind, WorkspaceSummary } from "@/core/types";
-import type { SettingsSection, SettingsTarget } from "@/features/settings/SettingsSidebar";
+import {
+  DEFAULT_SETTINGS_SECTION,
+  resolveSettingsDestination,
+  type SettingsSection,
+  type SettingsTarget,
+} from "@/features/settings/SettingsSidebar";
 import { refreshAgentTools } from "@/features/settings/agent-tools-query";
 import { requestSessionRefresh } from "@/features/sessions/session-refresh";
 import { refreshConversationCatalog } from "@/features/sessions/conversation-catalog";
@@ -72,7 +77,12 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
   } = useHomeWorkspaces();
   const { data: globalMemories = [] } = useHomeMemories();
   const { data: refreshJobs = [] } = useHomeRefreshJobs();
-  const settingsSection = search.settingsSection ?? "general";
+  const resolvedSettings = resolveSettingsDestination(
+    search.settingsSection,
+    search.settingsTarget,
+  );
+  const settingsSection =
+    resolvedSettings.kind === "settings" ? resolvedSettings.section : DEFAULT_SETTINGS_SECTION;
   const quotaProvider = search.quotaProvider;
   const quotaWindow = search.quotaWindow;
   const appStore = useAppStore();
@@ -558,17 +568,29 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
       void dialogs.notify(tr("workspace.changesApplying"));
       return false;
     }
+    const remembered = navigationLocations.current.get("settings")?.search;
+    const requestedSection = section ?? remembered?.settingsSection;
+    const resolved = resolveSettingsDestination(requestedSection, target);
+    if (resolved.kind === "catalog") {
+      void navigate({
+        to: "/catalog",
+        search: (current) =>
+          ({
+            ...current,
+            assetSection: resolved.assetSection,
+            catalogTarget: resolved.catalogTarget,
+          }) as never,
+      });
+      return true;
+    }
     void navigate({
       to: "/settings",
       search: (current) =>
         ({
           ...current,
-          ...navigationLocations.current.get("settings")?.search,
-          settingsSection:
-            section ??
-            navigationLocations.current.get("settings")?.search.settingsSection ??
-            "general",
-          settingsTarget: target,
+          ...remembered,
+          settingsSection: resolved.section,
+          settingsTarget: resolved.target,
         }) as never,
     });
     return true;
@@ -577,7 +599,7 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
   useEffect(() => {
     if (!navigationRequest) return;
     if (navigationRequest.page === "settings") {
-      openSettings(navigationRequest.settings_section ?? "general");
+      openSettings(navigationRequest.settings_section);
       setNavigationRequest(undefined);
       return;
     }
@@ -653,22 +675,33 @@ export function useAppNavigation(activeRoute?: ParsedRoute) {
 
   const refreshCurrentView = async () => {
     if (appMode === "settings") {
-      if (settingsSection === "discovery") await requestRefreshKinds(["discovery"]);
-      else if (settingsSection === "tools") {
+      if (settingsSection === "workspaces") await requestRefreshKinds(["discovery"]);
+      else if (settingsSection === "agents") {
         setMessage("");
         try {
-          await refreshAgentTools(queryClient);
+          if (search.settingsSection === "tools") {
+            await refreshAgentTools(queryClient);
+          } else if (search.settingsSection === "integrations") {
+            if (search.settingsTarget === "integrations-agents") {
+              await requestRefreshKinds(["discovery", "gateways"]);
+              await Promise.all([
+                queryClient.invalidateQueries({ queryKey: homeKeys.installations() }),
+                queryClient.invalidateQueries({ queryKey: homeKeys.catalog() }),
+              ]);
+            } else {
+              await requestRefreshKinds(["gateways"]);
+            }
+          } else {
+            await refreshAgentTools(queryClient);
+            await requestRefreshKinds(["discovery", "gateways"]);
+            await Promise.all([
+              queryClient.invalidateQueries({ queryKey: homeKeys.installations() }),
+              queryClient.invalidateQueries({ queryKey: homeKeys.catalog() }),
+            ]);
+          }
         } catch (error) {
           setMessage(localizeMessage(error));
         }
-      } else if (settingsSection === "integrations") {
-        if (search.settingsTarget === "integrations-agents") {
-          await requestRefreshKinds(["discovery", "gateways"]);
-          await Promise.all([
-            queryClient.invalidateQueries({ queryKey: homeKeys.installations() }),
-            queryClient.invalidateQueries({ queryKey: homeKeys.catalog() }),
-          ]);
-        } else await requestRefreshKinds(["gateways"]);
       } else if (settingsSection === "diagnostics")
         await requestRefreshKinds(["discovery", "gateways", "quota", "insights"]);
       else await loadGlobal();

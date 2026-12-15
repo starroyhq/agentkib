@@ -7,6 +7,10 @@ import { useI18n } from "@/core/useI18n";
 import { createFileRoute, useNavigate, useSearch } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "@/core/api";
+import {
+  DEFAULT_SETTINGS_SECTION,
+  resolveSettingsDestination,
+} from "@/features/settings/SettingsSidebar";
 import { GlobalSettings } from "@/features/settings/GlobalSettings";
 import { SettingsContentSkeleton } from "@/features/settings/SettingsSkeleton";
 import type { SettingsPageVariant } from "@/features/settings/components/SettingsLayout";
@@ -39,20 +43,20 @@ type SettingsSearch = Pick<
 const requestInsightsRefresh = (force: boolean) => api.requestRefresh("insights", force);
 
 function SettingsRoute() {
-  const { localizeMessage, tr } = useI18n();
+  const { localizeMessage } = useI18n();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const search = useSearch({ strict: false }) as SettingsSearch;
-  const section = search.settingsSection ?? "general";
+  const resolved = resolveSettingsDestination(search.settingsSection, search.settingsTarget);
+  const section = resolved.kind === "settings" ? resolved.section : DEFAULT_SETTINGS_SECTION;
+  const target = resolved.kind === "settings" ? resolved.target : undefined;
   const layoutVariant: SettingsPageVariant =
-    section === "tools" || section === "integrations"
+    section === "agents"
       ? "workspace"
-      : section === "general" ||
-          section === "sessions" ||
+      : section === "sessions" ||
           section === "notifications" ||
           section === "appearance" ||
-          section === "shortcuts" ||
-          section === "privacy"
+          section === "shortcuts"
         ? "form"
         : "management";
   const runtime = useAppStore((state) => state.runtime);
@@ -78,7 +82,7 @@ function SettingsRoute() {
   const contentPending =
     section !== "diagnostics" && section !== "notifications" && !runtime && workspacesPending;
 
-  useSettingsTargetFocus(search.settingsTarget, section, contentPending);
+  useSettingsTargetFocus(target, section, contentPending);
   useEffect(() => {
     if (section !== "diagnostics") return;
     const read = () => {
@@ -151,7 +155,7 @@ function SettingsRoute() {
       ) : (
         <GlobalSettings
           section={section}
-          settingsTarget={search.settingsTarget}
+          settingsTarget={target}
           onSettingsTargetChange={(target) =>
             void navigate({
               to: "/settings",

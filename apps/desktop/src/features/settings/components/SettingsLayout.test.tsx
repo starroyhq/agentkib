@@ -16,8 +16,8 @@ describe("SettingsLayout", () => {
   afterEach(cleanup);
 
   it.each([
-    ["form", "max-w-[920px]"],
-    ["management", "max-w-[920px]"],
+    ["form", "max-w-[760px]"],
+    ["management", "max-w-[760px]"],
     ["workspace", "max-w-[1080px]"],
   ] as const)("applies the %s page width", (variant, widthClass) => {
     const { container } = render(<SettingsPage variant={variant}>Content</SettingsPage>);

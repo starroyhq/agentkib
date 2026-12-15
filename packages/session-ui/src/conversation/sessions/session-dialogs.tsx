@@ -6,6 +6,7 @@ import { PreferencesDialog } from "../preferences/preferences-dialog";
 type Preferences = ComponentProps<typeof PreferencesDialog>;
 type Metadata = ComponentProps<typeof SessionDetailsDialog>;
 type DialogSession = Metadata["session"] & {
+  access?: { device?: { accessMode?: string; send?: boolean } } | null;
   modal?: "preferences" | "metadata" | Approval | UserQuestionRequest;
   setModal: (modal: undefined) => void;
   t: Preferences["labels"];
@@ -24,18 +25,24 @@ export function SessionDialogs({
   session: DialogSession;
   agentName: Metadata["agentName"];
 }) {
-  const { modal, setModal, t, locale, setLocale, theme, setTheme, accent, setAccent } = session;
+  const { access, modal, setModal, t, locale, setLocale, theme, setTheme, accent, setAccent } =
+    session;
   const close = () => setModal(undefined);
   if (modal === "metadata") {
     return <SessionDetailsDialog session={session} onClose={close} agentName={agentName} />;
   }
   if (modal === "preferences") {
+    const readOnlyDevice =
+      access?.device !== undefined &&
+      access.device.accessMode !== "full" &&
+      access.device.send === false;
     return (
       <PreferencesDialog
         labels={t}
         locale={locale}
         theme={theme}
         accent={accent}
+        accessMode={readOnlyDevice ? "read" : "full"}
         onLocaleChange={setLocale}
         onThemeChange={setTheme}
         onAccentChange={setAccent}

@@ -315,7 +315,8 @@ describe("useAppNavigation guards", () => {
     expect(testDoubles.navigate).toHaveBeenCalledOnce();
     expect(testDoubles.navigate.mock.calls[0][0].to).toBe("/settings");
     expect(testDoubles.navigate.mock.calls[0][0].search({})).toEqual({
-      settingsSection: "general",
+      settingsSection: "agents",
+      settingsTarget: undefined,
     });
     expect(useWorkspaceStore.getState().selectedWorkspace?.id).toBe(workspace.id);
     expect(useWorkspaceStore.getState().workspaceDrafts[workspace.id]).toBe(draft);
@@ -435,7 +436,8 @@ describe("useAppNavigation guards", () => {
 
     expect(testDoubles.navigate).toHaveBeenCalledOnce();
     expect(testDoubles.navigate.mock.calls[0][0].search({})).toEqual({
-      settingsSection: "privacy",
+      settingsSection: "workspaces",
+      settingsTarget: "workspaces-search-index",
     });
     expect(useAppStore.getState().navigationRequest).toBeUndefined();
   });
@@ -774,15 +776,16 @@ describe("useAppNavigation guards", () => {
     },
   );
 
-  it("opens the MCP integration anchor through guarded settings navigation", () => {
+  it("redirects the legacy MCP integration anchor directly to Catalog MCP through guarded settings navigation", () => {
     const { result } = renderHook(() => useAppNavigation());
     act(() => result.current.openSettings("integrations", "integrations-mcp"));
     expect(testDoubles.navigate).toHaveBeenCalledOnce();
+    expect(testDoubles.navigate.mock.calls[0][0].to).toBe("/catalog");
     expect(
       testDoubles.navigate.mock.calls[0][0].search({ settingsTarget: "diagnostics-activity" }),
     ).toMatchObject({
-      settingsSection: "integrations",
-      settingsTarget: "integrations-mcp",
+      assetSection: "mcp",
+      catalogTarget: "mcp-network",
     });
   });
 

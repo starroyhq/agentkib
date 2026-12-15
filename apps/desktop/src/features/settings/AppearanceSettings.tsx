@@ -1,5 +1,5 @@
 import { cn } from "cn";
-import { useState, type CSSProperties } from "react";
+import { useState, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, CircleAlert, Monitor, Moon, Sun } from "lucide-react";
 
@@ -32,6 +32,7 @@ import {
 type AppearanceSettingsProps = {
   runtime?: RuntimeInfo;
   onChanged: (runtime: RuntimeInfo) => void;
+  leadingSection?: ReactNode;
 };
 
 type AccentPreview = {
@@ -261,7 +262,11 @@ function AccentThemePreview({
   );
 }
 
-export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsProps) {
+export function AppearanceSettings({
+  runtime,
+  onChanged,
+  leadingSection,
+}: AppearanceSettingsProps) {
   const { t: tr } = useTranslation();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -323,6 +328,7 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
   return (
     <SettingsPage variant="form">
       <SettingsPageHeader title={tr("settings.section.appearance")} />
+      {leadingSection}
 
       <SettingsSection title={tr("settings.theme")} target="appearance-mode">
         <div className="grid gap-3 p-4 sm:grid-cols-3">

@@ -2,11 +2,14 @@
 
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import { initializeI18n, tr } from "@/core/i18n";
 import type { CatalogAsset } from "@/core/types";
+import { useSidebarViewStore } from "@/features/app/sidebar-view-store";
 import { GlobalSettings, type GlobalSettingsProps } from "@/features/settings/GlobalSettings";
+import { resolveSettingsDestination, SettingsSidebar } from "@/features/settings/SettingsSidebar";
 import { AgentAssetsPanel } from "@/features/agents/AgentAssetsPanel";
 import { AppNavigationProvider, type AppNavigationContextValue } from "./AppNavigationContext";
 
@@ -71,22 +74,39 @@ function renderAssets({ loading = false, error = false, withNavigation = true } 
 describe("management destinations", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    useSidebarViewStore.setState({ settingsQuery: "" });
     await initializeI18n("en-US");
   });
   afterEach(cleanup);
   it.each(["en-US", "zh-CN", "zh-Hant", "ja-JP"] as const)(
-    "links integrations to MCP network settings in %s",
+    "routes MCP management from settings search and legacy integrations target in %s",
     async (locale) => {
       await initializeI18n(locale);
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      expect(resolveSettingsDestination("integrations", "integrations-mcp")).toEqual({
+        kind: "catalog",
+        assetSection: "mcp",
+        catalogTarget: "mcp-network",
+      });
+
       render(
-        <AppNavigationProvider value={navigation}>
-          <AppDialogProvider>
-            <GlobalSettings {...settings} />
-          </AppDialogProvider>
-        </AppNavigationProvider>,
+        <QueryClientProvider client={queryClient}>
+          <AppNavigationProvider value={navigation}>
+            <AppDialogProvider>
+              <SettingsSidebar active="agents" onSelect={vi.fn()} />
+              <GlobalSettings {...settings} />
+            </AppDialogProvider>
+          </AppNavigationProvider>
+        </QueryClientProvider>,
       );
-      expect(screen.getByText(tr("settings.mcpLocation"))).toBeVisible();
-      fireEvent.click(screen.getByRole("button", { name: tr("settings.manageMcp") }));
+
+      expect(screen.queryByText(tr("settings.mcpLocation"))).toBeNull();
+      fireEvent.change(screen.getByRole("searchbox", { name: tr("settings.search.placeholder") }), {
+        target: { value: "MCP" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: tr("settings.search.mcpCatalog") }));
       expect(navigateGlobal).toHaveBeenCalledExactlyOnceWith("catalog", false, {
         assetSection: "mcp",
         catalogTarget: "mcp-network",

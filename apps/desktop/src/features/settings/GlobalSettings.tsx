@@ -1,10 +1,8 @@
-import { AgentIntegrationsSettings } from "./AgentIntegrationsSettings";
 import { UsageLimitAutoContinueSetting } from "./UsageLimitAutoContinueSetting";
 import { WebLinkOpenSetting } from "./WebLinkOpenSetting";
 import { HistorySearchSettings } from "./HistorySearchSettings";
 import { ApprovalOversightSettings } from "./ApprovalOversightSettings";
 import { NotificationPolicySettings } from "./NotificationPolicySettings";
-import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
 import { useTranslation } from "react-i18next";
 import { useI18n } from "@/core/useI18n";
 import { useMemo, useState, type ReactNode } from "react";
@@ -43,7 +41,7 @@ import { ObsidianSettingsCard } from "@/features/obsidian/ObsidianIntegration";
 import { QuotaDiagnostics } from "@/features/quota/QuotaDiagnostics";
 import { WorkspaceStoragePage } from "@/features/workspace/WorkspaceStoragePage";
 import { RemoteGatewaysSettings } from "./RemoteGateways";
-import { AgentToolsSettings } from "./AgentToolsSettings";
+import { AgentToolsSettings, AppUpdateSetting } from "./AgentToolsSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { withAsyncCleanup } from "@/lib/utils";
 import { RemoteConnectionSettings } from "@/features/remote/RemoteConnectionPanel";
@@ -63,7 +61,12 @@ import { desktopApi } from "@/core/desktop";
 import { cacheEffectiveLocale, changeLocale, localizeMessage } from "@/core/i18n";
 import { cacheEffectiveTheme } from "@/core/theme";
 import { normalizePlatform, primaryShortcutModifier, usesSystemTrayWording } from "@/core/platform";
-import type { SettingsTarget, SettingsSection as SettingsSectionId } from "./SettingsSidebar";
+import {
+  DEFAULT_SETTINGS_SECTION,
+  resolveSettingsDestination,
+  type SettingsSection as SettingsSectionId,
+  type SettingsTarget,
+} from "./SettingsSidebar";
 import type {
   ActivityRecord,
   AppIconPreference,
@@ -137,7 +140,6 @@ export type GlobalSettingsProps = {
 export function GlobalSettings({
   section,
   settingsTarget,
-  onSettingsTargetChange,
   agentsContent,
   runtime,
   workspaces,
@@ -162,11 +164,14 @@ export function GlobalSettings({
   diagnosticsFailed,
 }: GlobalSettingsProps) {
   const { tr, formatDateTime } = useI18n();
-  const navigation = useOptionalAppNavigationContext();
   const [retryingDiagnostics, setRetryingDiagnostics] = useState(false);
-  if (section === "remote") return <RemoteConnectionSettings />;
+  const resolved = resolveSettingsDestination(section, settingsTarget);
+  const canonicalSection =
+    resolved.kind === "settings" ? resolved.section : DEFAULT_SETTINGS_SECTION;
 
-  if (section === "appearance") {
+  if (canonicalSection === "remote") return <RemoteConnectionSettings />;
+
+  if (canonicalSection === "appearance") {
     return (
       <AppearanceSettings
         runtime={runtime}
@@ -174,48 +179,55 @@ export function GlobalSettings({
           cacheEffectiveTheme(nextRuntime.effective_theme, nextRuntime.theme_preference);
           onLocaleChanged(nextRuntime);
         }}
+        leadingSection={
+          <SettingsSection title={tr("settings.interface")} target="appearance-general">
+            <LanguageSetting runtime={runtime} onChanged={onLocaleChanged} />
+            <SettingsRow>
+              <SettingsCopy>
+                <strong>{tr("settings.closeBehavior")}</strong>
+              </SettingsCopy>
+              <CloseBehaviorSelect
+                value={runtime?.close_behavior}
+                trayAvailable={runtime?.tray_available !== false}
+                onChange={onCloseBehaviorChanged}
+              />
+            </SettingsRow>
+            <AppIconSetting runtime={runtime} onChanged={onLocaleChanged} />
+            {runtime?.tray_available === false && (
+              <SettingsNotice tone="warning" role="status">
+                <CircleAlert size={14} />
+                {tr("settings.trayUnavailable")}
+              </SettingsNotice>
+            )}
+          </SettingsSection>
+        }
       />
     );
   }
 
-  if (section === "shortcuts") return <KeyboardShortcutsSettings />;
+  if (canonicalSection === "shortcuts") return <KeyboardShortcutsSettings />;
 
-  if (section === "general")
+  if (canonicalSection === "agents")
     return (
-      <SettingsPage variant="form">
-        <SettingsPageHeader title={tr("settings.section.general")} />
-        <SettingsSection title={tr("settings.interface")} target="general-interface">
-          <AppIconSetting runtime={runtime} onChanged={onLocaleChanged} />
-          <LanguageSetting runtime={runtime} onChanged={onLocaleChanged} />
-          <SettingsRow>
-            <SettingsCopy>
-              <strong>{tr("settings.closeBehavior")}</strong>
-            </SettingsCopy>
-            <CloseBehaviorSelect
-              value={runtime?.close_behavior}
-              trayAvailable={runtime?.tray_available !== false}
-              onChange={onCloseBehaviorChanged}
-            />
-          </SettingsRow>
-          <SettingsRow>
-            <SettingsCopy>
-              <strong>{tr("settings.onboarding")}</strong>
-            </SettingsCopy>
-            <Button variant="outline" onClick={() => void onOnboardingRestarted()}>
-              {tr("settings.onboardingRestart")}
-            </Button>
-          </SettingsRow>
-          {runtime?.tray_available === false && (
-            <SettingsNotice tone="warning" role="status">
-              <CircleAlert size={14} />
-              {tr("settings.trayUnavailable")}
-            </SettingsNotice>
-          )}
-        </SettingsSection>
-        <QuotaAutoRefreshSetting runtime={runtime} onChanged={onLocaleChanged} />
+      <SettingsPage variant="workspace">
+        <SettingsPageHeader title={tr("settings.section.agents")} />
+        <SettingsAnchor target="agents-list" className="grid gap-5">
+          {agentsContent}
+          <AgentToolsSettings
+            currentVersion={runtime?.app_version}
+            updatesEnabled={runtime?.updates_enabled ?? false}
+            updatesManagedByStore={runtime?.updates_managed_by_store}
+            showAppUpdate={false}
+          />
+        </SettingsAnchor>
+        <SettingsAnchor target="agents-quota-gateways" className="grid gap-5">
+          <QuotaAutoRefreshSetting runtime={runtime} onChanged={onLocaleChanged} />
+          <RemoteGatewaysSettings gateways={remoteGateways} onChanged={onRemoteGatewaysChanged} />
+        </SettingsAnchor>
       </SettingsPage>
     );
-  if (section === "sessions")
+
+  if (canonicalSection === "sessions")
     return (
       <SettingsPage variant="form">
         <SettingsPageHeader title={tr("settings.section.sessions")} />
@@ -232,56 +244,16 @@ export function GlobalSettings({
         />
       </SettingsPage>
     );
-  if (section === "notifications") return <NotificationPolicySettings />;
-  if (section === "tools")
-    return (
-      <SettingsPage variant="workspace">
-        <SettingsPageHeader title={tr("settings.section.tools")} />
-        <AgentToolsSettings
-          currentVersion={runtime?.app_version}
-          updatesEnabled={runtime?.updates_enabled ?? false}
-          updatesManagedByStore={runtime?.updates_managed_by_store}
-        />
-      </SettingsPage>
-    );
-  if (section === "discovery")
+
+  if (canonicalSection === "notifications") return <NotificationPolicySettings />;
+
+  if (canonicalSection === "workspaces")
     return (
       <SettingsPage variant="management">
-        <SettingsPageHeader title={tr("settings.section.discovery")} />
-        <div className="grid gap-5">
-          <SettingsSection title={tr("settings.discovery")} target="discovery-status">
-            <SettingsRow>
-              <SettingsCopy>
-                <strong className="whitespace-nowrap">{tr("settings.discoveryStatus")}</strong>
-              </SettingsCopy>
-              <div
-                className={cn(
-                  "font-medium",
-                  discovery?.errors.length ? "text-destructive-text" : "text-emerald-600",
-                )}
-              >
-                {discovery ? (
-                  tr("settings.workspaceCount", { count: discovery.discovered_count })
-                ) : (
-                  <LoadingSkeleton
-                    label={tr("common.loading")}
-                    rows={1}
-                    layout="code"
-                    className="w-28"
-                  />
-                )}
-              </div>
-            </SettingsRow>
-            {discovery?.errors.map((error) => (
-              <SettingsNotice tone="error" key={error}>
-                {error}
-              </SettingsNotice>
-            ))}
-          </SettingsSection>
-          <DiscoveryDiagnostics discovery={discovery} />
+        <SettingsPageHeader title={tr("settings.section.workspaces")} />
+        <SettingsAnchor target="workspaces-list" className="grid gap-5">
           <SettingsSection
             title={tr("settings.scanRoots")}
-            target="discovery-roots"
             action={
               <Button className="gap-2" onClick={() => void onAddRoot()}>
                 <FolderPlus size={15} />
@@ -317,96 +289,33 @@ export function GlobalSettings({
               </div>
             </SettingsListEmptyState>
           </SettingsSection>
-        </div>
-        <SettingsSection title={tr("settings.excluded")} target="discovery-excluded">
-          <SettingsListEmptyState items={excluded.length} emptyText={tr("settings.noExcluded")}>
-            <div className="divide-y divide-border/60">
-              {excluded.map((item) => (
-                <div
-                  className="grid min-h-16 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 px-5 py-3"
-                  key={item.path}
-                >
-                  <X size={17} className="text-muted-foreground" />
-                  <span className="min-w-0">
-                    <strong className="block break-all text-sm font-medium">{item.path}</strong>
-                    <small className="mt-1 block text-xs text-muted-foreground">
-                      {formatDateTime(item.created_at)}
-                    </small>
-                  </span>
-                  <Button variant="outline" onClick={() => void onRestore(item.path)}>
-                    {tr("common.restore")}
-                  </Button>
-                </div>
-              ))}
-            </div>
-          </SettingsListEmptyState>
-        </SettingsSection>
-      </SettingsPage>
-    );
-  if (section === "integrations")
-    return (
-      <AgentIntegrationsSettings
-        target={settingsTarget}
-        onTargetChange={onSettingsTargetChange}
-        agents={agentsContent}
-      >
-        <SettingsSection title={tr("settings.search.localService")} target="integrations-mcp">
-          <div className="grid gap-4 p-5">
-            <p className="text-sm text-muted-foreground">{tr("settings.mcpLocation")}</p>
-            <SettingsRow border={false} className="min-h-0 px-0 py-0">
-              <SettingsCopy>
-                <strong>{tr("mcp.network")}</strong>
-                <code>
-                  {runtime?.mcp_hub ? runtime.mcp_hub.accessible_addresses.join(" · ") : "—"}
-                </code>
-              </SettingsCopy>
-              <SettingsStatus tone={runtime?.mcp_hub?.running ? "success" : "neutral"}>
-                {tr(runtime?.mcp_hub?.running ? "mcp.running" : "mcp.stopped")}
-              </SettingsStatus>
-            </SettingsRow>
-            {navigation && (
-              <Button
-                variant="outline"
-                className="justify-self-start"
-                onClick={() =>
-                  navigation.app.navigateGlobal("catalog", false, {
-                    assetSection: "mcp",
-                    catalogTarget: "mcp-network",
-                  })
-                }
-              >
-                {tr("settings.manageMcp")}
-              </Button>
-            )}
-          </div>
-        </SettingsSection>
-        <SettingsAnchor target="integrations-gateways">
-          <RemoteGatewaysSettings gateways={remoteGateways} onChanged={onRemoteGatewaysChanged} />
-        </SettingsAnchor>
-        <SettingsAnchor target="integrations-obsidian">
+          <SettingsSection title={tr("settings.excluded")}>
+            <SettingsListEmptyState items={excluded.length} emptyText={tr("settings.noExcluded")}>
+              <div className="divide-y divide-border/60">
+                {excluded.map((item) => (
+                  <div
+                    className="grid min-h-16 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 px-5 py-3"
+                    key={item.path}
+                  >
+                    <X size={17} className="text-muted-foreground" />
+                    <span className="min-w-0">
+                      <strong className="block break-all text-sm font-medium">{item.path}</strong>
+                      <small className="mt-1 block text-xs text-muted-foreground">
+                        {formatDateTime(item.created_at)}
+                      </small>
+                    </span>
+                    <Button variant="outline" onClick={() => void onRestore(item.path)}>
+                      {tr("common.restore")}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </SettingsListEmptyState>
+          </SettingsSection>
           <ObsidianSettingsCard />
         </SettingsAnchor>
-      </AgentIntegrationsSettings>
-    );
-  if (section === "privacy")
-    return (
-      <SettingsPage variant="form">
-        <SettingsPageHeader title={tr("settings.section.privacy")} />
-        <HistorySearchSettings />
-        <SettingsSection title={tr("settings.localData")} target="privacy-local">
-          <SettingsRow border={false}>
-            <SettingsCopy>
-              <strong>{tr("settings.dataLocation")}</strong>
-              <code>{runtime?.data_dir ?? "—"}</code>
-            </SettingsCopy>
-            <SettingsStatus tone="success" indicator={false}>
-              <Check size={14} />
-              {tr("common.localOnly")}
-            </SettingsStatus>
-          </SettingsRow>
-          {hasFileAccessSettings && <FileAccessSettingsRow />}
-        </SettingsSection>
-        <SettingsAnchor target="privacy-sessions">
+        <SettingsAnchor target="workspaces-search-index" className="grid gap-5">
+          <HistorySearchSettings />
           <ConversationPrivacySettings
             runtime={runtime}
             workspaces={workspaces}
@@ -414,17 +323,25 @@ export function GlobalSettings({
             onIndexCleared={onSessionIndexCleared}
           />
         </SettingsAnchor>
-      </SettingsPage>
-    );
-  if (section === "storage")
-    return (
-      <SettingsPage variant="management">
-        <SettingsPageHeader title={tr("settings.section.storage")} />
-        <SettingsAnchor target="storage-usage">
+        <SettingsAnchor target="workspaces-storage" className="grid gap-5">
+          <SettingsSection title={tr("settings.localData")}>
+            <SettingsRow border={false}>
+              <SettingsCopy>
+                <strong>{tr("settings.dataLocation")}</strong>
+                <code>{runtime?.data_dir ?? "—"}</code>
+              </SettingsCopy>
+              <SettingsStatus tone="success" indicator={false}>
+                <Check size={14} />
+                {tr("common.localOnly")}
+              </SettingsStatus>
+            </SettingsRow>
+            {hasFileAccessSettings && <FileAccessSettingsRow />}
+          </SettingsSection>
           <WorkspaceStoragePage workspaces={workspaces} job={storageJob} />
         </SettingsAnchor>
       </SettingsPage>
     );
+
   const providers = insightsStatus?.providers.filter((provider) =>
     agentSupportsInsights(provider.agent),
   );
@@ -443,6 +360,23 @@ export function GlobalSettings({
         title={tr("settings.section.diagnostics")}
         action={<DiagnosticsExportButton />}
       />
+      <SettingsAnchor target="diagnostics-about" className="grid gap-5">
+        <AppUpdateSetting
+          currentVersion={runtime?.app_version}
+          updatesEnabled={runtime?.updates_enabled ?? false}
+          updatesManagedByStore={runtime?.updates_managed_by_store}
+        />
+        <SettingsSection title={tr("settings.onboarding")}>
+          <SettingsRow border={false}>
+            <SettingsCopy>
+              <strong>{tr("settings.onboarding")}</strong>
+            </SettingsCopy>
+            <Button variant="outline" onClick={() => void onOnboardingRestarted()}>
+              {tr("settings.onboardingRestart")}
+            </Button>
+          </SettingsRow>
+        </SettingsSection>
+      </SettingsAnchor>
       <SettingsSection title={tr("settings.search.overallHealth")} target="diagnostics-overview">
         <SettingsRow border={false}>
           <SettingsCopy>
@@ -508,6 +442,38 @@ export function GlobalSettings({
           <div className="px-5 py-4 text-sm text-muted-foreground">{tr("insights.noData")}</div>
         )}
       </SettingsPanel>
+      <SettingsAnchor target="diagnostics-sources" className="grid gap-5">
+        <SettingsSection title={tr("settings.discovery")}>
+          <SettingsRow>
+            <SettingsCopy>
+              <strong className="whitespace-nowrap">{tr("settings.discoveryStatus")}</strong>
+            </SettingsCopy>
+            <div
+              className={cn(
+                "font-medium",
+                discovery?.errors.length ? "text-destructive-text" : "text-emerald-600",
+              )}
+            >
+              {discovery ? (
+                tr("settings.workspaceCount", { count: discovery.discovered_count })
+              ) : (
+                <LoadingSkeleton
+                  label={tr("common.loading")}
+                  rows={1}
+                  layout="code"
+                  className="w-28"
+                />
+              )}
+            </div>
+          </SettingsRow>
+          {discovery?.errors.map((error) => (
+            <SettingsNotice tone="error" key={error}>
+              {error}
+            </SettingsNotice>
+          ))}
+        </SettingsSection>
+        <DiscoveryDiagnostics discovery={discovery} />
+      </SettingsAnchor>
       <SettingsAnchor target="diagnostics-activity">
         <ActivityPage records={activity} />
       </SettingsAnchor>

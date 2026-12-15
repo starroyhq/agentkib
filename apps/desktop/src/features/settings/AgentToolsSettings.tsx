@@ -41,7 +41,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@agentkib/ui/select";
-import { useAppDialogs } from "@/components/AppDialogProvider";
+import { useAppDialogs, useOptionalAppDialogs } from "@/components/AppDialogProvider";
 import { api } from "@/core/api";
 import { localizeMessage, tr } from "@/core/i18n";
 import type {
@@ -109,10 +109,12 @@ export function AgentToolsSettings({
   currentVersion,
   updatesEnabled = true,
   updatesManagedByStore = false,
+  showAppUpdate = true,
 }: {
   currentVersion?: string;
   updatesEnabled?: boolean;
   updatesManagedByStore?: boolean;
+  showAppUpdate?: boolean;
 }) {
   const { tr, formatDateTime, localizeMessage } = useI18n();
   const queryClient = useQueryClient();
@@ -341,13 +343,15 @@ export function AgentToolsSettings({
 
   return (
     <div className="grid gap-5">
-      <SettingsAnchor target="tools-app">
-        <AppUpdateSetting
-          currentVersion={currentVersion}
-          updatesEnabled={updatesEnabled}
-          updatesManagedByStore={updatesManagedByStore}
-        />
-      </SettingsAnchor>
+      {showAppUpdate && (
+        <SettingsAnchor target="tools-app">
+          <AppUpdateSetting
+            currentVersion={currentVersion}
+            updatesEnabled={updatesEnabled}
+            updatesManagedByStore={updatesManagedByStore}
+          />
+        </SettingsAnchor>
+      )}
 
       <section
         id={settingsTargetId("tools-environment")}
@@ -732,7 +736,7 @@ function AppUpdateSetting({
   updatesManagedByStore?: boolean;
 }) {
   const { t: tr } = useTranslation();
-  const dialogs = useAppDialogs();
+  const dialogs = useOptionalAppDialogs();
   const updateNotesHeading = useId();
   const [status, setStatus] = useState<
     "idle" | "checking" | "up-to-date" | "available" | "downloading" | "installing" | "failed"
@@ -773,6 +777,7 @@ function AppUpdateSetting({
       return;
     }
     if (
+      dialogs &&
       !(await dialogs.confirm({
         title: tr("settings.updateInstallTitle"),
         description: tr("settings.updateInstallConfirm", { version: update.version }),

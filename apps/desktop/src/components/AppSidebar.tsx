@@ -3,7 +3,15 @@ import { navigationStyles } from "@/components/navigationStyles";
 import { Button } from "@agentkib/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useEffect, useId, useRef, useState, type ComponentType, type ReactNode } from "react";
-import { Bot, Menu, MonitorSmartphone, Settings, SlidersHorizontal, X } from "lucide-react";
+import {
+  Bot,
+  Keyboard,
+  Menu,
+  MonitorSmartphone,
+  Settings,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "cn";
 import { SidebarSearchButton } from "./SidebarSearchButton";
@@ -12,9 +20,11 @@ import { useAppStore } from "@/stores/app-store";
 import {
   ariaShortcut,
   currentAppPlatform,
+  formatShortcut,
   getShortcutDefinition,
   type ShortcutId,
 } from "@/core/keyboard-shortcuts";
+import { useShortcutHelp } from "@/features/app/ShortcutHelpContext";
 import type { QuotaSnapshot } from "@/core/types";
 import { QuotaNavigationButton } from "@/features/quota/QuotaNavigationButton";
 import type { GlobalPage } from "@/features/app/app-route";
@@ -88,6 +98,7 @@ export function AppSidebar(props: {
   const [scrollOffsets] = useState(() => new Map<string, number>());
   const scrollRef = useRetainedScroll(active, scrollOffsets);
   const setSidebarCollapsed = useAppStore((state) => state.setSidebarCollapsed);
+  const { openShortcutHelp } = useShortcutHelp();
   const workerDrawerFocusTick = useSessionViewStore((state) => state.workerDrawerFocusTick);
   const handledDrawerFocusTickRef = useRef(workerDrawerFocusTick);
   const pendingDrawerFocusRef = useRef<"idle" | "expanding" | "waiting">("idle");
@@ -466,6 +477,29 @@ export function AppSidebar(props: {
                   <Button
                     variant="bare"
                     size="content"
+                    className="activity-bar-item"
+                    aria-label={tr("settings.section.shortcuts")}
+                    aria-keyshortcuts={ariaShortcut(getShortcutDefinition("open-help"), platform)}
+                    onClick={() => {
+                      setMobileOpen(false);
+                      openShortcutHelp();
+                    }}
+                  >
+                    <Keyboard size={19} />
+                    <span className="sr-only">{tr("settings.section.shortcuts")}</span>
+                  </Button>
+                }
+              />
+              <TooltipContent side="right">
+                {`${tr("settings.section.shortcuts")} ${formatShortcut(getShortcutDefinition("open-help"), platform)}`}
+              </TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    variant="bare"
+                    size="content"
                     className={cn(
                       "activity-bar-item",
                       active === "settings" && "activity-bar-item-active",
@@ -516,7 +550,8 @@ export function AppSidebar(props: {
               ref={scrollRef}
               className={cn(
                 "context-sidebar-scroll",
-                isWorkbenchPanel && "flex flex-col !overflow-hidden !px-0",
+                (isWorkbenchPanel || active === "settings") &&
+                  "flex flex-col !overflow-hidden !px-0",
               )}
             >
               {context?.kind === "agents" && (

@@ -46,8 +46,8 @@ export type AppSearch = {
 export function legacyAgentSettingsSearch(search: AppSearch): AppSearch {
   return {
     ...search,
-    settingsSection: "integrations",
-    settingsTarget: "integrations-agents",
+    settingsSection: "agents",
+    settingsTarget: "agents-list",
     settingsAgent: search.agent,
     settingsAgentFilter: search.agentFilter,
     agent: undefined,

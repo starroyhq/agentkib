@@ -291,7 +291,10 @@ describe("desktop content search settings navigation", () => {
       fireEvent.click(screen.getByRole("button", { name: c.openSettings }));
       await screen.findByText("Main settings destination");
       expect(f.router.state.location.pathname).toBe("/settings");
-      expect(f.router.state.location.search).toMatchObject({ settingsSection: "privacy" });
+      expect(f.router.state.location.search).toMatchObject({
+        settingsSection: "workspaces",
+        settingsTarget: "workspaces-search-index",
+      });
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(
         f.request.mock.calls.some(([path]) => /history\/(configure|clear|rebuild)/.test(path)),
@@ -334,7 +337,10 @@ describe("desktop content search settings navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: c.openSettings }));
     await screen.findByText("Main settings destination");
     expect(f.router.state.location.pathname).toBe("/settings");
-    expect(f.router.state.location.search).toMatchObject({ settingsSection: "privacy" });
+    expect(f.router.state.location.search).toMatchObject({
+      settingsSection: "workspaces",
+      settingsTarget: "workspaces-search-index",
+    });
     expect(doubles.searchChanged).toHaveBeenCalledExactlyOnceWith(false);
     expect(screen.queryByRole("dialog")).toBeNull();
   });

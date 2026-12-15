@@ -2,7 +2,11 @@ import { z } from "zod";
 import type { AgentKind } from "@/core/types";
 import { AGENT_KINDS } from "@/core/agents";
 import type { InsightsSection } from "@/features/insights/InsightsPage";
-import { settingsTargets, type SettingsSection } from "@/features/settings/SettingsSidebar";
+import {
+  ALL_SETTINGS_SECTIONS,
+  settingsTargets,
+  type SettingsSection,
+} from "@/features/settings/SettingsSidebar";
 
 const quotaWindowSchema = z.object({
   provider_id: z.string(),
@@ -35,20 +39,7 @@ export const appSearchSchema = z.object({
   /** Opens the workspace list already filtered, as the home's upkeep links do. */
   workspaceStatus: z.enum(["attention", "healthy", "undiagnosed"]).optional().catch(undefined),
   settingsSection: z
-    .enum([
-      "general",
-      "sessions",
-      "notifications",
-      "appearance",
-      "shortcuts",
-      "discovery",
-      "tools",
-      "remote",
-      "integrations",
-      "privacy",
-      "storage",
-      "diagnostics",
-    ] satisfies SettingsSection[])
+    .enum([...ALL_SETTINGS_SECTIONS] as [SettingsSection, ...SettingsSection[]])
     .optional()
     .catch(undefined),
   settingsTarget: z.enum(settingsTargets).optional().catch(undefined),

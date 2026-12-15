@@ -150,19 +150,25 @@ export function resolveWorkerDrawerHeight(
 
 /**
  * Decide whether a pointer drag or keyboard step should persist a new height preference.
- * Returns `undefined` when the visible clamped height did not change, so clicking the separator
- * or pressing ArrowUp at a short window's ceiling never overwrites a taller saved preference.
+ * Both `startDisplayHeight` and `nextDisplayHeight` must be evaluated under the same current
+ * layout bounds at commit time, so mid-drag layout changes (such as a growing directory header
+ * or a shrinking window) are never mistaken for the user dragging downward. In addition, an
+ * upward resize intent never lowers an already taller saved preference.
  */
 export function resolveWorkerDrawerResizeCommit({
   startDisplayHeight,
   nextDisplayHeight,
   savedHeight,
+  direction,
 }: {
   startDisplayHeight: number;
   nextDisplayHeight: number;
   savedHeight: number | undefined;
+  direction?: "up" | "down";
 }): number | undefined {
   if (nextDisplayHeight === startDisplayHeight) return undefined;
   if (savedHeight !== undefined && nextDisplayHeight === savedHeight) return undefined;
+  if (direction === "up" && nextDisplayHeight < startDisplayHeight) return undefined;
+  if (direction === "down" && nextDisplayHeight > startDisplayHeight) return undefined;
   return nextDisplayHeight;
 }

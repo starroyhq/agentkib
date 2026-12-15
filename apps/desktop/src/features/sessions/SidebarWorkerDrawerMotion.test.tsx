@@ -1323,10 +1323,11 @@ describe("SidebarWorkerDrawer motion & exit isolation", () => {
         return style;
       });
 
-    const notifyLayout = () => {
+    const notifyLayout = (targetSelector?: ".session-directory" | ".session-directory-header") => {
       act(() => {
         for (const entry of observers) {
-          entry.callback([], {} as ResizeObserver);
+          if (targetSelector && !entry.target.matches(targetSelector)) continue;
+          entry.callback([{ target: entry.target } as ResizeObserverEntry], {} as ResizeObserver);
         }
       });
     };
@@ -1436,9 +1437,99 @@ describe("SidebarWorkerDrawer motion & exit isolation", () => {
 
       // Dynamic header growth (e.g. agent filter bar appears: 128 -> 160px) shrinks ceiling from 304 -> 272px.
       headerHeight = 160;
-      notifyLayout();
+      notifyLayout(".session-directory-header");
       expect(surface.style.height).toBe("272px");
       expect(directoryHeight - (headerHeight + treeMarginBottom) - 272).toBe(180);
+
+      // F3c-1: Mid-drag header growth (128 -> 174px, ceiling 404 -> 358px) with saved 650px.
+      // Drawer must clamp immediately while pointer is still held (preserving 180px upper tree),
+      // and dragging UP +24px must NOT overwrite saved 650px with 358px.
+      directoryHeight = 716;
+      headerHeight = 128;
+      useSessionViewStore.getState().setWorkerDrawerHeight(650);
+      notifyLayout(".session-directory");
+      expect(surface.style.height).toBe("404px");
+      fireEvent.pointerDown(separator, { button: 0, clientY: 380 });
+      headerHeight = 174;
+      notifyLayout(".session-directory-header");
+      // Immediate clamp during held drag — upper list remains 180px (not 134px)
+      expect(surface.style.height).toBe("358px");
+      expect(directoryHeight - (headerHeight + treeMarginBottom) - 358).toBe(180);
+      // Drag UP +24px and release -> saved preference stays 650px
+      fireEvent.pointerMove(window, { clientY: 356 });
+      expect(surface.style.height).toBe("358px");
+      fireEvent.pointerUp(window);
+      expect(surface.style.height).toBe("358px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(650);
+      expect(localStorage.getItem("agentkib.worker-drawer-height")).toBe("650");
+
+      // Restoring tall window restores full 650px preference
+      directoryHeight = 1136;
+      headerHeight = 128;
+      notifyLayout(".session-directory");
+      expect(surface.style.height).toBe("650px");
+
+      // F3c-2: Mid-drag header growth (404 -> 358px) + genuine drag DOWN below 358px (to 300px) DOES save 300px.
+      directoryHeight = 716;
+      headerHeight = 128;
+      notifyLayout(".session-directory");
+      expect(surface.style.height).toBe("404px");
+      fireEvent.pointerDown(separator, { button: 0, clientY: 380 });
+      headerHeight = 174;
+      notifyLayout(".session-directory-header");
+      expect(surface.style.height).toBe("358px");
+      fireEvent.pointerMove(window, { clientY: 484 }); // deltaY = -104 -> 404 - 104 = 300
+      expect(surface.style.height).toBe("300px");
+      fireEvent.pointerUp(window);
+      expect(surface.style.height).toBe("300px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(300);
+
+      // F3c-3: Drag UP 240 -> 404, hold still while header grows (404 -> 358), release without moving.
+      // Drawer clamps to 358px immediately while held (no 134px squeeze or release drop) and commits 358px.
+      headerHeight = 128;
+      useSessionViewStore.getState().setWorkerDrawerHeight(240);
+      notifyLayout(".session-directory-header");
+      expect(surface.style.height).toBe("240px");
+      fireEvent.pointerDown(separator, { button: 0, clientY: 500 });
+      fireEvent.pointerMove(window, { clientY: 336 }); // +164 -> 404
+      expect(surface.style.height).toBe("404px");
+      headerHeight = 174;
+      notifyLayout(".session-directory-header");
+      expect(surface.style.height).toBe("358px");
+      expect(directoryHeight - (headerHeight + treeMarginBottom) - 358).toBe(180);
+      fireEvent.pointerUp(window);
+      expect(surface.style.height).toBe("358px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(358);
+
+      // F3c-4: Reverse mid-drag layout relaxation (header shrinks 174 -> 128, ceiling 358 -> 404)
+      // while savedHeight is 650px and user drags UP +24px must NOT downgrade 650px to 382px.
+      useSessionViewStore.getState().setWorkerDrawerHeight(650);
+      headerHeight = 174;
+      notifyLayout(".session-directory-header");
+      expect(surface.style.height).toBe("358px");
+      fireEvent.pointerDown(separator, { button: 0, clientY: 420 });
+      headerHeight = 128;
+      notifyLayout(".session-directory-header");
+      fireEvent.pointerMove(window, { clientY: 396 }); // deltaY = +24
+      fireEvent.pointerUp(window);
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(650);
+
+      // F3c-5: Programmatic window un-maximize while holding drag at 650px immediately clamps to 404px
+      // (keeping 180px upper list) and preserves saved 650px on release.
+      directoryHeight = 1136;
+      headerHeight = 128;
+      notifyLayout(".session-directory");
+      expect(surface.style.height).toBe("650px");
+      fireEvent.pointerDown(separator, { button: 0, clientY: 480 });
+      fireEvent.pointerMove(window, { clientY: 470 }); // +10 -> 660
+      expect(surface.style.height).toBe("660px");
+      directoryHeight = 716;
+      notifyLayout(".session-directory");
+      expect(surface.style.height).toBe("404px");
+      expect(directoryHeight - (headerHeight + treeMarginBottom) - 404).toBe(180);
+      fireEvent.pointerUp(window);
+      expect(surface.style.height).toBe("404px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(650);
 
       // Persistence normalization keeps tall-window preferences (>600px) intact and enforces 120px minimum.
       expect(normalizeSavedWorkerDrawerHeight(650)).toBe(650);

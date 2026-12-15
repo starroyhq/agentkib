@@ -46,6 +46,7 @@ import {
   UNMEASURED_WORKER_DRAWER_LAYOUT,
   WORKER_DRAWER_EMPTY_HEIGHT,
   WORKER_DRAWER_KEYBOARD_STEP,
+  WORKER_DRAWER_MIN_HEIGHT,
   type WorkerDrawerLayoutBounds,
 } from "./worker-drawer-height";
 
@@ -255,7 +256,7 @@ export function SidebarWorkerDrawer({
   const liveExpandedHeight = liveIsEmpty
     ? WORKER_DRAWER_EMPTY_HEIGHT
     : draggingHeight !== undefined
-      ? draggingHeight
+      ? clampWorkerDrawerHeight(draggingHeight, layoutBounds)
       : resolveWorkerDrawerHeight(savedHeight, layoutBounds);
   const liveOverTen =
     model.kind !== "hidden" &&
@@ -339,7 +340,8 @@ export function SidebarWorkerDrawer({
       animatedHeight !== undefined
         ? clampWorkerDrawerHeight(animatedHeight, currentBounds)
         : resolveWorkerDrawerHeight(savedHeight, currentBounds);
-    let latest = startHeight;
+    let latestRequested = startHeight;
+    let latestDeltaY = 0;
     let hasMoved = false;
     let finished = false;
     setDraggingHeight(startHeight);
@@ -366,8 +368,10 @@ export function SidebarWorkerDrawer({
       const deltaY = startY - moveEvent.clientY;
       if (!hasMoved && Math.abs(deltaY) < 1) return;
       hasMoved = true;
-      latest = clampWorkerDrawerHeight(startHeight + deltaY, readLayoutBounds());
-      setDraggingHeight(latest);
+      latestDeltaY = deltaY;
+      latestRequested = Math.max(WORKER_DRAWER_MIN_HEIGHT, Math.round(startHeight + deltaY));
+      syncLayoutBounds(readLayoutBounds());
+      setDraggingHeight(latestRequested);
     };
 
     const handleUp = () => {
@@ -379,10 +383,18 @@ export function SidebarWorkerDrawer({
       }
       setDraggingHeight(undefined);
       if (!hasMoved) return;
+      const releaseBounds = readLayoutBounds();
+      syncLayoutBounds(releaseBounds);
+      const startDisplayAtRelease =
+        animatedHeight !== undefined
+          ? clampWorkerDrawerHeight(animatedHeight, releaseBounds)
+          : resolveWorkerDrawerHeight(savedHeight, releaseBounds);
+      const nextDisplayAtRelease = clampWorkerDrawerHeight(latestRequested, releaseBounds);
       const nextToSave = resolveWorkerDrawerResizeCommit({
-        startDisplayHeight: startHeight,
-        nextDisplayHeight: latest,
+        startDisplayHeight: startDisplayAtRelease,
+        nextDisplayHeight: nextDisplayAtRelease,
         savedHeight,
+        direction: latestDeltaY > 0 ? "up" : latestDeltaY < 0 ? "down" : undefined,
       });
       if (nextToSave !== undefined) {
         setSavedHeight(nextToSave);
@@ -410,6 +422,7 @@ export function SidebarWorkerDrawer({
       startDisplayHeight: startHeight,
       nextDisplayHeight: nextHeight,
       savedHeight,
+      direction: delta > 0 ? "up" : "down",
     });
     if (nextToSave !== undefined) {
       setSavedHeight(nextToSave);

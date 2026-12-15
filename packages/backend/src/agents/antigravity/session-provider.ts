@@ -1290,14 +1290,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           record.idleCliVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity
         )
           throw new AcpUndispatchedError("session-open-elsewhere");
-        const retirement = record.runner.retirementRefusal(revision);
-        if (retirement) {
+        const retirement = record.runner.retirementRefusal(revision, () =>
           assertAntigravityBeforeWrite(() => {
             verifyDispatchTarget();
             beforeNativeDispatch?.();
-          });
-          throw retirement;
-        }
+          }),
+        );
+        if (retirement) throw retirement;
         await record.runner.send(
           prompt,
           writeRevision(),

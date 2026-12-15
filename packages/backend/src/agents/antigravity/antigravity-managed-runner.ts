@@ -538,8 +538,10 @@ export class AntigravityManagedRunner {
     );
   }
 
-  retirementRefusal(revision: number) {
-    if (this.#closingRevision === revision) return this.#shared?.retirementRefusal();
+  retirementRefusal(revision: number, revalidate: () => void) {
+    if (this.#closingRevision !== revision) return;
+    revalidate();
+    return this.#shared?.retirementRefusal();
   }
 
   get policyActiveTurn(): string | null {

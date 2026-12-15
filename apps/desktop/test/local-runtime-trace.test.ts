@@ -67,6 +67,33 @@ it("retains only the safe session snapshot diagnostics", () => {
   expect(parseLocalRuntimeTraceRow({ ...row, session: "raw-id" })).toBeUndefined();
 });
 
+it("keeps only enumerated Antigravity admission evidence and a masked request key", () => {
+  const event = {
+    v: 1,
+    at: 1234,
+    kind: "antigravity-worker-admission",
+    stage: "writer-evidence",
+    result: "process-table-unverified",
+    check: "eligibility",
+    durationMs: 6,
+    requestFingerprint: "0123456789abcdef",
+  };
+  expect(
+    parseLocalRuntimeTraceRow({
+      ...event,
+      requestId: "private-id",
+      path: "/private/profile",
+      command: "private-prompt",
+      pid: 9090,
+      reason: "private-account",
+    }),
+  ).toEqual(event);
+  expect(parseLocalRuntimeTraceRow({ ...event, result: "some native command" })).toBeUndefined();
+  expect(
+    parseLocalRuntimeTraceRow({ ...event, requestFingerprint: "/private/path" }),
+  ).not.toHaveProperty("requestFingerprint");
+});
+
 async function fixture() {
   const root = await mkdtemp(path.join(tmpdir(), "agentkib-runtime-trace-"));
   roots.push(root);

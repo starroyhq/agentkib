@@ -110,6 +110,19 @@ export async function readWorkerSendReceipt(
       : recordedRefusal && !original.found
         ? "not-dispatched"
         : "unknown";
+  const trace = controlDeliveryTrace(requestId, {
+    stage: "worker-receipt",
+    state: outcome,
+    evidence:
+      status !== undefined
+        ? receipt === original
+          ? "ledger"
+          : "reconciled"
+        : recordedRefusal && !original.found
+          ? "orchestration-refusal"
+          : "unverified",
+  });
+  if (trace) recordLocalRuntimeTrace(trace);
   return {
     text: JSON.stringify({ worker: lane.name, receipt: { requestId, controlOutcome: outcome } }),
   };

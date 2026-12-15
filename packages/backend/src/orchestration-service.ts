@@ -166,6 +166,7 @@ import {
   workerToolReason,
   type WorkerStopResult,
 } from "./orchestration-tool-results";
+import { currentWorkerSendRequestId } from "./control-delivery-trace";
 import * as workerNotices from "./orchestration/worker-notice";
 import {
   applyWorkerRole,
@@ -2428,9 +2429,9 @@ export class OrchestrationService {
     };
     const body = stringField(input, "text", MAX_TEXT);
     if (!body) return refuse("missing-text");
-    const title = stringField(input, "title", MAX_TITLE);
     const mode = input.mode === undefined ? "queue" : input.mode;
     if (mode !== "queue" && mode !== "steer") return refuse("invalid-mode");
+    const requestId = currentWorkerSendRequestId() ?? review?.delivery.requestId ?? randomUUID();
     let { live, reason: stateReason } = await this.#readState(lane.sessionId, "send");
     if (this.lanes.projectAgentRole) {
       const { availability } = await this.#workerEligibility(
@@ -2522,7 +2523,6 @@ export class OrchestrationService {
       return refuse(REMOTE_ERROR_CODES.workerRunning);
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
-    const requestId = review?.delivery.requestId ?? randomUUID();
     const managedQueueAppend = operation === "queue-add" && live.executionMode === "claude-managed";
     const queueAppendScope =
       managedQueueAppend && typeof live.queueAppendScope === "string"
@@ -2578,7 +2578,7 @@ export class OrchestrationService {
         lead,
         assigned,
         request,
-        title,
+        stringField(input, "title", MAX_TITLE),
         body.length,
         delivery,
         review ? revalidate : undefined,

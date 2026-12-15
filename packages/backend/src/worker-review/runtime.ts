@@ -5,6 +5,7 @@ import {
   type WorkerReportPart,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
+import { withWorkerSendTrace } from "../control-delivery-trace";
 import { readControlReceipt } from "../control-receipt";
 import { recordLocalRuntimeTrace } from "../local-runtime-activity";
 import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
@@ -265,7 +266,10 @@ export class WorkerReviewRuntime {
       return { outcome: "not-dispatched", reason: REMOTE_ERROR_CODES.delegationPaused };
     const lane = lead.lanes.find(({ id }) => id === worker.laneId)!;
     const reply = await withInternalLeadCallerWait((wait) =>
-      this.options.send(lead, lane.name, review, wait),
+      withWorkerSendTrace(
+        () => this.options.send(lead, lane.name, review, wait),
+        review.delivery.requestId,
+      ),
     ).catch(workerCallRefusal);
     const result: unknown = JSON.parse(reply.text);
     if (!isObject(result)) return { outcome: "unknown" };

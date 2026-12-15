@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { observeCatalogReadTrace } from "./catalog-read-trace";
-import { controlDeliveryTrace } from "./control-delivery-trace";
+import { controlDeliveryTrace, correlateWorkerAdmission } from "./control-delivery-trace";
 import {
   isTraceMethod,
   isTraceSessionOperation,
@@ -443,7 +443,13 @@ export function localRuntimeTraceActive(): boolean {
 }
 
 export function recordLocalRuntimeTrace(event: LocalRuntimeTraceEvent) {
-  runtimeActivity?.record(event);
+  if (!runtimeActivity) return;
+  if (event.kind === "antigravity-worker-admission") {
+    const correlation = correlateWorkerAdmission(event.stage, event.result, event.check);
+    if (correlation) runtimeActivity.record({ ...event, ...correlation });
+    return;
+  }
+  runtimeActivity.record(event);
 }
 
 export function recordSessionSnapshotRead(

@@ -2,6 +2,7 @@ import type { LaneHost } from "./lane-host";
 import { workerLimit } from "../orchestration-worker-state";
 import { addLeadRecord, type Lead, type LeadRegistry } from "../orchestration-registry";
 import type { LeadUsageState } from "../usage-limit";
+import { queueHeldReports, type ReportPart } from "../report-delivery";
 import { clearLeadAutoTurns } from "./lead-auto-turns";
 
 type Hold = { resumeWhen: "native-reset" | "user" | "native-ready"; needsUser: boolean };
@@ -74,12 +75,62 @@ export function codexUsageRecovery(
     return "clear";
 }
 
+type UsageRelease = {
+  generation: string;
+  deviceId: string;
+  done?: Promise<void>;
+};
+
+/** A Provider can lift its native hold before the host has caught up with Worker history. */
+export class ProviderLeadUsageReleases {
+  #releases = new Map<string, UsageRelease>();
+
+  blocksReports(id: string): boolean {
+    return this.#releases.has(id);
+  }
+
+  pending(id: string): Promise<void> | undefined {
+    return this.#releases.get(id)?.done;
+  }
+
+  cancel(id: string): void {
+    this.#releases.delete(id);
+  }
+
+  afterCatchUp(
+    { sessionId: id, createdAt: generation, deviceId }: Lead,
+    scan: () => Promise<void>,
+    cleared: () => boolean,
+    finish: (binding: UsageRelease) => void,
+  ) {
+    let current = this.#releases.get(id);
+    if (current?.generation !== generation || current.deviceId !== deviceId) {
+      current = { generation, deviceId };
+      this.#releases.set(id, current);
+    }
+    const release = current;
+    release.done ??= Promise.resolve()
+      .then(scan)
+      .then(() => {
+        if (this.#releases.get(id) !== release || !cleared()) return;
+        finish(release);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        release.done = undefined;
+      });
+  }
+}
+
 export function syncProviderLeadUsage(
   evidence: LeadUsageState | undefined,
   id: string,
   options: {
     registry: LeadRegistry;
     holds: Map<string, Hold>;
+    releases: ProviderLeadUsageReleases;
+    scan(): Promise<void>;
+    cleared(): boolean;
     pause(): void;
     sort(lead: Lead): void;
     notify(): void;
@@ -89,23 +140,44 @@ export function syncProviderLeadUsage(
   if (evidence === undefined) return false;
   const lead = options.registry.get(id);
   if (!lead) return true;
-  if (evidence === "cleared") {
-    const previous = options.holds.delete(id);
-    const paused = lead.reason === "usage-limit";
-    if (paused) {
-      options.registry.update(id, (lead) => {
+  if (evidence === "cleared" && lead.reason === "usage-limit") {
+    options.releases.afterCatchUp(lead, options.scan, options.cleared, (binding) => {
+      const current = options.registry.get(id);
+      if (
+        current?.createdAt !== binding.generation ||
+        current.deviceId !== binding.deviceId ||
+        current.reason !== "usage-limit"
+      ) {
+        options.releases.cancel(id);
+        return;
+      }
+      const resumed = options.registry.update(id, (lead) => {
+        if (
+          lead.createdAt !== binding.generation ||
+          lead.deviceId !== binding.deviceId ||
+          lead.reason !== "usage-limit"
+        )
+          return false;
         options.sort(lead);
         for (const report of lead.reportDeliveries ?? [])
           if (report.failure?.code === "usage-limit") delete report.retryAt;
         lead.paused = false;
         lead.reason = null;
         addLeadRecord(lead, "resume", null, null, "usage-limit-reset");
+        return true;
       });
-    }
-    if (paused || previous) {
-      options.notify();
-      options.wake();
-    }
+      options.releases.cancel(id);
+      if (resumed) {
+        options.holds.delete(id);
+        options.notify();
+        options.wake();
+      }
+    });
+    return true;
+  }
+  options.releases.cancel(id);
+  if (evidence === "cleared") {
+    if (options.holds.delete(id)) options.notify();
     return true;
   }
   if (!providerLeadUsageLimited(evidence, lead.reason)) return true;
@@ -117,6 +189,33 @@ export function syncProviderLeadUsage(
     options.notify();
   }
   return true;
+}
+
+/** Pauses that end when the person sends the lead a message. */
+const RESUMED_BY_MESSAGE = new Set(["auto-turn-limit", "auto-turn-runaway", "usage-limit"]);
+
+export function resumeLeadAfterMessage(
+  lead: Lead,
+  usage: LeadUsageState | undefined,
+  canQueue: (entry: ReportPart) => boolean,
+): { waitForUsage: boolean; resumedStop: boolean } {
+  clearLeadAutoTurns(lead);
+  const resumedStop = lead.reason === "user-paused" && lead.resumeOnMessage === true;
+  if (!lead.paused || (!RESUMED_BY_MESSAGE.has(lead.reason ?? "") && !resumedStop))
+    return { waitForUsage: false, resumedStop: false };
+  // The next send may still be testing quota. Keep delegation held in the same mutation
+  // that dismisses the user's Stop, before the report pump or another Worker can observe it.
+  if (lead.reason === "usage-limit" || providerLeadUsageLimited(usage, lead.reason)) {
+    if (resumedStop) delete lead.resumeOnMessage;
+    lead.reason = "usage-limit";
+    return { waitForUsage: true, resumedStop };
+  }
+  lead.paused = false;
+  lead.reason = null;
+  delete lead.resumeOnMessage;
+  addLeadRecord(lead, "resume", null, null, "user-message");
+  queueHeldReports(lead, canQueue);
+  return { waitForUsage: false, resumedStop };
 }
 
 export async function scanProviderLeadUsage(

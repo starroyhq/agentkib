@@ -106,6 +106,8 @@ const queueSettingByRefusal = {
 
 type QueueSetting = (typeof queueSettingByRefusal)[keyof typeof queueSettingByRefusal];
 
+export type PersonalQuotaProof = { generation: object; current(): boolean };
+
 export type QueuedSettingsSave = {
   previousRevision: number;
   revision: number;
@@ -129,25 +131,22 @@ export class PersonalQueueRetry {
 
   constructor(
     readonly revision: number,
-    private readonly quotaGeneration?: object,
+    private readonly proof?: PersonalQuotaProof,
   ) {}
 
-  sameQuota(quotaGeneration: object | undefined): boolean {
-    return quotaGeneration === this.quotaGeneration;
-  }
-
-  matches(revision: unknown, quotaGeneration: object | undefined): boolean {
-    return revision === this.revision && this.sameQuota(quotaGeneration);
+  current(): boolean {
+    return this.proof?.current() ?? true;
   }
 
   afterSettings(state: ClaudeHostState, saved: QueuedSettingsSave): PersonalQueueRetry | undefined {
     if (
-      !saved.quotaGeneration ||
-      !this.matches(saved.previousRevision, saved.quotaGeneration) ||
+      !this.proof ||
+      this.revision !== saved.previousRevision ||
+      this.proof.generation !== saved.quotaGeneration ||
       !this.retained(state)
     )
       return;
-    const current = new PersonalQueueRetry(saved.revision, saved.quotaGeneration);
+    const current = new PersonalQueueRetry(saved.revision, this.proof);
     for (const item of state.work)
       if (this.#items.has(item.id) && active(item)) current.#items.add(item.id);
     if (this.#refused && !fixesQueuedSetting(this.#refused.reason, saved))

@@ -47,6 +47,7 @@ import {
   hasEligibleQueueWork,
   PersonalQueueRetry,
   personalSendAdmission,
+  type PersonalQuotaProof,
   type PersonalSendAdmission,
   type QueuedSettingsSave,
 } from "./queue-personal-send";
@@ -72,6 +73,7 @@ type Permit = {
   expiresAt: number;
   workerTaskRequestId?: string;
   sending?: boolean;
+  quotaRetry?: PersonalQueueRetry;
 };
 
 type CodexRecovery = {
@@ -288,7 +290,7 @@ export class SerialSessionQueue {
     private readonly receiptTarget = target,
     private readonly codex?: CodexSerialQueue,
     private readonly queuedReports?: () => QueuedLeadReportAuthority | undefined,
-    private readonly quotaGeneration?: (sessionId: string) => object | undefined,
+    private readonly personalQuotaProof?: (id: string) => PersonalQuotaProof | undefined,
   ) {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
@@ -336,10 +338,10 @@ export class SerialSessionQueue {
     const state = this.#state(scope);
     if (!state || state.paused || typeof live.revision !== "number") return;
     let retry = this.#quotaRetries.get(scope.key);
-    const generation = this.quotaGeneration?.(scope.sessionId);
-    if (this.quotaGeneration && !generation) return;
-    if (!retry || !retry.matches(live.revision, generation)) {
-      retry = new PersonalQueueRetry(live.revision, generation);
+    if (!retry || retry.revision !== live.revision || !retry.current()) {
+      const proof = this.personalQuotaProof?.(scope.sessionId);
+      if (this.personalQuotaProof && !proof) return;
+      retry = new PersonalQueueRetry(live.revision, proof);
       this.#quotaRetries.set(scope.key, retry);
     }
     retry.add(state, itemId);
@@ -352,12 +354,14 @@ export class SerialSessionQueue {
     if (expected && retry !== expected) return false;
     if (!retry) return ready(live);
     const state = this.#state(scope);
-    if (
-      live.usageLimit &&
-      retry.matches(live.revision, this.quotaGeneration?.(scope.sessionId)) &&
-      retry.retained(state)
-    )
-      return retry.active(state) && ready(live, true);
+    if (live.usageLimit && retry.revision === live.revision) {
+      const current = retry.current();
+      // A settings refusal can park the intent. Explicit pauses revoke it separately.
+      if (current || state?.paused)
+        return retry.retained(state)
+          ? current && retry.active(state) && ready(live, true)
+          : ready(live);
+    }
     this.#quotaRetries.delete(scope.key);
     return ready(live);
   }
@@ -565,10 +569,9 @@ export class SerialSessionQueue {
 
   hasPersonalQuotaRetry(id: string): boolean {
     const scope = this.scope(id);
-    const retry = scope && this.#quotaRetries.get(scope.key);
-    return (
-      !!retry && retry.sameQuota(this.quotaGeneration?.(id)) && retry.active(this.#state(scope))
-    );
+    if (!scope) return false;
+    const retry = this.#quotaRetries.get(scope.key);
+    return !!retry && retry.current() && retry.active(this.#state(scope));
   }
 
   hasWork(sessionId: string): boolean {
@@ -1132,7 +1135,12 @@ export class SerialSessionQueue {
     try {
       live = await this.live(scope.sessionId);
       this.#assertLive(scope, live, request.expectedRevision);
-      if (!this.#dispatchReady(scope, live)) throw new Error("session-busy");
+      const prepared = preparedPermit();
+      if (
+        (prepared && prepared.quotaRetry !== this.#quotaRetries.get(scope.key)) ||
+        !this.#dispatchReady(scope, live, prepared?.quotaRetry)
+      )
+        throw new Error("session-busy");
     } catch (error) {
       if (request.operation === "schedule-prepare") throw error;
       const permit = preparedPermit();
@@ -1159,6 +1167,7 @@ export class SerialSessionQueue {
         revision: request.expectedRevision,
         expiresAt,
         workerTaskRequestId: this.#workerTaskRequestId(scope, item),
+        quotaRetry: this.#quotaRetries.get(scope.key),
       });
       return {
         accepted: true,
@@ -1171,7 +1180,7 @@ export class SerialSessionQueue {
     const permit = preparedPermit();
     if (!permit) throw new Error("schedule-permit-unavailable");
     permit.sending = true;
-    const quotaRetry = this.#quotaRetries.get(scope.key);
+    const { quotaRetry } = permit;
     const codex = this.codex !== undefined;
     if (codex) this.#codexDispatches.add(permit.item.requestId);
     let dispatched = false;

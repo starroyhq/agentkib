@@ -58,12 +58,12 @@ import type { ReadStateProvider } from "./read-state-provider";
 
 type LegacyProviders = {
   codexSessionProvider(): SessionProviders["codex"];
-  claudeSessionProvider(): SessionProviders["claude-code"];
+  claudeSessionProvider(): SessionProviders["claude-code"] | undefined;
   devinSessionProvider(): SessionProviders["devin"];
   antigravitySessionProvider(): SessionProviders["antigravity"];
 };
 
-export function unavailableClaudeProvider(): SessionProviders["claude-code"] {
+function unavailableClaudeProvider(): SessionProviders["claude-code"] {
   const reject = async () => {
     throw new Error("claude-managed-unavailable");
   };
@@ -93,7 +93,7 @@ export function createSessionProviders(
   return new SessionProviderRegistry(
     {
       codex: owner.codexSessionProvider(),
-      "claude-code": owner.claudeSessionProvider(),
+      "claude-code": owner.claudeSessionProvider() ?? unavailableClaudeProvider(),
       "deepseek-harness": dsh,
       devin: owner.devinSessionProvider(),
       antigravity: owner.antigravitySessionProvider(),

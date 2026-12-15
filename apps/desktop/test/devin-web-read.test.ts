@@ -29,6 +29,7 @@ import {
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { devinAcpProcess } from "../../../packages/backend/src/agents/devin/devin-acp-processes";
 import { DevinManagedRunner } from "../../../packages/backend/src/agents/devin/devin-managed-runner";
+import { DevinQuotaRecovery } from "../../../packages/backend/src/agents/devin/devin-quota-recovery";
 import { DevinRoleLogin } from "../../../packages/backend/src/agents/devin/devin-role-login";
 import { DEVIN_USAGE_TIMEOUT_MS } from "../../../packages/backend/src/agents/devin/devin-usage";
 import * as devinUsage from "../../../packages/backend/src/agents/devin/devin-usage";
@@ -60,7 +61,10 @@ import {
   LeadRegistry,
 } from "../../../packages/backend/src/orchestration-registry";
 import { queuedLeadReportAuthority } from "../../../packages/backend/src/orchestration/queued-lead-report";
-import { reportFailure } from "../../../packages/backend/src/report-delivery";
+import {
+  reportFailure,
+  type QueuedReportRouting,
+} from "../../../packages/backend/src/report-delivery";
 import { pendingWorkerRestartLeases } from "../../../packages/backend/src/orchestration-worker-restart-recovery";
 import {
   OrchestrationService,
@@ -2574,20 +2578,19 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       const f = fixture();
       const initial = await reachDailyLimit(f);
       f.turn({ stderr: "synthetic upstream failure", code: 1 });
-      await expect(f.send("Check quota again")).resolves.toMatchObject({ accepted: true });
-      await vi.waitFor(async () => {
-        expect((await f.live()).completedTurnId).not.toBe(initial.completedTurnId);
-      });
+      await runTurn(f, () => f.send("Check quota again"));
+      expect((await f.live()).completedTurnId).not.toBe(initial.completedTurnId);
       expect(readManagedUsageLimit(f.root, f.id)?.limit.manual).toBe("reset-unknown");
       expect((await f.live()).usageLimit).toMatchObject({ manual: "reset-unknown" });
       expect(f.log("prompts.log")).toBe("Initial\nCheck quota again\n");
     });
 
-    function quotaProject() {
+    function quotaProject(observeEvent?: (event: Event) => void) {
       let orchestration: OrchestrationService;
-      const f = fixture(undefined, {
+      const f = fixture((id) => orchestration?.userDelegationPaused(id) === true, {
         usageLeadAuthority: (id) => orchestration?.usageLeadAuthority(id),
         serialLeadReports: () => orchestration?.serialLeadReports,
+        observeEvent,
       });
       const reports = new MessageLeadReports({
         dataDir: () => f.root,
@@ -2602,6 +2605,10 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
           f.web.managedControl(request, false, { report }) as Promise<Record<string, unknown>>,
       });
       const live = vi.fn(f.live);
+      const progress = new Map<
+        string,
+        { submitted: PromiseWithResolvers<void>; finished: PromiseWithResolvers<void> }
+      >();
       orchestration = new OrchestrationService(
         f.root,
         "quota-test-boot",
@@ -2617,8 +2624,12 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
           resumeDueUsageLimit: (id) => f.web.resumeDueUsageLimit(id),
         },
         (id) => id === f.id,
-        (id, device, text, canSend, reportId, _timing, options) =>
-          reports.send(id, device, text, canSend, reportId, options),
+        async (id, device, text, canSend, reportId, _timing, options) => {
+          const joined = await reports.send(id, device, text, canSend, reportId, options);
+          for (const [part, signals] of progress)
+            if (text.includes(part)) signals.submitted.resolve();
+          return joined;
+        },
       );
       cleanups.push(() => orchestration.close());
       orchestration.registry.create({
@@ -2629,26 +2640,44 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         reason: null,
         scope: defaultLeadScope(["workspace"]),
       });
+      let recovery: Promise<void> | void;
+      const scheduledLimit = Promise.withResolvers<void>();
       const manualLimit = Promise.withResolvers<void>();
       const observe = (turnEnded: () => void = () => {}) =>
         f.web.observeLanes({
           waiting: vi.fn(),
-          turnEnded,
+          turnEnded: () => {
+            const prompts = f.log("prompts.log");
+            for (const [part, signals] of progress)
+              if (prompts.includes(part)) signals.finished.resolve();
+            turnEnded();
+          },
           usageChanged: (id) => {
             orchestration.usageChanged(id);
-            if (id === f.id && f.web.leadUsage(id) === "manual") manualLimit.resolve();
+            if (id !== f.id) return;
+            const usage = f.web.leadUsage(id);
+            if (usage === "manual") manualLimit.resolve();
+            if (usage === "scheduled") scheduledLimit.resolve();
           },
-          limitEnded: (id) => void orchestration.limitEnded(id),
+          limitEnded: (id) => {
+            recovery = orchestration.limitEnded(id);
+          },
         });
       const run = async (send: () => Promise<unknown>) => {
         const ended = Promise.withResolvers<void>();
+        recovery = undefined;
         observe(() => ended.resolve());
         expect(await send()).toMatchObject({ accepted: true });
         await ended.promise;
+        await recovery;
       };
       observe();
       const stage = (text: string) => {
         const reportId = randomUUID();
+        progress.set(text, {
+          submitted: Promise.withResolvers<void>(),
+          finished: Promise.withResolvers<void>(),
+        });
         orchestration.registry.update(f.id, (lead) => {
           (lead.reportDeliveries ??= []).push({ reportId, text });
         });
@@ -2663,6 +2692,8 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         live,
         run,
         manualLimit: manualLimit.promise,
+        scheduledLimit: scheduledLimit.promise,
+        progress: (text: string) => progress.get(text)!,
       };
     }
 
@@ -2675,7 +2706,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     ] as const)(
       "keeps the Devin Project Agent recoverable with %s",
       async (_name, serial, pending) => {
-        const { f, orchestration, stage, live, run, manualLimit } = quotaProject();
+        const { f, orchestration, stage, live, run, manualLimit, progress } = quotaProject();
         f.turn({ hold: serial, stderr: DAILY_QUOTA, code: 1 });
         await run(async () => {
           const result = await f.send("Initial");
@@ -2712,21 +2743,10 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
           await run(() => f.send("My new message"));
         }
         expect(orchestration.status(f.id)).toMatchObject({ paused: false, reason: null });
-        if (pending.length) {
-          // A fresh report may be owned by either stage while the pump is retiring its batch.
-          // Drain the original host items before the new report is eligible.
-          await vi.waitFor(() => {
-            expect(orchestration.status(f.id)?.reportDeliveries ?? []).toHaveLength(0);
-          });
-          for (const report of pending) {
-            let queued = false;
-            await vi.waitFor(async () => {
-              if (f.log("prompts.log").includes(report)) return;
-              expect((await f.web.serialScheduleList())[0]?.next).toBeTruthy();
-              queued = true;
-            });
-            if (queued) await run(() => dispatchNext(f));
-          }
+        await Promise.all(pending.map((report) => progress(report).submitted.promise));
+        for (const report of pending) {
+          if ((await f.web.serialScheduleList())[0]?.next) await run(() => dispatchNext(f));
+          await progress(report).finished.promise;
         }
         const prompts = f.log("prompts.log");
         const person = prompts.indexOf("My new message");
@@ -2752,27 +2772,18 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     it("keeps the Devin lead waiting when the logged-in account changes before recovery", async () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
       vi.spyOn(Math, "random").mockReturnValue(0);
-      const { f, orchestration, run } = quotaProject();
+      const { f, orchestration, run, manualLimit, scheduledLimit } = quotaProject();
       const resetsAt = minuteAfter(60 * 60_000);
       f.usage(usageLine("Daily", 100, resetsAt));
       f.turn({ stderr: DAILY_QUOTA, code: 1 });
       await run(() => f.send("Initial"));
-      await vi.waitFor(
-        async () => expect((await f.live()).usageLimit?.continueAt).toBe(resetsAt + 30_000),
-        { timeout: 10_000 },
-      );
+      await scheduledLimit;
+      expect((await f.live()).usageLimit?.continueAt).toBe(resetsAt + 30_000);
       f.accountName("other-account");
       f.turn();
       await vi.advanceTimersByTimeAsync(resetsAt + 30_000 - Date.now() + 1_000);
-      await vi.waitFor(
-        () => {
-          expect(orchestration.roles().get(f.id)).toMatchObject({
-            requiresUser: true,
-            paused: true,
-          });
-        },
-        { timeout: 5_000 },
-      );
+      await manualLimit;
+      expect(orchestration.roles().get(f.id)).toMatchObject({ requiresUser: true, paused: true });
       expect(f.log("prompts.log")).toBe("Initial\n");
       expect(readManagedUsageLimit(f.root, f.id)?.limit.continueAt).toBeNull();
     });
@@ -2781,6 +2792,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       const { f, orchestration, run } = quotaProject();
       const panel = Promise.withResolvers<devinUsage.DevinUsageWindow[]>();
       const started = Promise.withResolvers<void>();
+      const terminal = vi.spyOn(DevinQuotaRecovery.prototype, "terminal");
       vi.spyOn(devinUsage, "readDevinUsage").mockImplementationOnce(() => {
         started.resolve();
         return panel.promise;
@@ -2791,11 +2803,125 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       orchestration.invalidateDevice("phone");
       f.web.invalidateUsageLimitDevice("phone");
       panel.resolve([{ label: "Daily", usedPercent: 100, resetsAt: minuteAfter(60 * 60_000) }]);
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      const probe = terminal.mock.results[0]?.value;
+      expect(probe).toBeInstanceOf(Promise);
+      await probe;
       expect(readManagedUsageLimit(f.root, f.id)?.limit.continueAt).toBeNull();
       expect(orchestration.status(f.id)?.reason).toBe("authorization-changed");
       expect(f.log("prompts.log")).toBe("Initial\n");
     });
+
+    it.each(["new device", "revoked device", "new registration", "same owner"] as const)(
+      "holds reports after the first native quota hit with %s",
+      async (handoff) => {
+        const probe = vi.spyOn(devinUsage, "readDevinUsage").mockResolvedValue(null);
+        const submitted = Promise.withResolvers<void>();
+        const { f, orchestration, observe, stage } = quotaProject(({ type, payload }) => {
+          if (type === "state" && payload.status === "running") submitted.resolve();
+        });
+        const terminal = Promise.withResolvers<void>();
+        const terminated = vi.spyOn(DevinQuotaRecovery.prototype, "terminal");
+        observe(() => terminal.resolve());
+        f.turn({ hold: true });
+        expect(await f.send("Initial")).toMatchObject({ accepted: true });
+        await submitted.promise;
+        expect(readManagedUsageLimit(f.root, f.id)).toBeNull();
+        const original = orchestration.usageLeadAuthority(f.id)!;
+        if (handoff === "new registration") {
+          expect(await orchestration.release(f.id)).toBe(true);
+          orchestration.designate({ sessionId: f.id, deviceId: "phone", workspaceId: "workspace" });
+          expect(orchestration.usageLeadAuthority(f.id)?.generation).not.toBe(original.generation);
+        } else if (handoff !== "same owner") {
+          if (handoff === "revoked device") {
+            orchestration.invalidateDevice("phone");
+            f.web.invalidateUsageLimitDevice("phone");
+          }
+          orchestration.resume(f.id, "desktop-local");
+          expect(orchestration.usageLeadAuthority(f.id)?.deviceId).toBe("desktop-local");
+        }
+        f.turn({ stderr: DAILY_QUOTA, code: 1 });
+        await terminal.promise;
+        await terminated.mock.results[0]?.value;
+        expect(terminated).toHaveBeenCalledWith(
+          f.id,
+          f.workspace,
+          expect.objectContaining({ usageLimit: expect.any(Object) }),
+          true,
+        );
+        f.turn();
+        const reportId = stage("Report after first quota hit");
+        await orchestration.catchUp();
+        expect(f.web.leadUsage(f.id)).toBe("manual");
+        expect(orchestration.status(f.id)).toMatchObject({
+          paused: true,
+          reason: "usage-limit",
+          reportDeliveries: [expect.objectContaining({ reportId })],
+        });
+        expect(readManagedUsageLimit(f.root, f.id)?.limit).toMatchObject({ continueAt: null });
+        expect(probe).toHaveBeenCalledTimes(handoff === "same owner" ? 1 : 0);
+        expect(f.log("prompts.log")).toBe("Initial\n");
+      },
+    );
+
+    function acceptDelegation(orchestration: OrchestrationService, id: string, deviceId: string) {
+      orchestration.pause(id);
+      orchestration.resume(id, deviceId);
+    }
+
+    it.each(["handoff and return", "pause and resume", "no change"] as const)(
+      "keeps only a current Devin quota probe eligible for a reservation after %s",
+      async (change) => {
+        vi.useFakeTimers({
+          toFake: ["setTimeout", "clearTimeout", "Date"],
+          shouldAdvanceTime: true,
+        });
+        vi.spyOn(Math, "random").mockReturnValue(0);
+        const { f, orchestration, run, stage } = quotaProject();
+        const panel = Promise.withResolvers<devinUsage.DevinUsageWindow[]>();
+        const started = Promise.withResolvers<void>();
+        const ended = vi.spyOn(DevinQuotaRecovery.prototype, "terminal");
+        vi.spyOn(devinUsage, "readDevinUsage").mockImplementationOnce(() => {
+          started.resolve();
+          return panel.promise;
+        });
+        const resetsAt = minuteAfter(60 * 60_000);
+        f.turn({ stderr: DAILY_QUOTA, code: 1 });
+        await run(() => f.send("Initial"));
+        await started.promise;
+        const before = orchestration.usageLeadAuthority(f.id)!;
+        try {
+          if (change === "handoff and return") {
+            acceptDelegation(orchestration, f.id, "desktop-local");
+            expect(orchestration.usageLeadAuthority(f.id)?.deviceId).toBe("desktop-local");
+            await vi.advanceTimersByTimeAsync(5_000);
+            acceptDelegation(orchestration, f.id, "phone");
+          } else if (change === "pause and resume") {
+            orchestration.pause(f.id);
+            orchestration.resume(f.id, "phone");
+          }
+          expect(orchestration.usageLeadAuthority(f.id)).toMatchObject({
+            deviceId: before.deviceId,
+            generation: before.generation,
+          });
+        } finally {
+          panel.resolve([{ label: "Daily", usedPercent: 100, resetsAt }]);
+          await ended.mock.results[0]?.value;
+        }
+        const invalidated = change === "handoff and return";
+        expect(f.web.leadUsage(f.id)).toBe(invalidated ? "manual" : "scheduled");
+        expect(readManagedUsageLimit(f.root, f.id)?.limit.continueAt).toBe(
+          invalidated ? null : resetsAt + 30_000,
+        );
+        if (invalidated) {
+          f.turn();
+          const reportId = stage("Report retained after device return");
+          await vi.advanceTimersByTimeAsync(resetsAt + 31_000 - Date.now());
+          await orchestration.catchUp();
+          expect(f.log("prompts.log")).toBe("Initial\n");
+          expect(orchestration.status(f.id)?.reportDeliveries).toMatchObject([{ reportId }]);
+        }
+      },
+    );
 
     it("rejects a report if a Devin quota hit arrives after its empty queue was sampled", async () => {
       const { f, run } = quotaProject();
@@ -2829,10 +2955,319 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
       expect(f.log("prompts.log")).toBe("Initial\n");
     });
 
-    async function limitedQueue() {
+    it.each([
+      "pause",
+      "pause then resume",
+      "new registration",
+      "new responsible device",
+      "no change",
+    ] as const)("rechecks the personal FIFO permit after %s", async (change) => {
+      vi.spyOn(devinUsage, "readDevinUsage").mockResolvedValue(null);
+      const { f, orchestration, run, manualLimit } = quotaProject();
+      f.turn({ hold: true, stderr: DAILY_QUOTA, code: 1 });
+      await run(async () => {
+        const result = await f.send("Initial");
+        await f.control("queue-add", { text: "Earlier" });
+        f.turn({ stderr: DAILY_QUOTA, code: 1 });
+        return result;
+      });
+      await manualLimit;
+      expect(await f.control("send", { allowQueue: true, text: "Personal" })).toMatchObject({
+        accepted: true,
+        completed: false,
+      });
+      const permit = await prepareNext(f);
+      if (change === "pause" || change === "pause then resume") {
+        orchestration.pause(f.id);
+        if (change === "pause then resume")
+          expect(orchestration.resume(f.id, "phone").reason).toBe("usage-limit");
+      } else if (change === "new registration" || change === "new responsible device") {
+        orchestration.registry.update(f.id, (lead) => {
+          if (change === "new registration") lead.createdAt = "2026-12-09T01:00:00.000Z";
+          else lead.deviceId = "tablet";
+        });
+      }
+      f.turn();
+      if (change === "no change") {
+        await run(() => f.web.serialSchedule(permit));
+        expect(f.log("prompts.log")).toBe("Initial\nEarlier\n");
+      } else {
+        expect(await f.web.serialSchedule(permit)).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+        expect(f.log("prompts.log")).toBe("Initial\n");
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        ).toMatchObject({ data: [{ text: "Earlier" }, { text: "Personal" }] });
+      }
+    });
+
+    it.each(["lead-briefing", "quit", "ordinary"] as const)(
+      "keeps %s classified when a personal send unlocks a FIFO attempt",
+      async (kind) => {
+        vi.spyOn(devinUsage, "readDevinUsage").mockResolvedValue(null);
+        const { f, orchestration, reports, run, manualLimit } = quotaProject();
+        if (kind === "quit") {
+          orchestration.registry.registerWorkers(
+            f.id,
+            () => [
+              {
+                id: "worker-lane",
+                sessionId: "fixture-worker",
+                name: "Fixture Worker",
+                agent: "devin",
+                workspaceId: "workspace",
+                policyId: null,
+                title: null,
+                createdAt: "2026-12-09T00:00:00.000Z",
+                reportedTurns: [],
+                lastReport: null,
+              },
+            ],
+            null,
+          );
+        }
+        const routing: QueuedReportRouting =
+          kind === "quit"
+            ? { quitLaneId: "worker-lane" }
+            : kind === "lead-briefing"
+              ? { kind }
+              : {};
+        const canSend = Object.assign(() => true, { queueRouting: routing });
+        const queue = () => f.web.managedQueueList({ operation: "queue-list", sessionId: f.id });
+        f.turn({ hold: true, stderr: DAILY_QUOTA, code: 1 });
+        await run(async () => {
+          const result = await f.send("Initial");
+          await reports.send(f.id, "phone", kind, canSend, undefined, {
+            independent: kind !== "ordinary",
+          });
+          expect(await queue()).toMatchObject({ data: [{ text: kind, status: "pending" }] });
+          f.turn({ stderr: DAILY_QUOTA, code: 1 });
+          return result;
+        });
+        await manualLimit;
+        expect(await f.control("send", { allowQueue: true, text: "Personal" })).toMatchObject({
+          accepted: true,
+        });
+        f.turn();
+        if (kind === "ordinary") {
+          await run(() => dispatchNext(f));
+          expect(f.log("prompts.log")).toBe("Initial\nordinary\n");
+          expect(await queue()).toMatchObject({ data: [{ text: "Personal" }] });
+          return;
+        }
+
+        expect(await dispatchNext(f)).toMatchObject({
+          accepted: false,
+          completed: true,
+          controlOutcome: "not-dispatched",
+        });
+        expect(f.log("prompts.log")).toBe("Initial\n");
+        expect(await queue()).toMatchObject({ data: [{ text: "Personal" }] });
+        const pending = orchestration.status(f.id)?.reportDeliveries;
+        expect(pending).toEqual([expect.objectContaining({ ...routing, text: kind })]);
+
+        const delivered = Promise.withResolvers<void>();
+        const send = reports.send.bind(reports);
+        vi.spyOn(reports, "send").mockImplementation(async (...args) => {
+          const sent = await send(...args);
+          if (args[2] === kind) delivered.resolve();
+          return sent;
+        });
+        await run(() => dispatchNext(f));
+        await delivered.promise;
+        await orchestration.catchUp();
+        if ((await f.web.serialScheduleList())[0]?.next) await run(() => dispatchNext(f));
+        expect(f.log("prompts.log")).toBe(`Initial\nPersonal\n${kind}\n`);
+      },
+    );
+
+    async function scheduledQuota() {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      const resetsAt = minuteAfter(60 * 60_000);
+      const probe = vi
+        .spyOn(devinUsage, "readDevinUsage")
+        .mockResolvedValue([{ label: "Daily", usedPercent: 100, resetsAt }]);
+      const scheduled = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      let watchStart = false;
+      const due = resetsAt + 30_000;
+      const project = quotaProject(({ type, payload }) => {
+        if (type !== "state") return;
+        if ((payload.usageLimit as { continueAt?: number } | null)?.continueAt === due)
+          scheduled.resolve();
+        if (watchStart && payload.status === "running") started.resolve();
+      });
+      const { f, run } = project;
+      f.turn({ stderr: DAILY_QUOTA, code: 1 });
+      await run(() => f.send("Initial"));
+      await scheduled.promise;
+      watchStart = true;
+      return { ...project, started: started.promise, due, probe };
+    }
+
+    it.each(
+      (["automatic", "personal"] as const).flatMap((source) =>
+        (["new registration", "new device", "device handoff and return"] as const).flatMap(
+          (change) =>
+            (["completed", "limited again"] as const).map(
+              (outcome) => [source, change, outcome] as const,
+            ),
+        ),
+      ),
+    )(
+      "retires the %s turn without settling the current quota after %s (%s)",
+      async (source, change, outcome) => {
+        const { f, due, orchestration, observe, stage, started, probe } = await scheduledQuota();
+        const terminal = Promise.withResolvers<void>();
+        observe(() => terminal.resolve());
+        const oldLead = orchestration.usageLeadAuthority(f.id)!;
+        f.turn({ hold: true });
+        if (source === "automatic") await vi.advanceTimersByTimeAsync(due - Date.now() + 100);
+        else expect(await f.send("Personal recovery")).toMatchObject({ accepted: true });
+        await started;
+
+        if (change === "new registration") {
+          expect(await orchestration.release(f.id)).toBe(true);
+          orchestration.designate({ sessionId: f.id, deviceId: "phone", workspaceId: "workspace" });
+          expect(orchestration.usageLeadAuthority(f.id)?.generation).not.toBe(oldLead.generation);
+        } else if (change === "new device") {
+          orchestration.invalidateDevice("phone");
+          f.web.invalidateUsageLimitDevice("phone");
+          orchestration.resume(f.id, "desktop-local");
+          expect(orchestration.usageLeadAuthority(f.id)?.deviceId).toBe("desktop-local");
+        } else {
+          acceptDelegation(orchestration, f.id, "desktop-local");
+          expect(orchestration.usageLeadAuthority(f.id)?.deviceId).toBe("desktop-local");
+          acceptDelegation(orchestration, f.id, "phone");
+          expect(orchestration.usageLeadAuthority(f.id)).toMatchObject({
+            deviceId: oldLead.deviceId,
+            generation: oldLead.generation,
+          });
+        }
+        expect(orchestration.status(f.id)).toMatchObject({ paused: true, reason: "usage-limit" });
+        const reportId = stage("Report for the current lead");
+        f.turn(outcome === "completed" ? {} : { stderr: DAILY_QUOTA, code: 1 });
+        await terminal.promise;
+
+        expect(f.web.leadUsage(f.id)).toBe("manual");
+        expect(readManagedUsageLimit(f.root, f.id)?.limit).toMatchObject({ continueAt: null });
+        expect(probe).toHaveBeenCalledOnce();
+        await orchestration.catchUp();
+        await vi.advanceTimersByTimeAsync(180_000);
+        expect(orchestration.status(f.id)).toMatchObject({ paused: true, reason: "usage-limit" });
+        expect(orchestration.status(f.id)?.reportDeliveries).toMatchObject([{ reportId }]);
+        expect(f.log("prompts.log")).toBe(
+          `Initial\n${source === "automatic" ? AUTO_CONTINUE_TEXT.devin : "Personal recovery"}\n`,
+        );
+      },
+    );
+
+    it.each(["person writes", "person is refused before writing"] as const)(
+      "gives an empty-queue personal preflight priority over a due continuation (%s)",
+      async (outcome) => {
+        const { f, due, observe } = await scheduledQuota();
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const ended = Promise.withResolvers<void>();
+        observe(() => ended.resolve());
+        const load = AntigravityAcp.prototype.loadSession;
+        vi.spyOn(AntigravityAcp.prototype, "loadSession").mockImplementationOnce(async function (
+          ...args
+        ) {
+          entered.resolve();
+          await release.promise;
+          if (outcome !== "person writes") throw new Error("Fixture refused before writing");
+          return load.apply(this, args);
+        });
+        const controls = vi.spyOn(f.web.devinSessionProvider() as DevinSessionProvider, "control");
+        f.turn();
+        await vi.advanceTimersByTimeAsync(due - Date.now() - 900);
+        const person = f.control("send", { text: "Real person", allowQueue: true });
+        await entered.promise;
+        try {
+          await vi.advanceTimersByTimeAsync(due - Date.now() + 100);
+          expect(
+            controls.mock.calls.filter(([, , source]) => source === "continuation"),
+          ).toHaveLength(0);
+          expect(f.log("prompts.log")).toBe("Initial\n");
+        } finally {
+          release.resolve();
+          await person;
+        }
+        if (outcome === "person writes") {
+          await expect(person).resolves.toMatchObject({ accepted: true });
+        } else {
+          await expect(person).resolves.toMatchObject({ controlOutcome: "not-dispatched" });
+          expect(f.log("prompts.log")).toBe("Initial\n");
+          await vi.advanceTimersByTimeAsync(1);
+        }
+        await ended.promise;
+        const text = outcome === "person writes" ? "Real person" : AUTO_CONTINUE_TEXT.devin;
+        expect(f.log("prompts.log")).toBe(`Initial\n${text}\n`);
+      },
+    );
+
+    it("keeps an accepted continuation ahead of a new personal send", async () => {
+      const { f, due, observe, started } = await scheduledQuota();
+      const ended = Promise.withResolvers<void>();
+      observe(() => ended.resolve());
+      f.turn({ hold: true });
+      await vi.advanceTimersByTimeAsync(due - Date.now() + 100);
+      await started;
+      expect(await f.control("send", { text: "Later", allowQueue: true })).toMatchObject({
+        accepted: true,
+        queuedSubmission: { status: "pending" },
+      });
+      const prompts = `Initial\n${AUTO_CONTINUE_TEXT.devin}\n`;
+      expect(f.log("prompts.log")).toBe(prompts);
+      f.turn();
+      await ended.promise;
+      expect(f.web.leadUsage(f.id)).toBe("cleared");
+      expect(f.log("prompts.log")).toBe(prompts);
+      expect(
+        await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+      ).toMatchObject({
+        data: [{ text: "Later", status: "pending" }],
+      });
+    });
+
+    it("does not let the revoked writer settle a different device's current quota", async () => {
+      const { f, orchestration, observe, started } = await scheduledQuota();
+      const terminal = Promise.withResolvers<void>();
+      observe(() => terminal.resolve());
+      f.turn({ hold: true });
+      expect(
+        await f.control("send", { text: "Personal recovery", deviceId: "guest" }),
+      ).toMatchObject({
+        accepted: true,
+      });
+      await started;
+      f.web.invalidateUsageLimitDevice("guest");
+      expect(orchestration.usageLeadAuthority(f.id)?.deviceId).toBe("phone");
+      f.turn();
+      await terminal.promise;
+      expect(f.web.leadUsage(f.id)).toBe("manual");
+      expect(orchestration.status(f.id)).toMatchObject({ paused: true, reason: "usage-limit" });
+    });
+
+    it("keeps a quota-clear observation bound to its completed delegation", async () => {
+      const { f, orchestration, run } = await scheduledQuota();
+      f.turn();
+      await run(() => f.send("Personal recovery"));
+      expect(f.web.leadUsage(f.id)).toBe("cleared");
+      expect(await orchestration.release(f.id)).toBe(true);
+      orchestration.designate({ sessionId: f.id, deviceId: "phone", workspaceId: "workspace" });
+      expect(f.web.leadUsage(f.id)).toBe("unrestricted");
+    });
+
+    async function devinFifoQueue({ limited = true } = {}) {
       const f = fixture();
       offerSwe21(f);
-      await reachDailyLimit(f);
+      if (limited) await reachDailyLimit(f);
+      else await runTurn(f, () => f.send("Initial"));
       const next = async () => (await f.web.serialScheduleList())[0]?.next;
       await f.control("queue-pause");
       await f.control("queue-add", { text: "Earlier" });
@@ -2840,7 +3275,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         accepted: true,
       });
       await f.control("queue-resume");
-      expect(await next()).toBeNull();
+      if (limited) expect(await next()).toBeNull();
       return { f, next };
     }
 
@@ -2865,13 +3300,138 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     }
 
     it.each([
+      ["Error: not logged in", "devin-login-required"],
+      ["Error: this workspace is untrusted", "devin-workspace-untrusted"],
+    ])("keeps a Devin pause for %s when another setting is saved", async (native, reason) => {
+      const f = fixture();
+      const queue = () => f.web.managedQueueList({ operation: "queue-list", sessionId: f.id });
+      await f.control("queue-add", { text: "Pending" });
+      const prepared = await prepareNext(f);
+      const refusal = path.join(f.root, "bin", "refuse-attach");
+      writeFileSync(refusal, native);
+      expect(await f.web.serialSchedule(prepared)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason,
+      });
+      const held = {
+        paused: true,
+        reason,
+        data: [{ id: prepared.itemId, text: "Pending", status: "pending" }],
+      };
+      expect(await queue()).toMatchObject(held);
+      rmSync(refusal);
+      expect(await f.control("settings", { permissionMode: "auto" })).toMatchObject({
+        accepted: true,
+      });
+      expect.soft(await queue()).toMatchObject(held);
+      expect.soft(await f.web.serialScheduleList()).toMatchObject([{ next: null }]);
+      expect(f.log("prompts.log")).toBe("");
+      expect(await f.control("queue-resume")).toMatchObject({ accepted: true });
+      await runTurn(f, () => dispatchNext(f));
+      expect(f.log("prompts.log")).toBe("Pending\n");
+    });
+
+    it.each([
+      [true, false, false],
+      [true, true, false],
+      [true, true, true],
+      [false, true, true],
+    ] as const)(
+      "refreshes the same Devin FIFO intent after settings are saved (limited: %s, old permit: %s, write boundary: %s)",
+      async (limited, takePermit, atWrite) => {
+        vi.spyOn(devinUsage, "readDevinUsage").mockResolvedValue(null);
+        const { f, next } = await devinFifoQueue({ limited });
+        // The personal item provides permission to try the earlier head, not itself.
+        expect(await f.control("send", { text: "Later", allowQueue: true })).toMatchObject({
+          accepted: true,
+        });
+        const original = await next();
+        expect(original).toBeTruthy();
+        const oldPermit = takePermit ? await prepareNext(f) : null;
+        const revision = (await f.live()).revision;
+        const selection = { effort: "medium", permissionMode: "auto" };
+        f.turn();
+        if (atWrite) {
+          const lookup = Promise.withResolvers<void>();
+          const nativeModel = Promise.withResolvers<string>();
+          vi.spyOn(f.readers, "devinSessionModel").mockImplementationOnce(() => {
+            lookup.resolve();
+            return nativeModel.promise;
+          });
+          const save = f.control("settings", selection);
+          try {
+            await Promise.race([
+              lookup.promise,
+              save.then(() => {
+                throw new Error("The settings write bypassed the held lookup");
+              }),
+            ]);
+            const statesAtWrite: unknown[] = [];
+            const prompt = AntigravityAcp.prototype.prompt;
+            const pendingNative = vi
+              .spyOn(AntigravityAcp.prototype, "prompt")
+              .mockImplementationOnce(function (this: AntigravityAcp, ...args) {
+                nativeModel.resolve("swe-2-1-max");
+                const [sessionId, input, beforeWrite] = args;
+                return prompt.call(this, sessionId, input, () => {
+                  const file = path.join(f.root, "devin-session-settings.json");
+                  statesAtWrite.push(JSON.parse(readFileSync(file, "utf8"))["brisk-otter"]);
+                  beforeWrite?.();
+                });
+              });
+            const rejected = await f.web.serialSchedule(oldPermit!);
+            expect(pendingNative).toHaveBeenCalledOnce();
+            expect(statesAtWrite).toEqual([expect.objectContaining(selection)]);
+            expect
+              .soft(rejected)
+              .toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+          } finally {
+            nativeModel.resolve("swe-2-1-max");
+            expect(await save).toMatchObject({ accepted: true, appliesTo: "next-turn" });
+          }
+        } else {
+          expect(await f.control("settings", selection)).toMatchObject({ accepted: true });
+          if (oldPermit) {
+            expect(await f.web.serialSchedule(oldPermit)).toMatchObject({
+              accepted: false,
+              controlOutcome: "not-dispatched",
+            });
+          }
+        }
+        expect.soft(f.log("prompts.log")).toBe("Initial\n");
+        expect(await f.live()).toMatchObject({ revision: Number(revision) + 1 });
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        ).toMatchObject({
+          paused: false,
+          data: [
+            { id: original!.itemId, text: "Earlier", status: "pending" },
+            { text: "Later", status: "pending" },
+          ],
+        });
+        expect(await next()).toMatchObject({ itemId: original!.itemId });
+        await runTurn(f, () => dispatchNext(f));
+        expect(f.log("prompts.log")).toBe("Initial\nEarlier\n");
+        expect(f.log("efforts.log")).toBe(atWrite ? "max\nmedium\n" : "medium\n");
+        expect(f.log("permissions.log")).toBe("auto\n");
+        expect(
+          await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id }),
+        ).toMatchObject({
+          paused: false,
+          data: [{ text: "Later", status: "pending" }],
+        });
+      },
+    );
+
+    it.each([
       ["send", true],
       ["queue-add", true],
       ["send", false],
     ] as const)(
       "retries only the FIFO head once after a personal %s while Devin is limited (limited again: %s)",
       async (operation, limitedAgain) => {
-        const { f, next } = await limitedQueue();
+        const { f, next } = await devinFifoQueue();
 
         const fields = {
           requestId: randomUUID(),
@@ -2910,7 +3470,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     it.each(["medium", "max"] as const)(
       "takes the same FIFO head with a new permit after saving the %s effort",
       async (effort) => {
-        const { f, next } = await limitedQueue();
+        const { f, next } = await devinFifoQueue();
         await f.control("send", { text: "Later", allowQueue: true });
         const prepared = await prepareNext(f);
         expect(await f.control("settings", { effort })).toMatchObject({
@@ -2937,7 +3497,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     );
 
     it("releases a prepared FIFO head immediately when its retry is withdrawn before dispatch", async () => {
-      const { f, next } = await limitedQueue();
+      const { f, next } = await devinFifoQueue();
       const requestId = randomUUID();
       expect(
         await f.control("send", { allowQueue: true, text: "Withdraw", requestId }),
@@ -2974,7 +3534,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     it.each(["send", "queue-add"] as const)(
       "keeps an edited personal %s eligible after withdrawing the other retry source",
       async (operation) => {
-        const { f, next } = await limitedQueue();
+        const { f, next } = await devinFifoQueue();
         const submit = async (text: string) => {
           const result = await f.control(operation, {
             text,
@@ -3003,7 +3563,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     );
 
     it("does not make an ineligible edited item a retry source", async () => {
-      const { f, next } = await limitedQueue();
+      const { f, next } = await devinFifoQueue();
       const queue = await f.web.managedQueueList({ operation: "queue-list", sessionId: f.id });
       const earlier = (queue.data as { id: string }[])[0]!.id;
       const later = await f.control("send", { allowQueue: true, text: "Retry" });
@@ -3023,7 +3583,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     it.each([false, true])(
       "retires Devin quota retry on committed disable, without a scheduler read (claimed: %s)",
       async (claim) => {
-        const { f, next } = await limitedQueue();
+        const { f, next } = await devinFifoQueue();
         const live = await f.live();
         await f.control("send", { text: "Old retry", allowQueue: true });
         const head = await next();

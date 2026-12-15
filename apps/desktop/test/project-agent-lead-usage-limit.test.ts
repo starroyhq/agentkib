@@ -31,19 +31,22 @@ afterEach(async () => {
 });
 
 type LimitSignal = OrchestrationService["leadLimited"];
+type ProviderUsage = NonNullable<LaneHost["leadUsage"]>;
 
 function harness(
   agent: "codex" | "deepseek-harness" | "claude-code" | "devin",
   initialLive: Record<string, unknown>,
   limited: LimitSignal = () => false,
   sendReport: OrchestrationService["sendReport"] = () => false,
+  leadUsage?: ProviderUsage,
 ) {
   let readLead = async () => initialLive;
-  const leadUsage = vi.fn<NonNullable<LaneHost["leadUsage"]>>();
+  const readUsage = vi.fn<ProviderUsage>(leadUsage);
   const resumeDueUsageLimit = vi.fn();
   const delivered = vi.fn(sendReport);
+  const control = vi.fn(async () => ({ accepted: true }));
   const lanes: LaneHost = {
-    control: async () => ({ accepted: true }),
+    control,
     live: async (id) =>
       id === owner.sessionId
         ? readLead()
@@ -62,7 +65,7 @@ function harness(
       title: null,
     }),
     managed: async () => true,
-    leadUsage,
+    leadUsage: readUsage,
     resumeDueUsageLimit,
     workspaces: () => [{ id: owner.workspaceId, name: "Workspace" }],
   };
@@ -82,7 +85,8 @@ function harness(
   return {
     open,
     delivered,
-    leadUsage,
+    control,
+    leadUsage: readUsage,
     resumeDueUsageLimit,
     read: (next: () => Promise<Record<string, unknown>>) => {
       readLead = next;
@@ -134,8 +138,13 @@ describe("a Project Agent at its own usage limit", () => {
     expect(runtime.resumeDueUsageLimit).toHaveBeenCalledExactlyOnceWith(owner.sessionId);
     expect(runtime.delivered).not.toHaveBeenCalled();
 
+    const resumed = Promise.withResolvers<void>();
+    vi.spyOn(service, "delegationChanged").mockImplementation(() => {
+      if (service.registry.get(owner.sessionId)?.reason === null) resumed.resolve();
+    });
     runtime.leadUsage.mockReturnValue("cleared");
     service.resume(owner.sessionId, "paired-device", [owner.workspaceId]);
+    await resumed.promise;
     expect(service.status(owner.sessionId)).toMatchObject({
       deviceId: owner.deviceId,
       paused: false,
@@ -162,6 +171,60 @@ describe("a Project Agent at its own usage limit", () => {
       paused: true,
       reason: "usage-limit",
     });
+    expect(runtime.delivered).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["send", "checking", true],
+    ["queue-add", "manual", true],
+    ["send", "manual", false],
+  ] as const)(
+    "keeps the remaining provider quota after a user's %s (%s, resumable: %s)",
+    async (operation, evidence, resumable) => {
+      let usage: ReturnType<ProviderUsage> = "unrestricted";
+      const runtime = harness("devin", { status: "idle" }, undefined, undefined, () => usage);
+      const service = runtime.open("boot");
+      await prepare(service);
+      usage = "manual";
+      service.usageChanged(owner.sessionId);
+      service.laneControlled(owner.sessionId, "stop", true);
+      if (!resumable) service.pause(owner.sessionId);
+      expect(service.status(owner.sessionId)?.reason).toBe("user-paused");
+
+      usage = evidence;
+      service.laneControlled(owner.sessionId, operation);
+      expect(
+        JSON.parse(
+          (
+            await service.call(owner.sessionId, "worker_send", {
+              worker: "worker-1",
+              text: "New work",
+            })
+          ).text,
+        ),
+      ).toMatchObject({ accepted: false, reason: "delegation-paused" });
+      expect(runtime.control).not.toHaveBeenCalled();
+      expect(service.status(owner.sessionId)).toMatchObject({
+        paused: true,
+        reason: resumable ? "usage-limit" : "user-paused",
+      });
+    },
+  );
+
+  it("settles the provider quota with no reports after the catch-up completes", async () => {
+    let usage: ReturnType<ProviderUsage> = "unrestricted";
+    const runtime = harness("devin", { status: "idle" }, undefined, undefined, () => usage);
+    const service = runtime.open("boot");
+    await prepare(service);
+    usage = "manual";
+    service.usageChanged(owner.sessionId);
+    expect(service.status(owner.sessionId)?.reason).toBe("usage-limit");
+    await service.limitEnded(owner.sessionId);
+    expect(service.status(owner.sessionId)?.reason).toBe("usage-limit");
+
+    usage = "cleared";
+    await service.limitEnded(owner.sessionId);
+    expect(service.status(owner.sessionId)).toMatchObject({ paused: false, reason: null });
     expect(runtime.delivered).not.toHaveBeenCalled();
   });
 

@@ -300,7 +300,22 @@ function retainReportedTurns(turns: string[], now: number): string[] {
   return recent;
 }
 
+function usageAuthorityKey(lead: Lead | null | undefined) {
+  return (
+    lead &&
+    JSON.stringify([lead.createdAt, lead.deviceId, lead.paused ? (lead.reason ?? "paused") : null])
+  );
+}
+
+function usageOwnerKey(lead: Lead | null | undefined) {
+  return (
+    lead && JSON.stringify([lead.createdAt, lead.deviceId, lead.reason === "authorization-changed"])
+  );
+}
+
 export class LeadRegistry {
+  #usagePauseEpochs = new Map<string, object>();
+  #usageOwnerEpochs = new Map<string, object>();
   #deletingSessions = new Map<string, number>();
   #refusedReports = new Set<string>();
 
@@ -365,6 +380,8 @@ export class LeadRegistry {
         .get(sessionId) as { record: string } | undefined;
       const stored = row ? this.#readRecord(row.record) : null;
       const previousRoles = roleSnapshot(stored?.lead ?? null);
+      const previousAuthority = usageAuthorityKey(stored?.lead ?? null);
+      const previousOwner = usageOwnerKey(stored?.lead ?? null);
       const previousReports =
         this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
       const previousLanes = stored?.lead.lanes.slice() ?? [];
@@ -431,6 +448,8 @@ export class LeadRegistry {
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       database.exec("COMMIT");
+      if (previousAuthority !== usageAuthorityKey(lead)) this.#usagePauseEpochs.delete(sessionId);
+      if (previousOwner !== usageOwnerKey(lead)) this.#usageOwnerEpochs.delete(sessionId);
       publishRoleChanges(this.dataDir, previousRoles, roleSnapshot(lead));
       if (trimmed) console.warn(`AgentKib trimmed ${trimmed} released Worker task identities`);
       for (const id of settled) notifyManagedCommandResolution(this.dataDir, id);
@@ -520,13 +539,18 @@ export class LeadRegistry {
         if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
           return;
         const lead = this.readReportLead(database, id);
-        return lead
-          ? {
-              generation: lead.createdAt,
-              deviceId: lead.deviceId,
-              pauseReason: lead.paused ? (lead.reason ?? "paused") : null,
-            }
-          : undefined;
+        if (!lead) return;
+        let pauseEpoch = this.#usagePauseEpochs.get(id);
+        if (!pauseEpoch) this.#usagePauseEpochs.set(id, (pauseEpoch = {}));
+        let ownerEpoch = this.#usageOwnerEpochs.get(id);
+        if (!ownerEpoch) this.#usageOwnerEpochs.set(id, (ownerEpoch = {}));
+        return {
+          generation: lead.createdAt,
+          deviceId: lead.deviceId,
+          pauseReason: lead.paused ? (lead.reason ?? "paused") : null,
+          pauseEpoch,
+          ownerEpoch,
+        };
       }) ?? undefined
     );
   }

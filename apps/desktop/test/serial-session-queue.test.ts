@@ -109,7 +109,10 @@ async function fixture(
       undefined,
       codex,
       () => reportAuthority,
-      () => quotaGeneration,
+      () => {
+        const generation = quotaGeneration;
+        return { generation, current: () => generation === quotaGeneration };
+      },
     );
   const queue = open("boot");
   const control =

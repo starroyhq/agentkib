@@ -113,6 +113,49 @@ describe("ArtifactPreview registry", () => {
     expect(view.container.querySelector("pre")).toHaveTextContent("<img src=x onerror=evil()>");
     expect(view.container.querySelector("img")).toBeNull();
   });
+
+  it("renders Markdown with shared .aui-markdown typography, CodeBlock language/copy via locale, no 50dvh inner cap, and source/preview switching", () => {
+    const markdown = [
+      "# Release Checklist",
+      "",
+      "```bash",
+      "pnpm verify:checksums",
+      "```",
+      "",
+      "| Target | Format |",
+      "| --- | --- |",
+      "| macOS | .dmg |",
+    ].join("\n");
+    const view = render(
+      <ArtifactPreview
+        entry={entry("text", "release.md", "text/plain; charset=utf-8")}
+        text={markdown}
+        locale="en-US"
+      />,
+    );
+    const mdRoot = view.container.querySelector(".aui-markdown");
+    expect(mdRoot).not.toBeNull();
+    expect(mdRoot?.className).not.toContain("max-h-[50dvh]");
+    expect(mdRoot?.className).not.toContain("overflow-auto");
+    expect(view.container.querySelector(".session-code-block")).not.toBeNull();
+    expect(screen.getByText("Bash")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy code" })).toBeEnabled();
+    expect(view.container.querySelector(".aui-table-scroll")).not.toBeNull();
+
+    view.rerender(
+      <ArtifactPreview
+        entry={entry("text", "release.md", "text/plain; charset=utf-8")}
+        text={markdown}
+        locale="en-US"
+        markdownView="source"
+      />,
+    );
+    const pre = view.container.querySelector("pre");
+    expect(pre).not.toBeNull();
+    expect(pre?.className).not.toContain("max-h-[50dvh]");
+    expect(pre?.className).not.toContain("overflow-auto");
+    expect(pre).toHaveTextContent("# Release Checklist");
+  });
   it.each([
     ["with a trailing newline", "a\nb\n", 3],
     ["without a trailing newline", "a\nb", 3],

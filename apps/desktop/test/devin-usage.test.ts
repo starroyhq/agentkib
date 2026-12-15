@@ -1,8 +1,17 @@
 // @vitest-environment node
 import childProcesses from "node:child_process";
-import { once } from "node:events";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { on, once } from "node:events";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  watch,
+  writeFileSync,
+} from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -114,6 +123,7 @@ describe("Devin's /usage panel", () => {
 function fakeRepl(
   mode: "panel" | "silent" | "logged-out" | "logged-out-start" | "held",
   ownerPid?: number,
+  observation: { descendantPort?: number; replPort?: number } = {},
 ) {
   const root = mkdtempSync(path.join(tmpdir(), "agentkib-devin-usage-"));
   const ptys = ownFixturePtys(root, ownerPid);
@@ -123,22 +133,43 @@ function fakeRepl(
   };
   cleanups.push(close);
   const log = path.join(root, "keys.log");
+  const ready = path.join(root, "ready");
   writeFileSync(
     path.join(root, "repl.mjs"),
-    `import { appendFileSync, writeFileSync } from "node:fs";
+    `import { appendFileSync, renameSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { connect } from "node:net";
 const log = (line) => appendFileSync(${JSON.stringify(log)}, line + "\\n");
 // The terminal adds a carriage return to each line feed, also to Devin's own "\\r\\n".
 const out = (text) => process.stdout.write(text);
 writeFileSync(${JSON.stringify(path.join(root, "pid"))}, String(process.pid));
+writeFileSync(${JSON.stringify(path.join(root, "supervisor"))}, String(process.ppid));
 log("start " + process.stdin.isTTY + " " + process.stdout.columns);
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
 const mode = ${JSON.stringify(mode)};
 if (mode === "held") {
-  const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"], { stdio: "ignore" });
+  const script = ${JSON.stringify(
+    observation.descendantPort === undefined
+      ? "setTimeout(() => {}, 8000)"
+      : `const socket = require("node:net").connect(${observation.descendantPort}, "127.0.0.1");
+process.on("SIGHUP", () => {});
+socket.on("connect", () => socket.write("ready"));
+setTimeout(() => socket.end("self-expired"), 8000);`,
+  )};
+  const descendant = spawn(process.execPath, ["-e", script], { stdio: "ignore" });
   writeFileSync(${JSON.stringify(path.join(root, "descendant"))}, String(descendant.pid));
   setTimeout(() => process.exit(0), 8_000);
 }
+${
+  observation.replPort === undefined
+    ? ""
+    : `const observer = connect(${observation.replPort}, "127.0.0.1");
+await once(observer, "connect");
+observer.unref();`
+}
+writeFileSync(${JSON.stringify(ready + ".tmp")}, "");
+renameSync(${JSON.stringify(ready + ".tmp")}, ${JSON.stringify(ready)});
 if (mode === "logged-out-start") {
   process.stdout.write(" Not logged in.\\n", () => process.exit(0));
 }
@@ -171,7 +202,18 @@ process.on("SIGHUP", () => process.exit(0));
       return false;
     }
   };
-  return { root, executable, keys, alive, close };
+  const waitUntilReady = async () => {
+    const watcher = watch(root);
+    try {
+      if (existsSync(ready)) return;
+      for await (const _ of on(watcher, "change", { signal: AbortSignal.timeout(3_000) })) {
+        if (existsSync(ready)) return;
+      }
+    } finally {
+      watcher.close();
+    }
+  };
+  return { root, executable, keys, alive, close, waitUntilReady };
 }
 
 const ended = async (alive: () => boolean) => {
@@ -179,6 +221,15 @@ const ended = async (alive: () => boolean) => {
     await new Promise((resolve) => setTimeout(resolve, 50));
   return !alive();
 };
+
+function processObservation(pid: number) {
+  const output = childProcesses
+    .execFileSync("/bin/ps", ["-o", "ppid=,pgid=,uid=,lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+    })
+    .trim();
+  return { output, relations: output.split(/\s+/).slice(0, 3).map(Number) };
+}
 
 function fakeTerminal() {
   const terminal = new childProcesses.ChildProcess();
@@ -203,8 +254,68 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
   "reading /usage",
   { timeout: 20_000 },
   () => {
+    it("reclaims a real PTY descendant that ignores hangup after the supervisor dies", async () => {
+      const server = net.createServer();
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const descendant = once(server, "connection", { signal: AbortSignal.timeout(3_000) });
+      const devin = fakeRepl("held", undefined, {
+        descendantPort: (server.address() as AddressInfo).port,
+      });
+      const script =
+        process.platform === "darwin"
+          ? "/usr/bin/script -q /dev/null /bin/sh -c 'exec \"$AGENTKIB_DEVIN_CLI\"'"
+          : "/usr/bin/script -q -e -c 'exec \"$AGENTKIB_DEVIN_CLI\"' /dev/null";
+      const terminal = childProcesses.spawn("/bin/sh", ["-c", `cat | exec ${script}`], {
+        cwd: devin.root,
+        detached: true,
+        stdio: ["pipe", "pipe", "ignore"],
+        env: { ...process.env, SHELL: "/bin/sh", AGENTKIB_DEVIN_CLI: devin.executable },
+      });
+      const terminalClosed = once(terminal, "close");
+      terminal.stdout.resume();
+      let descendantClosed: Promise<unknown> | undefined;
+      try {
+        const [socket] = await descendant;
+        descendantClosed = once(socket, "close");
+        const [ready] = await once(socket, "data", { signal: AbortSignal.timeout(3_000) });
+        expect(ready.toString()).toBe("ready");
+        expect(devin.keys()).toContain("start true");
+        await devin.waitUntilReady();
+        const supervisor = Number(readFileSync(path.join(devin.root, "supervisor"), "utf8"));
+        const repl = Number(readFileSync(path.join(devin.root, "pid"), "utf8"));
+        const child = Number(readFileSync(path.join(devin.root, "descendant"), "utf8"));
+        expect(supervisor).toBeGreaterThan(1);
+        expect(repl).toBeGreaterThan(1);
+        expect(child).toBeGreaterThan(1);
+        const supervisorIdentity = processObservation(supervisor);
+        expect(supervisor).not.toBe(terminal.pid);
+        expect(processObservation(repl).relations).toEqual([
+          supervisor,
+          supervisor,
+          process.geteuid!(),
+        ]);
+        expect(processObservation(child).relations).toEqual([repl, supervisor, process.geteuid!()]);
+        expect(supervisorIdentity.relations[1]).toBe(supervisor);
+        expect(processObservation(supervisor)).toEqual(supervisorIdentity);
+        const expired = vi.fn();
+        socket.on("data", expired);
+        const reclaimed = once(socket, "close", { signal: AbortSignal.timeout(3_000) });
+        process.kill(supervisor, "SIGKILL");
+        await reclaimed;
+        expect(expired).not.toHaveBeenCalled();
+        await devin.close();
+      } finally {
+        terminal.stdin.end();
+        server.close();
+        // The fixture descendant has an independent hard stop even on a regression.
+        await Promise.all([terminalClosed, descendantClosed]);
+      }
+    });
+
     it.each([
       "pass",
+      "group number reused",
       "failure",
       "timeout",
       "owner crash",
@@ -225,8 +336,23 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         stdio: ["pipe", "pipe", "ignore"],
       });
       const exited = once(child, "close");
+      let groupRetired = false;
+      const groupSignals = vi.fn();
+      const kill = process.kill;
+      const observeKill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+        if (pid === -child.pid! && signal === "SIGKILL") {
+          groupSignals(pid, signal);
+          return true;
+        }
+        if (groupRetired && pid === -child.pid! && signal === 0) {
+          // A different group now answers the old numeric lookup. Its existence grants no ownership.
+          return true;
+        }
+        return kill(pid, signal);
+      });
       try {
-        await once(child.stdout!, "data", { signal: AbortSignal.timeout(3_000) });
+        child.stdout!.resume();
+        await devin.waitUntilReady();
         const replPid = Number(readFileSync(path.join(devin.root, "pid"), "utf8"));
         const descendant = Number(readFileSync(path.join(devin.root, "descendant"), "utf8"));
         expect(replPid).toBeGreaterThan(1);
@@ -236,6 +362,11 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
           owner!.kill("SIGKILL");
           await ownerExited;
         } else if (scenario === "REPL crash") {
+          expect(processObservation(replPid).relations).toEqual([
+            child.pid,
+            child.pid,
+            process.geteuid!(),
+          ]);
           process.kill(replPid, "SIGKILL");
         } else if (scenario === "supervisor crash") {
           child.kill("SIGKILL");
@@ -250,33 +381,26 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
               await devin.close();
             }
           };
-          if (scenario === "pass") await attempt();
+          if (scenario === "pass" || scenario === "group number reused") await attempt();
           else
             await expect(attempt()).rejects.toBe(scenario === "failure" ? failure : timeout.reason);
         }
-        await expect.poll(() => child.exitCode ?? child.signalCode).not.toBeNull();
-        await expect
-          .poll(() => {
-            try {
-              process.kill(descendant, 0);
-              return true;
-            } catch (error) {
-              if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-              return false;
-            }
-          })
-          .toBe(false);
+        await exited;
+        await devin.close();
+        expect(() => process.kill(descendant, 0)).toThrow(
+          expect.objectContaining({ code: "ESRCH" }),
+        );
+        groupRetired = scenario === "group number reused";
       } finally {
-        owner?.stdin.end();
-        // Test-owned emergency bound even if the guard implementation regresses.
-        if (child.pid) {
-          try {
-            process.kill(-child.pid, "SIGKILL");
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-          }
+        try {
+          owner?.stdin.end();
+          // Do not address an exited child's group by number.
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          await Promise.all([exited, ownerExited]);
+          expect(groupSignals).not.toHaveBeenCalled();
+        } finally {
+          observeKill.mockRestore();
         }
-        await Promise.all([exited, ownerExited]);
       }
     });
 
@@ -389,7 +513,13 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     });
 
     it("stops a REPL in its own PTY group when the caller cancels", async () => {
-      const devin = fakeRepl("silent");
+      const replClosed = Promise.withResolvers<void>();
+      const observer = net.createServer((socket) => socket.once("close", replClosed.resolve));
+      observer.listen(0, "127.0.0.1");
+      await once(observer, "listening");
+      const devin = fakeRepl("silent", undefined, {
+        replPort: (observer.address() as AddressInfo).port,
+      });
       const abort = new AbortController();
       const launch = vi.spyOn(childProcesses, "spawn");
       syncBuiltinESMExports();
@@ -400,7 +530,8 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         { signal: abort.signal },
       );
       try {
-        await expect.poll(devin.keys).toContain("start true");
+        await devin.waitUntilReady();
+        expect(devin.keys()).toContain("start true");
         const wrapper = launch.mock.results[0]?.value;
         const pid = readFileSync(path.join(devin.root, "pid"), "utf8");
         const group = Number(
@@ -418,9 +549,10 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         await read;
         launch.mockRestore();
         syncBuiltinESMExports();
+        observer.close();
       }
       await expect(read).resolves.toBeNull();
-      expect(await ended(devin.alive)).toBe(true);
+      await replClosed.promise;
     });
   },
 );

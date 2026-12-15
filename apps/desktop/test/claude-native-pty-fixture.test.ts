@@ -6,10 +6,36 @@ import { expect, it } from "vitest";
 import {
   macOwnedGroupRemainders,
   macProcessObservation,
-  stopMacOwnedGroupRemainders,
   type MacOwnedIdentity,
 } from "../../../packages/backend/src/mac-owned-process-tree";
 import { startClaudeNativeTerminal, wrapClaudeNativeTerminal } from "./fixtures/claude-native-pty";
+
+async function terminalReady(
+  terminal: ReturnType<typeof wrapClaudeNativeTerminal>,
+  marker: RegExp,
+) {
+  const { child } = terminal;
+  const { promise, resolve, reject } = Promise.withResolvers<RegExpExecArray>();
+  const onOutput = () => {
+    const ready = marker.exec(terminal.text);
+    if (ready) resolve(ready);
+  };
+  const onClose = () => reject(new Error("Synthetic terminal closed before announcing readiness"));
+  const deadline = setTimeout(
+    () => reject(new Error("Synthetic terminal readiness timed out")),
+    3000,
+  );
+  child.stdout.on("data", onOutput);
+  child.once("close", onClose);
+  try {
+    onOutput();
+    return await promise;
+  } finally {
+    clearTimeout(deadline);
+    child.stdout.off("data", onOutput);
+    child.off("close", onClose);
+  }
+}
 
 it.skipIf(process.platform !== "darwin").each(["crashes", "hangs on close"] as const)(
   "cleans the verified terminal group when the wrapper %s",
@@ -45,8 +71,9 @@ if (${ending === "hangs on close"}) {
     const terminal = wrapClaudeNativeTerminal(worker);
     let identity: MacOwnedIdentity | undefined;
     try {
-      await expect.poll(() => terminal.text, { timeout: 3000 }).toMatch(/^\d+ \d+$/);
-      const [pid, descendant] = terminal.text.split(" ").map(Number);
+      const [, rawPid, rawChild] = await terminalReady(terminal, /^(\d+) (\d+)$/);
+      const pid = Number(rawPid);
+      const descendant = Number(rawChild);
       const leader = macProcessObservation(pid!);
       expect(leader).toMatchObject({ ppid: worker.pid, pgid: pid });
       expect(macProcessObservation(descendant!)).toMatchObject({ pgid: pid });
@@ -57,21 +84,11 @@ if (${ending === "hangs on close"}) {
         worker.kill("SIGKILL");
         await closed;
       }
-      await terminal.close();
-      expect(worker.signalCode).toBe("SIGKILL");
-      expect(macOwnedGroupRemainders(identity, Date.now())).toEqual([]);
     } finally {
-      if (worker.exitCode === null && worker.signalCode === null) {
-        const closed = once(worker, "close");
-        worker.kill("SIGKILL");
-        await closed;
-      }
-      if (identity) {
-        const root = identity;
-        stopMacOwnedGroupRemainders(root, macOwnedGroupRemainders(root, Date.now()));
-        await expect.poll(() => macOwnedGroupRemainders(root, Date.now())).toEqual([]);
-      }
+      await terminal.close();
     }
+    expect(worker.signalCode).toBe("SIGKILL");
+    expect(macOwnedGroupRemainders(identity!, Date.now())).toEqual([]);
   },
 );
 
@@ -95,8 +112,7 @@ setTimeout(() => {}, 12000);`,
     let identity: MacOwnedIdentity | undefined;
     const run = async () => {
       try {
-        await expect.poll(() => terminal.text, { timeout: 3000 }).toMatch(/owned:\d+:\d+/);
-        const [, rawPid, rawChild] = /owned:(\d+):(\d+)/.exec(terminal.text)!;
+        const [, rawPid, rawChild] = await terminalReady(terminal, /owned:(\d+):(\d+)[\r\n]/);
         const leader = macProcessObservation(Number(rawPid));
         expect(leader).toMatchObject({ ppid: terminal.child.pid, pgid: Number(rawPid) });
         const [seconds, micros] = leader!.startTime.split(":");

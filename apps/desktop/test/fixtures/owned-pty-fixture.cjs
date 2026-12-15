@@ -1,13 +1,13 @@
-// Runs outside the fake REPL so a hung or crashing stand-in cannot keep its PTY alive.
+// The in-group watchdog survives a PTY hangup independently of the synthetic REPL.
 const { execFileSync, spawn } = require("node:child_process");
 const { appendFileSync, existsSync } = require("node:fs");
 
 const CHECK_MS = 50;
 const MAX_LIFETIME_MS = 60_000;
-const supervisorVariable = "AGENTKIB_TEST_PTY_SUPERVISOR";
 
-function killGroup(group) {
-  // Only used by members of the group we verified before starting the stand-in.
+function killOwnGroup(group) {
+  // Callers verified membership and are still alive in this group. Their presence
+  // pins the group ID until the kernel delivers the signal to the group.
   process.kill(-group, "SIGKILL");
 }
 
@@ -30,66 +30,96 @@ function processGroup() {
   );
 }
 
-if (require.main === module && process.argv[2] === "--watch-command") {
-  const group = Number(process.argv[3]);
-  if (group <= 1 || processGroup() !== group)
+function watchGroup(group) {
+  for (const signal of ["SIGHUP", "SIGTERM", "SIGINT"]) {
+    process.on(signal, () => {});
+  }
+  if (!Number.isSafeInteger(group) || group <= 1 || processGroup() !== group) {
     throw new Error("Test command watchdog is outside its process group");
+  }
+
   const check = () => {
-    if (process.ppid !== group) killGroup(group);
+    if (process.ppid !== group) killOwnGroup(group);
   };
   check();
   setInterval(check, CHECK_MS);
-} else if (require.main === module) {
-  const argv = process.argv.slice(2);
-  const raw = argv[0] === "--command";
-  const [lease, ownerArg, executable, ...args] = raw ? argv.slice(1) : argv;
+  if (process.connected) process.send("ready", () => {});
+}
+
+function runNativeCommand(args) {
+  // Keep the caller outside the command group so cleanup can signal the entire
+  // group synchronously while still returning the native exit status.
+  const supervisor = spawn(process.execPath, [__filename, "--supervise-command", ...args], {
+    detached: true,
+    stdio: [0, 1, 2, "ipc"],
+  });
+  let result = 1;
+  supervisor.on("message", (code) => {
+    if (Number.isSafeInteger(code)) result = code;
+  });
+  supervisor.once("error", () => {
+    process.exitCode = 1;
+  });
+  supervisor.once("close", () => {
+    process.exitCode = result;
+  });
+}
+
+function supervise(args, raw) {
+  const [lease, ownerArg, executable, ...commandArgs] = args;
   const ownerPid = Number(ownerArg);
   const deadline = Date.now() + (raw ? 2 * MAX_LIFETIME_MS : MAX_LIFETIME_MS);
   const open = () => scopeOpen(lease, ownerPid, deadline);
 
-  if (!Number.isSafeInteger(ownerPid) || ownerPid <= 1 || !open()) process.exit(0);
+  if (!Number.isSafeInteger(ownerPid) || ownerPid <= 1 || !open()) {
+    if (raw && process.connected) process.send(0);
+    return;
+  }
   const group = processGroup();
   if (group !== process.pid) throw new Error("Test command does not own its process group");
   appendFileSync(lease + ".groups", group + "\n");
-  if (!open()) process.exit(0);
 
-  // A native binary cannot preload a parent watcher. Give it a sibling in
-  // the same group that also closes descendants when this wrapper exits.
-  const watcher = raw
-    ? spawn(process.execPath, [__filename, "--watch-command", String(group)], { stdio: "ignore" })
-    : undefined;
-  const child = raw
-    ? spawn(executable, args, { stdio: "inherit" })
-    : spawn(process.execPath, ["--require", __filename, executable], {
-        stdio: "inherit",
-        env: { ...process.env, [supervisorVariable]: String(group) },
-      });
-  child.once("exit", (code) => {
-    if (!watcher) return killGroup(group);
-    clearInterval(timer);
-    watcher.unref();
-    process.exitCode = code ?? 1;
+  const watcher = spawn(process.execPath, [__filename, "--watch-command", String(group)], {
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
-  child.once("error", () => killGroup(group));
-  watcher?.once("error", () => killGroup(group));
-  const stop = () => {
+  let child;
+  let finishing = false;
+  const finish = (code) => {
+    if (finishing) return;
+    finishing = true;
     clearInterval(timer);
-    // Reap the direct REPL before terminating any other members of this group.
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (raw && process.connected) process.send(code, () => killOwnGroup(group));
+    else killOwnGroup(group);
+  };
+  const stop = () => {
+    if (!child) finish(0);
+    else if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   };
   const timer = setInterval(() => {
     if (!open()) stop();
   }, CHECK_MS);
-  process.once("SIGHUP", stop);
-  process.once("SIGTERM", stop);
-  process.once("SIGINT", stop);
-} else {
-  const supervisor = Number(process.env[supervisorVariable]);
-  if (!Number.isSafeInteger(supervisor) || supervisor <= 1)
-    throw new Error("Test PTY process supervisor is missing");
-  const check = () => {
-    if (process.ppid !== supervisor) killGroup(supervisor);
-  };
-  check();
-  setInterval(check, CHECK_MS).unref();
+  for (const signal of ["SIGHUP", "SIGTERM", "SIGINT"]) {
+    process.on(signal, stop);
+  }
+  if (raw) process.once("disconnect", stop);
+
+  watcher.once("error", () => finish(1));
+  watcher.once("exit", () => finish(1));
+  watcher.once("message", (message) => {
+    if (finishing) return;
+    if (message !== "ready") return finish(1);
+    if (!open() || (raw && !process.connected)) return finish(0);
+
+    child = raw
+      ? spawn(executable, commandArgs, { stdio: "inherit" })
+      : spawn(process.execPath, [executable], { stdio: "inherit" });
+    child.once("error", () => finish(1));
+    child.once("exit", (code) => finish(code ?? 1));
+  });
 }
+
+const [mode, ...args] = process.argv.slice(2);
+if (mode === "--watch-command") watchGroup(Number(args[0]));
+else if (mode === "--command") runNativeCommand(args);
+else if (mode === "--supervise-command") supervise(args, true);
+else supervise([mode, ...args], false);

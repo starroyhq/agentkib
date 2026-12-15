@@ -3,8 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   dateSpan,
   insightsDates,
+  insightsQueryDates,
   INSIGHTS_RANGE_STORAGE_KEY,
   localDate,
+  previousPeriodDates,
   readInsightsRange,
   saveInsightsRange,
   validCustomDates,
@@ -149,5 +151,19 @@ describe("insight range preferences", () => {
     });
     expect(() => saveInsightsRange({ range: "90d", custom: fallback.custom })).not.toThrow();
     expect(readInsightsRange(today)).toEqual({ ...fallback, range: "7d" });
+  });
+
+  it("supports today, quota-week, and all-time query wire bounds plus equal-length prior period", () => {
+    expect(insightsQueryDates("today", today)).toEqual({ from: today, to: today });
+    expect(
+      insightsQueryDates("quota-week", today, undefined, { from: "2026-11-07", to: today }),
+    ).toEqual({ from: "2026-11-07", to: today });
+    expect(insightsQueryDates("all", today)).toEqual({ from: undefined, to: undefined });
+    expect(previousPeriodDates({ from: "2026-11-04", to: "2026-11-10" })).toEqual({
+      from: "2026-10-28",
+      to: "2026-11-03",
+    });
+    saveInsightsRange({ range: "all", custom: { from: "2026-10-12", to: today } });
+    expect(readInsightsRange(today).range).toBe("all");
   });
 });

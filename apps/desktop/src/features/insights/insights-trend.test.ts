@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { HeatmapPoint } from "@/core/types";
-import { buildTrendSeries, smoothTrendPath } from "./insights-trend";
+import {
+  buildTrendSeries,
+  computeTrendAverage14,
+  computeYAxisScale,
+  inspectTrendBucket,
+  smoothTrendPath,
+} from "./insights-trend";
 
 function point(date: string, tokens: number): HeatmapPoint {
   return {
@@ -148,5 +154,39 @@ describe("shape-preserving trend curves", () => {
         expect(y).toBeLessThanOrEqual(upper + 1e-10);
       }
     }
+  });
+});
+
+describe("trend chart scale, partial buckets, and 14-day baseline", () => {
+  it("computes clean Y-axis ticks above the maximum value", () => {
+    const scale = computeYAxisScale(118_000);
+    expect(scale.ticks).toHaveLength(4);
+    expect(scale.ticks[0]).toBeGreaterThanOrEqual(118_000);
+    expect(scale.ticks.at(-1)).toBe(0);
+    expect(scale.max).toBe(scale.ticks[0]);
+  });
+
+  it("identifies trailing incomplete weekly and monthly buckets", () => {
+    const weekly = buildTrendSeries(days("2026-11-02", "2026-11-11", 5), "tokens", "week");
+    expect(inspectTrendBucket(weekly[0], "week", 0, weekly.length)).toEqual({
+      dayCount: 7,
+      expectedDays: 7,
+      isPartial: false,
+      isTrailingPartial: false,
+    });
+    expect(inspectTrendBucket(weekly[1], "week", 1, weekly.length)).toEqual({
+      dayCount: 3,
+      expectedDays: 7,
+      isPartial: true,
+      isTrailingPartial: true,
+    });
+  });
+
+  it("computes 14-day average baseline scaled to the selected granularity", () => {
+    const pts = days("2026-11-01", "2026-11-16", 100);
+    const weekly = buildTrendSeries(pts, "tokens", "week");
+    const avg = computeTrendAverage14(pts, "tokens", "week", weekly);
+    expect(avg.dailyAverage).toBe(100);
+    expect(avg.scaledBaseline).toBe(700);
   });
 });

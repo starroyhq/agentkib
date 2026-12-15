@@ -215,4 +215,142 @@ describe("InsightsPage", () => {
     expect(state.queries.at(-1)).toMatchObject({ from: "2026-11-01", to: "2026-11-05" });
     expect(screen.getByRole("status").textContent).toBe(tr("insights.invalidRange"));
   });
+
+  it("omits from and to when selecting All Time so backend includes day-less aggregate rows", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 10, 10, 12));
+    state.view = { data: { summary, status: { running: false }, heatmap: days("2026-10-12", 30) } };
+    const user = userEvent.setup();
+    render(<InsightsPage section="overview" workspaces={[]} />);
+    await user.click(screen.getByRole("combobox", { name: tr("insights.range") }));
+    await user.click(await screen.findByRole("option", { name: tr("insights.rangeAll") }));
+    const last = state.queries.at(-1) as Record<string, unknown>;
+    expect(last.from).toBeUndefined();
+    expect(last.to).toBeUndefined();
+  });
+
+  it("supports Today and Quota Week presets when an active weekly quota window exists", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = new Date("2026-12-16T12:00:00Z");
+    vi.setSystemTime(now);
+    state.view = { data: { summary, status: { running: false }, heatmap: days("2026-12-14", 3) } };
+    const quotaSnapshot = {
+      schema_version: 1,
+      backend: "native" as const,
+      generated_at: now.toISOString(),
+      fetched_at: now.toISOString(),
+      stale_after_seconds: 600,
+      freshness: "fresh" as const,
+      providers: [
+        {
+          id: "codex",
+          name: "Codex",
+          enabled: true,
+          windows: [
+            {
+              kind: "secondary",
+              label: "Weekly",
+              used_percent: 45,
+              remaining_percent: 55,
+              usage_known: true,
+              duration_minutes: 7 * 24 * 60,
+              reset_at: new Date(now.getTime() + 5 * 86_400_000).toISOString(),
+            },
+          ],
+          accounts: [],
+          updated_at: now.toISOString(),
+        },
+      ],
+    };
+    const user = userEvent.setup();
+    render(<InsightsPage section="overview" workspaces={[]} quotaSnapshot={quotaSnapshot} />);
+    await user.click(screen.getByRole("combobox", { name: tr("insights.range") }));
+    await user.click(await screen.findByRole("option", { name: tr("insights.rangeToday") }));
+    expect(state.queries.at(-1)).toMatchObject({ from: "2026-12-16", to: "2026-12-16" });
+
+    await user.click(screen.getByRole("combobox", { name: tr("insights.range") }));
+    await user.click(await screen.findByRole("option", { name: tr("insights.rangeQuotaWeek") }));
+    expect(state.queries.at(-1)).toMatchObject({ from: "2026-12-14", to: "2026-12-16" });
+  });
+
+  it("marks Antigravity as lacking token breakdown (em-dash, never 0) and removes decorative streak from overview", () => {
+    initializeI18n("zh-CN");
+    state.view = {
+      data: {
+        summary,
+        status: {
+          running: false,
+          providers: [
+            { agent: "codex", available: true, quality: "exact", imported_events: 10 },
+            { agent: "antigravity", available: false, quality: "incomplete", imported_events: 0 },
+          ],
+        },
+        agents: [
+          {
+            agent: "codex",
+            total_tokens: 500_000,
+            input_tokens: 450_000,
+            output_tokens: 50_000,
+            cache_tokens: 300_000,
+            reasoning_tokens: 10_000,
+            session_count: 5,
+            quality: "exact",
+          },
+          {
+            agent: "antigravity",
+            total_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_tokens: 0,
+            reasoning_tokens: 0,
+            session_count: 3,
+            quality: "incomplete",
+          },
+        ],
+        heatmap: days("2026-12-10", 7),
+      },
+    };
+    render(<InsightsPage section="overview" workspaces={[]} />);
+    expect(screen.queryByText(tr("insights.currentStreak"))).toBeNull();
+    expect(screen.getByText(tr("insights.noTokenBreakdown"))).toBeTruthy();
+    expect(screen.getByText("Antigravity")).toBeTruthy();
+  });
+
+  it("filters the Agent dropdown under U140 to present agents and renders Antigravity Sources row honestly", async () => {
+    initializeI18n("zh-CN");
+    state.view = {
+      data: {
+        summary,
+        status: {
+          running: false,
+          providers: [
+            { agent: "codex", available: true, quality: "exact", imported_events: 10 },
+            { agent: "antigravity", available: false, quality: "incomplete", imported_events: 0 },
+            { agent: "cursor", available: false, quality: "incomplete", imported_events: 0 },
+          ],
+        },
+        agents: [
+          {
+            agent: "codex",
+            total_tokens: 500_000,
+            input_tokens: 450_000,
+            output_tokens: 50_000,
+            cache_tokens: 300_000,
+            reasoning_tokens: 10_000,
+            session_count: 5,
+            quality: "exact",
+          },
+        ],
+        heatmap: days("2026-12-10", 7),
+      },
+    };
+    const user = userEvent.setup();
+    const { rerender } = render(<InsightsPage section="overview" workspaces={[]} />);
+    await user.click(screen.getByRole("combobox", { name: tr("insights.agentFilter") }));
+    expect(await screen.findByRole("option", { name: "Codex" })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: "Cursor" })).toBeNull();
+
+    rerender(<InsightsPage section="sources" workspaces={[]} />);
+    expect(screen.getByText(`— · ${tr("insights.noTokenBreakdown")}`)).toBeTruthy();
+  });
 });

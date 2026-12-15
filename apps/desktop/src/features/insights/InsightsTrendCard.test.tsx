@@ -62,4 +62,35 @@ describe("Insights trend details", () => {
     expect(screen.queryByRole("img", { name: "Nov 2, 2026, Token: 0" })).toBeNull();
     expect(screen.getByRole("img", { name: "Nov 3, 2026, Token: 30" })).toBeTruthy();
   });
+
+  it("renders Y-axis ticks, 14-day baseline, crosshair, no preserveAspectRatio distortion, and dashed trailing partial week", () => {
+    initializeI18n("zh-CN");
+    // 2026-11-02 (Mon) .. 2026-11-18 (Wed): 2 full weeks + 3-day trailing partial week (3/7 days).
+    const seriesDays = Array.from({ length: 17 }, (_, index) => {
+      const date = new Date(Date.UTC(2026, 10, 2 + index)).toISOString().slice(0, 10);
+      return point(date, 10_000);
+    });
+    const { container } = render(
+      <TokenTrendCard points={seriesDays} metric="tokens" metricLabel="Token" granularity="week" />,
+    );
+    const svg = container.querySelector("svg")!;
+    // Must not distort geometry with preserveAspectRatio="none".
+    expect(svg.getAttribute("preserveAspectRatio")).not.toBe("none");
+    // Left Y-axis ticks must render numeric labels.
+    expect(container.querySelectorAll("[data-trend-yaxis-tick]").length).toBeGreaterThanOrEqual(2);
+    // 14-day average baseline line must render.
+    expect(container.querySelector("[data-trend-baseline]")).toBeTruthy();
+    // Trailing incomplete week must render as a dashed segment and annotate 本周至今（3/7 天）.
+    const partialPath = container.querySelector('path[data-trend-partial="true"]');
+    expect(partialPath).toBeTruthy();
+    expect(partialPath?.getAttribute("stroke-dasharray")).toBeTruthy();
+    expect(screen.getByText(/本周至今（3\/7 天）/)).toBeTruthy();
+    // Hovering a point reveals the vertical crosshair line.
+    const partialTarget = screen.getByRole("img", {
+      name: /^2026年11月16日.*本周至今（3\/7 天）/,
+    });
+    fireEvent.mouseEnter(partialTarget);
+    expect(container.querySelector('[data-trend-crosshair="true"]')).toBeTruthy();
+    expect(screen.getByRole("tooltip").textContent).toContain("本周至今（3/7 天）");
+  });
 });

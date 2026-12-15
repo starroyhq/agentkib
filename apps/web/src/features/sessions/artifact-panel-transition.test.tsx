@@ -90,6 +90,8 @@ function mockDockMotion(reduced = false) {
     frames: PropertyIndexedKeyframes;
     onfinish: (() => void) | null;
     playState: string;
+    currentTime: number;
+    settlePause: () => void;
     cancel: () => void;
     finish: () => void;
     effect: { setKeyframes: (frames: PropertyIndexedKeyframes) => void };
@@ -101,14 +103,28 @@ function mockDockMotion(reduced = false) {
       frames: PropertyIndexedKeyframes,
       timing: KeyframeAnimationOptions,
     ) {
+      let clock = 33;
+      let pendingPause = false;
       const motion = {
         element: this,
         frames,
         timing,
         onfinish: null,
         playState: "running",
+        get currentTime() {
+          return clock;
+        },
+        set currentTime(time: number) {
+          clock = time;
+          pendingPause = false;
+        },
+        settlePause: () => {
+          if (pendingPause) clock += 16;
+          pendingPause = false;
+        },
         pause: () => {
           motion.playState = "paused";
+          pendingPause = true;
         },
         play: () => {
           motion.playState = "running";
@@ -1268,6 +1284,18 @@ it("continues the entrance after a press without dragging and accepts a new grab
   up();
 });
 
+it("holds the exact entrance frame while the pointer is down", async () => {
+  const { motion, down, up, move } = renderEarlyGrip(363);
+  const pressedTime = motion.currentTime;
+  down();
+  await act(async () => {});
+  expect(motion.playState).toBe("paused");
+  motion.settlePause();
+  expect(motion.currentTime).toBe(pressedTime);
+  expect(move(8)).toBeCloseTo(371);
+  up();
+});
+
 it.each([264, 295])("starts dragging at %ipx before the column reaches its minimum", (width) => {
   const { motion, down, up, move } = renderEarlyGrip(width);
   down();
@@ -1436,6 +1464,26 @@ function prepareRememberedDock(reduced = false) {
 
   return { ...dock, open, close, grip, layoutWidth, resize: (room: number) => (available = room) };
 }
+
+it.each([264, 295, 335])(
+  "keeps the width preference after an entrance drag returns to its origin at %ipx",
+  (px) => {
+    const dock = prepareRememberedDock();
+    dock.close();
+    dock.update(true);
+    const grip = mockDockGrip(dock.column()!, px);
+    grip.down();
+    expect(grip.handle).toHaveAttribute("data-separator", "active");
+    grip.move(150);
+    expect(dock.layoutWidth()).toBeCloseTo(px + 150, 1);
+    grip.move(0);
+    grip.up();
+    expect(dock.layoutWidth()).toBeCloseTo(Math.max(320, px), 1);
+    dock.close();
+    dock.open();
+    expect(dock.layoutWidth()).toBeCloseTo(740, 1);
+  },
+);
 
 it.each(["click", "vertical move", "close while held", "reduced motion click"] as const)(
   "does not overwrite the 740px preference with a clamped allocation after %s",

@@ -44,6 +44,7 @@ import {
 import { acquirePortableFileLease, existingFileLeaseBusy } from "./managed-session-lock";
 import { BACKEND_INITIALIZE } from "./migration";
 import { readPreferences } from "./preferences";
+import { AccountLoginBlocked } from "./sessions/account-blocking";
 import { quitWorkDecisionSchema, quitWorkPrepareSchema } from "./sessions/quit-work";
 import { restrictRemotePath } from "./remote-tls";
 import {
@@ -103,8 +104,12 @@ export async function localRuntimeAccountReply(
   if (!input) return failure(id, -32602, "invalid_agent_account_request");
   try {
     return { jsonrpc: "2.0", id, result: await backend.requestAgentAccount(input) };
-  } catch {
-    return failure(id, -32001, "account_unavailable");
+  } catch (error) {
+    return failure(
+      id,
+      -32001,
+      error instanceof AccountLoginBlocked ? error.reason : "account_unavailable",
+    );
   }
 }
 

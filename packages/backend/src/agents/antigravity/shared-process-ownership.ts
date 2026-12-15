@@ -67,6 +67,23 @@ function putOwner(root: string, name: string) {
   checkedMarker(root, name);
 }
 
+/** Login must never claim or transfer the root just to prove it is idle. */
+export function readAntigravityLoginLease(dataDir: string, authBase: string) {
+  const lease = readSharedSlotLease(dataDir, authBase);
+  const root = path.join(authBase, ".agentkib");
+  if (!lstatSync(root, { throwIfNoEntry: false })) return lease;
+  requirePrivateDirectory(root);
+  const { owners, pending } = entries(root);
+  if (pending.length || owners.length > 1) throw unavailable();
+  const owner = owners[0];
+  if (owner) {
+    // A missing row is not evidence of first use once the root has an owner.
+    if (!lease || owner !== ownerPrefix + ownerKey(canonicalize(dataDir))) throw unavailable();
+    checkedMarker(root, owner);
+  }
+  return lease;
+}
+
 export function acquireAntigravityAuthLease(authBase: string, dataDir: string) {
   return acquireAntigravityAuthOwnershipLease(authBase, dataDir).unlock;
 }

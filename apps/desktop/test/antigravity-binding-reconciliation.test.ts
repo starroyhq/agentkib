@@ -195,6 +195,7 @@ it.each([false, true])(
   async (overlap) => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const f = antigravityBindingReconciliationFixture();
+    vi.spyOn(ClaudeBridge.prototype, "supported", "get").mockReturnValue(true);
     let autoTarget: ClaudeBridge["options"]["autoTarget"];
     vi.spyOn(ClaudeBridge.prototype, "initialize").mockImplementation(
       function (this: ClaudeBridge) {

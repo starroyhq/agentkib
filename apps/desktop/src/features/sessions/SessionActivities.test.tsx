@@ -20,6 +20,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Button } from "@agentkib/ui/button";
 import { deferred } from "@/test/deferred";
+import { ShortcutHelpDialog } from "@/features/app/ShortcutHelpDialog";
 
 const parentId = "parent";
 const childId = "a".repeat(64);
@@ -315,6 +316,41 @@ describe("session activities", () => {
     resize(900);
     expect(screen.getByRole("complementary", { name: label })).toBeVisible();
     expect(localStorage.getItem(dockPreference)).toBeNull();
+  });
+
+  it("lets the global shortcut dialog handle its first Escape without refocusing the activity button", async () => {
+    const resize = measureConversation();
+    const onOpenChange = vi.fn();
+    const view = (help: boolean) => (
+      <>
+        {activities({ live: { sessionId: parentId, activities: [child] } })}
+        <ShortcutHelpDialog open={help} onOpenChange={onOpenChange} />
+      </>
+    );
+    localStorage.setItem(dockPreference, "false");
+    const { rerender } = render(view(false));
+    resize(760);
+    const toggle = screen.getByRole("button", { name: label });
+    fireEvent.click(toggle);
+    expect(screen.getByRole("dialog", { name: label })).toBeVisible();
+
+    await act(async () => {
+      rerender(view(true));
+    });
+    const dialog = document.querySelector<HTMLElement>('[data-slot="dialog-content"][data-open]')!;
+    const close = dialog.querySelector<HTMLButtonElement>('[data-slot="dialog-close"]')!;
+    act(() => close.focus());
+    expect(close).toHaveFocus();
+    fireEvent.keyDown(close, { key: "Escape" });
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(
+      false,
+      expect.objectContaining({ reason: "escape-key" }),
+    );
+    expect(toggle).not.toHaveFocus();
+    rerender(view(false));
+    expect(screen.queryByRole("dialog", { name: label })).toBeNull();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(localStorage.getItem(dockPreference)).toBe("false");
   });
 
   it("marks the selected row while detail fits, then restores the dock after a narrow detail closes", async () => {

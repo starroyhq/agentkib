@@ -290,7 +290,7 @@ export function useArtifactDockMotion(
     const syncEntrance = () => {
       if (moving.current !== animation) return;
       const next = openingWidth(node, width.current);
-      if (Math.abs(next - size) < 0.02) return;
+      if (Math.abs(next - size) < 0.02) return reserveWidth();
       // A new allocation can constrain the same column while it is moving.
       // Continue on the same timeline, clipping the shell to that allocation.
       size = next;

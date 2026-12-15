@@ -42,47 +42,66 @@ function preferDock(value: boolean) {
 
 type Mode = "docked" | "floating";
 
+function hasOpenModal() {
+  return Boolean(
+    document.querySelector(
+      ':is([aria-modal="true"], dialog[open], [data-slot="dialog-content"][data-open], [role="alertdialog"][data-open]):not([hidden], [inert], [data-closed])',
+    ),
+  );
+}
+
 export function useActivityDock(scope: object, available: boolean) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const preferred = useSyncExternalStore(subscribe, readPreference, () => true);
   const [canDock, setCanDock] = useState(false);
   const [yieldFrom, setYieldFrom] = useState<number>();
-  const opening = useRef<Animation | null>(null);
-  const columnWidth = useRef(0);
+  const eligible = useRef(false);
+  const opening = useRef<{ motion: Animation; wasEligible: boolean } | undefined>(undefined);
+  const openFloat = useRef<object | undefined>(undefined);
   const [floatingScope, setFloatingScope] = useState<object>();
   const floating = available && scope === floatingScope;
-  const measure = useCallback((width: number) => {
-    columnWidth.current = width;
-    if (!opening.current) setCanDock((wide) => width >= (wide ? 816 : 840));
+  const updateEligibility = useCallback((width: number, wasEligible = eligible.current) => {
+    eligible.current = width >= (wasEligible ? 816 : 840);
+    setCanDock(eligible.current);
+    return eligible.current;
   }, []);
-
-  // Reserve the final width up front. Intermediate frames of the file slide still
-  // report a wide column and must not immediately re-open the dock.
-  const reserve = useCallback(
-    (available: number, size: number, motion: Animation) => {
-      if (available - size >= 816) return;
-      opening.current = motion;
-      setYieldFrom(available);
-      setCanDock(false);
-      const release = () => {
-        if (opening.current !== motion) return;
-        opening.current = null;
-        setYieldFrom(undefined);
-        measure(columnWidth.current);
-      };
-      void motion.finished?.then(release, release);
+  const measure = useCallback(
+    (width: number) => {
+      if (!opening.current) updateEligibility(width);
     },
-    [measure],
+    [updateEligibility],
   );
 
-  const closeFloating = useCallback(() => setFloatingScope(undefined), []);
-  if (floatingScope && !floating) setFloatingScope(undefined);
+  // Only the final allocation participates in hysteresis while files slide in.
+  const reserve = useCallback(
+    (available: number, size: number, motion: Animation) => {
+      if (opening.current?.motion !== motion) {
+        const entrance = { motion, wasEligible: eligible.current };
+        opening.current = entrance;
+        const release = () => {
+          if (opening.current !== entrance) return;
+          opening.current = undefined;
+          setYieldFrom(undefined);
+        };
+        void motion.finished.then(release, release);
+      }
+      const fits = updateEligibility(available - size, opening.current.wasEligible);
+      setYieldFrom(fits ? undefined : available);
+    },
+    [updateEligibility],
+  );
+
+  const closeFloating = useCallback(() => {
+    if (!openFloat.current) return false;
+    openFloat.current = undefined;
+    setFloatingScope(undefined);
+    return true;
+  }, []);
   useLayoutEffect(() => {
-    if (!floating || !canDock) return;
-    preferDock(true);
-    closeFloating();
-  }, [canDock, floating, closeFloating]);
+    if (!floating || hasOpenModal()) closeFloating();
+    else if (canDock && openFloat.current === scope && closeFloating()) preferDock(true);
+  }, [canDock, floating, scope, closeFloating]);
 
   const mode: Mode | undefined = canDock
     ? available && (preferred || floating)
@@ -94,9 +113,11 @@ export function useActivityDock(scope: object, available: boolean) {
   function toggle() {
     if (canDock) preferDock(!preferred);
     else if (floating) {
-      closeFloating();
-      trigger.current?.focus({ preventScroll: true });
-    } else setFloatingScope(scope);
+      if (closeFloating()) trigger.current?.focus({ preventScroll: true });
+    } else if (!hasOpenModal()) {
+      openFloat.current = scope;
+      setFloatingScope(scope);
+    }
   }
   return {
     id,
@@ -194,16 +215,42 @@ function Surface({ dock, previewInset }: { dock: Dock; previewInset?: number }) 
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (hasOpenModal()) {
+        closeFloating();
+        return;
+      }
+      if (!closeFloating()) return;
       event.preventDefault();
       event.stopPropagation();
-      closeFloating();
       trigger.current?.focus({ preventScroll: true });
     };
+    const modal = new MutationObserver(() => {
+      if (hasOpenModal()) closeFloating();
+    });
+    modal.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["aria-modal", "data-open", "data-closed", "hidden", "inert", "open"],
+    });
+    let previewFocus: number | undefined;
+    const blur = () => {
+      window.clearTimeout(previewFocus);
+      // A sandboxed frame's pointer events stay in its document. Once focus settles,
+      // the parent can tell it entered the preview without inspecting its contents.
+      previewFocus = window.setTimeout(() => {
+        if (document.activeElement?.matches("iframe[data-artifact-html-preview]")) closeFloating();
+      });
+    };
+    window.addEventListener("blur", blur);
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("click", outside, true);
     // Handle the topmost float before the adjacent file detail hears Escape.
     window.addEventListener("keydown", escape, true);
     return () => {
+      modal.disconnect();
+      window.clearTimeout(previewFocus);
+      window.removeEventListener("blur", blur);
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("click", outside, true);
       window.removeEventListener("keydown", escape, true);

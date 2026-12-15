@@ -20,7 +20,11 @@ import type {
   PanelProps,
   SeparatorProps,
 } from "react-resizable-panels";
-import { SessionActivitySurface, useConversationColumn } from "./session-activity-dock";
+import {
+  ActivityDockContext,
+  SessionActivitySurface,
+  useConversationColumn,
+} from "./session-activity-dock";
 import { useSessionPlatform } from "./session-platform";
 import { TranscriptFileLinks, type TranscriptLinkActivation } from "./transcript-file-links";
 import {
@@ -208,6 +212,11 @@ export function ArtifactPanel({
   );
   const layout = placement ?? (wide ? "dock" : "sheet");
   const docked = layout !== "overlay" && layout !== "sheet";
+  const closeActivityFloat = useContext(ActivityDockContext)?.closeFloating;
+  useLayoutEffect(() => {
+    // Switching files to a modal frees width before its portal can take focus.
+    if (open && !docked) closeActivityFloat?.();
+  }, [closeActivityFloat, docked, open]);
   const view = alternate ? "alternate" : "files";
   const dock = layout === "dock" ? width : undefined;
   const samePresentation = present?.view === view && present.layout === layout;

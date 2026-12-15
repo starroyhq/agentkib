@@ -369,26 +369,6 @@ export class AntigravitySharedProcess {
     });
   }
 
-  #retirementRefusal(connection: Connection, id: string, reference: Reference) {
-    if (
-      !connection.closing ||
-      connection !== this.#current ||
-      connection.refs.get(id) !== reference
-    )
-      return;
-    try {
-      const active = withSharedSlotReader(this.options.dataDir, (database) =>
-        sharedSlotLeaseMatches(database, connection.lease),
-      );
-      if (active)
-        return new AntigravityDispatchRefusal(
-          this.#uncertain ? "slot-retirement-unconfirmed" : "connection-closing",
-        );
-    } catch {
-      // Unreadable or conflicting evidence cannot attribute the failure to this lease.
-    }
-  }
-
   #reference(connection: Connection, id: string, reference: Reference, configuration: unknown) {
     const scoped = historyKey({
       nativeId: id,
@@ -533,6 +513,26 @@ export class AntigravitySharedProcess {
     } finally {
       connection.operations--;
       this.#retireWhenUnusable(connection);
+    }
+  }
+
+  #retirementRefusal(connection: Connection, id: string, reference: Reference) {
+    if (
+      !connection.closing ||
+      connection !== this.#current ||
+      connection.refs.get(id) !== reference
+    )
+      return;
+    try {
+      const active = withSharedSlotReader(this.options.dataDir, (database) =>
+        sharedSlotLeaseMatches(database, connection.lease),
+      );
+      if (active)
+        return new AntigravityDispatchRefusal(
+          this.#uncertain ? "slot-retirement-unconfirmed" : "connection-closing",
+        );
+    } catch {
+      // Unreadable or conflicting evidence cannot attribute the failure to this lease.
     }
   }
 

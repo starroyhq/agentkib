@@ -93,7 +93,7 @@ function trackDockGrip(
     const active = claimPress();
     press = undefined;
     if (!active) return;
-    rememberWidth(active.startWidth, active.lastWidth);
+    if (active.lastX !== active.event.clientX) rememberWidth(active.startWidth, active.lastWidth);
     active.entrance?.resume();
     if (!cancel) return;
     const { pointerId, pointerType } = active.event;
@@ -306,7 +306,12 @@ export function useArtifactDockMotion(
     };
     const entrance: DockEntrance = {
       pause: () => {
-        if (moving.current === animation) animation.pause();
+        if (moving.current !== animation) return;
+        const frame = animation.currentTime;
+        animation.pause();
+        // WAAPI can defer the pause until the next frame. Keep the grip and
+        // its measured start width on the same frame while the pointer rests.
+        if (frame != null) animation.currentTime = frame;
       },
       resume: () => {
         if (moving.current === animation) animation.play();

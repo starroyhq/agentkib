@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.39.5
+
+### English
+
+- Fixed the false "connection interrupted" banner: a single transient read failure no longer flips a healthy session offline. AgentKib now actively verifies reachability with bounded probes before degrading, so brief network jitter and slow reads stay banner-free.
+- Genuine disconnects are still reported immediately — an explicit stream closure flips offline with zero added delay. Silent stalls are confirmed within bounded time (about 4 seconds for fast-failing hosts, about 10 seconds for hanging ones) instead of the previous unbounded false-positive window.
+- A busy host (for example, while another client holds the session) now disables composer controls without falsely reporting the session offline.
+- Revisiting a parked session no longer resurrects a confirmed-offline session into a false healthy state, and a healthy parked session survives another session's failures instead of being torn down.
+- Permission changes are now cross-checked against warm verification, so returning to a session after its host rebooted or its access changed no longer shows stale capabilities.
+
+#### Known limitations
+
+- In a narrow race where a permission change arrives while a background verification is in flight, the displayed permission can lag until the next refresh. Tracked in issue #1117.
+- If a session goes silent without any read failure or external activity, detection can still take up to a minute.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0395).
+
+### 简体中文
+
+- 修复"连接中断"横幅误报：单次瞬态读取失败不再把健康会话误判离线。AgentKib 现在先以有界探针主动核实宿主可达性再降级，短暂网络抖动和慢读取不再弹横幅。
+- 真实断连仍然即刻上报——明确的流断开零延迟离线；静默悬挂在有界时间内确认（宿主快速拒答约 4 秒、挂起约 10 秒），取代此前无界的误报窗口。
+- 宿主忙碌（例如另一客户端正占用会话）现在只禁用输入控件，不再误报离线。
+- 回访已停放的会话不再把已确认离线的会话复活成假健康；健康停放会话也不再被其他会话的故障误伤拆除。
+- 权限变更现在与暖回访验证交叉核对——宿主重启或权限变化后回到会话，不再展示过期能力。
+
+#### 已知限制
+
+- 权限变更恰好与后台验证竞态的窄窗口内，展示的权限可能滞后到下一次刷新。跟踪见 issue #1117。
+- 会话静默但没有任何读取失败或外部活动时，检测仍可能需要至多一分钟。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0395)。
+
+### 繁體中文
+
+- 修正「連線中斷」橫幅誤報：單次暫態讀取失敗不再把健康對話誤判離線。AgentKib 現在先以有界探針主動核實宿主可達性再降級，短暫網路抖動與緩慢讀取不再彈出橫幅。
+- 真實斷連仍然即刻上報——明確的串流中斷零延遲離線；靜默停滯在有界時間內確認（宿主快速拒答約 4 秒、掛起約 10 秒），取代先前無界的誤報窗口。
+- 宿主忙碌（例如另一用戶端正佔用對話）現在只停用輸入控制項，不再誤報離線。
+- 回訪已停放的對話不再把已確認離線的對話復活成假健康；健康停放對話也不再被其他對話的故障誤傷拆除。
+- 權限變更現在與暖回訪驗證交叉核對——宿主重新啟動或權限變更後回到對話，不再顯示過期能力。
+
+#### 已知限制
+
+- 權限變更恰好與背景驗證競態的窄窗口內，顯示的權限可能滯後到下一次重新整理。追蹤見 issue #1117。
+- 對話靜默但沒有任何讀取失敗或外部活動時，偵測仍可能需要至多一分鐘。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0395)。
+
+
 ## 0.39.4
 
 ### English

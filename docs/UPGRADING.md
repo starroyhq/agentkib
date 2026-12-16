@@ -47,6 +47,12 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0395"></a>
+
+### Updating to 0.39.5
+
+Workspaces, conversation history, and Worker assignments are preserved. Turns in flight when AgentKib restarts are interrupted as before; let important turns finish first. After the update, sessions that previously showed repeated false "connection interrupted" banners should remain stable during transient network jitter; genuine disconnects are still detected and reported.
+
 <a id="updating-to-0394"></a>
 
 ### Updating to 0.39.4
@@ -303,6 +309,12 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0395"></a>
+
+### 更新至 0.39.5
+
+工作区、会话历史与 Worker 指派都会保留。重启时在途的轮次仍会中断，重要轮次请先完成。更新后，此前反复误弹"连接中断"横幅的会话应在短暂网络抖动中保持稳定；真实断连仍会被检测并上报。
 
 <a id="更新至-0394"></a>
 

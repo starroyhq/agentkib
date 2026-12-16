@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   WebClient,
+  type Access,
   type ConversationClientBridge,
   type ConversationEventPage,
   type Live,
@@ -55,7 +56,10 @@ const live = (sessionId = "first", revision = 1): Live => ({
   questions: [],
 });
 
-async function mountDesktopConversation(sessionIds: readonly string[] = ["first", "second"]) {
+async function mountDesktopConversation(
+  sessionIds: readonly string[] = ["first", "second"],
+  accessOverrides: Partial<Access> = {},
+) {
   const streams = new Map<string, SessionStreamHandlers>();
   const closeStream = vi.fn<(id: string) => void>();
   const bridge: ConversationClientBridge = {
@@ -71,6 +75,7 @@ async function mountDesktopConversation(sessionIds: readonly string[] = ["first"
               bootId: "boot",
               experimentalEnabled: true,
               device: { id: "test", send: true, approve: true, manage: true },
+              ...accessOverrides,
             }
           : operation === "catalog"
             ? {
@@ -1350,5 +1355,468 @@ describe("online degradation state machine and single-fail mutation guard", () =
     const singleFailMutant = runTransientBlipWithRecovery(1);
     expect(singleFailMutant.degradedOnSingleFailure).toBe(true);
     expect(singleFailMutant.onlineAfterSingleFailure).toBe(false);
+  });
+
+  it("P2-1: stale active or warm probe /access never overwrites newer same-generation access accepted via notification, deduplicates in-flight refresh, and ignores switched selection", async () => {
+    const approvedAccess = (send: boolean, bootId = "boot"): Access => ({
+      status: "approved",
+      protocolVersion: 2,
+      csrfToken: send ? "csrf-send" : "csrf-readonly",
+      bootId,
+      experimentalEnabled: true,
+      device: { id: "test", name: "Test", send, approve: true, manage: true },
+    });
+
+    // Subcase A: active probe /access hangs -> catalog access-changed accepts send:false -> stale probe delivers send:true
+    // while any follow-up normal /access hangs -> controller MUST stay send:false (never revert to send:true!).
+    const hostActive = await mountDesktopConversation();
+    await hostActive.openFirstOnline();
+    vi.useFakeTimers();
+
+    const activeProbeAccess = deferred<Access>();
+    let probeCallsA = 0;
+    let notificationAccessDelivered = false;
+    const accessSpyA = vi
+      .spyOn(hostActive.client, "access")
+      .mockImplementation((_signal, options) => {
+        if (options) {
+          probeCallsA += 1;
+          return probeCallsA === 1 ? activeProbeAccess.promise : new Promise<never>(() => {});
+        }
+        if (!notificationAccessDelivered) return Promise.resolve(approvedAccess(true));
+        return new Promise<never>(() => {});
+      });
+    vi.spyOn(hostActive.client, "live")
+      .mockRejectedValueOnce(new ApiError(503, "transient_active_probe_trigger"))
+      .mockImplementation(() => new Promise<never>(() => {}));
+
+    await act(async () => {
+      await hostActive.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(accessSpyA).toHaveBeenCalledTimes(2); // initial refresh + isolated active probe
+
+    // Catalog stream delivers access-changed -> normal syncAccess accepts send:false, then subsequent normal reads hang.
+    accessSpyA.mockImplementation((_signal, options) => {
+      if (options) {
+        probeCallsA += 1;
+        return probeCallsA === 1 ? activeProbeAccess.promise : new Promise<never>(() => {});
+      }
+      if (!notificationAccessDelivered) {
+        notificationAccessDelivered = true;
+        return Promise.resolve(approvedAccess(false));
+      }
+      return new Promise<never>(() => {});
+    });
+    await act(async () => {
+      hostActive.streams.get("")!.event("access-changed", "{}");
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(hostActive.controller().access?.device?.send).toBe(false);
+
+    // Now the earlier hanging active probe returns stale send:true -> MUST NOT revert send:false!
+    await act(async () => {
+      activeProbeAccess.resolve(approvedAccess(true));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(hostActive.controller().access?.device?.send).toBe(false);
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Subcase B: warm probe /access hangs -> catalog access-changed accepts send:false -> stale warm probe delivers send:true.
+    const hostWarm = await mountDesktopConversation();
+    await hostWarm.openFirstOnline();
+    await act(async () => {
+      await hostWarm.controller().choose("second");
+    });
+    hostWarm.emit(0, "snapshot", { live: live("second") }, "second");
+    hostWarm.ready(0, "second");
+    vi.useFakeTimers();
+
+    vi.spyOn(hostWarm.client, "live").mockRejectedValue(new ApiError(503, "degrade_b"));
+    await act(async () => {
+      await hostWarm.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(hostWarm.controller().online).toBe(false);
+
+    const warmProbeAccess = deferred<Access>();
+    let warmNotifDelivered = false;
+    vi.spyOn(hostWarm.client, "access").mockImplementation((_signal, options) => {
+      if (options) return warmProbeAccess.promise;
+      if (!warmNotifDelivered) {
+        warmNotifDelivered = true;
+        return Promise.resolve(approvedAccess(false));
+      }
+      return new Promise<never>(() => {});
+    });
+
+    await act(async () => {
+      await hostWarm.controller().choose("first");
+    });
+    expect(hostWarm.controller().selected).toBe("first");
+
+    // Notification updates canonical access to send:false while warm probe is still hanging.
+    await act(async () => {
+      hostWarm.streams.get("")!.event("access-changed", "{}");
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(hostWarm.controller().access?.device?.send).toBe(false);
+
+    // Late stale warm probe delivers send:true -> MUST NOT revert send:false or open controls!
+    await act(async () => {
+      warmProbeAccess.resolve(approvedAccess(true));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(hostWarm.controller().access?.device?.send).toBe(false);
+    expect(hostWarm.controller().controlReady).toBe(false);
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Subcase C: normal refresh in-flight with hanging /access -> probe delivers downgrade send:false first ->
+    // single /catalog and single /live run, and late normal /access (send:true) neither rolls back nor duplicates reads.
+    const hostInflight = await mountDesktopConversation();
+    await hostInflight.openFirstOnline();
+    vi.useFakeTimers();
+
+    const normalAccessFlight = deferred<Access>();
+    const probeAccessFlight = deferred<Access>();
+    vi.spyOn(hostInflight.client, "live")
+      .mockRejectedValueOnce(new ApiError(503, "arm_probe"))
+      .mockResolvedValue(live("first", 2));
+    await act(async () => {
+      await hostInflight.controller().refresh(false);
+    });
+
+    vi.spyOn(hostInflight.client, "access").mockImplementation((_signal, options) => {
+      if (options) return probeAccessFlight.promise;
+      return normalAccessFlight.promise;
+    });
+    const catalogSpy = vi.spyOn(hostInflight.client, "catalog");
+    const liveSpyC = vi.spyOn(hostInflight.client, "live").mockResolvedValue(live("first", 3));
+    catalogSpy.mockClear();
+    liveSpyC.mockClear();
+
+    // Start normal refresh at t=500ms (hangs on normalAccessFlight); probe starts at t=1,000ms.
+    let inflightRefresh!: Promise<void>;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+      inflightRefresh = hostInflight.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    // Probe delivers send:false first; then hung normalAccessFlight resolves with old send:true.
+    await act(async () => {
+      probeAccessFlight.resolve(approvedAccess(false));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      normalAccessFlight.resolve(approvedAccess(true));
+      await inflightRefresh;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(hostInflight.controller().access?.device?.send).toBe(false);
+    expect(catalogSpy).toHaveBeenCalledTimes(1);
+    expect(liveSpyC).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Subcase D: selection switched before hanging probe returns -> probe scope change is ignored for dead selection.
+    const hostSwitch = await mountDesktopConversation();
+    await hostSwitch.openFirstOnline();
+    vi.useFakeTimers();
+
+    const switchedProbe = deferred<Access>();
+    vi.spyOn(hostSwitch.client, "live")
+      .mockRejectedValueOnce(new ApiError(503, "arm_switch_probe"))
+      .mockResolvedValue(live("second", 1));
+    await act(async () => {
+      await hostSwitch.controller().refresh(false);
+    });
+    vi.spyOn(hostSwitch.client, "access").mockImplementation((_signal, options) => {
+      if (options) return switchedProbe.promise;
+      return Promise.resolve(approvedAccess(true));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    await act(async () => {
+      await hostSwitch.controller().choose("second");
+    });
+    await act(async () => {
+      switchedProbe.resolve(approvedAccess(false, "boot-2"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(hostSwitch.controller().selected).toBe("second");
+    expect(hostSwitch.controller().access?.bootId).toBe("boot");
+    expect(hostSwitch.controller().access?.device?.send).toBe(true);
+  });
+
+  it("P2-2: older-protocol host without protocolVersion degrades on sustained /live 503 instead of resetting every second", async () => {
+    const host = await mountDesktopConversation(["first", "second"], {
+      protocolVersion: undefined,
+    });
+    await act(async () => {
+      await host.controller().choose("first");
+    });
+    expect(host.controller().online).toBe(true);
+    vi.useFakeTimers();
+
+    const catalogSpy = vi.spyOn(host.client, "catalog");
+    const liveSpy = vi
+      .spyOn(host.client, "live")
+      .mockRejectedValue(new ApiError(503, "old_protocol_live_503"));
+    catalogSpy.mockClear();
+    liveSpy.mockClear();
+
+    await act(async () => {
+      await host.controller().refresh(false);
+    });
+    expect(host.controller().online).toBe(true);
+
+    // Sustained fast-fail /live 503 with healthy unchanged old-protocol /access MUST degrade in 2s and show banner at 4s.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_200);
+    });
+    expect(host.controller().online).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(screen.getByText(host.bannerText())).toBeVisible();
+
+    // Advance out to 20s: must NOT loop 21 /live + 21 /catalog requests!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(16_000);
+    });
+    expect(host.controller().online).toBe(false);
+    expect(catalogSpy.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(liveSpy.mock.calls.length).toBeLessThanOrEqual(4);
+  });
+
+  it("P2-3: opening read shares one-shot busy handling across both completion orders without re-locking recovered controls", async () => {
+    // Order A: history returns 409 first, sibling /live returns 409 late after automatic refresh + stream ready recovered controls.
+    const hostHistFirst = await mountDesktopConversation();
+    await hostHistFirst.openFirstOnline();
+    vi.useFakeTimers();
+
+    const slowOpeningLive = deferred<Live>();
+    const liveSpyA = vi
+      .spyOn(hostHistFirst.client, "live")
+      .mockReturnValueOnce(slowOpeningLive.promise)
+      .mockResolvedValueOnce(live("second", 2))
+      .mockImplementation(() => new Promise<never>(() => {}));
+    vi.spyOn(hostHistFirst.client, "events")
+      .mockRejectedValueOnce(new ApiError(409, "operation_busy"))
+      .mockResolvedValue(page("second history"));
+
+    act(() => {
+      void hostHistFirst.controller().choose("second");
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    hostHistFirst.emit(0, "snapshot", { live: live("second", 2) }, "second");
+    hostHistFirst.ready(0, "second");
+    expect(hostHistFirst.controller().controlReady).toBe(true);
+    const liveCallsBeforeLateBusyA = liveSpyA.mock.calls.length;
+
+    // Late sibling /live from the same opening read now rejects with 409 operation_busy -> MUST NOT re-lock controls or start a 3rd /live!
+    await act(async () => {
+      slowOpeningLive.reject(new ApiError(409, "operation_busy"));
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(hostHistFirst.controller().controlReady).toBe(true);
+    expect(liveSpyA.mock.calls.length).toBe(liveCallsBeforeLateBusyA);
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Order B: /live returns 409 first, sibling history returns 409 late after automatic refresh + stream ready recovered controls.
+    const hostLiveFirst = await mountDesktopConversation();
+    await hostLiveFirst.openFirstOnline();
+    vi.useFakeTimers();
+
+    const slowOpeningEvents = deferred<ConversationEventPage>();
+    const liveSpyB = vi
+      .spyOn(hostLiveFirst.client, "live")
+      .mockRejectedValueOnce(new ApiError(409, "operation_busy"))
+      .mockResolvedValueOnce(live("second", 2))
+      .mockImplementation(() => new Promise<never>(() => {}));
+    vi.spyOn(hostLiveFirst.client, "events")
+      .mockReturnValueOnce(slowOpeningEvents.promise)
+      .mockResolvedValue(page("second history"));
+
+    await act(async () => {
+      await hostLiveFirst.controller().choose("second");
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    hostLiveFirst.emit(0, "snapshot", { live: live("second", 2) }, "second");
+    hostLiveFirst.ready(0, "second");
+    expect(hostLiveFirst.controller().controlReady).toBe(true);
+    const liveCallsBeforeLateBusyB = liveSpyB.mock.calls.length;
+
+    // Late sibling events from the same opening read now rejects with 409 operation_busy -> MUST NOT re-lock controls or start a 3rd /live!
+    await act(async () => {
+      slowOpeningEvents.reject(new ApiError(409, "operation_busy"));
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(hostLiveFirst.controller().controlReady).toBe(true);
+    expect(liveSpyB.mock.calls.length).toBe(liveCallsBeforeLateBusyB);
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Non-busy terminal error on sibling after busy is still handled normally (access_ended).
+    const hostTerminal = await mountDesktopConversation();
+    await hostTerminal.openFirstOnline();
+    vi.useFakeTimers();
+    const terminalLive = deferred<Live>();
+    vi.spyOn(hostTerminal.client, "live")
+      .mockReturnValueOnce(terminalLive.promise)
+      .mockResolvedValue(live("second", 2));
+    vi.spyOn(hostTerminal.client, "events")
+      .mockRejectedValueOnce(new ApiError(409, "operation_busy"))
+      .mockResolvedValue(page("second history"));
+
+    act(() => {
+      void hostTerminal.controller().choose("second");
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      terminalLive.reject(new ApiError(401, "access_ended"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(hostTerminal.controller().access?.status).toBe("ended");
+  });
+
+  it("P2-4: releasing a physical probe IPC slot wakes the waiting current-generation warm verification and respects switch cancellation", async () => {
+    const host = await mountDesktopConversation(["first", "second", "third"]);
+    await host.openFirstOnline();
+    await act(async () => {
+      await host.controller().choose("second");
+    });
+    host.emit(0, "snapshot", { live: live("second") }, "second");
+    host.ready(0, "second");
+    vi.useFakeTimers();
+
+    // Degrade session B while its active probe /live IPC stays unsettled past the 8s window.
+    const hangingActiveProbeLive = deferred<Live>();
+    vi.spyOn(host.client, "live")
+      .mockRejectedValueOnce(new ApiError(503, "b_initial_503"))
+      .mockReturnValueOnce(hangingActiveProbeLive.promise)
+      .mockResolvedValue(live("third", 1));
+
+    await act(async () => {
+      await host.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(1_000); // active probe starts & occupies physical slot (1/1)
+      await vi.advanceTimersByTimeAsync(7_200); // 8s deadline degrades B offline while IPC is still unsettled
+    });
+    expect(host.controller().online).toBe(false);
+
+    const accessSpy = vi.spyOn(host.client, "access");
+    accessSpy.mockClear();
+
+    // Warm revisit to A while B's physical IPC still holds the slot -> 0 /access sent yet, A stays offline & queued.
+    await act(async () => {
+      await host.controller().choose("first");
+    });
+    expect(host.controller().selected).toBe("first");
+    expect(host.controller().online).toBe(false);
+    expect(accessSpy).not.toHaveBeenCalled();
+
+    // Now B's hanging physical probe IPC settles -> slot frees -> wakes waiting warm verification for A!
+    await act(async () => {
+      hangingActiveProbeLive.resolve(live("second", 2));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(accessSpy).toHaveBeenCalledTimes(1);
+    expect(host.controller().online).toBe(true);
+    expect(host.controller().controlReady).toBe(true);
+    expect(screen.queryByText(host.bannerText())).toBeNull();
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Switch cancellation fence: if user switches away from waiting warm A to cold C before slot frees,
+    // releasing the slot MUST NOT trigger warm verification for dead selection A.
+    const hostCancel = await mountDesktopConversation(["first", "second", "third"]);
+    await hostCancel.openFirstOnline();
+    await act(async () => {
+      await hostCancel.controller().choose("second");
+    });
+    hostCancel.emit(0, "snapshot", { live: live("second") }, "second");
+    hostCancel.ready(0, "second");
+    vi.useFakeTimers();
+
+    const hangingProbeCancel = deferred<Live>();
+    const liveCancelSpy = vi
+      .spyOn(hostCancel.client, "live")
+      .mockRejectedValueOnce(new ApiError(503, "b_cancel_503"))
+      .mockReturnValueOnce(hangingProbeCancel.promise)
+      .mockImplementation(() => new Promise<never>(() => {}));
+
+    await act(async () => {
+      await hostCancel.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(8_200);
+    });
+    expect(hostCancel.controller().online).toBe(false);
+
+    const accessCancelSpy = vi.spyOn(hostCancel.client, "access");
+    accessCancelSpy.mockClear();
+
+    await act(async () => {
+      await hostCancel.controller().choose("first"); // queues waiter for A
+    });
+    expect(accessCancelSpy).not.toHaveBeenCalled();
+
+    // Switch away to cold "third" before B's IPC settles -> cancels A's waiter!
+    liveCancelSpy.mockImplementation(() => new Promise<never>(() => {}));
+    act(() => {
+      void hostCancel.controller().choose("third");
+    });
+    await act(async () => {
+      hangingProbeCancel.resolve(live("second", 2));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(hostCancel.controller().selected).toBe("third");
+    expect(accessCancelSpy).not.toHaveBeenCalled();
   });
 });

@@ -8,6 +8,7 @@ import {
   type SetStateAction,
 } from "react";
 import { ApiError, type Access, type WebClient } from "@agentkib/web-client";
+import { capabilityAccessBinding } from "../../use-session-capabilities";
 import { warmSessionAuthority } from "../../warm-session-stream";
 
 /**
@@ -56,9 +57,24 @@ export interface OnlineDegradationTracker {
   isPending: () => boolean;
 }
 
+export interface AccessProbeTicket {
+  epoch: number;
+  commitEpoch: number;
+  imageRevision: number;
+  retentionRevision: number | undefined;
+  needsFreshImageRead: boolean;
+  generation: number;
+  selection: string;
+}
+
+export interface PreloadedProbeAccess {
+  access: Access;
+  ticket: AccessProbeTicket;
+}
+
 export interface OnlineDegradationCallbacks {
   onFatalError?: (error: unknown, generation: number) => void;
-  onAccessScopeChanged?: (access: Access, generation: number) => void;
+  onAccessScopeChanged?: (preloaded: PreloadedProbeAccess, generation: number) => void;
   onWarmVerified?: (generation: number) => void;
 }
 
@@ -156,14 +172,36 @@ function validateProbeAccess(access: Access) {
   if (access.status !== "approved") throw new Error("access_not_approved");
 }
 
+function accessScopeKey(access: Access | undefined): string | undefined {
+  if (access?.status !== "approved") return undefined;
+  return JSON.stringify([
+    capabilityAccessBinding(access),
+    access.accountLogin?.bound,
+    access.accountLogin?.accountId,
+    access.historySearchScope,
+    access.historySearch,
+  ]);
+}
+
+/**
+ * Checks whether an approved access payload preserves the exact same scope,
+ * including older hosts that omit `protocolVersion`.
+ */
+function sameAccessScope(current: Access | undefined, next: Access): boolean {
+  const currentKey = accessScopeKey(current);
+  const nextKey = accessScopeKey(next);
+  return currentKey !== undefined && currentKey === nextKey;
+}
+
+/**
+ * Checks both v2 warm-stream reuse eligibility (`warmSessionAuthority`) and
+ * unchanged access scope.
+ */
 function sameWarmAccessScope(current: Access | undefined, next: Access): boolean {
   const currentAuth = warmSessionAuthority(current, 0);
   const nextAuth = warmSessionAuthority(next, 0);
   if (!currentAuth || currentAuth !== nextAuth) return false;
-  return (
-    current?.historySearchScope === next.historySearchScope &&
-    current?.historySearch === next.historySearch
-  );
+  return sameAccessScope(current, next);
 }
 
 function isFatalProbeError(error: unknown): boolean {
@@ -189,6 +227,8 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
   warmStreams: { discardParked: () => void },
   setControlReady: Dispatch<SetStateAction<boolean>>,
   controlsAvailable: () => boolean,
+  captureAccessTicket: () => AccessProbeTicket,
+  isAccessTicketCurrent: (ticket: AccessProbeTicket) => boolean,
 ) {
   const onlineRef = useRef(false);
   const offlineCauseRef = useRef<OfflineCause>("none");
@@ -207,14 +247,22 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
   const physicalProbesInFlightRef = useRef(0);
   const warmVerifyGenRef = useRef<number | undefined>(undefined);
   const warmVerifyCancelRef = useRef<(() => void) | undefined>(undefined);
+  const pendingWarmWaiterRef = useRef<{ generation: number; sessionId: string } | undefined>(
+    undefined,
+  );
   const callbacksRef = useRef<OnlineDegradationCallbacks>({});
   const controlsAvailableRef = useRef(controlsAvailable);
+  const captureAccessTicketRef = useRef(captureAccessTicket);
+  const isAccessTicketCurrentRef = useRef(isAccessTicketCurrent);
   useEffect(() => {
     controlsAvailableRef.current = controlsAvailable;
+    captureAccessTicketRef.current = captureAccessTicket;
+    isAccessTicketCurrentRef.current = isAccessTicketCurrent;
   });
   const recordFailureRef = useRef<(g: number) => void>(() => {});
   const scheduleProbeRef = useRef<(g: number, fromBusy?: boolean) => void>(() => {});
   const markDegradedRef = useRef<() => void>(() => {});
+  const beginWarmVerificationRef = useRef<(g: number) => void>(() => {});
 
   const cancelProbe = useCallback(() => {
     if (probeDelayTimerRef.current !== undefined) {
@@ -240,6 +288,7 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
     warmVerifyCancelRef.current?.();
     warmVerifyCancelRef.current = undefined;
     warmVerifyGenRef.current = undefined;
+    pendingWarmWaiterRef.current = undefined;
   }, []);
 
   const clearDegradationEvidence = useCallback(() => {
@@ -300,11 +349,28 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
     [cancelDeadline, generation],
   );
 
+  const releasePhysicalProbeSlot = useCallback(() => {
+    physicalProbesInFlightRef.current = Math.max(0, physicalProbesInFlightRef.current - 1);
+    if (physicalProbesInFlightRef.current > 0) return;
+    const waiter = pendingWarmWaiterRef.current;
+    if (!waiter) return;
+    pendingWarmWaiterRef.current = undefined;
+    if (
+      onlineRef.current ||
+      generation.current !== waiter.generation ||
+      warmVerifyGenRef.current !== waiter.generation ||
+      selection.current !== waiter.sessionId
+    )
+      return;
+    beginWarmVerificationRef.current(waiter.generation);
+  }, [generation, selection]);
+
   const runActiveProbe = useCallback(
     async (g: number) => {
       if (!onlineRef.current || generation.current !== g || armedGenerationRef.current !== g)
         return;
       const probedSession = selection.current;
+      const ticket = captureAccessTicketRef.current();
       const abort = new AbortController();
       let cancelled = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -321,12 +387,15 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       // Passing explicit `{}` isolates LAN `/access` from shared `accessFlight`
       // so probe aborts/timeouts can never cancel a concurrent user refresh.
       const probeRead = (async (): Promise<
-        { status: "ok" } | { status: "busy" } | { status: "scope-changed"; access: Access }
+        | { status: "ok" }
+        | { status: "busy" }
+        | { status: "superseded" }
+        | { status: "scope-changed"; access: Access }
       > => {
         const access = await client.access(abort.signal, {});
         validateProbeAccess(access);
-        if (!sameWarmAccessScope(accessRef.current, access))
-          return { status: "scope-changed", access };
+        if (!isAccessTicketCurrentRef.current(ticket)) return { status: "superseded" };
+        if (!sameAccessScope(accessRef.current, access)) return { status: "scope-changed", access };
         if (probedSession) {
           try {
             await client.live(probedSession, abort.signal);
@@ -339,14 +408,12 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
         return { status: "ok" };
       })();
       physicalProbesInFlightRef.current += 1;
-      const settlePhysical = () => {
-        physicalProbesInFlightRef.current = Math.max(0, physicalProbesInFlightRef.current - 1);
-      };
-      probeRead.then(settlePhysical, settlePhysical);
+      probeRead.then(releasePhysicalProbeSlot, releasePhysicalProbeSlot);
 
       const outcome = await new Promise<
         | { status: "ok" }
         | { status: "busy" }
+        | { status: "superseded" }
         | { status: "scope-changed"; access: Access }
         | { status: "timeout" }
         | { status: "error"; error: unknown }
@@ -384,14 +451,25 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       )
         return;
 
+      if (outcome.status === "superseded") {
+        // A newer canonical `syncAccess` already ran or started after this probe was issued;
+        // never overwrite newer authorization with this stale response.
+        scheduleProbeRef.current(g, false);
+        return;
+      }
+
       if (outcome.status === "ok") {
         clearDegradationEvidence();
         return;
       }
 
       if (outcome.status === "scope-changed") {
+        if (!isAccessTicketCurrentRef.current(ticket)) {
+          scheduleProbeRef.current(g, false);
+          return;
+        }
         clearDegradationEvidence();
-        callbacksRef.current.onAccessScopeChanged?.(outcome.access, g);
+        callbacksRef.current.onAccessScopeChanged?.({ access: outcome.access, ticket }, g);
         return;
       }
 
@@ -415,7 +493,7 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
 
       recordFailureRef.current(g);
     },
-    [accessRef, clearDegradationEvidence, client, generation, selection],
+    [accessRef, clearDegradationEvidence, client, generation, releasePhysicalProbeSlot, selection],
   );
 
   const scheduleProbe = useCallback(
@@ -526,11 +604,18 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
   const beginWarmVerification = useCallback(
     (g: number) => {
       if (onlineRef.current || g !== generation.current) return;
+      const targetSession = selection.current;
+      if (!targetSession) return;
       cancelWarmVerification();
       warmVerifyGenRef.current = g;
-      // Share the physical flight budget with active probes so hanging desktop IPCs never pile up.
-      if (physicalProbesInFlightRef.current > 0) return;
+      // Share the physical flight budget with active probes so hanging desktop IPCs never pile up;
+      // register at most one current-generation waiter to resume as soon as the slot frees.
+      if (physicalProbesInFlightRef.current > 0) {
+        pendingWarmWaiterRef.current = { generation: g, sessionId: targetSession };
+        return;
+      }
 
+      const ticket = captureAccessTicketRef.current();
       const abort = new AbortController();
       let cancelled = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -545,22 +630,21 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       warmVerifyCancelRef.current = cancel;
 
       const verifyRead = (async (): Promise<
-        { status: "ok" } | { status: "scope-changed"; access: Access }
+        { status: "ok" } | { status: "superseded" } | { status: "scope-changed"; access: Access }
       > => {
         const access = await client.access(abort.signal, {});
         validateProbeAccess(access);
+        if (!isAccessTicketCurrentRef.current(ticket)) return { status: "superseded" };
         if (!sameWarmAccessScope(accessRef.current, access))
           return { status: "scope-changed", access };
         return { status: "ok" };
       })();
       physicalProbesInFlightRef.current += 1;
-      const settlePhysical = () => {
-        physicalProbesInFlightRef.current = Math.max(0, physicalProbesInFlightRef.current - 1);
-      };
-      verifyRead.then(settlePhysical, settlePhysical);
+      verifyRead.then(releasePhysicalProbeSlot, releasePhysicalProbeSlot);
 
       void new Promise<
         | { status: "ok" }
+        | { status: "superseded" }
         | { status: "scope-changed"; access: Access }
         | { status: "timeout" }
         | { status: "error"; error: unknown }
@@ -589,15 +673,21 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       }).then((outcome) => {
         if (warmVerifyCancelRef.current === cancel) warmVerifyCancelRef.current = undefined;
         if (cancelled || generation.current !== g || warmVerifyGenRef.current !== g) return;
+        if (outcome.status === "superseded") {
+          warmVerifyGenRef.current = undefined;
+          return;
+        }
         if (outcome.status === "ok") {
           warmVerifyGenRef.current = undefined;
+          if (!isAccessTicketCurrentRef.current(ticket)) return;
           setOnline(true);
           callbacksRef.current.onWarmVerified?.(g);
           return;
         }
         if (outcome.status === "scope-changed") {
           warmVerifyGenRef.current = undefined;
-          callbacksRef.current.onAccessScopeChanged?.(outcome.access, g);
+          if (!isAccessTicketCurrentRef.current(ticket)) return;
+          callbacksRef.current.onAccessScopeChanged?.({ access: outcome.access, ticket }, g);
           return;
         }
         if (outcome.status === "error" && isFatalProbeError(outcome.error)) {
@@ -606,7 +696,15 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
         }
       });
     },
-    [accessRef, cancelWarmVerification, client, generation, setOnline],
+    [
+      accessRef,
+      cancelWarmVerification,
+      client,
+      generation,
+      releasePhysicalProbeSlot,
+      selection,
+      setOnline,
+    ],
   );
 
   const createWarmResume = useCallback(
@@ -642,6 +740,10 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
     scheduleProbeRef.current = scheduleProbe;
   }, [scheduleProbe]);
 
+  useEffect(() => {
+    beginWarmVerificationRef.current = beginWarmVerification;
+  }, [beginWarmVerification]);
+
   useEffect(() => () => clearDegradationEvidence(), [clearDegradationEvidence]);
 
   return useMemo(
@@ -663,6 +765,7 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       warmStreams,
       setControlReady,
       controlsAvailableRef,
+      isAccessTicketCurrentRef,
     }),
     [
       beginWarmVerification,
@@ -694,9 +797,16 @@ export function useOnlineDegradationSync(
     | "warmStreams"
     | "setControlReady"
     | "controlsAvailableRef"
+    | "isAccessTicketCurrentRef"
   >,
-  syncAccess: (stillCurrent?: () => boolean, preloaded?: Access) => Promise<Access | undefined>,
-  refresh: (manual?: boolean, preserveHistory?: boolean) => Promise<void>,
+  refresh: (
+    manual?: boolean,
+    preserveHistory?: boolean,
+    initial?: boolean,
+    signal?: AbortSignal,
+    approvalTrigger?: never,
+    preloadedAccess?: PreloadedProbeAccess,
+  ) => Promise<void>,
   fail: (error: unknown, g?: number) => void,
 ) {
   useEffect(
@@ -707,17 +817,15 @@ export function useOnlineDegradationSync(
           if (g === net.generation.current && net.controlsAvailableRef.current())
             net.setControlReady(true);
         },
-        onAccessScopeChanged: (next, g) => {
+        onAccessScopeChanged: (preloaded, g) => {
+          if (!net.isAccessTicketCurrentRef.current(preloaded.ticket)) return;
           net.warmStreams.discardParked();
           net.setControlReady(false);
-          void syncAccess(undefined, next)
-            .then((accepted) => {
-              if (accepted?.status === "approved" && net.selection.current)
-                void refresh(false, false);
-            })
-            .catch((error) => fail(error, g));
+          void refresh(false, false, false, undefined, undefined, preloaded).catch((error) =>
+            fail(error, g),
+          );
         },
       }),
-    [fail, net, refresh, syncAccess],
+    [fail, net, refresh],
   );
 }

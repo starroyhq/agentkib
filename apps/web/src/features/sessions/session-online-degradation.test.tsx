@@ -776,4 +776,303 @@ describe("LAN probe abort isolation from user refreshes", () => {
     expect(host.getAccessAbortedCount()).toBe(1);
     expect(host.getAccessResolvedCount()).toBeGreaterThanOrEqual(1);
   });
+
+  it("P2-1 (real WebClient LAN): probe downgrade ahead of a hanging LAN business refresh finishes with one /catalog, one /live, and no rollback", async () => {
+    const encoder = new TextEncoder();
+    const sseStreams: Array<{ push: (chunk: string) => void; close: () => void }> = [];
+    let catalogCalls = 0;
+    let liveCalls = 0;
+    let liveRejectOnce = false;
+    let interceptAccess = false;
+    let accessCount = 0;
+    let resolveFirstAccess!: (response: Response) => void;
+    let resolveSecondAccess!: (response: Response) => void;
+
+    const accessPayload = (send: boolean) => ({
+      status: "approved",
+      protocolVersion: 2,
+      csrfToken: send ? "lan-csrf-1" : "lan-csrf-2",
+      bootId: "boot",
+      bearerToken: "synthetic-lan-token",
+      experimentalEnabled: true,
+      device: { id: "paired-browser", send, approve: true, manage: true },
+    });
+
+    const jsonResponse = (data: unknown, status = 200) =>
+      new Response(JSON.stringify(data), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+
+    const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/web/v1/info")) {
+        return jsonResponse({
+          protocolVersion: 1,
+          conversationProtocolVersion: 2,
+          transport: "lan",
+          capabilities: { read: true, send: true, approve: true },
+        });
+      }
+      if (url.includes("/api/web/v1/access")) {
+        if (!interceptAccess) return jsonResponse(accessPayload(true));
+        accessCount += 1;
+        const idx = accessCount;
+        return await new Promise<Response>((resolve, reject) => {
+          const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+          if (init?.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init?.signal?.addEventListener("abort", onAbort, { once: true });
+          if (idx === 1) resolveFirstAccess = resolve;
+          else if (idx === 2) resolveSecondAccess = resolve;
+          else resolve(jsonResponse(accessPayload(false)));
+        });
+      }
+      if (url.includes("/api/web/v1/catalog")) {
+        catalogCalls += 1;
+        return jsonResponse({
+          indexEnabled: true,
+          sessions: ["first", "second"].map((sessionId) => ({
+            id: sessionId,
+            agent: "claude-code",
+            workspace_id: "workspace",
+            availability: "readable",
+            archived: false,
+            sidechain: false,
+          })),
+        });
+      }
+      if (url.includes("/api/web/v1/events")) {
+        const id = new URL(url).searchParams.get("sessionId") ?? "first";
+        return jsonResponse(page(`${id} history`));
+      }
+      if (url.includes("/api/web/v1/live")) {
+        liveCalls += 1;
+        if (liveRejectOnce) {
+          liveRejectOnce = false;
+          return jsonResponse({ error: "request_failed" }, 503);
+        }
+        const id = new URL(url).searchParams.get("sessionId") ?? "first";
+        return jsonResponse(live(id));
+      }
+      if (url.includes("/api/web/v1/stream")) {
+        let streamController!: ReadableStreamDefaultController<Uint8Array>;
+        const body = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            streamController = ctrl;
+          },
+        });
+        sseStreams.push({
+          push: (chunk) => streamController.enqueue(encoder.encode(chunk)),
+          close: () => streamController.close(),
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const client = new WebClient(transport, {
+      type: "lan-http",
+      origin: "http://192.168.1.25:4321",
+    });
+    const currentRef: { current: SessionController | undefined } = { current: undefined };
+    function Harness() {
+      const controller = useSessionController({ client, embedded: true });
+      useLayoutEffect(() => {
+        currentRef.current = controller;
+      });
+      return (
+        <SessionReader
+          session={controller}
+          agent="Claude Code"
+          addContextLabel="Add context"
+          explainReason={(reason) => reason}
+          composerBanner={false}
+          queue={{}}
+          Transcript={() => null}
+          Operations={() => null}
+          Composer={() => null}
+          ContextUsage={() => null}
+        />
+      );
+    }
+
+    render(<Harness />);
+    const controller = () => currentRef.current!;
+    await waitFor(() => expect(controller().sessions).toHaveLength(2));
+    await act(async () => {
+      await controller().choose("first");
+    });
+    await waitFor(() => expect(sseStreams.length).toBeGreaterThanOrEqual(1));
+    await act(async () => {
+      sseStreams[sseStreams.length - 1]!.push(
+        `event: session-event\ndata: ${JSON.stringify({
+          protocolVersion: 2,
+          subscriptionId: "first",
+          sessionId: "first",
+          runtimeBootId: "runtime",
+          epoch: "epoch",
+          seq: 0,
+          cursor: "cursor-0",
+          type: "snapshot",
+          payload: { live: live("first", 1) },
+        })}\n\nevent: session-ready\ndata: ${JSON.stringify({ cursor: "cursor-0" })}\n\n`,
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(controller().online).toBe(true));
+
+    vi.useFakeTimers();
+    liveRejectOnce = true;
+    await act(async () => {
+      await controller().refresh(false);
+    });
+
+    // Now arm LAN interception: business refresh starts at t=500ms (access #1), probe starts at t=1,000ms (access #2).
+    interceptAccess = true;
+    catalogCalls = 0;
+    liveCalls = 0;
+    let businessRefresh!: Promise<void>;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+      businessRefresh = controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(accessCount).toBe(2);
+
+    // Probe (#2) delivers downgrade send:false FIRST; then hung business LAN read (#1) delivers old send:true.
+    await act(async () => {
+      resolveSecondAccess(jsonResponse(accessPayload(false)));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      resolveFirstAccess(jsonResponse(accessPayload(true)));
+      await businessRefresh;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(controller().access?.device?.send).toBe(false);
+    expect(catalogCalls).toBe(1);
+    expect(liveCalls).toBe(1);
+  });
+
+  it("P2-2 (real WebClient LAN): older-protocol host without protocolVersion degrades on sustained /live 503 instead of looping", async () => {
+    let catalogCalls = 0;
+    let liveCalls = 0;
+    let liveAlwaysFail = false;
+
+    const jsonResponse = (data: unknown, status = 200) =>
+      new Response(JSON.stringify(data), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+
+    const transport = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/web/v1/info")) {
+        return jsonResponse({
+          protocolVersion: 1,
+          transport: "lan",
+          capabilities: { read: true, send: true, approve: true },
+        });
+      }
+      if (url.includes("/api/web/v1/access")) {
+        return jsonResponse({
+          status: "approved",
+          csrfToken: "old-proto-csrf",
+          bootId: "old-boot",
+          bearerToken: "synthetic-lan-token",
+          experimentalEnabled: false,
+          device: { id: "paired-browser", send: true, approve: true, manage: true },
+        });
+      }
+      if (url.includes("/api/web/v1/catalog")) {
+        catalogCalls += 1;
+        return jsonResponse({
+          indexEnabled: true,
+          sessions: [
+            {
+              id: "first",
+              agent: "claude-code",
+              workspace_id: "workspace",
+              availability: "readable",
+              archived: false,
+              sidechain: false,
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/web/v1/events")) {
+        return jsonResponse(page("first history"));
+      }
+      if (url.includes("/api/web/v1/live")) {
+        liveCalls += 1;
+        if (liveAlwaysFail) return jsonResponse({ error: "request_failed" }, 503);
+        return jsonResponse(live("first"));
+      }
+      return jsonResponse({});
+    });
+
+    const client = new WebClient(transport, {
+      type: "lan-http",
+      origin: "http://192.168.1.25:4321",
+    });
+    const currentRef: { current: SessionController | undefined } = { current: undefined };
+    function Harness() {
+      const controller = useSessionController({ client, embedded: true });
+      useLayoutEffect(() => {
+        currentRef.current = controller;
+      });
+      return (
+        <SessionReader
+          session={controller}
+          agent="Claude Code"
+          addContextLabel="Add context"
+          explainReason={(reason) => reason}
+          composerBanner={false}
+          queue={{}}
+          Transcript={() => null}
+          Operations={() => null}
+          Composer={() => null}
+          ContextUsage={() => null}
+        />
+      );
+    }
+
+    render(<Harness />);
+    const controller = () => currentRef.current!;
+    await waitFor(() => expect(controller().sessions).toHaveLength(1));
+    await act(async () => {
+      await controller().choose("first");
+    });
+    expect(controller().online).toBe(true);
+
+    vi.useFakeTimers();
+    catalogCalls = 0;
+    liveCalls = 0;
+    liveAlwaysFail = true;
+
+    await act(async () => {
+      await controller().refresh(false);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_200);
+    });
+    expect(controller().online).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(18_000);
+    });
+    expect(controller().online).toBe(false);
+    expect(catalogCalls).toBeLessThanOrEqual(2);
+    expect(liveCalls).toBeLessThanOrEqual(4);
+  });
 });

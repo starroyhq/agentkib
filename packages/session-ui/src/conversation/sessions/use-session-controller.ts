@@ -80,7 +80,12 @@ import {
 import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
 import { useSessionForegroundRefresh } from "./use-session-foreground-refresh";
-import { useOnlineDegradation, useOnlineDegradationSync } from "./session-online-degradation";
+import {
+  useOnlineDegradation,
+  useOnlineDegradationSync,
+  type AccessProbeTicket,
+  type PreloadedProbeAccess,
+} from "./session-online-degradation";
 import { blockedWhileCompacting } from "./session-activity";
 import { settingsTurnLocked } from "../../session-settings-access";
 import {
@@ -500,6 +505,23 @@ export function useSessionController<Words extends ControllerWords>(
     accessRef = useRef<Access | undefined>(undefined),
     scroll = useRef<HTMLElement>(null),
     mutating = useRef<SessionMutation>(false);
+  const accessEpoch = useRef(0);
+  const accessCommitEpoch = useRef(0);
+  const accessFlight = useRef<Promise<Access | undefined> | undefined>(undefined);
+  const captureAccessTicket = (): AccessProbeTicket => ({
+    epoch: accessEpoch.current,
+    commitEpoch: accessCommitEpoch.current,
+    imageRevision: sessionImages.sessionImageRevision(client),
+    retentionRevision: retention?.revision,
+    needsFreshImageRead: sessionImages.needsFreshSessionImageAccess(client),
+    generation: generation.current,
+    selection: selection.current,
+  });
+  const isAccessTicketCurrent = (ticket: AccessProbeTicket) =>
+    ticket.epoch === accessEpoch.current &&
+    ticket.commitEpoch === accessCommitEpoch.current &&
+    ticket.generation === generation.current &&
+    ticket.selection === selection.current;
   const controlsAvailable = (version = accessRef.current?.protocolVersion, ignoreRefresh = false) =>
     streamReady.current &&
     !controlReconciliationPending.current &&
@@ -515,6 +537,8 @@ export function useSessionController<Words extends ControllerWords>(
     warmStreams,
     setControlReady,
     controlsAvailable,
+    captureAccessTicket,
+    isAccessTicketCurrent,
   );
   const { setOnline } = net;
   const { continuationDraft, takeContinuationDraft } = useContinuationDraft(selection, generation);
@@ -640,6 +664,8 @@ export function useSessionController<Words extends ControllerWords>(
   const refreshWake = useRef(0);
   const readContention = useRef({ version: 0, wake: 0 });
   const refreshFlight = useRef<{ generation: number; readiness: number } | undefined>(undefined);
+  const refreshSequence = useRef(0);
+  const probeSupersededBefore = useRef(0);
   const deferredRefresh = useRef<
     | {
         generation: number;
@@ -666,8 +692,6 @@ export function useSessionController<Words extends ControllerWords>(
     refreshWake.current++;
     resumeDeferredRefresh();
   }, [resumeDeferredRefresh]);
-  const accessEpoch = useRef(0);
-  const accessFlight = useRef<Promise<Access | undefined> | undefined>(undefined);
   useAppearance(locale, theme, accent, !embedded);
   const clear = useCallback(() => {
     warmStreams.clear();
@@ -904,6 +928,7 @@ export function useSessionController<Words extends ControllerWords>(
           experimentalEnabled: false,
         };
         accessRef.current = ended;
+        accessCommitEpoch.current++;
         setAccess(ended);
       } else if (e instanceof ApiError && e.code === "operation_busy") {
         // Reservation contention says nothing about connectivity. Keep readable
@@ -932,16 +957,36 @@ export function useSessionController<Words extends ControllerWords>(
   });
   const { read: readHistory, complete: completeHistoryRead } = history;
   const syncAccess = useCallback(
-    (stillCurrent?: () => boolean, preloaded?: Access) => {
+    (stillCurrent?: () => boolean, preloaded?: PreloadedProbeAccess) => {
+      if (preloaded) {
+        const { ticket } = preloaded;
+        if (
+          ticket.epoch !== accessEpoch.current ||
+          ticket.commitEpoch !== accessCommitEpoch.current ||
+          ticket.generation !== generation.current ||
+          ticket.selection !== selection.current
+        ) {
+          return ticket.generation === generation.current && ticket.selection === selection.current
+            ? (accessFlight.current ?? Promise.resolve(accessRef.current))
+            : Promise.resolve(undefined);
+        }
+      }
       const g = generation.current;
-      const epoch = ++accessEpoch.current;
       let imageRevision = sessionImages.sessionImageRevision(client);
+      const usePreloaded = Boolean(
+        preloaded &&
+        !preloaded.ticket.needsFreshImageRead &&
+        !sessionImages.needsFreshSessionImageAccess(client) &&
+        preloaded.ticket.imageRevision === imageRevision &&
+        preloaded.ticket.retentionRevision === retention?.revision,
+      );
+      const epoch = ++accessEpoch.current;
       const flight = (async () => {
         for (let imageAttempt = 0; ; imageAttempt++) {
           const revision = retention?.revision;
           let next: Access;
           try {
-            if (preloaded && !imageAttempt) next = preloaded;
+            if (usePreloaded && preloaded && !imageAttempt) next = preloaded.access;
             else next = await sessionImages.readSessionImageAccess(client);
           } catch (error) {
             if (g !== generation.current) return;
@@ -992,6 +1037,7 @@ export function useSessionController<Words extends ControllerWords>(
             next.status === "approved" ? retention?.revision : undefined;
           sessionImages.acceptSessionImageAccess(client, next);
           accessRef.current = next;
+          accessCommitEpoch.current++;
           observeForkNavigation();
           if (isLan && next.status === "ended") client.reset();
           setAccess(next);
@@ -1217,8 +1263,17 @@ export function useSessionController<Words extends ControllerWords>(
       initial = false,
       signal?: AbortSignal,
       approvalTrigger?: Live,
+      preloadedAccess?: PreloadedProbeAccess,
     ): Promise<void> {
       if (signal?.aborted) return;
+      if (
+        preloadedAccess &&
+        (preloadedAccess.ticket.epoch !== accessEpoch.current ||
+          preloadedAccess.ticket.commitEpoch !== accessCommitEpoch.current ||
+          preloadedAccess.ticket.generation !== generation.current ||
+          preloadedAccess.ticket.selection !== selection.current)
+      )
+        return;
       approvalRetry.current = undefined;
       const wait = <T>(read: Promise<T>) => waitForSessionRead(read, signal);
       const restart = (keepHistory: boolean) =>
@@ -1233,6 +1288,8 @@ export function useSessionController<Words extends ControllerWords>(
       const epoch = ++readinessEpoch.current;
       const wake = refreshWake.current;
       const contention = readContention.current.version;
+      const seq = ++refreshSequence.current;
+      if (preloadedAccess) probeSupersededBefore.current = seq;
       const flight = { generation: g, readiness: epoch };
       refreshFlight.current = flight;
       deferredRefresh.current = undefined;
@@ -1243,7 +1300,8 @@ export function useSessionController<Words extends ControllerWords>(
       let historyScope: { epoch?: string } | undefined;
       let catalogOrder: number | undefined;
       try {
-        const next = await wait(syncAccess());
+        const next = await wait(syncAccess(undefined, preloadedAccess));
+        if (seq < probeSupersededBefore.current) return;
         if (
           !next &&
           g === generation.current &&
@@ -1255,6 +1313,7 @@ export function useSessionController<Words extends ControllerWords>(
           return;
         }
         if (next?.status !== "approved") return;
+        if (preloadedAccess && g !== generation.current && !selection.current) return;
         g = generation.current;
         flight.generation = g;
         const cached =
@@ -1265,12 +1324,12 @@ export function useSessionController<Words extends ControllerWords>(
           const target = selection.current || undefined;
           void reconcilePending(target).catch((error) => fail(error, g));
         }
-        if (g !== generation.current) return;
+        if (g !== generation.current || seq < probeSupersededBefore.current) return;
         catalogOrder = beginCatalogRead();
         const readCatalog = () => (signal ? client.catalog(signal) : client.catalog());
         const catalog =
           cached ?? (await wait(retryStaleCatalogRead(() => retryBusyRead(readCatalog, signal))));
-        if (g !== generation.current) return;
+        if (g !== generation.current || seq < probeSupersededBefore.current) return;
         if (contention !== readContention.current.version)
           throw new ApiError(409, "operation_busy");
         if (catalogOrder === catalogReadOrder.current) {
@@ -1485,7 +1544,7 @@ export function useSessionController<Words extends ControllerWords>(
     },
     [refresh, resumeDeferredRefresh, setControlReady],
   );
-  useOnlineDegradationSync(net, syncAccess, refresh, fail);
+  useOnlineDegradationSync(net, refresh, fail);
   useEffect(
     () =>
       sessionImages.mountSessionImages(client, () => {
@@ -1945,18 +2004,23 @@ export function useSessionController<Words extends ControllerWords>(
         net.startRevalidationWatch(g);
         const wake = refreshWake.current;
         let historyScope: { epoch?: string } | undefined;
+        let busyHandled = false;
+        const handleOpeningBusy = () => {
+          if (busyHandled) return;
+          busyHandled = true;
+          readBusy(wake, g);
+        };
         try {
           const delivered = liveDelivery.current;
           const liveAtRead = controlProjection.current;
           const historyCacheEpoch = nativeCoverage.current.historyCacheEpoch;
           historyScope = { epoch: historyCacheEpoch };
           const epoch = readinessEpoch.current;
-          let busyHandled = false;
           const historyPromise = readHistory(id, g, historyCacheEpoch).then((historyRead) => {
             if (g !== generation.current || selection.current !== id) return historyRead;
             if (historyRead?.type === "busy") {
-              busyHandled = true;
-              readBusy(wake, g);
+              if (historyCacheEpoch === nativeCoverage.current.historyCacheEpoch)
+                handleOpeningBusy();
               return historyRead;
             }
             if (historyRead?.type !== "page") return historyRead;
@@ -2007,7 +2071,7 @@ export function useSessionController<Words extends ControllerWords>(
           setControlReady(controlsAvailable());
         } catch (e) {
           if (!historyScope || historyScope.epoch === nativeCoverage.current.historyCacheEpoch) {
-            if (e instanceof ApiError && e.code === "operation_busy") readBusy(wake, g);
+            if (e instanceof ApiError && e.code === "operation_busy") handleOpeningBusy();
             else fail(e, g);
           }
         }

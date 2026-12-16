@@ -5,41 +5,85 @@ import { InsightsSkeleton } from "./InsightsSkeleton";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { useEffect, useMemo, useState } from "react";
 import { DelayedSpinner, useDelayedBusy } from "@agentkib/session-ui";
-import { CalendarDays, CircleAlert, Flame, Sparkles } from "lucide-react";
-import type { AgentKind, InsightsQuery, WorkspaceSummary } from "@/core/types";
-import { agentSupportsInsights } from "@/features/insights/insights";
+import { CircleAlert } from "lucide-react";
+import type {
+  AgentKind,
+  AgentUsageBreakdown,
+  HeatmapPoint,
+  InsightsQuery,
+  LocalCostProvider,
+  LocalCostSnapshot,
+  QuotaSnapshot,
+  WorkspaceSummary,
+} from "@/core/types";
+import {
+  agentHasDailyTokenBreakdown,
+  agentHasNativeTokenMetrics,
+  agentSupportsInsights,
+  filterVisibleInsightAgents,
+} from "@/features/insights/insights";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import { AGENT_LABELS as agentLabels } from "@/core/agents";
 import { useInsightsRefreshJob, useInsightsView } from "./insights-query";
+import {
+  useInsightsBaselineHeatmap,
+  useInsightsInstalledAgents,
+  useInsightsLocalCosts,
+  useInsightsPreviousUsage,
+  useInsightsQuotaSnapshot,
+} from "./insights-supplement-query";
 import { InsightsFilters } from "./InsightsFilters";
 import {
-  AchievementMetric,
   ActivityHeatmap,
   AgentUsageSummary,
   BreakdownPanel,
   heatmapCellClass,
   TokenTrendCard,
 } from "./InsightsComponents";
+import { InsightsRunwayStrip } from "./InsightsRunwayStrip";
+import { InsightsKpiRow } from "./InsightsKpiRow";
+import { computeInsightsKpis } from "./insights-kpis";
+import { findActiveQuotaWeekDates } from "./insights-runway";
 import { AchievementWall } from "./InsightsAchievements";
 import { ProviderRow } from "./InsightsProviderRow";
 import {
   insightsDates,
+  insightsQueryDates,
+  insightsQuerySignature,
+  insightsRangeLabelKey,
   dateSpan,
   localDate,
+  previousPeriodDates,
   readInsightsRange,
   saveInsightsRange,
+  shiftCalendarDate,
   validCustomDates,
 } from "./insights-range";
 import type { HeatmapMetric, InsightsSection, InsightsRange } from "./InsightsTypes";
 
 export type { InsightsSection } from "./InsightsTypes";
 
+const EMPTY_POINTS: HeatmapPoint[] = [];
+const EMPTY_AGENTS: AgentUsageBreakdown[] = [];
+
 export function InsightsPage({
   section,
   workspaces,
+  quotaSnapshot: providedQuotaSnapshot,
+  localCosts: providedLocalCosts,
+  previousAgents: providedPreviousAgents,
+  baselinePoints: providedBaselinePoints,
+  limitedSessionCount,
+  onOpenQuota,
 }: {
   section: InsightsSection;
   workspaces: WorkspaceSummary[];
+  quotaSnapshot?: QuotaSnapshot;
+  localCosts?: Partial<Record<LocalCostProvider, LocalCostSnapshot | null>>;
+  previousAgents?: AgentUsageBreakdown[];
+  baselinePoints?: HeatmapPoint[];
+  limitedSessionCount?: number;
+  onOpenQuota?: (providerId?: string) => void;
 }) {
   const { formatCompactNumber, formatNumber, localizeMessage, tr } = useI18n();
   const [agent, setAgent] = useState<"all" | AgentKind>("all");
@@ -47,36 +91,155 @@ export function InsightsPage({
   const [selection, setSelection] = useState(() => readInsightsRange(localDate(new Date())));
   const range = selection.range;
   const [customDraft, setCustomDraft] = useState(selection.custom);
-  const setRange = (range: InsightsRange) => setSelection((previous) => ({ ...previous, range }));
+  const setRange = (nextRange: InsightsRange) =>
+    setSelection((previous) => ({ ...previous, range: nextRange }));
   useEffect(() => saveInsightsRange(selection), [selection]);
   const [metric, setMetric] = useState<HeatmapMetric>("tokens");
   // 选中的工作区被移除后，标签会回落成"全部"；查询也必须按"全部"发，不能继续带着旧 id。
   const activeWorkspaceId = workspaces.some((value) => value.id === workspaceId)
     ? workspaceId
     : "all";
-  const day = useLocalDay();
+  const { day, nowMs } = useLocalClock();
+
+  const fetchedQuotaSnapshot = useInsightsQuotaSnapshot(providedQuotaSnapshot !== undefined);
+  const quotaSnapshot = providedQuotaSnapshot ?? fetchedQuotaSnapshot;
+  const quotaWeekDates = useMemo(
+    () => findActiveQuotaWeekDates(quotaSnapshot, day, nowMs, agent),
+    [quotaSnapshot, day, nowMs, agent],
+  );
+  const quotaWeekDowngraded = range === "quota-week" && !quotaWeekDates;
+
   const query = useMemo<InsightsQuery>(() => {
-    const dates = insightsDates(range, day, selection.custom);
+    const dates = insightsQueryDates(range, day, selection.custom, quotaWeekDates);
     const tokenView = section === "overview" || section === "tokens";
     return {
       ...dates,
       agent: tokenView && agent !== "all" ? agent : undefined,
       workspace_id: tokenView && activeWorkspaceId !== "all" ? activeWorkspaceId : undefined,
     };
-  }, [agent, activeWorkspaceId, range, section, day, selection.custom]);
+  }, [agent, activeWorkspaceId, range, section, day, selection.custom, quotaWeekDates]);
+
   const viewQuery = useInsightsView(query);
   const refreshJobQuery = useInsightsRefreshJob();
   const view = viewQuery.data;
   const summary = view?.summary;
-  const points = view?.heatmap ?? [];
-  const agents = view?.agents ?? [];
+  const points = view?.heatmap ?? EMPTY_POINTS;
+  const agents = view?.agents ?? EMPTY_AGENTS;
   const models = view?.models ?? [];
   const workspaceUsage = view?.workspaces ?? [];
   const achievements = view?.achievements ?? [];
   const status = view?.status;
+
+  const scopedAgents = useMemo(
+    () => (agent === "all" ? agents : agents.filter((row) => row.agent === agent)),
+    [agents, agent],
+  );
+
   // 换了筛选条件、新数据还没到时，显示的是上一组条件的数据（keepPreviousData）。
   // 必须标出来，否则旧的总数会顶着新的筛选标签显示。
   const stale = viewQuery.isPlaceholderData === true;
+  const expectedViewKey = insightsQuerySignature(query);
+  const viewAligned =
+    !stale && (viewQuery.resultKey === undefined || viewQuery.resultKey === expectedViewKey);
+
+  const displayDates = useMemo(() => {
+    if (query.from && query.to) return { from: query.from, to: query.to };
+    if (points.length) {
+      return { from: points[0].date, to: points[points.length - 1].date };
+    }
+    return insightsDates(range, day, selection.custom, quotaWeekDates);
+  }, [query.from, query.to, points, range, day, selection.custom, quotaWeekDates]);
+
+  const previousQuery = useMemo<InsightsQuery | null>(() => {
+    if (section !== "overview" || !query.from || !query.to) return null;
+    const prior = previousPeriodDates({ from: query.from, to: query.to });
+    return {
+      ...prior,
+      workspace_id: query.workspace_id,
+    };
+  }, [section, query.from, query.to, query.workspace_id]);
+
+  const fetchedPrevious = useInsightsPreviousUsage(
+    previousQuery,
+    providedPreviousAgents !== undefined || section !== "overview",
+  );
+  const expectedPreviousKey = insightsQuerySignature(previousQuery);
+  const previousAligned =
+    viewAligned &&
+    !fetchedPrevious.isFetching &&
+    fetchedPrevious.resultKey === expectedPreviousKey &&
+    (viewQuery.generation === undefined || fetchedPrevious.generation === viewQuery.generation);
+  const previousAgents = !viewAligned
+    ? undefined
+    : providedPreviousAgents !== undefined
+      ? providedPreviousAgents
+      : previousAligned
+        ? fetchedPrevious.data
+        : undefined;
+
+  const coversRecent15Days = useMemo(() => {
+    if (!viewAligned) return false;
+    const start14 = shiftCalendarDate(day, -14);
+    return (
+      points.length >= 15 && points[0].date <= start14 && points[points.length - 1].date >= day
+    );
+  }, [viewAligned, points, day]);
+
+  const baselineQuery = useMemo<InsightsQuery | null>(() => {
+    if (section !== "overview" || coversRecent15Days) return null;
+    return {
+      from: shiftCalendarDate(day, -14),
+      to: day,
+      agent: query.agent,
+      workspace_id: query.workspace_id,
+    };
+  }, [section, coversRecent15Days, day, query.agent, query.workspace_id]);
+
+  const fetchedBaseline = useInsightsBaselineHeatmap(
+    baselineQuery,
+    providedBaselinePoints !== undefined || section !== "overview" || coversRecent15Days,
+  );
+  const expectedBaselineKey = insightsQuerySignature(baselineQuery);
+  const baselineAligned =
+    viewAligned &&
+    !fetchedBaseline.isFetching &&
+    fetchedBaseline.resultKey === expectedBaselineKey &&
+    (viewQuery.generation === undefined || fetchedBaseline.generation === viewQuery.generation);
+
+  const kpiBaselinePoints = !viewAligned
+    ? undefined
+    : providedBaselinePoints !== undefined
+      ? providedBaselinePoints
+      : coversRecent15Days
+        ? points
+        : baselineAligned
+          ? fetchedBaseline.data
+          : undefined;
+
+  // Trend baseline must stay anchored to the selected range; never leak today-anchored KPI data into historical custom ranges.
+  const trendBaselinePoints =
+    displayDates.to === day && kpiBaselinePoints ? kpiBaselinePoints : undefined;
+
+  const fetchedLocalCosts = useInsightsLocalCosts(
+    providedLocalCosts !== undefined || section !== "overview",
+  );
+  const localCosts = providedLocalCosts ?? fetchedLocalCosts;
+
+  const installedAgents = useInsightsInstalledAgents(
+    section !== "overview" && section !== "tokens",
+  );
+
+  const availableAgents = useMemo(
+    () =>
+      filterVisibleInsightAgents({
+        agents,
+        providers: status?.providers,
+        installations: installedAgents,
+        selected: agent,
+      }),
+    [agents, status?.providers, installedAgents, agent],
+  );
+
   const preparing = !summary && !viewQuery.isError;
   const showInitialSkeleton = useDelayedBusy(preparing);
   const slowPreparation = useDelayedBusy(preparing, 3000);
@@ -94,7 +257,7 @@ export function InsightsPage({
   const max = Math.max(1, ...points.map((point) => point[metric]));
   const padding = points.length ? (new Date(`${points[0].date}T00:00:00`).getDay() + 6) % 7 : 0;
   // 年份取自请求本身：切换到"今年"时，旧的 52 周数据还作为占位显示，points[0] 可能是去年。
-  const heatmapYear = Number(query.from!.slice(0, 4));
+  const heatmapYear = Number(displayDates.from.slice(0, 4));
   const heatmapPadding =
     range === "year" ? (new Date(heatmapYear, 0, 1).getDay() + 6) % 7 : padding;
   // 全年天数（365/366）。new Date(y + 1, 0, 0).getDate() 只是 12 月的天数 31。
@@ -103,7 +266,103 @@ export function InsightsPage({
       ? (Date.UTC(heatmapYear + 1, 0, 1) - Date.UTC(heatmapYear, 0, 1)) / 86_400_000
       : points.length;
   const heatmapColumns = Math.max(1, Math.ceil((heatmapPadding + heatmapDays) / 7));
-  const compactHeatmap = range !== "year" && dateSpan({ from: query.from!, to: query.to! }) <= 100;
+  const displaySpan = dateSpan(displayDates);
+  const compactHeatmap = range !== "year" && range !== "all" && displaySpan <= 100;
+
+  const rangeBadgeLabel = !showRange
+    ? tr("nav.insights")
+    : range === "all"
+      ? tr("insights.heatmapAllRangeBadge", {
+          from: displayDates.from,
+          to: displayDates.to,
+        })
+      : quotaWeekDowngraded
+        ? tr("insights.rangeQuotaWeekDowngraded")
+        : range === "custom"
+          ? `${displayDates.from} — ${displayDates.to}`
+          : tr(insightsRangeLabelKey(range));
+
+  const kpiRangeLabel =
+    range === "all"
+      ? tr("insights.rangeAll")
+      : quotaWeekDowngraded
+        ? `${tr("insights.rangeQuotaWeekDowngraded")} (${displayDates.from} — ${displayDates.to})`
+        : `${displayDates.from} — ${displayDates.to}`;
+
+  const undatedAgentsInScope = useMemo(
+    () =>
+      scopedAgents
+        .filter(
+          (row) =>
+            !agentHasDailyTokenBreakdown(row.agent) &&
+            agentHasNativeTokenMetrics(row.agent) &&
+            (row.total_tokens > 0 || row.session_count > 0),
+        )
+        .map((row) => agentLabels[row.agent]),
+    [scopedAgents],
+  );
+
+  const dailyCoverageNote = useMemo(() => {
+    const notes: string[] = [];
+    if (range === "all") {
+      notes.push(
+        tr("insights.allTimeDailyCoverage", {
+          from: displayDates.from,
+          to: displayDates.to,
+        }),
+      );
+    }
+    if (undatedAgentsInScope.length > 0 && agent === "all") {
+      notes.push(
+        tr("insights.excludesAggregateOnly", {
+          sources: undatedAgentsInScope.join(" · "),
+        }),
+      );
+    }
+    return notes.join(" · ");
+  }, [range, displayDates.from, displayDates.to, undatedAgentsInScope, agent, tr]);
+
+  const selectedNoNativeTokens =
+    agent !== "all" && !agentHasNativeTokenMetrics(agent) && (summary?.total_tokens ?? 0) === 0;
+  const selectedNoDailyBreakdown =
+    agent !== "all" && agentHasNativeTokenMetrics(agent) && !agentHasDailyTokenBreakdown(agent);
+  const chartUnavailableText = selectedNoNativeTokens
+    ? `— · ${tr("insights.noTokenBreakdown")}`
+    : selectedNoDailyBreakdown
+      ? tr("insights.kpi.todayAggregateOnly")
+      : undefined;
+
+  const kpis = useMemo(
+    () =>
+      summary
+        ? computeInsightsKpis({
+            summary,
+            agents,
+            previousAgents,
+            baselinePoints: kpiBaselinePoints,
+            providers: status?.providers,
+            localCosts,
+            agentFilter: agent,
+            today: day,
+            range,
+            periodEndsToday: displayDates.to === day,
+            workspaceFiltered: activeWorkspaceId !== "all",
+          })
+        : null,
+    [
+      summary,
+      agents,
+      previousAgents,
+      kpiBaselinePoints,
+      status?.providers,
+      localCosts,
+      agent,
+      day,
+      range,
+      displayDates.to,
+      activeWorkspaceId,
+    ],
+  );
 
   if (!view) {
     // 首次加载（或切换筛选后）失败时没有旧数据可显示；不能一直停在骨架屏，要给出错误和重试入口。
@@ -154,6 +413,8 @@ export function InsightsPage({
         <InsightsFilters
           section={section}
           workspaces={workspaces}
+          availableAgents={availableAgents}
+          hasQuotaWeek={Boolean(quotaWeekDates)}
           metric={metric}
           onMetricChange={setMetric}
           agent={agent}
@@ -190,44 +451,15 @@ export function InsightsPage({
           )}
         </>
       )}
-      {summary && section === "overview" && (
+      {summary && kpis && section === "overview" && (
         <>
           <div className="grid gap-4">
-            <div className="grid grid-cols-3 gap-3 max-[900px]:grid-cols-2 max-[560px]:grid-cols-1">
-              <AchievementMetric
-                icon={Sparkles}
-                tone="blue"
-                label={tr("insights.periodTokens")}
-                value={formatCompactNumber(summary.total_tokens)}
-                detail={`${query.from} — ${query.to}`}
-              />
-              <AchievementMetric
-                icon={CalendarDays}
-                tone="green"
-                label={tr("insights.activeDays")}
-                value={tr("insights.days", {
-                  count: summary.active_days,
-                  value: formatNumber(summary.active_days),
-                })}
-                detail={tr("insights.recordedSessions", {
-                  count: summary.session_count,
-                  value: formatCompactNumber(summary.session_count),
-                })}
-              />
-              <AchievementMetric
-                icon={Flame}
-                tone="amber"
-                label={tr("insights.currentStreak")}
-                value={tr("insights.days", {
-                  count: summary.current_streak,
-                  value: formatNumber(summary.current_streak),
-                })}
-                detail={tr("insights.streakScope", {
-                  count: summary.longest_streak,
-                  value: formatNumber(summary.longest_streak),
-                })}
-              />
-            </div>
+            <InsightsRunwayStrip
+              snapshot={quotaSnapshot}
+              limitedSessionCount={limitedSessionCount}
+              onOpenQuota={onOpenQuota}
+            />
+            <InsightsKpiRow kpis={kpis} rangeLabel={kpiRangeLabel} />
             <div
               className={
                 compactHeatmap
@@ -241,41 +473,45 @@ export function InsightsPage({
                     <h2 className="text-base font-semibold text-foreground">
                       {tr("insights.heatmap")}
                     </h2>
-                    <p className="mt-0.5 text-xs text-muted-foreground">{metricLabels[metric]}</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {dailyCoverageNote
+                        ? `${metricLabels[metric]} · ${dailyCoverageNote}`
+                        : metricLabels[metric]}
+                    </p>
                   </div>
-                  <Badge variant="outline">
-                    {showRange
-                      ? range === "year"
-                        ? tr("insights.rangeYear")
-                        : range === "custom"
-                          ? `${query.from} — ${query.to}`
-                          : tr(`insights.range${range}`)
-                      : tr("nav.insights")}
-                  </Badge>
+                  <Badge variant="outline">{rangeBadgeLabel}</Badge>
                 </CardHeader>
                 <CardContent className="p-0">
-                  <ActivityHeatmap
-                    points={points}
-                    metric={metric}
-                    range={range}
-                    year={heatmapYear}
-                    from={query.from!}
-                    to={query.to!}
-                    padding={heatmapPadding}
-                    columns={heatmapColumns}
-                    days={heatmapDays}
-                    max={max}
-                  />
-                  <div className="flex items-center justify-end gap-1 border-t border-border px-5 py-3 text-[10px] text-muted-foreground">
-                    <span>{tr("insights.less")}</span>
-                    {[0, 1, 2, 3, 4].map((level) => (
-                      <i key={level} className={heatmapCellClass(level)} aria-hidden="true" />
-                    ))}
-                    <span>{tr("insights.more")}</span>
-                  </div>
+                  {chartUnavailableText ? (
+                    <div className="grid min-h-[140px] place-items-center px-5 py-8 text-sm text-muted-foreground">
+                      {chartUnavailableText}
+                    </div>
+                  ) : (
+                    <>
+                      <ActivityHeatmap
+                        points={points}
+                        metric={metric}
+                        range={range}
+                        year={heatmapYear}
+                        from={displayDates.from}
+                        to={displayDates.to}
+                        padding={heatmapPadding}
+                        columns={heatmapColumns}
+                        days={heatmapDays}
+                        max={max}
+                      />
+                      <div className="flex items-center justify-end gap-1 border-t border-border px-5 py-3 text-[10px] text-muted-foreground">
+                        <span>{tr("insights.less")}</span>
+                        {[0, 1, 2, 3, 4].map((level) => (
+                          <i key={level} className={heatmapCellClass(level)} aria-hidden="true" />
+                        ))}
+                        <span>{tr("insights.more")}</span>
+                      </div>
+                    </>
+                  )}
                 </CardContent>
               </Card>
-              {compactHeatmap && <AgentUsageSummary agents={agents} />}
+              {compactHeatmap && <AgentUsageSummary agents={scopedAgents} selectedAgent={agent} />}
             </div>
             <div
               className={
@@ -285,19 +521,25 @@ export function InsightsPage({
               }
             >
               <TokenTrendCard
-                key={`${query.from}:${query.to}`}
+                key={`${range}:${query.from ?? "all"}:${query.to ?? day}`}
                 points={points}
+                baselinePoints={trendBaselinePoints}
                 metric={metric}
                 metricLabel={metricLabels[metric]}
+                today={day}
+                coverageNote={dailyCoverageNote || undefined}
+                unavailableText={chartUnavailableText}
                 granularity={
-                  dateSpan({ from: query.from!, to: query.to! }) <= 31
-                    ? "day"
-                    : dateSpan({ from: query.from!, to: query.to! }) <= 100
-                      ? "week"
-                      : "month"
+                  range === "all"
+                    ? "month"
+                    : displaySpan <= 31
+                      ? "day"
+                      : displaySpan <= 100
+                        ? "week"
+                        : "month"
                 }
               />
-              {!compactHeatmap && <AgentUsageSummary agents={agents} />}
+              {!compactHeatmap && <AgentUsageSummary agents={scopedAgents} selectedAgent={agent} />}
             </div>
           </div>
         </>
@@ -310,34 +552,44 @@ export function InsightsPage({
             </CardHeader>
             <CardContent className="p-0">
               <div className="divide-y divide-border">
-                {agents.map((value) => (
-                  <div
-                    className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3"
-                    key={value.agent}
-                  >
-                    <AgentIcon agent={value.agent} />
-                    <span className="grid min-w-0 gap-0.5">
-                      <strong className="truncate text-sm">{agentLabels[value.agent]}</strong>
-                      <small className="text-xs text-muted-foreground">
-                        {tr("insights.sessions", {
-                          count: value.session_count,
-                          value: formatNumber(value.session_count),
-                        })}
-                      </small>
-                    </span>
-                    <div className="grid justify-items-end">
-                      <strong className="text-sm tabular-nums">
-                        {formatCompactNumber(value.total_tokens)}
-                      </strong>
-                      <small className="text-xs text-muted-foreground">
-                        {tr("insights.tokens")}
-                      </small>
+                {scopedAgents.map((value) => {
+                  const lacksTokenBreakdown =
+                    !agentHasNativeTokenMetrics(value.agent) && value.total_tokens === 0;
+                  return (
+                    <div
+                      className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3"
+                      key={value.agent}
+                    >
+                      <AgentIcon agent={value.agent} />
+                      <span className="grid min-w-0 gap-0.5">
+                        <strong className="truncate text-sm">{agentLabels[value.agent]}</strong>
+                        <small className="text-xs text-muted-foreground">
+                          {lacksTokenBreakdown
+                            ? tr("insights.noTokenBreakdown")
+                            : tr("insights.sessions", {
+                                count: value.session_count,
+                                value: formatNumber(value.session_count),
+                              })}
+                        </small>
+                      </span>
+                      <div className="grid justify-items-end">
+                        <strong className="text-sm tabular-nums">
+                          {lacksTokenBreakdown ? "—" : formatCompactNumber(value.total_tokens)}
+                        </strong>
+                        <small className="text-xs text-muted-foreground">
+                          {lacksTokenBreakdown
+                            ? tr("insights.noTokenBreakdown")
+                            : tr("insights.tokens")}
+                        </small>
+                      </div>
                     </div>
-                  </div>
-                ))}
-                {!agents.length && (
+                  );
+                })}
+                {!scopedAgents.length && (
                   <p className="px-4 py-6 text-sm text-muted-foreground">
-                    {tr("insights.noToken")}
+                    {agent !== "all" && !agentHasNativeTokenMetrics(agent)
+                      ? `— · ${tr("insights.noTokenBreakdown")}`
+                      : tr("insights.noToken")}
                   </p>
                 )}
               </div>
@@ -422,11 +674,11 @@ function LastRefreshed({ value }: { value?: string }) {
   );
 }
 
-function useLocalDay() {
-  const [day, setDay] = useState(() => localDate(new Date()));
+function useLocalClock() {
+  const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
-    const timer = window.setInterval(() => setDay(localDate(new Date())), 60_000);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, []);
-  return day;
+  return { day: localDate(new Date(nowMs)), nowMs };
 }

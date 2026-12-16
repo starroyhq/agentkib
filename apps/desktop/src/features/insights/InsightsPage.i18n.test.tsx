@@ -20,6 +20,18 @@ vi.mock("./insights-query", () => ({
         active_days: 10,
       },
       status: { running: false },
+      agents: [
+        {
+          agent: "codex",
+          total_tokens: 123456,
+          input_tokens: 100000,
+          output_tokens: 23456,
+          cache_tokens: 0,
+          reasoning_tokens: 0,
+          session_count: 25,
+          quality: "exact",
+        },
+      ],
       heatmap: [
         {
           date: "2026-01-05",

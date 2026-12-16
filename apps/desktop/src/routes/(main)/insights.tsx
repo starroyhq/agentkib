@@ -59,6 +59,13 @@ function InsightsRoute() {
     }
   };
 
+  const openQuota = (providerId?: string) => {
+    void navigate({
+      to: "/quota",
+      search: (current) => ({ ...current, quotaProvider: providerId }) as never,
+    });
+  };
+
   return (
     <div className="relative grid gap-5 pb-8" data-view={section}>
       <div className="flex items-center justify-between gap-3">
@@ -110,7 +117,7 @@ function InsightsRoute() {
         </div>
       )}
       <Suspense fallback={<InsightsSkeleton section={section} />}>
-        <InsightsPageLazy section={section} workspaces={workspaces} />
+        <InsightsPageLazy section={section} workspaces={workspaces} onOpenQuota={openQuota} />
       </Suspense>
     </div>
   );

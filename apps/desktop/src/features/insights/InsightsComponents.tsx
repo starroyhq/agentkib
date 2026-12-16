@@ -3,6 +3,7 @@ import { useI18n } from "@/core/useI18n";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { AgentIcon } from "@/features/agents/AgentIcon";
 import {
+  agentHasNativeTokenMetrics,
   insightsMetadataLabel,
   buildHeatmapMonthMarkers,
   trimHeatmapMonthMarkers,
@@ -10,9 +11,9 @@ import {
 import type { AgentUsageBreakdown, HeatmapPoint } from "@/core/types";
 import { AGENT_LABELS as agentLabels } from "@/core/agents";
 import { cn } from "cn";
-import type { HeatmapMetric, InsightsRange } from "./InsightsTypes";
-import { buildTrendSeries, smoothTrendPath, type TrendGranularity } from "./insights-trend";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@agentkib/ui/select";
+import type { HeatmapMetric, InsightsAgentFilter, InsightsRange } from "./InsightsTypes";
+
+export { TokenTrendCard } from "./InsightsTrendCard";
 
 export function RankingLimit({ shown, total }: { shown: number; total: number }) {
   const { formatNumber, tr } = useI18n();
@@ -139,7 +140,12 @@ export function ActivityHeatmap({
 }) {
   const { formatCompactNumber, formatNumber, locale, tr } = useI18n();
   const compact =
-    range === "7d" || range === "30d" || range === "90d" || (range === "custom" && days <= 100);
+    range === "today" ||
+    range === "quota-week" ||
+    range === "7d" ||
+    range === "30d" ||
+    range === "90d" ||
+    (range === "custom" && days <= 100);
   const [focusedIndex, setFocusedIndex] = useState(0);
   const tabStopIndex = Math.min(focusedIndex, Math.max(0, points.length - 1));
   const cellRefs = useRef<Array<HTMLSpanElement | null>>([]);
@@ -251,240 +257,22 @@ function metricLabelFor(metric: HeatmapMetric, tr: ReturnType<typeof useI18n>["t
   return tr(keys[metric]);
 }
 
-export function TokenTrendCard({
-  points,
-  metric,
-  metricLabel,
-  granularity: initialGranularity,
+export function AgentUsageSummary({
+  agents,
+  selectedAgent = "all",
 }: {
-  points: HeatmapPoint[];
-  metric: HeatmapMetric;
-  metricLabel: string;
-  granularity: TrendGranularity;
+  agents: AgentUsageBreakdown[];
+  selectedAgent?: InsightsAgentFilter;
 }) {
-  const { formatNumber, locale, tr } = useI18n();
-  const [granularity, setGranularity] = useState(initialGranularity);
-  const [active, setActive] = useState<number | null>(null);
-  const [focused, setFocused] = useState(0);
-  const targets = useRef<Array<SVGGElement | null>>([]);
-  const series = buildTrendSeries(points, metric, granularity);
-  const max = Math.max(1, ...series.map((point) => point.value ?? 0));
-  const coordinates = series.map((point, index) =>
-    point.value === null
-      ? null
-      : {
-          x: series.length === 1 ? 260 : 6 + (index / (series.length - 1)) * 508,
-          y: 150 - (point.value / max) * 124,
-        },
-  );
-  // "Token趋势" reads better as "Token 趋势": a space between a Latin metric and Han text.
-  const trendLabel = tr("insights.trend", { metric: metricLabel }).replace(
-    /([A-Za-z0-9])(?=\p{Script=Han})/gu,
-    "$1 ",
-  );
-  const granularityItems = [
-    { value: "day", label: tr("insights.byDay") },
-    { value: "week", label: tr("insights.byWeek") },
-    { value: "month", label: tr("insights.byMonth") },
-  ];
-  const dateFormatter = new Intl.DateTimeFormat(locale, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
-  const formatDate = (date: string) => dateFormatter.format(new Date(`${date}T00:00:00`));
-  const dateLabel = (index: number) =>
-    series[index].date === series[index].endDate
-      ? formatDate(series[index].date)
-      : `${formatDate(series[index].date)} — ${formatDate(series[index].endDate)}`;
-  const detail = (index: number) =>
-    `${dateLabel(index)}, ${metricLabel}: ${series[index].value === null ? "—" : formatNumber(series[index].value)}`;
-  const available = series.flatMap((point, index) => (point.value === null ? [] : [index]));
-  const tabStop = available.includes(focused) ? focused : available[0];
-  const activeIndex = active !== null && coordinates[active] ? active : null;
-  const moveFocus = (index: number, event: KeyboardEvent<SVGGElement>) => {
-    const position = available.indexOf(index);
-    const target =
-      event.key === "ArrowLeft"
-        ? available[position - 1]
-        : event.key === "ArrowRight"
-          ? available[position + 1]
-          : event.key === "Home"
-            ? available[0]
-            : event.key === "End"
-              ? available.at(-1)
-              : undefined;
-    if (target === undefined) return;
-    event.preventDefault();
-    targets.current[target]?.focus();
-  };
-  const ticks = [
-    ...new Set([
-      0,
-      Math.round((series.length - 1) / 4),
-      Math.round((series.length - 1) / 2),
-      Math.round(((series.length - 1) * 3) / 4),
-      series.length - 1,
-    ]),
-  ].filter((index) => index >= 0);
-  return (
-    <Card className="overflow-hidden rounded-2xl border-border bg-card shadow-sm">
-      <CardHeader className="flex min-h-[58px] flex-row items-center justify-between gap-3 border-b border-border px-5 py-4">
-        <div>
-          <h2 className="m-0 text-base font-semibold">{trendLabel}</h2>
-          <p className="mt-0.5 text-xs text-muted-foreground">{metricLabel}</p>
-        </div>
-        <Select
-          items={granularityItems}
-          value={granularity}
-          onValueChange={(value) => {
-            if (value !== null) {
-              setGranularity(value as TrendGranularity);
-              setActive(null);
-              setFocused(0);
-            }
-          }}
-        >
-          <SelectTrigger aria-label={tr("insights.trendGranularity")} className="w-auto">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {granularityItems.map((item) => (
-              <SelectItem key={item.value} value={item.value}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </CardHeader>
-      <CardContent className="px-5 pb-4 pt-5">
-        {series.length ? (
-          <>
-            <div className="relative" onMouseLeave={() => setActive(null)}>
-              <span
-                role="img"
-                className="sr-only"
-                aria-label={tr("insights.trendSummary", {
-                  label: trendLabel,
-                  values: series.map((_, index) => detail(index)).join(", "),
-                })}
-              />
-              <svg
-                viewBox="0 0 520 170"
-                className="h-[170px] w-full overflow-visible"
-                preserveAspectRatio="none"
-                role="group"
-                aria-label={trendLabel}
-              >
-                {[26, 67, 108, 150].map((y) => (
-                  <line
-                    key={y}
-                    x1="0"
-                    x2="520"
-                    y1={y}
-                    y2={y}
-                    stroke="currentColor"
-                    strokeOpacity=".1"
-                    strokeDasharray="3 4"
-                  />
-                ))}
-                <path
-                  d={smoothTrendPath(coordinates)}
-                  fill="none"
-                  stroke="var(--primary)"
-                  strokeWidth="2.25"
-                  vectorEffect="non-scaling-stroke"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                {coordinates.map(
-                  (coordinate, index) =>
-                    coordinate && (
-                      <g
-                        key={series[index].date}
-                        ref={(element) => {
-                          targets.current[index] = element;
-                        }}
-                        role="img"
-                        aria-label={detail(index)}
-                        tabIndex={index === tabStop ? 0 : -1}
-                        onFocus={() => {
-                          setActive(index);
-                          setFocused(index);
-                        }}
-                        onBlur={() => setActive(null)}
-                        onMouseEnter={() => setActive(index)}
-                        onKeyDown={(event) => moveFocus(index, event)}
-                        className="outline-none"
-                      >
-                        <rect
-                          x={coordinate.x - (series.length === 1 ? 260 : 254 / (series.length - 1))}
-                          y="0"
-                          width={series.length === 1 ? 520 : 508 / (series.length - 1)}
-                          height="170"
-                          fill="transparent"
-                        />
-                        <circle
-                          cx={coordinate.x}
-                          cy={coordinate.y}
-                          r="3.5"
-                          fill="var(--primary)"
-                          style={{
-                            opacity:
-                              activeIndex === index ||
-                              (coordinates[index - 1] == null && coordinates[index + 1] == null)
-                                ? 1
-                                : 0,
-                          }}
-                          vectorEffect="non-scaling-stroke"
-                        />
-                      </g>
-                    ),
-                )}
-              </svg>
-              {activeIndex !== null && (
-                <div
-                  role="tooltip"
-                  className="pointer-events-none absolute top-0 z-10 max-w-full rounded-md border border-border bg-popover px-3 py-2 text-xs text-popover-foreground shadow-md"
-                  style={{
-                    left: `${Math.max(0, Math.min(100, (coordinates[activeIndex]!.x / 520) * 100))}%`,
-                    transform: `translateX(${activeIndex < series.length / 3 ? 0 : activeIndex > (series.length * 2) / 3 ? -100 : -50}%)`,
-                  }}
-                >
-                  {detail(activeIndex)}
-                </div>
-              )}
-            </div>
-            <div
-              className="mt-2 flex justify-between gap-2 text-[10px] text-muted-foreground"
-              aria-hidden="true"
-            >
-              {ticks.map((index) => (
-                <span key={series[index].date}>
-                  {new Intl.DateTimeFormat(locale, {
-                    month: "short",
-                    ...(granularity === "month" ? {} : { day: "numeric" }),
-                  }).format(new Date(`${series[index].date}T00:00:00`))}
-                </span>
-              ))}
-            </div>
-          </>
-        ) : (
-          <div className="grid min-h-[170px] place-items-center text-sm text-muted-foreground">
-            {tr("insights.noRecords")}
-          </div>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
-export function AgentUsageSummary({ agents }: { agents: AgentUsageBreakdown[] }) {
   const { formatCompactNumber, tr } = useI18n();
   const values = [...agents]
     .sort((left, right) => right.total_tokens - left.total_tokens)
     .slice(0, 5);
   const max = Math.max(1, ...values.map((value) => value.total_tokens));
+  const emptyText =
+    selectedAgent !== "all" && !agentHasNativeTokenMetrics(selectedAgent)
+      ? `— · ${tr("insights.noTokenBreakdown")}`
+      : tr("insights.noToken");
   return (
     <Card className="overflow-hidden rounded-2xl border-border bg-card shadow-sm">
       <CardHeader className="flex min-h-[58px] flex-row items-center justify-between gap-3 border-b border-border px-5 py-4">
@@ -493,30 +281,38 @@ export function AgentUsageSummary({ agents }: { agents: AgentUsageBreakdown[] })
       </CardHeader>
       <CardContent className="p-0">
         <div className="divide-y divide-border">
-          {values.map((value) => (
-            <div
-              className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3"
-              key={value.agent}
-            >
-              <AgentIcon agent={value.agent} />
-              <span className="grid min-w-0 gap-1">
-                <strong className="truncate text-sm">{agentLabels[value.agent]}</strong>
-                <span className="h-1.5 overflow-hidden rounded-full bg-muted">
-                  <span
-                    className="block h-full rounded-full bg-primary"
-                    style={{ width: `${(value.total_tokens / max) * 100}%` }}
-                  />
+          {values.map((value) => {
+            const lacksTokenBreakdown =
+              !agentHasNativeTokenMetrics(value.agent) && value.total_tokens === 0;
+            return (
+              <div
+                className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3"
+                key={value.agent}
+              >
+                <AgentIcon agent={value.agent} />
+                <span className="grid min-w-0 gap-1">
+                  <strong className="truncate text-sm">{agentLabels[value.agent]}</strong>
+                  {lacksTokenBreakdown ? (
+                    <small className="text-xs text-muted-foreground">
+                      {tr("insights.noTokenBreakdown")}
+                    </small>
+                  ) : (
+                    <span className="h-1.5 overflow-hidden rounded-full bg-muted">
+                      <span
+                        className="block h-full rounded-full bg-primary"
+                        style={{ width: `${(value.total_tokens / max) * 100}%` }}
+                      />
+                    </span>
+                  )}
                 </span>
-              </span>
-              <strong className="text-sm tabular-nums">
-                {formatCompactNumber(value.total_tokens)}
-              </strong>
-            </div>
-          ))}
+                <strong className="text-sm tabular-nums">
+                  {lacksTokenBreakdown ? "—" : formatCompactNumber(value.total_tokens)}
+                </strong>
+              </div>
+            );
+          })}
           <RankingLimit shown={5} total={agents.length} />
-          {!values.length && (
-            <p className="px-4 py-6 text-sm text-muted-foreground">{tr("insights.noToken")}</p>
-          )}
+          {!values.length && <p className="px-4 py-6 text-sm text-muted-foreground">{emptyText}</p>}
         </div>
       </CardContent>
     </Card>

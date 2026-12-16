@@ -853,17 +853,19 @@ it("projects checkout paths and session links against the visible peer directory
   ).toBeUndefined();
 });
 
-it("serves targeted reads even when their workspace exceeds the catalog limit", async () => {
+it("serves a bounded peer catalog and still reads older sessions directly", async () => {
   const f = await fixture();
   f.store.sql.run(
     `WITH RECURSIVE fixture_rows(n) AS (
        SELECT 1 UNION ALL SELECT n+1 FROM fixture_rows WHERE n<20000
      )
-     INSERT INTO conversation_sessions(id,workspace_id,agent,availability,last_indexed_at)
-     SELECT 'fixture-' || n,'w','claude-code','readable','2026-11-03T00:00:00Z'
+     INSERT INTO conversation_sessions(id,workspace_id,agent,availability,updated_at,last_indexed_at)
+     SELECT 'fixture-' || n,'w','claude-code','readable','2026-11-03T00:00:00Z','2026-11-03T00:00:00Z'
      FROM fixture_rows`,
   );
-  await expect(f.request({ op: "catalog" })).rejects.toThrow("response-too-large");
+  const catalog = parseRemoteCatalog(await f.request({ op: "catalog" }));
+  expect(catalog.sessions).toHaveLength(128);
+  expect(catalog.sessions.some(({ id }) => id === f.sessionId)).toBe(false);
 
   const indexRead = vi.spyOn(f.index, "read");
   const list = vi.spyOn(f.store.sessions, "list");

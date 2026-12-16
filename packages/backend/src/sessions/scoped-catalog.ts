@@ -15,6 +15,7 @@ import type { BackendStore } from "../store";
 import { catalogAliasOwners, retainCatalogAliases } from "./catalog-aliases";
 import { CATALOG_LEAD_SUMMARIES, type CatalogLeadSummaries } from "./catalog-lead-summaries";
 import { catalogLinkScope } from "./catalog-link-scope";
+import { recentCatalogRows } from "./catalog-window";
 
 export interface CatalogSelection {
   workspaces: ReadonlySet<string>;
@@ -80,10 +81,16 @@ export async function readScopedCatalog(
       after.digest === before.digest
     ) {
       if ("error" in outcome) throw outcome.error;
+      // Apply the window after checking the claimed workspaces and providers.
+      const result = projectCatalog(
+        outcome.result,
+        { workspaces, agents },
+        after.workspaces,
+        new Map(),
+      );
       return {
         scope: { boot, registry: revision, attribution, workspaces: [...workspaces] },
-        // A scoped read may skip other workspaces before constructing its catalog.
-        result: projectCatalog(outcome.result, { workspaces, agents }, after.workspaces, new Map()),
+        result: { ...result, sessions: recentCatalogRows(result.sessions) },
       };
     }
     if (boot !== before.boot) break;

@@ -1110,8 +1110,7 @@ export class WebReadRequests {
             this.sessionIndex && includeCodex
               ? await this.sessionIndex.read(workspace.id)
               : this.store.sessions.list(workspace.id);
-          sessionRows.push(...rows.filter(({ agent }) => visibleAgent(agent)));
-          if (sessionRows.length > 20_000) throw new Error("response-too-large");
+          for (const row of rows) if (visibleAgent(row.agent)) sessionRows.push(row);
         }
       finishCatalogReadStage("index-rows", indexStartedAt);
       const registrations = catalogWorkspaceRegistrations(this.store);

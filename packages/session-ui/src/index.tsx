@@ -112,6 +112,19 @@ export {
   type SettingsNotice,
 } from "./conversation/sessions/use-session-controller";
 export {
+  ONLINE_DEGRADATION_FAILURE_THRESHOLD,
+  ONLINE_DEGRADATION_WINDOW_MS,
+  ONLINE_FAILURE_COALESCE_MS,
+  ONLINE_MAX_BUSY_PROBES_PER_WINDOW,
+  ONLINE_MAX_PROBES_PER_WINDOW,
+  ONLINE_PROBE_DELAY_MS,
+  ONLINE_PROBE_TIMEOUT_MS,
+  createOnlineDegradationTracker,
+  type OnlineDegradationFailureResult,
+  type OnlineDegradationOptions,
+  type OnlineDegradationTracker,
+} from "./conversation/sessions/session-online-degradation";
+export {
   sessionCopy,
   sessionCopyForSurface,
   sessionReason,

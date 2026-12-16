@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.39.6
+
+### English
+
+- Fixed session directories that failed to load on hosts with large histories, blocking access to Project Agent and Worker assignments. The directory now shows a bounded set of recent sessions and prioritizes active, assigned, and pinned sessions. Earlier conversations remain available through history search.
+
+#### Known limitations
+
+- Antigravity can still report partial directory coverage when its ACP list is unavailable. Tracked in issue #1119.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0396).
+
+### 简体中文
+
+- 修复宿主历史过多时会话目录加载失败、进而无法查看主控和已指派会话的问题。目录按最近活动限制条数，优先显示活跃、已指派和置顶的会话。更早的会话仍可通过历史搜索访问。
+
+#### 已知限制
+
+- Antigravity 的 ACP 枚举不可用时，目录仍可能提示部分可用。跟踪见 issue #1119。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0396)。
+
+### 繁體中文
+
+- 修正宿主歷史過多時對話目錄載入失敗、進而無法查看主控與已指派對話的問題。目錄依最近活動限制筆數，優先顯示活躍、已指派與釘選的對話。更早的對話仍可透過歷史搜尋存取。
+
+#### 已知限制
+
+- Antigravity 的 ACP 清單無法讀取時，目錄仍可能顯示部分可用。追蹤見 issue #1119。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0396)。
+
 ## 0.39.5
 
 ### English

@@ -93,4 +93,26 @@ describe("Insights trend details", () => {
     expect(container.querySelector('[data-trend-crosshair="true"]')).toBeTruthy();
     expect(screen.getByRole("tooltip").textContent).toContain("本周至今（3/7 天）");
   });
+
+  it("uses neutral partial-bucket labels for historical custom ranges not ending today and renders month-scaled baseline", () => {
+    initializeI18n("zh-CN");
+    // 2026-01-01 .. 2026-02-14 (Jan=31d full, Feb=14/28d partial), today is 2026-12-16.
+    const historicalDays = Array.from({ length: 45 }, (_, index) => {
+      const date = new Date(Date.UTC(2026, 0, 1 + index)).toISOString().slice(0, 10);
+      return point(date, 1000);
+    });
+    const { container } = render(
+      <TokenTrendCard
+        points={historicalDays}
+        metric="tokens"
+        metricLabel="Token"
+        granularity="month"
+        today="2026-12-16"
+      />,
+    );
+    expect(container.querySelector('path[data-trend-baseline="true"]')).toBeTruthy();
+    expect(screen.getByText(/月内已含（14\/28 天）/)).toBeTruthy();
+    expect(screen.queryByText(/本月至今/)).toBeNull();
+    expect(screen.getByText(/14 日均线（按月天数折算）/)).toBeTruthy();
+  });
 });

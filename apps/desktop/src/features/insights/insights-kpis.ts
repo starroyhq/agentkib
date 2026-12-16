@@ -36,6 +36,23 @@ const LOCAL_COST_PROVIDER_BY_AGENT: Partial<Record<AgentKind, LocalCostProvider>
   "claude-code": "claude",
 };
 
+/**
+ * Explicit token-accounting semantics matching backend usage collectors:
+ * - "cached-in-input": OpenAI/Codex where cached_input_tokens is a subset of input_tokens & total_tokens.
+ * - "cached-in-total": DeepSeek Harness where input_tokens is uncached and total_tokens = input + output + cache.
+ * - "cache-separate": Devin/Hermes/Claude Code/OpenClaw where total_tokens excludes cache read/write totals.
+ */
+type TokenAccountingMode = "cached-in-input" | "cached-in-total" | "cache-separate";
+
+const TOKEN_ACCOUNTING_BY_AGENT: Partial<Record<AgentKind, TokenAccountingMode>> = {
+  codex: "cached-in-input",
+  "deepseek-harness": "cached-in-total",
+  devin: "cache-separate",
+  hermes: "cache-separate",
+  "claude-code": "cache-separate",
+  "open-claw": "cache-separate",
+};
+
 const ALL_COST_PROVIDERS: LocalCostProvider[] = ["codex", "claude"];
 const ELEVATED_BURN_RATIO = 2;
 
@@ -47,12 +64,32 @@ interface TokenSplit {
   hasCache: boolean;
 }
 
-function splitUsageTokens(row: {
-  total_tokens?: number;
-  input_tokens?: number;
-  output_tokens?: number;
-  cache_tokens?: number;
-}): TokenSplit {
+function resolveAccountingMode(
+  agent: AgentKind | undefined,
+  total: number,
+  input: number,
+  output: number,
+  cache: number,
+): TokenAccountingMode {
+  if (agent && TOKEN_ACCOUNTING_BY_AGENT[agent]) {
+    return TOKEN_ACCOUNTING_BY_AGENT[agent]!;
+  }
+  // When no per-agent row is present, only deduct cache if total strictly exceeds input + output.
+  if (total > input + output && total >= input + output + cache) {
+    return "cached-in-total";
+  }
+  return "cache-separate";
+}
+
+function splitUsageTokens(
+  row: {
+    total_tokens?: number;
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_tokens?: number;
+  },
+  agent?: AgentKind,
+): TokenSplit {
   const total = Math.max(0, row.total_tokens ?? 0);
   const input = Math.max(0, row.input_tokens ?? 0);
   const output = Math.max(0, row.output_tokens ?? 0);
@@ -62,21 +99,31 @@ function splitUsageTokens(row: {
     return { effective: total, total, cached: 0, cacheDenominator: 0, hasCache: false };
   }
 
-  // OpenAI-style accounting includes cached input inside input_tokens and total_tokens.
-  if (cache <= input && total >= cache) {
+  const mode = resolveAccountingMode(agent, total, input, output, cache);
+  if (mode === "cached-in-input") {
     return {
       effective: Math.max(0, total - cache),
       total,
       cached: cache,
-      cacheDenominator: input,
+      cacheDenominator: Math.max(input, cache),
+      hasCache: true,
+    };
+  }
+  if (mode === "cached-in-total") {
+    return {
+      effective: Math.max(0, total - cache),
+      total,
+      cached: cache,
+      cacheDenominator: input + cache,
       hasCache: true,
     };
   }
 
-  // Anthropic/Devin-style accounting tracks cache reads/writes separately from non-cached input + output.
+  // cache-separate: total_tokens never included cache read/write, so never deduct cache again.
+  const effective = total > 0 ? total : input + output;
   return {
-    effective: total > 0 ? total : input + output,
-    total: total > 0 ? total : input + output,
+    effective,
+    total: effective,
     cached: cache,
     cacheDenominator: input + cache,
     hasCache: true,
@@ -88,7 +135,7 @@ function effectiveTokensFromRows(
   agentFilter: InsightsAgentFilter,
 ): number {
   const relevant = agentFilter === "all" ? rows : rows.filter((row) => row.agent === agentFilter);
-  return relevant.reduce((sum, row) => sum + splitUsageTokens(row).effective, 0);
+  return relevant.reduce((sum, row) => sum + splitUsageTokens(row, row.agent).effective, 0);
 }
 
 export function computeInsightsKpis({
@@ -129,7 +176,7 @@ export function computeInsightsKpis({
       let effectiveSum = 0;
       let totalSum = 0;
       for (const row of scopedAgents) {
-        const split = splitUsageTokens(row);
+        const split = splitUsageTokens(row, row.agent);
         effectiveSum += split.effective;
         totalSum += split.total;
         if (split.hasCache) {
@@ -142,7 +189,7 @@ export function computeInsightsKpis({
       effectiveTokens = effectiveSum;
       totalTokens = Math.max(totalSum, summary.total_tokens ?? 0);
     } else {
-      const split = splitUsageTokens(summary);
+      const split = splitUsageTokens(summary, agentFilter === "all" ? undefined : agentFilter);
       effectiveTokens = split.effective;
       totalTokens = split.total;
       hasCacheBreakdown = split.hasCache;

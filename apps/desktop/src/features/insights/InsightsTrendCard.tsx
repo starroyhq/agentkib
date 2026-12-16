@@ -32,12 +32,14 @@ export function TokenTrendCard({
   metric,
   metricLabel,
   granularity: initialGranularity,
+  today,
 }: {
   points: HeatmapPoint[];
   baselinePoints?: HeatmapPoint[];
   metric: HeatmapMetric;
   metricLabel: string;
   granularity: TrendGranularity;
+  today?: string;
 }) {
   const { formatCompactNumber, formatNumber, locale, tr } = useI18n();
   const [granularity, setGranularity] = useState(initialGranularity);
@@ -70,11 +72,11 @@ export function TokenTrendCard({
   const average14 = computeTrendAverage14(averageSource, metric, granularity, series);
 
   const seriesMax = Math.max(0, ...series.map((point) => point.value ?? 0));
-  const rollingMax =
-    granularity === "day"
-      ? Math.max(0, ...average14.rollingValues.map((value) => value ?? 0))
-      : (average14.scaledBaseline ?? 0);
-  const yScale = computeYAxisScale(Math.max(seriesMax, rollingMax));
+  const baselineMax = Math.max(
+    average14.scaledBaseline ?? 0,
+    ...average14.baselineValues.map((value) => value ?? 0),
+  );
+  const yScale = computeYAxisScale(Math.max(seriesMax, baselineMax));
 
   const innerWidth = Math.max(1, plotWidth - PLOT_PAD_X * 2);
   const xForIndex = (index: number) =>
@@ -104,17 +106,25 @@ export function TokenTrendCard({
       : `M ${endPoint.x} ${endPoint.y}`;
   }
 
-  const rollingCoordinates =
-    granularity === "day"
-      ? average14.rollingValues.map((value, index) =>
+  const baselineCoordinates =
+    granularity === "day" || granularity === "month"
+      ? average14.baselineValues.map((value, index) =>
           value === null ? null : { x: xForIndex(index), y: valueToY(value, yScale.max) },
         )
       : [];
-  const rollingValidCount = rollingCoordinates.filter(Boolean).length;
-  const rollingPath =
-    granularity === "day" && rollingValidCount >= 2 ? smoothTrendPath(rollingCoordinates) : "";
+  const validBaselinePoints = baselineCoordinates.filter(
+    (point): point is { x: number; y: number } => point !== null,
+  );
+  const baselinePath =
+    granularity === "day" && validBaselinePoints.length >= 2
+      ? smoothTrendPath(baselineCoordinates)
+      : granularity === "month" && validBaselinePoints.length >= 2
+        ? validBaselinePoints
+            .map((point, index) => `${index === 0 ? "M" : "L"} ${point.x} ${point.y}`)
+            .join(" ")
+        : "";
   const baselineY =
-    !rollingPath && average14.scaledBaseline !== null
+    !baselinePath && average14.scaledBaseline !== null
       ? valueToY(average14.scaledBaseline, yScale.max)
       : null;
 
@@ -141,9 +151,17 @@ export function TokenTrendCard({
   const partialTag = (index: number) => {
     const info = bucketInfos[index];
     if (!info?.isTrailingPartial) return "";
-    return granularity === "week"
-      ? tr("insights.partialWeek", { elapsed: info.dayCount, total: info.expectedDays })
-      : tr("insights.partialMonth", { elapsed: info.dayCount, total: info.expectedDays });
+    const isCurrentPeriod = today === undefined || series[index].endDate === today;
+    if (granularity === "week") {
+      return tr(isCurrentPeriod ? "insights.partialWeek" : "insights.partialWeekRange", {
+        elapsed: info.dayCount,
+        total: info.expectedDays,
+      });
+    }
+    return tr(isCurrentPeriod ? "insights.partialMonth" : "insights.partialMonthRange", {
+      elapsed: info.dayCount,
+      total: info.expectedDays,
+    });
   };
   const detail = (index: number) => {
     const base = `${dateLabel(index)}, ${metricLabel}: ${series[index].value === null ? "—" : formatNumber(series[index].value)}`;
@@ -183,13 +201,30 @@ export function TokenTrendCard({
   const trailingBadgeLabel = hasTrailingPartial ? partialTag(lastIndex) : "";
   const hitSlotWidth = series.length === 1 ? plotWidth : innerWidth / (series.length - 1);
 
+  const baselineBadgeLabel =
+    average14.dailyAverage === null
+      ? ""
+      : granularity === "day"
+        ? tr("insights.trendAvg14", {
+            value: formatCompactNumber(Math.round(average14.dailyAverage)),
+          })
+        : granularity === "week"
+          ? tr("insights.trendAvg14Week", {
+              value: formatCompactNumber(
+                Math.round(average14.scaledBaseline ?? average14.dailyAverage * 7),
+              ),
+            })
+          : tr("insights.trendAvg14Month", {
+              value: formatCompactNumber(Math.round(average14.dailyAverage)),
+            });
+
   return (
     <Card className="overflow-hidden rounded-2xl border-border bg-card shadow-sm">
       <CardHeader className="flex min-h-[58px] flex-row flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="m-0 text-base font-semibold">{trendLabel}</h2>
-            {average14.scaledBaseline !== null && (
+            {baselineBadgeLabel && (
               <Badge
                 variant="outline"
                 className="h-5 gap-1.5 border-border bg-status-waiting-soft px-2 text-[10px] font-medium text-status-waiting-text tabular-nums"
@@ -198,9 +233,7 @@ export function TokenTrendCard({
                   className="inline-block h-0.5 w-3 border-t border-dashed border-current"
                   aria-hidden="true"
                 />
-                {tr("insights.trendAvg14", {
-                  value: formatCompactNumber(Math.round(average14.scaledBaseline)),
-                })}
+                {baselineBadgeLabel}
               </Badge>
             )}
             {trailingBadgeLabel && (
@@ -284,15 +317,16 @@ export function TokenTrendCard({
                         strokeDasharray="3 4"
                       />
                     ))}
-                    {rollingPath && (
+                    {baselinePath && (
                       <path
                         data-trend-baseline="true"
-                        d={rollingPath}
+                        d={baselinePath}
                         fill="none"
                         stroke="var(--status-waiting)"
                         strokeWidth="1.5"
                         strokeDasharray="4 4"
                         strokeLinecap="round"
+                        strokeLinejoin="round"
                       />
                     )}
                     {baselineY !== null && (

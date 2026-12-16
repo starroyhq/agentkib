@@ -179,6 +179,94 @@ describe("insights KPI math", () => {
     expect(kpis.estimatedApiCost30d).toBeNull();
     expect(kpis.costProviders).toEqual([]);
   });
+
+  it("does not deduct cache from Devin or Hermes totals when cache_tokens <= input_tokens", () => {
+    const lightCacheDevin: AgentUsageBreakdown = {
+      agent: "devin",
+      total_tokens: 1_650_000,
+      input_tokens: 1_490_000,
+      output_tokens: 160_000,
+      cache_tokens: 190_000,
+      reasoning_tokens: 0,
+      session_count: 12,
+      quality: "exact",
+    };
+    const devinKpis = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: lightCacheDevin.total_tokens,
+        input_tokens: lightCacheDevin.input_tokens,
+        output_tokens: lightCacheDevin.output_tokens,
+        cache_tokens: lightCacheDevin.cache_tokens,
+      },
+      agents: [lightCacheDevin],
+      baselinePoints: [],
+      agentFilter: "devin",
+      today: "2026-12-16",
+      range: "30d",
+    });
+
+    expect(devinKpis.effectiveTokens).toBe(1_650_000);
+    expect(devinKpis.cacheHitRate).toBeCloseTo((190_000 / (1_490_000 + 190_000)) * 100, 2);
+
+    const hermesRow: AgentUsageBreakdown = {
+      agent: "hermes",
+      total_tokens: 1_000_000,
+      input_tokens: 900_000,
+      output_tokens: 100_000,
+      cache_tokens: 200_000,
+      reasoning_tokens: 0,
+      session_count: 5,
+      quality: "exact",
+    };
+    const hermesKpis = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: hermesRow.total_tokens,
+        input_tokens: hermesRow.input_tokens,
+        output_tokens: hermesRow.output_tokens,
+        cache_tokens: hermesRow.cache_tokens,
+      },
+      agents: [hermesRow],
+      baselinePoints: [],
+      agentFilter: "hermes",
+      today: "2026-12-16",
+      range: "30d",
+    });
+
+    expect(hermesKpis.effectiveTokens).toBe(1_000_000);
+    expect(hermesKpis.cacheHitRate).toBeCloseTo((200_000 / 1_100_000) * 100, 2);
+  });
+
+  it("deducts cache from DeepSeek Harness totals where total = uncached input + output + cache", () => {
+    const deepSeekRow: AgentUsageBreakdown = {
+      agent: "deepseek-harness",
+      total_tokens: 1_000_000,
+      input_tokens: 200_000,
+      output_tokens: 50_000,
+      cache_tokens: 750_000,
+      reasoning_tokens: 0,
+      session_count: 3,
+      quality: "incomplete",
+    };
+    const kpis = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: deepSeekRow.total_tokens,
+        input_tokens: deepSeekRow.input_tokens,
+        output_tokens: deepSeekRow.output_tokens,
+        cache_tokens: deepSeekRow.cache_tokens,
+      },
+      agents: [deepSeekRow],
+      baselinePoints: [],
+      agentFilter: "deepseek-harness",
+      today: "2026-12-16",
+      range: "all",
+    });
+
+    expect(kpis.effectiveTokens).toBe(250_000);
+    expect(kpis.cacheHitRate).toBeCloseTo((750_000 / 950_000) * 100, 2);
+  });
 });
 
 describe("InsightsKpiRow", () => {

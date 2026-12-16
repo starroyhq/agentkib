@@ -38,6 +38,7 @@ export interface QuotaRunwaySummary {
 }
 
 const PACE_ALERT_THRESHOLD = 1.15;
+// Guard against unstable divide-by-near-zero ETA spikes during the first few minutes after window reset.
 const MIN_ELAPSED_PERCENT_FOR_PROJECTION = 2;
 const URGENT_REMAINING_THRESHOLD = 15;
 const DANGER_EXHAUSTION_HORIZON_MS = 12 * 3_600_000;

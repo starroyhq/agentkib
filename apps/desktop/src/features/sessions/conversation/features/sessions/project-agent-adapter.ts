@@ -1,5 +1,9 @@
-import { REMOTE_WORKER_ROLE_CONTRACT } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT,
+  REMOTE_WORKER_ROLE_CONTRACT,
+} from "@agentkib/runtime-protocol";
 import type { ProjectAgentPanelClient } from "@agentkib/session-ui";
+import type { ProjectAgentTeamSettings } from "@agentkib/web-client";
 import { desktopApi } from "@/core/desktop";
 import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { extractHostLeadEligibility } from "@/features/sessions/worker-drawer-dnd";
@@ -46,5 +50,11 @@ export const desktopProjectAgentClient: ProjectAgentPanelClient = {
   },
   designateWithWorkspaceResume({ sessionId, scope }, workspaceResumeTickets) {
     return request({ operation: "lead-designate", sessionId, scope, workspaceResumeTickets });
+  },
+  readTeam(sessionId) {
+    return request({
+      operation: REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT.readOperation,
+      sessionId,
+    }) as Promise<ProjectAgentTeamSettings>;
   },
 };

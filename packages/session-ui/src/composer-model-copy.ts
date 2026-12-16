@@ -127,7 +127,7 @@ export const composerModelCopy = {
       "model-ambiguous": "Multiple models match",
       "combination-unsupported": "Unsupported effort or service tier",
       "native-rejected": "The agent rejected this selection",
-      "model-unverified": "Cannot verify. Refresh to check",
+      "model-unverified": "Cannot verify yet. Refresh to update",
     },
     availabilityUnavailableDefault: "Currently unavailable",
     availabilityCheckedOnUse: "Checked on use",

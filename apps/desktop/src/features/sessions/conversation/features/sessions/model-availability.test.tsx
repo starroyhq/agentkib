@@ -463,7 +463,7 @@ describe("ComposerModelPicker availability enforcement & recovery", () => {
     const modelsDialog = await screen.findByRole("dialog", { name: "Model" });
     const defaultBtn = within(modelsDialog).getByRole("button", { name: /Default/ });
     expect(defaultBtn).toHaveAttribute("aria-disabled", "true");
-    expect(defaultBtn).toHaveAccessibleDescription("Cannot verify. Refresh to check");
+    expect(defaultBtn).toHaveAccessibleDescription("Cannot verify yet. Refresh to update");
     fireEvent.click(defaultBtn);
     expect(onChange).not.toHaveBeenCalled();
   });

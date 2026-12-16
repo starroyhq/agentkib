@@ -3231,6 +3231,7 @@ export const REMOTE_ROUTE = {
   pushActivity: "/push/activity",
   approvalAudit: "/approval-audit",
   approvalRules: "/approval-rules",
+  sendWhileRunningPreference: "/settings/send-while-running",
   historyStatus: "/history/status",
   access: "/access",
   info: "/info",
@@ -3307,6 +3308,7 @@ export const REMOTE_REQUEST_PATH = {
   pushActivity: "push/activity",
   approvalAudit: "approval-audit",
   approvalRules: "approval-rules",
+  sendWhileRunningPreference: "settings/send-while-running",
   historyStatus: "history/status",
   access: "access",
   info: "info",
@@ -3400,6 +3402,7 @@ export const REMOTE_ROUTE_SPECS: Readonly<
     "/approval-rules": {
       lan: true,
     },
+    "/settings/send-while-running": {},
     "/history/status": {
       lan: true,
     },
@@ -3494,6 +3497,7 @@ export const REMOTE_ROUTE_SPECS: Readonly<
     "/push/policy": {
       control: true,
     },
+    "/settings/send-while-running": {},
     "/read-state": {
       lan: true,
     },

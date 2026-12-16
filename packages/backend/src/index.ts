@@ -260,6 +260,7 @@ import {
   readPreferences,
   parseQuotaPreferences,
   normalizeQuotaPreferences,
+  requestFollowUpPreference,
 } from "./preferences";
 import {
   refreshReceipt,
@@ -270,7 +271,6 @@ import {
   type DiscoveryPlan,
   type InspectedWorkspace,
 } from "./workspaces";
-
 import {
   BACKEND_INITIALIZE,
   BACKEND_PREFERENCES,
@@ -1920,6 +1920,8 @@ export class TypeScriptBackend {
           "ja-JP",
         ]);
       }
+      case RUNTIME_METHODS.sendWhileRunningPreference:
+        return requestFollowUpPreference(this.#dataDir, params);
       case RUNTIME_METHODS.setThemePreference:
         return this.#setChoice(params, "theme_preference", ["system", "light", "dark"]);
       case RUNTIME_METHODS.setAccentThemePreference:
@@ -3634,14 +3636,12 @@ export class TypeScriptBackend {
       throw new Error("session-unavailable");
     return result;
   }
-
   #setChoice(params: Record<string, unknown>, key: string, values: string[]): unknown {
     if (typeof params.preference !== "string" || !values.includes(params.preference))
       invalid(`Invalid ${key}`);
     writePreference(this.#dataDir!, key, params.preference);
     return this.#preferences();
   }
-
   #usesStreamSubagents(live: Record<string, unknown>): boolean {
     return (
       live.executionMode === "claude-managed" ||

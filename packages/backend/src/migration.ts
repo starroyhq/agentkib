@@ -46,6 +46,7 @@ export const TYPESCRIPT_PREFERENCE_METHODS = new Set<string>([
   RUNTIME_METHODS.setQuitResumePreference,
   RUNTIME_METHODS.setLocale,
   RUNTIME_METHODS.setThemePreference,
+  RUNTIME_METHODS.sendWhileRunningPreference,
   RUNTIME_METHODS.setAccentThemePreference,
   RUNTIME_METHODS.setSidebarWidthPreference,
   RUNTIME_METHODS.setAppIconPreference,

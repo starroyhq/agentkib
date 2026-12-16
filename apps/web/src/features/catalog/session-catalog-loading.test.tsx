@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   WebClient,
+  SEND_WHILE_RUNNING_CHANGED,
   type Access,
   type ConversationCatalog,
   type ConversationEventPage,
@@ -18,7 +19,7 @@ import {
 import { RouterProvider } from "@tanstack/react-router";
 import { WebApplication, makeRouter } from "@/router";
 import { dictionaries, type Locale } from "@/features/conversation/i18n";
-import { catalogCopyForSurface } from "@agentkib/session-ui";
+import { catalogCopyForSurface, followUpPreferenceObservation } from "@agentkib/session-ui";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { useSessionController } from "@/features/conversation/web-session-controller";
 import { TestSseConnection } from "@/sse-test-fixture";
@@ -595,6 +596,44 @@ describe("catalog reads and leaving a conversation", () => {
     expect(catalogRequests()).toHaveLength(before);
     await act(async () => directory.emit("catalog-invalidated"));
     expect(catalogRequests()).toHaveLength(before + 1);
+  });
+
+  it("invalidates follow-up evidence on directory loss and accepts only a ready reconnection", async () => {
+    const host = controllerFixture();
+    const directory = await CatalogConnection.directoryRequest.promise;
+    const source = followUpPreferenceObservation(host.client).source;
+    const changed = vi.fn(() => source.observed());
+    const unsubscribe = source.onSendWhileRunningChanged(changed);
+    try {
+      expect(source.observed()).toBe(false);
+      await act(async () => {
+        directory.emit("session-ready", { cursor: "epoch:1" });
+        host.first.resolve(Response.json(catalog));
+      });
+      expect(changed.mock.results.map(({ value }) => value)).toEqual([true]);
+
+      const reconnected = deferred<CatalogConnection>();
+      CatalogConnection.directoryRequest = reconnected;
+      vi.useFakeTimers();
+      await act(async () => directory.disconnect());
+      expect(changed.mock.results.map(({ value }) => value)).toEqual([true, false]);
+      await act(async () => vi.advanceTimersByTimeAsync(3000));
+      const next = await reconnected.promise;
+      expect(next).not.toBe(directory);
+      await act(async () => {
+        next.emit(SEND_WHILE_RUNNING_CHANGED);
+        next.emit("session-ready", { cursor: "" });
+      });
+      expect(source.observed()).toBe(false);
+      expect(changed).toHaveBeenCalledTimes(2);
+      await act(async () => next.emit("session-ready", { cursor: "epoch:2" }));
+      expect(changed.mock.results.map(({ value }) => value)).toEqual([true, false, true]);
+      await act(async () => next.emit(SEND_WHILE_RUNNING_CHANGED));
+      expect(changed.mock.results.map(({ value }) => value)).toEqual([true, false, true, true]);
+    } finally {
+      vi.useRealTimers();
+      unsubscribe();
+    }
   });
 
   it("keeps access after a scoped stream refusal and retries once through refresh", async () => {

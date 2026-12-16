@@ -193,6 +193,7 @@ export interface DesktopConversationApi {
   unsubscribe(subscriptionId: string): Promise<void>;
   onEvent(listener: (event: SessionStreamEvent) => void): DesktopEventUnsubscribe;
   onUnavailable(listener: () => void): DesktopEventUnsubscribe;
+  onSendWhileRunningChanged?(listener: () => void): () => void;
   onControlChanged(listener: (sessionId: string) => void): DesktopEventUnsubscribe;
 }
 

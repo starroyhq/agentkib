@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
+import { SendWhileRunningProvider, type SendWhileRunning } from "@agentkib/session-ui";
 import { changeLocale, formatDateTime, initializeI18n, tr } from "@/core/i18n";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import type { GlobalSettingsProps } from "./GlobalSettings";
@@ -110,16 +111,33 @@ describe("GlobalSettings session preferences", () => {
     const user = userEvent.setup();
     const sendLabel = tr("conversation.sendWhileRunning");
     const autoContinueLabel = tr("settings.usageLimitAutoContinue");
+    let preference: SendWhileRunning | null = null;
+    const save = vi.fn(async (update?: { preference: SendWhileRunning; ifUnset?: true }) => {
+      if (update) preference = update.preference;
+      return { preference };
+    });
+    const source = { sendWhileRunningPreference: save, onSendWhileRunningChanged: () => () => {} };
+    const panel = (section: GlobalSettingsProps["section"]) => (
+      <SendWhileRunningProvider source={source}>
+        <GlobalSettings {...baseProps} section={section} />
+      </SendWhileRunningProvider>
+    );
 
     try {
-      const view = render(<GlobalSettings {...baseProps} section="general" />);
+      const view = render(panel("general"));
       expect(screen.queryByRole("combobox", { name: sendLabel })).toBeNull();
       expect(screen.queryByRole("switch", { name: autoContinueLabel })).toBeNull();
 
-      view.rerender(<GlobalSettings {...baseProps} section="sessions" />);
+      view.rerender(panel("sessions"));
       expect(screen.getByRole("heading", { name: "Sessions" })).toBeTruthy();
       const sendMode = screen.getByRole("combobox", { name: sendLabel });
-      expect(sendMode.textContent).toContain(tr("conversation.sendWhileRunningSteer"));
+      await waitFor(() =>
+        expect(sendMode.textContent).toContain(tr("conversation.sendWhileRunningSteer")),
+      );
+      expect(save).toHaveBeenCalledWith(
+        { preference: "steer", ifUnset: true },
+        expect.any(AbortSignal),
+      );
       const autoContinue = screen.getByRole("switch", { name: autoContinueLabel });
       await waitFor(() => expect(autoContinue.getAttribute("aria-checked")).toBe("false"));
       expect(request).toHaveBeenLastCalledWith({ operation: "usage-limit-auto-continue" });
@@ -128,7 +146,11 @@ describe("GlobalSettings session preferences", () => {
       await user.click(
         await screen.findByRole("option", { name: tr("conversation.sendWhileRunningQueue") }),
       );
-      expect(localStorage.getItem(key)).toBe("queue");
+      await waitFor(() =>
+        expect(sendMode.textContent).toContain(tr("conversation.sendWhileRunningQueue")),
+      );
+      expect(preference).toBe("queue");
+      expect(localStorage.getItem(key)).toBe("steer");
       request.mockResolvedValueOnce({ autoContinue: true });
       await user.click(autoContinue);
       await waitFor(() => expect(autoContinue.getAttribute("aria-checked")).toBe("true"));

@@ -5,12 +5,13 @@ import { createPortal } from "react-dom";
 import { PanelRight } from "lucide-react";
 import {
   connectionManagementUnavailableReason,
+  latestSessionSchedule,
   requestReadStateRefresh,
   resolveSessionProvider,
   SessionActivityButton,
+  SessionHeaderSchedulingStatus,
   SessionWriterRestartBadge,
   sessionConnectionPanels,
-  sessionTurnStatusLabel,
   useSessionPlatform,
 } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
@@ -38,7 +39,7 @@ export function ConversationWindowTools({
   onStatusInToolbarChange: (shown: boolean) => void;
 }) {
   const session = useSession();
-  const { selected, current, access, locale } = session;
+  const { selected, current, access, capabilities, live, locale } = session;
   const setTerminalOpen = useSessionPanels()?.setTerminalOpen;
   const [slots, setSlots] = useState<ToolbarSlots>({ files: null, status: null, activity: null });
   const [openStatusFor, setOpenStatusFor] = useState<string>();
@@ -92,10 +93,7 @@ export function ConversationWindowTools({
   const status = sessionDisplayState(session);
   const reconnecting = session.streamReconnecting && !session.error;
   const restart = reconnecting ? undefined : status.writerRestart;
-  const turnLabel =
-    session.online && !reconnecting && session.live?.sessionId === selected
-      ? sessionTurnStatusLabel(locale, session.live)
-      : null;
+  const connected = session.online && !reconnecting;
   const showReconnect = useDelayedBusy(reconnecting, 2000);
   const banner = sessionConnectionBanner(session);
   const connectionBanner = banner?.connection ? banner : null;
@@ -136,11 +134,14 @@ export function ConversationWindowTools({
   return (
     <>
       {slots.status &&
-        turnLabel &&
         createPortal(
-          <span role="status" className="min-w-0 truncate text-xs text-muted-foreground">
-            {turnLabel}
-          </span>,
+          <SessionHeaderSchedulingStatus
+            locale={locale}
+            live={connected && live?.sessionId === selected ? live : undefined}
+            schedule={connected ? latestSessionSchedule(selected, live, capabilities) : undefined}
+            orchestration={current.orchestration}
+            recheckQuota={() => void session.refresh(false, true)}
+          />,
           slots.status,
         )}
       {slots.files && access?.status === "approved" && access.device?.files

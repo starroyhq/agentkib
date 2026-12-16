@@ -202,8 +202,10 @@ export function createWarmSessionStreamPool(
       entry.owner = owner;
       trimParked();
       if (checkpoint) notifyParked();
+      let replayingParked = false;
       return {
         checkpoint,
+        isReplayingParked: () => replayingParked,
         start(handlers: SessionStreamHandlers) {
           if (!current(entry) || entry.owner !== owner) return false;
           const parked = entry.parked;
@@ -217,14 +219,19 @@ export function createWarmSessionStreamPool(
             // Resume from the active checkpoint, so playback includes only
             // changes since leaving and never repeats a handled invalidation.
             entry.cursor = parked.checkpoint.state.cursor;
-            for (const packet of parked.packets) {
-              forward(entry, handlers, packet);
-              if (!current(entry) || entry.owner !== owner) return false;
+            replayingParked = true;
+            try {
+              for (const packet of parked.packets) {
+                forward(entry, handlers, packet);
+                if (!current(entry) || entry.owner !== owner) return false;
+              }
+              forward(entry, handlers, [
+                "session-ready",
+                JSON.stringify({ cursor: parked.accepted.cursor }),
+              ]);
+            } finally {
+              replayingParked = false;
             }
-            forward(entry, handlers, [
-              "session-ready",
-              JSON.stringify({ cursor: parked.accepted.cursor }),
-            ]);
             entry.parked = undefined;
             notifyParked();
             return true;

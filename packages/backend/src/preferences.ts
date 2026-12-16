@@ -1,7 +1,12 @@
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  isSendWhileRunning,
+  isSendWhileRunningWrite,
+  type SendWhileRunningWrite,
+} from "@agentkib/runtime-protocol";
 
 const THEMES = ["system", "light", "dark"];
 const ACCENTS = ["minimal-neutral", "vtron", "claude", "sakura", "ocean-breeze"];
@@ -69,6 +74,23 @@ export function writePreferences(
   } finally {
     rmSync(temporary, { force: true });
   }
+}
+
+/** The migration uses the same synchronous owner as all writes to preferences.json. */
+export function followUpPreference(dataDir: string, update?: SendWhileRunningWrite) {
+  const key = "send_while_running_preference";
+  const saved = readPreferenceFile(dataDir, update !== undefined)[key];
+  const preference = isSendWhileRunning(saved) ? saved : null;
+  if (!update || (update.ifUnset && preference !== null) || preference === update.preference)
+    return { preference, changed: false };
+  writePreference(dataDir, key, update.preference);
+  return { preference: update.preference, changed: true };
+}
+
+export function requestFollowUpPreference(dataDir: string, params: Record<string, unknown>) {
+  if (!Object.keys(params).length) return followUpPreference(dataDir);
+  if (!isSendWhileRunningWrite(params)) throw new Error(REMOTE_ERROR_CODES.invalidInput);
+  return followUpPreference(dataDir, params);
 }
 
 export function preferenceSnapshot(dataDir: string, environment: NodeJS.ProcessEnv) {

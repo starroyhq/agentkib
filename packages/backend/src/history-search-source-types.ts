@@ -4,7 +4,7 @@ import type { DshBridgeDocumentPage, HistoryRecordKind } from "@agentkib/runtime
 import type { CursorBridgeContext } from "./cursor-bridge";
 import type { SessionStore } from "./session-store";
 
-// Compatibility: Retire v2 search data before exposing projected dispatch refusals.
+// Compatibility: Retire v3 search data before exposing projected dispatch refusals.
 // This version is shared by persisted caches and source fingerprints.
 export const HISTORY_SEARCH_SANITIZER_VERSION = "4";
 

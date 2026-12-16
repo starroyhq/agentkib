@@ -3,7 +3,7 @@ import {
   REMOTE_CONTROL_OUTCOMES as outcomes,
   REMOTE_ERROR_CODES as codes,
 } from "@agentkib/runtime-protocol";
-import { sanitizeToolResult } from "../session-redaction";
+import { sanitizeToolResult } from "../sessions/session-redaction";
 import { workerDispatchOutputId } from "./worker-dispatch-proof";
 
 const omission = "Dispatch result unavailable.";
@@ -34,7 +34,6 @@ export function publicDispatchToolSource(
     return publicDispatchMcpSource(namespace.replace(/^mcp__/, ""), name);
   const qualified = /^mcp__(.+)__(.+)$/.exec(name);
   if (qualified) return publicDispatchMcpSource(qualified[1], qualified[2]);
-  if (source === "deepseek-harness" && name === "worker_send") return "worker-send";
   return /^(worker_send|session_search|session_read_chunk)$/.test(name)
     ? "unattributed"
     : "ordinary";

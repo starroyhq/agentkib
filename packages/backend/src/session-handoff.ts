@@ -11,12 +11,12 @@ import {
   publicDispatchToolSource,
 } from "./orchestration/worker-dispatch-public";
 
-import { sanitizeSessionText } from "./session-redaction";
+import { sanitizeSessionText } from "./sessions/session-redaction";
 export {
   isSensitiveSessionKey,
   sanitizeHandoffExport,
   sanitizeSessionText,
-} from "./session-redaction";
+} from "./sessions/session-redaction";
 
 export interface SessionImportStats {
   turn_count: number;

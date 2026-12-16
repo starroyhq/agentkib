@@ -651,8 +651,11 @@ export class AntigravitySharedProcess {
         if (connection) this.#shutdown(connection);
         if (lease && !retireSharedSlotLease(dataDir, { ...lease, state }, this.host.now()))
           throw unavailable();
-        unlock?.();
         if (this.#current === connection) this.#current = undefined;
+        // The lease is the authoritative retirement evidence. A later unlock or
+        // close-handle failure must not make a settled lease look active.
+        this.#uncertain = false;
+        unlock?.();
         confirmSettlement(true);
         return true;
       } catch {

@@ -2187,14 +2187,14 @@ describe("Claude compaction in the content search source", () => {
       (result) => result.value as string,
     );
     expect(JSON.parse(claudeIdentity!)).toMatchObject({
-      version: 7,
+      version: 8,
       sanitizerVersion: HISTORY_SEARCH_SANITIZER_VERSION,
       agent: "claude-code",
       claudeLineage: 3,
     });
     expect(codexIdentity).not.toContain("claudeLineage");
     expect(JSON.parse(codexIdentity!)).toMatchObject({
-      version: 7,
+      version: 8,
       sanitizerVersion: HISTORY_SEARCH_SANITIZER_VERSION,
       agent: "codex",
     });
@@ -2218,7 +2218,7 @@ describe("Claude compaction in the content search source", () => {
       );
     const former = (agent: string) =>
       JSON.stringify({
-        version: 7,
+        version: 8,
         sanitizerVersion: HISTORY_SEARCH_SANITIZER_VERSION,
         sessionId: "session",
         agent,

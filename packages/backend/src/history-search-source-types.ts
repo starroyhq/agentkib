@@ -6,7 +6,7 @@ import type { SessionStore } from "./session-store";
 
 // Compatibility: Retire v2 search data before exposing projected dispatch refusals.
 // This version is shared by persisted caches and source fingerprints.
-export const HISTORY_SEARCH_SANITIZER_VERSION = "3";
+export const HISTORY_SEARCH_SANITIZER_VERSION = "4";
 
 /** A whole snapshot failed; it must not replace a previously committed generation. */
 export class HistorySourceSnapshotError extends Error {

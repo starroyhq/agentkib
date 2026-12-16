@@ -1,4 +1,8 @@
-import { publicWorkerRetirement, workerSendCall } from "../../orchestration/worker-dispatch-public";
+import {
+  publicDispatchToolSource,
+  publicWorkerRetirement,
+  workerSendCall,
+} from "../../orchestration/worker-dispatch-public";
 import { performance } from "node:perf_hooks";
 import { AcpCompactionState } from "./antigravity-acp";
 import { acpObject, acpTimestamp, stringifyAcpJson } from "../../acp-json";
@@ -25,12 +29,15 @@ interface Tool {
   name: string;
   nameSource: string | null;
   nameFields: Record<string, string>;
+  source?: string;
   status: string;
   rawOutput: unknown;
   contentText: string | null;
   locationsReported: boolean;
   callTurn: number;
   resultPosition: [number, number] | null;
+  resultContent?: string | null;
+  resultName?: string;
 }
 const bytes = (value: string | null | undefined) =>
   value === null || value === undefined ? 0 : Buffer.byteLength(value);
@@ -159,13 +166,18 @@ function toolContent(parsed: AntigravityReplay, value: unknown): string {
   }
   return fragments.join("\n");
 }
-function publicResult(content: string | null, name: string, complete = true): string | null {
+function publicResult(
+  content: string | null,
+  name: string,
+  complete = true,
+  namespace?: string,
+): string | null {
   if (content === null) return null;
   const source = workerSendCall(name, "antigravity")
     ? "worker-send"
     : name === "tool"
       ? "unattributed"
-      : "ordinary";
+      : publicDispatchToolSource(name, "antigravity", namespace);
   return publicWorkerRetirement(content, source, complete)?.text ?? content;
 }
 function updateTool(
@@ -212,6 +224,12 @@ function updateTool(
   }
   if (present(update.content)) call.contentText = toolContent(parsed, update.content);
   if (present(update.rawOutput)) call.rawOutput = update.rawOutput;
+  for (const key of ["namespace", "server", "mcpServer", "toolNamespace"]) {
+    if (typeof update[key] === "string" && update[key].trim()) {
+      call.source = update[key];
+      break;
+    }
+  }
   if (present(update.locations)) {
     if (!Array.isArray(update.locations)) throw new Error("Invalid Antigravity tool locations");
     if (update.locations.length && !call.locationsReported) {
@@ -236,7 +254,13 @@ function updateTool(
       account(parsed, "toolOutputBytes", 0, bytes(content));
       account(parsed, "toolNameBytes", 0, bytes(call.name));
       parsed.events.push(
-        event(id, "tool-summary", publicResult(content, call.name, false), call.name, call.status),
+        event(
+          id,
+          "tool-summary",
+          publicResult(content, call.name, false, call.source),
+          call.name,
+          call.status,
+        ),
       );
     }
     return;
@@ -248,14 +272,20 @@ function updateTool(
       result.tool_name = call.name;
     }
     result.tool_status = call.status;
-    if (nameChanged) result.content = publicResult(output(call) ?? result.content, call.name);
+    if (nameChanged)
+      result.content = publicResult(output(call) ?? result.content, call.name, true, call.source);
     return;
   }
   const content = output(call) ?? `Antigravity tool status: ${call.status}`,
     previous = call.resultPosition === null ? null : parsed.events[call.resultPosition[1]]!;
-  account(parsed, "toolOutputBytes", bytes(previous?.content) * 2, bytes(content) * 2);
+  account(parsed, "toolOutputBytes", bytes(call.resultContent) * 2, bytes(content) * 2);
   if (previous === null || nameChanged)
-    account(parsed, "toolNameBytes", bytes(previous?.tool_name), bytes(call.name));
+    account(
+      parsed,
+      "toolNameBytes",
+      bytes(call.resultName ?? previous?.tool_name),
+      bytes(call.name),
+    );
   const block: Block = {
     type: "tool-result",
     call_id: callId,
@@ -264,7 +294,9 @@ function updateTool(
   };
   if (call.resultPosition !== null) {
     parsed.turns[call.resultPosition[0]]!.blocks[0] = block;
-    previous!.content = publicResult(content, call.name);
+    previous!.content = publicResult(content, call.name, true, call.source);
+    call.resultContent = content;
+    call.resultName = call.name;
     if (nameChanged) previous!.tool_name = call.name;
     previous!.tool_status = call.status;
   } else {
@@ -492,6 +524,14 @@ export function parseAntigravityReplay(
           name,
           nameSource: null,
           nameFields: {},
+          source:
+            typeof update.namespace === "string"
+              ? update.namespace
+              : typeof update.server === "string"
+                ? update.server
+                : typeof update.mcpServer === "string"
+                  ? update.mcpServer
+                  : undefined,
           status: "pending",
           rawOutput: undefined,
           contentText: null,
@@ -501,6 +541,14 @@ export function parseAntigravityReplay(
         },
         input = Object.hasOwn(update, "rawInput") ? jsonText(update.rawInput) : "";
       account(parsed, "toolNameBytes", 0, bytes(name) * 2);
+      const source =
+        typeof update.namespace === "string"
+          ? update.namespace
+          : typeof update.server === "string"
+            ? update.server
+            : typeof update.mcpServer === "string"
+              ? update.mcpServer
+              : undefined;
       parsed.events.push(
         event(
           id,

@@ -24,11 +24,24 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Terminal,
+  TriangleAlert,
 } from "lucide-react";
 import { ComposerFastIcon } from "./composer-fast-icon";
+import {
+  canApplyModelChange,
+  defaultCatalogModelAvailability,
+  findSafeModelAlternative,
+  isModelAvailabilityBlocked,
+  modelEffortAvailability,
+  modelOptionAvailability,
+  modelSelectionAvailability,
+  modelTierAvailability,
+  selectableModelEffortsForTier,
+} from "./model-availability";
 import { modelEffortsForTier, modelSupportsTier } from "./model-capabilities";
 import { composerButtonClasses } from "./composer-control-style";
 import type {
+  ModelAvailability,
   SessionSettings,
   SessionSettingValues,
   SessionModelEffortOptions,
@@ -37,6 +50,7 @@ import type {
 import {
   composerEffortText,
   composerModelCopy,
+  modelAvailabilityHintText,
   type ComposerModelLocale,
 } from "./composer-model-copy";
 import { useDelayedBusy } from "./delayed-busy";
@@ -214,6 +228,7 @@ export function ComposerModelPicker({
   triggerLoading = false,
   readError,
   provider = settings?.provider,
+  defaultAvailability,
   modelDefault = provider?.models.modelDefault,
   effortDefault = provider?.models.effortDefault,
   clearEffort = provider?.models.clearEffort ?? false,
@@ -249,6 +264,8 @@ export function ComposerModelPicker({
   triggerLoading?: boolean;
   readError?: string;
   provider?: SessionProviderCapabilities;
+  /** Host-supplied availability for choosing the native default model option. */
+  defaultAvailability?: ModelAvailability;
   /** A new session can delegate the model choice to the Agent. */
   modelDefault?: boolean;
   /**
@@ -438,15 +455,25 @@ export function ComposerModelPicker({
     ) ?? [];
   const standardTier = offeredTiers.find(({ id }) => id === "standard" || id === "default");
   const standardId = standardTier?.id ?? "";
+  const tierAvailability = (tier: string) =>
+    modelTierAvailability(panelModel, tier || undefined, effort);
   const permitsTier = (tier: string) =>
-    !variants || modelSupportsTier(panelModel, tier || undefined, effort);
+    (!variants || modelSupportsTier(panelModel, tier || undefined, effort)) &&
+    !isModelAvailabilityBlocked(tierAvailability(tier));
   const alternateTiers = offeredTiers.filter(({ id }) => id !== standardId);
   const fastTier = alternateTiers.find(({ id }) => isFastTier(id));
   const tierMenu = alternateTiers.length > 1 || (alternateTiers.length > 0 && !fastTier);
   const menuTiers = standardTier
     ? offeredTiers
     : [{ id: "", name: copy.speeds.standard }, ...offeredTiers];
-  const fastSupported = !!fastTier && permitsTier(displayFast ? standardId : fastTier.id);
+  const fastTargetTier = displayFast ? standardId : (fastTier?.id ?? "");
+  const fastTargetAvailability = fastTier ? tierAvailability(fastTargetTier) : undefined;
+  const fastBlockedByAvailability =
+    !!fastTier && !displayFast && isModelAvailabilityBlocked(fastTargetAvailability);
+  const fastTargetHint = fastBlockedByAvailability
+    ? modelAvailabilityHintText(locale, fastTargetAvailability)
+    : undefined;
+  const fastSupported = !!fastTier && permitsTier(fastTargetTier);
   // An agent that knows no service tiers at all (DeepSeek Harness) has no Fast mode to offer.
   const tiered =
     !settings ||
@@ -463,10 +490,59 @@ export function ComposerModelPicker({
     !fallback &&
     !retainedScale &&
     (settings?.writable.effort?.available || (effortNeedsModel && explicitModelDraft));
+  const resolvedDefaultAvailability =
+    defaultAvailability ?? defaultCatalogModelAvailability(settings);
+  const defaultBlocked = isModelAvailabilityBlocked(resolvedDefaultAvailability);
+  const defaultHint = modelAvailabilityHintText(locale, resolvedDefaultAvailability);
   const restoresDefaults = settings?.writable.restoreDefaults?.available === true;
   const clearsEffort = !restoresDefaults && clearEffort && !!selection?.effort;
+  const clearEffortAvailability = clearsEffort
+    ? modelEffortAvailability(panelModel, null, displayedTier || undefined)
+    : undefined;
+  const clearEffortBlocked = clearsEffort && isModelAvailabilityBlocked(clearEffortAvailability);
+  const resetBlockedByAvailability = clearsEffort ? clearEffortBlocked : defaultBlocked;
+  const resetBlockedHint = clearsEffort
+    ? modelAvailabilityHintText(locale, clearEffortAvailability)
+    : defaultHint;
   const resetLabel = clearsEffort ? copy.useDefaultEffort : copy.reset;
   const onlyEffort = efforts.length === 1 ? efforts[0] : undefined;
+  const onlyEffortAvailability = onlyEffort
+    ? modelEffortAvailability(panelModel, onlyEffort, effortTier || undefined)
+    : undefined;
+  const onlyEffortBlocked = isModelAvailabilityBlocked(onlyEffortAvailability);
+  const onlyEffortHint = modelAvailabilityHintText(locale, onlyEffortAvailability);
+  const effectiveSelectionAvailability =
+    !activePreview && !showDraftSelection && settings?.nextTurnModelAvailability !== undefined
+      ? settings.nextTurnModelAvailability
+      : panelModel
+        ? modelSelectionAvailability(panelModel, {
+            effort,
+            serviceTierId: displayedTier || undefined,
+          })
+        : settings?.nextTurnModelAvailability;
+  const effectiveSelectionBlocked =
+    !terminalModel && isModelAvailabilityBlocked(effectiveSelectionAvailability);
+  const effectiveSelectionHint = modelAvailabilityHintText(locale, effectiveSelectionAvailability);
+  const showInheritOnly =
+    !terminalModel &&
+    !effectiveSelectionBlocked &&
+    !!displayModel &&
+    !displayOption &&
+    !!settings?.options.models?.length &&
+    settings.nextTurnModelAvailability?.available === true;
+  const safeAlternative =
+    effectiveSelectionBlocked && writable
+      ? findSafeModelAlternative(settings, selection, fastTierIds)
+      : undefined;
+  const activeEffortAvailability = effort
+    ? modelEffortAvailability(panelModel, effort, effortTier || undefined)
+    : undefined;
+  const activeEffortBlocked =
+    !isModelAvailabilityBlocked(modelOptionAvailability(panelModel)) &&
+    isModelAvailabilityBlocked(activeEffortAvailability);
+  const activeEffortHint = activeEffortBlocked
+    ? modelAvailabilityHintText(locale, activeEffortAvailability)
+    : undefined;
   useEffortMotion(popup, open && page === "effort", displayFast);
 
   useImperativeHandle(
@@ -498,6 +574,13 @@ export function ComposerModelPicker({
 
   async function change(value: ComposerModelChange) {
     if (!writable || flight.current) return;
+    if (
+      !canApplyModelChange(settings, selection, value, {
+        defaultAvailability: resolvedDefaultAvailability,
+        nativeVariants,
+      })
+    )
+      return;
     if (coalescedChanges && isComposerModelDraft(value)) {
       setDraftEffort(undefined);
       void onChange(value);
@@ -601,6 +684,12 @@ export function ComposerModelPicker({
         >
           {hasDisplaySelection ? (
             <>
+              {effectiveSelectionBlocked && (
+                <TriangleAlert
+                  className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+                  aria-hidden="true"
+                />
+              )}
               <span className="min-w-0 truncate">{modelLabel}</span>{" "}
               {triggerEffort && (
                 <span className="composer-model-trigger-effort shrink-0 text-muted-foreground">
@@ -629,6 +718,11 @@ export function ComposerModelPicker({
         </Tooltip.Trigger>
         <TooltipContent>
           <div>{hasDisplaySelection ? triggerValue : overviewLabel}</div>
+          {effectiveSelectionBlocked && effectiveSelectionHint && (
+            <div className="font-normal opacity-85">
+              {copy.nextTurnUnavailable} · {effectiveSelectionHint}
+            </div>
+          )}
         </TooltipContent>
       </Tooltip.Root>
       <Popover.Portal>
@@ -736,93 +830,196 @@ export function ComposerModelPicker({
                         <Button
                           type="button"
                           variant="ghost"
-                          className="mb-1 h-9 w-full justify-start rounded-lg px-2 text-left font-normal"
+                          className={`mb-1 w-full justify-start rounded-lg px-2 text-left font-normal ${
+                            defaultHint ? "h-auto min-h-9 py-1.5" : "h-9"
+                          } ${
+                            writable && restoresDefaults && defaultBlocked
+                              ? "cursor-not-allowed text-muted-foreground opacity-60 hover:bg-transparent hover:text-muted-foreground"
+                              : ""
+                          }`}
                           aria-pressed={modelDefault ? !modelId : undefined}
+                          aria-disabled={
+                            writable && restoresDefaults && defaultBlocked ? "true" : undefined
+                          }
+                          aria-describedby={defaultHint ? `${triggerId}-default-hint` : undefined}
+                          data-model-availability={
+                            defaultBlocked
+                              ? "unavailable"
+                              : resolvedDefaultAvailability?.available === true &&
+                                  resolvedDefaultAvailability.verification === "on-use"
+                                ? "on-use"
+                                : undefined
+                          }
                           disabled={!writable || !restoresDefaults}
-                          onClick={() => {
+                          onClick={(event) => {
+                            if (defaultBlocked) {
+                              event.preventDefault();
+                              return;
+                            }
                             if (!nativeVariants) setPage("effort");
                             void change({ restoreDefaults: true });
                           }}
                         >
-                          <span className="truncate">{copy.defaultModel}</span>
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate">{copy.defaultModel}</span>
+                            {defaultHint && (
+                              <span
+                                id={`${triggerId}-default-hint`}
+                                className="block text-xs leading-4 text-muted-foreground"
+                              >
+                                {defaultHint}
+                              </span>
+                            )}
+                          </span>
                         </Button>
                       )}
-                      {settings?.options.models?.map((item, index, models) => (
-                        <Fragment key={item.id}>
-                          {grouped && item.group && item.group !== models[index - 1]?.group && (
-                            <div className="px-2 pt-2 pb-1 text-xs text-muted-foreground">
-                              {item.group}
-                            </div>
-                          )}
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            className="h-9 w-full justify-between gap-3 rounded-lg px-2 text-left font-normal"
-                            aria-pressed={model?.id === item.id}
-                            disabled={!writable || !settings.writable.model?.available}
-                            onClick={() => {
-                              if (
-                                !nativeVariants ||
-                                item.efforts?.length ||
-                                item.serviceTierIds?.length
-                              )
-                                setPage("effort");
-                              if (model?.id === item.id && !effortNeedsModel) return;
-                              if (nativeVariants) {
-                                const supported = modelEffortsForTier(
+                      {settings?.options.models?.map((item, index, models) => {
+                        const rowAvailability = modelOptionAvailability(item);
+                        const rowBlocked = isModelAvailabilityBlocked(rowAvailability);
+                        const rowHint = modelAvailabilityHintText(locale, rowAvailability);
+                        const rowHintId = rowHint ? `${triggerId}-model-hint-${index}` : undefined;
+                        const rowLocked = !writable || !settings.writable.model?.available;
+                        return (
+                          <Fragment key={item.id}>
+                            {grouped && item.group && item.group !== models[index - 1]?.group && (
+                              <div className="px-2 pt-2 pb-1 text-xs text-muted-foreground">
+                                {item.group}
+                              </div>
+                            )}
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              className={`w-full justify-between gap-3 rounded-lg px-2 text-left font-normal ${
+                                rowHint ? "h-auto min-h-9 py-1.5" : "h-9"
+                              } ${
+                                !rowLocked && rowBlocked
+                                  ? "cursor-not-allowed text-muted-foreground opacity-60 hover:bg-transparent hover:text-muted-foreground"
+                                  : ""
+                              }`}
+                              aria-pressed={model?.id === item.id}
+                              aria-disabled={!rowLocked && rowBlocked ? "true" : undefined}
+                              aria-describedby={rowHintId}
+                              data-model-availability={
+                                rowBlocked
+                                  ? "unavailable"
+                                  : rowAvailability?.available === true &&
+                                      rowAvailability.verification === "on-use"
+                                    ? "on-use"
+                                    : undefined
+                              }
+                              disabled={rowLocked}
+                              onClick={(event) => {
+                                if (rowBlocked) {
+                                  event.preventDefault();
+                                  return;
+                                }
+                                if (
+                                  !nativeVariants ||
+                                  item.efforts?.length ||
+                                  item.serviceTierIds?.length
+                                )
+                                  setPage("effort");
+                                if (model?.id === item.id && !effortNeedsModel) return;
+                                if (nativeVariants) {
+                                  const supported = selectableModelEffortsForTier(
+                                    item,
+                                    selection?.serviceTierId,
+                                  );
+                                  const nextEffort =
+                                    coalescedChanges &&
+                                    selection?.effort &&
+                                    settings.writable.effort?.available &&
+                                    supported.length
+                                      ? nearestComposerEffort(
+                                          selection.effort,
+                                          supported,
+                                          item.defaultEffort &&
+                                            supported.includes(item.defaultEffort)
+                                            ? item.defaultEffort
+                                            : undefined,
+                                        )
+                                      : undefined;
+                                  void change({
+                                    model: item.id,
+                                    ...(nextEffort && { effort: nextEffort }),
+                                  });
+                                  return;
+                                }
+                                const currentTierAllowed =
+                                  !selection?.serviceTierId ||
+                                  (item.serviceTierIds?.includes(selection.serviceTierId) ===
+                                    true &&
+                                    !isModelAvailabilityBlocked(
+                                      modelTierAvailability(
+                                        item,
+                                        selection.serviceTierId,
+                                        selection?.effort,
+                                      ),
+                                    ));
+                                const effectiveTier = currentTierAllowed
+                                  ? selection?.serviceTierId
+                                  : undefined;
+                                const selectableEfforts = selectableModelEffortsForTier(
                                   item,
-                                  selection?.serviceTierId,
+                                  effectiveTier,
                                 );
+                                const recommendedEffort =
+                                  item.defaultEffort &&
+                                  selectableEfforts.includes(item.defaultEffort)
+                                    ? item.defaultEffort
+                                    : undefined;
                                 const nextEffort =
-                                  coalescedChanges &&
-                                  selection?.effort &&
-                                  settings.writable.effort?.available &&
-                                  supported.length
+                                  coalescedChanges && selection?.effort
                                     ? nearestComposerEffort(
                                         selection.effort,
-                                        supported,
-                                        item.defaultEffort,
+                                        selectableEfforts,
+                                        recommendedEffort,
                                       )
-                                    : undefined;
+                                    : (recommendedEffort ??
+                                      (clearEffort ? undefined : selectableEfforts[0]));
+                                const keepCurrentEffort =
+                                  !!selection?.effort &&
+                                  selectableEfforts.includes(selection.effort);
                                 void change({
                                   model: item.id,
-                                  ...(nextEffort && { effort: nextEffort }),
+                                  // A default effort stays the default of the model chosen.
+                                  ...((settings.writable.effort?.available || effortNeedsModel) &&
+                                  !followsDefault &&
+                                  !keepCurrentEffort &&
+                                  (nextEffort !== undefined || clearEffort || !effortDefault)
+                                    ? { effort: nextEffort ?? null }
+                                    : {}),
+                                  ...(settings.writable.serviceTier?.available &&
+                                  selection?.serviceTierId &&
+                                  !currentTierAllowed
+                                    ? { serviceTierId: null }
+                                    : {}),
                                 });
-                                return;
-                              }
-                              const nextEffort =
-                                coalescedChanges && selection?.effort
-                                  ? nearestComposerEffort(
-                                      selection.effort,
-                                      item.efforts,
-                                      item.defaultEffort,
-                                    )
-                                  : (item.defaultEffort ??
-                                    (clearEffort ? undefined : item.efforts?.[0]));
-                              void change({
-                                model: item.id,
-                                // A default effort stays the default of the model chosen.
-                                ...((settings.writable.effort?.available || effortNeedsModel) &&
-                                !followsDefault &&
-                                !item.efforts?.includes(selection?.effort ?? "") &&
-                                (nextEffort !== undefined || clearEffort || !effortDefault)
-                                  ? { effort: nextEffort ?? null }
-                                  : {}),
-                                ...(settings.writable.serviceTier?.available &&
-                                selection?.serviceTierId &&
-                                !item.serviceTierIds?.includes(selection.serviceTierId)
-                                  ? { serviceTierId: null }
-                                  : {}),
-                              });
-                            }}
-                          >
-                            <span className="truncate">{modelName(item.id, item)}</span>
-                            {model?.id === item.id && (
-                              <Check className="size-4 text-muted-foreground" aria-hidden="true" />
-                            )}
-                          </Button>
-                        </Fragment>
-                      ))}
+                              }}
+                            >
+                              {rowHint ? (
+                                <span className="min-w-0 flex-1">
+                                  <span className="block truncate">{modelName(item.id, item)}</span>
+                                  <span
+                                    id={rowHintId}
+                                    className="block text-xs leading-4 text-muted-foreground"
+                                  >
+                                    {rowHint}
+                                  </span>
+                                </span>
+                              ) : (
+                                <span className="truncate">{modelName(item.id, item)}</span>
+                              )}
+                              {model?.id === item.id && (
+                                <Check
+                                  className="size-4 shrink-0 text-muted-foreground"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </Button>
+                          </Fragment>
+                        );
+                      })}
                     </div>
                   </>
                 ) : (
@@ -864,28 +1061,37 @@ export function ComposerModelPicker({
                                       void change({ serviceTierId: id || null });
                                   }}
                                 >
-                                  {menuTiers.map((tier) => (
-                                    <Menu.RadioItem
-                                      key={tier.id}
-                                      value={tier.id}
-                                      label={tier.name}
-                                      closeOnClick
-                                      disabled={!tierWritable || !permitsTier(tier.id)}
-                                      className="flex cursor-default items-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none data-highlighted:bg-accent data-disabled:opacity-50"
-                                    >
-                                      <span className="min-w-0 flex-1 break-words">
-                                        <span className="block">{tier.name}</span>
-                                        {"description" in tier && tier.description && (
-                                          <span className="block text-xs text-muted-foreground">
-                                            {tier.description}
-                                          </span>
-                                        )}
-                                      </span>
-                                      <Menu.RadioItemIndicator>
-                                        <Check className="size-4" aria-hidden="true" />
-                                      </Menu.RadioItemIndicator>
-                                    </Menu.RadioItem>
-                                  ))}
+                                  {menuTiers.map((tier) => {
+                                    const tierAvail = tierAvailability(tier.id);
+                                    const tierHint = modelAvailabilityHintText(locale, tierAvail);
+                                    return (
+                                      <Menu.RadioItem
+                                        key={tier.id}
+                                        value={tier.id}
+                                        label={tier.name}
+                                        closeOnClick
+                                        disabled={!tierWritable || !permitsTier(tier.id)}
+                                        className="flex cursor-default items-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none data-highlighted:bg-accent data-disabled:opacity-50"
+                                      >
+                                        <span className="min-w-0 flex-1 break-words">
+                                          <span className="block">{tier.name}</span>
+                                          {"description" in tier && tier.description && (
+                                            <span className="block text-xs text-muted-foreground">
+                                              {tier.description}
+                                            </span>
+                                          )}
+                                          {tierHint && (
+                                            <span className="block text-xs text-muted-foreground">
+                                              {tierHint}
+                                            </span>
+                                          )}
+                                        </span>
+                                        <Menu.RadioItemIndicator>
+                                          <Check className="size-4" aria-hidden="true" />
+                                        </Menu.RadioItemIndicator>
+                                      </Menu.RadioItem>
+                                    );
+                                  })}
                                 </Menu.RadioGroup>
                               </Menu.Popup>
                             </Menu.Positioner>
@@ -902,15 +1108,30 @@ export function ComposerModelPicker({
                               <Button
                                 type="button"
                                 variant="ghost"
-                                className={`size-7 rounded-lg p-0 ${displayFast ? "composer-effort-color bg-muted" : "text-muted-foreground"}`}
+                                className={`size-7 rounded-lg p-0 ${
+                                  displayFast
+                                    ? "composer-effort-color bg-muted"
+                                    : tierWritable && fastBlockedByAvailability
+                                      ? "cursor-not-allowed text-muted-foreground opacity-50 hover:bg-transparent"
+                                      : "text-muted-foreground"
+                                }`}
                                 aria-label={copy.fast}
                                 aria-pressed={displayFast}
-                                disabled={!fastWritable}
-                                onClick={() =>
+                                aria-disabled={
+                                  tierWritable && fastBlockedByAvailability ? "true" : undefined
+                                }
+                                disabled={
+                                  !tierWritable || (!fastSupported && !fastBlockedByAvailability)
+                                }
+                                onClick={(event) => {
+                                  if (!fastWritable) {
+                                    event.preventDefault();
+                                    return;
+                                  }
                                   void change({
                                     serviceTierId: displayFast ? standardId || null : fastTier!.id,
-                                  })
-                                }
+                                  });
+                                }}
                               />
                             }
                           >
@@ -921,6 +1142,11 @@ export function ComposerModelPicker({
                             {fastTier?.description && (
                               <span className="block font-normal text-muted-foreground">
                                 {fastTier.description}
+                              </span>
+                            )}
+                            {fastTargetHint && (
+                              <span className="block font-normal text-muted-foreground">
+                                {fastTargetHint}
                               </span>
                             )}
                           </TooltipContent>
@@ -962,13 +1188,32 @@ export function ComposerModelPicker({
                       <Button
                         type="button"
                         variant="ghost"
-                        className="size-7 rounded-full p-0 text-muted-foreground"
+                        className={`size-7 rounded-full p-0 text-muted-foreground ${
+                          !(clearsEffort ? !effortWritable : !writable || !restoresDefaults) &&
+                          resetBlockedByAvailability
+                            ? "cursor-not-allowed opacity-50 hover:bg-transparent"
+                            : ""
+                        }`}
                         aria-label={resetLabel}
-                        title={resetLabel}
-                        disabled={clearsEffort ? !effortWritable : !writable || !restoresDefaults}
-                        onClick={() =>
-                          void change(clearsEffort ? { effort: null } : { restoreDefaults: true })
+                        aria-disabled={
+                          !(clearsEffort ? !effortWritable : !writable || !restoresDefaults) &&
+                          resetBlockedByAvailability
+                            ? "true"
+                            : undefined
                         }
+                        title={
+                          resetBlockedByAvailability && resetBlockedHint
+                            ? `${resetLabel} · ${resetBlockedHint}`
+                            : resetLabel
+                        }
+                        disabled={clearsEffort ? !effortWritable : !writable || !restoresDefaults}
+                        onClick={(event) => {
+                          if (resetBlockedByAvailability) {
+                            event.preventDefault();
+                            return;
+                          }
+                          void change(clearsEffort ? { effort: null } : { restoreDefaults: true });
+                        }}
                       >
                         {showReading ? (
                           <LoaderCircle
@@ -980,6 +1225,39 @@ export function ComposerModelPicker({
                         )}
                       </Button>
                     </div>
+                    {effectiveSelectionBlocked && effectiveSelectionHint && (
+                      <div
+                        role="status"
+                        className="mt-2 space-y-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs text-foreground"
+                      >
+                        <p className="font-medium text-amber-800 dark:text-amber-200">
+                          {copy.nextTurnUnavailable} · {effectiveSelectionHint}
+                        </p>
+                        {writable && (safeAlternative || settings?.writable.model?.available) && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            className="h-7 w-full justify-center rounded-md px-2 text-xs font-medium"
+                            onClick={() => {
+                              if (safeAlternative) void change(safeAlternative.change);
+                              else setPage("models");
+                            }}
+                          >
+                            {safeAlternative
+                              ? copy.switchToModel.replace(
+                                  "{model}",
+                                  modelName(safeAlternative.modelId, safeAlternative.model),
+                                )
+                              : copy.chooseAvailableModel}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                    {!effectiveSelectionBlocked && (showInheritOnly || effectiveSelectionHint) && (
+                      <p className="mt-1 text-center text-xs text-muted-foreground">
+                        {showInheritOnly ? copy.inheritOnly : effectiveSelectionHint}
+                      </p>
+                    )}
                     {efforts.length > 1 && (
                       <Slider.Root
                         value={Math.max(0, effortIndex)}
@@ -994,12 +1272,20 @@ export function ComposerModelPicker({
                           setDraftEffort(efforts[value]);
                         }}
                         onValueCommitted={(value) => {
+                          const targetEffort = efforts[value];
                           if (
                             effortWritable &&
-                            efforts[value] &&
-                            efforts[value] !== selection?.effort
+                            targetEffort &&
+                            targetEffort !== selection?.effort &&
+                            !isModelAvailabilityBlocked(
+                              modelEffortAvailability(
+                                panelModel,
+                                targetEffort,
+                                effortTier || undefined,
+                              ),
+                            )
                           )
-                            void change({ effort: efforts[value] });
+                            void change({ effort: targetEffort });
                         }}
                         className={`mt-2 h-7 w-full rounded-lg px-2.5 text-sm ${effortWritable ? "" : "opacity-50 grayscale"}`}
                       >
@@ -1016,7 +1302,17 @@ export function ComposerModelPicker({
                             // Unknown is displayed at the first stop. BaseUI does not commit
                             // an unchanged numeric zero, but choosing it is an explicit choice.
                             // A drag that changed the draft uses BaseUI's normal commit instead.
-                            if (effortWritable && effortIndex < 0)
+                            if (
+                              effortWritable &&
+                              effortIndex < 0 &&
+                              !isModelAvailabilityBlocked(
+                                modelEffortAvailability(
+                                  panelModel,
+                                  efforts[0],
+                                  effortTier || undefined,
+                                ),
+                              )
+                            )
                               void change({ effort: efforts[0] });
                           }}
                           onPointerCancel={() => {
@@ -1068,16 +1364,30 @@ export function ComposerModelPicker({
                           </div>
                           <Slider.Thumb
                             aria-label={copy.chooseEffort}
+                            aria-describedby={
+                              activeEffortHint ? `${triggerId}-effort-hint` : undefined
+                            }
                             aria-valuetext={
-                              defaultSelected && defaultEffort
-                                ? `${copy.defaultEffort} · ${effortText(defaultEffort)}`
-                                : effortLabel
+                              activeEffortHint
+                                ? `${effortLabel} · ${activeEffortHint}`
+                                : defaultSelected && defaultEffort
+                                  ? `${copy.defaultEffort} · ${effortText(defaultEffort)}`
+                                  : effortLabel
                             }
                             onKeyDown={(event) => {
                               if (
                                 effortWritable &&
                                 effortIndex < 0 &&
-                                ["Home", "ArrowLeft", "ArrowDown", "PageDown"].includes(event.key)
+                                ["Home", "ArrowLeft", "ArrowDown", "PageDown"].includes(
+                                  event.key,
+                                ) &&
+                                !isModelAvailabilityBlocked(
+                                  modelEffortAvailability(
+                                    panelModel,
+                                    efforts[0],
+                                    effortTier || undefined,
+                                  ),
+                                )
                               ) {
                                 event.preventDefault();
                                 void change({ effort: efforts[0] });
@@ -1088,17 +1398,50 @@ export function ComposerModelPicker({
                         </Slider.Control>
                       </Slider.Root>
                     )}
-                    {onlyEffort && effort !== onlyEffort && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        className="mt-2 h-7 w-full rounded-lg px-2.5 text-sm"
-                        aria-label={`${copy.chooseEffort}: ${effortText(onlyEffort)}`}
-                        disabled={!effortWritable}
-                        onClick={() => void change({ effort: onlyEffort })}
+                    {activeEffortHint && efforts.length > 1 && (
+                      <p
+                        id={`${triggerId}-effort-hint`}
+                        role="status"
+                        className="mt-1.5 text-center text-xs text-amber-700 dark:text-amber-300"
                       >
-                        {effortText(onlyEffort)}
-                      </Button>
+                        {activeEffortHint}
+                      </p>
+                    )}
+                    {onlyEffort && effort !== onlyEffort && (
+                      <div className="mt-2 space-y-1">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className={`h-7 w-full rounded-lg px-2.5 text-sm ${
+                            effortWritable && onlyEffortBlocked
+                              ? "cursor-not-allowed text-muted-foreground opacity-60 hover:bg-transparent"
+                              : ""
+                          }`}
+                          aria-label={`${copy.chooseEffort}: ${effortText(onlyEffort)}`}
+                          aria-disabled={effortWritable && onlyEffortBlocked ? "true" : undefined}
+                          aria-describedby={
+                            onlyEffortHint ? `${triggerId}-only-effort-hint` : undefined
+                          }
+                          disabled={!effortWritable}
+                          onClick={(event) => {
+                            if (onlyEffortBlocked) {
+                              event.preventDefault();
+                              return;
+                            }
+                            void change({ effort: onlyEffort });
+                          }}
+                        >
+                          {effortText(onlyEffort)}
+                        </Button>
+                        {onlyEffortHint && (
+                          <p
+                            id={`${triggerId}-only-effort-hint`}
+                            className="text-center text-xs text-muted-foreground"
+                          >
+                            {onlyEffortHint}
+                          </p>
+                        )}
+                      </div>
                     )}
                   </>
                 )}

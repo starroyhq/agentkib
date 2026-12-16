@@ -774,12 +774,32 @@ export interface LivePermission {
 }
 /** @deprecated Use SessionCapabilities. */
 export type CodexCapabilities = SessionCapabilities;
+export type ModelAvailabilityReason =
+  | "managed-mode-unsupported"
+  | "account-restricted"
+  | "model-not-offered"
+  | "model-ambiguous"
+  | "combination-unsupported"
+  | "native-rejected"
+  | "model-unverified";
+
+export type ModelAvailability =
+  | { available: true; verification: "prechecked" | "on-use" }
+  | { available: false; reason: ModelAvailabilityReason | (string & {}) };
+
+export interface BlockedModelSelection {
+  effort: string | null;
+  serviceTierId: string | null;
+  reason: ModelAvailabilityReason | (string & {});
+}
+
 export interface DevinModelVariantOption {
   id: string;
   name?: string;
   effort?: string;
   serviceTierId?: string;
   maxContextTokens?: number;
+  availability?: ModelAvailability;
 }
 export interface ManagedOptions {
   available: boolean;
@@ -798,6 +818,8 @@ export interface ManagedOptions {
     serviceTierIds?: string[];
     maxContextTokens?: number;
     variants?: DevinModelVariantOption[];
+    availability?: ModelAvailability;
+    blockedSelections?: BlockedModelSelection[];
   }[];
   /** The model and effort the Agent reports for a new session. */
   defaults?: {
@@ -805,6 +827,7 @@ export interface ManagedOptions {
     effort?: string | null;
     serviceTierId?: string | null;
     permissionMode?: string | null;
+    modelAvailability?: ModelAvailability;
   };
   serviceTiers?: { id: string; name: string; description?: string }[];
   /** Codex: the execution policies a session can start with. */
@@ -977,6 +1000,7 @@ export interface CodexSessionSettings {
   /** Last used in native history. These values are display-only. */
   historicalSettings?: Pick<SessionSettingValues, "modelId" | "effort">;
   applicationStatus?: "pending" | "confirmed" | "unknown";
+  nextTurnModelAvailability?: ModelAvailability;
   defaults: {
     modelId?: string;
     effort?: string;
@@ -1005,6 +1029,8 @@ export interface CodexSessionSettings {
       serviceTierIds: string[];
       maxContextTokens?: number;
       variants?: DevinModelVariantOption[];
+      availability?: ModelAvailability;
+      blockedSelections?: BlockedModelSelection[];
     }[];
     policies: { id: string; name: string; description?: string }[];
     serviceTiers: { id: string; name: string; description?: string }[];

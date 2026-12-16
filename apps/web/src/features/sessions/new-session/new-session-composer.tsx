@@ -25,7 +25,10 @@ import {
   ComposerAttachmentStrip,
   composerGoalCopy,
   ComposerGoalFields,
+  composerModelCopy,
   ComposerPrimaryAction,
+  isModelAvailabilityBlocked,
+  modelAvailabilityReasonText,
   SessionComposerToolbar,
   DEFAULT_NEW_SESSION_AGENT,
   fillCopy,
@@ -280,6 +283,7 @@ export function NewSessionComposer({
     !locked &&
     !session.unknown &&
     !permissionUnavailable &&
+    !sessionModel.modelUnavailable &&
     (!resources.length ||
       (resourcesAllowed && !resourceNeedsMessage && !resourceNeedsReselection)) &&
     (!goal || goalsAllowed) &&
@@ -354,6 +358,20 @@ export function NewSessionComposer({
     if (room > 0) setFiles((current) => [...current, ...list.slice(0, room)]);
   }
 
+  const modelCopy = composerModelCopy[locale];
+  const modelUnavailableNotice = sessionModel.modelUnavailable
+    ? modelAvailabilityReasonText(
+        locale,
+        sessionModel.modelAvailability?.available === false
+          ? sessionModel.modelAvailability.reason
+          : undefined,
+      )
+    : undefined;
+  const canUseAgentDefault =
+    sessionModel.modelUnavailable &&
+    !!sessionModel.model &&
+    !isModelAvailabilityBlocked(sessionModel.defaultModelAvailability);
+
   const creation = sessionCreationDescription(agent);
   const notice = session.unknown ? (
     <Notice tone="warning" icon={<Hourglass className="size-3.5" />}>
@@ -380,6 +398,39 @@ export function NewSessionComposer({
   ) : unavailableReason ? (
     <Notice tone="warning" icon={<TriangleAlert className="size-3.5" />}>
       {fillCopy(copy.agentUnavailableHere, { reason: unavailableReason })}
+    </Notice>
+  ) : modelUnavailableNotice ? (
+    <Notice
+      tone="warning"
+      icon={<TriangleAlert className="size-3.5" />}
+      action={
+        sessionModel.safeAlternative ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={locked}
+            onClick={() => void sessionModel.change(sessionModel.safeAlternative!.change)}
+          >
+            {modelCopy.switchToModel.replace(
+              "{model}",
+              sessionModel.safeAlternative.model.name ?? sessionModel.safeAlternative.modelId,
+            )}
+          </Button>
+        ) : canUseAgentDefault ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={locked}
+            onClick={() => void sessionModel.change({ restoreDefaults: true })}
+          >
+            {modelCopy.agentDefaultOption}
+          </Button>
+        ) : undefined
+      }
+    >
+      {modelUnavailableNotice}
     </Notice>
   ) : fileLimit ? (
     <Notice tone="muted">{conversationCopy.limit}</Notice>
@@ -628,6 +679,7 @@ export function NewSessionComposer({
                 ? {
                     scope: sessionModel.scope,
                     settings: modelSettings,
+                    defaultAvailability: sessionModel.defaultModelAvailability,
                     selection: {
                       modelId,
                       effort: shownEffort,
@@ -746,10 +798,12 @@ function OptionPlaceholder({
 function Notice({
   tone,
   icon,
+  action,
   children,
 }: {
   tone: "warning" | "error" | "muted";
   icon?: ReactNode;
+  action?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -765,6 +819,7 @@ function Notice({
     >
       {icon && <span className="mt-0.5 shrink-0">{icon}</span>}
       <div className="min-w-0 flex-1">{children}</div>
+      {action && <div className="shrink-0">{action}</div>}
     </div>
   );
 }

@@ -29,6 +29,10 @@ import {
   reorderableQueueItems,
 } from "../../agents/session-queue";
 import { ComposerModelPicker } from "../../composer-model-picker";
+import {
+  adaptNewSessionModelsForRestrictedSession,
+  canApplyModelChange,
+} from "../../model-availability";
 import { sessionTurnStatus } from "../../session-turn-status";
 import type { InteractionLocale } from "../../interaction-model";
 import { useSessionPlatform } from "../../session-platform";
@@ -381,8 +385,16 @@ export function SessionTools({
     live?.sessionId === selected && live.settings?.sessionId === selected
       ? live.settings
       : undefined;
+  const sessionScopedModels =
+    observedSettings?.available && observedSettings.options?.models?.length
+      ? observedSettings.options.models
+      : undefined;
+  const restrictedModelAllowed =
+    limitedModelWritable && observedSettings?.writable.model?.available !== false;
+  const restrictedEffortAllowed =
+    limitedModelWritable && observedSettings?.writable.effort?.available !== false;
   const limitedModel: SessionSettings | undefined =
-    limitedSettings && options?.available
+    limitedSettings && (sessionScopedModels || options?.available)
       ? {
           sessionId: selected,
           revision: live?.revision ?? 0,
@@ -391,21 +403,26 @@ export function SessionTools({
             modelId: live?.sessionId === selected ? live.model : undefined,
           },
           selected: observedSettings?.selected,
-          defaults: {},
+          nextTurnModelAvailability: observedSettings?.nextTurnModelAvailability,
+          defaults: observedSettings?.defaults ?? {},
           writable: {
-            model: { available: limitedModelWritable },
-            effort: { available: limitedModelWritable },
+            model: {
+              available: restrictedModelAllowed,
+              reason: observedSettings?.writable.model?.reason,
+            },
+            effort: {
+              available: restrictedEffortAllowed,
+              reason: observedSettings?.writable.effort?.reason,
+            },
             mode: { available: false },
             serviceTier: { available: false },
             policy: { available: false },
             restoreDefaults: { available: false },
           },
           options: {
-            models: (options.models ?? []).map((model) => ({
-              ...model,
-              efforts: model.efforts ?? [],
-              serviceTierIds: [],
-            })),
+            models:
+              sessionScopedModels ??
+              adaptNewSessionModelsForRestrictedSession(options?.models ?? []),
             serviceTiers: [],
             policies: [],
           },
@@ -547,7 +564,15 @@ export function SessionTools({
                   side="bottom"
                   onOpen={() => {}}
                   onChange={(change) =>
-                    limitedModelWritable ? run("settings", change) : Promise.resolve(false)
+                    limitedModelWritable &&
+                    canApplyModelChange(
+                      limitedModel,
+                      limitedModel?.selected ?? limitedModel?.current,
+                      change,
+                      { nativeVariants: modelProvider?.models.selection === "variants" },
+                    )
+                      ? run("settings", change)
+                      : Promise.resolve(false)
                   }
                 />
               </OperationRow>

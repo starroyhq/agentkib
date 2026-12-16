@@ -29,12 +29,13 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
-import {
-  draftModelSelection,
-  isComposerModelDraft,
-  useSessionComposerModelDraft,
-} from "../../composer-model-draft";
+import { draftModelSelection, useSessionComposerModelDraft } from "../../composer-model-draft";
 import { composerModelCopy } from "../../composer-model-copy";
+import {
+  ComposerModelNotices,
+  ComposerSettingsWriteAlert,
+  dispatchComposerModelChange,
+} from "../../composer-model-availability-banner";
 import { ComposerGoalFields, composerGoalCopy } from "../../composer-add-menu";
 import {
   applyPreparedComposerCatalog,
@@ -140,6 +141,8 @@ export type SessionComposerControlsProps = {
   controlsRef?: Ref<ComposerControlsHandle>;
   /** Told when plan mode or the composer's ability to switch it changes. */
   onPlan?: (state: ComposerPlanState) => void;
+  /** Told when the effective next-turn model is known unavailable and should block opening a new turn. */
+  onNextTurnModelBlocked?: (blocked: boolean) => void;
   startupGoal?: { value: NewSessionGoalDraft; apply: boolean; afterRevision?: number };
   onStartupGoalHandled?: (applied: boolean) => void;
   onStartupGoalDiscarded?: () => void;
@@ -160,6 +163,7 @@ export function SessionComposerControls({
   action,
   controlsRef,
   onPlan,
+  onNextTurnModelBlocked,
   startupGoal,
   onStartupGoalHandled,
   onStartupGoalDiscarded,
@@ -1385,6 +1389,16 @@ export function SessionComposerControls({
     (session.capabilitiesLoading || (settingsReadable && readingSettings));
   const permissionReading =
     toolbarReading && reservesPermissionSlot && !permissionLabel && !permissionTerminalObserved;
+  const applyModelChange = (fields: Parameters<typeof mutate>[1] & object) =>
+    dispatchComposerModelChange({
+      fields,
+      writeLocked: settingsWriteLocked,
+      settings: scopedSettings,
+      selection: displayedSettings,
+      nativeVariants: usesVariants,
+      stageDraft: modelDraft.stage,
+      mutateSettings: (next) => mutate("settings", next),
+    });
   return (
     <>
       {!desktop && mutationError?.kind === "goal" && !goalDialog && (
@@ -1392,26 +1406,30 @@ export function SessionComposerControls({
           {reason(mutationError.reason)}
         </p>
       )}
-      {notice === "notDispatched" &&
-        (preparesSettings
-          ? nativeModels?.rejectsModel(noticeReason)
-          : noticeReason === "unsupported-model" || noticeReason === "unsupported-effort") && (
-          <div role="status" className="space-y-1 px-1 text-xs leading-5 text-muted-foreground">
-            <p>{reason(noticeReason)}</p>
-            <Button
-              type="button"
-              variant="link"
-              className="h-auto min-h-11 whitespace-normal px-0 text-xs"
-              disabled={disabled || (desktop ? !settingsReadable : !full)}
-              onClick={() => {
-                if (!desktop) void load(false, "settings");
-                openModel(noticeReason?.includes("effort") ? "effort" : "models", true);
-              }}
-            >
-              {copy.changeNextTurnModel}
-            </Button>
-          </div>
-        )}
+      <ComposerModelNotices
+        locale={locale}
+        settings={settingsUnavailable ? undefined : scopedSettings}
+        selection={displayedSettings}
+        hasDraft={!!modelDraft.fields}
+        writeLocked={settingsWriteLocked}
+        turnActive={turnActive}
+        fastTierIds={provider?.models.fastTierIds}
+        onBlocked={onNextTurnModelBlocked}
+        disabled={disabled || busy || saving}
+        onApplyAlternative={(nextChange) => void applyModelChange(nextChange)}
+        onOpenModels={() => openModel("models", true)}
+        notice={notice}
+        noticeReason={noticeReason}
+        preparesSettings={preparesSettings}
+        rejectsModel={nativeModels?.rejectsModel}
+        reasonText={reason}
+        refusedActionLabel={copy.changeNextTurnModel}
+        refusedDisabled={disabled || (desktop ? !settingsReadable : !full)}
+        onOpenRefused={(panel) => {
+          if (!desktop) void load(false, "settings");
+          openModel(panel, true);
+        }}
+      />
       <SessionComposerToolbar
         locale={locale}
         add={{
@@ -1577,42 +1595,26 @@ export function SessionComposerControls({
                   ? provider?.models.clearEffort === true &&
                     (!preparesSettings || canPrepareSettings)
                   : (provider?.models.clearEffort ?? preparesSettings),
-                onChange: (fields) => {
-                  if (settingsWriteLocked) return Promise.resolve(false);
-                  if (!isComposerModelDraft(fields)) return mutate("settings", fields);
-                  modelDraft.stage(fields);
-                  return Promise.resolve(true);
-                },
+                onChange: applyModelChange,
               }
             : undefined
         }
         action={action}
       />
-      {writeStatus && !session.blocksOutcome?.("settings") && (
-        <div
-          role="alert"
-          className="absolute inset-x-0 bottom-full z-20 mb-2 flex items-center justify-between gap-2 rounded-lg border bg-background px-3 py-2 text-xs text-destructive-text shadow-sm"
-        >
-          <span>{writeStatus}</span>
-          {!settingsUnknown && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!online || busy || saving}
-              onClick={() => {
-                if (modelDraft.canRetry) void modelDraft.flush(true);
-                else if ((settingsNotice?.target ?? settingsNotice?.group) === "model")
-                  openModel("effort", true);
-                else if (permissionRegistered && !permissionTriggerLocked)
-                  changePermissionOpen(true);
-                else void (session.refresh ? session.refresh(true) : load(false, "settings"));
-              }}
-            >
-              {modelDraft.canRetry ? modelCopy.retryWrite : copy.settings}
-            </Button>
-          )}
-        </div>
+      {!session.blocksOutcome?.("settings") && (
+        <ComposerSettingsWriteAlert
+          status={writeStatus}
+          showAction={!settingsUnknown}
+          disabled={!online || busy || saving}
+          actionLabel={modelDraft.canRetry ? modelCopy.retryWrite : copy.settings}
+          onAction={() => {
+            if (modelDraft.canRetry) void modelDraft.flush(true);
+            else if ((settingsNotice?.target ?? settingsNotice?.group) === "model")
+              openModel("effort", true);
+            else if (permissionRegistered && !permissionTriggerLocked) changePermissionOpen(true);
+            else void (session.refresh ? session.refresh(true) : load(false, "settings"));
+          }}
+        />
       )}
       {goalRegistered && goalDialog && (
         <SessionDialog

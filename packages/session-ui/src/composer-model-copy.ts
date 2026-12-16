@@ -1,3 +1,5 @@
+import type { ModelAvailability } from "@agentkib/web-client";
+
 export type ComposerModelLocale = "zh-CN" | "zh-Hant" | "en-US" | "ja-JP";
 
 export const composerModelCopy = {
@@ -16,6 +18,25 @@ export const composerModelCopy = {
       max: "最高",
       ultra: "Ultra",
     },
+    availabilityReasons: {
+      "managed-mode-unsupported": "当前受管模式不支持",
+      "account-restricted": "当前账号无权使用",
+      "model-not-offered": "当前目录不提供此模型",
+      "model-ambiguous": "无法确定具体模型",
+      "combination-unsupported": "不支持该强度或服务档",
+      "native-rejected": "原应用已拒绝此选择",
+      "model-unverified": "暂时无法确认，请刷新",
+    },
+    availabilityUnavailableDefault: "当前不可选",
+    availabilityCheckedOnUse: "使用时确认",
+    nextTurnUnavailable: "下轮不可用",
+    inheritOnly: "仅沿用",
+    switchToModel: "改用 {model}",
+    chooseAvailableModel: "选择可用模型",
+    agentDefaultOption: "跟随原生默认",
+    newSessionsOnlyHint: "仅作用于此后新建的会话",
+    defaultModelLabel: "默认模型",
+    defaultEffortLabel: "默认推理强度",
     chooseEffort: "选择推理强度",
     chooseModel: "选择模型",
     model: "模型",
@@ -46,6 +67,25 @@ export const composerModelCopy = {
       max: "最高",
       ultra: "Ultra",
     },
+    availabilityReasons: {
+      "managed-mode-unsupported": "目前的受管模式不支援",
+      "account-restricted": "目前帳號無權使用",
+      "model-not-offered": "目前目錄未提供此模型",
+      "model-ambiguous": "無法確定具體模型",
+      "combination-unsupported": "不支援此推理強度或服務等級",
+      "native-rejected": "原應用程式已拒絕此選擇",
+      "model-unverified": "暫時無法確認，請重新整理",
+    },
+    availabilityUnavailableDefault: "目前無法選取",
+    availabilityCheckedOnUse: "使用時確認",
+    nextTurnUnavailable: "下輪無法使用",
+    inheritOnly: "僅沿用",
+    switchToModel: "改用 {model}",
+    chooseAvailableModel: "選取可用模型",
+    agentDefaultOption: "跟隨原生預設",
+    newSessionsOnlyHint: "僅作用於此後新增的對話",
+    defaultModelLabel: "預設模型",
+    defaultEffortLabel: "預設推理強度",
     chooseEffort: "選取推理強度",
     chooseModel: "選取模型",
     model: "模型",
@@ -80,6 +120,25 @@ export const composerModelCopy = {
       max: "Max",
       ultra: "Ultra",
     },
+    availabilityReasons: {
+      "managed-mode-unsupported": "Unsupported in this managed mode",
+      "account-restricted": "Unavailable for this account",
+      "model-not-offered": "Not offered in this catalog",
+      "model-ambiguous": "Multiple models match",
+      "combination-unsupported": "Unsupported effort or service tier",
+      "native-rejected": "The agent rejected this selection",
+      "model-unverified": "Cannot verify yet. Refresh to update",
+    },
+    availabilityUnavailableDefault: "Currently unavailable",
+    availabilityCheckedOnUse: "Checked on use",
+    nextTurnUnavailable: "Unavailable for next turn",
+    inheritOnly: "Inherit only",
+    switchToModel: "Switch to {model}",
+    chooseAvailableModel: "Choose available model",
+    agentDefaultOption: "Agent default",
+    newSessionsOnlyHint: "Applies to new sessions only",
+    defaultModelLabel: "Default model",
+    defaultEffortLabel: "Default reasoning effort",
     chooseEffort: "Select reasoning effort",
     chooseModel: "Select model",
     model: "Model",
@@ -114,6 +173,25 @@ export const composerModelCopy = {
       max: "最大",
       ultra: "Ultra",
     },
+    availabilityReasons: {
+      "managed-mode-unsupported": "現在の管理モードでは非対応",
+      "account-restricted": "このアカウントでは利用不可",
+      "model-not-offered": "現在の一覧にはありません",
+      "model-ambiguous": "モデルを特定できません",
+      "combination-unsupported": "この推論強度またはサービス階層には非対応",
+      "native-rejected": "元のアプリがこの選択を拒否しました",
+      "model-unverified": "確認できません。更新してください",
+    },
+    availabilityUnavailableDefault: "現在は選択できません",
+    availabilityCheckedOnUse: "使用時に確認",
+    nextTurnUnavailable: "次回ターンでは利用不可",
+    inheritOnly: "引き継ぎのみ",
+    switchToModel: "{model} に切替",
+    chooseAvailableModel: "利用可能なモデルを選択",
+    agentDefaultOption: "既定に従う",
+    newSessionsOnlyHint: "以降の新規会話にのみ適用",
+    defaultModelLabel: "既定モデル",
+    defaultEffortLabel: "既定の推論強度",
     chooseEffort: "推論の強度を選択",
     chooseModel: "モデルを選択",
     model: "モデル",
@@ -134,4 +212,29 @@ export const composerModelCopy = {
 export function composerEffortText(locale: ComposerModelLocale, value: string) {
   const efforts = composerModelCopy[locale].efforts;
   return Object.hasOwn(efforts, value) ? efforts[value as keyof typeof efforts] : value;
+}
+
+/** Localize a host-supplied model availability refusal reason; unknown or missing reasons fall back safely. */
+export function modelAvailabilityReasonText(
+  locale: ComposerModelLocale,
+  reason?: string | null,
+): string {
+  const copy = composerModelCopy[locale];
+  const reasons = copy.availabilityReasons;
+  if (typeof reason === "string" && Object.hasOwn(reasons, reason))
+    return reasons[reason as keyof typeof reasons];
+  return copy.availabilityUnavailableDefault;
+}
+
+/** Short display hint for unavailable or on-use model states; returns undefined when prechecked or omitted. */
+export function modelAvailabilityHintText(
+  locale: ComposerModelLocale,
+  availability: ModelAvailability | undefined,
+): string | undefined {
+  if (!availability) return undefined;
+  if (availability.available === false)
+    return modelAvailabilityReasonText(locale, availability.reason);
+  if (availability.verification === "on-use")
+    return composerModelCopy[locale].availabilityCheckedOnUse;
+  return undefined;
 }

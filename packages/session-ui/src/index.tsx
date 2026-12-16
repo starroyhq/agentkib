@@ -409,6 +409,40 @@ export {
 } from "./interaction-items";
 export { DEVIN_TURN_REASONS, devinTerminalAction, devinTerminalCopy } from "./devin-terminal";
 export { modelEffortsForTier, modelSupportsTier } from "./model-capabilities";
+export {
+  adaptNewSessionModelsForRestrictedSession,
+  canApplyModelChange,
+  defaultCatalogModelAvailability,
+  downgradeNewSessionAvailabilityForExistingSession,
+  findSafeModelAlternative,
+  isModelAvailabilityBlocked,
+  isModelAvailabilityPrechecked,
+  isModelTierSelectable,
+  modelEffortAvailability,
+  modelOptionAvailability,
+  modelSelectionAvailability,
+  modelTierAvailability,
+  normalizeModelAvailability,
+  projectDefaultModelPreferenceOptions,
+  selectableModelEffortsForTier,
+  strictestModelAvailability,
+  type DefaultEffortPreferenceChoice,
+  type DefaultModelPreferenceChoice,
+  type ModelAvailabilityModel,
+  type ModelAvailabilityVariant,
+  type ProjectedDefaultModelPreference,
+  type SafeModelAlternative,
+} from "./model-availability";
+export {
+  NextTurnModelAvailabilityBanner,
+  resolveNextTurnModelState,
+  type NextTurnModelNoticeState,
+} from "./composer-model-availability-banner";
+export {
+  AgentDefaultModelControl,
+  type AgentDefaultModelControlProps,
+  type DefaultModelPreferenceValue,
+} from "./default-model-preference-row";
 export { newSessionModelSettings, useNewSessionModel } from "./new-session-model-settings";
 export { ComposerFastIcon } from "./composer-fast-icon";
 export {
@@ -652,7 +686,11 @@ export {
   type ComposerModelChange,
   type ComposerModelPickerHandle,
 } from "./composer-model-picker";
-export { composerModelCopy } from "./composer-model-copy";
+export {
+  composerModelCopy,
+  modelAvailabilityHintText,
+  modelAvailabilityReasonText,
+} from "./composer-model-copy";
 export { ComposerModeChip } from "./composer-mode-chip";
 export { claudeTerminalInteraction, claudeTerminalPermission } from "./claude-terminal-permission";
 export { ComposerPermissionMenu } from "./composer-permission-menu";

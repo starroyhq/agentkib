@@ -2,7 +2,8 @@ import { parseRemoteErrorCode, type WorkerDispatchView } from "@agentkib/runtime
 import { withManagedLedgerReader } from "../managed-ledger";
 import { isObject } from "../orchestration-worker-state";
 import {
-  publicWorkerRetirement,
+  projectPublicToolResult,
+  isProtectedToolPreview,
   publicDispatchMcpSource,
   publicDispatchToolSource,
 } from "./worker-dispatch-public";
@@ -50,16 +51,27 @@ function publicDispatchTool(
   if (source === "ordinary") return event;
   const body =
     typeof event.content === "string"
-      ? publicWorkerRetirement(event.content, source, event.truncated !== true)
+      ? projectPublicToolResult(event.content, source, event.truncated !== true)
       : undefined;
   const blocks: unknown[] | undefined = Array.isArray(tool?.content) ? tool.content : undefined;
   const outputCount = blocks?.filter((entry) => isObject(entry) && entry.label === "output").length;
   const outputs = blocks?.map((value: unknown) => {
-    if (!isObject(value) || value.label !== "output" || typeof value.text !== "string")
+    if (
+      !isObject(value) ||
+      isProtectedToolPreview(value) ||
+      value.label !== "output" ||
+      typeof value.text !== "string"
+    )
       return value;
     const complete = outputCount === 1 && event.truncated !== true && value.truncated !== true;
-    const projected = publicWorkerRetirement(value.text, source, complete);
-    return projected ? { ...value, text: projected.text, truncated: undefined } : value;
+    const projected = projectPublicToolResult(value.text, source, complete);
+    return projected.text !== value.text
+      ? {
+          ...value,
+          text: projected.text,
+          truncated: projected.omitted ? undefined : value.truncated,
+        }
+      : value;
   });
   if (!body && (!outputs || outputs.every((entry, index) => entry === blocks![index])))
     return event;

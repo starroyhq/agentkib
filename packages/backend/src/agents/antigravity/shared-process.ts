@@ -116,7 +116,7 @@ function eventSession(event: AcpEvent) {
 export class AntigravitySharedProcess {
   #starting?: Promise<Connection>;
   #current?: Connection;
-  #uncertain = false;
+  #uncertain?: "retirement" | "cleanup";
   readonly #stopping = new AbortController();
   #closing?: Promise<boolean>;
   #settledExit?: Promise<boolean>;
@@ -128,7 +128,7 @@ export class AntigravitySharedProcess {
   ) {}
 
   get hasProcess(): boolean {
-    return !!this.#starting || !!this.#current || this.#uncertain;
+    return !!this.#starting || !!this.#current || !!this.#uncertain;
   }
   get promptAttachmentSupport() {
     return this.#current?.client.promptAttachmentSupport;
@@ -616,7 +616,9 @@ export class AntigravitySharedProcess {
 
   async #connection(expectedSlot?: string) {
     if (this.#stopping.signal.aborted) throw unavailable();
-    if (this.#uncertain) throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+    if (this.#uncertain === "retirement")
+      throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+    if (this.#uncertain === "cleanup") throw unavailable();
     if (this.#starting) return this.#starting;
     if (this.#current) {
       if (this.#current.closing) throw new AntigravityDispatchRefusal("connection-closing");
@@ -647,6 +649,7 @@ export class AntigravitySharedProcess {
     const settleExit = () => {
       if (exited) return !this.#uncertain;
       exited = true;
+      let retirementConfirmed = false;
       try {
         if (connection) this.#shutdown(connection);
         if (lease && !retireSharedSlotLease(dataDir, { ...lease, state }, this.host.now()))
@@ -654,12 +657,12 @@ export class AntigravitySharedProcess {
         if (this.#current === connection) this.#current = undefined;
         // The lease is the authoritative retirement evidence. A later unlock or
         // close-handle failure must not make a settled lease look active.
-        this.#uncertain = false;
+        retirementConfirmed = true;
         unlock?.();
         confirmSettlement(true);
         return true;
       } catch {
-        this.#uncertain = true;
+        this.#uncertain = retirementConfirmed ? "cleanup" : "retirement";
         confirmSettlement(false);
         return false;
       }
@@ -777,7 +780,7 @@ export class AntigravitySharedProcess {
       if (connection) this.#shutdown(connection);
       else if (!childStarted) settleExit();
       // Without positive exit evidence, this host keeps the root locked.
-      else if (!exited) this.#uncertain = true;
+      else if (!exited) this.#uncertain = "retirement";
       if (error instanceof AntigravityDispatchRefusal) throw error;
       if (
         !unlock &&

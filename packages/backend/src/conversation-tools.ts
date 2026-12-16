@@ -13,9 +13,11 @@ import {
   sanitizeSessionText,
 } from "./session-handoff";
 import {
-  publicWorkerRetirement,
+  projectPublicToolResult,
+  markProtectedToolPreview,
   publicDispatchMcpSource,
   publicDispatchToolSource,
+  type PublicToolResult,
 } from "./orchestration/worker-dispatch-public";
 import { toolStatus, truncateUtf8 } from "./session-event-values";
 
@@ -608,15 +610,22 @@ function fileChange(item: JsonRecord, context: ToolContext): NormalizedToolCall 
 
 function textContent(
   label: "input" | "output",
-  preview: { text: string; truncated: boolean } | undefined,
+  preview: { text: string; truncated: boolean; protected?: true } | undefined,
 ): ConversationToolContent[] {
   if (!preview || !visible(preview.text)) return [];
-  return [
-    { type: "text", label, text: preview.text, ...(preview.truncated ? { truncated: true } : {}) },
-  ];
+  const value: ConversationToolContent = {
+    type: "text",
+    label,
+    text: preview.text,
+    ...(preview.truncated && { truncated: true }),
+  };
+  return [preview.protected ? markProtectedToolPreview(value) : value];
 }
-function projectedOutput(text: string): Bounded {
-  return headBytes(redactToolText(text), TOOL_DETAIL_LIMITS.textBytes);
+function projectedOutput(text: string, tail = false): Bounded & { protected: true } {
+  const bound = tail
+    ? outputTail(text)
+    : headBytes(redactToolText(text), TOOL_DETAIL_LIMITS.textBytes);
+  return { ...(bound ?? { text: "", truncated: false }), protected: true };
 }
 
 function joinedTexts(values: string[]): { text: string; truncated: boolean } | undefined {
@@ -658,18 +667,15 @@ function mcpToolCall(item: JsonRecord): NormalizedToolCall {
   const structured = isRecord(result) ? result.structuredContent : undefined;
   const body = texts.join("\n");
   const source = publicDispatchMcpSource(server, tool);
-  const retirement =
-    source !== "ordinary"
-      ? publicWorkerRetirement(
-          structured == null
-            ? body
-            : JSON.stringify(body ? { rawOutput: structured, contentText: body } : structured),
-          source,
-        )
-      : undefined;
-  const output = retirement
-    ? projectedOutput(retirement.text)
-    : (joinedTexts(texts) ?? (structured != null ? jsonPreview(structured) : undefined));
+  const payload =
+    structured == null
+      ? body
+      : JSON.stringify(body ? { rawOutput: structured, contentText: body } : structured);
+  const projected = source === "ordinary" ? undefined : projectPublicToolResult(payload, source);
+  const output =
+    projected?.transformed || (projected && projected.text !== payload && structured == null)
+      ? projectedOutput(projected.text)
+      : (joinedTexts(texts) ?? (structured != null ? jsonPreview(structured) : undefined));
   const failed = isRecord(result) && result.isError === true;
   return {
     name: tool || "mcp",
@@ -897,8 +903,9 @@ export function acpToolCall(
   const input = isRecord(record.rawInput) ? record.rawInput : {};
   const blocks = [...arrayOf(record.content), ...arrayOf(last.content)].filter(isRecord);
   const texts = acpTexts(blocks);
-  const retirement = publicWorkerRetirement(
-    texts.join("\n"),
+  const output = texts.join("\n");
+  const protectedResult = projectPublicToolResult(
+    output,
     publicDispatchToolSource(name),
     status === "completed" || status === "failed",
   );
@@ -930,10 +937,10 @@ export function acpToolCall(
     detail.title ??= [server, tool].filter(Boolean).join(" · ");
   }
   // ACP titles are often generic ("Ran rg", "Read file"); a command or path says more.
-  if (retirement) {
+  if (protectedResult.transformed || protectedResult.text !== output) {
     detail.content = [
       ...textContent("input", jsonPreview(record.rawInput)),
-      ...textContent("output", projectedOutput(retirement.text)),
+      ...textContent("output", projectedOutput(protectedResult.text)),
     ];
   } else if (kind === "execute") {
     const command = boundedCommand(text(input.command) ?? "");
@@ -984,7 +991,8 @@ export interface ClaudeToolResult {
   text?: string;
   textTruncated?: boolean;
   /** Public candidate kept separately until an MCP call proves output provenance. */
-  workerRetirement?: { text: string; omitted?: true };
+  workerRetirement?: PublicToolResult;
+  archiveOutput?: Bounded & { protected: true };
   /** Redacted unified diff lines from `structuredPatch`. */
   patch?: string[];
   patchAdded?: number;
@@ -1020,8 +1028,13 @@ export function claudeToolResult(
   const secondary = resultText(structured);
   const tail = claudeOutputTail(primary) ?? claudeOutputTail(secondary);
   const relevant = primary ?? secondary;
-  const retirement = relevant && publicWorkerRetirement(relevant, "worker-send");
-  if (retirement) result.workerRetirement = retirement;
+  if (relevant) {
+    const retirement = projectPublicToolResult(relevant, "worker-send");
+    if (retirement.transformed || retirement.text !== relevant)
+      result.workerRetirement = retirement;
+    const archive = projectPublicToolResult(relevant, "archive");
+    result.archiveOutput = projectedOutput(archive.text, !archive.transformed);
+  }
   if (tail) {
     result.text = tail.text;
     if (tail.truncated) result.textTruncated = true;
@@ -1233,10 +1246,12 @@ export function claudeToolDetail(
       const server = nameOf(mcp.server, "");
       const tool = nameOf(mcp.tool, "");
       const source = publicDispatchMcpSource(server, tool);
-      const retirement = result?.text
-        ? ((source === "worker-send" ? result.workerRetirement : undefined) ??
-          publicWorkerRetirement(result.text, source, !result.textTruncated))
-        : undefined;
+      const projected =
+        source === "archive"
+          ? result?.archiveOutput
+          : source === "worker-send" && result?.workerRetirement
+            ? projectedOutput(result.workerRetirement.text)
+            : undefined;
       return finalizeDetail({
         kind: "other",
         title: [server, tool].filter(Boolean).join(" · "),
@@ -1245,11 +1260,10 @@ export function claudeToolDetail(
           ...textContent("input", jsonPreview(input)),
           ...textContent(
             "output",
-            retirement
-              ? projectedOutput(retirement.text)
-              : result?.text
+            projected ??
+              (result?.text
                 ? { text: result.text, truncated: result.textTruncated === true }
-                : undefined,
+                : undefined),
           ),
         ],
       });

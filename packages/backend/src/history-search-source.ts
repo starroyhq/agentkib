@@ -35,7 +35,7 @@ import { belongsToWorkspace, jsonTimestamp, stableNativeRef } from "./session-hi
 import { userHome } from "./mcp-config-read";
 import type { SessionDocument } from "./session-model";
 import {
-  publicWorkerRetirement,
+  projectPublicToolResult,
   publicDispatchToolSource,
 } from "./orchestration/worker-dispatch-public";
 import { historySourceIdentity } from "./history-search-source-identity";
@@ -221,7 +221,7 @@ export async function readHistorySearchSource(
       const toolName = prior?.name ?? name;
       const retirement =
         record.kind === "tool-output"
-          ? publicWorkerRetirement(
+          ? projectPublicToolResult(
               record.content,
               prior?.source ?? "unattributed",
               !toolResultTruncated,

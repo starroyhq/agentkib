@@ -3,6 +3,7 @@ import {
   REMOTE_CONTROL_OUTCOMES as outcomes,
   REMOTE_ERROR_CODES as codes,
 } from "@agentkib/runtime-protocol";
+import { sanitizeToolResult } from "../session-redaction";
 import { workerDispatchOutputId } from "./worker-dispatch-proof";
 
 const omission = "Dispatch result unavailable.";
@@ -14,23 +15,7 @@ function workerSendMcp(server: unknown, tool: unknown): boolean {
   return (server === "agentkib_workers" || server === "agentkib-bridge") && tool === "worker_send";
 }
 
-const nativeSendNames = new Map([
-  [
-    "antigravity",
-    new Set(["mcp_agentkib_workers_worker_send", "Run mcp_agentkib_workers_worker_send"]),
-  ],
-  ["deepseek-harness", new Set(["worker_send"])],
-]);
-
-/** Called with a tool name attached to a native call, never with a displayed title or a note. */
-export function workerSendCall(name: string, source?: string): boolean {
-  return (
-    /^mcp__(?:agentkib_workers|agentkib-bridge)__worker_send$/.test(name) ||
-    (source !== undefined && nativeSendNames.get(source)?.has(name) === true)
-  );
-}
-
-type PublicSource = "worker-send" | "archive" | "unattributed" | "ordinary";
+export type PublicSource = "worker-send" | "archive" | "unattributed" | "ordinary";
 
 export function publicDispatchMcpSource(server: unknown, tool: unknown): PublicSource {
   if (workerSendMcp(server, tool)) return "worker-send";
@@ -45,12 +30,14 @@ export function publicDispatchToolSource(
   namespace?: unknown,
 ): PublicSource {
   if (!name) return "unattributed";
-  if (workerSendCall(name, source)) return "worker-send";
-  const qualified = /^mcp__([a-z0-9_-]+)__(session_search|session_read_chunk)$/.exec(name);
-  if (qualified) return publicDispatchMcpSource(qualified[1], qualified[2]);
   if (typeof namespace === "string")
     return publicDispatchMcpSource(namespace.replace(/^mcp__/, ""), name);
-  return name === "worker_send" ? "unattributed" : "ordinary";
+  const qualified = /^mcp__(.+)__(.+)$/.exec(name);
+  if (qualified) return publicDispatchMcpSource(qualified[1], qualified[2]);
+  if (source === "deepseek-harness" && name === "worker_send") return "worker-send";
+  return /^(worker_send|session_search|session_read_chunk)$/.test(name)
+    ? "unattributed"
+    : "ordinary";
 }
 
 type ReceiptEvidence = {
@@ -94,7 +81,7 @@ function receiptEvidence(raw: unknown, depth = 0): ReceiptEvidence {
 }
 
 /** The caller supplies source evidence separately. A fragment never proves that a send was refused. */
-export function publicWorkerRetirement(
+function interpretWorkerRetirement(
   output: string,
   source: PublicSource,
   complete = true,
@@ -183,7 +170,7 @@ function publicArchiveRetirement(
     const part = receiptEvidence(chunk.content);
     const block = part.complete && part.records.length === 1 ? part.records[0] : undefined;
     const inner = typeof block?.output === "string" ? block.output : chunk.content;
-    if (!publicWorkerRetirement(inner, "unattributed")) return chunk;
+    if (!interpretWorkerRetirement(inner, "unattributed")) return chunk;
     changed = true;
     return {
       ...chunk,
@@ -196,4 +183,41 @@ function publicArchiveRetirement(
     text: JSON.stringify(hits ? { ...archive, hits: projected } : projected[0]),
     omitted: true,
   };
+}
+
+export type PublicToolResult = {
+  text: string;
+  omitted?: true;
+  transformed?: true;
+};
+
+/** Interpret only proven tool output, then protect every retained field before any rendering limit. */
+export function projectPublicToolResult(
+  output: string,
+  source: PublicSource,
+  complete = true,
+): PublicToolResult {
+  const interpretation = interpretWorkerRetirement(output, source, complete);
+  try {
+    const text = sanitizeToolResult(interpretation?.text ?? output);
+    return {
+      text,
+      ...(interpretation?.omitted && { omitted: true }),
+      ...(interpretation && { transformed: true }),
+    };
+  } catch {
+    return { text: omission, omitted: true, transformed: true };
+  }
+}
+
+// Marks bounded detail blocks that were protected while the full result was still available.
+const protectedPreviews = new WeakSet<object>();
+
+export function markProtectedToolPreview<T extends object>(value: T): T {
+  protectedPreviews.add(value);
+  return value;
+}
+
+export function isProtectedToolPreview(value: object): boolean {
+  return protectedPreviews.has(value);
 }

@@ -97,10 +97,17 @@ function costSnapshot(
 }
 
 describe("insights KPI math", () => {
-  it("computes per-agent effective tokens, cache hit rate, period delta, today burn ratio, and 30d API estimate", () => {
+  it("computes provable effective tokens, cache hit rate, period delta, today burn ratio, and 30d API estimate for exact Codex", () => {
+    const codexOnlySummary: InsightsSummary = {
+      ...baseSummary,
+      total_tokens: 1_920_000_000,
+      input_tokens: 1_910_000_000,
+      output_tokens: 13_700_000,
+      cache_tokens: 1_810_000_000,
+    };
     const kpis = computeInsightsKpis({
-      summary: baseSummary,
-      agents: mixedAgents,
+      summary: codexOnlySummary,
+      agents: [mixedAgents[0]],
       previousAgents: [
         {
           ...mixedAgents[0],
@@ -119,15 +126,15 @@ describe("insights KPI math", () => {
       range: "30d",
     });
 
-    // Codex effective: 1920M - 1810M = 110M; Devin effective: 1.65M -> 111.65M total effective.
-    expect(kpis.effectiveTokens).toBe(111_650_000);
-    expect(kpis.totalTokens).toBe(1_921_650_000);
+    // Codex exact: effective = 1920M - 1810M = 110M, total = 1920M.
+    expect(kpis.effectiveTokens).toBe(110_000_000);
+    expect(kpis.totalTokens).toBe(1_920_000_000);
     expect(kpis.hasCacheBreakdown).toBe(true);
-    // Previous effective: 960M - 905M = 55M -> +103% delta.
-    expect(kpis.periodDeltaPercent).toBeCloseTo(((111_650_000 - 55_000_000) / 55_000_000) * 100, 1);
-    // Cache hit rate across Codex (1810/1910) + Devin (190.5/(1.49+190.5)) -> 2000.5 / 2101.99 = ~95.2%.
-    expect(kpis.cacheHitRate).toBeCloseTo((2_000_500_000 / 2_101_990_000) * 100, 1);
-    expect(kpis.cacheCoveredAgents).toEqual(["codex", "devin"]);
+    // Previous effective: 960M - 905M = 55M -> +100% delta.
+    expect(kpis.periodDeltaPercent).toBeCloseTo(100, 1);
+    // Exact Codex cache hit rate: 1810 / 1910 = ~94.76%.
+    expect(kpis.cacheHitRate).toBeCloseTo((1_810_000_000 / 1_910_000_000) * 100, 1);
+    expect(kpis.cacheCoveredAgents).toEqual(["codex"]);
     // Today burn: 26,000 vs 14d avg 10,000 -> 2.6x abnormal.
     expect(kpis.todayTokens).toBe(26_000);
     expect(kpis.dailyAverage14).toBe(10_000);
@@ -137,6 +144,23 @@ describe("insights KPI math", () => {
     expect(kpis.estimatedApiCost30d).toBeCloseTo(184.2, 2);
     expect(kpis.estimatedApiCostToday).toBeCloseTo(6.0, 2);
     expect(kpis.costProviders).toEqual(["codex", "claude"]);
+
+    // Mixed Codex + Devin (R+W combined): headline effective/cache must be null (partial coverage), unified throughput = 1920M + (1.65M + 190.5M).
+    const mixedKpis = computeInsightsKpis({
+      summary: baseSummary,
+      agents: mixedAgents,
+      baselinePoints: dailyPoints("2026-12-16", 10_000, 26_000),
+      agentFilter: "all",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    expect(mixedKpis.effectiveTokens).toBeNull();
+    expect(mixedKpis.effectiveCoverage).toBe("partial");
+    expect(mixedKpis.verifiedEffectiveSubsetTokens).toBe(110_000_000);
+    expect(mixedKpis.totalTokens).toBe(2_112_150_000);
+    expect(mixedKpis.cacheHitRate).toBeNull();
+    expect(mixedKpis.cacheCoverage).toBe("partial");
+    expect(mixedKpis.verifiedCacheSubsetRate).toBeCloseTo((1_810_000_000 / 1_910_000_000) * 100, 1);
   });
 
   it("returns null metrics (never 0) when filtering by Antigravity without native token breakdown", () => {
@@ -180,41 +204,43 @@ describe("insights KPI math", () => {
     expect(kpis.costProviders).toEqual([]);
   });
 
-  it("does not deduct cache from Devin or Hermes totals when cache_tokens <= input_tokens", () => {
-    const lightCacheDevin: AgentUsageBreakdown = {
+  it("proves effective tokens and 0% hit only when cache_tokens === 0 on Devin/DeepSeek, and leaves Hermes/OpenClaw/Claude unverified", () => {
+    const devinZeroCache: AgentUsageBreakdown = {
       agent: "devin",
       total_tokens: 1_650_000,
       input_tokens: 1_490_000,
       output_tokens: 160_000,
-      cache_tokens: 190_000,
+      cache_tokens: 0,
       reasoning_tokens: 0,
       session_count: 12,
       quality: "exact",
     };
-    const devinKpis = computeInsightsKpis({
+    const devinZero = computeInsightsKpis({
       summary: {
         ...baseSummary,
-        total_tokens: lightCacheDevin.total_tokens,
-        input_tokens: lightCacheDevin.input_tokens,
-        output_tokens: lightCacheDevin.output_tokens,
-        cache_tokens: lightCacheDevin.cache_tokens,
+        total_tokens: devinZeroCache.total_tokens,
+        input_tokens: devinZeroCache.input_tokens,
+        output_tokens: devinZeroCache.output_tokens,
+        cache_tokens: 0,
       },
-      agents: [lightCacheDevin],
+      agents: [devinZeroCache],
       baselinePoints: [],
       agentFilter: "devin",
       today: "2026-12-16",
       range: "30d",
     });
 
-    expect(devinKpis.effectiveTokens).toBe(1_650_000);
-    expect(devinKpis.cacheHitRate).toBeCloseTo((190_000 / (1_490_000 + 190_000)) * 100, 2);
+    expect(devinZero.effectiveTokens).toBe(1_650_000);
+    expect(devinZero.cacheHitRate).toBe(0);
+    expect(devinZero.totalTokens).toBe(1_650_000);
 
+    // Hermes / OpenClaw cannot confirm whether native I/T include cache even when cache_tokens === 0.
     const hermesRow: AgentUsageBreakdown = {
       agent: "hermes",
       total_tokens: 1_000_000,
       input_tokens: 900_000,
       output_tokens: 100_000,
-      cache_tokens: 200_000,
+      cache_tokens: 0,
       reasoning_tokens: 0,
       session_count: 5,
       quality: "exact",
@@ -225,7 +251,7 @@ describe("insights KPI math", () => {
         total_tokens: hermesRow.total_tokens,
         input_tokens: hermesRow.input_tokens,
         output_tokens: hermesRow.output_tokens,
-        cache_tokens: hermesRow.cache_tokens,
+        cache_tokens: 0,
       },
       agents: [hermesRow],
       baselinePoints: [],
@@ -234,38 +260,378 @@ describe("insights KPI math", () => {
       range: "30d",
     });
 
-    expect(hermesKpis.effectiveTokens).toBe(1_000_000);
-    expect(hermesKpis.cacheHitRate).toBeCloseTo((200_000 / 1_100_000) * 100, 2);
+    expect(hermesKpis.effectiveTokens).toBeNull();
+    expect(hermesKpis.cacheHitRate).toBeNull();
+    expect(hermesKpis.totalTokens).toBeNull();
+    expect(hermesKpis.rawReportedTokens).toBe(1_000_000);
+
+    const openClawRow: AgentUsageBreakdown = {
+      agent: "open-claw",
+      total_tokens: 170,
+      input_tokens: 100,
+      output_tokens: 10,
+      cache_tokens: 60,
+      reasoning_tokens: 0,
+      session_count: 1,
+      quality: "exact",
+    };
+    const openClawKpis = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: 170,
+        input_tokens: 100,
+        output_tokens: 10,
+        cache_tokens: 60,
+      },
+      agents: [openClawRow],
+      baselinePoints: [],
+      agentFilter: "open-claw",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    expect(openClawKpis.effectiveTokens).toBeNull();
+    expect(openClawKpis.cacheHitRate).toBeNull();
+    expect(openClawKpis.totalTokens).toBeNull();
   });
 
-  it("deducts cache from DeepSeek Harness totals where total = uncached input + output + cache", () => {
-    const deepSeekRow: AgentUsageBreakdown = {
-      agent: "deepseek-harness",
-      total_tokens: 1_000_000,
-      input_tokens: 200_000,
-      output_tokens: 50_000,
-      cache_tokens: 750_000,
+  it("reports unified throughput (I + O + R + W) for Devin with cache without claiming unsplit effective or hit rate", () => {
+    const devinReadCache: AgentUsageBreakdown = {
+      agent: "devin",
+      total_tokens: 110,
+      input_tokens: 100,
+      output_tokens: 10,
+      cache_tokens: 90,
       reasoning_tokens: 0,
-      session_count: 3,
-      quality: "incomplete",
+      session_count: 1,
+      quality: "exact",
     };
     const kpis = computeInsightsKpis({
       summary: {
         ...baseSummary,
-        total_tokens: deepSeekRow.total_tokens,
-        input_tokens: deepSeekRow.input_tokens,
-        output_tokens: deepSeekRow.output_tokens,
-        cache_tokens: deepSeekRow.cache_tokens,
+        total_tokens: 110,
+        input_tokens: 100,
+        output_tokens: 10,
+        cache_tokens: 90,
       },
-      agents: [deepSeekRow],
+      agents: [devinReadCache],
+      baselinePoints: [],
+      agentFilter: "devin",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    expect(kpis.totalTokens).toBe(200);
+    expect(kpis.effectiveTokens).toBeNull();
+    expect(kpis.cacheHitRate).toBeNull();
+  });
+  it("never treats combined cache read+write as cache hits or exact effective tokens for Devin and DeepSeek Harness (F1)", () => {
+    const devinWriteOnly: AgentUsageBreakdown = {
+      agent: "devin",
+      total_tokens: 110,
+      input_tokens: 100,
+      output_tokens: 10,
+      cache_tokens: 40, // R=0, W=40 combined in RPC response
+      reasoning_tokens: 0,
+      session_count: 1,
+      quality: "exact",
+    };
+    const devinKpis = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: 110,
+        input_tokens: 100,
+        output_tokens: 10,
+        cache_tokens: 40,
+      },
+      agents: [devinWriteOnly],
+      baselinePoints: [],
+      agentFilter: "devin",
+      today: "2026-12-16",
+      range: "30d",
+    });
+
+    expect(devinKpis.effectiveTokens).toBeNull();
+    expect(devinKpis.cacheHitRate).toBeNull();
+    // Unified throughput I + O + R + W = 110 + 40 = 150.
+    expect(devinKpis.totalTokens).toBe(150);
+
+    const deepSeekWriteOnly: AgentUsageBreakdown = {
+      agent: "deepseek-harness",
+      total_tokens: 150,
+      input_tokens: 100,
+      output_tokens: 10,
+      cache_tokens: 40, // R=0, W=40 combined in RPC response
+      reasoning_tokens: 0,
+      session_count: 1,
+      quality: "incomplete",
+    };
+    const deepSeekKpis = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: 150,
+        input_tokens: 100,
+        output_tokens: 10,
+        cache_tokens: 40,
+      },
+      agents: [deepSeekWriteOnly],
       baselinePoints: [],
       agentFilter: "deepseek-harness",
       today: "2026-12-16",
       range: "all",
     });
 
-    expect(kpis.effectiveTokens).toBe(250_000);
-    expect(kpis.cacheHitRate).toBeCloseTo((750_000 / 950_000) * 100, 2);
+    expect(deepSeekKpis.effectiveTokens).toBeNull();
+    expect(deepSeekKpis.cacheHitRate).toBeNull();
+    expect(deepSeekKpis.totalTokens).toBe(150);
+  });
+
+  it("distinguishes known 0% cache hit on exact Codex from unverified sources and refuses mixed heterogeneous totals (F1)", () => {
+    const codexZeroCache: AgentUsageBreakdown = {
+      agent: "codex",
+      total_tokens: 110,
+      input_tokens: 100,
+      output_tokens: 10,
+      cache_tokens: 0,
+      reasoning_tokens: 0,
+      session_count: 2,
+      quality: "exact",
+    };
+    const zeroHit = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: 110,
+        input_tokens: 100,
+        output_tokens: 10,
+        cache_tokens: 0,
+      },
+      agents: [codexZeroCache],
+      baselinePoints: [],
+      agentFilter: "codex",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    expect(zeroHit.effectiveTokens).toBe(110);
+    expect(zeroHit.cacheHitRate).toBe(0);
+
+    const codexIncomplete: AgentUsageBreakdown = {
+      agent: "codex",
+      total_tokens: 500,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_tokens: 0,
+      reasoning_tokens: 0,
+      session_count: 1,
+      quality: "incomplete",
+    };
+    const incompleteKpis = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: 500,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_tokens: 0,
+      },
+      agents: [codexIncomplete],
+      baselinePoints: [],
+      agentFilter: "codex",
+      today: "2026-12-16",
+      range: "all",
+    });
+    expect(incompleteKpis.effectiveTokens).toBeNull();
+    expect(incompleteKpis.cacheHitRate).toBeNull();
+    expect(incompleteKpis.totalTokens).toBeNull();
+
+    // Mixed Codex + Claude Code must never sum incompatible raw totals or leak partial headline.
+    const claudeRow: AgentUsageBreakdown = {
+      agent: "claude-code",
+      total_tokens: 200_000,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_tokens: 0,
+      reasoning_tokens: 0,
+      session_count: 4,
+      quality: "exact",
+    };
+    const mixedCodexClaude = computeInsightsKpis({
+      summary: { ...baseSummary, total_tokens: 200_110 },
+      agents: [codexZeroCache, claudeRow],
+      baselinePoints: [],
+      agentFilter: "all",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    expect(mixedCodexClaude.effectiveTokens).toBeNull();
+    expect(mixedCodexClaude.cacheHitRate).toBeNull();
+    expect(mixedCodexClaude.totalTokens).toBeNull();
+  });
+
+  it("distinguishes empty ledger, undated-only sources, sparse new installs, and mixed daily regimes for Today Burn (F2)", () => {
+    const emptyPoints = dailyPoints("2026-12-16", 0, 0).map((p) => ({ ...p, sessions: 0 }));
+    const emptyLedger = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_tokens: 0,
+        reasoning_tokens: 0,
+        session_count: 0,
+        active_days: 0,
+      },
+      agents: [],
+      baselinePoints: emptyPoints,
+      agentFilter: "all",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    expect(emptyLedger.effectiveTokens).toBeNull();
+    expect(emptyLedger.todayTokens).toBeNull();
+    expect(emptyLedger.todayBurnRatio).toBeNull();
+
+    // New install: 13 padded zeros, yesterday 100, today 150 -> must NOT report 21x abnormal burn!
+    const newInstallPoints = emptyPoints.map((p, index) => ({
+      ...p,
+      tokens: index === 13 ? 100 : index === 14 ? 150 : 0,
+      sessions: index >= 13 ? 1 : 0,
+    }));
+    const newInstall = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: 250,
+        input_tokens: 200,
+        output_tokens: 50,
+        cache_tokens: 0,
+        active_days: 2,
+        coverage_from: "2026-12-15",
+        coverage_to: "2026-12-16",
+      },
+      agents: [
+        {
+          agent: "codex",
+          total_tokens: 250,
+          input_tokens: 200,
+          output_tokens: 50,
+          cache_tokens: 0,
+          reasoning_tokens: 0,
+          session_count: 2,
+          quality: "exact",
+        },
+      ],
+      baselinePoints: newInstallPoints,
+      agentFilter: "codex",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    expect(newInstall.todayTokens).toBe(150);
+    expect(newInstall.todayBurnRatio).toBeNull();
+    expect(newInstall.todayBurnElevated).toBe(false);
+
+    // DeepSeek Harness only emits undated aggregates -> today burn is null (never 0).
+    const deepSeekOnly = computeInsightsKpis({
+      summary: { ...baseSummary, total_tokens: 500, active_days: 0 },
+      agents: [
+        {
+          agent: "deepseek-harness",
+          total_tokens: 500,
+          input_tokens: 400,
+          output_tokens: 100,
+          cache_tokens: 0,
+          reasoning_tokens: 0,
+          session_count: 2,
+          quality: "incomplete",
+        },
+      ],
+      baselinePoints: emptyPoints,
+      agentFilter: "deepseek-harness",
+      today: "2026-12-16",
+      range: "all",
+    });
+    expect(deepSeekOnly.todayTokens).toBeNull();
+
+    // Mixed heterogeneous daily sources (Codex + Devin) under All must not directly compute burn ratio.
+    const mixedDaily = computeInsightsKpis({
+      summary: baseSummary,
+      agents: mixedAgents,
+      baselinePoints: dailyPoints("2026-12-16", 10_000, 26_000),
+      agentFilter: "all",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    expect(mixedDaily.todayTokens).toBeNull();
+    expect(mixedDaily.todayBurnRatio).toBeNull();
+  });
+
+  it("treats unpriced-only $0.00 cost as unavailable, renders sub-cent amounts as <$0.01, and separates today cost providers", () => {
+    const unpricedZero: LocalCostSnapshot = {
+      ...costSnapshot("codex", 0, 0),
+      last_30_days: { cost_usd: 0, tokens: 100, partial: true },
+      today: { date: "2026-12-16", cost_usd: 0, tokens: 100, partial: true, models: [] },
+      unpriced_models: ["unknown-model"],
+      models: [{ model: "unknown-model", cost_usd: null, tokens: 100, partial: true }],
+    };
+    const unpricedKpis = computeInsightsKpis({
+      summary: baseSummary,
+      agents: [mixedAgents[0]],
+      baselinePoints: [],
+      localCosts: { codex: unpricedZero },
+      agentFilter: "codex",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    expect(unpricedKpis.estimatedApiCost30d).toBeNull();
+    expect(unpricedKpis.estimatedApiCostToday).toBeNull();
+
+    const subCentCodex = costSnapshot("codex", 0.000355, 0.000355);
+    const staleTodayClaude: LocalCostSnapshot = {
+      ...costSnapshot("claude", 12, 0),
+      today: { date: "2026-12-15", cost_usd: 1.5, tokens: 500, partial: false, models: [] },
+    };
+    const subCentKpis = computeInsightsKpis({
+      summary: baseSummary,
+      agents: [mixedAgents[0]],
+      baselinePoints: [],
+      localCosts: { codex: subCentCodex },
+      agentFilter: "codex",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    initializeI18n("en-US");
+    render(<InsightsKpiRow kpis={subCentKpis} rangeLabel="2026-11-17 — 2026-12-16" />);
+    expect(screen.getByText("<$0.01")).toBeTruthy();
+    cleanup();
+
+    const mixedCostKpis = computeInsightsKpis({
+      summary: baseSummary,
+      agents: [mixedAgents[0]],
+      baselinePoints: [],
+      localCosts: { codex: costSnapshot("codex", 10, 2), claude: staleTodayClaude },
+      agentFilter: "all",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    expect(mixedCostKpis.costProviders).toEqual(["codex", "claude"]);
+    expect(mixedCostKpis.estimatedApiCostToday).toBeCloseTo(2, 2);
+  });
+
+  it("treats Cursor as lacking native token metrics just like Antigravity", () => {
+    const cursorKpis = computeInsightsKpis({
+      summary: {
+        ...baseSummary,
+        total_tokens: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_tokens: 0,
+        session_count: 3,
+        active_days: 0,
+      },
+      agents: [],
+      baselinePoints: dailyPoints("2026-12-16", 0, 0),
+      agentFilter: "cursor",
+      today: "2026-12-16",
+      range: "30d",
+    });
+    expect(cursorKpis.tokenDetailsUnavailable).toBe(true);
+    expect(cursorKpis.effectiveTokens).toBeNull();
+    expect(cursorKpis.todayTokens).toBeNull();
   });
 });
 
@@ -273,10 +639,10 @@ describe("InsightsKpiRow", () => {
   beforeEach(() => initializeI18n("zh-CN"));
   afterEach(cleanup);
 
-  it("renders the 4 P0-3 KPI cards and never renders decorative streak on the overview row", () => {
+  it("renders the 4 P0-3 KPI cards, period-to-date annotation, and never renders decorative streak on the overview row", () => {
     const kpis = computeInsightsKpis({
       summary: baseSummary,
-      agents: mixedAgents,
+      agents: [mixedAgents[0]],
       previousAgents: [
         {
           ...mixedAgents[0],
@@ -287,19 +653,23 @@ describe("InsightsKpiRow", () => {
       ],
       baselinePoints: dailyPoints("2026-12-16", 10_000, 26_000),
       localCosts: { codex: costSnapshot("codex", 120.5, 4.25) },
-      agentFilter: "all",
+      agentFilter: "codex",
       today: "2026-12-16",
-      range: "30d",
+      range: "today",
+      periodEndsToday: true,
+      workspaceFiltered: true,
     });
 
-    render(<InsightsKpiRow kpis={kpis} rangeLabel="2026-11-17 — 2026-12-16" />);
+    render(<InsightsKpiRow kpis={kpis} rangeLabel="2026-12-16 — 2026-12-16" />);
 
     expect(screen.getByText(tr("insights.kpi.effectiveTokens"))).toBeTruthy();
     expect(screen.getByText(tr("insights.kpi.cacheHitRate"))).toBeTruthy();
     expect(screen.getByText(tr("insights.kpi.todayBurn"))).toBeTruthy();
     expect(screen.getByText(tr("insights.kpi.estimatedApiCost"))).toBeTruthy();
     expect(screen.queryByText(tr("insights.currentStreak"))).toBeNull();
+    expect(screen.getByText(/截至当前较上期/)).toBeTruthy();
     expect(screen.getByText(/2\.6×/)).toBeTruthy();
     expect(screen.getByText(/\$120\.50|\$121/)).toBeTruthy();
+    expect(screen.getByText(/本机全量/)).toBeTruthy();
   });
 });

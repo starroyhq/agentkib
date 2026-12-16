@@ -17,6 +17,7 @@ import type {
   WorkspaceSummary,
 } from "@/core/types";
 import {
+  agentHasDailyTokenBreakdown,
   agentHasNativeTokenMetrics,
   agentSupportsInsights,
   filterVisibleInsightAgents,
@@ -48,6 +49,7 @@ import { ProviderRow } from "./InsightsProviderRow";
 import {
   insightsDates,
   insightsQueryDates,
+  insightsQuerySignature,
   insightsRangeLabelKey,
   dateSpan,
   localDate,
@@ -102,9 +104,10 @@ export function InsightsPage({
   const fetchedQuotaSnapshot = useInsightsQuotaSnapshot(providedQuotaSnapshot !== undefined);
   const quotaSnapshot = providedQuotaSnapshot ?? fetchedQuotaSnapshot;
   const quotaWeekDates = useMemo(
-    () => findActiveQuotaWeekDates(quotaSnapshot, day, nowMs),
-    [quotaSnapshot, day, nowMs],
+    () => findActiveQuotaWeekDates(quotaSnapshot, day, nowMs, agent),
+    [quotaSnapshot, day, nowMs, agent],
   );
+  const quotaWeekDowngraded = range === "quota-week" && !quotaWeekDates;
 
   const query = useMemo<InsightsQuery>(() => {
     const dates = insightsQueryDates(range, day, selection.custom, quotaWeekDates);
@@ -127,6 +130,18 @@ export function InsightsPage({
   const achievements = view?.achievements ?? [];
   const status = view?.status;
 
+  const scopedAgents = useMemo(
+    () => (agent === "all" ? agents : agents.filter((row) => row.agent === agent)),
+    [agents, agent],
+  );
+
+  // 换了筛选条件、新数据还没到时，显示的是上一组条件的数据（keepPreviousData）。
+  // 必须标出来，否则旧的总数会顶着新的筛选标签显示。
+  const stale = viewQuery.isPlaceholderData === true;
+  const expectedViewKey = insightsQuerySignature(query);
+  const viewAligned =
+    !stale && (viewQuery.resultKey === undefined || viewQuery.resultKey === expectedViewKey);
+
   const displayDates = useMemo(() => {
     if (query.from && query.to) return { from: query.from, to: query.to };
     if (points.length) {
@@ -144,18 +159,31 @@ export function InsightsPage({
     };
   }, [section, query.from, query.to, query.workspace_id]);
 
-  const fetchedPreviousAgents = useInsightsPreviousUsage(
+  const fetchedPrevious = useInsightsPreviousUsage(
     previousQuery,
     providedPreviousAgents !== undefined || section !== "overview",
   );
-  const previousAgents = providedPreviousAgents ?? fetchedPreviousAgents;
+  const expectedPreviousKey = insightsQuerySignature(previousQuery);
+  const previousAligned =
+    viewAligned &&
+    !fetchedPrevious.isFetching &&
+    fetchedPrevious.resultKey === expectedPreviousKey &&
+    (viewQuery.generation === undefined || fetchedPrevious.generation === viewQuery.generation);
+  const previousAgents = !viewAligned
+    ? undefined
+    : providedPreviousAgents !== undefined
+      ? providedPreviousAgents
+      : previousAligned
+        ? fetchedPrevious.data
+        : undefined;
 
   const coversRecent15Days = useMemo(() => {
+    if (!viewAligned) return false;
     const start14 = shiftCalendarDate(day, -14);
     return (
       points.length >= 15 && points[0].date <= start14 && points[points.length - 1].date >= day
     );
-  }, [points, day]);
+  }, [viewAligned, points, day]);
 
   const baselineQuery = useMemo<InsightsQuery | null>(() => {
     if (section !== "overview" || coversRecent15Days) return null;
@@ -167,11 +195,30 @@ export function InsightsPage({
     };
   }, [section, coversRecent15Days, day, query.agent, query.workspace_id]);
 
-  const fetchedBaselinePoints = useInsightsBaselineHeatmap(
+  const fetchedBaseline = useInsightsBaselineHeatmap(
     baselineQuery,
     providedBaselinePoints !== undefined || section !== "overview" || coversRecent15Days,
   );
-  const baselinePoints = providedBaselinePoints ?? fetchedBaselinePoints ?? points;
+  const expectedBaselineKey = insightsQuerySignature(baselineQuery);
+  const baselineAligned =
+    viewAligned &&
+    !fetchedBaseline.isFetching &&
+    fetchedBaseline.resultKey === expectedBaselineKey &&
+    (viewQuery.generation === undefined || fetchedBaseline.generation === viewQuery.generation);
+
+  const kpiBaselinePoints = !viewAligned
+    ? undefined
+    : providedBaselinePoints !== undefined
+      ? providedBaselinePoints
+      : coversRecent15Days
+        ? points
+        : baselineAligned
+          ? fetchedBaseline.data
+          : undefined;
+
+  // Trend baseline must stay anchored to the selected range; never leak today-anchored KPI data into historical custom ranges.
+  const trendBaselinePoints =
+    displayDates.to === day && kpiBaselinePoints ? kpiBaselinePoints : undefined;
 
   const fetchedLocalCosts = useInsightsLocalCosts(
     providedLocalCosts !== undefined || section !== "overview",
@@ -193,9 +240,6 @@ export function InsightsPage({
     [agents, status?.providers, installedAgents, agent],
   );
 
-  // 换了筛选条件、新数据还没到时，显示的是上一组条件的数据（keepPreviousData）。
-  // 必须标出来，否则旧的总数会顶着新的筛选标签显示。
-  const stale = viewQuery.isPlaceholderData === true;
   const preparing = !summary && !viewQuery.isError;
   const showInitialSkeleton = useDelayedBusy(preparing);
   const slowPreparation = useDelayedBusy(preparing, 3000);
@@ -227,12 +271,66 @@ export function InsightsPage({
 
   const rangeBadgeLabel = !showRange
     ? tr("nav.insights")
-    : range === "custom"
-      ? `${displayDates.from} — ${displayDates.to}`
-      : tr(insightsRangeLabelKey(range));
+    : range === "all"
+      ? tr("insights.heatmapAllRangeBadge", {
+          from: displayDates.from,
+          to: displayDates.to,
+        })
+      : quotaWeekDowngraded
+        ? tr("insights.rangeQuotaWeekDowngraded")
+        : range === "custom"
+          ? `${displayDates.from} — ${displayDates.to}`
+          : tr(insightsRangeLabelKey(range));
 
   const kpiRangeLabel =
-    range === "all" ? tr("insights.rangeAll") : `${displayDates.from} — ${displayDates.to}`;
+    range === "all"
+      ? tr("insights.rangeAll")
+      : quotaWeekDowngraded
+        ? `${tr("insights.rangeQuotaWeekDowngraded")} (${displayDates.from} — ${displayDates.to})`
+        : `${displayDates.from} — ${displayDates.to}`;
+
+  const undatedAgentsInScope = useMemo(
+    () =>
+      scopedAgents
+        .filter(
+          (row) =>
+            !agentHasDailyTokenBreakdown(row.agent) &&
+            agentHasNativeTokenMetrics(row.agent) &&
+            (row.total_tokens > 0 || row.session_count > 0),
+        )
+        .map((row) => agentLabels[row.agent]),
+    [scopedAgents],
+  );
+
+  const dailyCoverageNote = useMemo(() => {
+    const notes: string[] = [];
+    if (range === "all") {
+      notes.push(
+        tr("insights.allTimeDailyCoverage", {
+          from: displayDates.from,
+          to: displayDates.to,
+        }),
+      );
+    }
+    if (undatedAgentsInScope.length > 0 && agent === "all") {
+      notes.push(
+        tr("insights.excludesAggregateOnly", {
+          sources: undatedAgentsInScope.join(" · "),
+        }),
+      );
+    }
+    return notes.join(" · ");
+  }, [range, displayDates.from, displayDates.to, undatedAgentsInScope, agent, tr]);
+
+  const selectedNoNativeTokens =
+    agent !== "all" && !agentHasNativeTokenMetrics(agent) && (summary?.total_tokens ?? 0) === 0;
+  const selectedNoDailyBreakdown =
+    agent !== "all" && agentHasNativeTokenMetrics(agent) && !agentHasDailyTokenBreakdown(agent);
+  const chartUnavailableText = selectedNoNativeTokens
+    ? `— · ${tr("insights.noTokenBreakdown")}`
+    : selectedNoDailyBreakdown
+      ? tr("insights.kpi.todayAggregateOnly")
+      : undefined;
 
   const kpis = useMemo(
     () =>
@@ -241,14 +339,29 @@ export function InsightsPage({
             summary,
             agents,
             previousAgents,
-            baselinePoints,
+            baselinePoints: kpiBaselinePoints,
+            providers: status?.providers,
             localCosts,
             agentFilter: agent,
             today: day,
             range,
+            periodEndsToday: displayDates.to === day,
+            workspaceFiltered: activeWorkspaceId !== "all",
           })
         : null,
-    [summary, agents, previousAgents, baselinePoints, localCosts, agent, day, range],
+    [
+      summary,
+      agents,
+      previousAgents,
+      kpiBaselinePoints,
+      status?.providers,
+      localCosts,
+      agent,
+      day,
+      range,
+      displayDates.to,
+      activeWorkspaceId,
+    ],
   );
 
   if (!view) {
@@ -360,33 +473,45 @@ export function InsightsPage({
                     <h2 className="text-base font-semibold text-foreground">
                       {tr("insights.heatmap")}
                     </h2>
-                    <p className="mt-0.5 text-xs text-muted-foreground">{metricLabels[metric]}</p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {dailyCoverageNote
+                        ? `${metricLabels[metric]} · ${dailyCoverageNote}`
+                        : metricLabels[metric]}
+                    </p>
                   </div>
                   <Badge variant="outline">{rangeBadgeLabel}</Badge>
                 </CardHeader>
                 <CardContent className="p-0">
-                  <ActivityHeatmap
-                    points={points}
-                    metric={metric}
-                    range={range}
-                    year={heatmapYear}
-                    from={displayDates.from}
-                    to={displayDates.to}
-                    padding={heatmapPadding}
-                    columns={heatmapColumns}
-                    days={heatmapDays}
-                    max={max}
-                  />
-                  <div className="flex items-center justify-end gap-1 border-t border-border px-5 py-3 text-[10px] text-muted-foreground">
-                    <span>{tr("insights.less")}</span>
-                    {[0, 1, 2, 3, 4].map((level) => (
-                      <i key={level} className={heatmapCellClass(level)} aria-hidden="true" />
-                    ))}
-                    <span>{tr("insights.more")}</span>
-                  </div>
+                  {chartUnavailableText ? (
+                    <div className="grid min-h-[140px] place-items-center px-5 py-8 text-sm text-muted-foreground">
+                      {chartUnavailableText}
+                    </div>
+                  ) : (
+                    <>
+                      <ActivityHeatmap
+                        points={points}
+                        metric={metric}
+                        range={range}
+                        year={heatmapYear}
+                        from={displayDates.from}
+                        to={displayDates.to}
+                        padding={heatmapPadding}
+                        columns={heatmapColumns}
+                        days={heatmapDays}
+                        max={max}
+                      />
+                      <div className="flex items-center justify-end gap-1 border-t border-border px-5 py-3 text-[10px] text-muted-foreground">
+                        <span>{tr("insights.less")}</span>
+                        {[0, 1, 2, 3, 4].map((level) => (
+                          <i key={level} className={heatmapCellClass(level)} aria-hidden="true" />
+                        ))}
+                        <span>{tr("insights.more")}</span>
+                      </div>
+                    </>
+                  )}
                 </CardContent>
               </Card>
-              {compactHeatmap && <AgentUsageSummary agents={agents} />}
+              {compactHeatmap && <AgentUsageSummary agents={scopedAgents} selectedAgent={agent} />}
             </div>
             <div
               className={
@@ -398,10 +523,12 @@ export function InsightsPage({
               <TokenTrendCard
                 key={`${range}:${query.from ?? "all"}:${query.to ?? day}`}
                 points={points}
-                baselinePoints={baselinePoints}
+                baselinePoints={trendBaselinePoints}
                 metric={metric}
                 metricLabel={metricLabels[metric]}
                 today={day}
+                coverageNote={dailyCoverageNote || undefined}
+                unavailableText={chartUnavailableText}
                 granularity={
                   range === "all"
                     ? "month"
@@ -412,7 +539,7 @@ export function InsightsPage({
                         : "month"
                 }
               />
-              {!compactHeatmap && <AgentUsageSummary agents={agents} />}
+              {!compactHeatmap && <AgentUsageSummary agents={scopedAgents} selectedAgent={agent} />}
             </div>
           </div>
         </>
@@ -425,7 +552,7 @@ export function InsightsPage({
             </CardHeader>
             <CardContent className="p-0">
               <div className="divide-y divide-border">
-                {agents.map((value) => {
+                {scopedAgents.map((value) => {
                   const lacksTokenBreakdown =
                     !agentHasNativeTokenMetrics(value.agent) && value.total_tokens === 0;
                   return (
@@ -458,7 +585,7 @@ export function InsightsPage({
                     </div>
                   );
                 })}
-                {!agents.length && (
+                {!scopedAgents.length && (
                   <p className="px-4 py-6 text-sm text-muted-foreground">
                     {agent !== "all" && !agentHasNativeTokenMetrics(agent)
                       ? `— · ${tr("insights.noTokenBreakdown")}`

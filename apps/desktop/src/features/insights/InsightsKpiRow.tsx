@@ -14,6 +14,14 @@ const COST_PROVIDER_LABELS: Record<LocalCostProvider, string> = {
 };
 
 function formatUsd(value: number, locale: string): string {
+  if (value > 0 && value < 0.01) {
+    return `<${new Intl.NumberFormat(locale, {
+      style: "currency",
+      currency: "USD",
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(0.01)}`;
+  }
   return new Intl.NumberFormat(locale, {
     style: "currency",
     currency: "USD",
@@ -43,44 +51,117 @@ export function InsightsKpiRow({
 
   const effectiveValue =
     kpis.effectiveTokens === null ? "—" : formatCompactNumber(kpis.effectiveTokens);
-  const effectiveDetail = kpis.tokenDetailsUnavailable
-    ? tr("insights.noTokenBreakdown")
-    : kpis.hasCacheBreakdown && kpis.totalTokens !== null
-      ? tr("insights.kpi.totalThroughput", {
-          total: formatCompactNumber(kpis.totalTokens),
-          range: rangeLabel,
-        })
-      : rangeLabel;
+  const effectiveCovered = kpis.effectiveCoveredAgents
+    .map((agent) => agentLabels[agent])
+    .join(" · ");
+  const effectiveExcluded = kpis.effectiveExcludedAgents
+    .map((agent) => agentLabels[agent])
+    .join(" · ");
+
+  let effectiveDetail: string;
+  if (kpis.tokenDetailsUnavailable) {
+    effectiveDetail = tr("insights.noTokenBreakdown");
+  } else if (kpis.effectiveCoverage === "empty") {
+    effectiveDetail = tr("insights.kpi.noDataInRange", { range: rangeLabel });
+  } else if (kpis.effectiveCoverage === "full") {
+    effectiveDetail =
+      kpis.hasCacheBreakdown && kpis.totalTokens !== null
+        ? tr("insights.kpi.totalThroughput", {
+            total: formatCompactNumber(kpis.totalTokens),
+            range: rangeLabel,
+          })
+        : rangeLabel;
+  } else if (
+    kpis.effectiveCoverage === "partial" &&
+    kpis.verifiedEffectiveSubsetTokens !== null &&
+    effectiveCovered
+  ) {
+    effectiveDetail =
+      kpis.totalTokens !== null
+        ? tr("insights.kpi.partialEffectiveWithThroughput", {
+            covered: effectiveCovered,
+            subset: formatCompactNumber(kpis.verifiedEffectiveSubsetTokens),
+            total: formatCompactNumber(kpis.totalTokens),
+            excluded: effectiveExcluded,
+          })
+        : tr("insights.kpi.partialEffectiveMixed", {
+            covered: effectiveCovered,
+            subset: formatCompactNumber(kpis.verifiedEffectiveSubsetTokens),
+            excluded: effectiveExcluded,
+          });
+  } else if (kpis.totalTokens !== null) {
+    effectiveDetail = tr("insights.kpi.unsplitThroughput", {
+      total: formatCompactNumber(kpis.totalTokens),
+      range: rangeLabel,
+    });
+  } else if (kpis.rawReportedTokens !== null) {
+    effectiveDetail = tr("insights.kpi.rawReportedOnly", {
+      raw: formatCompactNumber(kpis.rawReportedTokens),
+      range: rangeLabel,
+    });
+  } else {
+    effectiveDetail = tr("insights.kpi.unverifiedEffective", { range: rangeLabel });
+  }
 
   const deltaRounded =
     kpis.periodDeltaPercent === null ? null : Math.round(kpis.periodDeltaPercent);
   const deltaBadge =
-    deltaRounded === null
-      ? undefined
-      : {
-          label: tr("insights.kpi.periodDelta", {
-            delta: `${deltaRounded > 0 ? "+" : ""}${deltaRounded}%`,
-          }),
+    deltaRounded !== null
+      ? {
+          label: tr(
+            kpis.periodDeltaIncomplete
+              ? "insights.kpi.periodDeltaToDate"
+              : "insights.kpi.periodDelta",
+            {
+              delta: `${deltaRounded > 0 ? "+" : ""}${deltaRounded}%`,
+            },
+          ),
           tone: (deltaRounded >= 50
             ? "warning"
-            : deltaRounded < 0
+            : deltaRounded < 0 && !kpis.periodDeltaIncomplete
               ? "positive"
               : "neutral") as KpiBadgeTone,
-        };
+        }
+      : kpis.effectiveCoverage === "partial"
+        ? { label: tr("insights.kpi.partialCoverage"), tone: "neutral" as KpiBadgeTone }
+        : undefined;
 
   const cacheValue = kpis.cacheHitRate === null ? "—" : formatPercent(kpis.cacheHitRate, locale);
   const cacheSources = kpis.cacheCoveredAgents.map((agent) => agentLabels[agent]).join(" · ");
-  const cacheDetail =
-    kpis.cacheHitRate === null
-      ? tr("insights.kpi.noCacheBreakdown")
-      : cacheSources
-        ? tr("insights.kpi.cacheDetail", {
-            cached: formatCompactNumber(kpis.cachedTokens),
-            sources: cacheSources,
-          })
-        : tr("insights.kpi.cacheCachedOnly", {
-            cached: formatCompactNumber(kpis.cachedTokens),
-          });
+  const cacheExcluded = kpis.cacheExcludedAgents.map((agent) => agentLabels[agent]).join(" · ");
+  let cacheDetail: string;
+  if (kpis.tokenDetailsUnavailable) {
+    cacheDetail = tr("insights.noTokenBreakdown");
+  } else if (kpis.cacheCoverage === "full" && kpis.cacheHitRate !== null) {
+    cacheDetail = cacheSources
+      ? tr("insights.kpi.cacheDetail", {
+          cached: formatCompactNumber(kpis.cachedTokens),
+          sources: cacheSources,
+        })
+      : tr("insights.kpi.cacheCachedOnly", {
+          cached: formatCompactNumber(kpis.cachedTokens),
+        });
+  } else if (
+    kpis.cacheCoverage === "partial" &&
+    kpis.verifiedCacheSubsetRate !== null &&
+    cacheSources
+  ) {
+    cacheDetail = tr("insights.kpi.cachePartialDetail", {
+      sources: cacheSources,
+      rate: formatPercent(kpis.verifiedCacheSubsetRate, locale),
+      excluded: cacheExcluded,
+    });
+  } else if (kpis.hasCombinedCacheTelemetry) {
+    cacheDetail = tr("insights.kpi.cacheRwUnsplit", {
+      sources: cacheExcluded || tr("workspace.allAgents"),
+    });
+  } else {
+    cacheDetail = tr("insights.kpi.noCacheBreakdown");
+  }
+  const cacheBadge =
+    kpis.cacheCoverage === "partial"
+      ? { label: tr("insights.kpi.partialCoverage"), tone: "neutral" as KpiBadgeTone }
+      : undefined;
 
   const todayValue = kpis.todayTokens === null ? "—" : formatCompactNumber(kpis.todayTokens);
   const todayBadge =
@@ -92,33 +173,82 @@ export function InsightsKpiRow({
           tone: (kpis.todayBurnElevated ? "warning" : "neutral") as KpiBadgeTone,
         }
       : undefined;
-  const todayDetail = kpis.tokenDetailsUnavailable
-    ? tr("insights.noTokenBreakdown")
-    : kpis.dailyAverage14 !== null
-      ? tr("insights.kpi.avg14Detail", {
-          avg: formatCompactNumber(Math.round(kpis.dailyAverage14)),
-        })
-      : tr("insights.kpi.todayNoBaseline");
+
+  let todayDetail: string;
+  switch (kpis.todayBurnState) {
+    case "unavailable":
+      todayDetail = tr("insights.noTokenBreakdown");
+      break;
+    case "no-daily-breakdown":
+      todayDetail = tr("insights.kpi.todayAggregateOnly");
+      break;
+    case "mixed-accounting":
+      todayDetail = tr("insights.kpi.todayMixedAccounting");
+      break;
+    case "loading":
+      todayDetail = tr("insights.refreshing");
+      break;
+    case "unknown":
+      todayDetail = tr("insights.kpi.todayUnknownCoverage");
+      break;
+    case "insufficient-baseline":
+      todayDetail = tr("insights.kpi.todayInsufficientBaseline", {
+        days: kpis.baselineCoveredDays,
+      });
+      break;
+    case "recorded":
+      todayDetail =
+        kpis.dailyAverage14 !== null
+          ? kpis.baselineCoveredDays < 14
+            ? tr("insights.kpi.avg14PartialDetail", {
+                days: kpis.baselineCoveredDays,
+                avg: formatCompactNumber(Math.round(kpis.dailyAverage14)),
+              })
+            : tr("insights.kpi.avg14Detail", {
+                avg: formatCompactNumber(Math.round(kpis.dailyAverage14)),
+              })
+          : tr("insights.kpi.todayNoBaseline");
+      break;
+  }
 
   const costValue =
     kpis.estimatedApiCost30d === null ? "—" : formatUsd(kpis.estimatedApiCost30d, locale);
   const costProviderNames = kpis.costProviders
     .map((provider) => COST_PROVIDER_LABELS[provider])
     .join(" · ");
+  const costTodayProviderNames = kpis.costTodayProviders
+    .map((provider) => COST_PROVIDER_LABELS[provider])
+    .join(" · ");
+  const costWindowRange =
+    kpis.costRangeStart && kpis.costRangeEnd ? `${kpis.costRangeStart} — ${kpis.costRangeEnd}` : "";
+  const costScopeSegments: string[] = [];
+  if (kpis.estimatedApiCostToday !== null) {
+    const todaySubset = kpis.costTodayProviders.length < kpis.costProviders.length;
+    costScopeSegments.push(
+      todaySubset
+        ? tr("insights.kpi.apiCostTodaySubset", {
+            providers: costTodayProviderNames,
+            today: formatUsd(kpis.estimatedApiCostToday, locale),
+          })
+        : tr("insights.kpi.apiCostToday", {
+            today: formatUsd(kpis.estimatedApiCostToday, locale),
+          }),
+    );
+  }
+  if (costWindowRange) costScopeSegments.push(costWindowRange);
+  if (kpis.costWorkspaceWideNote) costScopeSegments.push(tr("insights.kpi.apiCostMachineWide"));
+  costScopeSegments.push(tr("insights.kpi.apiCostListPrice"));
+  if (costProviderNames) costScopeSegments.push(costProviderNames);
+
   const costDetail =
     kpis.estimatedApiCost30d === null
       ? tr("insights.kpi.noApiCostEstimate")
-      : kpis.estimatedApiCostToday !== null
-        ? tr("insights.kpi.apiCostDetailWithToday", {
-            today: formatUsd(kpis.estimatedApiCostToday, locale),
-            providers: costProviderNames,
-          })
-        : tr("insights.kpi.apiCostDetail", {
-            providers: costProviderNames,
-          });
+      : costScopeSegments.join(" · ");
   const costBadge = kpis.costPartial
     ? { label: tr("quota.cost.partial"), tone: "warning" as KpiBadgeTone }
-    : undefined;
+    : kpis.costRangeOutdated
+      ? { label: tr("insights.kpi.costWindowStale"), tone: "neutral" as KpiBadgeTone }
+      : undefined;
 
   return (
     <div className="grid grid-cols-4 gap-3 max-[1120px]:grid-cols-2 max-[560px]:grid-cols-1">
@@ -135,6 +265,7 @@ export function InsightsKpiRow({
         tone="green"
         label={tr("insights.kpi.cacheHitRate")}
         value={cacheValue}
+        badge={cacheBadge}
         detail={cacheDetail}
       />
       <KpiCard

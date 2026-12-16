@@ -15,12 +15,15 @@ import type {
   LocalCostSnapshot,
   QuotaSnapshot,
 } from "@/core/types";
+import { getInsightsRefreshGeneration, insightsKeys } from "./insights-keys";
+import { insightsQuerySignature } from "./insights-range";
 
-const supplementKeys = {
-  previousAgents: (query: InsightsQuery | null) => ["insights", "previous-agents", query] as const,
-  baselineHeatmap: (query: InsightsQuery | null) =>
-    ["insights", "baseline-heatmap", query] as const,
-};
+export interface VersionedInsightsQuery<T> {
+  data: T | undefined;
+  generation: number | undefined;
+  resultKey: string | undefined;
+  isFetching: boolean;
+}
 
 /** Read-only quota snapshot shared with /quota; stays idle in isolated tests without a QueryClient. */
 export function useInsightsQuotaSnapshot(disabled: boolean): QuotaSnapshot | undefined {
@@ -78,44 +81,64 @@ export function useInsightsLocalCosts(
 export function useInsightsPreviousUsage(
   query: InsightsQuery | null,
   disabled: boolean,
-): AgentUsageBreakdown[] | undefined {
+): VersionedInsightsQuery<AgentUsageBreakdown[]> {
   const activeClient = useContext(QueryClientContext);
   const queryClient = useOptionalQueryClient();
+  const signature = insightsQuerySignature(query);
   const result = useQuery(
     {
       ...queryDefaults,
       ...busyReadQueryOptions,
-      queryKey: supplementKeys.previousAgents(query),
+      queryKey: insightsKeys.previousAgents(query),
       enabled: Boolean(
         activeClient && !disabled && query && typeof api.agentUsageBreakdown === "function",
       ),
-      queryFn: () => api.agentUsageBreakdown(query!),
+      queryFn: async () => {
+        const generation = getInsightsRefreshGeneration(activeClient ?? queryClient);
+        const rows = await api.agentUsageBreakdown(query!);
+        return { rows, generation, key: signature };
+      },
     },
     queryClient,
   );
-  return result.data;
+  return {
+    data: result.data?.rows,
+    generation: result.data?.generation,
+    resultKey: result.data?.key,
+    isFetching: result.isFetching,
+  };
 }
 
 /** Lightweight 15-day heatmap baseline used only when the active view span is shorter than 15 days. */
 export function useInsightsBaselineHeatmap(
   query: InsightsQuery | null,
   disabled: boolean,
-): HeatmapPoint[] | undefined {
+): VersionedInsightsQuery<HeatmapPoint[]> {
   const activeClient = useContext(QueryClientContext);
   const queryClient = useOptionalQueryClient();
+  const signature = insightsQuerySignature(query);
   const result = useQuery(
     {
       ...queryDefaults,
       ...busyReadQueryOptions,
-      queryKey: supplementKeys.baselineHeatmap(query),
+      queryKey: insightsKeys.baselineHeatmap(query),
       enabled: Boolean(
         activeClient && !disabled && query && typeof api.insightsHeatmap === "function",
       ),
-      queryFn: () => api.insightsHeatmap(query!),
+      queryFn: async () => {
+        const generation = getInsightsRefreshGeneration(activeClient ?? queryClient);
+        const points = await api.insightsHeatmap(query!);
+        return { points, generation, key: signature };
+      },
     },
     queryClient,
   );
-  return result.data;
+  return {
+    data: result.data?.points,
+    generation: result.data?.generation,
+    resultKey: result.data?.key,
+    isFetching: result.isFetching,
+  };
 }
 
 /** Read-only installed agent inventory used to keep the Agent filter honest under U140. */

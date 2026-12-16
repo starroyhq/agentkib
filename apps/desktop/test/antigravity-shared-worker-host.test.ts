@@ -111,6 +111,8 @@ function fixture(
   let slotDir = "";
   let holdLoad: ((release: () => void) => void) | undefined;
   let storedReplyId: string | undefined;
+  let historyFailure: "load" | "close" | undefined;
+  let closeAfterHistory = false;
   const choices = [
     {
       id: "model",
@@ -248,15 +250,26 @@ function fixture(
                       },
                     },
                   });
-                  const reply = () =>
-                    respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
+                  const reply = () => {
+                    if (historyFailure === "load") {
+                      historyFailure = undefined;
+                      respond({ id, error: { code: -32603n, message: "Fixture load failed" } });
+                    } else {
+                      closeAfterHistory = historyFailure === "close";
+                      respond({ id, result: { configOptions: optionsFor(params.sessionId) } });
+                    }
+                  };
                   if (holdLoad) holdLoad(reply);
                   else reply();
                   holdLoad = undefined;
                   break;
                 }
                 case "session/close":
-                  respond({ id, result: { configOptions: choices } });
+                  if (closeAfterHistory) {
+                    closeAfterHistory = false;
+                    historyFailure = undefined;
+                    respond({ id, error: { code: -32603n, message: "Fixture close failed" } });
+                  } else respond({ id, result: { configOptions: choices } });
                   break;
                 case "session/resume":
                   respond({
@@ -371,6 +384,21 @@ function fixture(
     respond({ id: promptReplies.get(sessionId)?.id, result: { stopReason } });
   };
   const nativeId = (sessionId: string) => store.sessions.nativeRefHint(sessionId)!;
+  const requestPermission = (
+    sessionId: string,
+    id: bigint,
+    toolCall: Record<string, unknown>,
+    kind: string,
+  ) =>
+    respond({
+      method: "session/request_permission",
+      id,
+      params: {
+        sessionId,
+        toolCall,
+        options: [{ optionId: "deny", name: "Deny", kind }],
+      },
+    });
   return {
     create,
     recordedActivity(sessionId: string) {
@@ -428,6 +456,10 @@ function fixture(
     storeReplyIdentity(id: string) {
       storedReplyId = id;
     },
+    failNextHistoryAt(phase: "load" | "close") {
+      historyFailure = phase;
+    },
+    requestPermission,
     permission: (
       sessionId: string,
       id = 900n,
@@ -448,15 +480,7 @@ function fixture(
         }),
       };
       respond({ method: "session/update", params: { sessionId, update: toolCall } });
-      respond({
-        method: "session/request_permission",
-        id,
-        params: {
-          sessionId,
-          toolCall,
-          options: [{ optionId: "deny", name: "Deny", kind }],
-        },
-      });
+      requestPermission(sessionId, id, toolCall, kind);
     },
     async awaitApproval(
       sessionId: string,
@@ -658,8 +682,18 @@ it("counts native approvals and proven decisions without using the local permiss
   expect(await f.activityAt(sessionId)).toBe(createdAt + 200);
 
   clock.mockReturnValue(createdAt + 400);
-  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Decision received"));
-  expect(await f.activityAt(sessionId)).toBe(createdAt + 400);
+  await f.observeUpdate(sessionId, () => f.reply(f.nativeId(sessionId), "Unattributed text"));
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 200);
+
+  clock.mockReturnValue(createdAt + 450);
+  await f.observeUpdate(sessionId, () =>
+    f.update(sessionId, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "fixture-tool",
+      status: "failed",
+    }),
+  );
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 450);
 
   clock.mockReturnValue(createdAt + 500);
   await f.observeUpdate(
@@ -667,7 +701,242 @@ it("counts native approvals and proven decisions without using the local permiss
     () => f.badPromptReply(f.nativeId(sessionId)),
     "outcome-unknown",
   );
-  expect(await f.activityAt(sessionId)).toBe(createdAt + 400);
+  expect(await f.activityAt(sessionId)).toBe(createdAt + 450);
+});
+
+async function sendActivityPrompt(f: ReturnType<typeof fixture>, sessionId: string) {
+  const live = await f.live(sessionId);
+  await expect(
+    f.web.managedControl({
+      operation: "send",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "Independent new work",
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+}
+
+function expectActivity(f: ReturnType<typeof fixture>, sessionId: string, at: number) {
+  expect(f.recordedActivity(sessionId)).toBe(at);
+  return expect(f.activityAt(sessionId)).resolves.toBe(at);
+}
+
+it.each([
+  ["load", false],
+  ["load", true],
+  ["close", false],
+] as const)(
+  "keeps verified history exclusion after %s failure (process replaced: %s)",
+  async (phase, reattach) => {
+    const f = fixture();
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const { sessionId: a } = await f.create();
+    clock.mockReturnValue(start + 100);
+    await f.finishTurn(a);
+    await expectActivity(f, a, start + 100);
+
+    clock.mockReturnValue(start + 150);
+    f.storeReplyIdentity("seen-only-in-history");
+    f.failNextHistoryAt(phase);
+    const beforeRead = f.writes.length;
+    await expect(f.readers.events({ sessionId: a, limit: 10 })).rejects.toThrow();
+    const historyMethods = f.writes.slice(beforeRead).map(({ method }) => method);
+    expect(historyMethods).toContain("session/load");
+    if (phase === "close") {
+      const load = historyMethods.indexOf("session/load");
+      expect(historyMethods.slice(load + 1)).toContain("session/close");
+    }
+    if (reattach) expect(f.confirmExit()).toBe(true);
+
+    clock.mockReturnValue(start + 200);
+    const { sessionId: b } = await f.create();
+    await sendActivityPrompt(f, a);
+    clock.mockReturnValue(start + 300);
+    await f.observeUpdate(b, () => f.reply(f.nativeId(b), "B began", "b-live"));
+    await expectActivity(f, a, start + 100);
+    await expectActivity(f, b, start + 300);
+
+    clock.mockReturnValue(start + 400);
+    await f.observeUpdate(a, () =>
+      f.reply(f.nativeId(a), "Stored shared reply", "seen-only-in-history"),
+    );
+    await expectActivity(f, a, start + 100);
+    await expectActivity(f, b, start + 300);
+
+    clock.mockReturnValue(start + 600);
+    await f.finishTurn(a, "refusal");
+    await expectActivity(f, a, start + 100);
+    await expectActivity(f, b, start + 300);
+    expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(3);
+    await f.finishTurn(b);
+  },
+);
+
+it.each(["", "   "])(
+  "keeps the first reply pending until same-ID text arrives (%j)",
+  async (empty) => {
+    const f = fixture();
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const { sessionId: a } = await f.create();
+    clock.mockReturnValue(start + 100);
+    await f.finishTurn(a);
+    clock.mockReturnValue(start + 200);
+    const { sessionId: b } = await f.create();
+    await sendActivityPrompt(f, a);
+    clock.mockReturnValue(start + 300);
+    await f.observeUpdate(b, () => f.reply(f.nativeId(b), "B began", "b-live"));
+
+    const update = async (delta: number, text: string, expected: number) => {
+      clock.mockReturnValue(start + delta);
+      await f.observeUpdate(a, () => f.reply(f.nativeId(a), text, "first-a-reply"));
+      await expectActivity(f, a, start + expected);
+      await expectActivity(f, b, start + 300);
+    };
+    await update(400, empty, 100);
+    await update(500, "First valid text", 500);
+    await update(550, " Continued text", 500);
+    clock.mockReturnValue(start + 600);
+    await f.finishTurn(a);
+    await expectActivity(f, a, start + 600);
+    await expectActivity(f, b, start + 300);
+    await f.finishTurn(b);
+  },
+);
+
+it.each([
+  { toolStatus: undefined, cardStatus: undefined, kind: "reject_once" },
+  { toolStatus: undefined, cardStatus: undefined, kind: "allow_always" },
+  { toolStatus: undefined, cardStatus: "pending", kind: "reject_once" },
+  { toolStatus: "pending", cardStatus: "in_progress", kind: "reject_once" },
+] as const)(
+  "counts approval blocking and same-tool progress ($toolStatus, $cardStatus, $kind)",
+  async ({ toolStatus, cardStatus, kind }) => {
+    const f = fixture();
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const { sessionId } = await f.create();
+    const tool = {
+      toolCallId: "identified-tool",
+      name: "mcp_fixture_lookup",
+      title: "Fixture lookup",
+      kind: "other",
+      rawInput: { query: "fixture" },
+    };
+    clock.mockReturnValue(start + 100);
+    await f.observeUpdate(sessionId, () => f.echo(sessionId, "live-user", "Synthetic first turn"));
+    clock.mockReturnValue(start + 150);
+    await f.observeUpdate(sessionId, () =>
+      f.update(sessionId, {
+        ...tool,
+        sessionUpdate: "tool_call",
+        ...(toolStatus === undefined ? {} : { status: toolStatus }),
+      }),
+    );
+    await expectActivity(f, sessionId, start + 100);
+
+    clock.mockReturnValue(start + 200);
+    await f.observeUpdate(
+      sessionId,
+      () =>
+        f.requestPermission(
+          f.nativeId(sessionId),
+          900n,
+          { ...tool, ...(cardStatus === undefined ? {} : { status: cardStatus }) },
+          kind,
+        ),
+      "waiting-approval",
+    );
+    const live = await f.live(sessionId);
+    expect(live).toMatchObject({
+      approvals: [{ requestId: "900", supported: kind === "reject_once" }],
+    });
+    await expectActivity(f, sessionId, start + 200);
+    if (kind === "allow_always") {
+      expect(f.writes.filter(({ id }) => id === 900n)).toEqual([]);
+      await f.finishTurn(sessionId);
+      return;
+    }
+
+    clock.mockReturnValue(start + 300);
+    await expect(
+      f.web.managedControl({
+        operation: "approve",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        turnId: live.turnId,
+        approvalId: "900",
+        decision: "deny",
+      }),
+    ).resolves.toMatchObject({ accepted: true });
+    expect(f.writes.filter(({ id }) => id === 900n)).toHaveLength(1);
+    await expectActivity(f, sessionId, start + 200);
+
+    const progress = (status?: string) =>
+      f.observeUpdate(sessionId, () =>
+        f.update(sessionId, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: tool.toolCallId,
+          ...(status === undefined ? {} : { status }),
+        }),
+      );
+    clock.mockReturnValue(start + 400);
+    await progress(cardStatus);
+    await expectActivity(f, sessionId, start + 200);
+    clock.mockReturnValue(start + 500);
+    await progress("completed");
+    await expectActivity(f, sessionId, start + 500);
+    clock.mockReturnValue(start + 550);
+    await progress("completed");
+    await expectActivity(f, sessionId, start + 500);
+    await f.finishTurn(sessionId);
+  },
+);
+
+it("keeps activity unchanged when an approval's operation conflicts with the same-ID tool", async () => {
+  const f = fixture();
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  const { sessionId } = await f.create();
+  clock.mockReturnValue(start + 100);
+  await f.observeUpdate(sessionId, () => f.echo(sessionId, "live-user", "Synthetic first turn"));
+  const tool = {
+    toolCallId: "identified-tool",
+    name: "mcp_fixture_lookup",
+    title: "Fixture lookup",
+    kind: "other",
+    rawInput: { query: "target A" },
+    status: "pending",
+  };
+  clock.mockReturnValue(start + 150);
+  await f.observeUpdate(sessionId, () =>
+    f.update(sessionId, { ...tool, sessionUpdate: "tool_call" }),
+  );
+
+  clock.mockReturnValue(start + 200);
+  await f.observeUpdate(
+    sessionId,
+    () =>
+      f.requestPermission(
+        f.nativeId(sessionId),
+        900n,
+        { ...tool, rawInput: { query: "target B" } },
+        "reject_once",
+      ),
+    "waiting-approval",
+  );
+  await expect(f.live(sessionId)).resolves.toMatchObject({ approvals: [{ requestId: "900" }] });
+  await expectActivity(f, sessionId, start + 100);
+  await f.finishTurn(sessionId);
 });
 
 it.each([

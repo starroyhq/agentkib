@@ -832,6 +832,7 @@ export class AntigravityManagedRunner {
           throw new AcpUndispatchedError("session-not-running");
         beforeDispatch?.();
         this.#cancellingAt = Date.now();
+        this.#promptActivity?.discard();
       };
       await (this.#shared
         ? this.#shared.cancel(verify)
@@ -871,10 +872,11 @@ export class AntigravityManagedRunner {
         )
           throw new AcpUndispatchedError("approval-not-waiting");
         beforeDispatch?.();
-        settleActivity = this.#promptActivity?.sendDecision(requestId);
       };
       await (this.#shared
-        ? this.#shared.respondPermission(permission.id, optionId, verify)
+        ? this.#shared.respondPermission(permission.id, optionId, verify, (inputBoundary) => {
+            settleActivity = this.#promptActivity?.sendDecision(requestId, inputBoundary);
+          })
         : (this.client as AntigravityAcp).respondPermission(permission.id, optionId, verify));
       settleActivity?.(true);
       if (this.#turnId !== turnId) return;
@@ -971,7 +973,8 @@ export class AntigravityManagedRunner {
           String(update.sessionUpdate),
         ) || antigravityObserveModelEcho(update, this.option("model"), this.#settingWrite);
       this.#applyUpdate(update, replay);
-      if (!replay && this.#promptActivity) this.#promptActivity.observeUpdate(update);
+      if (!replay && this.#promptActivity && this.#cancellingAt === null)
+        this.#promptActivity.observeUpdate(update, event.inputPosition);
       else if (!replay && this.#turnId === null)
         this.#shared?.activityHistory.observeHistoricalUpdate(update);
       settingsChanged = configChanged

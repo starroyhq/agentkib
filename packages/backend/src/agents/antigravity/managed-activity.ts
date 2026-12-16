@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { stringifyAcpJson } from "../../acp-json";
 import { trackAcpWorkerReportPrompt } from "../../acp-worker-report-prompt";
 import type { ActivityEvent } from "../../sessions/activity-facts";
 import { antigravityActivityOwner } from "../../sessions/activity-identities";
@@ -53,8 +55,15 @@ export function antigravityActivityWriter(
   };
 }
 
-type ApprovalDecision = { toolId: string; sent: boolean; firstNativeAt?: number };
-type Tool = { rank: number; fresh: boolean; described: boolean };
+type Operation = Partial<Record<"title" | "name" | "kind" | "input", string>>;
+type Tool = { rank: number; fresh: boolean; operation: Operation };
+type WaitingApproval = { toolId: string; qualified: boolean };
+type ApprovalDecision = {
+  toolId: string;
+  sent: boolean;
+  inputBoundary: number;
+  firstNativeAt?: number;
+};
 
 function toolRank(status: unknown) {
   switch (status) {
@@ -70,15 +79,34 @@ function toolRank(status: unknown) {
   }
 }
 
-function toolIsDescribed(tool: Record<string, unknown>) {
-  return [tool.title, tool.name, tool.kind].some((part) => typeof part === "string" && part.trim());
+function toolOperation(tool: Record<string, unknown>): Operation {
+  const operation: Operation = {};
+  for (const key of ["title", "name", "kind"] as const) {
+    const value = tool[key];
+    if (typeof value === "string" && value.trim() && Buffer.byteLength(value) <= 16_384)
+      operation[key] = value.trim();
+  }
+  const input = tool.rawInput ?? tool.args;
+  if (input !== undefined && input !== null)
+    operation.input = createHash("sha256").update(stringifyAcpJson(input)).digest("hex");
+  return operation;
+}
+
+function compatibleOperation(known: Operation, observed: Operation, requireMatch = false) {
+  let matched = false;
+  for (const key of ["name", "title", "kind", "input"] as const) {
+    if (!known[key] || !observed[key]) continue;
+    if (known[key] !== observed[key]) return false;
+    if (key !== "kind") matched = true;
+  }
+  return !requireMatch || matched;
 }
 
 /** One newly written ACP prompt. The host request ID remains unique across attachments. */
 export class AntigravityPromptActivity {
   #opened = false;
   readonly #decisions = new Map<string, ApprovalDecision>();
-  readonly #waiting = new Map<string, string>();
+  readonly #waiting = new Map<string, WaitingApproval>();
   readonly #tools = new Map<string, Tool>();
   readonly #echo: ReturnType<typeof trackAcpWorkerReportPrompt> | undefined;
   #echoId?: string;
@@ -94,7 +122,7 @@ export class AntigravityPromptActivity {
     this.#firstAnonymousReply = history.beginPrompt();
   }
 
-  observeUpdate(update: Record<string, unknown>) {
+  observeUpdate(update: Record<string, unknown>, inputPosition?: number) {
     const id = activityIdentifier(update.messageId);
     switch (update.sessionUpdate) {
       case "user_message_chunk": {
@@ -107,56 +135,59 @@ export class AntigravityPromptActivity {
         return;
       }
       case "agent_message_chunk": {
-        // Empty updates cannot open a prompt, but their IDs can reappear in replay.
+        // Remember the first meaningful chunk, not an empty placeholder for the same ID.
+        if (!textUpdate(update)?.trim()) return;
         const fresh = id
           ? this.history.observe("assistant", id) === "new"
           : this.#firstAnonymousReply && update.messageId === undefined;
-        if (!fresh || !textUpdate(update)?.trim()) return;
-        if (!id) this.#firstAnonymousReply = false;
-        const at = Date.now();
-        this.#open(at);
-        this.#observeDecision(at);
+        if (fresh) {
+          this.#firstAnonymousReply = false;
+          this.#open(Date.now());
+        }
         return;
       }
       case "tool_call":
       case "tool_call_update":
-        this.#observeTool(update);
+        this.#observeTool(update, inputPosition);
         return;
     }
   }
 
-  #observeTool(update: Record<string, unknown>) {
+  #observeTool(update: Record<string, unknown>, inputPosition?: number) {
     const id = activityIdentifier(update.toolCallId);
     if (!id) return;
+    const operation = toolOperation(update);
     let tool = this.#tools.get(id);
     if (!tool && update.sessionUpdate === "tool_call") {
       const freshness = this.history.observe("tool", id);
       if (freshness === "seen") return;
-      tool = { rank: 0, fresh: freshness === "new", described: false };
+      tool = { rank: 0, fresh: freshness === "new", operation };
       this.#tools.set(id, tool);
     }
-    if (!tool) return;
-    if (update.sessionUpdate === "tool_call" && toolIsDescribed(update)) tool.described = true;
+    if (!tool || !compatibleOperation(tool.operation, operation)) return;
+    tool.operation = { ...tool.operation, ...operation };
     const rank = toolRank(update.status);
-    if (rank <= tool.rank || !tool.described) return;
+    if (rank <= tool.rank) return;
     tool.rank = rank;
     const at = Date.now();
-    if (tool.fresh) this.#open(at);
-    this.#observeDecision(at, id);
+    if (tool.fresh && Object.keys(tool.operation).length > 0) this.#open(at);
+    if (rank >= 2 && inputPosition !== undefined) this.#observeDecision(at, id, inputPosition);
   }
 
   waitingForApproval(id: string, toolCall: unknown) {
     if (!isRecord(toolCall)) return;
     const toolId = activityIdentifier(toolCall.toolCallId);
-    const tool = toolId && this.#tools.get(toolId);
-    if (!toolId || !tool) return;
-    const rank = toolRank(toolCall.status);
-    if (
-      !(tool.described && tool.rank > 0 && tool.rank < 3) &&
-      !(toolIsDescribed(toolCall) && rank > 0 && rank < 3 && tool.rank < 3)
-    )
-      return;
-    this.#waiting.set(id, toolId);
+    const tool = toolId ? this.#tools.get(toolId) : undefined;
+    if (!toolId) return;
+    const operation = toolOperation(toolCall);
+    const rank = Math.max(tool?.rank ?? 0, toolRank(toolCall.status));
+    const qualified = Boolean(
+      tool && rank < 3 && compatibleOperation(tool.operation, operation, true),
+    );
+    this.#waiting.set(id, { toolId, qualified });
+    if (!tool || !qualified) return;
+    tool.operation = { ...tool.operation, ...operation };
+    tool.rank = rank;
     const at = Date.now();
     this.#open(at);
     this.#recordApproval("requested", id, at);
@@ -167,10 +198,15 @@ export class AntigravityPromptActivity {
     this.#decisions.delete(id);
   }
 
-  sendDecision(id: string): ((sent: boolean) => void) | undefined {
-    const toolId = this.#waiting.get(id);
-    if (!toolId) return;
-    const decision: ApprovalDecision = { toolId, sent: false };
+  sendDecision(id: string, inputBoundary: number): ((sent: boolean) => void) | undefined {
+    const approval = this.#waiting.get(id);
+    if (!approval) return;
+    if (!approval.qualified) {
+      return (sent) => {
+        if (sent) this.#waiting.delete(id);
+      };
+    }
+    const decision: ApprovalDecision = { toolId: approval.toolId, inputBoundary, sent: false };
     this.#decisions.set(id, decision);
     return (sent) => {
       if (this.#decisions.get(id) !== decision) return;
@@ -199,16 +235,14 @@ export class AntigravityPromptActivity {
     this.record({ kind: "opened", turnId: this.turnId }, at);
   }
 
-  #observeDecision(at: number, toolId?: string) {
-    const pending = [...this.#decisions].filter(
-      ([, decision]) => !toolId || toolId === decision.toolId,
-    );
+  #observeDecision(at: number, toolId: string, inputPosition: number) {
+    const pending = [...this.#decisions].filter(([, decision]) => toolId === decision.toolId);
     if (pending.length !== 1) return;
     const [id, decision] = pending[0];
-    // A fresh reply can prove a single open decision only when no other card still
-    // blocks the turn. A direct tool transition can identify its own card.
+    // No ACP link to an approval exists on text or on an update shared by two cards.
     if (
-      [...this.#waiting].some(([waiting, tool]) => waiting !== id && (!toolId || tool === toolId))
+      inputPosition < decision.inputBoundary ||
+      [...this.#waiting].some(([waiting, approval]) => waiting !== id && approval.toolId === toolId)
     )
       return;
     decision.firstNativeAt ??= at;

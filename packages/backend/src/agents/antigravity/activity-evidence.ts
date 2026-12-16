@@ -21,10 +21,21 @@ function identityKind(update: Update): IdentityKind | undefined {
   }
 }
 
-/** Old identities belong to the shared storage slot, not to the current process or render cache. */
+const nonIdentityUpdates = new Set([
+  "agent_thought_chunk",
+  "available_commands_update",
+  "compaction_summary_chunk",
+  "compaction_update",
+  "config_option_update",
+  "current_mode_update",
+  "plan",
+  "session_info_update",
+  "usage_update",
+]);
+
+/** Old identities survive transport changes within the original shared binding. */
 export class AntigravityActivityHistory {
   readonly #seen = new Set<string>();
-  #overflow = false;
   #hasBaseline: boolean;
 
   constructor(private firstPrompt: boolean) {
@@ -32,41 +43,57 @@ export class AntigravityActivityHistory {
   }
 
   beginPrompt() {
-    const first = this.firstPrompt;
+    const anonymous = this.firstPrompt && this.#hasBaseline && this.#seen.size === 0;
     this.firstPrompt = false;
-    return first;
+    return anonymous;
   }
 
-  observe(kind: IdentityKind, id: string): "seen" | "new" | "unproven" {
-    const key = JSON.stringify([kind, id]);
-    if (this.#seen.has(key)) return "seen";
-    if (this.#seen.size < MAX_ACTIVITY_IDENTITIES) this.#seen.add(key);
-    else this.#overflow = true;
-    return this.#hasBaseline && !this.#overflow ? "new" : "unproven";
+  freshness(kind: IdentityKind, id: string): "seen" | "new" | "unproven" {
+    if (this.#seen.has(JSON.stringify([kind, id]))) return "seen";
+    return this.#hasBaseline && this.#seen.size < MAX_ACTIVITY_IDENTITIES ? "new" : "unproven";
+  }
+
+  observe(kind: IdentityKind, id: string) {
+    const freshness = this.freshness(kind, id);
+    if (this.#seen.size < MAX_ACTIVITY_IDENTITIES) this.#seen.add(JSON.stringify([kind, id]));
+    return freshness;
   }
 
   observeHistoricalUpdate(update: Update): "identified" | "unidentified" | undefined {
     const kind = identityKind(update);
-    if (!kind) return;
-    const id = activityIdentifier(kind === "tool" ? update.toolCallId : update.messageId);
-    if (id) {
-      this.observe(kind, id);
-      return "identified";
+    if (kind) {
+      const id = activityIdentifier(kind === "tool" ? update.toolCallId : update.messageId);
+      if (id) {
+        this.observe(kind, id);
+        return "identified";
+      }
+    } else if (
+      typeof update.sessionUpdate === "string" &&
+      nonIdentityUpdates.has(update.sessionUpdate)
+    ) {
+      return;
     }
     this.#hasBaseline = false;
     return "unidentified";
   }
 
-  observeReplay(updates: readonly Update[]) {
+  beginReplay() {
+    // An interrupted replay still proves that every identified frame already seen is old.
+    // Only the completed scan can establish that an absent identity is new.
+    this.#hasBaseline = false;
+    this.firstPrompt = false;
     let hasEvidence = false;
     let complete = true;
-    for (const update of updates) {
-      const observation = this.observeHistoricalUpdate(update);
-      if (observation === "identified") hasEvidence = true;
-      if (observation === "unidentified") complete = false;
-    }
-    // Shared session/load rejects undecodable or oversized input before reaching here.
-    // A successful empty or unidentified replay does not establish identity coverage.
-    if (complete && hasEvidence) this.#hasBaseline = true;
+    return {
+      observe: (update: Update) => {
+        const observation = this.observeHistoricalUpdate(update);
+        if (observation === "identified") hasEvidence = true;
+        if (observation === "unidentified") complete = false;
+      },
+      confirmComplete: () => {
+        if (complete && hasEvidence && this.#seen.size < MAX_ACTIVITY_IDENTITIES)
+          this.#hasBaseline = true;
+      },
+    };
   }
 }

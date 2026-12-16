@@ -83,9 +83,9 @@ import { useSessionForegroundRefresh } from "./use-session-foreground-refresh";
 import {
   useOnlineDegradation,
   useOnlineDegradationSync,
-  type AccessProbeTicket,
   type PreloadedProbeAccess,
 } from "./session-online-degradation";
+import { useSessionAccessSync } from "./use-session-access-sync";
 import { blockedWhileCompacting } from "./session-activity";
 import { settingsTurnLocked } from "../../session-settings-access";
 import {
@@ -505,23 +505,6 @@ export function useSessionController<Words extends ControllerWords>(
     accessRef = useRef<Access | undefined>(undefined),
     scroll = useRef<HTMLElement>(null),
     mutating = useRef<SessionMutation>(false);
-  const accessEpoch = useRef(0);
-  const accessCommitEpoch = useRef(0);
-  const accessFlight = useRef<Promise<Access | undefined> | undefined>(undefined);
-  const captureAccessTicket = (): AccessProbeTicket => ({
-    epoch: accessEpoch.current,
-    commitEpoch: accessCommitEpoch.current,
-    imageRevision: sessionImages.sessionImageRevision(client),
-    retentionRevision: retention?.revision,
-    needsFreshImageRead: sessionImages.needsFreshSessionImageAccess(client),
-    generation: generation.current,
-    selection: selection.current,
-  });
-  const isAccessTicketCurrent = (ticket: AccessProbeTicket) =>
-    ticket.epoch === accessEpoch.current &&
-    ticket.commitEpoch === accessCommitEpoch.current &&
-    ticket.generation === generation.current &&
-    ticket.selection === selection.current;
   const controlsAvailable = (version = accessRef.current?.protocolVersion, ignoreRefresh = false) =>
     streamReady.current &&
     !controlReconciliationPending.current &&
@@ -537,8 +520,7 @@ export function useSessionController<Words extends ControllerWords>(
     warmStreams,
     setControlReady,
     controlsAvailable,
-    captureAccessTicket,
-    isAccessTicketCurrent,
+    sessionImages,
   );
   const { setOnline } = net;
   const { continuationDraft, takeContinuationDraft } = useContinuationDraft(selection, generation);
@@ -664,8 +646,6 @@ export function useSessionController<Words extends ControllerWords>(
   const refreshWake = useRef(0);
   const readContention = useRef({ version: 0, wake: 0 });
   const refreshFlight = useRef<{ generation: number; readiness: number } | undefined>(undefined);
-  const refreshSequence = useRef(0);
-  const probeSupersededBefore = useRef(0);
   const deferredRefresh = useRef<
     | {
         generation: number;
@@ -928,7 +908,7 @@ export function useSessionController<Words extends ControllerWords>(
           experimentalEnabled: false,
         };
         accessRef.current = ended;
-        accessCommitEpoch.current++;
+        net.noteAccessCommit();
         setAccess(ended);
       } else if (e instanceof ApiError && e.code === "operation_busy") {
         // Reservation contention says nothing about connectivity. Keep readable
@@ -956,108 +936,25 @@ export function useSessionController<Words extends ControllerWords>(
     fail,
   });
   const { read: readHistory, complete: completeHistoryRead } = history;
-  const syncAccess = useCallback(
-    (stillCurrent?: () => boolean, preloaded?: PreloadedProbeAccess) => {
-      if (preloaded) {
-        const { ticket } = preloaded;
-        if (
-          ticket.epoch !== accessEpoch.current ||
-          ticket.commitEpoch !== accessCommitEpoch.current ||
-          ticket.generation !== generation.current ||
-          ticket.selection !== selection.current
-        ) {
-          return ticket.generation === generation.current && ticket.selection === selection.current
-            ? (accessFlight.current ?? Promise.resolve(accessRef.current))
-            : Promise.resolve(undefined);
-        }
-      }
-      const g = generation.current;
-      let imageRevision = sessionImages.sessionImageRevision(client);
-      const usePreloaded = Boolean(
-        preloaded &&
-        !preloaded.ticket.needsFreshImageRead &&
-        !sessionImages.needsFreshSessionImageAccess(client) &&
-        preloaded.ticket.imageRevision === imageRevision &&
-        preloaded.ticket.retentionRevision === retention?.revision,
-      );
-      const epoch = ++accessEpoch.current;
-      const flight = (async () => {
-        for (let imageAttempt = 0; ; imageAttempt++) {
-          const revision = retention?.revision;
-          let next: Access;
-          try {
-            if (usePreloaded && preloaded && !imageAttempt) next = preloaded.access;
-            else next = await sessionImages.readSessionImageAccess(client);
-          } catch (error) {
-            if (g !== generation.current) return;
-            if (epoch !== accessEpoch.current) return accessFlight.current;
-            if (stillCurrent && !stillCurrent()) return;
-            throw error;
-          }
-          if (g !== generation.current) return;
-          // A notification may require a newer access read while a full refresh is
-          // pending. Its callers must finish using that accepted read, not abandon
-          // the refresh and leave its control fence set indefinitely.
-          if (epoch !== accessEpoch.current) return accessFlight.current;
-          if (stillCurrent && !stillCurrent()) return;
-          const imageScopeChanged = imageRevision !== sessionImages.sessionImageRevision(client);
-          if (imageScopeChanged || revision !== retention?.revision) {
-            if (imageAttempt >= 2) throw new DOMException("Access scope changed", "AbortError");
-            imageRevision = sessionImages.sessionImageRevision(client);
-            continue;
-          }
-          const old = accessRef.current;
-          if (
-            old &&
-            (old.historySearchScope !== next.historySearchScope ||
-              !next.device?.send ||
-              !next.historySearch)
-          ) {
-            setHistoryReferences([]);
-            setHistorySearchOpen(false);
-          }
-          if (
-            old?.status === "approved" &&
-            (next.status !== "approved" ||
-              old.bootId !== next.bootId ||
-              old.device?.id !== next.device?.id)
-          )
-            clear();
-          if (next.status === "approved" && next.device?.id) {
-            const scope = pendingScope(origin, next.device.id);
-            if (durableScope.current !== scope) {
-              const pending = readPending(scope);
-              durableScope.current = scope;
-              durablePending.current = pending;
-              setPendingOutcomes(pending.filter((entry) => entry.kind !== "create"));
-            }
-          }
-          retention?.acceptAccess(next);
-          verifiedWindowRevision.current =
-            next.status === "approved" ? retention?.revision : undefined;
-          sessionImages.acceptSessionImageAccess(client, next);
-          accessRef.current = next;
-          accessCommitEpoch.current++;
-          observeForkNavigation();
-          if (isLan && next.status === "ended") client.reset();
-          setAccess(next);
-          return next;
-        }
-      })();
-      accessFlight.current = flight;
-      return flight;
-    },
-    [
-      clear,
-      client,
-      origin,
-      isLan,
-      setHistoryReferences,
-      observeForkNavigation,
-      retention,
-      sessionImages,
-    ],
-  );
+  const syncAccess = useSessionAccessSync({
+    client,
+    origin,
+    isLan,
+    generation,
+    accessRef,
+    durableScopeRef: durableScope,
+    durablePendingRef: durablePending,
+    verifiedWindowRevisionRef: verifiedWindowRevision,
+    retention,
+    sessionImages,
+    coordination: net,
+    clear,
+    setAccess,
+    setPendingOutcomes,
+    setHistoryReferences,
+    setHistorySearchOpen,
+    observeForkNavigation,
+  });
   const reconcilePending = useCallback(
     async (sessionId?: string, requestId?: string) => {
       const scope = durableScope.current;
@@ -1266,14 +1163,7 @@ export function useSessionController<Words extends ControllerWords>(
       preloadedAccess?: PreloadedProbeAccess,
     ): Promise<void> {
       if (signal?.aborted) return;
-      if (
-        preloadedAccess &&
-        (preloadedAccess.ticket.epoch !== accessEpoch.current ||
-          preloadedAccess.ticket.commitEpoch !== accessCommitEpoch.current ||
-          preloadedAccess.ticket.generation !== generation.current ||
-          preloadedAccess.ticket.selection !== selection.current)
-      )
-        return;
+      if (preloadedAccess && !net.isAccessTicketCurrent(preloadedAccess.ticket)) return;
       approvalRetry.current = undefined;
       const wait = <T>(read: Promise<T>) => waitForSessionRead(read, signal);
       const restart = (keepHistory: boolean) =>
@@ -1288,8 +1178,7 @@ export function useSessionController<Words extends ControllerWords>(
       const epoch = ++readinessEpoch.current;
       const wake = refreshWake.current;
       const contention = readContention.current.version;
-      const seq = ++refreshSequence.current;
-      if (preloadedAccess) probeSupersededBefore.current = seq;
+      const seq = net.beginRefreshOrder(Boolean(preloadedAccess));
       const flight = { generation: g, readiness: epoch };
       refreshFlight.current = flight;
       deferredRefresh.current = undefined;
@@ -1301,7 +1190,7 @@ export function useSessionController<Words extends ControllerWords>(
       let catalogOrder: number | undefined;
       try {
         const next = await wait(syncAccess(undefined, preloadedAccess));
-        if (seq < probeSupersededBefore.current) return;
+        if (net.isRefreshSuperseded(seq)) return;
         if (
           !next &&
           g === generation.current &&
@@ -1324,12 +1213,12 @@ export function useSessionController<Words extends ControllerWords>(
           const target = selection.current || undefined;
           void reconcilePending(target).catch((error) => fail(error, g));
         }
-        if (g !== generation.current || seq < probeSupersededBefore.current) return;
+        if (g !== generation.current || net.isRefreshSuperseded(seq)) return;
         catalogOrder = beginCatalogRead();
         const readCatalog = () => (signal ? client.catalog(signal) : client.catalog());
         const catalog =
           cached ?? (await wait(retryStaleCatalogRead(() => retryBusyRead(readCatalog, signal))));
-        if (g !== generation.current || seq < probeSupersededBefore.current) return;
+        if (g !== generation.current || net.isRefreshSuperseded(seq)) return;
         if (contention !== readContention.current.version)
           throw new ApiError(409, "operation_busy");
         if (catalogOrder === catalogReadOrder.current) {

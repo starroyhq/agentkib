@@ -217,18 +217,31 @@ const noopTimer = (() => 0) as unknown as (
 ) => ReturnType<typeof setTimeout>;
 const noopClearTimer = () => {};
 
+export interface ProbeImageRevisionSource {
+  sessionImageRevision: (client: WebClient) => number;
+  needsFreshSessionImageAccess: (client: WebClient) => boolean;
+}
+
+export type AccessSyncStart =
+  | { superseded: true; flight: Promise<Access | undefined> }
+  | {
+      superseded: false;
+      epoch: number;
+      imageRevision: number;
+      preloadedAccess: Access | undefined;
+    };
+
 export function useOnlineDegradation<T extends { online: boolean; reason?: unknown }>(
-  client: Pick<WebClient, "access" | "live">,
+  client: WebClient,
   selection: MutableRefObject<string>,
   generation: MutableRefObject<number>,
-  retention: { publishLive: (live: undefined) => void } | undefined,
+  retention: { publishLive: (live: undefined) => void; readonly revision?: number } | undefined,
   setConnectionNotice: Dispatch<SetStateAction<T>>,
   accessRef: MutableRefObject<Access | undefined>,
   warmStreams: { discardParked: () => void },
   setControlReady: Dispatch<SetStateAction<boolean>>,
   controlsAvailable: () => boolean,
-  captureAccessTicket: () => AccessProbeTicket,
-  isAccessTicketCurrent: (ticket: AccessProbeTicket) => boolean,
+  sessionImages: ProbeImageRevisionSource,
 ) {
   const onlineRef = useRef(false);
   const offlineCauseRef = useRef<OfflineCause>("none");
@@ -250,19 +263,94 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
   const pendingWarmWaiterRef = useRef<{ generation: number; sessionId: string } | undefined>(
     undefined,
   );
+  const accessEpochRef = useRef(0);
+  const accessCommitEpochRef = useRef(0);
+  const accessFlightRef = useRef<Promise<Access | undefined> | undefined>(undefined);
+  const refreshSequenceRef = useRef(0);
+  const probeSupersededBeforeRef = useRef(0);
   const callbacksRef = useRef<OnlineDegradationCallbacks>({});
   const controlsAvailableRef = useRef(controlsAvailable);
-  const captureAccessTicketRef = useRef(captureAccessTicket);
-  const isAccessTicketCurrentRef = useRef(isAccessTicketCurrent);
   useEffect(() => {
     controlsAvailableRef.current = controlsAvailable;
-    captureAccessTicketRef.current = captureAccessTicket;
-    isAccessTicketCurrentRef.current = isAccessTicketCurrent;
   });
   const recordFailureRef = useRef<(g: number) => void>(() => {});
   const scheduleProbeRef = useRef<(g: number, fromBusy?: boolean) => void>(() => {});
   const markDegradedRef = useRef<() => void>(() => {});
   const beginWarmVerificationRef = useRef<(g: number) => void>(() => {});
+
+  const captureAccessTicket = useCallback(
+    (): AccessProbeTicket => ({
+      epoch: accessEpochRef.current,
+      commitEpoch: accessCommitEpochRef.current,
+      imageRevision: sessionImages.sessionImageRevision(client),
+      retentionRevision: retention?.revision,
+      needsFreshImageRead: sessionImages.needsFreshSessionImageAccess(client),
+      generation: generation.current,
+      selection: selection.current,
+    }),
+    [client, generation, retention, selection, sessionImages],
+  );
+
+  const isAccessTicketCurrent = useCallback(
+    (ticket: AccessProbeTicket) =>
+      ticket.epoch === accessEpochRef.current &&
+      ticket.commitEpoch === accessCommitEpochRef.current &&
+      ticket.generation === generation.current &&
+      ticket.selection === selection.current,
+    [generation, selection],
+  );
+
+  const noteAccessCommit = useCallback(() => {
+    accessCommitEpochRef.current++;
+  }, []);
+
+  const beginAccessSync = useCallback(
+    (preloaded?: PreloadedProbeAccess): AccessSyncStart => {
+      if (preloaded && !isAccessTicketCurrent(preloaded.ticket)) {
+        const { ticket } = preloaded;
+        const flight =
+          ticket.generation === generation.current && ticket.selection === selection.current
+            ? (accessFlightRef.current ?? Promise.resolve(accessRef.current))
+            : Promise.resolve(undefined);
+        return { superseded: true, flight };
+      }
+      const imageRevision = sessionImages.sessionImageRevision(client);
+      const usePreloaded = Boolean(
+        preloaded &&
+        !preloaded.ticket.needsFreshImageRead &&
+        !sessionImages.needsFreshSessionImageAccess(client) &&
+        preloaded.ticket.imageRevision === imageRevision &&
+        preloaded.ticket.retentionRevision === retention?.revision,
+      );
+      const epoch = ++accessEpochRef.current;
+      return {
+        superseded: false,
+        epoch,
+        imageRevision,
+        preloadedAccess: usePreloaded ? preloaded?.access : undefined,
+      };
+    },
+    [accessRef, client, generation, isAccessTicketCurrent, retention, selection, sessionImages],
+  );
+
+  const isCurrentAccessEpoch = useCallback((epoch: number) => epoch === accessEpochRef.current, []);
+
+  const currentAccessFlight = useCallback(() => accessFlightRef.current, []);
+
+  const setAccessFlight = useCallback((flight: Promise<Access | undefined>) => {
+    accessFlightRef.current = flight;
+  }, []);
+
+  const beginRefreshOrder = useCallback((fromProbe: boolean) => {
+    const seq = ++refreshSequenceRef.current;
+    if (fromProbe) probeSupersededBeforeRef.current = seq;
+    return seq;
+  }, []);
+
+  const isRefreshSuperseded = useCallback(
+    (seq: number) => seq < probeSupersededBeforeRef.current,
+    [],
+  );
 
   const cancelProbe = useCallback(() => {
     if (probeDelayTimerRef.current !== undefined) {
@@ -370,7 +458,7 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       if (!onlineRef.current || generation.current !== g || armedGenerationRef.current !== g)
         return;
       const probedSession = selection.current;
-      const ticket = captureAccessTicketRef.current();
+      const ticket = captureAccessTicket();
       const abort = new AbortController();
       let cancelled = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -394,7 +482,7 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       > => {
         const access = await client.access(abort.signal, {});
         validateProbeAccess(access);
-        if (!isAccessTicketCurrentRef.current(ticket)) return { status: "superseded" };
+        if (!isAccessTicketCurrent(ticket)) return { status: "superseded" };
         if (!sameAccessScope(accessRef.current, access)) return { status: "scope-changed", access };
         if (probedSession) {
           try {
@@ -464,7 +552,7 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       }
 
       if (outcome.status === "scope-changed") {
-        if (!isAccessTicketCurrentRef.current(ticket)) {
+        if (!isAccessTicketCurrent(ticket)) {
           scheduleProbeRef.current(g, false);
           return;
         }
@@ -493,7 +581,16 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
 
       recordFailureRef.current(g);
     },
-    [accessRef, clearDegradationEvidence, client, generation, releasePhysicalProbeSlot, selection],
+    [
+      accessRef,
+      captureAccessTicket,
+      clearDegradationEvidence,
+      client,
+      generation,
+      isAccessTicketCurrent,
+      releasePhysicalProbeSlot,
+      selection,
+    ],
   );
 
   const scheduleProbe = useCallback(
@@ -615,7 +712,7 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
         return;
       }
 
-      const ticket = captureAccessTicketRef.current();
+      const ticket = captureAccessTicket();
       const abort = new AbortController();
       let cancelled = false;
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -634,7 +731,7 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       > => {
         const access = await client.access(abort.signal, {});
         validateProbeAccess(access);
-        if (!isAccessTicketCurrentRef.current(ticket)) return { status: "superseded" };
+        if (!isAccessTicketCurrent(ticket)) return { status: "superseded" };
         if (!sameWarmAccessScope(accessRef.current, access))
           return { status: "scope-changed", access };
         return { status: "ok" };
@@ -679,14 +776,14 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
         }
         if (outcome.status === "ok") {
           warmVerifyGenRef.current = undefined;
-          if (!isAccessTicketCurrentRef.current(ticket)) return;
+          if (!isAccessTicketCurrent(ticket)) return;
           setOnline(true);
           callbacksRef.current.onWarmVerified?.(g);
           return;
         }
         if (outcome.status === "scope-changed") {
           warmVerifyGenRef.current = undefined;
-          if (!isAccessTicketCurrentRef.current(ticket)) return;
+          if (!isAccessTicketCurrent(ticket)) return;
           callbacksRef.current.onAccessScopeChanged?.({ access: outcome.access, ticket }, g);
           return;
         }
@@ -699,8 +796,10 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
     [
       accessRef,
       cancelWarmVerification,
+      captureAccessTicket,
       client,
       generation,
+      isAccessTicketCurrent,
       releasePhysicalProbeSlot,
       selection,
       setOnline,
@@ -760,26 +859,41 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       clearDegradationEvidence,
       startRevalidationWatch,
       registerCallbacks,
+      isAccessTicketCurrent,
+      noteAccessCommit,
+      beginAccessSync,
+      isCurrentAccessEpoch,
+      currentAccessFlight,
+      setAccessFlight,
+      beginRefreshOrder,
+      isRefreshSuperseded,
       generation,
       selection,
       warmStreams,
       setControlReady,
       controlsAvailableRef,
-      isAccessTicketCurrentRef,
     }),
     [
+      beginAccessSync,
+      beginRefreshOrder,
       beginWarmVerification,
       canWarm,
       cancelWarmVerification,
       clearDegradationEvidence,
       createWarmResume,
+      currentAccessFlight,
       generation,
+      isAccessTicketCurrent,
+      isCurrentAccessEpoch,
       isOnline,
+      isRefreshSuperseded,
       isWarmVerificationPending,
+      noteAccessCommit,
       noteHostBusy,
       recordTransientFailure,
       registerCallbacks,
       selection,
+      setAccessFlight,
       setControlReady,
       setOnline,
       startRevalidationWatch,
@@ -787,6 +901,15 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
     ],
   );
 }
+
+export type SessionAccessCoordination = Pick<
+  ReturnType<typeof useOnlineDegradation>,
+  | "beginAccessSync"
+  | "isCurrentAccessEpoch"
+  | "currentAccessFlight"
+  | "setAccessFlight"
+  | "noteAccessCommit"
+>;
 
 export function useOnlineDegradationSync(
   net: Pick<
@@ -797,7 +920,7 @@ export function useOnlineDegradationSync(
     | "warmStreams"
     | "setControlReady"
     | "controlsAvailableRef"
-    | "isAccessTicketCurrentRef"
+    | "isAccessTicketCurrent"
   >,
   refresh: (
     manual?: boolean,
@@ -818,7 +941,7 @@ export function useOnlineDegradationSync(
             net.setControlReady(true);
         },
         onAccessScopeChanged: (preloaded, g) => {
-          if (!net.isAccessTicketCurrentRef.current(preloaded.ticket)) return;
+          if (!net.isAccessTicketCurrent(preloaded.ticket)) return;
           net.warmStreams.discardParked();
           net.setControlReady(false);
           void refresh(false, false, false, undefined, undefined, preloaded).catch((error) =>

@@ -1456,6 +1456,7 @@ export function useSessionController<Words extends ControllerWords>(
   const readBusy = useCallback(
     (wake: number, g = generation.current) => {
       if (g !== generation.current || accessRef.current?.status !== "approved") return;
+      net.noteHostBusy(g);
       readContention.current = { version: readContention.current.version + 1, wake };
       refreshRequired.current = true;
       setControlReady(false);
@@ -1470,7 +1471,7 @@ export function useSessionController<Words extends ControllerWords>(
       // read. Recover with a fresh read; repeated contention waits for an event.
       void refresh(false, true);
     },
-    [refresh, resumeDeferredRefresh, setControlReady],
+    [net, refresh, resumeDeferredRefresh, setControlReady],
   );
   useEffect(
     () =>
@@ -1484,8 +1485,9 @@ export function useSessionController<Words extends ControllerWords>(
     return () => {
       generation.current++;
       deferredRefresh.current = undefined;
+      net.clearDegradationEvidence();
     };
-  }, [refresh]);
+  }, [refresh, net]);
   useEffect(() => {
     if (access?.status !== "pending") return;
     // Pending pairing precedes authenticated subscriptions. This checks only
@@ -1856,7 +1858,7 @@ export function useSessionController<Words extends ControllerWords>(
     clear: clearEndedImageAccess,
     accessRef,
     setLive,
-    setOnline,
+    setOnline: net.setLiveOnline,
     setError,
     hasDurablePending: pendingForLive,
     readinessEpoch,
@@ -1899,10 +1901,8 @@ export function useSessionController<Words extends ControllerWords>(
       const scope = warmSessionAuthority(accessRef.current, streamEpoch);
       const pendingScope = durableScope.current;
       if (pendingScope) durablePending.current = readPending(pendingScope);
-      const warm =
-        net.isOnline() && cachedPage && scope && !refreshRequired.current && !hasDurablePending(id)
-          ? warmStreams.peek(scope, id)
-          : undefined;
+      const warmReady = net.canWarm(id) && cachedPage && scope && !refreshRequired.current;
+      const warm = warmReady && !hasDurablePending(id) ? warmStreams.peek(scope, id) : undefined;
       setPage(restoreCachedConversationPage(nativeCoverage.current, cachedPage));
       setLive(warm?.state.live, warm ? warmStreams.peekParkedLive(id) : undefined);
       setModal(undefined);
@@ -1921,11 +1921,12 @@ export function useSessionController<Words extends ControllerWords>(
       setNotice(undefined);
       setSettingsFeedback(undefined);
       setCatalogNotice(false);
+      const g = generation.current;
       net.clearDegradationEvidence();
+      if (!net.isOnline() && warm) net.beginWarmVerification(g);
       setControlReady(false);
       streamReady.current = false;
       setError(false);
-      const g = generation.current;
       const readSelection = async () => {
         if (g !== generation.current || selection.current !== id) return;
         net.startRevalidationWatch(g);
@@ -2008,6 +2009,7 @@ export function useSessionController<Words extends ControllerWords>(
         warmNavigation.current.resume = {
           generation: g,
           onCold() {
+            net.cancelWarmVerification();
             setLive(undefined);
             void readSelection();
           },

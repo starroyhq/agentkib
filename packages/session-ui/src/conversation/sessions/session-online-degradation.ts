@@ -15,8 +15,15 @@ import { ApiError, type WebClient } from "@agentkib/web-client";
  * Transient single read failures or slow healthy revalidations must not flip
  * `online` to `false` and lock the session surface. Instead, transient failures
  * accumulate evidence per selection generation and run bounded active
- * confirmation probes so healthy idle connections clear pending degradation
- * while genuinely unreachable hosts confirm offline promptly.
+ * confirmation probes (isolated from business `accessFlight` cancellation) so
+ * healthy idle connections clear pending degradation while genuinely
+ * unreachable hosts confirm offline promptly.
+ *
+ * Scope invariant: active probes ONLY settle transport reachability (`online`
+ * evidence) and forward terminal auth or protocol-mismatch errors. They
+ * intentionally do NOT lift `controlReady` mutation fences or clear
+ * `refreshRequired`; full control recovery remains owned by normal `refresh()`
+ * and stream control reconciliation.
  */
 
 export const ONLINE_DEGRADATION_WINDOW_MS = 8_000;
@@ -25,6 +32,7 @@ export const ONLINE_FAILURE_COALESCE_MS = 500;
 export const ONLINE_PROBE_DELAY_MS = 1_000;
 export const ONLINE_PROBE_TIMEOUT_MS = 3_500;
 export const ONLINE_MAX_PROBES_PER_WINDOW = 2;
+export const ONLINE_MAX_BUSY_PROBES_PER_WINDOW = 2;
 
 export interface OnlineDegradationOptions {
   windowMs?: number;
@@ -46,6 +54,8 @@ export interface OnlineDegradationTracker {
   reset: () => void;
   isPending: () => boolean;
 }
+
+type OfflineCause = "none" | "session-degraded" | "host-disconnected";
 
 export function createOnlineDegradationTracker({
   windowMs = ONLINE_DEGRADATION_WINDOW_MS,
@@ -122,6 +132,24 @@ export function createOnlineDegradationTracker({
   };
 }
 
+function validateProbeAccess(access: { status?: string; protocolVersion?: number }) {
+  if (access.status === "ended") throw new ApiError(401, "access_ended");
+  if (
+    access.status === "approved" &&
+    access.protocolVersion !== undefined &&
+    access.protocolVersion !== 2
+  )
+    throw new ApiError(409, "incompatible_protocol");
+  if (access.status !== "approved") throw new Error("access_not_approved");
+}
+
+function isFatalProbeError(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.code === "access_ended" || error.code === "incompatible_protocol")
+  );
+}
+
 export function useOnlineDegradation<T extends { online: boolean; reason?: unknown }>(
   client: Pick<WebClient, "access" | "live">,
   selection: MutableRefObject<string>,
@@ -130,16 +158,24 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
   setConnectionNotice: Dispatch<SetStateAction<T>>,
 ) {
   const onlineRef = useRef(false);
+  const offlineCauseRef = useRef<OfflineCause>("none");
+  const degradedSessionIdRef = useRef<string | undefined>(undefined);
   const armedGenerationRef = useRef<number | undefined>(undefined);
   const degradeRef = useRef<() => void>(() => {});
   const trackerRef = useRef<OnlineDegradationTracker | undefined>(undefined);
   const revalidationTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const revalidationGenRef = useRef<number | undefined>(undefined);
+  const revalidationDeadlineRef = useRef<number | undefined>(undefined);
   const probeDelayTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const probeCancelRef = useRef<(() => void) | undefined>(undefined);
   const probesUsedRef = useRef(0);
+  const busyProbesUsedRef = useRef(0);
+  const physicalProbesInFlightRef = useRef(0);
+  const warmVerifyGenRef = useRef<number | undefined>(undefined);
+  const warmVerifyCancelRef = useRef<(() => void) | undefined>(undefined);
   const fatalErrorRef = useRef<((error: unknown, g: number) => void) | undefined>(undefined);
   const recordFailureRef = useRef<(g: number) => void>(() => {});
+  const scheduleProbeRef = useRef<(g: number, fromBusy?: boolean) => void>(() => {});
 
   const cancelProbe = useCallback(() => {
     if (probeDelayTimerRef.current !== undefined) {
@@ -149,6 +185,7 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
     probeCancelRef.current?.();
     probeCancelRef.current = undefined;
     probesUsedRef.current = 0;
+    busyProbesUsedRef.current = 0;
   }, []);
 
   const cancelRevalidationWatch = useCallback(() => {
@@ -157,28 +194,66 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       revalidationTimerRef.current = undefined;
     }
     revalidationGenRef.current = undefined;
+    revalidationDeadlineRef.current = undefined;
+  }, []);
+
+  const cancelWarmVerification = useCallback(() => {
+    warmVerifyCancelRef.current?.();
+    warmVerifyCancelRef.current = undefined;
+    warmVerifyGenRef.current = undefined;
   }, []);
 
   const clearDegradationEvidence = useCallback(() => {
     trackerRef.current?.reset();
+    trackerRef.current = undefined;
     armedGenerationRef.current = undefined;
     cancelProbe();
     cancelRevalidationWatch();
-  }, [cancelProbe, cancelRevalidationWatch]);
+    cancelWarmVerification();
+  }, [cancelProbe, cancelRevalidationWatch, cancelWarmVerification]);
+
+  const applyOffline = useCallback(
+    (cause: Exclude<OfflineCause, "none">, sessionId?: string) => {
+      onlineRef.current = false;
+      offlineCauseRef.current = cause;
+      degradedSessionIdRef.current = cause === "session-degraded" ? sessionId : undefined;
+      clearDegradationEvidence();
+      retention?.publishLive(undefined);
+      setConnectionNotice((value) => ({ ...value, online: false, reason: undefined }));
+    },
+    [clearDegradationEvidence, retention, setConnectionNotice],
+  );
 
   const setOnline = useCallback(
     (next: SetStateAction<boolean>) => {
       const resolved = typeof next === "function" ? next(onlineRef.current) : next;
-      onlineRef.current = resolved;
+      if (!resolved) {
+        applyOffline("host-disconnected");
+        return;
+      }
+      onlineRef.current = true;
+      offlineCauseRef.current = "none";
+      degradedSessionIdRef.current = undefined;
       clearDegradationEvidence();
-      if (resolved === false) retention?.publishLive(undefined);
-      setConnectionNotice((value) => {
-        const online = typeof next === "function" ? next(value.online) : next;
-        return { ...value, online, reason: online ? value.reason : undefined };
-      });
+      setConnectionNotice((value) => ({ ...value, online: true }));
     },
-    [clearDegradationEvidence, retention, setConnectionNotice],
+    [applyOffline, clearDegradationEvidence, setConnectionNotice],
   );
+
+  // Used by `useSessionLive` so local warm-cache replay cannot silently bypass
+  // fresh host verification after another session degraded.
+  const setLiveOnline = useCallback(
+    (next: SetStateAction<boolean>) => {
+      const resolved = typeof next === "function" ? next(onlineRef.current) : next;
+      if (resolved && warmVerifyGenRef.current === generation.current) return;
+      setOnline(resolved);
+    },
+    [generation, setOnline],
+  );
+
+  const markSessionDegraded = useCallback(() => {
+    applyOffline("session-degraded", selection.current || undefined);
+  }, [applyOffline, selection]);
 
   const runActiveProbe = useCallback(
     async (g: number) => {
@@ -198,48 +273,52 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       };
       probeCancelRef.current = cancel;
 
-      const probeRead = (async () => {
-        const access = await client.access(abort.signal);
-        if (access.status === "ended") throw new ApiError(401, "access_ended");
-        if (
-          access.status === "approved" &&
-          access.protocolVersion !== undefined &&
-          access.protocolVersion !== 2
-        )
-          throw new ApiError(409, "incompatible_protocol");
-        if (access.status !== "approved") throw new Error("access_not_approved");
+      // Passing explicit `{}` isolates LAN `/access` from shared `accessFlight`
+      // so probe aborts/timeouts can never cancel a concurrent user refresh.
+      const probeRead = (async (): Promise<"ok" | "busy"> => {
+        const access = await client.access(abort.signal, {});
+        validateProbeAccess(access);
         if (probedSession) {
           try {
             await client.live(probedSession, abort.signal);
           } catch (error) {
-            if (!(error instanceof ApiError && error.code === "operation_busy")) throw error;
+            if (error instanceof ApiError && error.code === "operation_busy") return "busy";
+            throw error;
           }
         }
+        return "ok";
       })();
+      physicalProbesInFlightRef.current += 1;
+      const settlePhysical = () => {
+        physicalProbesInFlightRef.current = Math.max(0, physicalProbesInFlightRef.current - 1);
+      };
+      probeRead.then(settlePhysical, settlePhysical);
 
-      const outcome = await new Promise<"ok" | "timeout" | { error: unknown }>((resolve) => {
-        timeoutId = globalThis.setTimeout(() => {
-          timeoutId = undefined;
-          abort.abort();
-          resolve("timeout");
-        }, ONLINE_PROBE_TIMEOUT_MS);
-        probeRead.then(
-          () => {
-            if (timeoutId !== undefined) {
-              globalThis.clearTimeout(timeoutId);
-              timeoutId = undefined;
-            }
-            resolve("ok");
-          },
-          (error: unknown) => {
-            if (timeoutId !== undefined) {
-              globalThis.clearTimeout(timeoutId);
-              timeoutId = undefined;
-            }
-            resolve({ error });
-          },
-        );
-      });
+      const outcome = await new Promise<"ok" | "busy" | "timeout" | { error: unknown }>(
+        (resolve) => {
+          timeoutId = globalThis.setTimeout(() => {
+            timeoutId = undefined;
+            abort.abort();
+            resolve("timeout");
+          }, ONLINE_PROBE_TIMEOUT_MS);
+          probeRead.then(
+            (status) => {
+              if (timeoutId !== undefined) {
+                globalThis.clearTimeout(timeoutId);
+                timeoutId = undefined;
+              }
+              resolve(status);
+            },
+            (error: unknown) => {
+              if (timeoutId !== undefined) {
+                globalThis.clearTimeout(timeoutId);
+                timeoutId = undefined;
+              }
+              resolve({ error });
+            },
+          );
+        },
+      );
 
       if (probeCancelRef.current === cancel) probeCancelRef.current = undefined;
       if (
@@ -256,13 +335,18 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
         return;
       }
 
+      if (outcome === "busy") {
+        // Bounded inconclusive: host answered 409 operation_busy, so do not count as a
+        // connectivity failure wave, but do not erase prior failure evidence either.
+        busyProbesUsedRef.current += 1;
+        scheduleProbeRef.current(g, true);
+        return;
+      }
+
       if (outcome !== "timeout") {
         const { error } = outcome;
         if (error instanceof DOMException && error.name === "AbortError") return;
-        const fatal =
-          error instanceof ApiError &&
-          (error.code === "access_ended" || error.code === "incompatible_protocol");
-        if (fatal) {
+        if (isFatalProbeError(error)) {
           clearDegradationEvidence();
           fatalErrorRef.current?.(error, g);
           return;
@@ -275,21 +359,30 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
   );
 
   const scheduleProbe = useCallback(
-    (g: number) => {
+    (g: number, fromBusy = false) => {
       if (
         !onlineRef.current ||
         generation.current !== g ||
         armedGenerationRef.current !== g ||
         probeDelayTimerRef.current !== undefined ||
-        probeCancelRef.current !== undefined ||
-        probesUsedRef.current >= ONLINE_MAX_PROBES_PER_WINDOW
+        probeCancelRef.current !== undefined
       )
         return;
+      if (fromBusy) {
+        if (busyProbesUsedRef.current >= ONLINE_MAX_BUSY_PROBES_PER_WINDOW) return;
+      } else if (probesUsedRef.current >= ONLINE_MAX_PROBES_PER_WINDOW) {
+        return;
+      }
       probeDelayTimerRef.current = globalThis.setTimeout(() => {
         probeDelayTimerRef.current = undefined;
-        if (!onlineRef.current || generation.current !== g || armedGenerationRef.current !== g)
+        if (
+          !onlineRef.current ||
+          generation.current !== g ||
+          armedGenerationRef.current !== g ||
+          physicalProbesInFlightRef.current > 0
+        )
           return;
-        probesUsedRef.current += 1;
+        if (!fromBusy) probesUsedRef.current += 1;
         void runActiveProbe(g);
       }, ONLINE_PROBE_DELAY_MS);
     },
@@ -300,27 +393,41 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
     (g = generation.current) => {
       if (g !== generation.current) return;
       if (!onlineRef.current) {
-        setOnline(false);
+        applyOffline(
+          offlineCauseRef.current === "session-degraded" ? "session-degraded" : "host-disconnected",
+          degradedSessionIdRef.current,
+        );
         return;
       }
       setConnectionNotice((value) => (value.reason ? { ...value, reason: undefined } : value));
+      const now = Date.now();
+      const sharedDeadline =
+        revalidationGenRef.current === g ? revalidationDeadlineRef.current : undefined;
       cancelRevalidationWatch();
       if (armedGenerationRef.current !== undefined && armedGenerationRef.current !== g)
         clearDegradationEvidence();
       armedGenerationRef.current = g;
-      const tracker = (trackerRef.current ??= createOnlineDegradationTracker({
-        onDegrade: () => degradeRef.current(),
-      }));
-      if (tracker.recordFailure(Date.now()).degraded) setOnline(false);
-      else scheduleProbe(g);
+      if (!trackerRef.current || !trackerRef.current.isPending()) {
+        const windowMs =
+          sharedDeadline !== undefined
+            ? Math.max(0, sharedDeadline - now)
+            : ONLINE_DEGRADATION_WINDOW_MS;
+        trackerRef.current = createOnlineDegradationTracker({
+          windowMs,
+          onDegrade: () => degradeRef.current(),
+        });
+      }
+      if (trackerRef.current.recordFailure(now).degraded) markSessionDegraded();
+      else scheduleProbe(g, false);
     },
     [
+      applyOffline,
       cancelRevalidationWatch,
       clearDegradationEvidence,
       generation,
+      markSessionDegraded,
       scheduleProbe,
       setConnectionNotice,
-      setOnline,
     ],
   );
 
@@ -329,15 +436,94 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
       if (!onlineRef.current || g !== generation.current) return;
       cancelRevalidationWatch();
       revalidationGenRef.current = g;
+      revalidationDeadlineRef.current = Date.now() + ONLINE_DEGRADATION_WINDOW_MS;
       revalidationTimerRef.current = globalThis.setTimeout(() => {
         revalidationTimerRef.current = undefined;
         if (revalidationGenRef.current !== g || generation.current !== g || !onlineRef.current)
           return;
         revalidationGenRef.current = undefined;
-        setOnline(false);
+        revalidationDeadlineRef.current = undefined;
+        markSessionDegraded();
       }, ONLINE_DEGRADATION_WINDOW_MS);
     },
-    [cancelRevalidationWatch, generation, setOnline],
+    [cancelRevalidationWatch, generation, markSessionDegraded],
+  );
+
+  const noteHostBusy = useCallback(
+    (g = generation.current) => {
+      if (g !== generation.current) return;
+      if (revalidationGenRef.current === g) cancelRevalidationWatch();
+    },
+    [cancelRevalidationWatch, generation],
+  );
+
+  const canWarm = useCallback((targetSessionId: string) => {
+    if (onlineRef.current) return true;
+    return (
+      offlineCauseRef.current === "session-degraded" &&
+      degradedSessionIdRef.current !== targetSessionId
+    );
+  }, []);
+
+  const beginWarmVerification = useCallback(
+    (g: number) => {
+      if (onlineRef.current || g !== generation.current) return;
+      cancelWarmVerification();
+      warmVerifyGenRef.current = g;
+      const abort = new AbortController();
+      let cancelled = false;
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const cancel = () => {
+        cancelled = true;
+        if (timeoutId !== undefined) {
+          globalThis.clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+        abort.abort();
+      };
+      warmVerifyCancelRef.current = cancel;
+
+      const verifyRead = (async () => {
+        const access = await client.access(abort.signal, {});
+        validateProbeAccess(access);
+      })();
+
+      void new Promise<"ok" | "timeout" | { error: unknown }>((resolve) => {
+        timeoutId = globalThis.setTimeout(() => {
+          timeoutId = undefined;
+          abort.abort();
+          resolve("timeout");
+        }, ONLINE_PROBE_TIMEOUT_MS);
+        verifyRead.then(
+          () => {
+            if (timeoutId !== undefined) {
+              globalThis.clearTimeout(timeoutId);
+              timeoutId = undefined;
+            }
+            resolve("ok");
+          },
+          (error: unknown) => {
+            if (timeoutId !== undefined) {
+              globalThis.clearTimeout(timeoutId);
+              timeoutId = undefined;
+            }
+            resolve({ error });
+          },
+        );
+      }).then((outcome) => {
+        if (warmVerifyCancelRef.current === cancel) warmVerifyCancelRef.current = undefined;
+        if (cancelled || generation.current !== g || warmVerifyGenRef.current !== g) return;
+        warmVerifyGenRef.current = undefined;
+        if (outcome === "ok") {
+          setOnline(true);
+          return;
+        }
+        if (outcome !== "timeout" && isFatalProbeError(outcome.error)) {
+          fatalErrorRef.current?.(outcome.error, g);
+        }
+      });
+    },
+    [cancelWarmVerification, client, generation, setOnline],
   );
 
   const isOnline = useCallback(() => onlineRef.current, []);
@@ -353,30 +539,44 @@ export function useOnlineDegradation<T extends { online: boolean; reason?: unkno
     degradeRef.current = () => {
       const armed = armedGenerationRef.current;
       if (armed === undefined || generation.current !== armed || !onlineRef.current) return;
-      setOnline(false);
+      markSessionDegraded();
     };
-  }, [generation, setOnline]);
+  }, [generation, markSessionDegraded]);
 
   useEffect(() => {
     recordFailureRef.current = recordTransientFailure;
   }, [recordTransientFailure]);
+
+  useEffect(() => {
+    scheduleProbeRef.current = scheduleProbe;
+  }, [scheduleProbe]);
 
   useEffect(() => () => clearDegradationEvidence(), [clearDegradationEvidence]);
 
   return useMemo(
     () => ({
       isOnline,
+      canWarm,
+      beginWarmVerification,
+      cancelWarmVerification,
       setOnline,
+      setLiveOnline,
       recordTransientFailure,
+      noteHostBusy,
       clearDegradationEvidence,
       startRevalidationWatch,
       registerFatalProbeError,
     }),
     [
+      beginWarmVerification,
+      canWarm,
+      cancelWarmVerification,
       clearDegradationEvidence,
       isOnline,
+      noteHostBusy,
       recordTransientFailure,
       registerFatalProbeError,
+      setLiveOnline,
       setOnline,
       startRevalidationWatch,
     ],

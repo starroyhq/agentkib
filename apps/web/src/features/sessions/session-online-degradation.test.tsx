@@ -503,3 +503,277 @@ describe.each(["same-origin", "lan-http"] as const)(
     });
   },
 );
+
+describe("LAN probe abort isolation from user refreshes", () => {
+  async function mountControllableLanConversation() {
+    const encoder = new TextEncoder();
+    const sseStreams: WireSseStream[] = [];
+    let liveShouldRejectOnce = false;
+    let accessDelayMs = 0;
+    let accessAbortedCount = 0;
+    let accessResolvedCount = 0;
+    const accessSignals: Array<AbortSignal | undefined> = [];
+
+    const jsonResponse = (data: unknown, status = 200) =>
+      new Response(JSON.stringify(data), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+
+    const transport = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/web/v1/info")) {
+        return jsonResponse({
+          protocolVersion: 1,
+          conversationProtocolVersion: 2,
+          transport: "lan",
+          capabilities: { read: true, send: true, approve: true },
+        });
+      }
+      if (url.includes("/api/web/v1/access")) {
+        const signal = init?.signal ?? undefined;
+        accessSignals.push(signal);
+        if (accessDelayMs > 0) {
+          const delay = accessDelayMs;
+          await new Promise<void>((resolve, reject) => {
+            if (signal?.aborted) {
+              accessAbortedCount++;
+              reject(new DOMException("aborted", "AbortError"));
+              return;
+            }
+            const timer = setTimeout(() => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve();
+            }, delay);
+            const onAbort = () => {
+              clearTimeout(timer);
+              accessAbortedCount++;
+              reject(new DOMException("aborted", "AbortError"));
+            };
+            signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        accessResolvedCount++;
+        return jsonResponse({
+          status: "approved",
+          protocolVersion: 2,
+          csrfToken: "synthetic",
+          bootId: "boot",
+          bearerToken: "synthetic-lan-token",
+          experimentalEnabled: true,
+          device: { id: "paired-browser", send: true, approve: true, manage: true },
+        });
+      }
+      if (url.includes("/api/web/v1/catalog")) {
+        return jsonResponse({
+          indexEnabled: true,
+          sessions: ["first", "second"].map((sessionId) => ({
+            id: sessionId,
+            agent: "claude-code",
+            workspace_id: "workspace",
+            availability: "readable",
+            archived: false,
+            sidechain: false,
+          })),
+        });
+      }
+      if (url.includes("/api/web/v1/events")) {
+        const id = new URL(url).searchParams.get("sessionId") ?? "first";
+        return jsonResponse(page(`${id} history`));
+      }
+      if (url.includes("/api/web/v1/live")) {
+        if (liveShouldRejectOnce) {
+          liveShouldRejectOnce = false;
+          return jsonResponse({ error: "request_failed" }, 503);
+        }
+        const id = new URL(url).searchParams.get("sessionId") ?? "first";
+        return jsonResponse(live(id));
+      }
+      if (url.includes("/api/web/v1/stream")) {
+        let streamController!: ReadableStreamDefaultController<Uint8Array>;
+        const body = new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            streamController = ctrl;
+          },
+        });
+        sseStreams.push({
+          push: (chunk) => streamController.enqueue(encoder.encode(chunk)),
+          close: () => streamController.close(),
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const client = new WebClient(transport, {
+      type: "lan-http",
+      origin: "http://192.168.1.25:4321",
+    });
+    const currentRef: { current: SessionController | undefined } = { current: undefined };
+
+    function Harness() {
+      const controller = useSessionController({ client, embedded: true });
+      useLayoutEffect(() => {
+        currentRef.current = controller;
+      });
+      return (
+        <SessionReader
+          session={controller}
+          agent="Claude Code"
+          addContextLabel="Add context"
+          explainReason={(reason) => reason}
+          composerBanner={false}
+          queue={{}}
+          Transcript={() => null}
+          Operations={() => null}
+          Composer={() => null}
+          ContextUsage={() => null}
+        />
+      );
+    }
+
+    render(<Harness />);
+    const controller = () => currentRef.current!;
+    await waitFor(() => expect(controller().sessions).toHaveLength(2));
+    await act(async () => {
+      await controller().choose("first");
+    });
+    await waitFor(() => expect(sseStreams.length).toBeGreaterThanOrEqual(1));
+    const eventData = JSON.stringify({
+      protocolVersion: 2,
+      subscriptionId: "first",
+      sessionId: "first",
+      runtimeBootId: "runtime",
+      epoch: "epoch",
+      seq: 0,
+      cursor: "cursor-0",
+      type: "snapshot",
+      payload: { live: live("first", 1) },
+    });
+    await act(async () => {
+      sseStreams[sseStreams.length - 1]!.push(
+        `event: session-event\ndata: ${eventData}\n\nevent: session-ready\ndata: ${JSON.stringify({ cursor: "cursor-0" })}\n\n`,
+      );
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(controller().online).toBe(true));
+
+    return {
+      controller,
+      setLiveRejectOnce: () => {
+        liveShouldRejectOnce = true;
+      },
+      setAccessDelayMs: (ms: number) => {
+        accessDelayMs = ms;
+      },
+      getAccessAbortedCount: () => accessAbortedCount,
+      getAccessResolvedCount: () => accessResolvedCount,
+      resetAccessCounters: () => {
+        accessAbortedCount = 0;
+        accessResolvedCount = 0;
+        accessSignals.length = 0;
+      },
+    };
+  }
+
+  it("probe starting before a slow LAN user refresh does not abort the user refresh on probe timeout", async () => {
+    const host = await mountControllableLanConversation();
+    vi.useFakeTimers();
+
+    host.setLiveRejectOnce();
+    await act(async () => {
+      await host.controller().refresh(false);
+    });
+    expect(host.controller().online).toBe(true);
+    expect(host.controller().controlReady).toBe(false);
+
+    // Slow 4,000ms /access: probe starts at t=1,000ms, user refresh starts at t=1,100ms.
+    host.resetAccessCounters();
+    host.setAccessDelayMs(4_000);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    let userRefresh!: Promise<void>;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+      userRefresh = host.controller().refresh(false);
+    });
+
+    // At t=4,500ms probe times out (3.5s) and aborts ONLY its own signal.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_400);
+    });
+    expect(host.getAccessAbortedCount()).toBe(1);
+
+    // At t=5,100ms user refresh completes cleanly and restores controlReady=true.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(700);
+      await userRefresh;
+    });
+    expect(host.getAccessResolvedCount()).toBeGreaterThanOrEqual(1);
+    expect(host.controller().online).toBe(true);
+    expect(host.controller().controlReady).toBe(true);
+  });
+
+  it("user refresh starting before a LAN probe and session-switch cancellation keep signals isolated", async () => {
+    const host = await mountControllableLanConversation();
+    vi.useFakeTimers();
+
+    host.setLiveRejectOnce();
+    await act(async () => {
+      await host.controller().refresh(false);
+    });
+
+    // Order B: user refresh starts at t=900ms, probe starts at t=1,000ms, probe aborts at t=4,500ms.
+    host.resetAccessCounters();
+    host.setAccessDelayMs(4_000);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(900);
+    });
+    let userRefresh!: Promise<void>;
+    act(() => {
+      userRefresh = host.controller().refresh(false);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_100);
+      await userRefresh;
+    });
+    expect(host.getAccessAbortedCount()).toBe(1);
+    expect(host.controller().online).toBe(true);
+    expect(host.controller().controlReady).toBe(true);
+
+    // Session switch cancellation: probe starts at t=1,000ms, user refresh at t=1,100ms,
+    // switching sessions at t=1,200ms aborts ONLY the probe's signal, not the user's access read.
+    host.setAccessDelayMs(0);
+    host.setLiveRejectOnce();
+    await act(async () => {
+      await host.controller().refresh(false);
+    });
+    host.resetAccessCounters();
+    host.setAccessDelayMs(4_000);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    let userRefreshDuringSwitch!: Promise<void>;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+      userRefreshDuringSwitch = host.controller().refresh(false);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+      void host.controller().choose("second");
+    });
+    expect(host.getAccessAbortedCount()).toBe(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+      await userRefreshDuringSwitch;
+    });
+    expect(host.getAccessAbortedCount()).toBe(1);
+    expect(host.getAccessResolvedCount()).toBeGreaterThanOrEqual(1);
+  });
+});

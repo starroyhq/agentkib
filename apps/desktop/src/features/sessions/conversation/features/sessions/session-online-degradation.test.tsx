@@ -17,8 +17,6 @@ import {
   ONLINE_FAILURE_COALESCE_MS,
   SessionReader,
   createOnlineDegradationTracker,
-  pendingScope,
-  rememberPending,
   webLayoutCopy,
 } from "@agentkib/session-ui";
 import { render } from "../../desktop-reader-test-utils";
@@ -231,76 +229,52 @@ describe("session online sustained-evidence degradation (desktop)", () => {
     expect(screen.queryByText(host.bannerText())).toBeNull();
   });
 
-  it("coalesces truly concurrent in-flight rejections across interleaved reads without degrading online", async () => {
+  it("coalesces three truly overlapping in-flight live rejections under the same generation without degrading online", async () => {
     const host = await mountDesktopConversation();
-    vi.spyOn(host.client, "events").mockResolvedValueOnce(
-      page("first history", "first-msg", "older-cursor"),
-    );
     await host.openFirstOnline();
-    const interleavedRequestId = "11111111-1111-4111-8111-111111111111";
-    rememberPending(pendingScope("", "test"), {
-      requestId: interleavedRequestId,
-      sessionId: "first",
-      kind: "send",
-    });
     vi.useFakeTimers();
 
-    const pendingLive = deferred<Live>();
-    const pendingEarlier = deferred<ConversationEventPage>();
-    const pendingOutcome = deferred<{
-      found: boolean;
-      requestId: string;
-      sessionId: string;
-      operation: string;
-      status: "unknown";
-      completionObserved: boolean;
-    }>();
-    const liveSpy = vi.spyOn(host.client, "live").mockReturnValueOnce(pendingLive.promise);
-    const eventsSpy = vi.spyOn(host.client, "events").mockImplementation((_sessionId, cursor) => {
-      if (cursor) return pendingEarlier.promise;
-      return Promise.resolve(page("first history", "first-msg", "older-cursor"));
-    });
-    const outcomeSpy = vi.spyOn(host.client, "receipt").mockReturnValueOnce(pendingOutcome.promise);
+    const live1 = deferred<Live>();
+    const live2 = deferred<Live>();
+    const live3 = deferred<Live>();
+    const liveSpy = vi
+      .spyOn(host.client, "live")
+      .mockReturnValueOnce(live1.promise)
+      .mockReturnValueOnce(live2.promise)
+      .mockReturnValueOnce(live3.promise);
 
-    // Launch two overlapping read flows simultaneously so live, earlier history, and receipt
-    // reconciliation are all concurrently in flight under the same generation.
-    let refreshFlight!: Promise<void>;
-    let earlierFlight!: Promise<void>;
+    // Launch three genuinely overlapping refresh flights under the same generation so all three
+    // live RPCs are concurrently in flight and each rejection enters the degradation tracker.
+    let flight1!: Promise<void>;
+    let flight2!: Promise<void>;
+    let flight3!: Promise<void>;
     act(() => {
-      refreshFlight = host.controller().refresh(false);
-      earlierFlight = host.controller().earlier();
+      flight1 = host.controller().refresh(false);
+      flight2 = host.controller().refresh(false);
+      flight3 = host.controller().refresh(false);
     });
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
+      await Promise.resolve();
     });
 
-    expect(liveSpy).toHaveBeenCalledTimes(1);
-    expect(eventsSpy.mock.calls.some(([, cursor]) => cursor === "older-cursor")).toBe(true);
-    expect(outcomeSpy).toHaveBeenCalledTimes(1);
+    expect(liveSpy).toHaveBeenCalledTimes(3);
 
-    // Reject all three concurrently in-flight requests interleaved within 9ms.
+    // Interleave all three rejections within 9ms -> coalesced into 1 failure wave.
     await act(async () => {
-      pendingOutcome.reject(new ApiError(503, "interleaved_receipt_503"));
+      live1.reject(new ApiError(503, "overlapping_live_1"));
       await vi.advanceTimersByTimeAsync(4);
-      pendingLive.reject(new ApiError(503, "interleaved_live_503"));
+      live2.reject(new ApiError(503, "overlapping_live_2"));
       await vi.advanceTimersByTimeAsync(5);
-      pendingEarlier.reject(new ApiError(503, "interleaved_earlier_503"));
-      await Promise.all([refreshFlight, earlierFlight]);
+      live3.reject(new ApiError(503, "overlapping_live_3"));
+      await Promise.all([flight1, flight2, flight3]);
     });
 
     expect(host.controller().online).toBe(true);
     expect(screen.queryByText(host.bannerText())).toBeNull();
 
     // Recovery within 500ms clears failure evidence and keeps online indefinitely.
-    outcomeSpy.mockResolvedValue({
-      found: false,
-      requestId: interleavedRequestId,
-      sessionId: "first",
-      operation: "send",
-      status: "unknown",
-      completionObserved: false,
-    });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
       await host.controller().refresh(false);
@@ -308,6 +282,247 @@ describe("session online sustained-evidence degradation (desktop)", () => {
     });
     expect(host.controller().online).toBe(true);
     expect(screen.queryByText(host.bannerText())).toBeNull();
+  });
+
+  it("treats probe operation_busy as bounded inconclusive: neither masks subsequent failure nor counts as a connectivity wave", async () => {
+    // Subcase A: single 503 -> probe returns operation_busy -> then host dies persistently -> MUST degrade.
+    const hostA = await mountDesktopConversation();
+    await hostA.openFirstOnline();
+    vi.useFakeTimers();
+
+    vi.spyOn(hostA.client, "live")
+      .mockRejectedValueOnce(new ApiError(503, "initial_503"))
+      .mockRejectedValueOnce(new ApiError(409, "operation_busy"))
+      .mockRejectedValue(new ApiError(503, "persistent_503_after_busy"));
+
+    await act(async () => {
+      await hostA.controller().refresh(false);
+    });
+    expect(hostA.controller().online).toBe(true);
+
+    // At t=1,000ms probe #1 returns operation_busy (inconclusive: keeps window open, schedules follow-up).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(hostA.controller().online).toBe(true);
+
+    // Subsequent follow-up probes encounter persistent 503 -> degrades well before 8s (never 60s fake-online).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(hostA.controller().online).toBe(false);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(screen.getByText(hostA.bannerText())).toBeVisible();
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Subcase B: alternating [user live 503, probe operation_busy] across 3 rounds -> MUST degrade on wave 3.
+    const hostB = await mountDesktopConversation();
+    await hostB.openFirstOnline();
+    vi.useFakeTimers();
+
+    const liveB = vi
+      .spyOn(hostB.client, "live")
+      .mockRejectedValueOnce(new ApiError(503, "round_1_503"))
+      .mockRejectedValueOnce(new ApiError(409, "operation_busy"))
+      .mockRejectedValueOnce(new ApiError(503, "round_2_503"))
+      .mockRejectedValueOnce(new ApiError(409, "operation_busy"))
+      .mockRejectedValueOnce(new ApiError(503, "round_3_503"));
+
+    await act(async () => {
+      await hostB.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(hostB.controller().online).toBe(true);
+
+    await act(async () => {
+      await hostB.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(1_100);
+    });
+    expect(hostB.controller().online).toBe(true);
+
+    await act(async () => {
+      await hostB.controller().refresh(false);
+    });
+    expect(liveB).toHaveBeenCalledTimes(5);
+    expect(hostB.controller().online).toBe(false);
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Subcase C: single 503 -> probe #1 busy -> follow-up probe #2 succeeds -> clears window and stays online.
+    const hostC = await mountDesktopConversation();
+    await hostC.openFirstOnline();
+    vi.useFakeTimers();
+
+    vi.spyOn(hostC.client, "live")
+      .mockRejectedValueOnce(new ApiError(503, "single_503"))
+      .mockRejectedValueOnce(new ApiError(409, "operation_busy"))
+      .mockResolvedValueOnce(live("first", 2));
+
+    await act(async () => {
+      await hostC.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(hostC.controller().online).toBe(true);
+    expect(screen.queryByText(hostC.bannerText())).toBeNull();
+  });
+
+  it("does not degrade a cold switch whose selection read and refresh explicitly return operation_busy", async () => {
+    const host = await mountDesktopConversation();
+    await host.openFirstOnline();
+    vi.useFakeTimers();
+
+    vi.spyOn(host.client, "live").mockRejectedValue(new ApiError(409, "operation_busy"));
+
+    await act(async () => {
+      await host.controller().choose("second");
+    });
+    expect(host.controller().selected).toBe("second");
+    expect(host.controller().online).toBe(true);
+    expect(host.controller().controlReady).toBe(false);
+
+    // Explicit reservation contention with zero connectivity errors must never trigger the 8s watchdog.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(host.controller().online).toBe(true);
+    expect(host.controller().controlReady).toBe(false);
+    expect(screen.queryByText(host.bannerText())).toBeNull();
+  });
+
+  it("enforces a single shared 8s hard deadline when a cold switch rejects late and caps unsettled physical probes", async () => {
+    const host = await mountDesktopConversation();
+    await host.openFirstOnline();
+    vi.useFakeTimers();
+
+    const lateLive = deferred<Live>();
+    const neverSettles = () => new Promise<never>(() => {});
+    const liveSpy = vi
+      .spyOn(host.client, "live")
+      .mockReturnValueOnce(lateLive.promise)
+      .mockImplementation(neverSettles);
+
+    let switching!: Promise<void>;
+    act(() => {
+      switching = host.controller().choose("second");
+    });
+
+    // Reject late at t = 7,900ms: must share the original 8,000ms deadline, NOT extend to 15,900ms.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7_900);
+      lateLive.reject(new ApiError(503, "late_503"));
+      await switching;
+    });
+    expect(host.controller().online).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(host.controller().online).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(screen.getByText(host.bannerText())).toBeVisible();
+
+    // Also verify hanging physical IPC probe is not piled up with a second concurrent probe.
+    cleanup();
+    vi.useRealTimers();
+    const hostCap = await mountDesktopConversation();
+    await hostCap.openFirstOnline();
+    vi.useFakeTimers();
+
+    const capLiveSpy = vi
+      .spyOn(hostCap.client, "live")
+      .mockRejectedValueOnce(new ApiError(503, "initial_503"))
+      .mockImplementation(neverSettles);
+
+    await act(async () => {
+      await hostCap.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(8_100);
+    });
+    expect(hostCap.controller().online).toBe(false);
+    // 1 initial refresh + at most 1 unsettled physical probe (no second leaked IPC piled on top).
+    expect(capLiveSpy).toHaveBeenCalledTimes(2);
+    expect(liveSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves another session's healthy parked warm stream after session-level degradation while requiring fresh host proof", async () => {
+    // Subcase A: B degrades via 503s while host & A's parked stream remain healthy -> returning to A
+    // keeps A's parked stream open (no close, no cold /live read) and confirms online via fresh /access.
+    const hostHealthy = await mountDesktopConversation();
+    await hostHealthy.openFirstOnline();
+
+    await act(async () => {
+      await hostHealthy.controller().choose("second");
+    });
+    hostHealthy.emit(0, "snapshot", { live: live("second") }, "second");
+    hostHealthy.ready(0, "second");
+    vi.useFakeTimers();
+
+    const liveSpy = vi
+      .spyOn(hostHealthy.client, "live")
+      .mockRejectedValue(new ApiError(503, "session_b_503"));
+    await act(async () => {
+      await hostHealthy.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(hostHealthy.controller().online).toBe(false);
+
+    liveSpy.mockClear();
+    hostHealthy.closeStream.mockClear();
+    await act(async () => {
+      await hostHealthy.controller().choose("first");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(hostHealthy.controller().selected).toBe("first");
+    expect(hostHealthy.closeStream).not.toHaveBeenCalledWith("first");
+    expect(liveSpy).not.toHaveBeenCalled();
+    expect(hostHealthy.controller().live?.sessionId).toBe("first");
+    expect(hostHealthy.controller().online).toBe(true);
+    expect(screen.queryByText(hostHealthy.bannerText())).toBeNull();
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Subcase B: B degrades via 503s AND host is actually dead -> returning to parked A must NOT
+    // trust A's synthetic local session-ready to flip online=true when fresh /access fails/hangs.
+    const hostDead = await mountDesktopConversation();
+    await hostDead.openFirstOnline();
+
+    await act(async () => {
+      await hostDead.controller().choose("second");
+    });
+    hostDead.emit(0, "snapshot", { live: live("second") }, "second");
+    hostDead.ready(0, "second");
+    vi.useFakeTimers();
+
+    vi.spyOn(hostDead.client, "live").mockRejectedValue(new ApiError(503, "session_b_503"));
+    await act(async () => {
+      await hostDead.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(hostDead.controller().online).toBe(false);
+
+    vi.spyOn(hostDead.client, "access").mockImplementation(() => new Promise<never>(() => {}));
+    await act(async () => {
+      await hostDead.controller().choose("first");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(hostDead.controller().selected).toBe("first");
+    expect(hostDead.controller().online).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(screen.getByText(hostDead.bannerText())).toBeVisible();
   });
 
   it("keeps a healthy idle connection online after a single transient 503 via bounded confirmation probe", async () => {

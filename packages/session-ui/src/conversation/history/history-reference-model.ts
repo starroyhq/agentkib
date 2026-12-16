@@ -1,3 +1,4 @@
+import { historyReferenceUnavailable } from "./history-reference-validity";
 import type { RefObject } from "react";
 import type { SessionMutation } from "../../session-control";
 import type { Access } from "@agentkib/web-client";
@@ -15,7 +16,14 @@ export function historyMessageText(
   message: string,
   references: readonly ResolvedHistoryReference[],
 ): string {
-  return [message.trim(), formatHistoryReferences(references)].filter(Boolean).join("\n\n");
+  return [
+    message.trim(),
+    formatHistoryReferences(
+      references.filter((reference) => !historyReferenceUnavailable(reference)),
+    ),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }
 export function referencesWithinBudget(references: readonly ResolvedHistoryReference[]): boolean {
   return (
@@ -32,7 +40,9 @@ export function validHistoryMessage(
 ): boolean {
   return (
     referencesWithinBudget(references) &&
-    !references.some((item) => !projectPublicHistoryText(item).referenceable) &&
+    !references.some(
+      (item) => historyReferenceUnavailable(item) || !projectPublicHistoryText(item).referenceable,
+    ) &&
     isValidMessage(historyMessageText(message, references), attachments, limitBytes)
   );
 }
@@ -63,11 +73,15 @@ export function historyReferenceDraft({
     const prior = historyReferencesValue.current;
     if (
       prior.some(
-        (item) => historyReferenceKey(item.reference) === historyReferenceKey(reference.reference),
+        (item) =>
+          !historyReferenceUnavailable(item) &&
+          historyReferenceKey(item.reference) === historyReferenceKey(reference.reference),
       )
     )
       return;
-    const next = [...prior, { ...reference }];
+    const same = (item: ResolvedHistoryReference) =>
+      historyReferenceKey(item.reference) === historyReferenceKey(reference.reference);
+    const next = [...prior.filter((item) => !same(item)), { ...reference }];
     if (!referencesWithinBudget(next)) throw new Error("history_reference_limit");
     setHistoryReferences(next);
   };

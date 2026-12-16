@@ -8,6 +8,7 @@ import {
 } from "./agents/session-degradation";
 import { scopedDegradationSession } from "./agents/session-degradation-authority";
 import type { NewSessionTarget } from "./conversation/sessions/new-session-draft";
+import { historyReferenceUnavailable } from "./conversation/history/history-reference-validity";
 import {
   createNewSessionDraftStore,
   type NewSessionDraftStore,
@@ -76,6 +77,7 @@ const draftsByClient = new WeakMap<
 const tokens = new WeakMap<NewSessionDraftStore, string>();
 const byStore = new WeakMap<NewSessionDraftStore, Continuation>();
 const listeners = new Set<() => void>();
+let updateVersion = 0;
 const blank: SessionDegradationDraft = { text: "", files: [], references: [] };
 
 function subscribe(listener: () => void) {
@@ -84,6 +86,7 @@ function subscribe(listener: () => void) {
 }
 
 function notify() {
+  updateVersion += 1;
   for (const listener of listeners) listener();
 }
 
@@ -341,6 +344,31 @@ export function readConfirmedSessionInput(
   return confirmedEdit(readDrafts(client, current, access), requestId)?.version.input;
 }
 
+export type ConfirmedSessionInput = {
+  requestId: string;
+  draft: SessionDegradationDraft;
+};
+
+/** Enumerate selectable drafts in original submission order, once per snapshot. */
+export function useConfirmedSessionInputs(
+  client: WebClient | undefined,
+  current: ConversationSessionSummary | undefined,
+  access: Access | undefined,
+): ConfirmedSessionInput[] {
+  useSyncExternalStore(subscribe, () => updateVersion);
+  const drafts = client && readDrafts(client, current, access);
+  if (!drafts?.available) return [];
+  const seen = new Set<Version>();
+  const confirmed: ConfirmedSessionInput[] = [];
+  for (const requestId of drafts.requests.keys()) {
+    const edit = confirmedEdit(drafts, requestId);
+    if (!edit || seen.has(edit.version)) continue;
+    seen.add(edit.version);
+    confirmed.push({ requestId, draft: edit.version.input });
+  }
+  return confirmed;
+}
+
 export function readRejectedSessionDraft(
   client: WebClient,
   current: ConversationSessionSummary | undefined,
@@ -489,10 +517,18 @@ export function claimSessionContinuation(
     !item?.valid ||
     !sameTarget(item.target, target) ||
     !sameTarget(target, snapshot.draft.target) ||
-    snapshot !== store.read()
+    snapshot !== store.read() ||
+    item.edit.version.input.references.some(historyReferenceUnavailable)
   )
     return;
-  const claimed = claim(item.owner, item.edit, () => item.valid && snapshot === store.read());
+  const claimed = claim(
+    item.owner,
+    item.edit,
+    () =>
+      item.valid &&
+      snapshot === store.read() &&
+      !item.edit.version.input.references.some(historyReferenceUnavailable),
+  );
   if (!claimed) return;
   return {
     start: claimed.start,

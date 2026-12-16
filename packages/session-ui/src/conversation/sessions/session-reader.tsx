@@ -56,7 +56,7 @@ import {
   type ComposerDegradation,
 } from "../../agents/session-degradation-slot";
 import {
-  readConfirmedSessionInput,
+  useConfirmedSessionInputs,
   type ContinueInNewSession,
 } from "../../session-continuation-drafts";
 import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
@@ -390,6 +390,7 @@ export function SessionReader({
   const wasOnline = useRef(false);
   if (online) wasOnline.current = true;
   const connectionLost = useDelayedBusy(!online && wasOnline.current, 2000);
+  const rejectedDrafts = useConfirmedSessionInputs(client, current, access);
   if (!access || !selected) return null;
   // The same operation as the Project Agent panel's resume; the host checks the device.
   const mayResumeDelegation =
@@ -433,27 +434,18 @@ export function SessionReader({
   const degraded = degradation?.resolve(degradationInput);
   const sendOutcome = degradation?.sendOutcome(degradationInput);
   const degradationCopy = degradation?.copy[locale];
-  const rejectedRequestId = session.writeRefusal?.requestId;
-  const confirmedDraft = rejectedRequestId
-    ? readConfirmedSessionInput(client, current, access, rejectedRequestId)
-    : undefined;
-  const openNewSession = rejectedRequestId
-    ? confirmedDraft &&
-      onContinueInNewSession &&
-      (() => onContinueInNewSession(confirmedDraft, rejectedRequestId))
-    : onContinueInNewSession;
+  const canContinue =
+    online && !sendOutcome && (degraded?.kind !== "replacement" || !degraded.awaitingEvidence);
+  const openNewSession = canContinue && !session.writeRefusal ? onContinueInNewSession : undefined;
+  const openRejectedDraft = canContinue ? onContinueInNewSession : undefined;
   const degradedComposer: ComposerDegradation | undefined =
     degraded && degradationCopy && (degraded.kind !== "usage" || composerSurface === "managed")
       ? {
           state: degraded,
           copy: degradationCopy,
-          confirmedDraft,
-          openNewSession:
-            online &&
-            !sendOutcome &&
-            (degraded.kind !== "replacement" || !degraded.awaitingEvidence)
-              ? openNewSession
-              : undefined,
+          rejectedDrafts,
+          openNewSession,
+          openRejectedDraft,
         }
       : undefined;
   const cachedHistory =
@@ -667,7 +659,9 @@ export function SessionReader({
                       !sendOutcome
                         ? openNewSession
                         : undefined,
-                    confirmedDraft,
+                    rejectedDrafts,
+                    openRejectedDraft:
+                      composerSurface === "history" ? openRejectedDraft : undefined,
                   }}
                   label={
                     protectedHistoryMissing

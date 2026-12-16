@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -107,7 +108,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 });
 `;
 
-async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = false) {
+async function fixture(
+  agent: "codex" | "claude-code" = "codex",
+  delayExit = false,
+  titleFixture?: { source: string; visible: string; privateValue: string },
+) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "history-native-send-")));
   cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
   const dataDir = path.join(root, "data"),
@@ -133,8 +138,18 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
       timestamp,
       message: { role: "assistant", content: sourceBody },
     };
-  const title = { type: "custom-title", sessionId: sourceNative, customTitle: "Source decision" };
-  await fs.writeFile(sourceFile, [source, title].map((row) => JSON.stringify(row)).join("\n") + "\n");
+  const title = titleFixture
+    ? {
+        ...source,
+        type: "user",
+        uuid: "first-prompt",
+        parentUuid: null,
+        message: { role: "user", content: titleFixture.source },
+      }
+    : { type: "custom-title", sessionId: sourceNative, customTitle: "Source decision" };
+  const writeSource = () =>
+    fs.writeFile(sourceFile, [title, source].map((row) => JSON.stringify(row)).join("\n") + "\n");
+  await writeSource();
   const store = new BackendStore(path.join(dataDir, "agentkib.db"));
   store.sql.run(
     "INSERT INTO workspaces(id,canonical_path,name,manifest_workspace_id,status,last_discovered_at) VALUES(?,?,?,?,?,?)",
@@ -149,7 +164,7 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
     {
       native_ref: sourceNative,
       agent: "claude-code",
-      title: "Source decision",
+      title: titleFixture?.source ?? "Source decision",
       created_at: timestamp,
       updated_at: timestamp,
       message_count: null,
@@ -253,7 +268,7 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
   const access = await local<{ bootId: string }>("/access"),
     bootId = access.body.bootId;
   expect(await local("/history/configure", { enabled: true })).toMatchObject({ status: 200 });
-  const { reference, preview } = await vi.waitFor(
+  const { reference, preview, location, hitTitle, locatedTitle } = await vi.waitFor(
     async () => {
       const response = await local<HistorySearchResult>("/history/search", {
         query: "native-marker-73ad",
@@ -274,14 +289,38 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
         references: [reference],
       });
       expect(preview.status, JSON.stringify(preview.body)).toBe(200);
-      return { reference, preview };
+      return {
+        reference,
+        preview,
+        location,
+        hitTitle: response.body.hits[0]!.title,
+        locatedTitle: located.body.title,
+      };
     },
     { timeout: 10_000, interval: 25 },
   );
   expect(preview.body.text).toContain(
-    "[History reference: Source decision · claude-code · assistant]",
+    `[History reference: ${titleFixture?.visible ?? "Source decision"} · claude-code · assistant]`,
   );
   expect(preview.body.text).toContain(sourceBody);
+  if (titleFixture) {
+    expect(hitTitle).toBe(titleFixture.visible);
+    expect(locatedTitle).toBe(titleFixture.visible);
+    const cache = new DatabaseSync(path.join(dataDir, "session-search.sqlite"), { readOnly: true });
+    try {
+      const row = cache
+        .prepare("SELECT title FROM sessions WHERE session_id=?")
+        .get(location.sessionId);
+      expect(row?.title).toBe(titleFixture.visible);
+    } finally {
+      cache.close();
+    }
+    const probe = await local<HistorySearchResult>("/history/search", {
+      query: titleFixture.privateValue,
+    });
+    expect(probe.status).toBe(200);
+    expect(probe.body.hits).toEqual([]);
+  }
   const created =
     agent === "codex"
       ? await local<{ sessionId: string }>("/managed/create", {
@@ -328,8 +367,7 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
   const receipt = (requestId: string) => local(`/requests/${requestId}`);
   const rewriteSource = async () => {
     source.message.content = "rewritten source must never replace frozen accepted input";
-    const title = { type: "custom-title", sessionId: sourceNative, customTitle: "Source decision" };
-  await fs.writeFile(sourceFile, [source, title].map((row) => JSON.stringify(row)).join("\n") + "\n");
+    await writeSource();
   };
   return {
     root,
@@ -356,6 +394,27 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
 }
 
 describe("history references through the real Backend and native protocol", () => {
+  it("uses protected source metadata in the index, reference preview and native send", async () => {
+    const privateValue = "synthetic-title-only-canary";
+    const f = await fixture("codex", false, {
+      source: JSON.stringify({ subject: "Release decision", token: privateValue }),
+      visible: JSON.stringify({ subject: "Release decision", token: "[REDACTED]" }),
+      privateValue,
+    });
+    expect(f.preview).not.toContain(privateValue);
+    expect(await f.local("/send", await f.input())).toMatchObject({
+      status: 200,
+      body: { accepted: true },
+    });
+    const frames = await f.mutationFrames();
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toMatchObject({
+      method: "turn/start",
+      params: { input: [{ type: "text", text: f.preview }] },
+    });
+    expect(JSON.stringify(frames)).not.toContain(privateValue);
+  }, 25_000);
+
   it("waits for the managed native process to close before Runtime shutdown completes", async () => {
     const f = await fixture("codex", true);
     expect(await f.local("/send", await f.input())).toMatchObject({

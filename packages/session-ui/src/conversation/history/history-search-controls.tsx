@@ -1,3 +1,7 @@
+import {
+  historyReferenceUnavailable,
+  useHistoryReferenceValidity,
+} from "./history-reference-validity";
 import { Search, X } from "lucide-react";
 import {
   projectPublicHistoryText,
@@ -127,8 +131,13 @@ export function HistoryReferenceChips({
   references,
   ...props
 }: HistoryReferenceChipsProps) {
-  if (!historyAccessScope(access) || !access?.device?.send || !references?.length) return null;
-  return <ReferenceChips {...props} references={references} />;
+  useHistoryReferenceValidity();
+  const visible =
+    historyAccessScope(access) && access?.device?.send
+      ? references
+      : references?.filter(historyReferenceUnavailable);
+  if (!visible?.length) return null;
+  return <ReferenceChips {...props} references={visible} />;
 }
 
 function ReferenceChips({
@@ -144,46 +153,62 @@ function ReferenceChips({
     components: { Button, Disclosure, DisclosureSummary },
   } = useSessionPlatform();
   const c = historyCopy[locale];
-  const visibleReferences = references.map((item) => ({
-    ...item,
-    content: projectPublicHistoryText(item, { locale }).text,
-  }));
+  const publicReferences = references.map((item) => {
+    const expired = historyReferenceUnavailable(item);
+    return {
+      expired,
+      title: expired ? c.referenceExpired : item.title || item.agent,
+      content: expired ? "" : projectPublicHistoryText(item, { locale }).text,
+      item,
+    };
+  });
   return (
     <section aria-label={c.references} className="space-y-2 px-2 text-xs">
-      {visibleReferences.map((item, index) => (
+      {publicReferences.map(({ expired, title, content, item }) => (
         <div
           className="flex items-start gap-2 rounded border bg-muted/30 p-2"
           key={historyReferenceKey(item.reference)}
         >
-          <Disclosure className="min-w-0 flex-1">
-            <DisclosureSummary className="cursor-pointer truncate">
-              {item.title || item.agent} · {c[item.kind]}
-            </DisclosureSummary>
-            <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-words pt-2">
-              {item.content}
-            </pre>
-          </Disclosure>
+          {expired ? (
+            <p role="status" className="min-w-0 flex-1">
+              {title}
+            </p>
+          ) : (
+            <Disclosure className="min-w-0 flex-1">
+              <DisclosureSummary className="cursor-pointer truncate">
+                {title} · {c[item.kind]}
+              </DisclosureSummary>
+              <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-words pt-2">
+                {content}
+              </pre>
+            </Disclosure>
+          )}
           <Button
             type="button"
             variant="ghost"
             size="icon-sm"
-            aria-label={`${c.remove}: ${item.title || item.agent}`}
+            aria-label={`${c.remove}: ${title}`}
             disabled={disabled}
-            onClick={() => onRemove(references[index]!)}
+            onClick={() => onRemove(item)}
           >
             <X size={14} />
           </Button>
         </div>
       ))}
-      <Disclosure open className="rounded border bg-muted/30 p-2">
-        <DisclosureSummary className="cursor-pointer">{c.messagePreview}</DisclosureSummary>
-        <pre
-          aria-label={c.messagePreview}
-          className="max-h-48 overflow-auto whitespace-pre-wrap break-words pt-2"
-        >
-          {historyMessageText(message, visibleReferences)}
-        </pre>
-      </Disclosure>
+      {!publicReferences.some(({ expired }) => expired) && (
+        <Disclosure open className="rounded border bg-muted/30 p-2">
+          <DisclosureSummary className="cursor-pointer">{c.messagePreview}</DisclosureSummary>
+          <pre
+            aria-label={c.messagePreview}
+            className="max-h-48 overflow-auto whitespace-pre-wrap break-words pt-2"
+          >
+            {historyMessageText(
+              message,
+              publicReferences.map(({ item, content }) => ({ ...item, content })),
+            )}
+          </pre>
+        </Disclosure>
+      )}
       {!referencesWithinBudget(references) && (
         <p role="alert" className="text-destructive-text">
           {c.messageLimit}

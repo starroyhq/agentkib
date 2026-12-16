@@ -771,6 +771,87 @@ describe("complete history search source extraction", () => {
     expect(result?.content.split(code)).toHaveLength(2);
   });
 
+  it.each(["matched", "orphan", "ordinary"] as const)(
+    "uses verified Claude call identity before indexing a machine-shaped %s result",
+    async (source) => {
+      const f = fixture("claude-code");
+      f.resolve();
+      const requestId = "61e41a96-8c5f-4e09-a21d-35c4c4fd5549";
+      const reason = "control-outcome-unconfirmed";
+      const output = JSON.stringify({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        operation: "send",
+        reason,
+        requestId,
+      });
+      const authored = `Runbook mentions ${reason}`;
+      f.write([
+        user("question", null, authored),
+        {
+          ...assistant("call-turn", "question", ""),
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                name:
+                  source === "ordinary" ? "mcp__notes__read" : "mcp__agentkib_workers__worker_send",
+                id: "verified-call",
+                input: {},
+              },
+            ],
+          },
+        },
+        {
+          ...user("result-turn", "call-turn", ""),
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: source === "orphan" ? "missing-call" : "verified-call",
+                is_error: true,
+                content: output,
+              },
+            ],
+          },
+        },
+      ]);
+
+      const { records, sourceRevision, limitations, status } = await f.read();
+      const cache = new HistorySearchStore(path.join(f.root, "search.sqlite"), true);
+      close.push(() => cache.close());
+      const generation = cache.begin({
+        sessionId: f.input.sessionId,
+        workspaceId: f.input.summary.workspace_id,
+        agent: "claude-code",
+        title: f.input.summary.title,
+        updatedAt: f.input.summary.updated_at,
+        archived: false,
+        ownerKey: "synthetic-owner",
+      });
+      for (const row of records) cache.append(f.input.sessionId, generation, row, () => {});
+      cache.finish(f.input.sessionId, generation, sourceRevision, status, limitations);
+      const allowed = [f.input.sessionId];
+      expect(cache.query({ query: authored }, allowed, () => {}).hits).toHaveLength(1);
+      expect(cache.query({ query: requestId }, allowed, () => {}).hits).toHaveLength(
+        source === "ordinary" ? 1 : 0,
+      );
+      if (source === "orphan") {
+        expect(status).toBe("partial");
+        expect(limitations).toContain("damaged-tool-output");
+        expect(records.some(({ kind }) => kind === "tool-output")).toBe(false);
+      } else if (source === "matched") {
+        expect(records.find(({ kind }) => kind === "tool-output")?.content).toContain(
+          "Continuation paused",
+        );
+      } else {
+        expect(records.find(({ kind }) => kind === "tool-output")?.content).toContain(reason);
+      }
+    },
+  );
+
   it("reads AgentKib's own print-mode Claude sessions only while the index keeps them", async () => {
     const f = fixture("claude-code");
     f.resolve();

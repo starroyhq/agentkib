@@ -5,7 +5,6 @@ import { Bot, CircleAlert, Database, Monitor } from "lucide-react";
 import {
   MetadataOnlySessionHistory,
   consumeSessionContinuation,
-  continueFromMetadataOnlyHistory,
   openSessionContinuation,
   readSessionContinuation,
   sessionContinuationToken,
@@ -255,8 +254,15 @@ export function SessionHubPage() {
             locale={locale}
             onNewSession={
               continueInNewSession &&
-              (() =>
-                continueFromMetadataOnlyHistory(client, selected, access, continueInNewSession))
+              (() => continueInNewSession({ text: "", files: [], references: [] }))
+            }
+            source={
+              continueInNewSession && {
+                client,
+                current: selected,
+                access,
+                continueDraft: continueInNewSession,
+              }
             }
           />
         </SessionPlatformProvider>

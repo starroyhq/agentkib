@@ -190,3 +190,42 @@ it.each(results)(
     }
   },
 );
+
+it.each(["markdown", "json"] as const)(
+  "omits an unbound result from the public %s handoff while retaining an ordinary note",
+  (format) => {
+    const output = JSON.stringify({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason,
+      requestId,
+    });
+    const ordinary = "An ordinary tool result without its call";
+    const document: SessionDocument = {
+      schema_version: 1,
+      source: { agent: "claude-code", workspace_id: workspaceId },
+      turns: [
+        {
+          id: "results",
+          role: "user",
+          blocks: [
+            { type: "tool-result", call_id: "missing-machine", output, is_error: true },
+            { type: "tool-result", call_id: "missing-note", output: ordinary, is_error: false },
+          ],
+        },
+      ],
+      losses: [{ code: "orphan-tool-result", count: 2 }],
+      redaction_count: 0,
+    };
+    const visible = sanitizeHandoffExport(
+      renderHandoff(document, "codex", format, "2026-12-15", "Fixture"),
+      format,
+    );
+    expect(visible).not.toContain(requestId);
+    expect(visible).not.toContain(reason);
+    expect(visible).toContain("Internal dispatch details omitted.");
+    expect(visible).toContain(ordinary);
+    expect(visible).toContain("orphan-tool-result");
+    expect(document.turns[0]?.blocks[0]).toMatchObject({ output });
+  },
+);

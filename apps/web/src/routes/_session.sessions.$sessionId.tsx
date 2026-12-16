@@ -1,9 +1,5 @@
 import { use, useEffect, useRef } from "react";
-import {
-  MetadataOnlySessionHistory,
-  hasMetadataOnlySessionHistory,
-  continueFromMetadataOnlyHistory,
-} from "@agentkib/session-ui";
+import { MetadataOnlySessionHistory, hasMetadataOnlySessionHistory } from "@agentkib/session-ui";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
 import { buttonVariants } from "@agentkib/ui/button";
@@ -74,7 +70,15 @@ function Session() {
         locale={locale}
         onNewSession={
           onContinueInNewSession &&
-          (() => continueFromMetadataOnlyHistory(client, record, access, onContinueInNewSession))
+          (() => onContinueInNewSession({ text: "", files: [], references: [] }))
+        }
+        source={
+          onContinueInNewSession && {
+            client,
+            current: record,
+            access,
+            continueDraft: onContinueInNewSession,
+          }
         }
       />
     );

@@ -84,6 +84,10 @@ import { useRetryableSessionAction } from "./use-retryable-session-action";
 import { useSessionInputDraft } from "./use-session-input-draft";
 import { validHistoryMessage, historyReferenceDraft } from "../history/history-reference-model";
 import {
+  useHistoryReferenceRevalidation,
+  useHistoryReferenceValidity,
+} from "../history/history-reference-validity";
+import {
   abandonPending,
   forgetPending,
   hasUnconfirmedSettings,
@@ -2132,52 +2136,14 @@ export function useSessionController<Words extends ControllerWords>(
     setModal(undefined);
     setHistorySearchOpen(false);
   }, [selected, terminalPresent, terminalMode, terminalGeneration, online]);
-  useEffect(() => {
-    if (!historyReferences.length) return;
-    const abort = new AbortController();
-    const expectedScope = access?.historySearchScope;
-    let checking = false;
-    const verify = async () => {
-      if (checking) return;
-      checking = true;
-      try {
-        const next = await client.access(abort.signal);
-        if (abort.signal.aborted) return;
-        if (
-          next.status !== "approved" ||
-          !next.historySearch ||
-          !next.device?.send ||
-          next.historySearchScope !== expectedScope
-        ) {
-          setHistoryReferences([]);
-          setHistorySearchOpen(false);
-          return;
-        }
-        await client.historyReferences(
-          historyReferences.map((item) => item.reference),
-          abort.signal,
-        );
-      } catch (error) {
-        // A connection failure does not authorize another send, but it also does
-        // not erase a user's draft. Definitive revocation/staleness removes quotes.
-        if (
-          !abort.signal.aborted &&
-          error instanceof ApiError &&
-          [400, 401, 403, 404, 409, 410].includes(error.status)
-        ) {
-          setHistoryReferences([]);
-          setHistorySearchOpen(false);
-        }
-      } finally {
-        checking = false;
-      }
-    };
-    const timer = setInterval(() => void verify(), 5000);
-    return () => {
-      abort.abort();
-      clearInterval(timer);
-    };
-  }, [historyReferences, access?.historySearchScope, client, selected, setHistoryReferences]);
+  useHistoryReferenceValidity();
+  useHistoryReferenceRevalidation(
+    client,
+    access?.historySearchScope,
+    selected,
+    historyReferences,
+    setHistorySearchOpen,
+  );
   /**
    * Nothing of a deleted conversation can be read again. Fence it and drop its row until the
    * catalog, which the host invalidates, arrives without it. An open view leaves it.

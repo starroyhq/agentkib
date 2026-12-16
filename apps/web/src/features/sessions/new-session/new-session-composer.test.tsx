@@ -963,16 +963,52 @@ describe("Web NewSessionComposer", () => {
       expect(send()).toBeDisabled();
       expect(client.managedAction).toHaveBeenCalledTimes(1);
 
-      client.receipt.mockResolvedValue({
+      const confirmedRefusal = {
         found: true,
         requestId,
         operation: "create",
         workspaceId: "north",
         sessionId: `antigravity-create:${requestId}`,
+        executionMode: "antigravity-acp-managed",
+        runtimeBootId: "runtime-one",
         status: "not-dispatched",
         completionObserved: false,
-        ack: { accepted: false, requestId, controlOutcome: "not-dispatched" },
-      } as never);
+        ack: {
+          accepted: false,
+          requestId,
+          runtimeBootId: "runtime-one",
+          executionMode: "acp-managed",
+          controlOutcome: "not-dispatched",
+        },
+      } as const;
+      for (const conflict of [
+        { sessionId: "different-pending-create" },
+        { ack: { ...confirmedRefusal.ack, sessionId: "different-session" } },
+        { executionMode: "devin-print" },
+        {
+          executionMode: "devin-print",
+          status: "accepted",
+          sessionId: "a".repeat(64),
+          ack: {
+            ...confirmedRefusal.ack,
+            accepted: true,
+            completed: true,
+            controlOutcome: "accepted",
+            executionMode: "devin-print",
+            sessionId: "a".repeat(64),
+          },
+        },
+      ]) {
+        client.receipt.mockResolvedValue({ ...confirmedRefusal, ...conflict } as never);
+        await act(async () => publishSessionInvalidation(client, "", ["receipts"]));
+        expect(send()).toBeDisabled();
+        expect(message()).toHaveValue("Recovered unsent draft");
+        expect(onCreated).not.toHaveBeenCalled();
+        fireEvent.click(send());
+        expect(client.managedAction).toHaveBeenCalledTimes(1);
+      }
+
+      client.receipt.mockResolvedValue(confirmedRefusal as never);
       await act(async () => publishSessionInvalidation(client, "", ["receipts"]));
       expect(send()).toBeEnabled();
       expect(message()).toHaveValue("Recovered unsent draft");

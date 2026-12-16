@@ -134,6 +134,27 @@ function fixture(agent: NativeSession["agent"]) {
 }
 
 describe("history search sanitizer upgrades", () => {
+  it("withdraws version 7 titles and orphan results before publishing a version 8 generation", () => {
+    const f = fixture("claude-code");
+    const old = open(f.filename, true);
+    const marker = "synthetic-machine-request-identifier";
+    const title = JSON.stringify({ subject: "Project notes", token: "synthetic-title-marker" });
+    f.session.title = title;
+    f.save(old, [{ ...f.record, kind: "tool-output", content: marker }], "generation-7");
+    const hit = old.query({ query: marker }, f.allowed, () => {}).hits[0]!;
+    expect(hit.title).toBe(title);
+    old.db.prepare("UPDATE metadata SET value='7' WHERE key='sanitizer_version'").run();
+    close(old);
+
+    expect(() => open(f.filename, false)).toThrow("Obsolete content search sanitizer");
+    const writer = open(f.filename, true);
+    const reader = open(f.filename, false);
+    expect(reader.query({ query: marker }, f.allowed, () => {}).hits).toEqual([]);
+    expect(() => reader.locate(hit.location, f.allowed)).toThrow("history-source-stale");
+    expect(writer.db.prepare("SELECT count(*) AS count FROM sessions").get()?.count).toBe(0);
+    expect(writer.db.prepare("SELECT count(*) AS count FROM chunks").get()?.count).toBe(0);
+  });
+
   it("withdraws old Devin clipboard snippets while retaining other search generations", () => {
     const devin = fixture("devin");
     const codex = fixture("codex");

@@ -112,6 +112,15 @@ export {
   type SettingsNotice,
 } from "./conversation/sessions/use-session-controller";
 export {
+  ONLINE_DEGRADATION_FAILURE_THRESHOLD,
+  ONLINE_DEGRADATION_WINDOW_MS,
+  ONLINE_FAILURE_COALESCE_MS,
+  createOnlineDegradationTracker,
+  type OnlineDegradationFailureResult,
+  type OnlineDegradationOptions,
+  type OnlineDegradationTracker,
+} from "./conversation/sessions/session-online-degradation";
+export {
   sessionCopy,
   sessionCopyForSurface,
   sessionReason,

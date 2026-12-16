@@ -80,6 +80,7 @@ import {
 import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
 import { SESSION_OUTCOME_GRACE_MS, useSessionOutcomeRetry } from "./use-session-outcome-retry";
 import { useSessionForegroundRefresh } from "./use-session-foreground-refresh";
+import { useOnlineDegradation } from "./session-online-degradation";
 import { blockedWhileCompacting } from "./session-activity";
 import { settingsTurnLocked } from "../../session-settings-access";
 import {
@@ -400,15 +401,9 @@ export function useSessionController<Words extends ControllerWords>(
     },
     [retryAction],
   );
-  const setOnline = useCallback(
-    (next: SetStateAction<boolean>) => {
-      if (next === false) retention?.publishLive(undefined);
-      setConnectionNotice((value) => {
-        const online = typeof next === "function" ? next(value.online) : next;
-        return { ...value, online, reason: online ? value.reason : undefined };
-      });
-    },
-    [retention],
+  const { setOnline, recordTransientFailure } = useOnlineDegradation(
+    retention,
+    setConnectionNotice,
   );
   const generation = useRef(0);
   const earlierFlight = useRef<EarlierHistoryFlight>(undefined);
@@ -903,13 +898,15 @@ export function useSessionController<Words extends ControllerWords>(
         refreshRequired.current = true;
         setControlReady(false);
       } else if (!(e instanceof DOMException && e.name === "AbortError")) {
-        if (e instanceof ApiError && e.code === "incompatible_protocol") setIncompatible(true);
+        const unsupported = e instanceof ApiError && e.code === "incompatible_protocol";
+        if (unsupported) setIncompatible(true);
         setControlReady(false);
         setError(true);
-        setOnline(false);
+        if (unsupported) setOnline(false);
+        else recordTransientFailure();
       }
     },
-    [clear, client, isLan, setOnline, setControlReady, sessionImages],
+    [clear, client, isLan, recordTransientFailure, setOnline, setControlReady, sessionImages],
   );
   const history = useSessionHistoryRead({
     client,
@@ -1925,7 +1922,7 @@ export function useSessionController<Words extends ControllerWords>(
       setNotice(undefined);
       setSettingsFeedback(undefined);
       setCatalogNotice(false);
-      setOnline(!!warm);
+      if (warm) setOnline(true);
       setControlReady(false);
       streamReady.current = false;
       setError(false);
@@ -2012,7 +2009,6 @@ export function useSessionController<Words extends ControllerWords>(
           generation: g,
           onCold() {
             setLive(undefined);
-            setOnline(false);
             void readSelection();
           },
         };

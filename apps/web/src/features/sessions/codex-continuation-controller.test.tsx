@@ -909,6 +909,15 @@ describe("Codex next-turn settings recovery", () => {
     expect(result.current.noticeReason).toBe("unsupported-effort");
     vi.mocked(host.client.access).mockRejectedValueOnce(new Error("offline"));
     await act(async () => result.current.refresh());
+    expect(result.current.online).toBe(true);
+    expect(result.current.noticeReason).toBeUndefined();
+    await act(async () => result.current.refresh());
+    await act(async () => result.current.setMessage("Final draft"));
+    host.request.mockRejectedValueOnce(new ApiError(409, "unsupported-effort", "not-dispatched"));
+    await act(async () => result.current.control("send"));
+    expect(result.current.noticeReason).toBe("unsupported-effort");
+    vi.mocked(host.client.access).mockRejectedValueOnce(new ApiError(401, "access_ended"));
+    await act(async () => result.current.refresh());
     expect(result.current.online).toBe(false);
     expect(result.current.noticeReason).toBeUndefined();
   });

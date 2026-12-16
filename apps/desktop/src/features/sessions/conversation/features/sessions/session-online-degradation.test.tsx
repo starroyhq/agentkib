@@ -17,6 +17,8 @@ import {
   ONLINE_FAILURE_COALESCE_MS,
   SessionReader,
   createOnlineDegradationTracker,
+  pendingScope,
+  rememberPending,
   webLayoutCopy,
 } from "@agentkib/session-ui";
 import { render } from "../../desktop-reader-test-utils";
@@ -39,9 +41,10 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-const page = (text: string, id = text): ConversationEventPage => ({
+const page = (text: string, id = text, nextCursor?: string): ConversationEventPage => ({
   events: [{ id, kind: "agent-message", content: text, attachment_count: 0, truncated: false }],
   warnings: [],
+  ...(nextCursor ? { next_cursor: nextCursor } : {}),
 });
 
 const live = (sessionId = "first", revision = 1): Live => ({
@@ -156,6 +159,11 @@ async function mountDesktopConversation() {
       streams.get(sessionId)!.event("session-ready", JSON.stringify({ cursor: `cursor-${seq}` }));
     });
 
+  const disconnect = (sessionId = "first") =>
+    act(() => {
+      streams.get(sessionId)!.error();
+    });
+
   const openFirstOnline = async () => {
     await act(async () => {
       await controller().choose("first");
@@ -175,6 +183,7 @@ async function mountDesktopConversation() {
     controller,
     emit,
     ready,
+    disconnect,
     openFirstOnline,
     bannerText,
   };
@@ -222,31 +231,78 @@ describe("session online sustained-evidence degradation (desktop)", () => {
     expect(screen.queryByText(host.bannerText())).toBeNull();
   });
 
-  it("coalesces a concurrent failure burst from a single blip without degrading online", async () => {
+  it("coalesces truly concurrent in-flight rejections across interleaved reads without degrading online", async () => {
     const host = await mountDesktopConversation();
+    vi.spyOn(host.client, "events").mockResolvedValueOnce(
+      page("first history", "first-msg", "older-cursor"),
+    );
     await host.openFirstOnline();
+    const interleavedRequestId = "11111111-1111-4111-8111-111111111111";
+    rememberPending(pendingScope("", "test"), {
+      requestId: interleavedRequestId,
+      sessionId: "first",
+      kind: "send",
+    });
     vi.useFakeTimers();
 
-    const liveSpy = vi
-      .spyOn(host.client, "live")
-      .mockRejectedValueOnce(new ApiError(503, "transient_1"))
-      .mockRejectedValueOnce(new ApiError(503, "transient_2"))
-      .mockRejectedValueOnce(new ApiError(503, "transient_3"));
+    const pendingLive = deferred<Live>();
+    const pendingEarlier = deferred<ConversationEventPage>();
+    const pendingOutcome = deferred<{
+      found: boolean;
+      requestId: string;
+      sessionId: string;
+      operation: string;
+      status: "unknown";
+      completionObserved: boolean;
+    }>();
+    const liveSpy = vi.spyOn(host.client, "live").mockReturnValueOnce(pendingLive.promise);
+    const eventsSpy = vi.spyOn(host.client, "events").mockImplementation((_sessionId, cursor) => {
+      if (cursor) return pendingEarlier.promise;
+      return Promise.resolve(page("first history", "first-msg", "older-cursor"));
+    });
+    const outcomeSpy = vi.spyOn(host.client, "receipt").mockReturnValueOnce(pendingOutcome.promise);
 
-    for (let i = 0; i < 3; i++) {
-      await act(async () => {
-        await host.controller().refresh(false);
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(50);
-      });
-    }
+    // Launch two overlapping read flows simultaneously so live, earlier history, and receipt
+    // reconciliation are all concurrently in flight under the same generation.
+    let refreshFlight!: Promise<void>;
+    let earlierFlight!: Promise<void>;
+    act(() => {
+      refreshFlight = host.controller().refresh(false);
+      earlierFlight = host.controller().earlier();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
 
-    expect(liveSpy).toHaveBeenCalledTimes(3);
+    expect(liveSpy).toHaveBeenCalledTimes(1);
+    expect(eventsSpy.mock.calls.some(([, cursor]) => cursor === "older-cursor")).toBe(true);
+    expect(outcomeSpy).toHaveBeenCalledTimes(1);
+
+    // Reject all three concurrently in-flight requests interleaved within 9ms.
+    await act(async () => {
+      pendingOutcome.reject(new ApiError(503, "interleaved_receipt_503"));
+      await vi.advanceTimersByTimeAsync(4);
+      pendingLive.reject(new ApiError(503, "interleaved_live_503"));
+      await vi.advanceTimersByTimeAsync(5);
+      pendingEarlier.reject(new ApiError(503, "interleaved_earlier_503"));
+      await Promise.all([refreshFlight, earlierFlight]);
+    });
+
     expect(host.controller().online).toBe(true);
     expect(screen.queryByText(host.bannerText())).toBeNull();
 
+    // Recovery within 500ms clears failure evidence and keeps online indefinitely.
+    outcomeSpy.mockResolvedValue({
+      found: false,
+      requestId: interleavedRequestId,
+      sessionId: "first",
+      operation: "send",
+      status: "unknown",
+      completionObserved: false,
+    });
     await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
       await host.controller().refresh(false);
       await vi.advanceTimersByTimeAsync(12_000);
     });
@@ -254,14 +310,118 @@ describe("session online sustained-evidence degradation (desktop)", () => {
     expect(screen.queryByText(host.bannerText())).toBeNull();
   });
 
-  it("degrades online after sustained unreachability past the window, shows the banner, and recovers immediately", async () => {
+  it("keeps a healthy idle connection online after a single transient 503 via bounded confirmation probe", async () => {
     const host = await mountDesktopConversation();
     await host.openFirstOnline();
     vi.useFakeTimers();
 
+    // Inject ONE transient 503 and then perform NO user actions, NO refreshes, and NO SSE events.
+    vi.spyOn(host.client, "live").mockRejectedValueOnce(new ApiError(503, "single_transient_503"));
+
+    await act(async () => {
+      await host.controller().refresh(false);
+    });
+    expect(host.controller().online).toBe(true);
+    expect(screen.queryByText(host.bannerText())).toBeNull();
+
+    // Even with complete idle silence past the 8s degradation window and 2s banner debounce,
+    // the bounded active confirmation probe verifies host liveness and cancels degradation.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(host.controller().online).toBe(true);
+    expect(screen.queryByText(host.bannerText())).toBeNull();
+  });
+
+  it("isolates degradation timers and wave counts across cold session switches", async () => {
+    const host = await mountDesktopConversation();
+    await host.openFirstOnline();
+    vi.useFakeTimers();
+
+    // Session A hits a transient failure at t = 0 and subsequent probes hang silently so
+    // session A's 8s degradation timer remains armed right up to t = 7,900ms.
+    const neverSettles = () => new Promise<never>(() => {});
     const liveSpy = vi
       .spyOn(host.client, "live")
-      .mockRejectedValue(new ApiError(503, "backend_unreachable"));
+      .mockRejectedValueOnce(new ApiError(503, "session_a_transient"))
+      .mockImplementation(neverSettles);
+
+    await act(async () => {
+      await host.controller().refresh(false);
+    });
+    expect(host.controller().online).toBe(true);
+
+    // Advance to 7,900ms (100ms before session A's 8s window expires).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7_900);
+    });
+    expect(host.controller().online).toBe(true);
+
+    // Cold-switch to healthy session B whose read takes 3,000ms.
+    const slowEventsB = deferred<ConversationEventPage>();
+    const slowLiveB = deferred<Live>();
+    vi.spyOn(host.client, "events").mockReturnValueOnce(slowEventsB.promise);
+    liveSpy.mockReset();
+    liveSpy.mockReturnValueOnce(slowLiveB.promise);
+
+    let switching!: Promise<void>;
+    act(() => {
+      switching = host.controller().choose("second");
+    });
+
+    // Crossing session A's old 8,000ms mark (+100ms) and waiting 3,000ms for healthy B must
+    // NEVER degrade session B or flash the banner.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(host.controller().selected).toBe("second");
+    expect(host.controller().online).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_900);
+    });
+    expect(host.controller().online).toBe(true);
+    expect(screen.queryByText(host.bannerText())).toBeNull();
+
+    await act(async () => {
+      slowEventsB.resolve(page("second history"));
+      slowLiveB.resolve(live("second", 2));
+      await switching;
+    });
+    expect(host.controller().online).toBe(true);
+    expect(screen.queryByText(host.bannerText())).toBeNull();
+
+    // Also verify session A's failure waves never stack into session B: after 2 waves on A,
+    // switching to B and seeing 1 transient failure on B starts fresh at wave 1 (stays online).
+    liveSpy
+      .mockRejectedValueOnce(new ApiError(503, "second_wave_1"))
+      .mockRejectedValueOnce(new ApiError(503, "second_wave_2"));
+    await act(async () => {
+      await host.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(600);
+      await host.controller().refresh(false);
+    });
+    expect(host.controller().online).toBe(true);
+
+    liveSpy.mockRejectedValueOnce(new ApiError(503, "first_fresh_wave_1"));
+    await act(async () => {
+      await host.controller().choose("first");
+    });
+    expect(host.controller().selected).toBe("first");
+    expect(host.controller().online).toBe(true);
+    expect(screen.queryByText(host.bannerText())).toBeNull();
+  });
+
+  it("degrades online after sustained blackhole unreachability past the window, shows the banner, and recovers immediately", async () => {
+    const host = await mountDesktopConversation();
+    await host.openFirstOnline();
+    vi.useFakeTimers();
+
+    // First read fails immediately, then backend silently blackholes subsequent probe requests.
+    const liveSpy = vi
+      .spyOn(host.client, "live")
+      .mockRejectedValueOnce(new ApiError(503, "backend_unreachable"))
+      .mockImplementation(() => new Promise<never>(() => {}));
 
     await act(async () => {
       await host.controller().refresh(false);
@@ -392,6 +552,90 @@ describe("session online sustained-evidence degradation (desktop)", () => {
     expect(host.controller().online).toBe(true);
     expect(host.controller().live?.revision).toBe(2);
     expect(screen.queryByText(host.bannerText())).toBeNull();
+  });
+
+  it("never lets a parked warm revisit resurrect confirmed offline state when revalidation hangs silently", async () => {
+    const host = await mountDesktopConversation();
+    await host.openFirstOnline();
+
+    // Park session A by switching to session B.
+    await act(async () => {
+      await host.controller().choose("second");
+    });
+    host.emit(0, "snapshot", { live: live("second") }, "second");
+    host.ready(0, "second");
+    expect(host.controller().online).toBe(true);
+
+    vi.useFakeTimers();
+
+    // Session B explicitly disconnects -> confirmed offline.
+    host.disconnect("second");
+    expect(host.controller().online).toBe(false);
+
+    // Returning to parked session A while offline must NOT let warmStreams.peek() resurrect
+    // online=true even when A's parked stream is evicted right before claim and reads hang.
+    vi.spyOn(host.client, "events").mockImplementationOnce(() => new Promise<never>(() => {}));
+    vi.spyOn(host.client, "live").mockImplementationOnce(() => new Promise<never>(() => {}));
+    const parkedFirst = host.streams.get("first");
+    act(() => {
+      void host.controller().choose("first");
+      parkedFirst?.event("unavailable", "{}");
+    });
+
+    expect(host.controller().selected).toBe("first");
+    expect(host.controller().online).toBe(false);
+
+    // Existing 2s debounce surfaces the banner instead of staying falsely online for 60s.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(screen.getByText(host.bannerText())).toBeVisible();
+  });
+
+  it("degrades to offline and shows the banner when an online onCold revalidation hangs silently past the deadline", async () => {
+    const host = await mountDesktopConversation();
+    await host.openFirstOnline();
+
+    await act(async () => {
+      await host.controller().choose("second");
+    });
+    host.emit(0, "snapshot", { live: live("second") }, "second");
+    host.ready(0, "second");
+    expect(host.controller().online).toBe(true);
+
+    vi.useFakeTimers();
+
+    // Trigger onCold while previously online, then hang both events/live and the fresh stream.
+    vi.spyOn(host.client, "events").mockImplementationOnce(() => new Promise<never>(() => {}));
+    vi.spyOn(host.client, "live").mockImplementationOnce(() => new Promise<never>(() => {}));
+    const parkedFirst = host.streams.get("first")!;
+    act(() => {
+      void host.controller().choose("first");
+      parkedFirst.event("unavailable", "{}");
+    });
+
+    expect(host.controller().selected).toBe("first");
+    expect(host.controller().live).toBeUndefined();
+    expect(host.controller().online).toBe(true);
+
+    // Still online during healthy slow window (3s).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(host.controller().online).toBe(true);
+    expect(screen.queryByText(host.bannerText())).toBeNull();
+
+    // Past the 8s revalidation deadline with zero response from either read or stream -> offline.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_100);
+    });
+    expect(host.controller().online).toBe(false);
+
+    // 2s debounce -> banner visible (never stuck fake-online for 60s).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(screen.getByText(host.bannerText())).toBeVisible();
   });
 
   it("keeps online true with zero banner flash during a slow 3s cold session switch after already being online", async () => {

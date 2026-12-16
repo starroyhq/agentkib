@@ -226,3 +226,280 @@ describe("session online degradation and remote disconnect retention (paired web
     expect(screen.queryByText(host.bannerText())).toBeNull();
   });
 });
+
+interface WireSseStream {
+  push: (chunk: string) => void;
+  close: () => void;
+}
+
+async function mountWiredWebConversation(connection: "same-origin" | "lan-http") {
+  const encoder = new TextEncoder();
+  const sseStreams: WireSseStream[] = [];
+  let failLiveCount = 0;
+  let failLiveMode: "none" | "reject-once" | "reject-always" | "hang" = "none";
+
+  const jsonResponse = (data: unknown, status = 200) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+
+  const transport = vi.fn<typeof fetch>(async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/web/v1/info")) {
+      return jsonResponse({
+        protocolVersion: 1,
+        conversationProtocolVersion: 2,
+        transport: "lan",
+        capabilities: { read: true, send: true, approve: true },
+      });
+    }
+    if (url.includes("/api/web/v1/access")) {
+      return jsonResponse({
+        status: "approved",
+        protocolVersion: 2,
+        csrfToken: "synthetic",
+        bootId: "boot",
+        bearerToken: "synthetic-lan-token",
+        experimentalEnabled: true,
+        device: { id: "paired-browser", send: true, approve: true, manage: true },
+      });
+    }
+    if (url.includes("/api/web/v1/catalog")) {
+      return jsonResponse({
+        indexEnabled: true,
+        sessions: ["first", "second"].map((sessionId) => ({
+          id: sessionId,
+          agent: "claude-code",
+          workspace_id: "workspace",
+          availability: "readable",
+          archived: false,
+          sidechain: false,
+        })),
+      });
+    }
+    if (url.includes("/api/web/v1/events")) {
+      return jsonResponse(page("first history"));
+    }
+    if (url.includes("/api/web/v1/live")) {
+      if (failLiveMode === "reject-once") {
+        failLiveMode = "none";
+        failLiveCount++;
+        return jsonResponse({ error: "request_failed" }, 503);
+      }
+      if (failLiveMode === "reject-always") {
+        failLiveCount++;
+        return jsonResponse({ error: "request_failed" }, 503);
+      }
+      if (failLiveMode === "hang") {
+        failLiveCount++;
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      }
+      return jsonResponse(live("first"));
+    }
+    if (url.includes("/api/web/v1/stream")) {
+      let streamController!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          streamController = ctrl;
+        },
+      });
+      sseStreams.push({
+        push: (chunk) => streamController.enqueue(encoder.encode(chunk)),
+        close: () => streamController.close(),
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    return jsonResponse({});
+  });
+
+  const client = new WebClient(
+    transport,
+    connection === "lan-http"
+      ? { type: "lan-http", origin: "http://192.168.1.25:4321" }
+      : { type: "same-origin" },
+  );
+  const currentRef: { current: SessionController | undefined } = { current: undefined };
+
+  function Harness() {
+    const controller = useSessionController({ client, embedded: true });
+    useLayoutEffect(() => {
+      currentRef.current = controller;
+    });
+    return (
+      <SessionReader
+        session={controller}
+        agent="Claude Code"
+        addContextLabel="Add context"
+        explainReason={(reason) => reason}
+        composerBanner={false}
+        queue={{}}
+        Transcript={() => null}
+        Operations={() => null}
+        Composer={() => null}
+        ContextUsage={() => null}
+      />
+    );
+  }
+
+  render(<Harness />);
+  const controller = () => currentRef.current!;
+  await waitFor(() => expect(controller().sessions).toHaveLength(2));
+
+  await act(async () => {
+    await controller().choose("first");
+  });
+  await waitFor(() => expect(sseStreams.length).toBeGreaterThanOrEqual(1));
+
+  const sessionStream = () => sseStreams[sseStreams.length - 1]!;
+  const pushSnapshotAndReady = async (seq: number) => {
+    const eventData = JSON.stringify({
+      protocolVersion: 2,
+      subscriptionId: "first",
+      sessionId: "first",
+      runtimeBootId: "runtime",
+      epoch: "epoch",
+      seq,
+      cursor: `cursor-${seq}`,
+      type: "snapshot",
+      payload: { live: live("first", seq + 1) },
+    });
+    await act(async () => {
+      sessionStream().push(
+        `event: session-event\ndata: ${eventData}\n\nevent: session-ready\ndata: ${JSON.stringify({ cursor: `cursor-${seq}` })}\n\n`,
+      );
+      await Promise.resolve();
+    });
+  };
+
+  await pushSnapshotAndReady(0);
+  await waitFor(() => expect(controller().online).toBe(true));
+
+  return {
+    client,
+    controller,
+    sessionStream,
+    setLiveFailureMode(mode: typeof failLiveMode) {
+      failLiveMode = mode;
+    },
+    getLiveFailures: () => failLiveCount,
+    bannerText: () => webLayoutCopy[controller().locale].connectionLost,
+  };
+}
+
+describe.each(["same-origin", "lan-http"] as const)(
+  "production WebClient SSE wire path (%s)",
+  (connection) => {
+    it("preserves immediate offline and exact 2s banner on real SSE stream EOF", async () => {
+      const host = await mountWiredWebConversation(connection);
+      vi.useFakeTimers();
+
+      await act(async () => {
+        host.sessionStream().close();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(host.controller().online).toBe(false);
+      expect(host.controller().streamReconnecting).toBe(true);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_999);
+      });
+      expect(screen.queryByText(host.bannerText())).toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(screen.getByText(host.bannerText())).toBeVisible();
+    });
+
+    it("keeps healthy idle paired-web connection online after one transient 503 while SSE delivers heartbeats", async () => {
+      const host = await mountWiredWebConversation(connection);
+      vi.useFakeTimers();
+
+      host.setLiveFailureMode("reject-once");
+      await act(async () => {
+        await host.controller().refresh(false);
+      });
+      expect(host.controller().online).toBe(true);
+
+      // SSE delivers valid heartbeat comments, but no user actions or session events occur.
+      await act(async () => {
+        host.sessionStream().push(": heartbeat\n\n");
+        await vi.advanceTimersByTimeAsync(12_000);
+      });
+
+      expect(host.controller().online).toBe(true);
+      expect(host.controller().streamReconnecting).toBe(false);
+      expect(screen.queryByText(host.bannerText())).toBeNull();
+    });
+
+    it("confirms silent SSE unreachability promptly via bounded probes when remote stays down", async () => {
+      const host = await mountWiredWebConversation(connection);
+      vi.useFakeTimers();
+
+      // SSE hangs silently (no EOF), remote HTTP starts rejecting persistently.
+      host.setLiveFailureMode("reject-always");
+      await act(async () => {
+        await host.controller().refresh(false);
+      });
+      // First 503 is still treated as transient (no single-fail immediate flip).
+      expect(host.controller().online).toBe(true);
+
+      // Bounded active confirmation probes confirm persistent failure at 2s (far faster than 8s).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+      expect(host.controller().online).toBe(false);
+      expect(host.getLiveFailures()).toBeGreaterThanOrEqual(3);
+
+      // 2s SessionReader debounce surfaces the connection-lost banner.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(screen.getByText(host.bannerText())).toBeVisible();
+
+      // Recovery restores online immediately and clears banner.
+      host.setLiveFailureMode("none");
+      await act(async () => {
+        await host.controller().refresh(false);
+      });
+      expect(host.controller().online).toBe(true);
+      expect(screen.queryByText(host.bannerText())).toBeNull();
+    });
+
+    it("degrades within the 8s window even when silent SSE is followed by hanging HTTP probes", async () => {
+      const host = await mountWiredWebConversation(connection);
+      vi.useFakeTimers();
+
+      // First refresh fails, then every subsequent HTTP probe hangs without rejecting.
+      host.setLiveFailureMode("reject-once");
+      await act(async () => {
+        await host.controller().refresh(false);
+      });
+      expect(host.controller().online).toBe(true);
+
+      host.setLiveFailureMode("hang");
+      // Probe #1 aborts at 1s+3.5s=4.5s (never waiting 15s/25s); 8s window completes degradation.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(8_100);
+      });
+      expect(host.controller().online).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(screen.getByText(host.bannerText())).toBeVisible();
+    });
+  },
+);

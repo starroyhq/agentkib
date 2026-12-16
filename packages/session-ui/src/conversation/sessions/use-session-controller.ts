@@ -401,10 +401,6 @@ export function useSessionController<Words extends ControllerWords>(
     },
     [retryAction],
   );
-  const { setOnline, recordTransientFailure } = useOnlineDegradation(
-    retention,
-    setConnectionNotice,
-  );
   const generation = useRef(0);
   const earlierFlight = useRef<EarlierHistoryFlight>(undefined);
   const pageValue = useRef<ConversationEventPage | undefined>(undefined);
@@ -504,6 +500,8 @@ export function useSessionController<Words extends ControllerWords>(
     accessRef = useRef<Access | undefined>(undefined),
     scroll = useRef<HTMLElement>(null),
     mutating = useRef<SessionMutation>(false);
+  const net = useOnlineDegradation(client, selection, generation, retention, setConnectionNotice);
+  const { setOnline } = net;
   const { continuationDraft, takeContinuationDraft } = useContinuationDraft(selection, generation);
   const earlierAnchor = useRef<{ scope: EarlierHistoryFlight; restore: () => void }>(undefined);
   useLayoutEffect(() => {
@@ -903,11 +901,12 @@ export function useSessionController<Words extends ControllerWords>(
         setControlReady(false);
         setError(true);
         if (unsupported) setOnline(false);
-        else recordTransientFailure();
+        else net.recordTransientFailure(g);
       }
     },
-    [clear, client, isLan, recordTransientFailure, setOnline, setControlReady, sessionImages],
+    [clear, client, isLan, net, setOnline, setControlReady, sessionImages],
   );
+  useEffect(() => net.registerFatalProbeError(fail), [net, fail]);
   const history = useSessionHistoryRead({
     client,
     excludedIds,
@@ -1901,7 +1900,7 @@ export function useSessionController<Words extends ControllerWords>(
       const pendingScope = durableScope.current;
       if (pendingScope) durablePending.current = readPending(pendingScope);
       const warm =
-        cachedPage && scope && !refreshRequired.current && !hasDurablePending(id)
+        net.isOnline() && cachedPage && scope && !refreshRequired.current && !hasDurablePending(id)
           ? warmStreams.peek(scope, id)
           : undefined;
       setPage(restoreCachedConversationPage(nativeCoverage.current, cachedPage));
@@ -1922,13 +1921,14 @@ export function useSessionController<Words extends ControllerWords>(
       setNotice(undefined);
       setSettingsFeedback(undefined);
       setCatalogNotice(false);
-      if (warm) setOnline(true);
+      net.clearDegradationEvidence();
       setControlReady(false);
       streamReady.current = false;
       setError(false);
       const g = generation.current;
       const readSelection = async () => {
         if (g !== generation.current || selection.current !== id) return;
+        net.startRevalidationWatch(g);
         const wake = refreshWake.current;
         let historyScope: { epoch?: string } | undefined;
         try {
@@ -2028,6 +2028,7 @@ export function useSessionController<Words extends ControllerWords>(
       setMessage,
       setNotice,
       setOnline,
+      net,
       leaveSession,
       cancelForkNavigation,
       continuationDraft,

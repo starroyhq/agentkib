@@ -381,8 +381,7 @@ export function ProjectAgentPanel({
   const teamError = scopedTeamState.error;
 
   const openTeamPreview = useCallback(() => {
-    const readTeam = client.readTeam;
-    if (!readTeam || !agent?.sessionId || !agent.team) return;
+    if (!client.readTeam || !agent?.sessionId || !agent.team) return;
     if (
       teamSettings &&
       teamSettings.team.revision === agent.team.revision &&
@@ -406,7 +405,7 @@ export function ProjectAgentPanel({
       loading: true,
       error: undefined,
     }));
-    void readTeam(agent.sessionId, controller.signal).then(
+    void client.readTeam(agent.sessionId, controller.signal).then(
       (loaded) => {
         if (controller.signal.aborted || teamSelectedRef.current !== selected) return;
         setTeamState({
@@ -427,7 +426,7 @@ export function ProjectAgentPanel({
         }));
       },
     );
-  }, [agent, client.readTeam, locale, selected, teamSettings]);
+  }, [agent, client, locale, selected, teamSettings]);
 
   const workerModels = useMemo(() => {
     const map = new Map<string, string>();

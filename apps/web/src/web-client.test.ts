@@ -624,6 +624,28 @@ describe("WebClient transport boundaries", () => {
     expect(JSON.parse(write.body)).toEqual(body);
   });
 
+  it("reads Project Agent team template settings via WebClient.readTeam as a read-only GET query", async () => {
+    const teamSettings = {
+      team: { revision: 1, teamRevision: 1, templateId: null, tier: null, positions: [] },
+      templates: [],
+      suggestions: [],
+    };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(json(access))
+      .mockResolvedValueOnce(json(teamSettings));
+    const client = new WebClient(transport);
+    await client.access();
+    await expect(client.readTeam("lead with space")).resolves.toEqual(teamSettings);
+
+    const [path, init] = transport.mock.calls[1]!;
+    expect(path.split("?")[0]).toContain("/managed/project-agent");
+    const params = new URLSearchParams(path.split("?")[1]);
+    expect(params.get("sessionId")).toBe("lead with space");
+    expect(params.get("operation")).toBe("lead-team-template");
+    expect(init.body).toBeUndefined();
+  });
+
   it.each([
     [403, REMOTE_ERROR_CODES.permissionDenied, "not-dispatched"],
     [409, REMOTE_ERROR_CODES.accessChanged, "unknown"],

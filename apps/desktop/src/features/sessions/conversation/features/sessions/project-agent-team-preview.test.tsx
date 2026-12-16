@@ -12,6 +12,7 @@ import {
   type ProjectAgentPanelClient,
   type SessionPlatform,
 } from "@agentkib/session-ui";
+import { REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT } from "@agentkib/runtime-protocol";
 import type { ProjectAgentTeamSettings } from "@agentkib/web-client";
 import { Button } from "@agentkib/ui/button";
 import { Input } from "@agentkib/ui/input";
@@ -22,7 +23,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Switch } from "@/components/ui/switch";
 import { Dialog as SessionDialog } from "../../components/dialog";
+import { desktopProjectAgentClient } from "./project-agent-adapter";
 import fixture from "../../../../../../../../packages/runtime-protocol/test/fixtures/project-agent-team-template.json";
+
+const claudeRequest = vi.hoisted(() => vi.fn());
+vi.mock("@/core/desktop", () => ({
+  desktopApi: () => ({ claude: { request: claudeRequest } }),
+}));
 
 const settingsFixture = fixture.settings as ProjectAgentTeamSettings;
 const freeSettingsFixture: ProjectAgentTeamSettings = {
@@ -480,5 +487,82 @@ describe("D1 shared preview dialog & ProjectAgentPanel wide/narrow integration",
     const dialog = screen.getByRole("dialog", { name: "团队模板" });
     expect(within(dialog).getByText("共用标题 · 1111")).toBeVisible();
     expect(within(dialog).getByText("共用标题 · 2222")).toBeVisible();
+  });
+});
+
+describe("Desktop adapter readTeam wiring & host capability gating (F1)", () => {
+  afterEach(() => {
+    cleanup();
+    claudeRequest.mockReset();
+  });
+
+  it("exposes every required ProjectAgentPanelClient runtime method including readTeam on desktopProjectAgentClient", () => {
+    expect(typeof desktopProjectAgentClient.projectAgent).toBe("function");
+    expect(typeof desktopProjectAgentClient.manageProjectAgent).toBe("function");
+    expect(typeof desktopProjectAgentClient.designateWithWorkspaceResume).toBe("function");
+    expect(typeof desktopProjectAgentClient.readTeam).toBe("function");
+  });
+
+  it("renders the entry via real desktopProjectAgentClient only on click-to-read without prefetch or writes", async () => {
+    claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
+      if (params.operation === "lead-status") return fixture.freeOverview;
+      if (params.operation === REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT.readOperation) {
+        return freeSettingsFixture;
+      }
+      throw new Error(`Unexpected desktop operation: ${String(params.operation)}`);
+    });
+
+    render(
+      wrapDesktop(
+        <ProjectAgentPanel
+          locale="zh-CN"
+          selected={fixture.readQuery.sessionId}
+          choose={vi.fn()}
+          formatCatalogTime={(t) => t}
+          client={desktopProjectAgentClient}
+        />,
+      ),
+    );
+
+    await screen.findByText("团队模板");
+    // Before clicking Preview, only lead-status may be called (zero readTeam prefetch).
+    expect(claudeRequest.mock.calls).toEqual([
+      [{ operation: "lead-status", sessionId: fixture.readQuery.sessionId }],
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "预览" }));
+    const dialog = await screen.findByRole("dialog", { name: "团队模板" });
+    expect(dialog).toBeVisible();
+    expect(claudeRequest.mock.calls).toEqual([
+      [{ operation: "lead-status", sessionId: fixture.readQuery.sessionId }],
+      [
+        {
+          operation: REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT.readOperation,
+          sessionId: fixture.readQuery.sessionId,
+        },
+      ],
+    ]);
+  });
+
+  it("hides the entry via desktopProjectAgentClient when the host omits agent.team", async () => {
+    claudeRequest.mockResolvedValue(fixture.oldHost.overview);
+
+    render(
+      wrapDesktop(
+        <ProjectAgentPanel
+          locale="zh-CN"
+          selected={fixture.readQuery.sessionId}
+          choose={vi.fn()}
+          formatCatalogTime={(t) => t}
+          client={desktopProjectAgentClient}
+        />,
+      ),
+    );
+
+    await screen.findByText("项目 Agent");
+    expect(screen.queryByText("团队模板")).toBeNull();
+    expect(claudeRequest.mock.calls).toEqual([
+      [{ operation: "lead-status", sessionId: fixture.readQuery.sessionId }],
+    ]);
   });
 });

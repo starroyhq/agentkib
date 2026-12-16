@@ -1,5 +1,5 @@
-// Salvaged from feat/team-template-interfaces (0cd796e39) and extended for D1 7-tier preview
-// per designs/architecture/2026-12-15-team-template-path.md and designs/ui-spec/team-template/README.md.
+// Four-locale copy for the D1 7-tier preview aligned with the projectAgentTeamTemplate contract
+// in packages/runtime-protocol/remote-contract.json. Internal UI spec notes are outside this repo.
 import { normalizeProjectAgentLocale } from "../../project-agent-reasons";
 
 export interface ProjectAgentTeamCopy {

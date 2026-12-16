@@ -85,6 +85,7 @@ export * from "./user-todo";
 import { sessionMessageRequestText } from "./message-text";
 import {
   projectAgentAssignmentPath,
+  readProjectAgentTeam,
   verifyProjectAgentAssignment,
   type ManageProjectAgentInput,
   type ProjectAgentAssignWorkersResult,
@@ -1440,6 +1441,10 @@ export class WebClient {
       undefined,
       signal,
     );
+  }
+  /** Read-only team template settings for a Project Agent lead session. */
+  readTeam(sessionId: string, signal?: AbortSignal) {
+    return readProjectAgentTeam(this, sessionId, signal);
   }
   /**
    * Sets a Project Agent up, changes its settings, pauses, resumes or ends it, or lets one of its

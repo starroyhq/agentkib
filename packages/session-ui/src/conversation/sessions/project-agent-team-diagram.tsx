@@ -1,6 +1,8 @@
-// Salvaged from feat/team-template-interfaces (0cd796e39) and rebuilt for D1:
-// fixed workflow rule staging (no coverage-based tier jumping) and fresh draft boundary
-// calculation separated from saved presence per designs/architecture/2026-12-15-team-template-path.md.
+// D1 7-tier preview diagram aligned with the projectAgentTeamTemplate contract in
+// packages/runtime-protocol/remote-contract.json (and fixture
+// packages/runtime-protocol/test/fixtures/project-agent-team-template.json): fixed workflow rule
+// staging (no coverage-based tier jumping) and draft boundary separated from saved presence.
+// Internal product design notes are maintained outside this repository.
 import { ArrowDown } from "lucide-react";
 import type { ProjectAgentTeamSuggestion } from "@agentkib/web-client";
 import { normalizeProjectAgentLocale } from "../../project-agent-reasons";

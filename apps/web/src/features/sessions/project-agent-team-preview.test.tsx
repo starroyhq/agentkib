@@ -4,13 +4,20 @@ import "@testing-library/jest-dom/vitest";
 import {
   ProjectAgentPanel,
   ProjectAgentTeamPreviewDialog,
+  SessionOperations,
   WorkerDisplayNameProvider,
   type ProjectAgentPanelClient,
 } from "@agentkib/session-ui";
-import type { ProjectAgentTeamSettings } from "@agentkib/web-client";
+import {
+  WebClient,
+  sessionProviderDeclaration,
+  type ProjectAgentTeamSettings,
+} from "@agentkib/web-client";
 import { cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "@/features/conversation/web-reader-test-utils";
+import { dictionaries } from "@/features/conversation/i18n";
+import type { useSession } from "@/features/conversation/web-session-context";
 import fixture from "../../../../../packages/runtime-protocol/test/fixtures/project-agent-team-template.json";
 
 const settingsFixture = fixture.settings as ProjectAgentTeamSettings;
@@ -139,5 +146,119 @@ describe("Paired Web team template 7-tier dynamic preview (D1)", () => {
     expect(closing).toHaveTextContent("前端工程师");
     expect(closing).toHaveTextContent("网页交互会话");
     expect(closing).not.toHaveTextContent("架构边界会话");
+  });
+});
+
+describe("Paired Web production WebClient + SessionOperations wiring (F1)", () => {
+  afterEach(cleanup);
+
+  function jsonResponse(body: unknown) {
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  function makeWebSession(client: WebClient) {
+    return {
+      client,
+      selected: fixture.readQuery.sessionId,
+      current: {
+        id: fixture.readQuery.sessionId,
+        agent: "codex",
+        projectAgent: { lead: true, worker: false },
+      },
+      locale: "zh-CN",
+      online: true,
+      busy: false,
+      access: {
+        status: "approved",
+        bootId: "boot",
+        device: {
+          id: "device",
+          name: "Browser",
+          accessMode: "full",
+          send: true,
+          approve: true,
+          manage: true,
+          advancedControl: true,
+        },
+      },
+      capabilities: {
+        sessionId: fixture.readQuery.sessionId,
+        features: {},
+        provider: {
+          ...sessionProviderDeclaration("codex")!,
+          projectAgent: { lead: true, worker: false },
+        },
+      },
+      choose: vi.fn(),
+      formatCatalogTime: (t: string) => t,
+      setModal: vi.fn(),
+      refresh: vi.fn(),
+      t: dictionaries["zh-CN"],
+    } as unknown as ReturnType<typeof useSession> & { t: (typeof dictionaries)["zh-CN"] };
+  }
+
+  it("exposes WebClient.readTeam and opens the preview via SessionOperations with on-demand GET only", async () => {
+    const transport = vi.fn<typeof fetch>(async (input) => {
+      const path = String(input);
+      const query = new URLSearchParams(path.split("?")[1] ?? "");
+      if (query.get("operation") === "lead-team-template") {
+        return jsonResponse(freeSettingsFixture);
+      }
+      return jsonResponse(fixture.freeOverview);
+    });
+    const webClient = new WebClient(transport);
+    expect(typeof webClient.readTeam).toBe("function");
+
+    render(
+      withDisplayNames(
+        <SessionOperations
+          open
+          onOpenChange={vi.fn()}
+          session={makeWebSession(webClient)}
+          projectAgentClient={webClient}
+          ExecutionControls={({ shortcuts }) => <section>{shortcuts}</section>}
+        />,
+      ),
+    );
+
+    await screen.findByText("团队模板");
+    // Only the initial overview read should have happened prior to clicking Preview.
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(String(transport.mock.calls[0]![0])).not.toContain("lead-team-template");
+
+    fireEvent.click(screen.getByRole("button", { name: "预览" }));
+    const dialog = await screen.findByRole("dialog", { name: "团队模板" });
+    expect(dialog).toBeVisible();
+    expect(transport).toHaveBeenCalledTimes(2);
+    const [teamInput, teamInit] = transport.mock.calls[1]!;
+    const teamPath = String(teamInput);
+    expect(teamPath).toContain("/managed/project-agent?");
+    expect(new URLSearchParams(teamPath.split("?")[1]).get("operation")).toBe("lead-team-template");
+    expect(teamInit?.body).toBeUndefined();
+  });
+
+  it("hides the preview entry via real WebClient + SessionOperations when the host omits agent.team", async () => {
+    const transport = vi.fn<typeof fetch>(async () => jsonResponse(fixture.oldHost.overview));
+    const webClient = new WebClient(transport);
+
+    render(
+      withDisplayNames(
+        <SessionOperations
+          open
+          onOpenChange={vi.fn()}
+          session={makeWebSession(webClient)}
+          projectAgentClient={webClient}
+          ExecutionControls={({ shortcuts }) => <section>{shortcuts}</section>}
+        />,
+      ),
+    );
+
+    await screen.findByText("项目 Agent");
+    expect(screen.queryByText("团队模板")).toBeNull();
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(String(transport.mock.calls[0]![0])).not.toContain("lead-team-template");
   });
 });

@@ -265,7 +265,18 @@ export function projectTeamPreview(
   const availableTiers = template.tiers.map(({ workers }) => workers).sort((a, b) => a - b);
   const quickTiers = QUICK_TIER_ANCHORS.filter((anchor) => availableTiers.includes(anchor));
   const tier = pickTemplateTier(template, input.tier);
-  const tierPositionIds = tier?.positions ?? [];
+  if (!tier) {
+    return {
+      mode: "free",
+      availableTiers: [],
+      quickTiers: [],
+      isDirty: savedTeam.templateId !== null,
+      stages: [],
+      closingPositions: [],
+      leadSummary: emptyLeadSummary(),
+    };
+  }
+  const tierPositionIds = tier.positions;
   const tierPositionIdSet = new Set(tierPositionIds);
   const sameAsSavedTemplate = savedTeam.templateId === template.templateId;
 

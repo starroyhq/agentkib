@@ -401,6 +401,7 @@ export function InsightsPage({
                 baselinePoints={baselinePoints}
                 metric={metric}
                 metricLabel={metricLabels[metric]}
+                today={day}
                 granularity={
                   range === "all"
                     ? "month"

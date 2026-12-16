@@ -26,6 +26,8 @@ export interface TrendAverage14 {
   dailyAverage: number | null;
   scaledBaseline: number | null;
   rollingValues: Array<number | null>;
+  /** Per-bucket 14-day baseline scaled to each bucket's natural calendar length (1 / 7 / 28-31 days). */
+  baselineValues: Array<number | null>;
 }
 
 function localDay(value: string): Date | null {
@@ -161,14 +163,13 @@ export function computeTrendAverage14(
       dailyAverage: null,
       scaledBaseline: null,
       rollingValues: series.map(() => null),
+      baselineValues: series.map(() => null),
     };
   }
   const trailing14Dates = sortedDates.slice(-14);
   const dailyAverage =
     trailing14Dates.reduce((sum, day) => sum + (dailyMap.get(day) ?? 0), 0) /
     trailing14Dates.length;
-  const scaleFactor = granularity === "day" ? 1 : granularity === "week" ? 7 : 30;
-  const scaledBaseline = dailyAverage > 0 ? dailyAverage * scaleFactor : null;
 
   const rollingValues = series.map((bucket) => {
     if (granularity !== "day" || bucket.value === null) return null;
@@ -188,10 +189,31 @@ export function computeTrendAverage14(
     return count > 0 ? sum / count : null;
   });
 
+  const baselineValues: Array<number | null> =
+    dailyAverage <= 0
+      ? series.map(() => null)
+      : granularity === "day"
+        ? rollingValues
+        : series.map(
+            (bucket, index) =>
+              dailyAverage *
+              inspectTrendBucket(bucket, granularity, index, series.length).expectedDays,
+          );
+
+  const scaledBaseline =
+    dailyAverage <= 0
+      ? null
+      : granularity === "day"
+        ? dailyAverage
+        : granularity === "week"
+          ? dailyAverage * 7
+          : (baselineValues.at(-1) ?? dailyAverage * 30);
+
   return {
     dailyAverage: dailyAverage > 0 ? dailyAverage : null,
     scaledBaseline,
     rollingValues,
+    baselineValues,
   };
 }
 

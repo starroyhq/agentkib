@@ -188,5 +188,14 @@ describe("trend chart scale, partial buckets, and 14-day baseline", () => {
     const avg = computeTrendAverage14(pts, "tokens", "week", weekly);
     expect(avg.dailyAverage).toBe(100);
     expect(avg.scaledBaseline).toBe(700);
+    expect(avg.baselineValues).toEqual(weekly.map(() => 700));
+  });
+
+  it("scales month-granularity 14-day baseline by each calendar month's actual days", () => {
+    const pts = days("2026-01-01", "2026-03-31", 100);
+    const monthly = buildTrendSeries(pts, "tokens", "month");
+    const avg = computeTrendAverage14(pts, "tokens", "month", monthly);
+    expect(avg.dailyAverage).toBe(100);
+    expect(avg.baselineValues).toEqual([3100, 2800, 3100]);
   });
 });

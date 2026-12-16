@@ -65,6 +65,7 @@ import {
   type CheckoutWorkspace,
 } from "./git-checkouts";
 import { projectCatalog } from "./sessions/scoped-catalog";
+import { recentCatalogRows } from "./sessions/catalog-window";
 import type { ConversationReadStates } from "./conversation-read-state";
 
 type Device = {
@@ -1146,6 +1147,7 @@ export class RemoteAgent {
         const registrations = this.store.workspaces.registrations();
         const workspaces = new Set(registrations.map(({ id }) => id));
         const projected = projectCatalog(catalog, { workspaces, agents }, registrations);
+        const sessions = recentCatalogRows(projected.sessions);
         const version =
           !legacyCatalogResponse &&
           ownershipComplete &&
@@ -1157,9 +1159,10 @@ export class RemoteAgent {
           this.#recordCatalogCheckout(revision, input, facts, checkedAt)
             ? catalogVersion()
             : undefined;
-        this.readStates?.touchCatalogObservation?.(peerId, projected.sessions);
+        this.readStates?.touchCatalogObservation?.(peerId, sessions);
         return {
           ...projected,
+          sessions,
           complete: !projected.incompleteSources?.length,
           ...(catalog.sourceIssues && { sourceIssues: projected.sourceIssues ?? [] }),
           ...(version && { catalogVersion: version }),
@@ -1314,10 +1317,7 @@ export class RemoteAgent {
   }
   async #indexedSessions(workspaceIds: string[]) {
     const sessions: ReturnType<BackendStore["sessions"]["list"]> = [];
-    for (const id of workspaceIds) {
-      sessions.push(...(await this.index.read(id)));
-      if (sessions.length > catalogRowLimit) throw new Error("response-too-large");
-    }
+    for (const id of workspaceIds) for (const row of await this.index.read(id)) sessions.push(row);
     try {
       return await projectPairedManagedSessions(
         this.store,

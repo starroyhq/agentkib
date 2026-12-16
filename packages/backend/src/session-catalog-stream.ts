@@ -19,6 +19,7 @@ import {
   CATALOG_LEAD_SUMMARIES,
   type CatalogLeadSummaries,
 } from "./sessions/catalog-lead-summaries";
+import { recentCatalogRows } from "./sessions/catalog-window";
 
 const CATALOG_SETTLE_MS = 2_500;
 const CATALOG_ACTIVITY_WINDOW_MS = 100;
@@ -227,6 +228,15 @@ export class SessionCatalogRead {
           result = { ...value, sessions: projectReadState(value.sessions, readerScope) };
           finishCatalogReadStage("projection", startedAt);
         }
+        // The shared projection also serves scope checks, admission and task summaries.
+        // Only the directory and its reconciliation stream use a recent window.
+        if (
+          !fresh &&
+          (display || caller === "stream-reconcile") &&
+          isCatalogRecord(result) &&
+          Array.isArray(result.sessions)
+        )
+          result = { ...result, sessions: recentCatalogRows(result.sessions) };
         const scope = confirmScope();
         let leadSummaries: CatalogLeadSummaries | undefined;
         if (isCatalogRecord(result) && CATALOG_LEAD_SUMMARIES in result) {

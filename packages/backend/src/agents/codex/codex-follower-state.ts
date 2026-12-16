@@ -1,3 +1,4 @@
+import { CODEX_RULE_ARGUMENT_LIMIT, longCommandDecisions } from "./long-command-approval";
 import { randomUUID } from "node:crypto";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import { codexItemTool } from "../../conversation-tools";
@@ -178,7 +179,7 @@ export class CodexFollowerState {
       requests.some(
         (request) =>
           isRecord(request) &&
-          managedRequestKey(request.id) === managedRequestKey(requestId) &&
+          request.id === requestId &&
           isRecord(request.params) &&
           request.params.turnId === turnId &&
           request.params.threadId === this.conversationId,
@@ -197,9 +198,8 @@ export class CodexFollowerState {
       const method = request.method;
       const params = structuredClone(request.params);
       if (
-        !["item/commandExecution/requestApproval", "item/fileChange/requestApproval"].includes(
-          String(method),
-        ) ||
+        (method !== "item/commandExecution/requestApproval" &&
+          method !== "item/fileChange/requestApproval") ||
         params.threadId !== this.conversationId ||
         params.turnId !== turnId ||
         !validRequestId(request.id)
@@ -222,7 +222,7 @@ export class CodexFollowerState {
         projectFollowerApproval(
           request.id,
           turnId,
-          String(method),
+          method,
           params,
           controls && this.#status !== "unsupported",
         ),
@@ -896,12 +896,6 @@ function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function managedRequestKey(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
-  return "";
-}
-
 function validRequestId(value: unknown): boolean {
   return (
     (typeof value === "string" && value.length > 0 && Buffer.byteLength(value, "utf8") <= 256) ||
@@ -968,6 +962,10 @@ function projectFollowerApproval(
   controls: boolean,
 ): JsonRecord {
   const commandRequest = method === "item/commandExecution/requestApproval";
+  const ruleArgumentFits = (value: unknown) => bounded(value, CODEX_RULE_ARGUMENT_LIMIT);
+  const degraded = commandRequest
+    ? longCommandDecisions(details, (argument) => !ruleArgumentFits(argument))
+    : undefined;
   const validMetadata =
     !commandRequest ||
     ((details.kind == null || details.kind === "command") &&
@@ -980,11 +978,12 @@ function projectFollowerApproval(
         (Array.isArray(details.proposedExecpolicyAmendment) &&
           details.proposedExecpolicyAmendment.length > 0 &&
           details.proposedExecpolicyAmendment.length <= 100 &&
-          details.proposedExecpolicyAmendment.every((item) => bounded(item, 4096)))));
+          details.proposedExecpolicyAmendment.every(ruleArgumentFits))));
   const complete = commandRequest
-    ? bounded(details.command, 16 * 1024) &&
-      Boolean((details.command as string).trim()) &&
-      absolutePath(details.cwd)
+    ? degraded !== undefined ||
+      (bounded(details.command, 16 * 1024) &&
+        Boolean(details.command.trim()) &&
+        absolutePath(details.cwd))
     : method === "item/fileChange/requestApproval" &&
       Array.isArray(details.changes) &&
       details.changes.length > 0 &&
@@ -1017,12 +1016,11 @@ function projectFollowerApproval(
   const offered = Array.isArray(details.availableDecisions)
     ? details.availableDecisions
     : ["accept", "decline", "cancel"];
-  const decisions = offered.filter((value) =>
-    ["accept", "decline", "cancel"].includes(String(value)),
-  );
+  const decisions =
+    degraded ?? offered.filter((value) => ["accept", "decline", "cancel"].includes(String(value)));
   const supported =
     validDecisions &&
-    validMetadata &&
+    (validMetadata || degraded !== undefined) &&
     validRequestId(requestId) &&
     controls &&
     complete &&
@@ -1052,10 +1050,14 @@ function projectFollowerApproval(
     availableDecisions: supported ? decisions : [],
     supported,
     unsupportedReason,
-    unsupportedMetadata,
+    unsupportedMetadata:
+      supported && degraded
+        ? [{ field: "proposedExecpolicyAmendment", type: "array" }]
+        : unsupportedMetadata,
     proposedExecpolicyAmendment:
       commandRequest && validMetadata ? (details.proposedExecpolicyAmendment ?? null) : null,
-    environmentId: commandRequest && validMetadata ? (details.environmentId ?? null) : null,
+    environmentId:
+      commandRequest && (validMetadata || degraded) ? (details.environmentId ?? null) : null,
   };
 }
 

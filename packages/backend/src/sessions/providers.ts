@@ -7,7 +7,13 @@ import type {
   LocalAgentAccountStatus,
 } from "../local-runtime-ipc";
 import { userHome } from "../mcp-config-read";
-import { accountBlocking, type AccountRuntime, withAccountLaunch } from "./account-blocking";
+import {
+  accountBlocking,
+  AccountLoginBlocked,
+  type AccountRuntime,
+  withAccountHandoff,
+  withAccountLaunch,
+} from "./account-blocking";
 import { launchAccountTerminal } from "./interactive-terminal";
 import type { ProviderPolicy } from "./provider-policy";
 import {
@@ -165,28 +171,37 @@ type AccountAdapter = {
 
 const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter> = {
   codex: {
-    async status({ environment }) {
+    async status({ environment, runtime }) {
       const executable = codexExecutable(environment);
       if (!path.isAbsolute(codexSessionHome(environment)))
         return { state: "unknown", loginAvailable: false };
       return {
         state: executable ? await readCodexAccountState(executable, environment) : "unknown",
-        loginAvailable: executable !== null,
+        loginAvailable: executable !== null && !!runtime.accountBlock,
       };
     },
-    login: ({ commands, environment }, assertEnabled) =>
-      launchAccountTerminal(commands, environment, () => {
-        assertEnabled();
-        const executable = codexExecutable(environment);
-        const home = codexSessionHome(environment);
-        if (!executable || !path.isAbsolute(home)) throw new Error("account_unavailable");
-        return {
-          executable,
-          arguments: ["login"],
-          cwd: userHome(environment),
-          environment: { CODEX_HOME: home },
-        };
-      }),
+    login: ({ commands, environment, runtime }, assertEnabled) =>
+      launchAccountTerminal(
+        commands,
+        environment,
+        async () => {
+          assertEnabled();
+          const executable = codexExecutable(environment);
+          const home = codexSessionHome(environment);
+          if (!executable || !path.isAbsolute(home) || !runtime.accountBlock)
+            throw new Error("account_unavailable");
+          const blocked = await runtime.accountBlock();
+          assertEnabled();
+          if (blocked) throw new AccountLoginBlocked(blocked.reason);
+          return {
+            executable,
+            arguments: ["login"],
+            cwd: userHome(environment),
+            environment: { CODEX_HOME: home },
+          };
+        },
+        (handoff) => withAccountHandoff(runtime, handoff),
+      ),
   },
   "claude-code": {
     async status({ commands, environment }) {
@@ -275,7 +290,16 @@ export async function requestProviderAccount(
     if (!enabled()) return { state: "unknown", loginAvailable: false };
     const status = await adapter.status(context);
     if (!enabled()) return { state: "unknown", loginAvailable: false };
-    const blocking = status.blocking ?? accountBlocking(runtime);
+    let blocking = status.blocking ?? accountBlocking(runtime);
+    if (!blocking && status.loginAvailable && runtime.accountBlock) {
+      try {
+        const native = await runtime.accountBlock();
+        if (!enabled()) return { state: "unknown", loginAvailable: false };
+        blocking = accountBlocking(runtime) ?? native;
+      } catch {
+        return { state: enabled() ? status.state : "unknown", loginAvailable: false };
+      }
+    }
     return blocking ? { ...status, loginAvailable: false, blocking } : status;
   }
   await withAccountLaunch(runtime, enabled, (check) => adapter.login(context, check));

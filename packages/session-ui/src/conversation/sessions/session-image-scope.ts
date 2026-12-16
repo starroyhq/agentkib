@@ -209,6 +209,9 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
   function sessionImageRevision(client: WebClient) {
     return owner && owner.client === client ? revision : -1;
   }
+  function needsFreshSessionImageAccess(client: WebClient) {
+    return owner?.client === client && owner.readAfterPending;
+  }
   async function readSessionImageAccess(client: WebClient): Promise<Access> {
     const current = owner?.client === client ? owner : undefined,
       proof = revision;
@@ -244,6 +247,7 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
   }
   function acceptSessionImageAccess(client: WebClient, access: Access) {
     if (owner?.client !== client || !owner.mounts) return;
+    accessReadOrder++;
     const previous = sessionImageAccessState(client);
     const next = authority(client, access);
     const blocked =
@@ -422,6 +426,7 @@ export function createSessionImageScope(kind: SessionPlatform["kind"], readScope
     invalidateSessionImages,
     mountSessionImages,
     sessionImageRevision,
+    needsFreshSessionImageAccess,
     sessionImageAccessState,
     subscribeImageAccess,
     readSessionImageAccess,

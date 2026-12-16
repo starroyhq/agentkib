@@ -1,6 +1,13 @@
 import { useMemo, useState, type CSSProperties } from "react";
 import { createRootRoute, Outlet, useMatches, useSearch } from "@tanstack/react-router";
 import { Toaster } from "sonner";
+import { SendWhileRunningProvider } from "@agentkib/session-ui";
+import { desktopConversationRequest } from "@/core/conversation-bridge";
+import {
+  REMOTE_REQUEST_PATH,
+  type SendWhileRunning,
+  type SendWhileRunningWrite,
+} from "@agentkib/runtime-protocol";
 import { useI18n } from "@/core/useI18n";
 import { GlobalSearchDialog } from "@/features/app/GlobalSearchDialog";
 import { AppNavigationProvider } from "@/features/app/AppNavigationContext";
@@ -21,7 +28,29 @@ import { UserTodoNavigationBridge } from "@/features/sessions/UserTodoNavigation
 import { useSessionViewStore } from "@/features/sessions/session-view-store";
 import { useAppStore } from "@/stores/app-store";
 
+function desktopFollowUpPreferenceSource() {
+  return {
+    sendWhileRunningPreference: (update?: SendWhileRunningWrite, signal?: AbortSignal) =>
+      desktopConversationRequest<{ preference: SendWhileRunning | null }>(
+        REMOTE_REQUEST_PATH.sendWhileRunningPreference,
+        update,
+        signal,
+      ),
+    onSendWhileRunningChanged(listener: () => void) {
+      const preference = window.desktopConversation?.onSendWhileRunningChanged?.(listener);
+      const runtime = window.agentkibDesktop?.events?.onRuntimeStatus?.((status) => {
+        if (status.state === "ready") listener();
+      });
+      return () => {
+        preference?.();
+        runtime?.();
+      };
+    },
+  };
+}
+
 function RootLayout() {
+  const [followUpSource] = useState(desktopFollowUpPreferenceSource);
   const { tr } = useI18n();
   const matches = useMatches();
   const route = useMemo(() => routeFromMatches(matches), [matches]);
@@ -66,7 +95,9 @@ function RootLayout() {
             <DesktopConversationWindowProvider>
               <DesktopUserTodoProvider>
                 <UserTodoNavigationBridge />
-                <Outlet />
+                <SendWhileRunningProvider source={followUpSource}>
+                  <Outlet />
+                </SendWhileRunningProvider>
               </DesktopUserTodoProvider>
             </DesktopConversationWindowProvider>
           </SidebarPanelProvider>

@@ -448,6 +448,41 @@ describe("notification approval action admission", () => {
     ]);
   });
 
+  it("requires the complete card after an oversized persistence option is withdrawn", async () => {
+    const snapshot = waitingApproval();
+    await pairBoundPhone("full");
+    const old = await subscribedApproval();
+    const body = actionBody(old);
+    const [approval] = snapshot.approvals;
+    Object.assign(approval!, {
+      decisionOptions: undefined,
+      unsupportedMetadata: [{ field: "proposedExecpolicyAmendment", type: "array" }],
+      availableDecisions: ["accept", "decline", "cancel"],
+    });
+    const context = await service.notificationAlertContext(
+      service.pushTargets()[0]!,
+      waitingSession,
+      "approval",
+    );
+    expect(context).toMatchObject({ interaction: { kind: "approval", decisions: [] } });
+    expect(context).not.toHaveProperty("action");
+    expect((await request("approve", body)).data).toMatchObject({
+      error: "interaction_decision_unavailable",
+      controlOutcome: "not-dispatched",
+    });
+    expect(approvalsSent()).toEqual([]);
+    expect(
+      (
+        await request("approve", {
+          ...body,
+          requestId: "e0fddd5a-47d8-4763-a34f-5a9ab029b366",
+          pushActionToken: undefined,
+        })
+      ).status,
+    ).toBe(200);
+    expect(approvalsSent()).toEqual([expect.objectContaining({ decision: "accept" })]);
+  });
+
   it("invalidates a notification recipient context when its workspace scope changes", async () => {
     waitingApproval();
     await pairBoundPhone("full");

@@ -1,4 +1,5 @@
 import {
+  approvalRequiresFullCard,
   REMOTE_FEATURE_VERSIONS,
   sessionProviderDeclaration,
   type LiveSessionAgent,
@@ -128,6 +129,7 @@ function projectDecisions(approval: Record<string, unknown>, options: Projection
   )
     return [];
   const candidates = approvalCandidates(approval);
+  const fullCard = approvalRequiresFullCard(approval);
   return candidates.flatMap(({ id, kind, scope, label, nativeDecision }): Decision[] => {
     if (nativeDecision !== undefined && !options.extendedApproval) return [];
     if (
@@ -144,7 +146,7 @@ function projectDecisions(approval: Record<string, unknown>, options: Projection
         scope,
         ...(label !== undefined ? { label } : {}),
         available: true,
-        lockScreen: scope === "once" && (kind === "deny" || kind === "allow"),
+        lockScreen: !fullCard && scope === "once" && (kind === "deny" || kind === "allow"),
       },
     ];
   });

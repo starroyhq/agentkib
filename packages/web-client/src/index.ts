@@ -78,6 +78,11 @@ export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from 
 export { hasOnlyCatalogScanProgress, type IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";
 export {
+  DEFAULT_SEND_WHILE_RUNNING,
+  isSendWhileRunning,
+  type SendWhileRunning,
+  type SendWhileRunningWrite,
+  approvalRequiresFullCard,
   antigravityPermissionRequiresFullAccess,
   claudeModelDisplayName,
   requestClaudeUpdateSummaries,
@@ -125,6 +130,8 @@ import {
   REMOTE_HEADERS,
   REMOTE_LEGACY_CODEX,
   REMOTE_REQUEST_PATH,
+  type SendWhileRunning,
+  type SendWhileRunningWrite,
   REMOTE_ROUTE,
   REMOTE_ROUTE_BASE,
   REMOTE_ROUTE_PREFIXES,
@@ -1124,6 +1131,7 @@ export interface SessionActionResult {
   context?: unknown;
 }
 
+export { SEND_WHILE_RUNNING_CHANGED } from "@agentkib/runtime-protocol";
 export { isSessionSettingsAction, matchesSettingsAck } from "./settings-receipt";
 
 /** Trusted desktop transport. It implements the same public request projections. */
@@ -1302,6 +1310,13 @@ export class WebClient {
     );
     const { bearerToken: _credential, ...publicAccess } = result;
     return publicAccess;
+  }
+  sendWhileRunningPreference(update?: SendWhileRunningWrite, signal?: AbortSignal) {
+    return this.request<{ preference: SendWhileRunning | null }>(
+      REMOTE_REQUEST_PATH.sendWhileRunningPreference,
+      update,
+      signal,
+    );
   }
   stream(
     sessionId: string,

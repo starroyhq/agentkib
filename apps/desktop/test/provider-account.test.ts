@@ -45,7 +45,7 @@ function fixture() {
   });
   const context = {
     commands,
-    runtime: { runningSessionIds: () => [] },
+    runtime: { runningSessionIds: () => [], accountBlock: async () => undefined },
     environment: { HOME: home, CODEX_HOME: config },
     policy: { dataDir: home, isEnabled: vi.fn(() => true), launchRevision: vi.fn(() => 1) },
     launchClaude: vi.fn(async () => ({})),
@@ -86,6 +86,17 @@ it("starts Codex login in the host's scope and leaves the terminal interaction t
   expect(result.stdout.trimEnd().split("\n")).toEqual([config, home, home, "login"]);
   expect(existsSync(script())).toBe(false);
   expect(spawn.mock.calls[0]?.[2]).toMatchObject({ stdio: "ignore" });
+});
+
+it("refuses a Codex login without an account evidence reader", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const { context } = fixture();
+  const runtime = { runningSessionIds: () => [] };
+  captureTerminalScript();
+  await expect(
+    requestProviderAccount({ agent: "codex", action: "login" }, { ...context, runtime }),
+  ).rejects.toThrow("account_unavailable");
+  expect(spawn).not.toHaveBeenCalled();
 });
 
 it("rejects a failed macOS terminal handoff and removes the launcher", async () => {
@@ -152,6 +163,33 @@ it("uses Claude's existing local recovery launcher", async () => {
     requestProviderAccount({ agent: "claude-code", action: "login" }, context),
   ).resolves.toEqual({ started: "terminal" });
   expect(context.launchClaude).toHaveBeenCalledOnce();
+  expect(spawn).not.toHaveBeenCalled();
+});
+
+it("rechecks the native queue even when the previous Codex status was available", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const { context } = fixture();
+  captureTerminalScript();
+  const native = vi
+    .fn()
+    .mockResolvedValueOnce(undefined)
+    .mockResolvedValue({ reason: "codex-native-queue" });
+  const guarded = { ...context, runtime: { ...context.runtime, accountBlock: native } };
+  vi.spyOn(CodexAppServerSession, "start").mockResolvedValue({
+    request: async () => ({ account: { type: "chatgpt" } }),
+    close: async () => {},
+  } as unknown as CodexAppServerSession);
+  const request = (action: "status" | "login") =>
+    requestProviderAccount({ agent: "codex", action }, guarded);
+  await expect(request("status")).resolves.toEqual({ state: "signed-in", loginAvailable: true });
+  await expect(request("login")).rejects.toThrow("codex-native-queue");
+  await expect(request("status")).resolves.toEqual({
+    state: "signed-in",
+    loginAvailable: false,
+    blocking: { reason: "codex-native-queue" },
+  });
+  native.mockRejectedValueOnce(new Error("private native error"));
+  await expect(request("status")).resolves.toEqual({ state: "signed-in", loginAvailable: false });
   expect(spawn).not.toHaveBeenCalled();
 });
 

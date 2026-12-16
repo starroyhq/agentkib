@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { homedir, tmpdir } from "node:os";
+import os, { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
@@ -43,6 +43,7 @@ import {
   CodexAppServerSession,
   CodexAppServerTimeout,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import { expandSqliteUserHome } from "../../../packages/backend/src/agents/codex/codex-account-activity";
 import { CodexCatalogCache } from "../../../packages/backend/src/agents/codex/codex-catalog-cache";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import {
@@ -95,6 +96,8 @@ import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-sessions";
+import { requestProviderAccount } from "../../../packages/backend/src/sessions/providers";
+import * as accountTerminal from "../../../packages/backend/src/sessions/interactive-terminal";
 import { Commands } from "../../../packages/backend/src/commands";
 import { nativeBindings } from "../../../packages/backend/src/native-files";
 import { BackendStore } from "../../../packages/backend/src/store";
@@ -1370,6 +1373,893 @@ describe("cold Codex Worker dispatch account preflight", () => {
         status: "not-dispatched",
       });
     }
+  });
+});
+
+describe("Codex account launch guard", () => {
+  function managedThread(f: ReturnType<typeof fixture>) {
+    return {
+      id: f.summary.id,
+      workspace_id: f.summary.workspace_id,
+      workspace: f.workspace,
+      home: f.home,
+      native_id: nativeId,
+      title: f.summary.title,
+      created_at: new Date().toISOString(),
+      adopted: true,
+      released: false,
+      archived: false,
+    };
+  }
+
+  function writer(f: ReturnType<typeof fixture>, id = nativeId) {
+    const locks = path.join(f.home, "thread-writer-locks");
+    mkdirSync(locks, { recursive: true });
+    const lock = path.join(locks, id + ".lock");
+    const release = acquirePortableFileLease(lock);
+    cleanups.push(release);
+    return release;
+  }
+
+  function externalTurn(f: ReturnType<typeof fixture>, id = nativeId) {
+    const file = path.join(f.home, "sessions", `rollout-${id}.jsonl`);
+    writeFileSync(
+      file,
+      f.history.replace(nativeId, id) +
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "external-turn" },
+        }) +
+        "\n",
+    );
+    const db = new DatabaseSync(path.join(f.home, "state_5.sqlite"));
+    try {
+      db.prepare("INSERT OR IGNORE INTO threads VALUES(?,?,?,?,?,?)").run(
+        id,
+        file,
+        f.workspace,
+        "active",
+        "cli",
+        0,
+      );
+    } finally {
+      db.close();
+    }
+  }
+
+  it("blocks an external turn in the same profile without launching or resuming a thread", async () => {
+    const f = fixture(true);
+    writer(f);
+    externalTurn(f);
+    await expect(f.web.codexSessionProvider().accountBlock!()).resolves.toEqual({
+      reason: "running-turn",
+      count: 1,
+    });
+    expect(f.servers).toHaveLength(0);
+    saveManagedRecord(f.root, { ...managedThread(f), archived: true });
+    await expect(f.web.codexSessionProvider().accountBlock!()).resolves.toBeUndefined();
+    expect(f.servers).toHaveLength(0);
+  });
+
+  it.each(["active", "locked", "idle", "removed"] as const)(
+    "uses the preferred index for login when its row is %s",
+    async (current) => {
+      const f = fixture(true);
+      writer(f);
+      externalTurn(f);
+      const file = path.join(f.home, "sessions", `rollout-${nativeId}.jsonl`);
+      const older = path.join(f.home, "sessions", "previous.jsonl");
+      writeFileSync(older, f.history);
+      if (current === "idle") writeFileSync(file, f.history);
+      const old = new DatabaseSync(path.join(f.home, "state_1.sqlite"));
+      try {
+        old.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)");
+        old.prepare("INSERT INTO threads VALUES(?, ?)").run(nativeId, older);
+      } finally {
+        old.close();
+      }
+      const selected = new DatabaseSync(path.join(f.home, "state_5.sqlite"));
+      const provider = f.web.codexSessionProvider();
+      try {
+        if (current === "locked") selected.exec("BEGIN EXCLUSIVE");
+        if (current === "removed") selected.prepare("DELETE FROM threads WHERE id=?").run(nativeId);
+        const result = provider.accountBlock!();
+        if (current === "locked") await expect(result).rejects.toThrow("account_unavailable");
+        else
+          await expect(result).resolves.toEqual(
+            current === "active" ? { reason: "running-turn", count: 1 } : undefined,
+          );
+        expect(f.servers).toHaveLength(0);
+      } finally {
+        if (current === "locked") selected.exec("ROLLBACK");
+        selected.close();
+      }
+    },
+  );
+
+  it.each(["empty", "new entry", "unconfirmed"] as const)(
+    "rechecks an early native queue after the batch when it becomes %s",
+    async (firstQueue) => {
+      const f = fixture(true);
+      const record = managedThread(f);
+      saveManagedRecord(f.root, record);
+      saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: randomUUID() });
+      f.setServerUserAgent("agentkib/0.167.0");
+      let first: string | undefined;
+      let secondObserved = false;
+      const reads: string[] = [];
+      f.intercept((method, params) => {
+        if (method !== "thread/queue/list") return;
+        const id = String(params.threadId);
+        expect(params.limit).toBe(1);
+        first ??= id;
+        reads.push(id);
+        if (id !== first) secondObserved = true;
+        if (id !== first || !secondObserved || firstQueue === "empty")
+          return { data: [], nextCursor: null };
+        if (firstQueue === "unconfirmed") throw new CodexAppServerTimeout();
+        return { data: [{ id: "new-queue-item" }], nextCursor: null };
+      });
+      const result = f.web.codexSessionProvider().accountBlock!();
+      if (firstQueue === "new entry") {
+        await expect(result).resolves.toEqual({ reason: "codex-native-queue" });
+        expect(reads).toHaveLength(3);
+      } else {
+        if (firstQueue === "empty") await expect(result).resolves.toBeUndefined();
+        else await expect(result).rejects.toThrow("account_unavailable");
+        expect(reads).toHaveLength(4);
+      }
+      expect(reads[2]).toBe(first);
+      expect(f.methods).not.toContain("thread/resume");
+      expect(f.servers).toHaveLength(1);
+    },
+  );
+
+  function accountFixture(f: ReturnType<typeof fixture>, launch: () => Promise<void>) {
+    const provider = f.web.codexSessionProvider();
+    vi.spyOn(accountTerminal, "launchAccountTerminal").mockImplementation(
+      async (_commands, _environment, prepare, protect) => {
+        const handoff = async () => {
+          await prepare();
+          await launch();
+          return { terminal: "fixture" };
+        };
+        return protect ? protect(handoff) : handoff();
+      },
+    );
+    return (action: "login" | "status") =>
+      requestProviderAccount(
+        { agent: "codex", action },
+        {
+          commands: new Commands(),
+          runtime: provider,
+          policy: { dataDir: f.root, isEnabled: () => true, launchRevision: () => 1 },
+          environment: { PATH: f.bin, CODEX_HOME: f.home, HOME: f.home },
+          launchClaude: async () => undefined,
+        },
+      );
+  }
+
+  it.each([
+    ["environment", "running"],
+    ["config", "running"],
+    ["config overrides environment", "running"],
+    ["environment", "idle"],
+    ["config", "idle"],
+    ["config", "unreadable"],
+    ["config", "missing index"],
+    ["environment", "running in the previous store"],
+    ["environment", "starts while checking queues"],
+  ] as const)("checks the %s SQLite location with a %s writer", async (location, activity) => {
+    const sqliteHome = mkdtempSync(path.join(tmpdir(), "agentkib-codex-state-"));
+    cleanups.push(() => rmSync(sqliteHome, { recursive: true, force: true }));
+    const ignored = path.join(sqliteHome, "ignored");
+    const f = fixture(
+      true,
+      undefined,
+      location === "config"
+        ? {}
+        : { CODEX_SQLITE_HOME: location === "environment" ? sqliteHome : ignored },
+    );
+    if (location === "config overrides environment") {
+      mkdirSync(ignored);
+      writeFileSync(path.join(ignored, "state_5.sqlite"), "not SQLite");
+    }
+    if (location !== "environment") {
+      writeFileSync(
+        path.join(f.home, "config.toml"),
+        `sqlite_home = ${JSON.stringify(sqliteHome)}\n`,
+      );
+    }
+    writer(f);
+    externalTurn(f);
+    const rollout = path.join(f.home, "sessions", `rollout-${nativeId}.jsonl`);
+    const idle = path.join(f.home, "sessions", "idle.jsonl");
+    writeFileSync(idle, f.history);
+    const lateStart = activity === "starts while checking queues";
+    const runningHistory = readFileSync(rollout, "utf8");
+    if (lateStart) {
+      writeFileSync(rollout, f.history);
+      f.setServerUserAgent("agentkib/0.167.0");
+      saveManagedRecord(f.root, managedThread(f));
+    }
+    const previousStoreRunning = activity === "running in the previous store";
+    if (!previousStoreRunning) {
+      const old = new DatabaseSync(path.join(f.home, "state_5.sqlite"));
+      try {
+        old.prepare("UPDATE threads SET rollout_path=?").run(idle);
+      } finally {
+        old.close();
+      }
+    }
+    const index = path.join(sqliteHome, "state_5.sqlite");
+    if (activity === "unreadable") writeFileSync(index, "not SQLite");
+    else if (activity !== "missing index") {
+      const db = new DatabaseSync(index);
+      try {
+        db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)");
+        db.prepare("INSERT INTO threads VALUES(?, ?)").run(
+          nativeId,
+          activity === "running" || lateStart ? rollout : idle,
+        );
+      } finally {
+        db.close();
+      }
+    }
+
+    const launch = vi.fn(async () => undefined);
+    const request = accountFixture(f, launch);
+    const status = await request("status");
+    if (lateStart) {
+      f.intercept((method) => {
+        if (method === "thread/queue/list") writeFileSync(rollout, runningHistory);
+      });
+    }
+    if (activity === "idle") {
+      await expect(request("login")).resolves.toEqual({ started: "terminal" });
+      expect(status).toMatchObject({ loginAvailable: true });
+      expect(launch).toHaveBeenCalledOnce();
+    } else {
+      await expect(request("login")).rejects.toThrow(
+        activity === "running" || previousStoreRunning || lateStart
+          ? "running-turn"
+          : "account_unavailable",
+      );
+      expect(status).toMatchObject({ loginAvailable: lateStart });
+      expect(launch).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(["~/data", "~\\data"])(
+    "expands Windows SQLite path %s using the OS profile despite an overridden HOME",
+    (configured) => {
+      const profile = String.raw`C:\profile`;
+      const home = String.raw`D:\service`;
+      vi.spyOn(os, "userInfo").mockReturnValue({ ...os.userInfo(), homedir: profile });
+      expect(
+        expandSqliteUserHome(configured, { HOME: home, USERPROFILE: String.raw`E:\env` }, "win32"),
+      ).toBe(String.raw`C:\profile\data`);
+    },
+  );
+
+  it("uses the Codex service HOME for Unix SQLite paths when it differs from the OS profile", () => {
+    vi.spyOn(os, "userInfo").mockReturnValue({ ...os.userInfo(), homedir: "/os-home" });
+    expect(expandSqliteUserHome("~/data", { HOME: "/service-home" }, "linux")).toBe(
+      "/service-home/data",
+    );
+  });
+
+  it.each([
+    ["TOML", "~/data"],
+    ["environment", "~/data"],
+  ] as const)(
+    "checks the %s SQLite directory %s relative to the native user's home",
+    async (source, configured) => {
+      const f = fixture(
+        true,
+        undefined,
+        source === "environment" ? { CODEX_SQLITE_HOME: configured } : {},
+      );
+      vi.spyOn(os, "userInfo").mockReturnValue({
+        ...os.userInfo(),
+        homedir: process.platform === "win32" ? f.root : path.join(f.root, "system-profile"),
+      });
+      if (source === "TOML")
+        writeFileSync(
+          path.join(f.home, "config.toml"),
+          `sqlite_home = ${JSON.stringify(configured)}\n`,
+        );
+
+      const release = writer(f);
+      externalTurn(f);
+      const rollout = path.join(f.home, "sessions", `rollout-${nativeId}.jsonl`);
+      const running = readFileSync(rollout, "utf8");
+      const idle = path.join(f.home, "sessions", "idle.jsonl");
+      writeFileSync(idle, f.history);
+      const defaultIndex = new DatabaseSync(path.join(f.home, "state_5.sqlite"));
+      try {
+        defaultIndex.prepare("UPDATE threads SET rollout_path=?").run(idle);
+      } finally {
+        defaultIndex.close();
+      }
+      const sqliteHome = path.join(f.root, "data");
+      mkdirSync(sqliteHome);
+      const index = new DatabaseSync(path.join(sqliteHome, "state_5.sqlite"));
+      try {
+        index.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT)");
+        index.prepare("INSERT INTO threads VALUES(?, ?)").run(nativeId, rollout);
+      } finally {
+        index.close();
+      }
+
+      const launch = vi.fn(async () => undefined);
+      const request = accountFixture(f, launch);
+      writeFileSync(rollout, f.history);
+      expect(await request("status")).toMatchObject({ loginAvailable: true });
+      await expect(request("login")).resolves.toEqual({ started: "terminal" });
+      expect(launch).toHaveBeenCalledOnce();
+
+      launch.mockClear();
+      writeFileSync(rollout, running);
+      expect(await request("status")).toMatchObject({
+        loginAvailable: false,
+        blocking: { reason: "running-turn", count: 1 },
+      });
+      await expect(request("login")).rejects.toThrow("running-turn");
+      expect(launch).not.toHaveBeenCalled();
+
+      release();
+      expect(await request("status")).toMatchObject({ loginAvailable: true });
+      await expect(request("login")).resolves.toEqual({ started: "terminal" });
+      expect(launch).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("checks an external writer despite a same-thread archived record", async () => {
+    const f = fixture(true);
+    writer(f);
+    externalTurn(f);
+    const record = managedThread(f);
+    saveManagedRecord(f.root, record);
+    saveManagedRecord(f.root, {
+      ...record,
+      id: randomUUID(),
+      native_id: nativeId.toUpperCase(),
+      archived: true,
+    });
+    f.setServerUserAgent("agentkib/0.167.0");
+    const launch = vi.fn(async () => undefined);
+    const request = accountFixture(f, launch);
+    const status = await request("status");
+    await expect(request("login")).rejects.toThrow("running-turn");
+    expect(status).toMatchObject({
+      loginAvailable: false,
+      blocking: { reason: "running-turn", count: 1 },
+    });
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it.each(["exact ID", "different case", "different thread"] as const)(
+    "checks competing managed owners by native identity (%s)",
+    async (ownership) => {
+      const f = fixture(true);
+      const record = managedThread(f);
+      saveManagedRecord(f.root, record);
+      saveManagedRecord(f.root, {
+        ...record,
+        id: randomUUID(),
+        native_id:
+          ownership === "exact ID"
+            ? nativeId
+            : ownership === "different case"
+              ? nativeId.toUpperCase()
+              : randomUUID(),
+      });
+      f.setServerUserAgent("agentkib/0.167.0");
+      const launch = vi.fn(async () => undefined);
+      const request = accountFixture(f, launch);
+      const status = await request("status");
+      if (ownership === "different thread") {
+        await expect(request("login")).resolves.toEqual({ started: "terminal" });
+        expect(status).toMatchObject({ loginAvailable: true });
+        expect(launch).toHaveBeenCalledOnce();
+      } else {
+        await expect(request("login")).rejects.toThrow("account_unavailable");
+        expect(status).toMatchObject({ loginAvailable: false });
+        expect(launch).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(["observed", "missed by the last read", "empty"] as const)(
+    "applies Codex login queue evidence when the other client's entry is %s",
+    async (outcome) => {
+      const f = fixture(true);
+      const record = managedThread(f);
+      saveManagedRecord(f.root, record);
+      saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: randomUUID() });
+      f.setServerUserAgent("agentkib/0.167.0");
+
+      const queuePath = path.join(f.home, "queue_1.sqlite");
+      const external = new DatabaseSync(queuePath);
+      cleanups.push(() => external.close());
+      external.exec("PRAGMA journal_mode=WAL; CREATE TABLE pending_input(thread_id TEXT, id TEXT)");
+      const queue = new DatabaseSync(queuePath, { readOnly: true });
+      cleanups.push(() => queue.close());
+      const reads: string[] = [];
+      const finalRead = Promise.withResolvers<void>();
+      const releaseFinalRead = Promise.withResolvers<void>();
+      f.intercept((method, params) => {
+        if (method !== "thread/queue/list") return;
+        const id = String(params.threadId);
+        const read = () => ({
+          data: queue.prepare("SELECT id FROM pending_input WHERE thread_id = ?").all(id),
+          nextCursor: null,
+        });
+        reads.push(id);
+        if (reads.length !== 4) return read();
+        finalRead.resolve();
+        return releaseFinalRead.promise.then(read);
+      });
+      const launch = vi.fn(async () => undefined);
+      const request = accountFixture(f, launch);
+      const account = request("login");
+      try {
+        await Promise.race([
+          finalRead.promise,
+          account.then(() => {
+            throw new Error("Login finished before the final queue read");
+          }),
+        ]);
+        if (outcome !== "empty") {
+          // In the original reverse review, the other client wrote to the thread
+          // read second, which was also the thread just reviewed in the third read.
+          const other = outcome === "observed" ? reads[1]! : reads[2]!;
+          if (outcome === "missed by the last read") expect(other).not.toBe(reads[3]);
+          external.prepare("INSERT INTO pending_input VALUES (?, ?)").run(other, "new-item");
+          expect(queue.prepare("SELECT id FROM pending_input").get()).toMatchObject({
+            id: "new-item",
+          });
+        }
+      } finally {
+        releaseFinalRead.resolve();
+      }
+      if (outcome === "observed") {
+        await expect(account).rejects.toThrow("codex-native-queue");
+        expect(launch).not.toHaveBeenCalled();
+      } else {
+        await expect(account).resolves.toEqual({ started: "terminal" });
+        expect(launch).toHaveBeenCalledOnce();
+      }
+      expect(f.methods).not.toContain("thread/resume");
+      if (outcome === "empty")
+        await expect(request("status")).resolves.toEqual({
+          state: "signed-in",
+          loginAvailable: true,
+        });
+    },
+  );
+
+  it.each([
+    "complete empty",
+    "error",
+    "temporary error",
+    "ambiguous cursor",
+    "known pending",
+    "known pending after a damaged empty page",
+  ] as const)("uses every candidate's queue response for Codex login (%s)", async (result) => {
+    const f = fixture(true);
+    const record = managedThread(f);
+    const another = randomUUID();
+    saveManagedRecord(f.root, record);
+    saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: another });
+    f.setServerUserAgent("agentkib/0.167.0");
+    let firstRead = true;
+    let sawDamagedPage = false;
+    const pending =
+      result === "known pending" || result === "known pending after a damaged empty page";
+    f.intercept((method, params) => {
+      if (method !== "thread/queue/list") return;
+      if (result === "known pending after a damaged empty page" && !sawDamagedPage) {
+        sawDamagedPage = true;
+        return { data: [] };
+      }
+      if (params.threadId === another) {
+        if (result === "error" || result === "known pending") return new CodexAppServerTimeout();
+        if (result === "temporary error" && firstRead) {
+          firstRead = false;
+          return new CodexAppServerTimeout();
+        }
+        if (result === "ambiguous cursor") return { data: [], nextCursor: "more" };
+      }
+      if (pending) return { data: [{ id: "queued" }], nextCursor: null };
+      return { data: [], nextCursor: null };
+    });
+    const launch = vi.fn(async () => undefined);
+    const request = accountFixture(f, launch);
+    const login = request("login");
+    if (result === "complete empty") {
+      await expect(login).resolves.toEqual({ started: "terminal" });
+      expect(launch).toHaveBeenCalledOnce();
+    } else {
+      await expect(login).rejects.toThrow(pending ? "codex-native-queue" : "account_unavailable");
+      expect(launch).not.toHaveBeenCalled();
+    }
+    expect(f.methods).not.toContain("thread/resume");
+  });
+
+  it.each([
+    ["explicit empty with an extension", { data: [], nextCursor: null, extra: true }, null],
+    ["empty without a cursor", { data: [] }, "account_unavailable"],
+    ["empty with undefined", { data: [], nextCursor: undefined }, "account_unavailable"],
+    [
+      "empty with an inherited null",
+      Object.assign(Object.create({ nextCursor: null }), { data: [] }),
+      "account_unavailable",
+    ],
+    ["empty with an empty cursor", { data: [], nextCursor: "" }, "account_unavailable"],
+    ["empty with a continuation", { data: [], nextCursor: "more" }, "account_unavailable"],
+    ["empty with the wrong cursor type", { data: [], nextCursor: false }, "account_unavailable"],
+    [
+      "one item on the last page",
+      { data: [{ id: "queued" }], nextCursor: null },
+      "codex-native-queue",
+    ],
+    [
+      "one item with a continuation",
+      { data: [{ id: "queued" }], nextCursor: "more" },
+      "codex-native-queue",
+    ],
+    ["one item without a cursor", { data: [{ id: "queued" }] }, "codex-native-queue"],
+    [
+      "one item with undefined",
+      { data: [{ id: "queued" }], nextCursor: undefined },
+      "account_unavailable",
+    ],
+    [
+      "one item with an empty cursor",
+      { data: [{ id: "queued" }], nextCursor: "" },
+      "account_unavailable",
+    ],
+    [
+      "one item with the wrong cursor type",
+      { data: [{ id: "queued" }], nextCursor: 0 },
+      "account_unavailable",
+    ],
+    [
+      "too many items",
+      { data: [{ id: "one" }, { id: "two" }], nextCursor: null },
+      "account_unavailable",
+    ],
+    ["a missing item", { data: [null], nextCursor: null }, "account_unavailable"],
+    ["a blank item ID", { data: [{ id: " " }], nextCursor: null }, "account_unavailable"],
+    [
+      "an inherited item ID",
+      { data: [Object.create({ id: "queued" })], nextCursor: null },
+      "account_unavailable",
+    ],
+    ["an absent result", null, "account_unavailable"],
+    ["missing data", { nextCursor: null }, "account_unavailable"],
+    [
+      "inherited data",
+      Object.assign(Object.create({ data: [] }), { nextCursor: null }),
+      "account_unavailable",
+    ],
+    ["the wrong data type", { data: {}, nextCursor: null }, "account_unavailable"],
+  ] as const)("classifies a Codex login queue reply with %s", async (_case, page, reason) => {
+    const f = fixture(true);
+    saveManagedRecord(f.root, managedThread(f));
+    f.setServerUserAgent("agentkib/0.167.0");
+    f.intercept((method, params) => {
+      if (method !== "thread/queue/list") return;
+      expect(params).toEqual({ threadId: nativeId, limit: 1 });
+      return page;
+    });
+    const launch = vi.fn(async () => undefined);
+    const request = accountFixture(f, launch);
+    const status = await request("status");
+    if (reason) {
+      await expect(request("login")).rejects.toThrow(reason);
+      expect(launch).not.toHaveBeenCalled();
+    } else {
+      await expect(request("login")).resolves.toEqual({ started: "terminal" });
+      expect(launch).toHaveBeenCalledOnce();
+    }
+    expect(status).toMatchObject({ loginAvailable: reason === null });
+    if (reason === "codex-native-queue") expect(status).toHaveProperty("blocking.reason", reason);
+    else expect(status).not.toHaveProperty("blocking");
+  });
+
+  it.each(["first read", "repeat read"] as const)(
+    "invalidates a batch when only its %s omits the empty cursor",
+    async (phase) => {
+      const f = fixture(true);
+      const record = managedThread(f);
+      saveManagedRecord(f.root, record);
+      saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: randomUUID() });
+      f.setServerUserAgent("agentkib/0.167.0");
+      let reads = 0;
+      const missingAt = phase === "first read" ? 1 : 3;
+      let omitCursor = false;
+      f.intercept((method) => {
+        if (method !== "thread/queue/list") return;
+        if (++reads === missingAt && omitCursor) return { data: [] };
+        return { data: [], nextCursor: null };
+      });
+      const launch = vi.fn(async () => undefined);
+      const request = accountFixture(f, launch);
+      await expect(request("status")).resolves.toMatchObject({ loginAvailable: true });
+      expect(reads).toBe(4);
+      omitCursor = true;
+      reads = 0;
+      await expect(request("login")).rejects.toThrow("account_unavailable");
+      expect(reads).toBe(4);
+      expect(launch).not.toHaveBeenCalled();
+      omitCursor = false;
+      reads = 0;
+      await expect(request("login")).resolves.toEqual({ started: "terminal" });
+      expect(reads).toBe(4);
+      expect(launch).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    "add a target",
+    "change the profile config",
+    "change the launch executable",
+    "fail to start the reader",
+    "fail to close the reader",
+  ] as const)("refuses Codex login on a scope or reader failure (%s)", async (change) => {
+    const f = fixture(true);
+    const config = path.join(f.home, "config.toml");
+    const record = managedThread(f);
+    saveManagedRecord(f.root, record);
+    f.setServerUserAgent("agentkib/0.167.0");
+    if (change === "fail to start the reader")
+      f.start.mockRejectedValue(new Error("reader did not start"));
+    f.intercept((method, _params, server) => {
+      if (method !== "thread/queue/list") return;
+      if (change === "add a target") {
+        saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: randomUUID() });
+      } else if (change === "change the profile config") {
+        writeFileSync(config, 'sqlite_home = "reconfigured-queue"\n');
+      } else if (change === "change the launch executable") {
+        writeFileSync(
+          path.join(f.bin, process.platform === "win32" ? "codex.exe" : "codex"),
+          "changed fixture executable",
+        );
+      } else {
+        server.closeFailure = new Error("reader did not close");
+      }
+      return { data: [], nextCursor: null };
+    });
+    const launch = vi.fn(async () => undefined);
+    await expect(accountFixture(f, launch)("login")).rejects.toThrow("account_unavailable");
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "both empty",
+    "cold pending",
+    "cold failure",
+    "cold missing cursor",
+    "warm missing cursor",
+    "warm disconnected",
+    "warm CLI predates queues",
+    "binding changed",
+  ] as const)(
+    "separately verifies a warm and cold Codex target with the same native ID (%s)",
+    async (scenario) => {
+      const f = fixture(true);
+      f.setServerUserAgent("agentkib/0.167.0");
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const warm = f.servers[0]!;
+      warm.complete();
+      await f.live();
+      if (scenario === "warm CLI predates queues") warm.userAgent = "agentkib/0.147.0";
+      const reads = new Set<typeof warm>();
+      f.intercept((method, _params, server) => {
+        if (method !== "thread/queue/list") return;
+        reads.add(server);
+        if (server !== warm) {
+          if (scenario === "cold pending") return { data: [{ id: "pending" }], nextCursor: null };
+          if (scenario === "cold failure") return new CodexAppServerTimeout();
+          if (scenario === "cold missing cursor") return { data: [] };
+          if (scenario === "warm disconnected") warm.connected = false;
+          if (scenario === "binding changed") {
+            const binding = readManagedRecord(f.root, f.summary.id)!;
+            saveManagedRecord(f.root, { ...binding, native_id: randomUUID() });
+          }
+        } else if (scenario === "warm missing cursor") return { data: [] };
+        return { data: [], nextCursor: null };
+      });
+      const launch = vi.fn(async () => undefined);
+      const login = accountFixture(f, launch)("login");
+      if (scenario === "both empty") {
+        await expect(login).resolves.toEqual({ started: "terminal" });
+        expect(launch).toHaveBeenCalledOnce();
+      } else {
+        await expect(login).rejects.toThrow(
+          scenario === "cold pending" ? "codex-native-queue" : "account_unavailable",
+        );
+        expect(launch).not.toHaveBeenCalled();
+      }
+      expect(reads.size).toBe(scenario === "warm CLI predates queues" ? 1 : 2);
+      expect(reads.has(warm)).toBe(scenario !== "warm CLI predates queues");
+    },
+  );
+
+  it.each([
+    ["an invalid home", { home: "relative-home" }],
+    ["an unresolved workspace", { workspace_id: "missing-workspace" }],
+    ["a blank native ID", { native_id: "" }],
+  ])("refuses a Codex handoff with %s in the managed ledger", async (_scenario, fields) => {
+    const f = fixture(true);
+    saveManagedRecord(f.root, { ...managedThread(f), ...fields });
+    const launch = vi.fn(async () => undefined);
+    const request = accountFixture(f, launch);
+    await expect(request("login")).rejects.toThrow("account_unavailable");
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("holds Codex creation until a first-use account handoff finishes", async () => {
+    const f = fixture(true);
+    const handedOff = Promise.withResolvers<void>();
+    const finishHandoff = Promise.withResolvers<void>();
+    const request = accountFixture(f, async () => {
+      handedOff.resolve();
+      await finishHandoff.promise;
+    });
+    const create = () =>
+      f.web.codexSessionProvider().create({
+        operation: "create",
+        workspaceId: f.summary.workspace_id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        policyId: "workspace-write-on-request",
+        model: "model-a",
+      });
+    const login = request("login");
+    try {
+      await Promise.race([handedOff.promise, login]);
+      await expect(create()).rejects.toThrow("operation_busy");
+      await expect(request("login")).rejects.toThrow("login-in-progress");
+      expect(f.methods).not.toContain("thread/start");
+    } finally {
+      finishHandoff.resolve();
+    }
+    await expect(login).resolves.toEqual({ started: "terminal" });
+    await expect(create()).resolves.toMatchObject({ accepted: true });
+  });
+
+  it.each(["released lock", "absent index row"] as const)(
+    "rechecks the %s without reusing a recent empty observation",
+    async (prior) => {
+      const f = fixture(true);
+      const provider = f.web.codexSessionProvider();
+      const release = writer(f);
+      if (prior === "released lock") release();
+      else {
+        const db = new DatabaseSync(path.join(f.home, "state_5.sqlite"));
+        try {
+          db.exec("DELETE FROM threads");
+        } finally {
+          db.close();
+        }
+      }
+      // Populate the separate directory observer's negative cache as well.
+      await provider.externalTurnsBySession([], new Map(), false);
+      await expect(provider.accountBlock!()).resolves.toBeUndefined();
+      if (prior === "released lock") writer(f);
+      externalTurn(f);
+      await expect(provider.accountBlock!()).resolves.toEqual({
+        reason: "running-turn",
+        count: 1,
+      });
+    },
+  );
+
+  it.each(["lock directory", "writer lock", "database", "rollout"])(
+    "refuses a failed %s observation instead of treating it as idle",
+    async (failure) => {
+      const f = fixture(true);
+      const provider = f.web.codexSessionProvider();
+      if (failure === "lock directory")
+        writeFileSync(path.join(f.home, "thread-writer-locks"), "not a directory");
+      else {
+        writer(f);
+        if (failure === "writer lock")
+          vi.spyOn(managedSessionLocks, "existingFileLeaseBusy").mockImplementation(() => {
+            throw new Error("EIO");
+          });
+        if (failure === "database")
+          writeFileSync(path.join(f.home, "state_5.sqlite"), "not SQLite");
+        if (failure === "rollout") unlinkSync(f.compressedTranscript);
+      }
+      await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
+    },
+  );
+
+  it.each(["cold", "connected"])(
+    "checks fresh external activity after the %s queue reply",
+    async (source) => {
+      const f = fixture(true);
+      if (source === "cold") saveManagedRecord(f.root, managedThread(f));
+      else {
+        expect(await f.send()).toMatchObject({ accepted: true });
+        f.servers[0]!.complete();
+        await f.live();
+      }
+      const provider = f.web.codexSessionProvider();
+      f.intercept((method, params) => {
+        if (method !== "thread/queue/list") return;
+        expect(params).toEqual({ threadId: nativeId, limit: 1 });
+        writer(f, forkId);
+        externalTurn(f, forkId);
+        return { data: [], nextCursor: null };
+      });
+      await expect(provider.accountBlock!()).resolves.toEqual({ reason: "running-turn", count: 1 });
+      expect(f.servers[0]?.closed).toBe(source === "cold");
+    },
+  );
+
+  it("observes a queued native submission after the runner closed without resuming any thread", async () => {
+    const f = fixture(true);
+    const record = managedThread(f);
+    saveManagedRecord(f.root, record);
+    for (const fields of [
+      { archived: true },
+      { released: true },
+      { home: f.workspace },
+      { snapshot: { unwrittenNativeThread: true } },
+    ])
+      saveManagedRecord(f.root, {
+        ...record,
+        ...fields,
+        id: randomUUID(),
+        native_id: randomUUID(),
+      });
+    const other = randomUUID();
+    saveManagedRecord(f.root, { ...record, id: randomUUID(), native_id: other });
+    const provider = f.web.codexSessionProvider();
+    f.intercept((method, params) =>
+      method === "thread/queue/list" && params.threadId === nativeId
+        ? { data: [{ id: "queued", input: "do not expose" }], nextCursor: null }
+        : undefined,
+    );
+    await expect(provider.accountBlock!()).resolves.toEqual({ reason: "codex-native-queue" });
+    expect(f.servers).toHaveLength(1);
+    expect(f.servers[0]?.closed).toBe(true);
+    expect(f.requests.map(({ method }) => method)).toEqual([
+      "thread/queue/list",
+      "thread/queue/list",
+    ]);
+    expect(f.requests.map(({ params }) => (params as { threadId: string }).threadId)).toEqual([
+      other,
+      nativeId,
+    ]);
+    f.setServerUserAgent("agentkib/0.147.0 (Mac OS 26.0.0; arm64) fixture");
+    await expect(provider.accountBlock!()).rejects.toThrow("account_unavailable");
+    expect(f.requests).toHaveLength(2);
+  });
+
+  it("allows an explicitly empty queue when only the connected runner owns the write lock", async () => {
+    const f = fixture(true);
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.servers[0]!.complete();
+    await f.live();
+    const provider = f.web.codexSessionProvider();
+    const serverCount = f.servers.length;
+    f.intercept((method) =>
+      method === "thread/queue/list" ? { data: [], nextCursor: null } : undefined,
+    );
+    writer(f);
+    externalTurn(f);
+    // A managed runner's own writer lock is not evidence of a second turn.
+    await expect(provider.accountBlock!()).resolves.toBeUndefined();
+    expect(f.servers.slice(serverCount).every((server) => server.closed)).toBe(true);
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
   });
 });
 
@@ -10095,7 +10985,7 @@ describe("Codex Desktop follow", () => {
       deferred?: boolean;
       revision?: number;
       turn?: boolean;
-      approval?: boolean;
+      approval?: boolean | Record<string, unknown>;
       question?: boolean;
       settings?: boolean;
       homeDirectory?: string;
@@ -10130,6 +11020,7 @@ describe("Codex Desktop follow", () => {
               command: "ls",
               cwd: f.workspace,
               availableDecisions: ["accept", "decline"],
+              ...(typeof options.approval === "object" ? options.approval : {}),
             },
           },
         ]
@@ -10153,7 +11044,12 @@ describe("Codex Desktop follow", () => {
           ]
         : [];
     const state = new CodexFollowerState(nativeId, "fixture-owner");
-    const setSnapshot = (revision = options.revision ?? 1, model = "model-a", effort = "low") =>
+    const setSnapshot = (
+      revision = options.revision ?? 1,
+      model = "model-a",
+      effort = "low",
+      snapshotRequests: unknown[] = requests,
+    ) =>
       state.notification({
         type: "broadcast",
         sourceClientId: "fixture-owner",
@@ -10168,7 +11064,7 @@ describe("Codex Desktop follow", () => {
             conversationState: {
               id: nativeId,
               hostId: "local",
-              requests,
+              requests: snapshotRequests,
               threadRuntimeStatus: { type: turnId ? "active" : "idle" },
               turns: turnId ? [{ turnId, status: "inProgress", items: [] }] : [],
               ...(options.settings
@@ -10233,6 +11129,24 @@ describe("Codex Desktop follow", () => {
     f.follower.mockResolvedValue(bridge as unknown as CodexFollowerBridge);
     return { f, state, bridge, release, setSnapshot };
   }
+
+  it.each(["turn", "approval", "question", "idle"] as const)(
+    "uses the attached %s snapshot for account handoff without counting an extra runner",
+    async (kind) => {
+      const { f, bridge } = followerFixture({ revision: 3, [kind]: true });
+      const provider = f.web.codexSessionProvider();
+      const live = await f.live();
+      expect(live).toMatchObject({ executionMode: "codex-follower" });
+      const active = kind !== "idle";
+      expect(bridge.selectedState.activeTurn()).toBe(active ? "followed-turn" : null);
+      await expect(provider.accountBlock!()).resolves.toEqual(
+        active ? { reason: "running-turn", count: 1 } : undefined,
+      );
+      expect([...provider.runningSessionIds!()]).toEqual([]);
+      bridge.close();
+      await expect(provider.accountBlock!()).resolves.toBeUndefined();
+    },
+  );
 
   it.each(["native write", "owner wait fallback"] as const)(
     "refuses an abandoned Worker task before follower %s",
@@ -10491,10 +11405,13 @@ describe("Codex Desktop follow", () => {
       },
     ]);
     expect(waiting).toEqual([[f.summary.id, "followed-turn", "awaiting-approval"]]);
+    const provider = f.web.codexSessionProvider();
+    await expect(provider.accountBlock!()).resolves.toEqual({ reason: "running-turn", count: 1 });
     change(6, running);
     change(7, [{ turnId: "followed-turn", status: "completed", durationMs: 61_000, items: [] }]);
     change(8, [{ turnId: "followed-turn", status: "completed", durationMs: 61_000, items: [] }]);
     expect(ended).toEqual([[f.summary.id, "followed-turn", "completed", 61_000]]);
+    await expect(provider.accountBlock!()).resolves.toBeUndefined();
   });
 
   it("keeps the busy choice and backs off when no Codex owner is found", async () => {
@@ -11044,6 +11961,210 @@ describe("Codex Desktop follow", () => {
     );
     expect(f.start).not.toHaveBeenCalled();
   });
+
+  function collidingFollowerApprovals(workspace: string, other: "command" | "file") {
+    const base = { threadId: nativeId, turnId: "followed-turn", cwd: workspace };
+    const script = "x".repeat(4097);
+    const proposal = ["/bin/zsh", "-lc", script];
+    return [
+      {
+        id: 7,
+        method:
+          other === "command"
+            ? "item/commandExecution/requestApproval"
+            : "item/fileChange/requestApproval",
+        params:
+          other === "command"
+            ? { ...base, command: "ls", availableDecisions: ["accept"] }
+            : {
+                ...base,
+                changes: [
+                  {
+                    path: path.join(workspace, "example.txt"),
+                    kind: { type: "add" },
+                    diff: "+demo",
+                  },
+                ],
+                availableDecisions: ["cancel"],
+              },
+      },
+      {
+        id: "7",
+        method: "item/commandExecution/requestApproval",
+        params: {
+          ...base,
+          itemId: "long-command-item",
+          command: "/bin/zsh -lc '" + script + "'",
+          proposedExecpolicyAmendment: proposal,
+          availableDecisions: [
+            "cancel",
+            { acceptWithExecpolicyAmendment: { execpolicy_amendment: proposal } },
+          ],
+        },
+      },
+    ] as const;
+  }
+
+  it.each([
+    { other: "command", longFirst: false, duplicate: false },
+    { other: "file", longFirst: false, duplicate: false },
+    { other: "file", longFirst: true, duplicate: false },
+    { other: "file", longFirst: false, duplicate: true },
+  ] as const)(
+    "binds follower cancel beside a $other approval (long first: $longFirst, duplicate: $duplicate)",
+    async ({ other, longFirst, duplicate }) => {
+      const { f, bridge, setSnapshot } = followerFixture({ turn: true });
+      const [neighbor, long] = collidingFollowerApprovals(f.workspace, other);
+      const adjacent = duplicate ? { ...neighbor, id: "7" } : neighbor;
+      setSnapshot(4, undefined, undefined, longFirst ? [long, adjacent] : [adjacent, long]);
+      const live = await f.live();
+      expect(live).toMatchObject({
+        approvals: expect.arrayContaining(
+          [
+            { requestId: adjacent.id, supported: true, method: neighbor.method },
+            { requestId: "7", supported: true, availableDecisions: ["cancel"] },
+          ].map((approval) => expect.objectContaining(approval)),
+        ),
+      });
+      const request = {
+        operation: "approve",
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        turnId: "followed-turn",
+        approvalId: "7",
+        decision: "cancel",
+      };
+      if (duplicate) {
+        await expect(f.web.managedControl(request)).resolves.toMatchObject({
+          controlOutcome: "not-dispatched",
+        });
+        expect(bridge.mutate).not.toHaveBeenCalled();
+        return;
+      }
+      await expect(f.web.managedControl(request)).resolves.toMatchObject({ accepted: true });
+      await expect(f.web.managedControl(request)).resolves.toMatchObject({ accepted: true });
+      expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
+        "thread-follower-command-approval-decision",
+        { conversationId: nativeId, requestId: "7", decision: "cancel" },
+        4,
+        expect.any(Function),
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "reconciles only the exact follower approval after disconnect (original still pending: %s)",
+    async (originalPending) => {
+      const { f, bridge, setSnapshot } = followerFixture({ turn: true });
+      const [neighbor, long] = collidingFollowerApprovals(f.workspace, "file");
+      setSnapshot(4, undefined, undefined, [long]);
+      const live = await f.live();
+      bridge.mutate.mockImplementationOnce(async (_method, _params, _revision, onDispatch) => {
+        onDispatch();
+        throw new Error("Codex IPC disconnected");
+      });
+      const requestId = randomUUID();
+      expect(
+        await f.web.managedControl({
+          operation: "approve",
+          sessionId: f.summary.id,
+          requestId,
+          deviceId: "fixture",
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          turnId: "followed-turn",
+          approvalId: "7",
+          decision: "cancel",
+        }),
+      ).toMatchObject({ controlOutcome: "unknown" });
+      expect(readUnknownManagedCommands(f.root, f.summary.id)).toHaveLength(1);
+      setSnapshot(5, undefined, undefined, originalPending ? [neighbor, long] : [neighbor]);
+      await f.web.managedQuery({
+        operation: "inspect",
+        sessionId: f.summary.id,
+        experimentalEnabled: true,
+      });
+      expect(readUnknownManagedCommands(f.root, f.summary.id)).toHaveLength(
+        originalPending ? 1 : 0,
+      );
+      expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
+        "thread-follower-command-approval-decision",
+        { conversationId: nativeId, requestId: "7", decision: "cancel" },
+        4,
+        expect.any(Function),
+      );
+    },
+  );
+
+  it.each([
+    ["ASCII accept", "x".repeat(4097), "accept"],
+    ["UTF-8 accept", "x".repeat(4095) + "我", "accept"],
+    ["UTF-8 cancel", "東".repeat(4096), "cancel"],
+  ] as const)(
+    "writes only the offered one-time decision for %s",
+    async (_kind, script, decision) => {
+      const command = "/bin/zsh -lc '" + script + "'";
+      const proposal = ["/bin/zsh", "-lc", script];
+      const safe = decision === "cancel" ? ["cancel"] : ["accept", "cancel"];
+      const nativeDecision = { acceptWithExecpolicyAmendment: { execpolicy_amendment: proposal } };
+      const { f, bridge } = followerFixture({
+        revision: 4,
+        approval: {
+          itemId: "command-item",
+          command,
+          proposedExecpolicyAmendment: proposal,
+          availableDecisions: [...safe, nativeDecision],
+        },
+      });
+      const state = await f.live();
+      expect(state).toMatchObject({
+        approvals: [
+          {
+            requestId: "approval-1",
+            supported: true,
+            command,
+            availableDecisions: safe,
+          },
+        ],
+      });
+      const binding = {
+        operation: "approve",
+        sessionId: f.summary.id,
+        deviceId: "fixture",
+        experimentalEnabled: true,
+        runtimeBootId: state.runtimeBootId,
+        expectedRevision: state.revision,
+        turnId: "followed-turn",
+        approvalId: "approval-1",
+      };
+      for (const fields of [
+        { decision: "acceptForSession" },
+        { decision: "acceptWithExecpolicyAmendment" },
+        { nativeDecision, decision: "native" },
+        { decision: "decline" },
+        ...(decision === "cancel" ? [{ decision: "accept" }] : []),
+      ]) {
+        expect(
+          await f.web.managedControl({ ...binding, ...fields, requestId: randomUUID() }),
+        ).toMatchObject({ controlOutcome: "not-dispatched" });
+      }
+      expect(bridge.mutate).not.toHaveBeenCalled();
+      const request = { ...binding, decision, requestId: randomUUID() };
+      await expect(f.web.managedControl(request)).resolves.toMatchObject({ accepted: true });
+      await expect(f.web.managedControl(request)).resolves.toMatchObject({ accepted: true });
+      expect(bridge.mutate).toHaveBeenCalledExactlyOnceWith(
+        "thread-follower-command-approval-decision",
+        { conversationId: nativeId, requestId: "approval-1", decision },
+        4,
+        expect.any(Function),
+      );
+    },
+  );
 
   it.each(["settings", "archive", "compact", "steer", "answer"])(
     "rejects %s while following without dispatching",

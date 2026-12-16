@@ -84,6 +84,23 @@ export function queueEditIsCrossDevice(
   );
 }
 
+export type SendWhileRunning = "queue" | "steer";
+export const DEFAULT_SEND_WHILE_RUNNING: SendWhileRunning = "queue";
+export const SEND_WHILE_RUNNING_CHANGED = "send-while-running-changed";
+export type SendWhileRunningWrite = { preference: SendWhileRunning; ifUnset?: true };
+export function isSendWhileRunning(value: unknown): value is SendWhileRunning {
+  return value === "queue" || value === "steer";
+}
+export function isSendWhileRunningWrite(
+  value: Record<string, unknown>,
+): value is SendWhileRunningWrite {
+  return (
+    isSendWhileRunning(value.preference) &&
+    (value.ifUnset === undefined || value.ifUnset === true) &&
+    Object.keys(value).every((key) => key === "preference" || key === "ifUnset")
+  );
+}
+
 export const RUNTIME_METHODS = {
   sessionsSubscribe: "sessions.subscribe",
   sessionsUnsubscribe: "sessions.unsubscribe",
@@ -182,6 +199,7 @@ export const RUNTIME_METHODS = {
   quitWorkResume: "quitWork.resume",
   setLocale: "settings.setLocale",
   setThemePreference: "settings.setThemePreference",
+  sendWhileRunningPreference: "settings.sendWhileRunningPreference",
   setAccentThemePreference: "settings.setAccentThemePreference",
   setSidebarWidthPreference: "settings.setSidebarWidthPreference",
   remoteRequest: "remote.request",

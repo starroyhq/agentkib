@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
@@ -22,6 +22,7 @@ import { SessionWindowToolbar } from "./SessionWindowToolbar";
 import { useSessionViewStore } from "./session-view-store";
 import { initialDesktopNewSessionTarget } from "./new-session/desktop-new-session-entry";
 import { readRemoteHistory } from "@/features/remote/remote-catalog-store";
+import { parseRemoteCatalog } from "@/features/remote/remote-payload";
 
 const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }));
 vi.mock("@tanstack/react-router", () => ({
@@ -522,6 +523,76 @@ describe("SessionHubPage", () => {
     expect(screen.getByText(tr("sessions.continuation.metadata"))).toBeVisible();
     expect(api.sessionSourceCapability).not.toHaveBeenCalled();
     expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("shows a metadata-only lead's quota pause without reading history or enabling controls", () => {
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    hub = {
+      ...hub,
+      selected: {
+        ...metadata,
+        orchestration: { role: "lead", workers: 1, paused: true, reason: "usage-limit" },
+      },
+      selectedWorkspace: workspace,
+    };
+    render(sessionSurface());
+
+    const title = within(screen.getByRole("heading", { name: metadata.title }).parentElement!);
+    expect(title.getByText("Project Agent")).toBeVisible();
+    expect(title.getByRole("status")).toHaveTextContent("Delegation paused · Usage limited");
+    expect(screen.getByRole("button", { name: tr("common.moreActions") })).toBeDisabled();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(api.sessionEvents).not.toHaveBeenCalled();
+    expect(api.sessionSourceCapability).not.toHaveBeenCalled();
+    expect(readRemoteHistory).not.toHaveBeenCalled();
+  });
+
+  it("shows a paired lead's current catalog pause and drops it when the role is withdrawn", async () => {
+    Object.defineProperty(window, "desktopConversation", { configurable: true, value: {} });
+    const remote = {
+      host_id: "remote-host",
+      host_name: "Remote host",
+      original_id: readable.id,
+      online: true,
+      last_synced_at: "2026-09-07T00:00:00Z",
+    };
+    const select = (orchestration: unknown) => {
+      const parsed = parseRemoteCatalog({
+        workspaces: [workspace],
+        sessions: [{ ...readable, orchestration }],
+      });
+      expect(parsed.sessions).toHaveLength(1);
+      hub = {
+        ...hub,
+        selected: { ...parsed.sessions[0]!, remote },
+        selectedWorkspace: { ...workspace, remote },
+      };
+    };
+    vi.mocked(readRemoteHistory).mockResolvedValue({ events: [], warnings: [] });
+    const role = { role: "lead", workers: 1 };
+    select({ ...role, paused: false });
+    const view = render(sessionSurface());
+    const title = within(screen.getByRole("heading", { name: readable.title }).parentElement!);
+    expect(title.getByText("Project Agent")).toBeVisible();
+    expect(title.queryByRole("status")).toBeNull();
+
+    select({ ...role, paused: true, reason: "user-paused" });
+    view.rerender(sessionSurface());
+    expect(title.getByRole("status")).toHaveTextContent(/^Delegation paused$/);
+
+    select({ ...role, paused: true, reason: "usage-limit" });
+    view.rerender(sessionSurface());
+    expect(title.getByRole("status")).toHaveTextContent("Delegation paused · Usage limited");
+
+    select(undefined);
+    await act(async () => view.rerender(sessionSurface()));
+    expect(title.queryByText("Project Agent")).toBeNull();
+    expect(title.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("button", { name: tr("common.moreActions") })).toBeDisabled();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(api.sessionEvents).not.toHaveBeenCalled();
+    expect(api.sessionSourceCapability).not.toHaveBeenCalled();
+    expect(readRemoteHistory).toHaveBeenCalledTimes(1);
   });
 
   it("reads remote history without local indexing or local continuation", async () => {

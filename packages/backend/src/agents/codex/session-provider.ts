@@ -15,6 +15,7 @@ import {
   type ApplyManagedControl,
   managedControlSchema,
 } from "../../sessions/control-admission";
+import { trackAccountMutation } from "../../sessions/account-blocking";
 import { sessionIdentity, type NativeSession } from "../../session-store";
 import type { BackendStore } from "../../store";
 import type { LeadReportDispatch } from "../../message-lead-reports";
@@ -57,7 +58,7 @@ import {
 } from "./managed-receipt-recovery";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
 import { codexExecutable } from "./codex-executable";
-import { runningCodexSessions } from "./codex-account-activity";
+import { codexAccountBlock, runningCodexSessions, sameCodexHome } from "./codex-account-activity";
 import { CODEX_PINNED_SECTION, CodexSessions } from "./codex-sessions";
 import {
   CodexAppServerError,
@@ -94,7 +95,6 @@ import {
   followerInput,
   managedAnswerPayload,
   managedCommandContext,
-  managedRequestKey,
   normalizeManagedTier,
 } from "./native-control-input";
 import {
@@ -549,7 +549,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   readonly #ownerWait: CodexOwnerWait;
   readonly #hostQueue: CodexHostQueue;
 
-  constructor(private readonly host: CodexSessionHost) {
+  private readonly host: CodexSessionHost;
+
+  constructor(context: CodexSessionHost) {
+    const host = (this.host = {
+      ...context,
+      runOperation: (run) => trackAccountMutation(this, () => context.runOperation(run)),
+    });
     retirePreviousCodexFollowerRenames(host.dataDir, host.runtimeBootId);
     this.#codex = new CodexAppServerReader(host.environment);
     this.#preflight = new CodexRuntimePreflight(host.environment);
@@ -825,20 +831,22 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     report?: LeadReportDispatch,
     beforeDecisionDispatch?: () => void,
   ) {
-    const enqueue = () =>
-      this.#assertHostQueueEnqueue(String(value.sessionId), restrictNativePolicy);
-    const queued = this.#hostQueue.control(value, false, enqueue, report);
-    if (queued) return queued;
-    const result = this.host.admitControl(value, (request, fingerprint) =>
-      this.#codexControl(request, fingerprint, {
-        restrictNativePolicy,
-        report,
-        beforeDecisionDispatch,
-      }),
-    );
-    return value.operation === "settings" && typeof value.sessionId === "string"
-      ? this.#hostQueue.serial.observeSettings(value.sessionId, result)
-      : result;
+    return this.host.runOperation(async () => {
+      const enqueue = () =>
+        this.#assertHostQueueEnqueue(String(value.sessionId), restrictNativePolicy);
+      const queued = this.#hostQueue.control(value, false, enqueue, report);
+      if (queued) return queued;
+      const result = this.host.admitControl(value, (request, fingerprint) =>
+        this.#codexControl(request, fingerprint, {
+          restrictNativePolicy,
+          report,
+          beforeDecisionDispatch,
+        }),
+      );
+      return value.operation === "settings" && typeof value.sessionId === "string"
+        ? this.#hostQueue.serial.observeSettings(value.sessionId, result)
+        : result;
+    });
   }
   deferCodexSend(
     value: Record<string, unknown>,
@@ -905,15 +913,17 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   workerTurnSend(value: Record<string, unknown>) {
     if (value.operation !== "steer" && value.operation !== "queue-add")
       throw new Error("stale-or-disabled-control");
-    const queued = this.#hostQueue.control(value, true, () =>
-      this.#assertHostQueueEnqueue(String(value.sessionId), false),
-    );
-    if (queued) return queued;
-    return this.host.runOperation(() =>
-      this.host.admitControl(value, (request, fingerprint) =>
-        this.#codexControl(request, fingerprint, { workerTurn: true }),
-      ),
-    );
+    return this.host.runOperation(async () => {
+      const queued = this.#hostQueue.control(value, true, () =>
+        this.#assertHostQueueEnqueue(String(value.sessionId), false),
+      );
+      return (
+        queued ??
+        this.host.admitControl(value, (request, fingerprint) =>
+          this.#codexControl(request, fingerprint, { workerTurn: true }),
+        )
+      );
+    });
   }
 
   updateSettings(value: Record<string, unknown>) {
@@ -1019,6 +1029,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
   runningSessionIds(inspect?: (id: string) => void) {
     return runningCodexSessions(this.#startingRunners, this.#managedRunners, inspect);
+  }
+
+  accountBlock() {
+    return codexAccountBlock(this.host, this.#managedRunners, this.#desktopFollower);
   }
 
   /** Resident native overlays also seed subscriptions that have not received any events yet. */
@@ -4701,11 +4715,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error("missing-approval");
         const approval = (Array.isArray(snapshot.approvals) ? snapshot.approvals : [])
           .filter(isObject)
-          .find(
-            (item) =>
-              managedRequestKey(item.requestId) === managedRequestKey(approvalId) &&
-              item.turnId === request.turnId,
-          );
+          .find((item) => item.requestId === approvalId && item.turnId === request.turnId);
         if (!approval || approval.supported !== true) throw new Error("unsupported-approval");
         const decision = request.nativeDecision ?? request.decision;
         if (decision === undefined) throw new Error("missing-decision");
@@ -4732,11 +4742,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error("missing-question");
         const question = (Array.isArray(snapshot.questions) ? snapshot.questions : [])
           .filter(isObject)
-          .find(
-            (item) =>
-              managedRequestKey(item.requestId) === managedRequestKey(questionId) &&
-              item.turnId === request.turnId,
-          );
+          .find((item) => item.requestId === questionId && item.turnId === request.turnId);
         if (!question || question.supported !== true || !Array.isArray(question.questions))
           throw new Error("unsupported-question");
         if (!request.answers) throw new Error("missing-answers");
@@ -5466,14 +5472,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (!turnId || state.activeTurn() !== turnId) throw new Error("missing-approval");
         const approvalId = request.approvalId;
         if (approvalId === undefined) throw new Error("missing-approval");
-        const approval = state
+        const [approval, duplicate] = state
           .approvals(true)
-          .find(
-            (item) =>
-              managedRequestKey(item.requestId) === managedRequestKey(approvalId) &&
-              item.turnId === turnId,
-          );
-        if (!approval || approval.supported !== true) throw new Error("unsupported-approval");
+          .filter((item) => item.requestId === approvalId && item.turnId === turnId);
+        if (!approval || duplicate || approval.supported !== true)
+          throw new Error("unsupported-approval");
         const decision = request.nativeDecision ?? request.decision;
         if (decision === undefined) throw new Error("missing-decision");
         const options = Array.isArray(approval.decisionOptions)
@@ -6340,7 +6343,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       // Queued messages use thread/queue/*, which 0.148.0 adds after the writer-lock minimum:
       // 0.147.0 answers this read with -32600 "unknown variant" and stays connected. Only a
       // read is tried, since a write to a missing method would leave its outcome unknown.
-      // It needs the loaded thread: 0.163.0 cannot list an unloaded one's queue.
       try {
         const queue = await session.request("thread/queue/list", {
           threadId: attachedId,
@@ -6835,14 +6837,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   #isCodexHome(home: string): boolean {
-    try {
-      return (
-        pathIdentity(canonicalize(home)) ===
-        pathIdentity(canonicalize(this.host.sessions.codexHome()))
-      );
-    } catch {
-      return false;
-    }
+    return sameCodexHome(home, () => this.host.sessions.codexHome());
   }
 
   async #inactiveLive(

@@ -1,3 +1,4 @@
+import { longCommandDecisions } from "./long-command-approval";
 import { projectItem } from "./managed-codex-item";
 import { tempWriteRefusal } from "./workspace-resume";
 import { isDeepStrictEqual } from "node:util";
@@ -66,9 +67,9 @@ export class ManagedCodexState {
   #planProgress: SessionPlanProgress | null = null;
   #stream = "";
   #streamBytes = 0;
-  #approvals = new Map<string, JsonObject>();
-  #questions = new Map<string, JsonObject>();
-  #pendingTurns = new Map<string, string>();
+  #approvals = new Map<string | number, JsonObject>();
+  #questions = new Map<string | number, JsonObject>();
+  #pendingTurns = new Map<string | number, string>();
   #resolved = new Set<string>();
   #items = new Map<string, JsonObject>();
   /** A null entry records a finished command; undefined start time means it was already running. */
@@ -201,7 +202,8 @@ export class ManagedCodexState {
   }
 
   hasResolvedRequest(turnId: string, requestId: unknown): boolean {
-    return this.#resolved.has(`${turnId}:${requestKey(requestId)}`);
+    if (typeof requestId !== "string" && typeof requestId !== "number") return false;
+    return this.#resolved.has(JSON.stringify([turnId, requestId]));
   }
 
   get record(): Readonly<ManagedRecord> {
@@ -622,10 +624,13 @@ export class ManagedCodexState {
         break;
       }
       case "serverRequest/resolved": {
-        const requestId = requestKey(params.requestId);
-        if (this.#resolved.size >= 256) this.#resolved.clear();
+        const { requestId } = params;
+        if (typeof requestId !== "string" && typeof requestId !== "number")
+          return { changed: false };
         const turn = this.#pendingTurns.get(requestId);
-        if (turn) this.#resolved.add(`${turn}:${requestId}`);
+        if (turn === undefined) return { changed: false };
+        if (this.#resolved.size >= 256) this.#resolved.clear();
+        this.#resolved.add(JSON.stringify([turn, requestId]));
         this.#pendingTurns.delete(requestId);
         this.#approvals.delete(requestId);
         this.#questions.delete(requestId);
@@ -1054,6 +1059,7 @@ function projectApproval(
   details: JsonObject,
 ): JsonObject {
   const command = method === "item/commandExecution/requestApproval";
+  const degraded = command ? longCommandDecisions(details) : undefined;
   const permissions = method === "item/permissions/requestApproval";
   const complete = command
     ? typeof details.command === "string" &&
@@ -1134,15 +1140,14 @@ function projectApproval(
   const offered = Array.isArray(details.availableDecisions)
     ? details.availableDecisions
     : ["accept", "decline", "cancel"];
-  const decisions = offered.filter((value) =>
-    ["accept", "decline", "cancel"].includes(String(value)),
-  );
+  const decisions =
+    degraded ?? offered.filter((value) => ["accept", "decline", "cancel"].includes(String(value)));
   const basicSupported =
     ((typeof requestId === "string" && requestId.length > 0 && requestId.length <= 256) ||
       (typeof requestId === "number" && Number.isSafeInteger(requestId))) &&
     turnId !== "" &&
     (typeof details.turnId !== "string" || details.turnId === turnId) &&
-    validMetadata &&
+    (validMetadata || degraded !== undefined) &&
     validDecisions &&
     complete &&
     !permissions &&
@@ -1154,7 +1159,7 @@ function projectApproval(
       "grantRoot",
     ].every((key) => details[key] == null) &&
     decisions.length > 0;
-  const decisionOptions = nativeApprovalOptions(method, details);
+  const decisionOptions = degraded ? [] : nativeApprovalOptions(method, details);
   const extendedSupported =
     ((typeof requestId === "string" && requestId.length > 0 && requestId.length <= 256) ||
       (typeof requestId === "number" && Number.isSafeInteger(requestId))) &&
@@ -1199,10 +1204,13 @@ function projectApproval(
         : unknownMetadata.length > 0
           ? "unsupported-metadata"
           : "unsupported-approval-contract",
-    unsupportedMetadata: unknownMetadata,
+    unsupportedMetadata:
+      basicSupported && degraded
+        ? [{ field: "proposedExecpolicyAmendment", type: "array" }]
+        : unknownMetadata,
     proposedExecpolicyAmendment:
       command && validMetadata ? (details.proposedExecpolicyAmendment ?? null) : null,
-    environmentId: command && validMetadata ? (details.environmentId ?? null) : null,
+    environmentId: command && (validMetadata || degraded) ? (details.environmentId ?? null) : null,
   };
 }
 
@@ -1621,21 +1629,15 @@ function projectNativeQuestions(params: JsonObject): {
   return { supported, questions };
 }
 
-function requiredRequestId(value: unknown): string {
+function requiredRequestId(value: unknown): string | number {
   if (typeof value === "string" && value.length > 0 && value.length <= 256) return value;
-  if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
+  if (typeof value === "number" && Number.isSafeInteger(value)) return value;
   throw new Error("invalid-request-id");
 }
 
 function requiredString(value: unknown, reason: string): string {
   if (typeof value === "string" && value.length > 0 && value.length <= 256) return value;
   throw new Error(reason);
-}
-
-function requestKey(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
-  return JSON.stringify(value);
 }
 
 function absolutePath(value: unknown): value is string {

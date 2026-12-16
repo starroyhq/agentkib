@@ -1,5 +1,127 @@
 # Changelog
 
+## 0.39.6
+
+### English
+
+- Fixed session directories that failed to load on hosts with large histories, blocking access to Project Agent and Worker assignments. The directory now shows a bounded set of recent sessions and prioritizes active, assigned, and pinned sessions. Earlier conversations remain available through history search.
+
+#### Known limitations
+
+- Antigravity can still report partial directory coverage when its ACP list is unavailable. Tracked in issue #1119.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0396).
+
+### 简体中文
+
+- 修复宿主历史过多时会话目录加载失败、进而无法查看主控和已指派会话的问题。目录按最近活动限制条数，优先显示活跃、已指派和置顶的会话。更早的会话仍可通过历史搜索访问。
+
+#### 已知限制
+
+- Antigravity 的 ACP 枚举不可用时，目录仍可能提示部分可用。跟踪见 issue #1119。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0396)。
+
+### 繁體中文
+
+- 修正宿主歷史過多時對話目錄載入失敗、進而無法查看主控與已指派對話的問題。目錄依最近活動限制筆數，優先顯示活躍、已指派與釘選的對話。更早的對話仍可透過歷史搜尋存取。
+
+#### 已知限制
+
+- Antigravity 的 ACP 清單無法讀取時，目錄仍可能顯示部分可用。追蹤見 issue #1119。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0396)。
+
+## 0.39.5
+
+### English
+
+- Fixed the false "connection interrupted" banner: a single transient read failure no longer flips a healthy session offline. AgentKib now actively verifies reachability with bounded probes before degrading, so brief network jitter and slow reads stay banner-free.
+- Genuine disconnects are still reported immediately — an explicit stream closure flips offline with zero added delay. Silent stalls are confirmed within bounded time (about 4 seconds for fast-failing hosts, about 10 seconds for hanging ones) instead of the previous unbounded false-positive window.
+- A busy host (for example, while another client holds the session) now disables composer controls without falsely reporting the session offline.
+- Revisiting a parked session no longer resurrects a confirmed-offline session into a false healthy state, and a healthy parked session survives another session's failures instead of being torn down.
+- Permission changes are now cross-checked against warm verification, so returning to a session after its host rebooted or its access changed no longer shows stale capabilities.
+
+#### Known limitations
+
+- In a narrow race where a permission change arrives while a background verification is in flight, the displayed permission can lag until the next refresh. Tracked in issue #1117.
+- If a session goes silent without any read failure or external activity, detection can still take up to a minute.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0395).
+
+### 简体中文
+
+- 修复"连接中断"横幅误报：单次瞬态读取失败不再把健康会话误判离线。AgentKib 现在先以有界探针主动核实宿主可达性再降级，短暂网络抖动和慢读取不再弹横幅。
+- 真实断连仍然即刻上报——明确的流断开零延迟离线；静默悬挂在有界时间内确认（宿主快速拒答约 4 秒、挂起约 10 秒），取代此前无界的误报窗口。
+- 宿主忙碌（例如另一客户端正占用会话）现在只禁用输入控件，不再误报离线。
+- 回访已停放的会话不再把已确认离线的会话复活成假健康；健康停放会话也不再被其他会话的故障误伤拆除。
+- 权限变更现在与暖回访验证交叉核对——宿主重启或权限变化后回到会话，不再展示过期能力。
+
+#### 已知限制
+
+- 权限变更恰好与后台验证竞态的窄窗口内，展示的权限可能滞后到下一次刷新。跟踪见 issue #1117。
+- 会话静默但没有任何读取失败或外部活动时，检测仍可能需要至多一分钟。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0395)。
+
+### 繁體中文
+
+- 修正「連線中斷」橫幅誤報：單次暫態讀取失敗不再把健康對話誤判離線。AgentKib 現在先以有界探針主動核實宿主可達性再降級，短暫網路抖動與緩慢讀取不再彈出橫幅。
+- 真實斷連仍然即刻上報——明確的串流中斷零延遲離線；靜默停滯在有界時間內確認（宿主快速拒答約 4 秒、掛起約 10 秒），取代先前無界的誤報窗口。
+- 宿主忙碌（例如另一用戶端正佔用對話）現在只停用輸入控制項，不再誤報離線。
+- 回訪已停放的對話不再把已確認離線的對話復活成假健康；健康停放對話也不再被其他對話的故障誤傷拆除。
+- 權限變更現在與暖回訪驗證交叉核對——宿主重新啟動或權限變更後回到對話，不再顯示過期能力。
+
+#### 已知限制
+
+- 權限變更恰好與背景驗證競態的窄窗口內，顯示的權限可能滯後到下一次重新整理。追蹤見 issue #1117。
+- 對話靜默但沒有任何讀取失敗或外部活動時，偵測仍可能需要至多一分鐘。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0395)。
+
+
+## 0.39.4
+
+### English
+
+- Codex approval cards keep the full command and the available one-time choices when a proposed standing rule is too long.
+- The conversation activity panel can stay open in wide windows and remembers that preference. In narrow windows, it opens as a popover. Toolbar actions follow the right edge of the conversation, and dragging the file panel while it opens no longer makes the width jump.
+- Scroll to the top to load earlier messages while keeping your place. Project Agent and Worker assignments are still shown in the session list, with fewer labels at the top of the conversation.
+- Devin replies that were accepted now move the associated to-do to its archive. On desktop, if Devin explicitly does not trust the project folder, you can open the trust prompt from the Worker assignment dialog.
+- Before opening an official sign-in flow on desktop, AgentKib checks for affected sessions that are still running or waiting for input. For Codex, it also checks for pending native messages and turns running in other clients.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0394).
+
+### 简体中文
+
+- Codex 的长期规则提案超出长度限制时，审批卡仍显示完整命令，并保留可用的单次审批选项。
+- 会话活动栏可在宽窗常驻并记住偏好，窄窗中可临时展开。顶栏操作跟随会话区右缘，文件面板展开途中拖动不会再跳宽。
+- 向上滚到顶可加载更早消息，并保住当前阅读位置。项目 Agent 和 Worker 的指派仍可在会话列表查看，正文顶部减少重复标识。
+- Devin 已受理的回复现在会归档对应待办。桌面指派 Worker 时，如果 Devin 已明确不信任该项目目录，可以直接在指派窗口打开信任确认终端。
+- 桌面打开官方登录流程前，会检查相关会话是否仍在执行或等待输入。Codex 还会检查原生待发消息和其他客户端正在运行的轮次。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0394)。
+
+### 繁體中文
+
+- Codex 提出的長期規則超過長度限制時，審批卡仍會顯示完整指令，並保留可用的單次審批選項。
+- 對話活動面板可在寬視窗常駐並記住偏好，窄視窗中可暫時展開。頂端操作會跟隨對話區右緣，檔案面板展開途中拖曳時寬度不會再跳動。
+- 向上捲到頂端可載入更早的訊息，並保留目前閱讀位置。專案 Agent 和 Worker 的指派仍可在對話列表查看，正文頂端減少重複的標示。
+- Devin 已受理的回覆現在會將對應待辦事項封存。桌面指派 Worker 時，若 Devin 已明確表示不信任該專案目錄，可直接從指派視窗開啟信任確認終端機。
+- 桌面版在開啟官方登入流程前，會檢查相關對話是否仍在執行或等待輸入。Codex 也會檢查原生待傳送訊息與其他用戶端仍在執行的輪次。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0394)。
+
+### 日本語
+
+- Codex が提案した恒久ルールが長さの上限を超えても、承認カードにはコマンド全体と利用可能な今回限りの選択肢が表示されます。
+- 広いウィンドウでは会話アクティビティのパネルを常時表示でき、設定が保存されます。狭いウィンドウでは一時的に開けます。ツールバーの操作は会話欄の右端に追従し、ファイルパネルが開く途中でドラッグしても幅が急に変わらなくなりました。
+- 一番上までスクロールすると、閲覧位置を保ったまま以前のメッセージを読み込めます。プロジェクト Agent と Worker の割り当ては会話一覧から確認でき、会話の先頭にあった重複ラベルが減りました。
+- Devin が返信を受理した場合、対応する ToDo がアーカイブされるようになりました。デスクトップで Worker を割り当てる際、Devin が対象のプロジェクトフォルダーを信頼していないことが確認できた場合は、割り当て画面から信頼確認用のターミナルを開けます。
+- デスクトップで公式のログイン画面を開く前に、関連するセッションが実行中または入力待ちであるかを確認します。Codex では、ネイティブの送信待ちメッセージや他のクライアントで実行中のターンも確認します。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0394)をご覧ください。
+
 ## 0.39.3
 
 ### English

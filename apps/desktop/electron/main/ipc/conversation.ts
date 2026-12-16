@@ -1,4 +1,8 @@
-import { withoutClaudeUpdateStreamSummary } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ROUTE,
+  SEND_WHILE_RUNNING_CHANGED,
+  withoutClaudeUpdateStreamSummary,
+} from "@agentkib/runtime-protocol";
 import { ipcMain, type IpcMainInvokeEvent, type WebContents } from "electron";
 import { randomUUID } from "node:crypto";
 import type { WebAccessService } from "../web/service";
@@ -125,6 +129,10 @@ export function registerConversationIpc(options: {
     for (const sender of subscribers)
       if (!sender.isDestroyed()) sender.send("agentkib:conversation:unavailable");
   });
+  options.service.controlEvents.on(SEND_WHILE_RUNNING_CHANGED, () => {
+    for (const sender of watched.keys())
+      if (!sender.isDestroyed()) sender.send("agentkib:conversation:send-while-running-changed");
+  });
   options.service.onControlChanged((sessionId) => {
     for (const sender of new Set(
       [...owners.values()].filter((owner) => !owner.stopped).map((owner) => owner.sender),
@@ -166,6 +174,8 @@ export function registerConversationIpc(options: {
       options.assertTrustedRenderer(event);
       const route = requireString(path, "path");
       if (requestId === undefined) {
+        if (`/${route.replace(/^\//, "")}` === REMOTE_ROUTE.sendWhileRunningPreference)
+          watch(event.sender);
         const dispatch = () => options.service.localRequest(route, body);
         return captureReadState?.(event.sender, route, body, dispatch) ?? dispatch();
       }

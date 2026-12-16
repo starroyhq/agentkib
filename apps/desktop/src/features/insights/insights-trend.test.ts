@@ -172,13 +172,19 @@ describe("trend chart scale, partial buckets, and 14-day baseline", () => {
       dayCount: 7,
       expectedDays: 7,
       isPartial: false,
+      isLeadingPartial: false,
       isTrailingPartial: false,
+      isStartsAtBoundary: true,
+      isEndsAtBoundary: true,
     });
     expect(inspectTrendBucket(weekly[1], "week", 1, weekly.length)).toEqual({
       dayCount: 3,
       expectedDays: 7,
       isPartial: true,
+      isLeadingPartial: false,
       isTrailingPartial: true,
+      isStartsAtBoundary: true,
+      isEndsAtBoundary: false,
     });
   });
 
@@ -197,5 +203,21 @@ describe("trend chart scale, partial buckets, and 14-day baseline", () => {
     const avg = computeTrendAverage14(pts, "tokens", "month", monthly);
     expect(avg.dailyAverage).toBe(100);
     expect(avg.baselineValues).toEqual([3100, 2800, 3100]);
+  });
+
+  it("anchors trailing 14-day average to calendar days instead of arbitrary sparse points and preserves earlier daily rolling average when trailing days are zero", () => {
+    // Two sparse days 60 days apart: trailing 14-day window ending 2026-03-15 only contains 2026-03-15 (1 day), not 2026-01-15.
+    const sparse = [point("2026-01-15", 1000), point("2026-03-15", 100)];
+    const sparseSeries = buildTrendSeries(sparse, "tokens", "day");
+    const sparseAvg = computeTrendAverage14(sparse, "tokens", "day", sparseSeries);
+    expect(sparseAvg.dailyAverage).toBe(100);
+
+    // 30 days: active days 1..15 (100/day), then zero days 16..30 -> day rolling curve stays populated for earlier active days!
+    const firstHalf = days("2026-01-01", "2026-01-15", 100);
+    const secondHalf = days("2026-01-16", "2026-01-30", 0);
+    const full30 = [...firstHalf, ...secondHalf];
+    const dailySeries = buildTrendSeries(full30, "tokens", "day");
+    const avg = computeTrendAverage14(full30, "tokens", "day", dailySeries);
+    expect(avg.baselineValues[10]).toBe(100);
   });
 });

@@ -351,6 +351,155 @@ describe("InsightsPage", () => {
     expect(screen.queryByRole("option", { name: "Cursor" })).toBeNull();
 
     rerender(<InsightsPage section="sources" workspaces={[]} />);
-    expect(screen.getByText(`— · ${tr("insights.noTokenBreakdown")}`)).toBeTruthy();
+    // Both Antigravity and Cursor lack native token breakdown collectors.
+    expect(screen.getAllByText(`— · ${tr("insights.noTokenBreakdown")}`)).toHaveLength(2);
+  });
+
+  it("blocks padded-zero Token charts and filters Agent breakdown consistently when selecting an uncollected or undated agent", async () => {
+    initializeI18n("zh-CN");
+    const zeroDays = days("2026-12-10", 7).map((p) => ({ ...p, tokens: 0, sessions: 0 }));
+    state.view = {
+      data: {
+        summary: { ...summary, total_tokens: 0, active_days: 0 },
+        status: {
+          running: false,
+          providers: [
+            { agent: "codex", available: true, quality: "exact", imported_events: 10 },
+            { agent: "cursor", available: false, quality: "incomplete", imported_events: 0 },
+          ],
+        },
+        agents: [
+          {
+            agent: "codex",
+            total_tokens: 500_000,
+            input_tokens: 450_000,
+            output_tokens: 50_000,
+            cache_tokens: 300_000,
+            reasoning_tokens: 10_000,
+            session_count: 5,
+            quality: "exact",
+          },
+          {
+            agent: "cursor",
+            total_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_tokens: 0,
+            reasoning_tokens: 0,
+            session_count: 2,
+            quality: "incomplete",
+          },
+        ],
+        heatmap: zeroDays,
+      },
+    };
+    const user = userEvent.setup();
+    const { container, rerender } = render(<InsightsPage section="overview" workspaces={[]} />);
+    await user.click(screen.getByRole("combobox", { name: tr("insights.agentFilter") }));
+    await user.click(await screen.findByRole("option", { name: "Cursor" }));
+
+    // Padded zeros must NOT render as a Token heatmap grid or trend SVG when Cursor is selected.
+    expect(heatmapGrid(container)).toBeUndefined();
+    expect(container.querySelector("svg[aria-label]")).toBeNull();
+    // Codex must NOT leak into AgentUsageSummary when filtered to Cursor.
+    expect(screen.queryByText("500K")).toBeNull();
+
+    // Tokens section must also filter out Codex when Cursor is selected.
+    rerender(<InsightsPage section="tokens" workspaces={[]} />);
+    expect(screen.queryByText("500K")).toBeNull();
+  });
+
+  it("annotates downgraded quota-week, 364-day all-time heatmap coverage, and suppresses delta while placeholder data is shown", () => {
+    initializeI18n("zh-CN");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-16T12:00:00Z"));
+    window.localStorage.setItem(
+      INSIGHTS_RANGE_STORAGE_KEY,
+      JSON.stringify({ range: "quota-week", custom: { from: "2026-11-17", to: "2026-12-16" } }),
+    );
+    const codexRow = {
+      agent: "codex" as const,
+      total_tokens: 200_000,
+      input_tokens: 180_000,
+      output_tokens: 20_000,
+      cache_tokens: 50_000,
+      reasoning_tokens: 0,
+      session_count: 4,
+      quality: "exact" as const,
+    };
+    state.view = {
+      data: {
+        summary: { ...summary, total_tokens: 200_000 },
+        status: { running: false, providers: [] },
+        agents: [codexRow],
+        heatmap: days("2026-12-10", 7),
+      },
+      isPlaceholderData: true,
+    };
+    const { rerender } = render(
+      <InsightsPage
+        section="overview"
+        workspaces={[]}
+        previousAgents={[{ ...codexRow, total_tokens: 100_000, cache_tokens: 25_000 }]}
+      />,
+    );
+    // Downgraded quota-week must explicitly state it fell back to 7d.
+    expect(screen.getByText(tr("insights.rangeQuotaWeekDowngraded"))).toBeTruthy();
+    // Placeholder data must NEVER pair stale main view with prior-period delta.
+    expect(screen.queryByText(/较上期/)).toBeNull();
+
+    // Blank install (providers all unavailable & 0 imported events) must NOT dump all 8 agents into dropdown.
+    state.view = {
+      data: {
+        summary: { ...summary, total_tokens: 0, active_days: 0 },
+        status: {
+          running: false,
+          providers: [
+            { agent: "codex", available: false, quality: "incomplete", imported_events: 0 },
+          ],
+        },
+        agents: [],
+        heatmap: days("2025-12-18", 364),
+      },
+      isPlaceholderData: false,
+    };
+    window.localStorage.setItem(
+      INSIGHTS_RANGE_STORAGE_KEY,
+      JSON.stringify({ range: "all", custom: { from: "2026-11-17", to: "2026-12-16" } }),
+    );
+    rerender(<InsightsPage key="all-time" section="overview" workspaces={[]} />);
+    expect(screen.getAllByText(/近 364 天/).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("keeps Agent dropdown honest on blank installs and keeps historical custom trends uncontaminated by today's baseline", async () => {
+    initializeI18n("zh-CN");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-16T12:00:00Z"));
+    window.localStorage.setItem(
+      INSIGHTS_RANGE_STORAGE_KEY,
+      JSON.stringify({ range: "custom", custom: { from: "2026-01-01", to: "2026-01-05" } }),
+    );
+    state.view = {
+      data: {
+        summary: { ...summary, total_tokens: 500, active_days: 5 },
+        status: {
+          running: false,
+          providers: [
+            { agent: "codex", available: false, quality: "incomplete", imported_events: 0 },
+          ],
+        },
+        agents: [],
+        heatmap: days("2026-01-01", 5).map((p) => ({ ...p, tokens: 100 })),
+      },
+    };
+    const todayHugeBaseline = days("2026-12-02", 15).map((p) => ({ ...p, tokens: 90_000 }));
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    render(<InsightsPage section="overview" workspaces={[]} baselinePoints={todayHugeBaseline} />);
+    // Blank install with unavailable providers & empty agents must NOT dump all 8 agents into dropdown.
+    await user.click(screen.getByRole("combobox", { name: tr("insights.agentFilter") }));
+    expect(screen.queryByRole("option", { name: "Codex" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Cursor" })).toBeNull();
+    // Historical Jan 1..5 trend must NOT draw December's 90K average line!
+    expect(screen.queryByText(/90K/)).toBeNull();
   });
 });

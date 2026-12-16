@@ -11,7 +11,7 @@ import {
 import type { AgentUsageBreakdown, HeatmapPoint } from "@/core/types";
 import { AGENT_LABELS as agentLabels } from "@/core/agents";
 import { cn } from "cn";
-import type { HeatmapMetric, InsightsRange } from "./InsightsTypes";
+import type { HeatmapMetric, InsightsAgentFilter, InsightsRange } from "./InsightsTypes";
 
 export { TokenTrendCard } from "./InsightsTrendCard";
 
@@ -257,12 +257,22 @@ function metricLabelFor(metric: HeatmapMetric, tr: ReturnType<typeof useI18n>["t
   return tr(keys[metric]);
 }
 
-export function AgentUsageSummary({ agents }: { agents: AgentUsageBreakdown[] }) {
+export function AgentUsageSummary({
+  agents,
+  selectedAgent = "all",
+}: {
+  agents: AgentUsageBreakdown[];
+  selectedAgent?: InsightsAgentFilter;
+}) {
   const { formatCompactNumber, tr } = useI18n();
   const values = [...agents]
     .sort((left, right) => right.total_tokens - left.total_tokens)
     .slice(0, 5);
   const max = Math.max(1, ...values.map((value) => value.total_tokens));
+  const emptyText =
+    selectedAgent !== "all" && !agentHasNativeTokenMetrics(selectedAgent)
+      ? `— · ${tr("insights.noTokenBreakdown")}`
+      : tr("insights.noToken");
   return (
     <Card className="overflow-hidden rounded-2xl border-border bg-card shadow-sm">
       <CardHeader className="flex min-h-[58px] flex-row items-center justify-between gap-3 border-b border-border px-5 py-4">
@@ -302,9 +312,7 @@ export function AgentUsageSummary({ agents }: { agents: AgentUsageBreakdown[] })
             );
           })}
           <RankingLimit shown={5} total={agents.length} />
-          {!values.length && (
-            <p className="px-4 py-6 text-sm text-muted-foreground">{tr("insights.noToken")}</p>
-          )}
+          {!values.length && <p className="px-4 py-6 text-sm text-muted-foreground">{emptyText}</p>}
         </div>
       </CardContent>
     </Card>

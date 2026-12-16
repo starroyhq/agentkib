@@ -21,6 +21,12 @@ export const insightsAgentKinds: AgentKind[] = [
 /** Agents that do not emit native per-turn token counts; never display a fabricated 0. */
 export const agentsWithoutNativeTokenMetrics: ReadonlySet<AgentKind> = new Set<AgentKind>([
   "antigravity",
+  "cursor",
+]);
+
+/** Agents whose collectors only emit undated aggregates (no per-day usage_daily rows). */
+export const agentsWithoutDailyTokenBreakdown: ReadonlySet<AgentKind> = new Set<AgentKind>([
+  "deepseek-harness",
 ]);
 
 export function agentSupportsInsights(agent: AgentKind) {
@@ -29,6 +35,10 @@ export function agentSupportsInsights(agent: AgentKind) {
 
 export function agentHasNativeTokenMetrics(agent: AgentKind): boolean {
   return !agentsWithoutNativeTokenMetrics.has(agent);
+}
+
+export function agentHasDailyTokenBreakdown(agent: AgentKind): boolean {
+  return agentHasNativeTokenMetrics(agent) && !agentsWithoutDailyTokenBreakdown.has(agent);
 }
 
 export function filterVisibleInsightAgents({
@@ -62,7 +72,9 @@ export function filterVisibleInsightAgents({
   if (selected !== "all" && agentSupportsInsights(selected)) {
     present.add(selected);
   }
-  if (!present.size) return insightsAgentKinds;
+  if (!present.size) {
+    return providers !== undefined || installations !== undefined ? [] : insightsAgentKinds;
+  }
   return insightsAgentKinds.filter((kind) => present.has(kind));
 }
 

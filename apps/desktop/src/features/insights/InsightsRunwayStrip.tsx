@@ -1,11 +1,31 @@
+import { useEffect, useState } from "react";
 import { ArrowUpRight, Gauge, PauseCircle } from "lucide-react";
 import { Button } from "@agentkib/ui/button";
 import { Badge } from "@agentkib/ui/badge";
 import { useI18n } from "@/core/useI18n";
 import type { QuotaSnapshot } from "@/core/types";
-import { relativeReset, useQuotaClock } from "@/features/quota/QuotaDisplay";
+import { relativeReset } from "@/features/quota/QuotaDisplay";
 import { cn } from "cn";
 import { buildQuotaRunway, quotaClockHorizon, type QuotaRunwayItem } from "./insights-runway";
+
+function useRunwayClock(snapshot: QuotaSnapshot | undefined, fixedNow: number | undefined): number {
+  const [clockNow, setClockNow] = useState(Date.now);
+  useEffect(() => {
+    if (fixedNow !== undefined || !snapshot) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = () => {
+      const current = Date.now();
+      setClockNow(current);
+      const { nextTransitionAt } = quotaClockHorizon(snapshot, current);
+      if (Number.isFinite(nextTransitionAt) && nextTransitionAt > current) {
+        timer = setTimeout(tick, Math.min(60_000, Math.max(1, nextTransitionAt - current)));
+      }
+    };
+    tick();
+    return () => clearTimeout(timer);
+  }, [fixedNow, snapshot]);
+  return fixedNow ?? clockNow;
+}
 
 export function InsightsRunwayStrip({
   snapshot,
@@ -19,9 +39,7 @@ export function InsightsRunwayStrip({
   onOpenQuota?: (providerId?: string) => void;
 }) {
   const { tr } = useI18n();
-  const horizon = quotaClockHorizon(snapshot);
-  const clockNow = useQuotaClock(horizon.resetAt, horizon.staleAt);
-  const now = fixedNow ?? clockNow;
+  const now = useRunwayClock(snapshot, fixedNow);
   const runway = buildQuotaRunway(snapshot, now);
   const hasLimited = typeof limitedSessionCount === "number" && limitedSessionCount > 0;
 
@@ -92,30 +110,61 @@ function RunwayItemCard({ item }: { item: QuotaRunwayItem }) {
         ? tr("quota.resetElapsed")
         : tr("quota.resets", { time: relativeReset(item.msUntilReset, tr) });
 
-  const statusText = item.exhausted
-    ? tr("insights.runway.exhausted", { reset: resetText })
-    : item.stale
-      ? tr("insights.runway.stale", { reset: resetText })
-      : item.willExceedBeforeReset && item.msUntilExhaustion !== null
-        ? tr("insights.runway.projectedHit", {
-            eta: relativeReset(item.msUntilExhaustion, tr),
-            reset: resetText,
-          })
-        : tr("insights.runway.onTrack", { reset: resetText });
+  let statusText: string;
+  switch (item.status) {
+    case "reset-elapsed":
+      statusText = tr("insights.runway.resetElapsedPending");
+      break;
+    case "stale":
+      statusText = tr("insights.runway.stale", { reset: resetText });
+      break;
+    case "exhausted":
+      statusText = tr("insights.runway.exhausted", { reset: resetText });
+      break;
+    case "projected-hit-pending":
+      statusText = tr("insights.runway.projectedHitPending", { reset: resetText });
+      break;
+    case "projected-hit":
+      statusText = tr("insights.runway.projectedHit", {
+        eta: relativeReset(item.msUntilExhaustion ?? 0, tr),
+        reset: resetText,
+      });
+      break;
+    case "above-pace-unalerted":
+      statusText = tr("insights.runway.abovePaceUnalerted", {
+        eta: relativeReset(item.msUntilExhaustion ?? 0, tr),
+        reset: resetText,
+      });
+      break;
+    case "insufficient-data":
+      statusText = tr("insights.runway.insufficientData", { reset: resetText });
+      break;
+    case "on-track":
+      statusText = tr("insights.runway.onTrack", { reset: resetText });
+      break;
+  }
 
-  const barTone =
-    item.severity === "danger"
+  const mutedReading = item.stale || item.resetElapsed;
+  const barTone = mutedReading
+    ? "bg-muted-foreground/45"
+    : item.severity === "danger"
       ? "bg-status-failed"
       : item.severity === "warning"
         ? "bg-status-waiting"
         : "bg-primary";
 
-  const valueTone =
-    item.severity === "danger"
+  const valueTone = mutedReading
+    ? "text-muted-foreground"
+    : item.severity === "danger"
       ? "text-destructive-text"
       : item.severity === "warning"
         ? "text-status-waiting-text"
         : "text-foreground";
+
+  const emphasizeStatus =
+    item.status === "exhausted" ||
+    item.status === "projected-hit" ||
+    item.status === "projected-hit-pending";
 
   return (
     <article className="grid gap-2 rounded-xl border border-border bg-background px-3.5 py-3">
@@ -129,7 +178,9 @@ function RunwayItemCard({ item }: { item: QuotaRunwayItem }) {
           )}
         </div>
         <span className={cn("text-xs font-semibold tabular-nums", valueTone)}>
-          {tr("insights.runway.usedPercent", { value: usedRounded })}
+          {mutedReading
+            ? tr("insights.runway.priorReadingPercent", { value: usedRounded })
+            : tr("insights.runway.usedPercent", { value: usedRounded })}
         </span>
       </div>
       <div
@@ -171,12 +222,7 @@ function RunwayItemCard({ item }: { item: QuotaRunwayItem }) {
               })
             : tr("quota.remaining", { value: Math.round(item.remainingPercent) })}
         </span>
-        <span
-          className={cn(
-            "tabular-nums",
-            item.willExceedBeforeReset || item.exhausted ? valueTone : "text-muted-foreground",
-          )}
-        >
+        <span className={cn("tabular-nums", emphasizeStatus ? valueTone : "text-muted-foreground")}>
           {statusText}
         </span>
       </div>

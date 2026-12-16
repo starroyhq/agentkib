@@ -1,4 +1,16 @@
+import type { InsightsQuery } from "@/core/types";
 import type { InsightsRange } from "./InsightsTypes";
+
+export function insightsQuerySignature(query: InsightsQuery | null): string {
+  if (!query) return "";
+  return JSON.stringify([
+    query.from ?? null,
+    query.to ?? null,
+    query.agent ?? null,
+    query.workspace_id ?? null,
+    query.repository_group_id ?? null,
+  ]);
+}
 
 export interface InsightsDates {
   from: string;

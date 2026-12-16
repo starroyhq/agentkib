@@ -19,7 +19,7 @@ const PLOT_HEIGHT = 170;
 const PLOT_TOP_Y = 24;
 const PLOT_BOTTOM_Y = 150;
 const PLOT_SPAN_Y = PLOT_BOTTOM_Y - PLOT_TOP_Y;
-const PLOT_PAD_X = 8;
+const MAX_PLOT_PAD_X = 8;
 
 function valueToY(value: number, max: number): number {
   const ratio = max > 0 ? Math.max(0, Math.min(1, value / max)) : 0;
@@ -33,6 +33,8 @@ export function TokenTrendCard({
   metricLabel,
   granularity: initialGranularity,
   today,
+  coverageNote,
+  unavailableText,
 }: {
   points: HeatmapPoint[];
   baselinePoints?: HeatmapPoint[];
@@ -40,35 +42,41 @@ export function TokenTrendCard({
   metricLabel: string;
   granularity: TrendGranularity;
   today?: string;
+  coverageNote?: string;
+  unavailableText?: string;
 }) {
   const { formatCompactNumber, formatNumber, locale, tr } = useI18n();
   const [granularity, setGranularity] = useState(initialGranularity);
   const [active, setActive] = useState<number | null>(null);
   const [focused, setFocused] = useState(0);
   const [plotWidth, setPlotWidth] = useState(DEFAULT_PLOT_WIDTH);
-  const plotRef = useRef<HTMLDivElement | null>(null);
+  const [plotElement, setPlotElement] = useState<HTMLDivElement | null>(null);
   const targets = useRef<Array<SVGGElement | null>>([]);
 
   useEffect(() => {
-    const element = plotRef.current;
-    if (!element) return;
+    if (!plotElement) return;
     const measure = () => {
-      const next = Math.round(element.getBoundingClientRect().width);
-      if (next > 80) setPlotWidth(next);
+      const next = Math.round(plotElement.getBoundingClientRect().width);
+      if (next > 0) setPlotWidth(next);
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    observer.observe(element);
+    observer.observe(plotElement);
     return () => observer.disconnect();
-  }, []);
+  }, [plotElement]);
 
-  const series = buildTrendSeries(points, metric, granularity);
+  const series = unavailableText ? [] : buildTrendSeries(points, metric, granularity);
   const bucketInfos = series.map((point, index) =>
     inspectTrendBucket(point, granularity, index, series.length),
   );
   const averageSource =
-    baselinePoints && baselinePoints.length >= points.length ? baselinePoints : points;
+    baselinePoints &&
+    points.length > 0 &&
+    baselinePoints.length >= points.length &&
+    baselinePoints.at(-1)?.date === points.at(-1)?.date
+      ? baselinePoints
+      : points;
   const average14 = computeTrendAverage14(averageSource, metric, granularity, series);
 
   const seriesMax = Math.max(0, ...series.map((point) => point.value ?? 0));
@@ -78,9 +86,10 @@ export function TokenTrendCard({
   );
   const yScale = computeYAxisScale(Math.max(seriesMax, baselineMax));
 
-  const innerWidth = Math.max(1, plotWidth - PLOT_PAD_X * 2);
+  const padX = Math.min(MAX_PLOT_PAD_X, Math.max(0, Math.floor(plotWidth / 8)));
+  const innerWidth = Math.max(1, plotWidth - padX * 2);
   const xForIndex = (index: number) =>
-    series.length === 1 ? plotWidth / 2 : PLOT_PAD_X + (index / (series.length - 1)) * innerWidth;
+    series.length === 1 ? plotWidth / 2 : padX + (index / (series.length - 1)) * innerWidth;
 
   const coordinates = series.map((point, index) =>
     point.value === null
@@ -92,7 +101,9 @@ export function TokenTrendCard({
   );
 
   const lastIndex = series.length - 1;
+  const firstInfo = series.length > 0 ? bucketInfos[0] : undefined;
   const trailingInfo = lastIndex >= 0 ? bucketInfos[lastIndex] : undefined;
+  const hasLeadingPartial = Boolean(firstInfo?.isLeadingPartial && coordinates[0]);
   const hasTrailingPartial = Boolean(trailingInfo?.isTrailingPartial && coordinates[lastIndex]);
   const solidCoordinates = hasTrailingPartial ? coordinates.slice(0, lastIndex) : coordinates;
   const solidPath = smoothTrendPath(solidCoordinates);
@@ -150,15 +161,19 @@ export function TokenTrendCard({
       : `${formatDate(series[index].date)} — ${formatDate(series[index].endDate)}`;
   const partialTag = (index: number) => {
     const info = bucketInfos[index];
-    if (!info?.isTrailingPartial) return "";
-    const isCurrentPeriod = today === undefined || series[index].endDate === today;
+    if (!info?.isPartial) return "";
+    // Only label "Week/Month to date" when the bucket starts at the true calendar boundary AND ends today before period end.
+    const isGenuineToDate =
+      info.isTrailingPartial &&
+      info.isStartsAtBoundary &&
+      (today === undefined || series[index].endDate === today);
     if (granularity === "week") {
-      return tr(isCurrentPeriod ? "insights.partialWeek" : "insights.partialWeekRange", {
+      return tr(isGenuineToDate ? "insights.partialWeek" : "insights.partialWeekRange", {
         elapsed: info.dayCount,
         total: info.expectedDays,
       });
     }
-    return tr(isCurrentPeriod ? "insights.partialMonth" : "insights.partialMonthRange", {
+    return tr(isGenuineToDate ? "insights.partialMonth" : "insights.partialMonthRange", {
       elapsed: info.dayCount,
       total: info.expectedDays,
     });
@@ -198,25 +213,36 @@ export function TokenTrendCard({
   ].filter((index) => index >= 0);
 
   const gridYs = yScale.ticks.map((tick) => ({ tick, y: valueToY(tick, yScale.max) }));
-  const trailingBadgeLabel = hasTrailingPartial ? partialTag(lastIndex) : "";
+  const leadingBadgeLabel = hasLeadingPartial && lastIndex > 0 ? partialTag(0) : "";
+  const trailingBadgeLabel =
+    hasTrailingPartial || (series.length === 1 && firstInfo?.isPartial)
+      ? partialTag(lastIndex)
+      : "";
   const hitSlotWidth = series.length === 1 ? plotWidth : innerWidth / (series.length - 1);
 
   const baselineBadgeLabel =
-    average14.dailyAverage === null
+    average14.dailyAverage === null && !baselinePath
       ? ""
       : granularity === "day"
-        ? tr("insights.trendAvg14", {
-            value: formatCompactNumber(Math.round(average14.dailyAverage)),
-          })
-        : granularity === "week"
+        ? average14.dailyAverage !== null
+          ? tr("insights.trendAvg14", {
+              value: formatCompactNumber(Math.round(average14.dailyAverage)),
+            })
+          : tr("insights.trendAvg14Rolling")
+        : granularity === "week" && average14.dailyAverage !== null
           ? tr("insights.trendAvg14Week", {
               value: formatCompactNumber(
                 Math.round(average14.scaledBaseline ?? average14.dailyAverage * 7),
               ),
             })
-          : tr("insights.trendAvg14Month", {
-              value: formatCompactNumber(Math.round(average14.dailyAverage)),
-            });
+          : average14.dailyAverage !== null
+            ? tr("insights.trendAvg14Month", {
+                daily: formatCompactNumber(Math.round(average14.dailyAverage)),
+                monthly: formatCompactNumber(
+                  Math.round(average14.scaledBaseline ?? average14.dailyAverage * 30),
+                ),
+              })
+            : "";
 
   return (
     <Card className="overflow-hidden rounded-2xl border-border bg-card shadow-sm">
@@ -236,6 +262,14 @@ export function TokenTrendCard({
                 {baselineBadgeLabel}
               </Badge>
             )}
+            {leadingBadgeLabel && (
+              <Badge
+                variant="outline"
+                className="h-5 border-border bg-muted px-2 text-[10px] font-medium text-muted-foreground tabular-nums"
+              >
+                {leadingBadgeLabel}
+              </Badge>
+            )}
             {trailingBadgeLabel && (
               <Badge
                 variant="outline"
@@ -245,7 +279,9 @@ export function TokenTrendCard({
               </Badge>
             )}
           </div>
-          <p className="mt-0.5 text-xs text-muted-foreground">{metricLabel}</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {coverageNote ? `${metricLabel} · ${coverageNote}` : metricLabel}
+          </p>
         </div>
         <Select
           items={granularityItems}
@@ -290,7 +326,7 @@ export function TokenTrendCard({
                 ))}
               </div>
               <div className="min-w-0 flex-1">
-                <div ref={plotRef} className="relative" onMouseLeave={() => setActive(null)}>
+                <div ref={setPlotElement} className="relative" onMouseLeave={() => setActive(null)}>
                   <span
                     role="img"
                     className="sr-only"
@@ -332,8 +368,8 @@ export function TokenTrendCard({
                     {baselineY !== null && (
                       <line
                         data-trend-baseline="true"
-                        x1={PLOT_PAD_X}
-                        x2={plotWidth - PLOT_PAD_X}
+                        x1={padX}
+                        x2={plotWidth - padX}
                         y1={baselineY}
                         y2={baselineY}
                         stroke="var(--status-waiting)"
@@ -377,9 +413,11 @@ export function TokenTrendCard({
                     )}
                     {coordinates.map((coordinate, index) => {
                       if (!coordinate) return null;
-                      const isTrailingPoint = hasTrailingPartial && index === lastIndex;
+                      const isPartialPoint =
+                        (hasTrailingPartial && index === lastIndex) ||
+                        (hasLeadingPartial && index === 0);
                       const showCircle =
-                        isTrailingPoint ||
+                        isPartialPoint ||
                         activeIndex === index ||
                         (coordinates[index - 1] == null && coordinates[index + 1] == null);
                       return (
@@ -411,9 +449,9 @@ export function TokenTrendCard({
                             cx={coordinate.x}
                             cy={coordinate.y}
                             r="3.5"
-                            fill={isTrailingPoint ? "var(--card)" : "var(--primary)"}
-                            stroke={isTrailingPoint ? "var(--primary)" : undefined}
-                            strokeWidth={isTrailingPoint ? "2" : undefined}
+                            fill={isPartialPoint ? "var(--card)" : "var(--primary)"}
+                            stroke={isPartialPoint ? "var(--primary)" : undefined}
+                            strokeWidth={isPartialPoint ? "2" : undefined}
                             style={{ opacity: showCircle ? 1 : 0 }}
                           />
                         </g>
@@ -451,7 +489,7 @@ export function TokenTrendCard({
           </>
         ) : (
           <div className="grid min-h-[170px] place-items-center text-sm text-muted-foreground">
-            {tr("insights.noRecords")}
+            {unavailableText ?? tr("insights.noRecords")}
           </div>
         )}
       </CardContent>

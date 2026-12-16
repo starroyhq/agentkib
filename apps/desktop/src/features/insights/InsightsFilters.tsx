@@ -76,7 +76,7 @@ export function InsightsFilters({
     "all",
     "custom",
   ];
-  const listedAgents = availableAgents?.length ? availableAgents : insightsAgentKinds;
+  const listedAgents = availableAgents ?? insightsAgentKinds;
   const agentItems = [
     { label: tr("workspace.allAgents"), value: "all" },
     ...listedAgents.map((value) => ({ label: agentLabels[value], value })),

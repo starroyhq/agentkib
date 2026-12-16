@@ -55,7 +55,7 @@ const live = (sessionId = "first", revision = 1): Live => ({
   questions: [],
 });
 
-async function mountDesktopConversation() {
+async function mountDesktopConversation(sessionIds: readonly string[] = ["first", "second"]) {
   const streams = new Map<string, SessionStreamHandlers>();
   const closeStream = vi.fn<(id: string) => void>();
   const bridge: ConversationClientBridge = {
@@ -75,7 +75,7 @@ async function mountDesktopConversation() {
           : operation === "catalog"
             ? {
                 indexEnabled: true,
-                sessions: ["first", "second"].map((sessionId) => ({
+                sessions: sessionIds.map((sessionId) => ({
                   id: sessionId,
                   agent: "claude-code",
                   workspace_id: "workspace",
@@ -127,7 +127,7 @@ async function mountDesktopConversation() {
 
   render(<Harness />);
   const controller = () => currentRef.current!;
-  await waitFor(() => expect(controller().sessions).toHaveLength(2));
+  await waitFor(() => expect(controller().sessions).toHaveLength(sessionIds.length));
 
   const emit = (
     seq: number,
@@ -523,6 +523,321 @@ describe("session online sustained-evidence degradation (desktop)", () => {
       await vi.advanceTimersByTimeAsync(2_000);
     });
     expect(screen.getByText(hostDead.bannerText())).toBeVisible();
+  });
+
+  it("rejects stale warm projection when warm verification /access reveals a new bootId or permission downgrade", async () => {
+    // Subcase A: new bootId + send:false -> must clear old selection/stream and publish new access.
+    const hostBoot = await mountDesktopConversation();
+    await hostBoot.openFirstOnline();
+    await act(async () => {
+      await hostBoot.controller().choose("second");
+    });
+    hostBoot.emit(0, "snapshot", { live: live("second") }, "second");
+    hostBoot.ready(0, "second");
+    vi.useFakeTimers();
+
+    vi.spyOn(hostBoot.client, "live").mockRejectedValue(new ApiError(503, "session_b_503"));
+    await act(async () => {
+      await hostBoot.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(hostBoot.controller().online).toBe(false);
+
+    vi.spyOn(hostBoot.client, "access").mockResolvedValueOnce({
+      status: "approved",
+      protocolVersion: 2,
+      csrfToken: "new-csrf",
+      bootId: "boot-2",
+      experimentalEnabled: true,
+      device: { id: "test", name: "Test", send: false, approve: true, manage: true },
+    });
+    hostBoot.closeStream.mockClear();
+
+    await act(async () => {
+      await hostBoot.controller().choose("first");
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(hostBoot.closeStream).toHaveBeenCalledWith("first");
+    expect(hostBoot.controller().access?.bootId).toBe("boot-2");
+    expect(hostBoot.controller().access?.device?.send).toBe(false);
+    expect(hostBoot.controller().selected).toBe("");
+    expect(hostBoot.controller().controlReady).toBe(false);
+    expect(hostBoot.controller().online).toBe(false);
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Subcase B: same bootId, send downgraded true -> false -> must publish send:false and block canSend.
+    const hostPerm = await mountDesktopConversation();
+    await hostPerm.openFirstOnline();
+    await act(async () => {
+      await hostPerm.controller().choose("second");
+    });
+    hostPerm.emit(0, "snapshot", { live: live("second") }, "second");
+    hostPerm.ready(0, "second");
+    vi.useFakeTimers();
+
+    const livePerm = vi
+      .spyOn(hostPerm.client, "live")
+      .mockRejectedValue(new ApiError(503, "session_b_503"));
+    await act(async () => {
+      await hostPerm.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(hostPerm.controller().online).toBe(false);
+
+    livePerm.mockRestore();
+    vi.spyOn(hostPerm.client, "access").mockResolvedValue({
+      status: "approved",
+      protocolVersion: 2,
+      csrfToken: "same-boot-csrf",
+      bootId: "boot",
+      experimentalEnabled: true,
+      device: { id: "test", name: "Test", send: false, approve: true, manage: true },
+    });
+
+    await act(async () => {
+      await hostPerm.controller().choose("first");
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(hostPerm.controller().access?.device?.send).toBe(false);
+    expect(hostPerm.controller().canSend).toBe(false);
+  });
+
+  it("allows real live wire snapshots and session-ready to recover online while warm /access hangs", async () => {
+    const host = await mountDesktopConversation();
+    await host.openFirstOnline();
+    await act(async () => {
+      await host.controller().choose("second");
+    });
+    host.emit(0, "snapshot", { live: live("second") }, "second");
+    host.ready(0, "second");
+    vi.useFakeTimers();
+
+    vi.spyOn(host.client, "live").mockRejectedValue(new ApiError(503, "session_b_503"));
+    await act(async () => {
+      await host.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(host.controller().online).toBe(false);
+
+    // Warm /access hangs, so synthetic parked replay must NOT flip online=true yet.
+    vi.spyOn(host.client, "access").mockImplementation(() => new Promise<never>(() => {}));
+    await act(async () => {
+      await host.controller().choose("first");
+    });
+    expect(host.controller().selected).toBe("first");
+    expect(host.controller().online).toBe(false);
+
+    // At 500ms, a REAL live snapshot + session-ready arrive over A's active stream -> MUST recover immediately.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    host.emit(1, "snapshot", { live: live("first", 2) }, "first");
+    host.ready(1, "first");
+
+    expect(host.controller().live?.revision).toBe(2);
+    expect(host.controller().online).toBe(true);
+    expect(screen.queryByText(host.bannerText())).toBeNull();
+
+    // Advancing past 3.5s timeout and 23.5s stays online with zero banner.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(23_500);
+    });
+    expect(host.controller().online).toBe(true);
+    expect(screen.queryByText(host.bannerText())).toBeNull();
+  });
+
+  it("preserves the 8s hard deadline across busy handoff, wall-clock rollback, and Promise.all history-busy boundaries", async () => {
+    // Subcase A: cold switch /live returns operation_busy, automatic refresh /live hangs silently -> 8s offline.
+    const hostHang = await mountDesktopConversation();
+    await hostHang.openFirstOnline();
+    vi.useFakeTimers();
+
+    vi.spyOn(hostHang.client, "live")
+      .mockRejectedValueOnce(new ApiError(409, "operation_busy"))
+      .mockImplementation(() => new Promise<never>(() => {}));
+
+    await act(async () => {
+      await hostHang.controller().choose("second");
+    });
+    expect(hostHang.controller().online).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7_900);
+    });
+    expect(hostHang.controller().online).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(hostHang.controller().online).toBe(false);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(screen.getByText(hostHang.bannerText())).toBeVisible();
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Subcase B: cold switch /live returns operation_busy, automatic refresh fails late at 7.9s -> 8s offline (not 15.9s).
+    const hostLate = await mountDesktopConversation();
+    await hostLate.openFirstOnline();
+    vi.useFakeTimers();
+
+    const lateRefreshLive = deferred<Live>();
+    vi.spyOn(hostLate.client, "live")
+      .mockRejectedValueOnce(new ApiError(409, "operation_busy"))
+      .mockReturnValueOnce(lateRefreshLive.promise)
+      .mockImplementation(() => new Promise<never>(() => {}));
+
+    await act(async () => {
+      await hostLate.controller().choose("second");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7_900);
+      lateRefreshLive.reject(new ApiError(503, "late_after_busy"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(hostLate.controller().online).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(hostLate.controller().online).toBe(false);
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Subcase C: wall-clock jumps backward 60s before late failure at 7.9s -> still degrades at elapsed 8s (not 68s).
+    const hostClock = await mountDesktopConversation();
+    await hostClock.openFirstOnline();
+    vi.useFakeTimers();
+
+    const clockLive = deferred<Live>();
+    vi.spyOn(hostClock.client, "live")
+      .mockReturnValueOnce(clockLive.promise)
+      .mockImplementation(() => new Promise<never>(() => {}));
+
+    let choosingClock!: Promise<void>;
+    act(() => {
+      choosingClock = hostClock.controller().choose("second");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7_900);
+      vi.setSystemTime(Date.now() - 60_000);
+      clockLive.reject(new ApiError(503, "after_wall_clock_rollback"));
+      await choosingClock;
+    });
+    expect(hostClock.controller().online).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(hostClock.controller().online).toBe(false);
+
+    cleanup();
+    vi.useRealTimers();
+
+    // Subcase D: Promise.all boundary - history returns operation_busy immediately while sibling /live hangs,
+    // and follow-up refresh also returns operation_busy -> pure busy stays online & fenced past 12s.
+    const hostSib = await mountDesktopConversation();
+    await hostSib.openFirstOnline();
+    vi.useFakeTimers();
+
+    vi.spyOn(hostSib.client, "events").mockRejectedValue(new ApiError(409, "operation_busy"));
+    vi.spyOn(hostSib.client, "live")
+      .mockImplementationOnce(() => new Promise<never>(() => {}))
+      .mockRejectedValue(new ApiError(409, "operation_busy"));
+
+    act(() => {
+      void hostSib.controller().choose("second");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000);
+    });
+    expect(hostSib.controller().selected).toBe("second");
+    expect(hostSib.controller().online).toBe(true);
+    expect(hostSib.controller().controlReady).toBe(false);
+    expect(screen.queryByText(hostSib.bannerText())).toBeNull();
+  });
+
+  it("caps unsettled physical warm /access IPC requests across repeated warm revisits", async () => {
+    const host = await mountDesktopConversation();
+    await host.openFirstOnline();
+    await act(async () => {
+      await host.controller().choose("second");
+    });
+    host.emit(0, "snapshot", { live: live("second") }, "second");
+    host.ready(0, "second");
+    vi.useFakeTimers();
+
+    const liveSpy = vi
+      .spyOn(host.client, "live")
+      .mockRejectedValue(new ApiError(503, "session_b_503"));
+    await act(async () => {
+      await host.controller().refresh(false);
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(host.controller().online).toBe(false);
+
+    const accessSpy = vi
+      .spyOn(host.client, "access")
+      .mockImplementationOnce(() => new Promise<never>(() => {}));
+
+    // Revisit 1 (warm "first"): fires 1 hanging physical /access IPC, times out logically at 3.5s.
+    await act(async () => {
+      await host.controller().choose("first");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_600);
+    });
+    expect(host.controller().online).toBe(false);
+    expect(accessSpy).toHaveBeenCalledTimes(1);
+
+    // Recover "first" via live wire event so switching back to "second" re-parks "first" warm while
+    // physical /access IPC #1 is STILL unsettled.
+    host.emit(1, "snapshot", { live: live("first", 2) }, "first");
+    host.ready(1, "first");
+    expect(host.controller().online).toBe(true);
+    expect(host.controller().controlReady).toBe(true);
+
+    // Switch to "second" (re-parking "first"), degrade "second" via 3 spaced 503 waves, then revisit warm "first".
+    liveSpy.mockResolvedValueOnce(live("second", 2));
+    await act(async () => {
+      await host.controller().choose("second");
+    });
+    host.emit(1, "snapshot", { live: live("second", 2) }, "second");
+    host.ready(1, "second");
+    expect(host.controller().online).toBe(true);
+
+    liveSpy.mockRejectedValue(new ApiError(503, "session_b_503_round2"));
+    for (let wave = 0; wave < 3; wave++) {
+      await act(async () => {
+        if (wave > 0) await vi.advanceTimersByTimeAsync(600);
+        await host.controller().refresh(false);
+      });
+    }
+    expect(host.controller().online).toBe(false);
+
+    // Revisit 2 (warm "first" is parked again!): unsettled physical IPC #1 MUST block a 2nd leaked /access IPC.
+    accessSpy.mockClear();
+    accessSpy.mockImplementation(() => new Promise<never>(() => {}));
+    await act(async () => {
+      await host.controller().choose("first");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_600);
+    });
+    expect(host.controller().online).toBe(false);
+    expect(accessSpy).not.toHaveBeenCalled();
   });
 
   it("keeps a healthy idle connection online after a single transient 503 via bounded confirmation probe", async () => {

@@ -63,7 +63,7 @@ const nativeRevision = (value: unknown): value is number =>
   Number.isSafeInteger(value) && Number(value) >= 0;
 export type WarmSessionNavigation = {
   park?: (nextId?: string) => void;
-  resume?: { generation: number; onCold: () => void };
+  resume?: { generation: number; onCold: () => void; suppressSyntheticOnline?: () => boolean };
 };
 type SettingsWrite = { sessionId: string; generation: number; controlChanged?: boolean };
 type ReadSettingsControls = RefObject<
@@ -588,8 +588,10 @@ export function useSessionLive({
                   ]);
                 needsDomainRecovery = false;
                 if (!desktop || !selectedSettingsWrite()) wakeSettingsHistory();
+                const synthetic =
+                  lease.isReplayingParked() && !!warmReturn?.suppressSyntheticOnline?.();
                 setRetryingSession(undefined);
-                setOnline(true);
+                if (!synthetic) setOnline(true);
                 if (!nativeCoverage.current.historyRecoveryFailed) setError(false);
                 streamReady.current = true;
                 if (!snapshotSeen && !readyReconciled) {
@@ -598,7 +600,7 @@ export function useSessionLive({
                   // Out-of-band control fences are not part of replay. Reconcile
                   // once after a replay-only reconnect, without reloading history.
                   reconcileControls();
-                } else if (snapshotSeen && !controlsReadFailed)
+                } else if (snapshotSeen && !controlsReadFailed && !synthetic)
                   setControlReady(
                     !controlReconciliationPending.current && !refreshRequired.current,
                   );
@@ -772,9 +774,11 @@ export function useSessionLive({
                 store.replaceLive(projected);
                 setLive(projected, undefined, true);
               }
-              setOnline(true);
+              const synthetic =
+                lease.isReplayingParked() && !!warmReturn?.suppressSyntheticOnline?.();
+              if (!synthetic) setOnline(true);
               if (!nativeCoverage.current.historyRecoveryFailed) setError(false);
-              if (!controlsReadFailed)
+              if (!controlsReadFailed && !synthetic)
                 setControlReady(
                   streamReady.current &&
                     !controlReconciliationPending.current &&

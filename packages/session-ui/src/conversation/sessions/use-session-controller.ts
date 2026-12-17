@@ -1875,6 +1875,9 @@ export function useSessionController<Words extends ControllerWords>(
     setAccess,
     setPage,
     readSettingsControls,
+    onControlChanged: (sessionId) => {
+      void reconcilePending(sessionId).catch((error) => fail(error));
+    },
   });
   const choose = useCallback(
     async (id: string, initialDraft?: string | ((workspaceId: string) => string | undefined)) => {

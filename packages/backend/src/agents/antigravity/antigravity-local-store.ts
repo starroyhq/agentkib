@@ -1,6 +1,10 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
-import { indexedAntigravityEntry, readIndexedAntigravityPage } from "./antigravity-indexed-page";
+import {
+  indexedAntigravityEntry,
+  readableAntigravityEntries,
+  readIndexedAntigravityPage,
+} from "./antigravity-indexed-page";
 import {
   closeSync,
   constants,
@@ -539,6 +543,14 @@ export class AntigravityLocalStore {
       } catch {
         report(surface, REMOTE_ERROR_CODES.antigravityDatabaseSource);
       }
+      const indexedProof = source
+        ? readableAntigravityEntries(
+            source.db,
+            new Map([...candidates].map(([id, value]) => [id, value.workspaces])),
+            surface,
+            own?.databaseIds,
+          )
+        : undefined;
       try {
         const records: AntigravityLocalRecord[] = [];
         for (const candidate of candidates.values()) {
@@ -552,8 +564,9 @@ export class AntigravityLocalStore {
             continue;
           }
           try {
-            readable =
-              own?.databaseIds.has(candidate.id) === true && !!readableEntry?.get(candidate.id);
+            readable = indexedProof
+              ? indexedProof.readable.has(candidate.id)
+              : own?.databaseIds.has(candidate.id) === true && !!readableEntry?.get(candidate.id);
           } catch {
             report(surface, REMOTE_ERROR_CODES.antigravityDatabaseRecord, candidate);
           }

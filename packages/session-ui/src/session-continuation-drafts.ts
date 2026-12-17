@@ -383,21 +383,12 @@ export function readUnconfirmedSessionDraft(
   current: ConversationSessionSummary | undefined,
   access: Access | undefined,
 ) {
+  if (!sessionDegradationEntry(current?.agent)) return;
   const version = readDrafts(client, current, access)?.source?.version;
   return version &&
     !consumed(version) &&
     [...version.requests.values()].some((outcome) => outcome === "unknown")
     ? version.input
-    : undefined;
-}
-
-export function readAntigravityUnconfirmedSessionDraft(
-  client: WebClient,
-  current: ConversationSessionSummary | undefined,
-  access: Access | undefined,
-) {
-  return sessionDegradationEntry(current?.agent)
-    ? readUnconfirmedSessionDraft(client, current, access)
     : undefined;
 }
 

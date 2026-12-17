@@ -54,8 +54,6 @@ import {
   sessionControlAvailability,
   sessionStopCapabilityAllows,
 } from "./agents/session-turn-controls";
-import { sessionDegradationEntry, type DegradedWriteRefusal } from "./agents/session-degradation";
-import { DEVIN_TURN_REASONS } from "./devin-terminal";
 import {
   matchingSendSettings,
   sameRetrySendSettings,
@@ -118,15 +116,15 @@ export type PendingSendPreview = PendingSend & {
 
 /** The control call a notice came from; the interaction card shows its own outcomes. */
 export type ControlKind = "send" | "stop" | "approve" | "answer";
+import { sessionDegradationEntry, type DegradedWriteRefusal } from "./agents/session-degradation";
+import { DEVIN_TURN_REASONS } from "./devin-terminal";
 type ModelRefusal = "unsupported-model" | "unsupported-effort";
 type CodexSettingsRecoveryReason =
   | ModelRefusal
   | "native-model-unconfirmed"
   | "native-effort-unconfirmed"
   | "codex-desktop-ipc-unavailable";
-/** A model or effort Claude Code does not offer; worded apart from Codex's unsent message. */
 type ClaudeSettingsReason = "claude-model-unsupported" | "claude-effort-unsupported";
-/** An image the agent refused, explained the same way for every agent that takes images. */
 type AttachmentRefusal =
   | "model-images-unsupported"
   | "attachment-invalid"
@@ -140,18 +138,7 @@ const attachmentRefusals: ReadonlySet<string> = new Set<AttachmentRefusal>([
   "attachment-unavailable",
   "invalid_attachment_image",
 ]);
-/** A slash command DeepSeek Harness did not run: refused here, or no longer in its registry. */
 type DshCommandReason = DshCommandRefusal | "dsh-command-unavailable";
-/** A reason a rejected request is explained with instead of the generic notice. */
-export type NotDispatchedReason =
-  | DegradedWriteRefusal
-  | CodexSettingsRecoveryReason
-  | ClaudeCommandRefusal
-  | ClaudeSettingsReason
-  | AttachmentRefusal
-  | DshCommandReason
-  | DevinRefusal;
-/** Devin CLI's own refusals, explained under its composer (`DEVIN_TURN_REASONS`). */
 type DevinRefusal =
   | "devin-login-required"
   | "devin-workspace-untrusted"
@@ -162,7 +149,15 @@ type DevinRefusal =
   | "session-open-elsewhere"
   | "attachments-unsupported";
 
-// The service returns snake_case for settings validation, the backend uses kebab-case.
+export type NotDispatchedReason =
+  | DegradedWriteRefusal
+  | CodexSettingsRecoveryReason
+  | ClaudeCommandRefusal
+  | ClaudeSettingsReason
+  | AttachmentRefusal
+  | DshCommandReason
+  | DevinRefusal;
+
 function modelRefusal(reasons: (string | undefined)[]): ModelRefusal | undefined {
   if (reasons.includes("unsupported-model") || reasons.includes("unsupported_model"))
     return "unsupported-model";
@@ -181,7 +176,6 @@ export function sessionControlRefusalReason(
   const degradation = sessionDegradationEntry(agent);
   if (degradation) return degradation.refusal(reasons);
   if (agent === "claude-code") {
-    // A slash command Claude Code was not sent; the host names which rule refused it.
     const refusal = reasons.find(isClaudeCommandRefusal);
     if (refusal) return refusal;
     const model = modelRefusal(reasons);
@@ -211,6 +205,7 @@ export function sessionControlRefusalReason(
       reason === "codex-desktop-ipc-unavailable",
   );
 }
+
 type SendAcknowledgement = NonNullable<
   Extract<ControlReceipt, { found: true; sessionId: string }>["ack"]
 >;
@@ -1479,28 +1474,16 @@ export function createSessionControl<Pending extends SessionControlPending>({
               e instanceof ApiError && e.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown;
             if (!card || !scope) setNotice("uncertain", undefined, kind);
             if (
-              !outcomeUnknown &&
+              (!outcomeUnknown || !sessionDegradationEntry(source?.agent)) &&
               scope &&
               kind === "send" &&
               command === undefined &&
               !detachInput
             )
               detachOutcomeDraft(id, requestId);
-            if (!outcomeUnknown) await refresh();
+            await refresh();
           }
         }
-      }
-      // An unknown outcome never grants another write. If this request crossed a
-      // controller generation without changing the selected session, retain the
-      // original editor text instead of leaving the user with a blank composer.
-      if (
-        e instanceof ApiError &&
-        e.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown &&
-        selection.current === id &&
-        !messageValue.current &&
-        submittedMessage
-      ) {
-        setDraftText(submittedMessage);
       }
     } finally {
       continuationInput?.finish();

@@ -62,7 +62,7 @@ import {
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
 import {
-  readUnconfirmedSessionDraft,
+  readAntigravityUnconfirmedSessionDraft,
   reconcileSessionContinuationCatalog,
 } from "../../session-continuation-drafts";
 import {
@@ -426,8 +426,7 @@ export function useSessionController<Words extends ControllerWords>(
               ? { ignoredId: next.continuationNoticeId ?? "legacy" }
               : {}),
           };
-        // Another client may still observe this session. Its earlier retirement notice is
-        // not an event in this visit; a later retirement has a different identity and shows.
+        // Another client’s earlier retirement is not an event in this visit; a later identity is.
         if (
           next.continuationNotice === "background-ended" &&
           entryNotice.current.ignoredId === (next.continuationNoticeId ?? "legacy")
@@ -515,8 +514,7 @@ export function useSessionController<Words extends ControllerWords>(
   const showExecution = controlledShowExecution ?? ownShowExecution;
   const showExecutionValue = useRef(showExecution);
   const excludedIds = useRef<ReadonlySet<string>>(new Set());
-  // Manual refresh and catalog notifications share this order. An older
-  // response cannot undo a newer directory classification or dispatch guard.
+  // Manual refresh and catalog notifications share an order older responses cannot undo.
   const catalogReadOrder = useRef(0);
   const catalogReadUpdates = useRef<
     Map<string, ConversationCatalogPatch["updates"][number]> | undefined
@@ -530,8 +528,7 @@ export function useSessionController<Words extends ControllerWords>(
     const readable = sessions.filter((session) => session.availability === "readable");
     readableSessionIds.current = new Set(readable.map((session) => session.id));
     setPendingSessions((previous) => {
-      // These are derived interaction badges, separate from durable unknown
-      // command receipts. Missing summaries retain only still-readable entries.
+      // Derived badges stay separate from durable unknown receipts and readable summaries.
       const next: Record<string, boolean> = {};
       for (const session of readable) {
         const pending = session.pendingInteraction ?? previous[session.id];
@@ -1898,15 +1895,13 @@ export function useSessionController<Words extends ControllerWords>(
       generation.current++;
       continuationDraft.current = undefined;
       readinessEpoch.current++;
-      // The new selection owns its baseline read. An obsolete refresh cannot
-      // keep it fenced, while unknown outcomes remain attached to their session.
+      // The new selection owns its baseline read; unknown outcomes stay session-scoped.
       refreshRequired.current = false;
       approvalRetry.current = undefined;
       selection.current = id;
       setSelectionVisit(generation.current);
       setSelected(id);
-      // Stamp the selection's authority. A later access check cannot give old
-      // history permission to repopulate the cache after a boundary change.
+      // Stamp selection authority so later access checks cannot repopulate stale history.
       selectedWindowRevision.current = verifiedWindowRevision.current;
       nativeCoverage.current = { items: [], authoritativeTurnIds: [], removedTurnIds: [] };
       const cachedPage = canRetainPage() ? pageCache.get(id) : undefined;
@@ -1920,7 +1915,7 @@ export function useSessionController<Words extends ControllerWords>(
       setModal(undefined);
       const restored = restoredDrafts.current.get(id);
       restoredDrafts.current.delete(id);
-      const unconfirmed = readUnconfirmedSessionDraft(client, record, accessRef.current);
+      const unconfirmed = readAntigravityUnconfirmedSessionDraft(client, record, accessRef.current);
       setMessage(
         draft ??
           restored ??
@@ -1930,7 +1925,7 @@ export function useSessionController<Words extends ControllerWords>(
           "",
       );
       setPendingSend(undefined);
-      setHistoryReferences(unconfirmed?.references ?? []);
+      setHistoryReferences([...(unconfirmed?.references ?? [])]);
       setHistorySearchOpen(false);
       setNotice(undefined);
       setSettingsFeedback(undefined);

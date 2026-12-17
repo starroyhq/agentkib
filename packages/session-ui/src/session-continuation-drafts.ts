@@ -391,6 +391,16 @@ export function readUnconfirmedSessionDraft(
     : undefined;
 }
 
+export function readAntigravityUnconfirmedSessionDraft(
+  client: WebClient,
+  current: ConversationSessionSummary | undefined,
+  access: Access | undefined,
+) {
+  return sessionDegradationEntry(current?.agent)
+    ? readUnconfirmedSessionDraft(client, current, access)
+    : undefined;
+}
+
 export function updateRejectedSessionDraft(
   client: WebClient,
   current: ConversationSessionSummary | undefined,

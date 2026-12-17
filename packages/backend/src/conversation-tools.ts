@@ -19,6 +19,7 @@ import {
   publicDispatchToolSource,
   type PublicToolResult,
 } from "./orchestration/worker-dispatch-public";
+import { rememberWorkerDispatchOutput } from "./orchestration/worker-dispatch-proof";
 import { toolStatus, truncateUtf8 } from "./session-event-values";
 
 /**
@@ -677,19 +678,22 @@ function mcpToolCall(item: JsonRecord): NormalizedToolCall {
       ? projectedOutput(projected.text)
       : (joinedTexts(texts) ?? (structured != null ? jsonPreview(structured) : undefined));
   const failed = isRecord(result) && result.isError === true;
+  const detail = finalizeDetail({
+    kind: "other",
+    title: [server, tool].filter(Boolean).join(" · "),
+    mcp: { server, tool },
+    content: [
+      ...textContent("input", jsonPreview(argumentsValue)),
+      ...textContent("output", output),
+    ],
+  });
+  if (detail && output?.text && source === "worker-send")
+    rememberWorkerDispatchOutput(detail, body);
   return {
     name: tool || "mcp",
     status: failed && statusOf(item) === "completed" ? "failed" : statusOf(item),
     durationMs: durationOf(item),
-    detail: finalizeDetail({
-      kind: "other",
-      title: [server, tool].filter(Boolean).join(" · "),
-      mcp: { server, tool },
-      content: [
-        ...textContent("input", jsonPreview(argumentsValue)),
-        ...textContent("output", output),
-      ],
-    }),
+    detail,
   };
 }
 function dynamicToolCall(item: JsonRecord): NormalizedToolCall {

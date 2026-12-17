@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 import {
   REMOTE_CONTROL_OUTCOMES as outcomes,
   REMOTE_ERROR_CODES as codes,
+  projectPublicToolOutput as projectReceiptOutput,
+  workerStatusOperations,
 } from "@agentkib/runtime-protocol";
 import { sanitizeToolResult } from "../sessions/session-redaction";
 import { workerDispatchOutputId } from "./worker-dispatch-proof";
@@ -12,13 +14,22 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 function workerSendMcp(server: unknown, tool: unknown): boolean {
-  return (server === "agentkib_workers" || server === "agentkib-bridge") && tool === "worker_send";
+  return (
+    (server === "agentkib_workers" || server === "agentkib-bridge") &&
+    (tool === "worker_send" || workerStatusOperations.includes(tool as never))
+  );
 }
 
-export type PublicSource = "worker-send" | "archive" | "unattributed" | "ordinary";
+export type PublicSource =
+  | "worker-send"
+  | (typeof workerStatusOperations)[number]
+  | "archive"
+  | "unattributed"
+  | "ordinary";
 
 export function publicDispatchMcpSource(server: unknown, tool: unknown): PublicSource {
-  if (workerSendMcp(server, tool)) return "worker-send";
+  if (workerSendMcp(server, tool))
+    return tool === "worker_send" ? "worker-send" : (tool as PublicSource);
   return server === "agentkib" && (tool === "session_search" || tool === "session_read_chunk")
     ? "archive"
     : "ordinary";
@@ -196,6 +207,18 @@ export function projectPublicToolResult(
   source: PublicSource,
   complete = true,
 ): PublicToolResult {
+  if (source !== "archive" && source !== "ordinary" && source !== "unattributed") {
+    const projected = projectReceiptOutput(
+      output,
+      { kind: "worker", operation: source === "worker-send" ? "worker_send" : source },
+      { completeness: complete ? "complete" : "fragment", requireResult: !complete },
+    );
+    return {
+      text: projected.text,
+      ...(projected.kind === "omitted" && { omitted: true }),
+      ...(projected.changed && { transformed: true }),
+    };
+  }
   const interpretation = interpretWorkerRetirement(output, source, complete);
   try {
     const text = sanitizeToolResult(interpretation?.text ?? output);

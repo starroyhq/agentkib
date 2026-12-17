@@ -168,6 +168,18 @@ describe("runtime Claude snapshot history reuse", () => {
     );
   });
 
+  it("keeps the original read path after clearing the derived session index", async () => {
+    const f = await fixture();
+    await f.subscribe();
+    const before = f.provider.mock.calls.filter(([params]) => params.operation === "events").length;
+    await f.request(RUNTIME_METHODS.clearSessionIndex, {});
+    const after = await f.subscribe();
+    expect(after.events[0].payload.items).toEqual([{ id: "message", content: "initial" }]);
+    expect(f.provider.mock.calls.filter(([params]) => params.operation === "events")).toHaveLength(
+      before + 1,
+    );
+  });
+
   it("does not reuse history after the index is disabled", async () => {
     const f = await fixture(false);
     await f.subscribe();

@@ -28,7 +28,6 @@ import {
   sanitizeHistoryTitle,
   type HistorySourceInput,
 } from "./history-search-source-types";
-import { sanitizeSessionText } from "./session-handoff";
 
 type Entry = { session: SearchSession; source: HistorySourceInput };
 /** The running DSH, which content search reads DSH sessions from. */

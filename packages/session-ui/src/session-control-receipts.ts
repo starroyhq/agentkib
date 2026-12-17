@@ -327,10 +327,8 @@ export function settleSessionInputReceipt(
     !current ||
     (current.workspace_id !== undefined && result.workspaceId !== current.workspace_id) ||
     (entry.workspaceId !== undefined && result.workspaceId !== entry.workspaceId) ||
-    (executionModes &&
-      (!result.executionMode || !executionModes.includes(result.executionMode))) ||
-    (ack?.executionMode &&
-      (!executionModes || !executionModes.includes(ack.executionMode))) ||
+    (executionModes && (!result.executionMode || !executionModes.includes(result.executionMode))) ||
+    (ack?.executionMode && (!executionModes || !executionModes.includes(ack.executionMode))) ||
     (ack?.runtimeBootId !== undefined && ack.runtimeBootId !== result.runtimeBootId) ||
     (ack?.controlOutcome !== undefined && ack.controlOutcome !== result.status) ||
     (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
@@ -342,9 +340,7 @@ export function settleSessionInputReceipt(
     runtime: result.runtimeBootId ?? undefined,
     revision: result.expectedRevision ?? undefined,
   };
-  if (
-    !matchesSourceSessionInputReceipt(client, current, access, entry.requestId, evidence)
-  )
+  if (!matchesSourceSessionInputReceipt(client, current, access, entry.requestId, evidence))
     return false;
   sessionDegradationMemory(client).settleInput(
     client,

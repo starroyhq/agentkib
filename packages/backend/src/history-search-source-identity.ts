@@ -22,8 +22,7 @@ export function historySourceIdentity(
     sessionId: input.sessionId,
     agent: input.summary.agent,
     // Labels are part of the reviewed send text, even when native message bytes are unchanged.
-    title:
-      input.summary.title === null ? null : sanitizeHistoryTitle(input.summary.title),
+    title: input.summary.title === null ? null : sanitizeHistoryTitle(input.summary.title),
     // The directory summary may lag behind independent native metadata/WAL updates.
     nativeEvidence,
     workspaceId: input.summary.workspace_id,

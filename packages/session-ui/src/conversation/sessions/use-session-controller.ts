@@ -57,7 +57,12 @@ import {
   type SettingsFeedback,
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
-import { sessionDegradationMemory } from "./session-control-notice";
+import {
+  acceptSessionDegradationScope,
+  clearSessionDegradationScope,
+  sessionDegradationMemory,
+  useSessionDegradationEvidence,
+} from "./session-control-notice";
 import {
   useContinuationDraft,
   useForkNavigation,
@@ -181,6 +186,7 @@ import {
   type UserQuestionRequest,
 } from "@agentkib/web-client";
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
+import type { SessionDegradationDraft } from "../../agents/session-degradation";
 import * as turnControls from "../../agents/session-turn-controls";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import {
@@ -351,17 +357,42 @@ export function useSessionController<Words extends ControllerWords>(
     () => (retention ? undefined : () => warmStreams.clear()),
     [retention, warmStreams, warmScope],
   );
-  const selectedAgent = sessions.find((item) => item.id === selected)?.agent;
-  const { capabilityView, capabilityScope, verifyCapabilities, clearCapabilities } =
-    useSessionCapabilities({
-      client,
-      selected,
-      agent: selectedAgent,
-      access,
-      live,
-      epoch: capabilitiesEpoch,
-    });
+  const current = sessions.find((s) => s.id === selected);
+  const selectedAgent = current?.agent;
+  const {
+    capabilityView,
+    capabilityScope,
+    verifyCapabilities,
+    clearCapabilities,
+    verifiedCapabilities,
+  } = useSessionCapabilities({
+    client,
+    selected,
+    agent: selectedAgent,
+    workspaceId: current?.workspace_id,
+    access,
+    live,
+    epoch: capabilitiesEpoch,
+    revisionBound: !!sessionDegradationMemory(client).parked(current)?.refusal,
+  });
   const { capabilities } = capabilityView;
+  const restoreDegradationDraft = useCallback(
+    (draft: SessionDegradationDraft, _scope: string) => {
+      if (!message && draft.text) setMessage(draft.text);
+      if (!historyReferencesValue.current.length && draft.references.length)
+        setHistoryReferences([...draft.references]);
+    },
+    [message, setHistoryReferences, setMessage],
+  );
+  const degradationEvidence = useSessionDegradationEvidence(
+    client,
+    current,
+    access,
+    live,
+    verifiedCapabilities,
+    setConnectionNotice,
+    restoreDegradationDraft,
+  );
   const [settingsIntentBinding, setSettingsIntentBinding] = useState("");
   const settingsChangedHere = !!capabilityScope && settingsIntentBinding === capabilityScope;
   const [settingsFeedback, setSettingsFeedback] = useState<SettingsFeedback>();
@@ -565,7 +596,6 @@ export function useSessionController<Words extends ControllerWords>(
   const { pendingSend, setPendingSend } = sendPreviews;
   const messageValue = useRef(message);
   messageValue.current = message;
-  const current = sessions.find((s) => s.id === selected);
   const resourceDraft = useSessionResourceDraft(client, access, selected, current?.workspace_id);
   const { settleResources } = resourceDraft;
   const {
@@ -685,6 +715,7 @@ export function useSessionController<Words extends ControllerWords>(
   useAppearance(locale, theme, accent, !embedded);
   const clear = useCallback(() => {
     warmStreams.clear();
+    clearSessionDegradationScope(client);
     retention?.clearPresentation();
     localAttachmentDrafts.clear();
     movedText.current.clear();
@@ -736,6 +767,7 @@ export function useSessionController<Words extends ControllerWords>(
     resetRefusedSends();
     resetInteractionOutcomes();
   }, [
+    client,
     setLive,
     setPage,
     setHistoryReferences,
@@ -2151,7 +2183,7 @@ export function useSessionController<Words extends ControllerWords>(
     setSessions(catalogSessions.current);
   }
   const hasWriteRefusal = (kind: PendingControl["kind"]) =>
-    isSessionInputControl(kind) && !!sessionDegradationMemory(client).parked(current)?.refusal;
+    isSessionInputControl(kind) && !!degradationEvidence.writeRefusal;
 
   async function runSessionAction(
     action: SessionAction,
@@ -2734,7 +2766,10 @@ export function useSessionController<Words extends ControllerWords>(
     capabilities,
     selected,
     provider: turnProvider,
-    canWriteSend: (!settingsWriteActive || modelWriting) && !blocksOutcome(selected, "send"),
+    canWriteSend:
+      (!settingsWriteActive || modelWriting) &&
+      !degradationEvidence.writeRefusal &&
+      !blocksOutcome(selected, "send"),
     canWriteStop: !settingsWriteActive && !blocksOutcome(selected, "stop"),
   });
   const liveText = sessionLiveText(live, dshStatus?.label, t, locale, surface);
@@ -2774,7 +2809,6 @@ export function useSessionController<Words extends ControllerWords>(
     ),
     settingsChangedHere,
     settingsNotice: selectedSettingsNotice,
-    writeRefusal: sessionDegradationMemory(client).parked(current)?.refusal,
     settingsOnlyBlocked: !!(
       settingsWriteActive &&
       !modelWriting &&
@@ -2785,6 +2819,7 @@ export function useSessionController<Words extends ControllerWords>(
     selectedOutcomes,
     interactionOutcome,
     ...detachedOutcomeProjection,
+    ...degradationEvidence,
     canContinueOutcome,
     continueOutcome,
     blocksOutcome: (action: PendingControl["kind"]) => blocksOutcome(selected, action),

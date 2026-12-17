@@ -1,5 +1,6 @@
 import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
 import {
+  hasMetadataOnlySessionHistory,
   homeSessionCopy,
   IconAction,
   latestSessionSchedule,
@@ -46,6 +47,7 @@ import { HomeAttentionProvider, useHomeAttention } from "./home/home-attention";
 import { canStartSessions, HomeViewContext } from "./home/session-home";
 import { useMediaQuery } from "./home/use-media-query";
 import { NewSessionEntryContext, newSessionEntryStatus } from "./new-session/new-session-pane";
+import { useContinuedSessionDraft } from "./new-session/use-continued-session-draft";
 
 // Preserve the full toolbar hit area while centering the icon on wider screens.
 const sessionActionButtonClass =
@@ -80,11 +82,29 @@ function WorkspaceShell() {
   } = session;
   const navigate = useNavigate();
   const router = useRouter();
-  const pathname = useLocation({ select: (location) => location.pathname });
+  const { pathname, continuedDraftId } = useLocation({
+    select: (location) => ({
+      pathname: location.pathname,
+      continuedDraftId: location.state?.continuedDraftId,
+    }),
+  });
   const creating = pathname === "/sessions/new";
   const reading = !creating && pathname.startsWith("/sessions/") && pathname !== "/sessions/";
   const inDetail = creating || reading;
-  const disabledSelection = sessionProviderPolicyDisabled(access, session.current?.agent);
+  const metadataSession =
+    indexEnabled && reading
+      ? sessions.find(
+          (record) =>
+            hasMetadataOnlySessionHistory(record) &&
+            !("remote" in record && record.remote) &&
+            !session.excludedSessionIds.has(record.id) &&
+            pathname === `/sessions/${encodeURIComponent(record.id)}`,
+        )
+      : undefined;
+  const disabledSelection = sessionProviderPolicyDisabled(
+    access,
+    (metadataSession ?? session.current)?.agent,
+  );
   const [filesRequested, setFilesOpen] = useState(false);
   const currentRoute =
     reading && !!selected && pathname === `/sessions/${encodeURIComponent(selected)}`;
@@ -120,6 +140,13 @@ function WorkspaceShell() {
   const canCreate = canStartSessions(access);
   const newEntryStatus = newSessionEntryStatus(session);
   const newEntryDisabled = !!newEntryStatus || !!session.error;
+  const currentForContinuation = metadataSession ?? session.current;
+  const continuation = useContinuedSessionDraft(
+    session,
+    creating ? continuedDraftId : undefined,
+    currentForContinuation,
+    newEntryDisabled,
+  );
   const homeView = useMemo(() => ({ showAll: () => setPhoneView("all") }), []);
   // On a wide screen the home beside the directory already lists the unread results.
   const wide = useMediaQuery("(min-width: 768px)", true);
@@ -207,9 +234,10 @@ function WorkspaceShell() {
   const copy = webLayoutCopy[locale];
   const status = sessionDisplayState(session, "web");
   const headerSession =
-    currentRoute && !disabledSelection && session.current?.id === selected
-      ? session.current
+    currentRoute && !disabledSelection && (metadataSession ?? session.current)?.id === selected
+      ? (metadataSession ?? session.current)
       : undefined;
+  const headerTitle = metadataSession?.title || currentTitle;
   const content = (
     <SessionPanelsContext
       value={{
@@ -283,8 +311,8 @@ function WorkspaceShell() {
               </Button>
               <div className="min-w-0 flex-1 py-2">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <h1 className="min-w-0 truncate text-sm font-semibold" title={currentTitle}>
-                    {currentTitle}
+                  <h1 className="min-w-0 truncate text-sm font-semibold" title={headerTitle}>
+                    {headerTitle}
                   </h1>
                   <SessionHeaderIdentity
                     locale={locale}
@@ -568,7 +596,9 @@ function WorkspaceShell() {
             )}
           >
             <HomeViewContext value={homeView}>
-              <NewSessionEntryContext value={{ initial: newTarget }}>
+              <NewSessionEntryContext
+                value={{ ...continuation, initial: continuation.initial ?? newTarget }}
+              >
                 {!disabledSelection && <Outlet />}
               </NewSessionEntryContext>
             </HomeViewContext>

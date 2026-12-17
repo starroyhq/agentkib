@@ -184,7 +184,11 @@ function createSessionDegradationMemory() {
         result?.kind === "refused" ? "not-dispatched" : (result?.kind ?? "unknown"),
         evidence,
       );
-      if (result?.kind !== "refused" || !settled?.refused) return;
+      if (!settled?.latest) return;
+      if (result?.kind !== "refused" || !settled.refused) {
+        updateScope(scope, { recoveredInput: requestId });
+        return;
+      }
       const { attempt, latest } = settled;
       const held = sessionDegradationEntry(attempt.current.agent)?.holdRefusal(result.reason);
       let refusal: SessionWriteRefusal | undefined;
@@ -502,7 +506,11 @@ export function useSessionDegradationEvidence(
   const recoveredInput = evidence?.recoveredInput;
   const restored = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
-    if (!scope || !recoveredInput || restored.current === recoveredInput) return;
+    if (!scope || !current) {
+      restored.current = undefined;
+      return;
+    }
+    if (!recoveredInput || restored.current === recoveredInput) return;
     restored.current = recoveredInput;
     const draft = readRejectedSessionDraft(client, current, access);
     if (draft) restoreDraft(draft, scope);

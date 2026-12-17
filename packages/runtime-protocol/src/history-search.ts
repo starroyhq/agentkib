@@ -140,9 +140,7 @@ export function formatHistoryReferences(references: readonly ResolvedHistoryRefe
   return references
     .map(({ title, agent, kind, toolName, content }) => {
       const safeTitle = title ? protectPublicContent(title).text : title;
-      const source = [safeTitle || "Untitled", agent, kind, toolName]
-        .filter(Boolean)
-        .join(" · ");
+      const source = [safeTitle || "Untitled", agent, kind, toolName].filter(Boolean).join(" · ");
       return `[History reference: ${source.replace(/[\r\n]/g, " ")}]\n${content}\n[/History reference]`;
     })
     .join("\n\n");

@@ -7,6 +7,7 @@ const MAX_CELL_BYTES = 2 * 1024 * 1024;
 const MAX_SCAN_BYTES = 32 * 1024 * 1024;
 const PAGE_READ_BYTES = 4 * 1024 * 1024;
 const MAX_CHUNKS = 10_000;
+const MAX_COORDINATE = BigInt(Number.MAX_SAFE_INTEGER);
 const decoder = new TextDecoder("utf-8", { fatal: true });
 type PageRequest = {
   id: string;
@@ -62,6 +63,12 @@ function indexedContent(db: DatabaseSync) {
   return { table: "conversations_fts", rowId: "rowid", column: (field: Field) => field };
 }
 
+function lossless(db: DatabaseSync, sql: string) {
+  const statement = db.prepare(sql);
+  statement.setReadBigInts(true);
+  return statement;
+}
+
 export function indexedAntigravityEntry(db: DatabaseSync) {
   const { table, column } = indexedContent(db);
   return db.prepare(`SELECT 1 FROM ${table} WHERE ${column("conversation_id")}=? LIMIT 1`);
@@ -77,11 +84,11 @@ function payload(value: unknown): Buffer {
   if (!bytes || bytes.length > MAX_CELL_BYTES) throw new Error("Invalid Antigravity local record");
   return bytes;
 }
-function number(value: unknown) {
-  const result = typeof value === "number" || typeof value === "string" ? Number(value) : NaN;
-  if (!Number.isSafeInteger(result) || result < 0)
-    throw new Error("Invalid Antigravity search order");
-  return result;
+function coordinate(value: unknown) {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === "string" && /^[0-9]{1,16}$/.test(value)) value = BigInt(value);
+  if (typeof value === "bigint" && value >= 0n && value <= MAX_COORDINATE) return Number(value);
+  throw new Error("Invalid Antigravity search coordinate");
 }
 
 function projectRole(
@@ -158,17 +165,17 @@ export function readIndexedAntigravityPage(
     before = Number(step);
   }
   const { table, rowId, column } = indexedContent(db);
-  const chunks = db
-    .prepare(
-      `SELECT ${rowId} AS rowid,${column("chunk_first_step")} AS chunk_first_step,
+  const chunks = lossless(
+    db,
+    `SELECT ${rowId} AS rowid,${column("chunk_first_step")} AS chunk_first_step,
        ${column("chunk_last_step")} AS chunk_last_step FROM ${table} WHERE ${column("conversation_id")}=?
        ORDER BY CAST(chunk_last_step AS INTEGER) DESC LIMIT ${MAX_CHUNKS + 1}`,
-    )
-    .all(id);
+  ).all(id);
   if (chunks.length > MAX_CHUNKS) throw new Error("Antigravity search index exceeds chunk limit");
   const cell = (field: Field) =>
     `CASE WHEN length(${column(field)})=0 THEN '' ELSE substr(CAST(${column(field)} AS BLOB),1,${MAX_CELL_BYTES + 1}) END`;
-  const readChunk = db.prepare(
+  const readChunk = lossless(
+    db,
     `SELECT ${cell("user_body")} AS user_body,${cell("agent_body")} AS agent_body,
       ${cell("user_step_byte_offsets")} AS user_offsets,${cell("agent_step_byte_offsets")} AS agent_offsets
       FROM ${table} WHERE ${rowId}=?`,
@@ -178,8 +185,8 @@ export function readIndexedAntigravityPage(
   let bytes = 0;
   let more = false;
   for (const chunk of chunks) {
-    const first = number(chunk.chunk_first_step);
-    const last = number(chunk.chunk_last_step);
+    const first = coordinate(chunk.chunk_first_step);
+    const last = coordinate(chunk.chunk_last_step);
     if (first > last) throw new Error("Invalid Antigravity search order");
     if (first >= before) continue;
     const oldest = selected.at(-1)?.number;
@@ -188,7 +195,7 @@ export function readIndexedAntigravityPage(
       more = true;
       break;
     }
-    const row = readChunk.get(number(chunk.rowid));
+    const row = readChunk.get(coordinate(chunk.rowid));
     if (!row) throw new Error("Antigravity search chunk changed during read");
     for (const role of ["user", "agent"] as const) {
       const body = payload(row[`${role}_body`]);

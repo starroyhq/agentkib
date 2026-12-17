@@ -543,14 +543,19 @@ export class AntigravityLocalStore {
       } catch {
         report(surface, REMOTE_ERROR_CODES.antigravityDatabaseSource);
       }
-      const indexedProof = source
-        ? readableAntigravityEntries(
+      let indexedProof: ReturnType<typeof readableAntigravityEntries> | undefined;
+      if (source) {
+        try {
+          indexedProof = readableAntigravityEntries(
             source.db,
             new Map([...candidates].map(([id, value]) => [id, value.workspaces])),
             surface,
             own?.databaseIds,
-          )
-        : undefined;
+          );
+        } catch {
+          report(surface, REMOTE_ERROR_CODES.antigravityDatabaseSource);
+        }
+      }
       try {
         const records: AntigravityLocalRecord[] = [];
         for (const candidate of candidates.values()) {
@@ -564,9 +569,11 @@ export class AntigravityLocalStore {
             continue;
           }
           try {
-            readable = indexedProof
-              ? indexedProof.readable.has(candidate.id)
-              : own?.databaseIds.has(candidate.id) === true && !!readableEntry?.get(candidate.id);
+            readable =
+              own?.databaseIds.has(candidate.id) === true &&
+              (indexedProof
+                ? indexedProof.readable.has(candidate.id)
+                : !!readableEntry?.get(candidate.id));
           } catch {
             report(surface, REMOTE_ERROR_CODES.antigravityDatabaseRecord, candidate);
           }

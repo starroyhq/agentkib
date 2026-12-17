@@ -2595,7 +2595,6 @@ export function useSessionController<Words extends ControllerWords>(
     setModal,
     refresh,
     fail,
-    historyMessageText,
     forgetPending,
     rememberPending,
     readPending,

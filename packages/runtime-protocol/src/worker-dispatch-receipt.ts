@@ -549,6 +549,7 @@ function workerHistoryToolName(agent: string, name?: string | null): string | un
 
 export type PublicToolSource =
   | { kind: "ordinary" }
+  | { kind: "unverified" }
   | { kind: "worker"; operation: string; replay?: boolean }
   | { kind: "archive" };
 
@@ -686,7 +687,9 @@ export function projectPublicToolOutput(
     kind = "omitted";
   }
   try {
-    if (source.kind !== "ordinary") {
+    if (source.kind === "unverified") {
+      omit();
+    } else if (source.kind !== "ordinary") {
       const replay = source.kind === "worker" && source.replay ? replayResult(raw) : { raw };
       const valid = replay.raw !== undefined && outputObject(replay.raw, maxArchiveOutputBytes);
       if (

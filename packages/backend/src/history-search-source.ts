@@ -234,6 +234,7 @@ export async function readHistorySearchSource(
       const projection = projectSearchRecord(record, toolName, tool?.workerTool, homedir());
       const content = projection.text;
       if (projection.kind === "omitted") limitations.add("damaged-tool-output");
+      if (projection.source.kind === "unverified" && record.kind === "tool-output") return;
       if (!content.trim()) return;
       sink.fingerprint(
         JSON.stringify({ ...candidate, workerTool, toolResult, content: originalHash }),

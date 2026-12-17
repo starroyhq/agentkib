@@ -9,6 +9,21 @@ import {
 import type { SessionDocument } from "../session-model";
 
 type DispatchCall = { operation: string; replay?: true; archive?: true; ambiguous?: true };
+
+function looksLikeUnverifiedMachineResult(output: string): boolean {
+  try {
+    const value = JSON.parse(output) as Record<string, unknown>;
+    return (
+      (typeof value.requestId === "string" || typeof value.controlOutcome === "string") &&
+      (typeof value.reason === "string" ||
+        value.accepted === false ||
+        typeof value.deliveryRefusalReason === "string")
+    );
+  } catch {
+    return /(?:controlOutcome|deliveryRefusalReason|requestId|accepted|reason)\s*[=:]/.test(output);
+  }
+}
+
 type DispatchCalls = ReadonlyMap<string, DispatchCall>;
 type NativeCall = (turnId: string, name: string) => DispatchCall | undefined;
 
@@ -59,7 +74,9 @@ export function projectHandoffToolOutput(
     ? { kind: "archive" }
     : call
       ? { kind: "worker", operation: call.operation, replay: call.replay }
-      : { kind: "ordinary" };
+      : isError && looksLikeUnverifiedMachineResult(output)
+        ? { kind: "unverified" }
+        : { kind: "ordinary" };
   return projectPublicToolOutput(output, source, {
     home: homedir(),
     requireResult: isError,

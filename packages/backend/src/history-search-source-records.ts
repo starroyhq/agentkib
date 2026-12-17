@@ -1,6 +1,7 @@
 import {
   continuationArchiveTool,
   projectPublicToolOutput,
+  protectPublicContent,
   workerControlMcpName,
   type PublicToolSource,
   type HistoryRecordKind,
@@ -86,6 +87,20 @@ export function contentText(value: unknown, sink: HistorySourceSink): string {
     .join("\n");
 }
 
+function looksLikeUnverifiedMachineResult(value: string): boolean {
+  try {
+    const parsed = JSON.parse(value) as Record<string, unknown>;
+    return (
+      (typeof parsed.requestId === "string" || typeof parsed.controlOutcome === "string") &&
+      (typeof parsed.reason === "string" ||
+        parsed.accepted === false ||
+        typeof parsed.deliveryRefusalReason === "string")
+    );
+  } catch {
+    return /(?:controlOutcome|deliveryRefusalReason|requestId|accepted|reason)\s*[=:]/.test(value);
+  }
+}
+
 export function projectSearchRecord(
   record: HistorySourceCandidate,
   toolName: string | null,
@@ -96,12 +111,33 @@ export function projectSearchRecord(
     record.kind === "tool-output"
       ? (nativeTool?.name ?? workerControlMcpName(toolName))
       : undefined;
+  if (
+    record.kind === "tool-output" &&
+    toolName &&
+    !workerControlMcpName(toolName) &&
+    !continuationArchiveTool(toolName) &&
+    !nativeTool
+  ) {
+    return {
+      ...protectPublicContent(record.content, { home, indent: 2 }),
+      kind: "ordinary" as const,
+      source: { kind: "ordinary" as const },
+      completeness:
+        record.toolResult === "truncated" ? ("fragment" as const) : ("complete" as const),
+      receipt: undefined,
+      changed: false,
+    };
+  }
   const source: PublicToolSource =
     record.kind === "tool-output" && continuationArchiveTool(toolName)
       ? { kind: "archive" }
       : operation
         ? { kind: "worker", operation, replay: nativeTool?.replayEnvelope }
-        : { kind: "ordinary" };
+        : record.kind === "tool-output" &&
+            record.toolResult === "failed" &&
+            looksLikeUnverifiedMachineResult(record.content)
+          ? { kind: "unverified" }
+          : { kind: "ordinary" };
   return projectPublicToolOutput(record.content, source, {
     home,
     indent: 2,

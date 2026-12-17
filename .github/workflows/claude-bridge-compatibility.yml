@@ -25,7 +25,10 @@ concurrency:
 jobs:
   compatibility:
     name: No-login compatibility (${{ matrix.version }})
-    runs-on: macos-15
+    # This check exercises the Node bridge and the official CLI package, not
+    # an ARM-specific desktop build. Keep it off the macOS arm64 pool used by
+    # release jobs so runner starvation does not hide compatibility regressions.
+    runs-on: macos-15-intel
     timeout-minutes: 15
     strategy:
       fail-fast: false

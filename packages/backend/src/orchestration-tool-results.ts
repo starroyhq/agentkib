@@ -231,6 +231,7 @@ export function workerControlResult(
   let phase: WorkerControlOutcome;
   let reason =
     workerToolReason(ack.error) ?? workerToolReason(ack.reason) ?? workerToolReason(reply);
+  let reasonDetail = workerToolReason(ack.reasonDetail);
   if (ack.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown || ack.outcome === "unknown") {
     phase = REMOTE_CONTROL_OUTCOMES.unknown;
   } else if (ack.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) {
@@ -257,6 +258,7 @@ export function workerControlResult(
         phase = receipt.status;
         reason =
           workerToolReason(receipt.ack.error) ?? workerToolReason(receipt.ack.reason) ?? reason;
+        reasonDetail = workerToolReason(receipt.ack.reasonDetail);
       }
     } catch {
       // A missing or unreadable receipt cannot prove that the original call was refused.
@@ -269,6 +271,9 @@ export function workerControlResult(
     requestId: request.requestId,
     controlOutcome: phase,
     ...(unknown ? { outcome: "unknown" as const } : {}),
+    ...(request.operation === "send" &&
+      phase === REMOTE_CONTROL_OUTCOMES.notDispatched &&
+      reasonDetail && { reasonDetail }),
     ...(!accepted
       ? { reason: reason ?? (unknown ? codes.controlOutcomeUnconfirmed : codes.requestFailed) }
       : {}),

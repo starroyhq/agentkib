@@ -2,6 +2,7 @@ import {
   antigravityPermissionRequiresFullAccess,
   REMOTE_ERROR_CODES,
 } from "@agentkib/runtime-protocol";
+import { antigravityControlFailure, assertAntigravityBeforeWrite } from "./dispatch-refusal";
 import { antigravityChoices, antigravityOptionChoices } from "./antigravity-config-options";
 import {
   AntigravityLocalStore,
@@ -1190,6 +1191,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     restrictNativePolicy: boolean,
   ) {
     const runtimeBootId = this.host.runtimeBootId;
+    const started = performance.now();
     let prepared;
     try {
       prepared = await this.#prepareControl(request);
@@ -1199,12 +1201,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         completed: false,
         sessionId: request.sessionId,
         controlOutcome: "not-dispatched",
-        reason:
-          error instanceof AcpUndispatchedError
-            ? error.reason
-            : error instanceof Error
-              ? error.message
-              : "control-preflight-rejected",
+        ...antigravityControlFailure(error, request.operation, true, started),
         requestId: request.requestId,
         runtimeBootId,
       };
@@ -1257,32 +1254,31 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       record.controlStarted = true;
       return opened || settings ? now.revision : revision;
     };
+    const verifyDispatchTarget = () => {
+      if (!this.acpEnabled) throw new Error("session-unavailable");
+      if (this.#deletion.active(request.sessionId)) throw new Error("session-busy");
+      if (this.#runners.get(request.sessionId) !== record)
+        throw new Error("stale-or-disabled-control");
+      if (request.operation === "send" || record.binding) {
+        this.#targets.verifyBinding(request.sessionId, record);
+        if (record.launchRevision !== this.host.launchRevision?.())
+          throw new AcpUndispatchedError("stale-or-disabled-control");
+        if (
+          record.binding &&
+          this.#trajectoryVersion(record.nativeId, false, record.binding).cliDatabaseIdentity !==
+            record.idleCliVersion.cliDatabaseIdentity
+        )
+          throw new AcpUndispatchedError("session-open-elsewhere");
+      }
+    };
     const beforeDispatch = () => {
       assertActivityAllows(record.runner.snapshot(), request.operation);
-      try {
-        if (!this.acpEnabled) throw new Error("session-unavailable");
-        if (this.#deletion.active(request.sessionId)) throw new Error("session-busy");
-        if (this.#runners.get(request.sessionId) !== record)
-          throw new Error("stale-or-disabled-control");
-        if (request.operation === "send" || record.binding) {
-          this.#targets.verifyBinding(request.sessionId, record);
-          if (record.launchRevision !== this.host.launchRevision?.())
-            throw new AcpUndispatchedError("stale-or-disabled-control");
-          if (
-            record.binding &&
-            this.#trajectoryVersion(record.nativeId, false, record.binding).cliDatabaseIdentity !==
-              record.idleCliVersion.cliDatabaseIdentity
-          )
-            throw new AcpUndispatchedError("session-open-elsewhere");
-        }
+      assertAntigravityBeforeWrite(() => {
+        verifyDispatchTarget();
         if (request.operation === "send" || request.operation === "settings")
           this.#settings.saved(record.nativeId);
         beforeNativeDispatch?.();
-      } catch (error) {
-        throw new AcpUndispatchedError(
-          error instanceof Error ? error.message : "control-preflight-rejected",
-        );
-      }
+      });
       record.controlStarted = true;
       if (!dispatched) dispatchManagedCommand(this.host.dataDir, request.requestId);
       dispatched = true;
@@ -1310,6 +1306,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           record.idleCliVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity
         )
           throw new AcpUndispatchedError("session-open-elsewhere");
+        const retirement = record.runner.retirementRefusal(revision, () =>
+          assertAntigravityBeforeWrite(() => {
+            verifyDispatchTarget();
+            beforeNativeDispatch?.();
+          }),
+        );
+        if (retirement) throw retirement;
         await record.runner.send(
           prompt,
           writeRevision(),
@@ -1450,7 +1453,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         completed: false,
         sessionId: request.sessionId,
         controlOutcome: outcomeUnknown ? "unknown" : "not-dispatched",
-        reason: error instanceof Error ? error.message : "control-preflight-rejected",
+        ...antigravityControlFailure(error, request.operation, !outcomeUnknown, started),
         requestId: request.requestId,
         runtimeBootId,
       };

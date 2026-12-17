@@ -50,6 +50,8 @@ import {
   retireManagedBinding,
 } from "../../../packages/backend/src/sessions/managed-bindings";
 import { antigravityWriterPresent } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
+import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
+import { workerControlResult } from "../../../packages/backend/src/orchestration-tool-results";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { projectSettings } from "../electron/main/web/session-projection";
@@ -507,6 +509,11 @@ function fixture(
         id: promptReplies.get(sessionId)?.id,
         result: { stopReason: "end_turn" },
       }),
+    beginRetirement: () => {
+      const retire = owner?.beforeLoginRetirement();
+      expect(retire).toBeTypeOf("function");
+      retire?.();
+    },
     confirmExit: () => closeOwner?.(),
     retireSlotLease() {
       const lease = readSharedSlotLease(data, path.join(home, ".gemini"));
@@ -571,7 +578,10 @@ function fixture(
     reuseNextNativeId: (id: string) => {
       nextNativeId = id;
     },
+    ledgerFile: path.join(data, "codex-managed", "executions.sqlite"),
     receipt: (requestId: string) => readControlReceipt(data, { requestId, deviceId }),
+    workerResult: (request: Parameters<typeof workerControlResult>[1], reply: unknown) =>
+      workerControlResult(data, request, reply),
     done,
     live,
     reply,
@@ -1930,6 +1940,199 @@ it.each([false, true])(
   },
 );
 
+it("reports a closing shared connection through the delegated send acknowledgement", async () => {
+  const f = fixture();
+  const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  f.beginRetirement();
+  const { runtimeBootId, revision } = await f.live(sessionId);
+  const request = { operation: "send", requestId: randomUUID(), sessionId, deviceId } as const;
+  const before = f.writes.slice();
+  const revalidate = vi.fn();
+
+  try {
+    const ack = await f.web.managedControl(
+      {
+        ...request,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "private fixture prompt",
+      },
+      false,
+      { delegated: true, beforeWorkerDispatch: revalidate },
+    );
+
+    expect(ack).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      requestId: request.requestId,
+      reason: "operation_busy",
+      reasonDetail: "session-retiring",
+    });
+    expect(f.workerResult(request, ack)).toEqual({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      requestId: request.requestId,
+      reason: "operation_busy",
+      reasonDetail: "session-retiring",
+    });
+    expect(trace).toHaveBeenCalledWith({
+      kind: "antigravity-worker-admission",
+      stage: "dispatch-refusal",
+      result: "connection-closing",
+      durationMs: expect.any(Number),
+    });
+    expect(revalidate).not.toHaveBeenCalled();
+    expect(f.writes).toEqual(before);
+    expect(f.launches()).toBe(1);
+  } finally {
+    f.confirmExit();
+  }
+});
+
+it.each([
+  ["still closing", "operation_busy", "connection-closing"],
+  ["retirement unconfirmed", "session-unavailable", "slot-retirement-unconfirmed"],
+  ["retired", "stale-or-disabled-control", undefined],
+  ["lease changed", "stale-or-disabled-control", undefined],
+  ["authorization revoked", "authorization-changed", undefined],
+] as const)(
+  "settles the original delegated send when the resident connection is %s after claim",
+  async (stage, reason, category) => {
+    const f = fixture();
+    const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { runtimeBootId, revision } = await f.live(sessionId);
+    const request = { operation: "send", requestId: randomUUID(), sessionId, deviceId } as const;
+    const before = f.writes.slice();
+    const launches = f.launches();
+    const guard = vi.fn(() => {
+      if (stage === "authorization revoked") throw new Error("authorization-changed");
+    });
+    let beganClosing = false;
+    vi.mocked(f.readers.antigravityWriter.sharedRefusal).mockImplementation(async () => {
+      if (beganClosing) return null;
+      const database = new DatabaseSync(f.ledgerFile, {
+        readOnly: true,
+      });
+      try {
+        if (
+          database
+            .prepare("SELECT phase FROM managed_commands WHERE request_id=?")
+            .get(request.requestId)?.phase !== "prepared"
+        )
+          return null;
+      } finally {
+        database.close();
+      }
+      beganClosing = true;
+      f.beginRetirement();
+      if (stage === "retired") expect(f.confirmExit()).toBe(true);
+      if (stage === "lease changed") {
+        const changed = new DatabaseSync(f.ledgerFile);
+        try {
+          changed.exec("UPDATE managed_shared_slot_leases SET lease_epoch=lease_epoch+1");
+        } finally {
+          changed.close();
+        }
+      }
+      if (stage === "retirement unconfirmed") {
+        const hold = new DatabaseSync(f.ledgerFile);
+        try {
+          hold.exec("BEGIN IMMEDIATE");
+          expect(f.confirmExit()).toBe(false);
+        } finally {
+          hold.close();
+        }
+      }
+      return null;
+    });
+
+    try {
+      const ack = await f.web.managedControl(
+        {
+          ...request,
+          runtimeBootId,
+          expectedRevision: revision,
+          experimentalEnabled: true,
+          text: "offered task remains unsent",
+        },
+        false,
+        { delegated: true, beforeWorkerDispatch: guard },
+      );
+      expect(beganClosing, JSON.stringify(ack)).toBe(true);
+      const refusal = {
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        requestId: request.requestId,
+        reason,
+        ...(category && { reasonDetail: "session-retiring" }),
+      };
+      expect(ack).toMatchObject(refusal);
+      expect(f.workerResult(request, ack)).toEqual(refusal);
+      expect(f.receipt(request.requestId)).toMatchObject({
+        found: true,
+        status: "not-dispatched",
+        ack: refusal,
+      });
+      if (category) {
+        expect(trace).toHaveBeenCalledWith(
+          expect.objectContaining({
+            stage: "dispatch-refusal",
+            result: category,
+          }),
+        );
+      } else {
+        expect(ack).not.toHaveProperty("reasonDetail");
+      }
+      expect(f.writes).toEqual(before);
+      expect(f.launches()).toBe(launches);
+    } finally {
+      f.confirmExit();
+    }
+  },
+  10_000,
+);
+
+it("records the pending approval that blocks a shared send before the native write", async () => {
+  const f = fixture();
+  const trace = vi.spyOn(runtimeActivity, "recordLocalRuntimeTrace");
+  const { sessionId } = await f.create();
+  await f.awaitApproval(sessionId, 900n);
+  const { runtimeBootId, revision } = await f.live(sessionId);
+  const request = { operation: "send", requestId: randomUUID(), sessionId, deviceId } as const;
+  const before = f.writes.slice();
+
+  await expect(
+    f.web.managedControl(
+      {
+        ...request,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "private fixture prompt",
+      },
+      false,
+      { delegated: true },
+    ),
+  ).resolves.toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    requestId: request.requestId,
+    reason: "session-busy",
+  });
+  expect(trace).toHaveBeenCalledWith({
+    kind: "antigravity-worker-admission",
+    stage: "dispatch-refusal",
+    result: "approval-blocked",
+    durationMs: expect.any(Number),
+  });
+  expect(f.writes).toEqual(before);
+});
+
 it("refuses a stalled replay before dispatch and never sends when it later completes", async () => {
   const f = fixture();
   const { sessionId } = await f.create();
@@ -1959,7 +2162,7 @@ it("refuses a stalled replay before dispatch and never sends when it later compl
     await expect(pending).resolves.toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
-      reason: "operation-busy",
+      reason: "operation_busy",
     });
   } finally {
     vi.useRealTimers();

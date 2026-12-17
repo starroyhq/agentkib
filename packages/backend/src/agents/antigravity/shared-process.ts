@@ -1,6 +1,8 @@
+import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { acpObject, stringifyAcpJson } from "../../acp-json";
+import { AntigravityDispatchRefusal } from "./dispatch-refusal";
 import { canonicalize } from "../../paths";
 import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import {
@@ -8,6 +10,8 @@ import {
   beginSharedSlotLease,
   readSharedSlotLease,
   retireSharedSlotLease,
+  sharedSlotLeaseMatches,
+  withSharedSlotReader,
   reusableSharedSlot,
   type SharedSlotLeaseHandle,
 } from "../../sessions/shared-slot-leases";
@@ -115,7 +119,7 @@ function eventSession(event: AcpEvent) {
 export class AntigravitySharedProcess {
   #starting?: Promise<Connection>;
   #current?: Connection;
-  #uncertain = false;
+  #uncertain?: "retirement" | "cleanup";
   readonly #stopping = new AbortController();
   #closing?: Promise<boolean>;
   #settledExit?: Promise<boolean>;
@@ -128,7 +132,7 @@ export class AntigravitySharedProcess {
   ) {}
 
   get hasProcess(): boolean {
-    return !!this.#starting || !!this.#current || this.#uncertain;
+    return !!this.#starting || !!this.#current || !!this.#uncertain;
   }
   get promptAttachmentSupport() {
     return this.#current?.client.promptAttachmentSupport;
@@ -462,6 +466,7 @@ export class AntigravitySharedProcess {
       configuration,
       activityHistory: this.#activityHistory(connection, id, reference, created),
       pendingHistory: () => this.#readFlights.get(scoped),
+      retirementRefusal: () => this.#retirementRefusal(connection, id, reference),
       get transportOpen() {
         return (
           !connection.closing &&
@@ -545,14 +550,35 @@ export class AntigravitySharedProcess {
   }
 
   async #operation<T>(connection: Connection, run: () => Promise<T>): Promise<T> {
-    if (connection !== this.#current || connection.closing || !connection.client.transportOpen)
-      throw unavailable();
+    if (connection !== this.#current) throw unavailable();
+    if (connection.closing) throw new AntigravityDispatchRefusal("connection-closing");
+    if (!connection.client.transportOpen) throw unavailable();
     connection.operations++;
     try {
       return await run();
     } finally {
       connection.operations--;
       this.#retireWhenUnusable(connection);
+    }
+  }
+
+  #retirementRefusal(connection: Connection, id: string, reference: Reference) {
+    if (
+      !connection.closing ||
+      connection !== this.#current ||
+      connection.refs.get(id) !== reference
+    )
+      return;
+    try {
+      const active = withSharedSlotReader(this.options.dataDir, (database) =>
+        sharedSlotLeaseMatches(database, connection.lease),
+      );
+      if (active)
+        return new AntigravityDispatchRefusal(
+          this.#uncertain ? "slot-retirement-unconfirmed" : "connection-closing",
+        );
+    } catch {
+      // Unreadable or conflicting evidence cannot attribute the failure to this lease.
     }
   }
 
@@ -635,10 +661,13 @@ export class AntigravitySharedProcess {
   }
 
   async #connection(expectedSlot?: string) {
-    if (this.#stopping.signal.aborted || this.#uncertain) throw unavailable();
+    if (this.#stopping.signal.aborted) throw unavailable();
+    if (this.#uncertain === "retirement")
+      throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+    if (this.#uncertain === "cleanup") throw unavailable();
     if (this.#starting) return this.#starting;
     if (this.#current) {
-      if (this.#current.closing) throw new AcpUndispatchedError("operation-busy");
+      if (this.#current.closing) throw new AntigravityDispatchRefusal("connection-closing");
       if (!this.#current.client.transportOpen) throw unavailable();
       return this.#current;
     }
@@ -666,16 +695,20 @@ export class AntigravitySharedProcess {
     const settleExit = () => {
       if (exited) return !this.#uncertain;
       exited = true;
+      let retirementConfirmed = false;
       try {
         if (connection) this.#shutdown(connection);
         if (lease && !retireSharedSlotLease(dataDir, { ...lease, state }, this.host.now()))
           throw unavailable();
-        unlock?.();
         if (this.#current === connection) this.#current = undefined;
+        // The lease is the authoritative retirement evidence. A later unlock or
+        // close-handle failure must not make a settled lease look active.
+        retirementConfirmed = true;
+        unlock?.();
         confirmSettlement(true);
         return true;
       } catch {
-        this.#uncertain = true;
+        this.#uncertain = retirementConfirmed ? "cleanup" : "retirement";
         confirmSettlement(false);
         return false;
       }
@@ -694,28 +727,31 @@ export class AntigravitySharedProcess {
       }
       const reusable = reusableSharedSlot(dataDir, authBase, bindingHostId);
       if (expectedSlot !== undefined && reusable !== expectedSlot) throw unavailable();
-      if (previous?.state === "intent") throw unavailable();
+      if (previous?.state === "intent")
+        throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
       if (previous?.process) {
         const observed = this.host.inspect(previous.process.pid);
-        if (observed.kind === "live" && observed.startTime === previous.process.startTime) {
-          if (
-            observed.pid !== previous.process.pid ||
+        const sameProcess =
+          observed.kind === "live" && observed.startTime === previous.process.startTime;
+        if (
+          sameProcess &&
+          (observed.pid !== previous.process.pid ||
             observed.pgid !== previous.process.pgid ||
-            observed.executable !== executable ||
-            !(await this.host.terminate(previous.process, this.options))
+            observed.executable !== executable)
+        )
+          throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+        try {
+          const mustTerminate = sameProcess || observed.kind === "gone";
+          if (
+            (mustTerminate && !(await this.host.terminate(previous.process, this.options))) ||
+            (previous.state === "active" &&
+              !retireSharedSlotLease(dataDir, previous, this.host.now()))
           )
             throw unavailable();
+        } catch {
+          // Once the old lease is known, termination and retirement failures both leave it unverified.
+          throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
         }
-        if (
-          observed.kind === "gone" &&
-          !(await this.host.terminate(previous.process, this.options))
-        )
-          throw unavailable();
-        if (
-          previous.state === "active" &&
-          !retireSharedSlotLease(dataDir, previous, this.host.now())
-        )
-          throw unavailable();
       }
       const lastLease = readSharedSlotLease(dataDir, authBase);
       const lastActivity = Math.max(this.#lastStart, lastLease?.recordedAt ?? -Infinity);
@@ -786,11 +822,18 @@ export class AntigravitySharedProcess {
       if (!client.supportsSharedLifecycle()) throw unavailable();
       void this.#readEvents(connection);
       return connection;
-    } catch {
+    } catch (error) {
       if (connection) this.#shutdown(connection);
       else if (!childStarted) settleExit();
       // Without positive exit evidence, this host keeps the root locked.
-      else if (!exited) this.#uncertain = true;
+      else if (!exited) this.#uncertain = "retirement";
+      if (error instanceof AntigravityDispatchRefusal) throw error;
+      if (
+        !unlock &&
+        error instanceof Error &&
+        error.message === codes.sessionManagedByAnotherRuntime
+      )
+        throw new AntigravityDispatchRefusal("slot-locked");
       throw unavailable();
     }
   }

@@ -26,6 +26,7 @@ import type {
   AcpPermission,
   AntigravityAcp,
 } from "./antigravity-acp";
+import { AntigravityDispatchRefusal } from "./dispatch-refusal";
 import {
   AcpUndispatchedError,
   AntigravityAcp as AcpClient,
@@ -109,6 +110,7 @@ export class AntigravityManagedRunner {
   #cli = false;
   #shared?: Awaited<ReturnType<AntigravitySharedProcess["connect"]>>;
   #sharedClose?: Promise<unknown>;
+  #closingRevision?: number;
   #releaseSharedLease?: () => void;
   #configOptions: JsonRecord[] = [];
   #confirmedConfig: readonly JsonRecord[] = [];
@@ -345,7 +347,10 @@ export class AntigravityManagedRunner {
       await runner.#restoreSharedSettings(value, configure);
     });
     attached.onTransportClosed(() => {
-      if (runner && !runner.#closed) runner.#fail(new Error("control-outcome-unconfirmed"));
+      if (!runner || runner.#closed) return;
+      if (runner.#idleForWrite() && !runner.#updates.liveCompactions.size)
+        runner.#closingRevision = runner.#revision;
+      runner.#fail(new Error("control-outcome-unconfirmed"));
     });
     if (options.lease) {
       runner.ownSharedLease(options.lease.release);
@@ -540,6 +545,12 @@ export class AntigravityManagedRunner {
       this.client.compatibility !== null &&
       (!this.#shared || this.#shared.transportOpen)
     );
+  }
+
+  retirementRefusal(revision: number, revalidate: () => void) {
+    if (this.#closingRevision !== revision) return;
+    revalidate();
+    return this.#shared?.retirementRefusal();
   }
 
   get policyActiveTurn(): string | null {
@@ -742,7 +753,11 @@ export class AntigravityManagedRunner {
       throw new Error("invalid Antigravity prompt");
     this.#checkRevision(expectedRevision);
     if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
-    if (!this.#idleForWrite()) throw new Error("session-busy");
+    if (!this.#idleForWrite()) {
+      if (this.#status === "waiting-approval")
+        throw new AntigravityDispatchRefusal("approval-blocked");
+      throw new Error("session-busy");
+    }
     this.#turnId = DISPATCHING_TURN_ID;
     this.#status = "running";
     this.#pendingUsage();

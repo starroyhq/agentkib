@@ -17,7 +17,7 @@ export function historySourceIdentity(
 ): string {
   return JSON.stringify({
     // Parser/redaction changes must rebuild old cache generations and invalidate locators.
-    version: 7,
+    version: 8,
     sanitizerVersion: HISTORY_SEARCH_SANITIZER_VERSION,
     sessionId: input.sessionId,
     agent: input.summary.agent,

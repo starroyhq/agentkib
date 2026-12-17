@@ -228,6 +228,16 @@ describe("Antigravity read-only history aggregation", () => {
       });
     },
   );
+  it("recomputes the local directory and withdraws a source row after it disappears", async () => {
+    const history = new AntigravityHistory({});
+    localRecords([record("app")]);
+    await expect(history.list(workspace)).resolves.toMatchObject({
+      sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
+    });
+    localRecords([]);
+    await expect(history.list(workspace)).resolves.toMatchObject({ sessions: [] });
+    await history.close();
+  });
   it("prefers the newer IDE history over an older migrated App copy", async () => {
     localRecords([
       { ...record("ide"), updated_at: "2026-11-10T01:00:00Z", title: "newer IDE title" },

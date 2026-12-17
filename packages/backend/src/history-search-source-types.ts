@@ -74,6 +74,8 @@ export interface HistorySourceResult {
 export type HistorySourceCandidate = Omit<HistorySourceRecord, "ordinal"> & {
   toolNamespace?: string;
   toolResultTruncated?: true;
+  toolResult?: "failed" | "truncated";
+  workerTool?: { name: string; replayEnvelope?: boolean };
 };
 
 /** Internal readers emit complete, unredacted text; the common sink sanitizes before delivery. */

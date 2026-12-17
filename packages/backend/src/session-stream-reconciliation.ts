@@ -6,6 +6,7 @@ export interface SessionStreamSnapshot extends SnapshotHistory {
   live: Live;
   authoritativeTurnIds?: string[];
   stateOnly?: true;
+  catalogActivityRevision?: number;
 }
 
 /** History replay would detach this verified live turn. Ordinary history reads still fail busy. */

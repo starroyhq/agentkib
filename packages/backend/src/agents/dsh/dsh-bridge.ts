@@ -92,11 +92,10 @@ import type { DshLocalTurnCheckpoint } from "./dsh-local-history";
 import type { DshWriterStatus } from "./dsh-writer";
 import type { DshHistoryImportBridge, DshHistoryImportContext } from "./history-import";
 import { pathIdentity } from "../../paths";
-import { workerRefusal, workerToolReason } from "../../orchestration-tool-results";
-import {
-  withLeadCallerWaitForResponse,
-  type LeadCallerWait,
-} from "../../orchestration/caller-wait";
+import { workerToolReason } from "../../orchestration-tool-results";
+import { workerToolReadOnly } from "../../orchestration-tools";
+import { bridgeWorkerReadReply } from "../../orchestration/worker-read-delivery";
+import { callDshProjectAgent, type DshProjectAgentBridge } from "./dsh-project-agent-bridge";
 import type { UsageLimitView } from "../../usage-limit";
 import { sanitizeSessionText } from "../../session-handoff";
 import type { DocumentSource } from "../../session-document-providers";
@@ -629,21 +628,7 @@ export interface DshBridgeOptions {
     /** How long a command keeps the background DSH busy. */
     settleMs?: number;
   };
-  /**
-   * DSH sessions that are Project Agents (`OrchestrationService`): their worker tools, which the
-   * plugin gives the lead's own agent, and where the calls go. Without it no DSH session leads.
-   */
-  lead?: {
-    /** AgentKib session IDs of the Project Agents; others are filtered out. */
-    sessions(): string[];
-    tools(sessionId: string): DshBridgeLead["tools"] | null;
-    call(
-      sessionId: string,
-      name: string,
-      input: Record<string, unknown>,
-      callerWait?: LeadCallerWait,
-    ): Promise<{ text: string; isError?: boolean }>;
-  };
+  lead?: DshProjectAgentBridge;
 }
 
 const digest = (value: string) => createHash("sha256").update(value).digest();
@@ -4896,42 +4881,52 @@ export class DshBridge {
         }
         case DSH_BRIDGE_PATHS.leadCall: {
           const call = leadCallSchema.parse(value);
+          const { sessionId } = call;
           const runtime = this.#runtimeFor(call.token, false);
           const lead = this.options.lead;
           if (!lead || runtime.services.leadTools !== true)
             throw new BridgeHttpError(409, "dsh-bridge-feature-unavailable");
-          // Listing the same native session is not proof of current control.
-          const id = this.#catalog.has(call.sessionId)
-            ? this.options.sessionId(call.sessionId)
-            : null;
-          const here = runtime.summaries.has(call.sessionId) || runtime.states.has(call.sessionId);
-          if (!id || !here || runtime.services.sessionController !== true)
+          const target = this.#catalog.get(sessionId);
+          const here = runtime.summaries.has(sessionId) || runtime.states.has(sessionId);
+          if (!target || !here || runtime.services.sessionController !== true)
             throw new BridgeHttpError(403, "not-a-project-agent");
-          let controller = this.#state(call.sessionId, true).runtime;
+          const id = this.options.sessionId(sessionId);
+          const originalCwd = target.cwd;
+          const workspace = this.options.workspaceFor(originalCwd);
+          const assertAuthority = () => {
+            const scope = this.#catalog.get(sessionId);
+            const current = scope && this.options.workspaceFor(scope.cwd);
+            const scopedId = this.options.sessionId(sessionId);
+            const registeredLead = lead.sessions().includes(id);
+            const controller = this.#state(sessionId, true).runtime;
+            this.#runtimeFor(call.token, false);
+            if (
+              this.#closed ||
+              response.destroyed ||
+              scope?.cwd !== originalCwd ||
+              current?.id !== workspace?.id ||
+              current?.path !== workspace?.path ||
+              scopedId !== id ||
+              !registeredLead ||
+              runtime.services.leadTools !== true ||
+              runtime.services.sessionController !== true ||
+              controller !== runtime
+            )
+              throw new BridgeHttpError(403, "not-a-project-agent");
+          };
           if (
-            !controller &&
-            !runtime.states.get(call.sessionId)?.live &&
-            !runtime.summaries.get(call.sessionId)?.live
-          ) {
-            // The plugin can start the first tool while its debounced loading report is in flight.
-            await delay(350);
-            controller = this.#state(call.sessionId, true).runtime;
-          }
-          if (
-            this.#closed ||
-            response.destroyed ||
-            controller !== runtime ||
-            !lead.sessions().includes(id)
+            !this.#state(sessionId, true).runtime &&
+            !runtime.states.get(sessionId)?.live &&
+            !runtime.summaries.get(sessionId)?.live
           )
-            throw new BridgeHttpError(403, "not-a-project-agent");
+            // The plugin's debounced loading report may still be in flight.
+            await delay(350);
+          assertAuthority();
           runtime.lastSeen = Date.now();
-          const answer = await withLeadCallerWaitForResponse(response, async (callerWait) =>
-            call.name === "worker_notice" && !lead.tools(id)?.some(({ name }) => name === call.name)
-              ? workerRefusal(REMOTE_ERROR_CODES.toolNotOffered)
-              : lead.call(id, call.name, call.input, callerWait),
-          );
-          reply(200, { text: answer.text, isError: answer.isError === true });
-          return;
+          const answer = await callDshProjectAgent(lead, id, call, response);
+          const projected = bridgeWorkerReadReply(answer);
+          if (workerToolReadOnly(call.name, call.input)) assertAuthority();
+          return reply(200, projected);
         }
         case DSH_BRIDGE_PATHS.idleAdmission: {
           const { token, commandId, permit } = idleAdmissionSchema.parse(value);

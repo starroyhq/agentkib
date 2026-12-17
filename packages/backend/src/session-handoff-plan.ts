@@ -511,7 +511,6 @@ export async function planSessionHandoff(
             request.format,
             generated.replace(/Z$/, "+00:00"),
             notice,
-            handoffWorkerCalls(document),
           )
         : sanitizeHandoffExport(request.editedContent ?? "", request.format);
     pushChange(

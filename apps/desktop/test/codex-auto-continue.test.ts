@@ -648,6 +648,293 @@ function fixture(
   };
 }
 
+function codexOrderingActivity(root: string) {
+  const database = openManagedLedger(root);
+  try {
+    if (
+      !database
+        ?.prepare("SELECT 1 FROM sqlite_master WHERE name='managed_session_activity_v1'")
+        .get()
+    )
+      return;
+    return database.prepare("SELECT activity_ms, kind FROM managed_session_activity_v1").get();
+  } finally {
+    database?.close();
+  }
+}
+
+it.each(["reply", "notification"] as const)(
+  "records Codex ordering activity from a native open confirmed by %s, steer, and terminal exactly once",
+  async (opening) => {
+    const f = fixture();
+    f.leave();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const base = Date.UTC(2026, 11, 15, 4);
+    const at = (second: number) => base + second * 1000;
+    const activity = () => codexOrderingActivity(f.root);
+
+    if (opening === "notification")
+      f.intercept((method, _params, server) => {
+        if (method === "turn/start")
+          server.emit("notification", {
+            method: "turn/started",
+            params: { threadId: nativeId, turn: { id: "new-turn", status: "inProgress" } },
+          });
+      });
+    vi.setSystemTime(at(1));
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const server = f.servers.at(-1)!;
+    const live = await f.live();
+    expect(live).toMatchObject({ turnId: "new-turn", status: "running" });
+    expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+    const requestId = randomUUID();
+    const completeItem = (item: object, threadId = nativeId) =>
+      server.emit("notification", {
+        method: "item/completed",
+        params: { threadId, turnId: "new-turn", item },
+      });
+
+    vi.setSystemTime(at(2));
+    completeItem({ id: "first-user-item", type: "userMessage", content: [] });
+    await f.live();
+    expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+    expect(await f.sendWithState(await f.live(), { operation: "queue-add" })).toMatchObject({
+      accepted: true,
+    });
+    expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+
+    vi.setSystemTime(at(3));
+    expect(
+      await f.sendWithState(await f.live(), { operation: "steer", requestId, turnId: "new-turn" }),
+    ).toMatchObject({ accepted: true });
+    expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+
+    vi.setSystemTime(at(4));
+    const steer = { id: "steer-item", clientId: requestId, type: "userMessage", content: [] };
+    completeItem(steer, randomUUID());
+    await f.live();
+    expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+    if (opening === "notification") {
+      server.emit("notification", {
+        method: "item/started",
+        params: { threadId: nativeId, turnId: "new-turn", item: steer },
+      });
+      await f.live();
+      expect.soft(activity()).toEqual({ activity_ms: at(1), kind: 2 });
+      const { clientId: _clientId, ...nativeItem } = steer;
+      completeItem(nativeItem);
+    } else completeItem(steer);
+    await f.live();
+    expect.soft(activity()).toEqual({ activity_ms: at(4), kind: 3 });
+
+    vi.setSystemTime(at(5));
+    completeItem(steer);
+    completeItem({
+      id: "native-preview",
+      type: "agentMessage",
+      phase: "commentary",
+      text: "Working",
+    });
+    await f.live();
+    expect.soft(activity()).toEqual({ activity_ms: at(4), kind: 3 });
+
+    vi.setSystemTime(at(7));
+    server.complete({ completedAt: at(6) / 1000 });
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    expect.soft(activity()).toEqual({ activity_ms: at(6), kind: 7 });
+    vi.setSystemTime(at(8));
+    server.complete({ completedAt: at(6) / 1000 });
+    await f.live();
+    expect(activity()).toEqual({ activity_ms: at(6), kind: 7 });
+
+    vi.setSystemTime(at(9));
+    expect(await f.sendWithState(await f.live(), { operation: "compact" })).toMatchObject({
+      accepted: true,
+    });
+    expect(await f.live()).toMatchObject({ turnId: "compact-turn" });
+    expect.soft(activity()).toEqual({ activity_ms: at(6), kind: 7 });
+    vi.setSystemTime(at(10));
+    server.complete({ id: "compact-turn", completedAt: at(10) / 1000 });
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    expect(activity()).toEqual({ activity_ms: at(6), kind: 7 });
+  },
+);
+
+it.each(["notification", "RPC reply", "notification during a new turn"] as const)(
+  "does not count a settled Codex turn when it reappears through a %s after warm recovery",
+  async (source) => {
+    const f = fixture(true);
+    f.leave();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const base = Date.UTC(2026, 11, 15, 4);
+    const at = (seconds: number) => base + seconds * 1000;
+    let web = f.web;
+    const live = async () =>
+      (await web.request({
+        operation: "live",
+        sessionId: f.summary.id,
+        experimentalEnabled: true,
+      })) as Awaited<ReturnType<typeof f.live>>;
+    const start = async (turnId: string) => {
+      f.intercept((method) =>
+        method === "turn/start" ? { turn: { id: turnId, status: "inProgress" } } : undefined,
+      );
+      const state = await live();
+      return web.managedControl({
+        operation: "send",
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: state.runtimeBootId,
+        expectedRevision: state.revision,
+        experimentalEnabled: true,
+        text: "Continue",
+      });
+    };
+    const emit = (method: string, params: Record<string, unknown>) =>
+      f.servers.at(-1)!.emit("notification", { method, params: { threadId: nativeId, ...params } });
+
+    vi.setSystemTime(at(1));
+    expect(await start("old")).toMatchObject({ accepted: true });
+    emit("item/completed", {
+      turnId: "old",
+      item: { id: "old-reply", type: "agentMessage", text: "already settled" },
+    });
+    await live();
+    vi.setSystemTime(at(2));
+    f.servers.at(-1)!.complete({ id: "old" });
+    expect(await live()).toMatchObject({ status: "idle" });
+
+    vi.setSystemTime(at(3));
+    expect(await start("latest-before-recovery")).toMatchObject({ accepted: true });
+    vi.setSystemTime(at(4));
+    f.servers.at(-1)!.complete({ id: "latest-before-recovery" });
+    expect(await live()).toMatchObject({ status: "idle" });
+    await f.web.closeAsync();
+    f.setReadTurns([{ id: "latest-before-recovery", status: "completed", items: [] }]);
+    web = new WebReadRequests(
+      f.store,
+      f.readers,
+      f.root,
+      () => 0n,
+      { HOME: f.root, CODEX_HOME: f.home, PATH: f.bin },
+      undefined,
+      () => false,
+      undefined,
+      vi.fn(),
+    );
+    cleanups.push(() => web.closeAsync());
+
+    vi.setSystemTime(at(5));
+    expect(await start("fresh")).toMatchObject({ accepted: true });
+    expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(5), kind: 2 });
+    if (source === "notification during a new turn") {
+      f.intercept((method) => (method === "turn/steer" ? { turnId: "fresh" } : undefined));
+      const steerRequestId = randomUUID();
+      const state = await live();
+      expect(
+        await web.managedControl({
+          operation: "steer",
+          sessionId: f.summary.id,
+          requestId: steerRequestId,
+          deviceId: "fixture",
+          runtimeBootId: state.runtimeBootId,
+          expectedRevision: state.revision,
+          experimentalEnabled: true,
+          turnId: "fresh",
+          text: "Continue",
+        }),
+      ).toMatchObject({ accepted: true });
+      const input = { id: "interleaved-steer", type: "userMessage", content: [] };
+      emit("item/started", { turnId: "fresh", item: { ...input, clientId: steerRequestId } });
+      await live();
+      vi.setSystemTime(at(6));
+      emit("turn/started", { turn: { id: "old", status: "inProgress" } });
+      emit("item/completed", { turnId: "old", item: { id: "old-reply", type: "agentMessage" } });
+      f.servers.at(-1)!.complete({ id: "old" });
+      await live();
+      expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(5), kind: 2 });
+      vi.setSystemTime(at(7));
+      emit("turn/started", { turn: { id: "fresh", status: "inProgress" } });
+      await live();
+      expect.soft(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(5), kind: 2 });
+      emit("item/completed", { turnId: "fresh", item: input });
+      await live();
+      expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(7), kind: 3 });
+      return;
+    }
+    vi.setSystemTime(at(6));
+    f.servers.at(-1)!.complete({ id: "fresh" });
+    expect(await live()).toMatchObject({ status: "idle" });
+    expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(6), kind: 7 });
+
+    vi.setSystemTime(at(7));
+    if (source === "notification")
+      emit("turn/started", { turn: { id: "old", status: "inProgress" } });
+    else await start("old");
+    await live();
+    expect.soft(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(6), kind: 7 });
+    vi.setSystemTime(at(8));
+    f.servers.at(-1)!.complete({ id: "old" });
+    await live();
+    expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(6), kind: 7 });
+  },
+);
+
+it("records a verified Codex steer beyond 64 delayed steer receipts", async () => {
+  const f = fixture();
+  f.leave();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const base = Date.UTC(2026, 11, 15, 4);
+  vi.setSystemTime(base);
+  expect(await f.send()).toMatchObject({ accepted: true });
+  const server = f.servers.at(-1)!;
+  const delayed: string[] = [];
+  for (let i = 1; i <= 66; i++) {
+    const requestId = randomUUID();
+    expect(
+      await f.sendWithState(await f.live(), {
+        operation: "steer",
+        requestId,
+        turnId: "new-turn",
+      }),
+    ).toMatchObject({ accepted: true });
+    if (i > 64) delayed.push(requestId);
+  }
+  const [first, second] = delayed;
+  expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: base, kind: 2 });
+  const input = { id: "delayed-steer", type: "userMessage", content: [] };
+  const started = (id: string, clientId: string) =>
+    server.emit("notification", {
+      method: "item/started",
+      params: { threadId: nativeId, turnId: "new-turn", item: { ...input, id, clientId } },
+    });
+  const complete = (id: string, clientId?: string) =>
+    server.emit("notification", {
+      method: "item/completed",
+      params: { threadId: nativeId, turnId: "new-turn", item: { ...input, id, clientId } },
+    });
+
+  vi.setSystemTime(base + 1_000);
+  started(input.id, first);
+  await f.live();
+  expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: base, kind: 2 });
+  complete(input.id);
+  await f.live();
+  expect.soft(codexOrderingActivity(f.root)).toEqual({ activity_ms: base + 1_000, kind: 3 });
+  vi.setSystemTime(base + 2_000);
+  complete(input.id, first);
+  complete("different-native-id", first);
+  complete("unknown-request", randomUUID());
+  await f.live();
+  expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: base + 1_000, kind: 3 });
+
+  vi.setSystemTime(base + 3_000);
+  complete("verified-without-prior-item-start", second);
+  await f.live();
+  expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: base + 3_000, kind: 3 });
+});
+
 describe("cold Codex Worker dispatch from an HTTP lead bridge", () => {
   const deviceId = "agentkib-local-owner";
   const input = { worker: "worker-1", text: "Synthetic task", title: "Task" };
@@ -2772,6 +3059,34 @@ describe("a Codex Project Agent's thread", () => {
       }
       expect(f.methods.filter((method) => method === nativeMethod)).toHaveLength(priorCalls);
     });
+  });
+
+  it("confirms the original receipt of a native Codex Worker queue without sending again", async () => {
+    const { f, lead } = await queuedWorker(() => {});
+    const count = () => f.methods.filter((method) => method === "thread/queue/add").length;
+    const before = count();
+    const sent = JSON.parse(
+      (
+        await lead.call("project-agent", "worker_send", {
+          worker: "worker-1",
+          text: "Synthetic queued task",
+        })
+      ).text,
+    );
+    expect(sent).toMatchObject({ accepted: true, operation: "queue-add" });
+    expect(
+      readControlReceipt(f.root, { requestId: sent.requestId, deviceId: "fixture" }),
+    ).toMatchObject({ status: "accepted", operation: "queue-add" });
+    for (let read = 0; read < 3; read++) {
+      const receipt = await lead.call("project-agent", "worker_read", {
+        worker: "worker-1",
+        requestId: sent.requestId,
+      });
+      expect(JSON.parse(receipt.text)).toMatchObject({
+        receipt: { requestId: sent.requestId, controlOutcome: "accepted" },
+      });
+    }
+    expect(count()).toBe(before + 1);
   });
 
   it.each(["queued", "already started", "assignment removed"] as const)(
@@ -5590,6 +5905,95 @@ describe("Codex MCP requests", () => {
       beforeWorkerDispatch ? { delegated: true, beforeWorkerDispatch } : undefined,
     );
   }
+
+  it("records approval activity only when a native request opens or our resolution is confirmed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const base = Date.UTC(2026, 11, 15, 4);
+    const at = (seconds: number) => base + seconds * 1000;
+    vi.setSystemTime(at(1));
+    const { f, replies } = await running();
+    const server = f.servers.at(-1)!;
+    const resolved = (id: number) =>
+      server.emit("notification", {
+        method: "serverRequest/resolved",
+        params: { threadId: nativeId, requestId: id },
+      });
+
+    vi.setSystemTime(at(2));
+    resolved(41);
+    expect(await f.live()).toMatchObject({ status: "running", approvals: [] });
+    expect(replies).toHaveLength(0);
+    expect(codexOrderingActivity(f.root)).toMatchObject({ activity_ms: at(1) });
+
+    vi.setSystemTime(at(3));
+    server.emit("serverRequest", { ...toolApproval, id: 42 });
+    expect(await f.live()).toMatchObject({ status: "awaiting-approval" });
+    expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(3), kind: 4 });
+
+    vi.setSystemTime(at(4));
+    expect(await approve(f, { decision: "accept", approvalId: 42 })).toMatchObject({
+      accepted: true,
+    });
+    expect(replies).toEqual([[42, { action: "accept", content: {} }]]);
+    expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(4), kind: 4 });
+
+    vi.setSystemTime(at(5));
+    resolved(42);
+    await f.live();
+    expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(4), kind: 4 });
+  });
+
+  it.each(["local response", "native resolution"] as const)(
+    "records new pending activities after 64 approvals settled by %s in one turn",
+    async (settledBy) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const base = Date.UTC(2026, 11, 15, 4);
+      vi.setSystemTime(base);
+      const { f, replies } = await running({ ...toolApproval, id: 0 });
+      const server = f.servers.at(-1)!;
+      server.emit("notification", {
+        method: "serverRequest/resolved",
+        params: { threadId: nativeId, requestId: 0 },
+      });
+      expect(await f.live()).toMatchObject({ status: "running" });
+      const interactions = settledBy === "local response" ? 66 : 258;
+      for (let id = 1; id <= interactions; id++) {
+        const at = base + id * 2_000;
+        vi.setSystemTime(at);
+        server.emit("serverRequest", { ...toolApproval, id });
+        expect(await f.live()).toMatchObject({ status: "awaiting-approval" });
+        if (id === 64 || id === 65 || id === interactions)
+          expect.soft(codexOrderingActivity(f.root)).toEqual({ activity_ms: at, kind: 4 });
+        vi.setSystemTime(at + 1_000);
+        if (settledBy === "native resolution")
+          server.emit("notification", {
+            method: "serverRequest/resolved",
+            params: { threadId: nativeId, requestId: id },
+          });
+        else
+          expect(await approve(f, { decision: "accept", approvalId: id })).toMatchObject({
+            accepted: true,
+          });
+        expect(await f.live()).toMatchObject({ status: "running" });
+      }
+      const last = {
+        activity_ms: base + interactions * 2_000 + (settledBy === "local response" ? 1_000 : 0),
+        kind: 4,
+      };
+      expect(codexOrderingActivity(f.root)).toEqual(last);
+      expect(replies).toHaveLength(settledBy === "local response" ? 66 : 0);
+      vi.setSystemTime(base + (interactions + 1) * 2_000);
+      server.emit("serverRequest", { ...toolApproval, id: 1 });
+      await f.live();
+      if (settledBy === "local response") {
+        expect(await approve(f, { decision: "accept", approvalId: 1 })).toMatchObject({
+          accepted: true,
+        });
+        await f.live();
+      }
+      expect(codexOrderingActivity(f.root)).toEqual(last);
+    },
+  );
 
   it.each([
     ["allow once", { decision: "accept" }, { action: "accept", content: {} }],

@@ -1,37 +1,22 @@
-import {
-  protectPublicText,
-  protectPublicValue,
-  workerReceiptProjectionNotice,
-} from "@agentkib/runtime-protocol";
-import { homedir } from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
 import type { SessionDocument } from "./session-model";
-import { projectHandoffWorkerResults } from "./orchestration/worker-dispatch-handoff";
 
 export const handoffFormat = z.enum(["markdown", "json"]);
 export const DEFAULT_HISTORY_BUDGET_TOKENS = 120_000;
 export const HISTORY_BUDGET_OPTIONS = [64_000, 120_000, 180_000] as const;
-const maximumBytes = 256 * 1024 * 1024;
 const maximumActiveBlockTokens = 16_000;
-export { isSensitiveSessionKey } from "@agentkib/runtime-protocol";
+import {
+  projectPublicToolResult,
+  publicDispatchToolSource,
+} from "./orchestration/worker-dispatch-public";
 
-export function sanitizeSessionText(value: string, redactions: { value: number }): string {
-  return protectPublicText(value, redactions, homedir());
-}
-
-export function sanitizeHandoffExport(content: string, format: "markdown" | "json"): string {
-  if (Buffer.byteLength(content, "utf8") > maximumBytes)
-    throw new Error("Handoff content exceeds 256 MiB");
-  const redactions = { value: 0 };
-  const sanitized =
-    format === "markdown"
-      ? sanitizeSessionText(content, redactions)
-      : `${JSON.stringify(protectPublicValue(JSON.parse(content), redactions, homedir()), null, 2)}\n`;
-  if (Buffer.byteLength(sanitized, "utf8") > maximumBytes)
-    throw new Error("Handoff content exceeds 256 MiB");
-  return sanitized;
-}
+import { sanitizeSessionText } from "./sessions/session-redaction";
+export {
+  isSensitiveSessionKey,
+  sanitizeHandoffExport,
+  sanitizeSessionText,
+} from "./sessions/session-redaction";
 
 export interface SessionImportStats {
   turn_count: number;
@@ -214,26 +199,74 @@ export function fingerprintSessionDocument(document: SessionDocument): string {
   return createHash("sha256").update(JSON.stringify(document), "utf8").digest("hex");
 }
 
+function publicHandoffDocument(document: SessionDocument): SessionDocument {
+  const calls = new Map<string, ReturnType<typeof publicDispatchToolSource>>();
+  for (const turn of document.turns) {
+    for (const block of turn.blocks) {
+      if (block.type !== "tool-call" || block.call_id === "missing-call-id") continue;
+      calls.set(
+        block.call_id,
+        calls.has(block.call_id)
+          ? "unattributed"
+          : publicDispatchToolSource(block.name, document.source.agent),
+      );
+    }
+  }
+  let omissions = 0;
+  const turns = document.turns.map((turn) => ({
+    ...turn,
+    blocks: turn.blocks.map((block) => {
+      if (block.type !== "tool-result") return block;
+      const projected = projectPublicToolResult(
+        block.output,
+        calls.get(block.call_id) ?? "unattributed",
+      );
+      if (projected.text === block.output && !projected.omitted) return block;
+      if (projected.omitted) omissions++;
+      return { ...block, output: projected.text };
+    }),
+  }));
+  if (!omissions) return { ...document, turns };
+  const prior = document.losses.find(({ code }) => code === "source-content-truncated");
+  const losses = document.losses.filter(({ code }) => code !== "source-content-truncated");
+  losses.push({ code: "source-content-truncated", count: (prior?.count ?? 0) + omissions });
+  return { ...document, turns, losses };
+}
+
+export function renderHandoff(
+  source: SessionDocument,
+  targetAgent: string,
+  format: "markdown" | "json",
+  generatedAt: string,
+  notice: string,
+): string {
+  return renderHandoffPreview(source, targetAgent, format, generatedAt, notice).content;
+}
+
 export function renderHandoffPreview(
   source: SessionDocument,
   targetAgent: string,
   format: "markdown" | "json",
   generatedAt: string,
   notice: string,
-  workerCalls?: Parameters<typeof projectHandoffWorkerResults>[1],
 ) {
-  const projected = projectHandoffWorkerResults(source, workerCalls);
-  const redactions = { value: 0 };
-  const document = protectPublicValue(projected.document, redactions, homedir()) as SessionDocument;
-  const projectedOutputs = projected.projectedOutputs;
-  const projectionNotice = projectedOutputs ? workerReceiptProjectionNotice() : undefined;
-  const instruction = projectionNotice ? `${notice} ${projectionNotice}` : notice;
+  const document = publicHandoffDocument(source);
+  return {
+    content: renderProjectedHandoff(document, targetAgent, format, generatedAt, notice),
+    losses: document.losses,
+  };
+}
+
+function renderProjectedHandoff(
+  document: SessionDocument,
+  targetAgent: string,
+  format: "markdown" | "json",
+  generatedAt: string,
+  notice: string,
+): string {
   if (format === "json")
-    return {
-      content: `${JSON.stringify({ generated_at: generatedAt, instruction, schema_version: 1, session: document, target_agent: targetAgent }, null, 2)}\n`,
-      projectedOutputs,
-    };
-  let output = `# AgentKib session continuation\n\n> ${instruction}\n\n- Source Agent: ${document.source.agent}\n- Target Agent: ${targetAgent}\n- Generated: ${generatedAt}\n\n## Timeline\n`;
+    return `${JSON.stringify({ generated_at: generatedAt, instruction: notice, schema_version: 1, session: document, target_agent: targetAgent }, null, 2)}\n`;
+  let output = `# AgentKib session continuation\n\n> ${notice}\n\n- Source Agent: ${document.source.agent}\n- Target Agent: ${targetAgent}\n- Generated: ${generatedAt}\n\n## Timeline\n`;
   for (const turn of document.turns) {
     // AgentKib's own compaction turns are stored with the user role; the heading says what they are.
     const heading =
@@ -257,9 +290,5 @@ export function renderHandoffPreview(
     output += "\n## Import losses\n";
     for (const loss of document.losses) output += `\n- ${loss.code}: ${loss.count}\n`;
   }
-  return { content: output, projectedOutputs };
-}
-
-export function renderHandoff(...args: Parameters<typeof renderHandoffPreview>): string {
-  return renderHandoffPreview(...args).content;
+  return output;
 }

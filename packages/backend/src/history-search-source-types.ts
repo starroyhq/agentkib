@@ -5,11 +5,10 @@ import type { DshBridgeDocumentPage, HistoryRecordKind } from "@agentkib/runtime
 import type { CursorBridgeContext } from "./cursor-bridge";
 import type { SessionStore } from "./session-store";
 
-// Shared by persisted caches and source fingerprints. Bump when common redaction changes,
-// so startup rejects old text before source discovery or background rebuilding can run.
-export const HISTORY_SEARCH_SANITIZER_VERSION = "7";
+// Compatibility: Retire v3 search data before exposing projected dispatch refusals.
+// This version is shared by persisted caches and source fingerprints.
+export const HISTORY_SEARCH_SANITIZER_VERSION = "4";
 
-/** Session labels cross the search boundary and can contain structured provider metadata. */
 export function sanitizeHistoryTitle(value: string): string {
   return protectPublicContent(value, { home: homedir() }).text;
 }
@@ -59,11 +58,6 @@ export interface HistorySourceRecord {
   timestamp: string | null;
   content: string;
 }
-/** Tool evidence stays within the source readers. Only projected text reaches storage. */
-export type HistorySourceCandidate = Omit<HistorySourceRecord, "ordinal"> & {
-  workerTool?: { name: string; replayEnvelope?: boolean };
-  toolResult?: "failed" | "truncated";
-};
 export interface HistorySourceResult {
   sourceRevision: string;
   recordCount: number;
@@ -76,6 +70,12 @@ export interface HistorySourceResult {
    */
   stamp?: string;
 }
+/** Native provenance stays inside the worker and never enters the search index. */
+export type HistorySourceCandidate = Omit<HistorySourceRecord, "ordinal"> & {
+  toolNamespace?: string;
+  toolResultTruncated?: true;
+};
+
 /** Internal readers emit complete, unredacted text; the common sink sanitizes before delivery. */
 export interface HistorySourceSink {
   emit(record: HistorySourceCandidate): Promise<void>;

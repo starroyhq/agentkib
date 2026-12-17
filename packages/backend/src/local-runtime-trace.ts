@@ -318,9 +318,38 @@ export type DevinUsageProbeFailure = (typeof devinUsageProbeFailures)[number];
 const reviewObservations = ["advanced", "finished", "no-verdict", "duplicate", "late"] as const;
 
 const antigravityAdmissionResults = {
+  "directory-source": ["cached", "refresh", "joined", "unavailable", "disabled"],
+  "target-scope": ["default", "shared", "local-reference", "unverified"],
+  "binding-evidence": ["verified", "missing", "changed", "unverified"],
+  "runner-path": ["resident", "cold"],
+  "writer-evidence": [
+    "clear",
+    "self",
+    "external-writer",
+    "process-table-unverified",
+    "ownership-unverified",
+  ],
+  "store-evidence": [
+    "unchanged",
+    "version-changed",
+    "identity-changed",
+    "read-only",
+    "source-conflict",
+    "unverified",
+  ],
+  "command-claim": ["claimed", "replayed", "refused", "unverified"],
+  "management-frame": ["not-written", "possibly-written", "acknowledged", "unconfirmed"],
+  "business-frame": ["not-written", "possibly-written", "acknowledged", "unconfirmed"],
+  recovery: ["resumed", "refused", "unconfirmed"],
   "initial-live": ["read", "refused"],
   eligibility: ["ready", "refused"],
   "dispatch-check": ["ready", "refused", "skipped"],
+  "dispatch-refusal": [
+    "connection-closing",
+    "slot-retirement-unconfirmed",
+    "slot-locked",
+    "approval-blocked",
+  ],
   "native-list": [
     "matched",
     "not-matched",
@@ -341,16 +370,27 @@ const antigravityAdmissionResults = {
   "list-rpc": ["ready", "incomplete", "failed"],
 } as const;
 
+const antigravityAdmissionChecks = [
+  "initial-live",
+  "eligibility",
+  "dispatch-check",
+  "reattach-check",
+  "post-dispatch",
+  "history",
+] as const;
+type AntigravityAdmissionCheck = (typeof antigravityAdmissionChecks)[number];
+
 export type AntigravityAdmissionResult = {
   [Stage in keyof typeof antigravityAdmissionResults]: {
     stage: Stage;
     result: (typeof antigravityAdmissionResults)[Stage][number];
   };
-}[keyof typeof antigravityAdmissionResults];
+}[keyof typeof antigravityAdmissionResults] & { check?: AntigravityAdmissionCheck };
 
 export type AntigravityAdmissionTrace = AntigravityAdmissionResult & {
   kind: "antigravity-worker-admission";
   durationMs: number;
+  requestFingerprint?: string;
 };
 
 const codexAccountReadFailures = [
@@ -632,7 +672,8 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
       };
     }
     case "antigravity-worker-admission": {
-      const { stage, result, durationMs } = value;
+      const { stage, result, durationMs, requestFingerprint } = value;
+      const check = antigravityAdmissionChecks.find((candidate) => candidate === value.check);
       const stages = Object.keys(
         antigravityAdmissionResults,
       ) as AntigravityAdmissionTrace["stage"][];
@@ -647,6 +688,8 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
           stage,
           result,
           durationMs,
+          ...(isTraceFingerprint(requestFingerprint) && { requestFingerprint }),
+          ...(check && { check }),
         } as AntigravityAdmissionTrace;
       break;
     }

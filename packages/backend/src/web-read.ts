@@ -1,3 +1,8 @@
+import {
+  codexCatalogActivityOwners,
+  isSessionSummary,
+  projectManagedCatalogActivity,
+} from "./sessions/activity-catalog";
 import { ActiveTurnHistoryBusy } from "./session-stream-reconciliation";
 import { scheduleRejectionReason } from "./schedule-rejection";
 import { withSessionLockEvidence } from "./session-lock-evidence";
@@ -240,7 +245,7 @@ export class WebReadRequests {
     ) => void,
     readonly isSessionObserved?: (sessionId: string) => boolean,
     readonly sessionIndex?: SessionIndex,
-    readonly catalogChanged?: () => void,
+    readonly catalogChanged?: (activity?: "activity") => void,
     private readonly claudeProvider = unavailableClaudeProvider(),
     private readonly dshProvider = new DshSessionProvider(),
     personControlled?: (sessionId: string, operation: string, nativeDispatched?: boolean) => void,
@@ -295,12 +300,14 @@ export class WebReadRequests {
       projectAgentPlatform: providerPolicy.projectAgentPlatform,
       forgetSession,
       queueHasWork: (id) => this.#serialQueue.hasWork(id),
+      observeWorkerQueuePause: (id) => this.#serialQueue.observeAcpWorkerQueuePause(id),
       store,
       sessions,
       dataDir,
       environment,
       runtimeBootId: this.#bootId,
       publishConversationEvent,
+      activityChanged: () => catalogChanged?.("activity"),
       observeTurn: (sessionId) => ({
         // The completed turn is also keyed by this accepted request (ACP RPC IDs can repeat).
         started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
@@ -407,7 +414,6 @@ export class WebReadRequests {
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
   }
-
   close(): void {
     void this.closeAsync().catch(() => undefined);
   }
@@ -1193,7 +1199,12 @@ export class WebReadRequests {
             const checkout = checkouts?.workspaces.get(id);
             return { id, name, path, ...(checkout && { checkout }) };
           }),
-        sessions: sessions.map((row, index) => {
+        sessions: projectManagedCatalogActivity(
+          this.dataDir,
+          this.store,
+          sessions,
+          codexCatalogActivityOwners(catalog.records, nativeByOwner),
+        ).map((row, index) => {
           const worktree = checkouts?.sessions[index];
           const session = worktree ? { ...row, worktree } : row;
           if (
@@ -1485,15 +1496,4 @@ function catalogScopeRow(value: unknown) {
     agent: value.agent,
     workspaceRegistered: true,
   };
-}
-
-function isSessionSummary(value: unknown): value is { id: string; workspace_id: string } {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "id" in value &&
-    typeof value.id === "string" &&
-    "workspace_id" in value &&
-    typeof value.workspace_id === "string"
-  );
 }

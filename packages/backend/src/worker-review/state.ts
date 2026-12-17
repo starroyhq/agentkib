@@ -35,6 +35,17 @@ export function reviewRequestId(
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+export function hasCurrentReviewAttempt(review: WorkerReview): boolean {
+  const { id, requestId, attempt } = review.delivery;
+  return (
+    Number.isSafeInteger(attempt) &&
+    attempt >= 0 &&
+    id === reviewRequestId(review, review.waitingFor, review.round) &&
+    requestId ===
+      (attempt === 0 ? id : reviewRequestId(review, review.waitingFor, review.round, attempt))
+  );
+}
+
 function messageFor(
   review: Pick<WorkerReview, "exchange" | "leadId" | "subject" | "head">,
   role: ReviewRole,

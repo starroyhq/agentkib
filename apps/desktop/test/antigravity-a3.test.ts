@@ -22,6 +22,7 @@ import { AntigravitySessionProvider } from "../../../packages/backend/src/agents
 import { AntigravityTargets } from "../../../packages/backend/src/agents/antigravity/session-target";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { Commands } from "../../../packages/backend/src/commands";
+import { controlRequestFingerprint } from "../../../packages/backend/src/control-delivery-trace";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
 import {
@@ -1230,6 +1231,12 @@ it.each(["unavailable", "missing-cli", "incomplete", "not-matched"] as const)(
         result: result === "missing-cli" ? "unavailable" : result,
         durationMs: expect.any(Number),
       }),
+      expect.objectContaining({
+        stage: "binding-evidence",
+        result: "missing",
+        check: "initial-live",
+      }),
+      expect.objectContaining({ stage: "target-scope", result: "default", check: "initial-live" }),
     ]);
     const [row] = recentAntigravityAdmissions;
     expect(parseLocalRuntimeTraceRow({ ...row, sessionId: f.workerId, path: f.root })).toEqual(row);
@@ -1316,6 +1323,70 @@ it("resumes the bound default Worker without listing, holding its lease until th
   await run.close();
   acquireManagedSessionLease(f.root, f.workerId)();
 });
+
+it.each(["bound", "unbound", "resume refused"] as const)(
+  "records default-library frames for the %s Worker request",
+  async (scenario) => {
+    const f = await fixture({ offlineLead: true });
+    if (scenario === "unbound") f.useNativeResolution();
+    else {
+      await f.useDirectoryPeer();
+      registerDefaultWorker(f);
+    }
+    const run = f.makeRuntime("default-frame-evidence");
+    await run.assign();
+    const rejected = scenario === "resume refused";
+    if (rejected) f.refuseResume({ code: -32002, message: "private resume failure" });
+    const diagnostics = startLocalRuntimeDiagnostics(f.root);
+    let requestId: unknown;
+    try {
+      const outcome = await run.invoke("worker_send", {
+        ...worker,
+        text: "Private default prompt",
+      });
+      expect(outcome).toMatchObject({ accepted: !rejected, requestId: expect.any(String) });
+      requestId = outcome.requestId;
+      if (!rejected) {
+        const peer = f.peer("test-worker");
+        const input = await peer.prompt();
+        peer.finish(input.id);
+        await run.waitLive(f.workerId, (live) => live.completedTurnId === String(input.id));
+      }
+    } finally {
+      await diagnostics.close();
+    }
+    const native = f.peers
+      .flatMap((peer) => peer.frames)
+      .filter(({ method }) => method === "session/resume" || method === "session/prompt");
+    expect(native.map(({ method }) => method)).toEqual(
+      rejected ? ["session/resume"] : ["session/resume", "session/prompt"],
+    );
+    const trace = await readFile(localRuntimeTracePaths(f.root)[0]!, "utf8");
+    const rows = trace
+      .trimEnd()
+      .split("\n")
+      .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)))
+      .filter(
+        (row) =>
+          row?.kind === "antigravity-worker-admission" &&
+          row.requestFingerprint === controlRequestFingerprint(requestId) &&
+          (row.stage === "business-frame" || row.stage === "management-frame"),
+      );
+    expect(rows.map((row) => row && "result" in row && [row.stage, row.result])).toEqual([
+      ["management-frame", "possibly-written"],
+      ["management-frame", "acknowledged"],
+      ...(rejected
+        ? []
+        : [
+            ["business-frame", "possibly-written"],
+            ["business-frame", "acknowledged"],
+          ]),
+    ]);
+    expect(trace).not.toContain("Private default prompt");
+    expect(trace).not.toContain("private resume failure");
+    expect(trace).not.toContain(String(requestId));
+  },
+);
 
 it("holds the existing lease across confirmed exit and bound deletion, then replays the original receipt", async () => {
   const f = await fixture({ offlineLead: true });
@@ -2057,7 +2128,7 @@ it.each([
   ["catalog classification", "session-unavailable"],
   ["CLI database identity", "session-open-elsewhere"],
   ["policy", "stale-or-disabled-control"],
-  ["App trajectory", "request_failed"],
+  ["App trajectory", "antigravity-acp-disabled"],
 ] as const)(
   "checks %s locally after resume and before accepting the runner",
   async (change, reason) => {
@@ -2184,17 +2255,32 @@ it("checks for a newly opened App again after the next task passes eligibility",
     });
     // The resident avoids enumeration, so the fresh writer check must still refuse it.
     expect(list).not.toHaveBeenCalled();
-    expect(f.outsideWriter).toHaveBeenLastCalledWith(true);
+    expect(f.outsideWriter).toHaveBeenLastCalledWith(true, "dispatch-check");
     expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
   } finally {
     await diagnostics.close();
   }
   const { recentAntigravityAdmissions } = await readRuntimeDiagnostics(f.root);
-  expect(recentAntigravityAdmissions.map(({ stage, result }) => [stage, result])).toEqual([
+  expect(
+    recentAntigravityAdmissions
+      .filter(({ stage }) => stage !== "binding-evidence")
+      .map(({ stage, result }) => [stage, result]),
+  ).toEqual([
     ["dispatch-check", "refused"],
+    ["command-claim", "claimed"],
+    ["runner-path", "resident"],
+    ["target-scope", "default"],
     ["eligibility", "ready"],
     ["initial-live", "read"],
+    ["target-scope", "default"],
   ]);
+  expect(recentAntigravityAdmissions.filter(({ stage }) => stage === "binding-evidence")).toEqual(
+    expect.arrayContaining(
+      ["initial-live", "eligibility", "dispatch-check"].map((check) =>
+        expect.objectContaining({ check, result: "missing" }),
+      ),
+    ),
+  );
 });
 
 it("rejects the send before the first prompt if a later setter resets the confirmed model", async () => {
@@ -2594,7 +2680,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(list).toHaveBeenCalledOnce();
   });
 
-  it("falls back to a fresh list if the registered runner was replaced during the check", async () => {
+  it("keeps the initial-read phase when a replaced runner requires a fresh list", async () => {
     const f = await fixture();
     const { list } = f.useNativeResolution();
     const run = f.makeRuntime("resident-replaced");
@@ -2610,23 +2696,35 @@ describe("Antigravity A3 over isolated ACP", () => {
       },
     );
     cleanups.push(() => oldClient.shutdown());
+    const diagnostics = startLocalRuntimeDiagnostics(f.root);
     const checked = Promise.withResolvers<string | null>();
     f.outsideWriter.mockReturnValueOnce(checked.promise);
-    const read = provider.live(f.workerId);
+    const read = run.web.projectAgentWorkerSendLive(f.workerId);
     try {
-      f.updateCliVersion("replacement", "replacement-database");
-      const second = await settings();
-      expect(second.settingsScope).not.toBe(first.settingsScope);
-      expect(oldClient.transportOpen).toBe(true);
-      list.mockClear().mockResolvedValue({ sessions: [], incomplete: false });
+      try {
+        f.updateCliVersion("replacement", "replacement-database");
+        const second = await settings();
+        expect(second.settingsScope).not.toBe(first.settingsScope);
+        expect(oldClient.transportOpen).toBe(true);
+        list.mockClear().mockResolvedValue({ sessions: [], incomplete: false });
+      } finally {
+        checked.resolve(null);
+      }
+      await expect(read).resolves.toMatchObject({
+        status: "unsupported",
+        reason: "session-unavailable",
+      });
+      expect(list).toHaveBeenCalledOnce();
     } finally {
-      checked.resolve(null);
+      await diagnostics.close();
     }
-    await expect(read).resolves.toMatchObject({
-      status: "unsupported",
-      reason: "session-unavailable",
-    });
-    expect(list).toHaveBeenCalledOnce();
+    const { recentAntigravityAdmissions } = await readRuntimeDiagnostics(f.root);
+    expect(recentAntigravityAdmissions.slice(0, 4)).toMatchObject([
+      { stage: "initial-live", result: "refused" },
+      { stage: "native-list", result: "not-matched" },
+      { stage: "binding-evidence", check: "initial-live", result: "missing" },
+      { stage: "target-scope", check: "initial-live", result: "default" },
+    ]);
   });
 
   it("lists before the cold settings read and before replacing its runner after a database change", async () => {

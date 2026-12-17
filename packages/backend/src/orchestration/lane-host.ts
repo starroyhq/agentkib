@@ -3,7 +3,9 @@ import type { ProviderRoleFacts, ProviderRolePurpose } from "../agents/project-a
 import type { HostResourceSummary } from "../host-resource-summary";
 import type { ConversationReadState } from "@agentkib/runtime-protocol";
 import type { AssignmentProject } from "../orchestration-assignment-project";
-import type { Lane, Lead } from "../orchestration-registry";
+import type { Lane, LaneAgent, Lead } from "../orchestration-registry";
+import type { BackendStore } from "../store";
+import { isObject, type workerHostQueue } from "../orchestration-worker-state";
 import type { WorkerRestartLease } from "../orchestration-worker-restart-recovery";
 import type { WorkerEvidenceEvent } from "./worker-role-delivery";
 import type { LeadReportTransferAdapter } from "./lead-report-transfer-types";
@@ -33,6 +35,53 @@ export function codexWorkerSendOwner(
     sessionId: lane.sessionId,
     workspaceId: lane.workspaceId,
     deviceId,
+  };
+}
+
+export function deferredCodexSend(
+  lane: Lane,
+  live: Record<string, unknown> | null,
+): { requestId: string; status: "waiting-for-owner" | "paused" } | null {
+  const wait = live?.ownerWait;
+  return isObject(wait) &&
+    wait.source === "worker" &&
+    wait.laneId === lane.id &&
+    typeof wait.requestId === "string" &&
+    (wait.status === "waiting-for-owner" || wait.status === "paused")
+    ? { requestId: wait.requestId, status: wait.status }
+    : null;
+}
+
+export type WorkerReadSnapshot = {
+  sessionId: string;
+  workspaceId: string;
+  runtimeBootId: string;
+  live: Record<string, unknown> | null;
+  queue?: NonNullable<ReturnType<typeof workerHostQueue>>;
+  settings?: Record<string, unknown>;
+  replies: readonly Record<string, unknown>[];
+  historyComplete: boolean;
+  /** Reobserve the original provider binding at delivery, without resolving a new target. */
+  refresh?(): WorkerReadSnapshot | undefined;
+};
+
+export function workerCatalogSession(
+  store: BackendStore,
+  claudeWorkspace: (id: string) => string | null | undefined,
+  codexWorkspace: (id: string) => string | null | undefined,
+): LaneHost["session"] {
+  return (id) => {
+    const summary = store.sessions.get(id);
+    if (summary)
+      return {
+        agent: summary.agent,
+        workspaceId: summary.workspace_id,
+        title: summary.title ?? null,
+      };
+    const claude = claudeWorkspace(id);
+    if (claude) return { agent: "claude-code", workspaceId: claude, title: null };
+    const codex = codexWorkspace(id);
+    return codex ? { agent: "codex", workspaceId: codex, title: null } : null;
   };
 }
 
@@ -72,6 +121,13 @@ export type LaneHost = {
     requestId: string,
   ): Promise<boolean | "dismissed">;
   live(sessionId: string, intent?: "send"): Promise<Record<string, unknown>>;
+  /** Current host observation only. Never opens a provider or fetches native history. */
+  workerReads?: Partial<
+    Record<
+      LaneAgent,
+      (sessionId: string, workspaceId: string, limit: number) => WorkerReadSnapshot | undefined
+    >
+  >;
   /** The same typed settings read and control used by the conversation model picker. */
   sessionSettings?(value: Record<string, unknown>): Promise<unknown>;
   /** Only a Worker tool may wait for a cold model catalog. */

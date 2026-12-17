@@ -66,6 +66,8 @@ on:
       - "packages/backend/src/session-sent-attachments.ts"
       - "packages/backend/src/sessions/managed-binding-record.ts"
       - "packages/backend/src/sessions/managed-bindings.ts"
+      - "packages/backend/src/sessions/activity-*.ts"
+      - "packages/backend/src/agents/*/managed-activity.ts"
       - "packages/backend/src/sessions/quit-work*.ts"
       - "packages/backend/src/sessions/native-login-handoff.ts"
       - "packages/backend/src/sessions/shared-slot-leases.ts"

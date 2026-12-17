@@ -1,4 +1,3 @@
-import { handoffWorkerCalls } from "./orchestration/worker-dispatch-handoff";
 import { requireContinuationToolPolicy } from "./mcp-policy";
 import { readHandoff, fingerprintHandoff } from "./handoff-work";
 import { createHash, randomUUID } from "node:crypto";
@@ -594,24 +593,23 @@ export async function prepareSessionHandoff(
     : importNotice;
   const extension = request.format === "markdown" ? "md" : "json";
   const filename = `${filenameStamp}-${source.agent}-to-${request.target_agent}.${extension}`;
-  const renderArgs = [
+  const args = [
     window.active_document,
     request.target_agent,
     request.format,
     isoGenerated.replace(/Z$/, "+00:00"),
     notice,
-    handoffWorkerCalls(document),
-  ] satisfies Parameters<typeof renderHandoffPreview>;
-  const preview = await readHandoff("render", renderArgs, () =>
-    renderHandoffPreview(...renderArgs),
+  ] as const;
+  const { content, losses } = await readHandoff("render", [...args], () =>
+    renderHandoffPreview(...args),
   );
   return {
     status: "ready",
     draft: {
       filename,
       format: request.format,
-      content: preview.content,
-      redaction_count: document.redaction_count + preview.projectedOutputs,
+      content,
+      redaction_count: document.redaction_count,
       source_fingerprint: sourceFingerprint,
       mode,
       native_capability: nativeCapability,
@@ -626,7 +624,7 @@ export async function prepareSessionHandoff(
       window_stats: window.stats,
       ...(archiveId ? { archive_id: archiveId } : {}),
       mcp_available: mcpAvailable,
-      losses: document.losses,
+      losses,
     },
   };
 }

@@ -9,11 +9,14 @@ import {
   antigravitySettingsInOrder,
 } from "./antigravity-config-options";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
+import { traceAntigravityFrame } from "./admission-trace";
 import { safeWebField, projectPermissionToolCall, visible } from "./runner-permission";
 import { AntigravityRunnerUpdates } from "./runner-updates";
 import type { AntigravitySharedProcess } from "./shared-process";
 import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-turn-failure";
 import { isRecord, textUpdate } from "./antigravity-frame-value";
+import { AntigravityPromptActivity, type AntigravityActivityWriter } from "./managed-activity";
+import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { REMOTE_ERROR_CODES, type SessionPlanProgress } from "@agentkib/runtime-protocol";
@@ -24,6 +27,7 @@ import type {
   AcpPermission,
   AntigravityAcp,
 } from "./antigravity-acp";
+import { AntigravityDispatchRefusal } from "./dispatch-refusal";
 import {
   AcpUndispatchedError,
   AntigravityAcp as AcpClient,
@@ -107,6 +111,7 @@ export class AntigravityManagedRunner {
   #cli = false;
   #shared?: Awaited<ReturnType<AntigravitySharedProcess["connect"]>>;
   #sharedClose?: Promise<unknown>;
+  #closingRevision?: number;
   #releaseSharedLease?: () => void;
   #configOptions: JsonRecord[] = [];
   #confirmedConfig: readonly JsonRecord[] = [];
@@ -126,6 +131,8 @@ export class AntigravityManagedRunner {
   #turnId: string | null = null;
   #completedTurn: string | null = null;
   #planProgress: SessionPlanProgress | null = null;
+  #recordActivity?: AntigravityActivityWriter;
+  #promptActivity?: AntigravityPromptActivity;
   #reportableTurn?: ReportableSend & {
     startedAt: number;
     nativeStart: ReturnType<typeof observeAcpWorkerTaskStart>;
@@ -202,6 +209,7 @@ export class AntigravityManagedRunner {
       env,
       {
         timeout: ATTACH_TIMEOUT_MS,
+        traceRequest: traceAntigravityFrame,
         version: "0.15.1",
         beforeLoginRetirement: () => retire?.(),
         afterExit: options.lease?.release,
@@ -341,7 +349,10 @@ export class AntigravityManagedRunner {
       await runner.#restoreSharedSettings(value, configure);
     });
     attached.onTransportClosed(() => {
-      if (runner && !runner.#closed) runner.#fail(new Error("control-outcome-unconfirmed"));
+      if (!runner || runner.#closed) return;
+      if (runner.#idleForWrite() && !runner.#updates.liveCompactions.size)
+        runner.#closingRevision = runner.#revision;
+      runner.#fail(new Error("control-outcome-unconfirmed"));
     });
     if (options.lease) {
       runner.ownSharedLease(options.lease.release);
@@ -426,6 +437,10 @@ export class AntigravityManagedRunner {
     this.observeTurn = observer;
   }
 
+  observeActivity(record: AntigravityActivityWriter) {
+    this.#recordActivity = record;
+  }
+
   get pendingHistory(): Promise<unknown> | undefined {
     return this.#shared?.pendingHistory();
   }
@@ -467,6 +482,7 @@ export class AntigravityManagedRunner {
           );
       });
     }
+    this.#discardActivity();
     const shared = this.#shared;
     await this.#restoreSharedSettings(configuration, (id, value) =>
       shared.setConfigOption(id, value, verify),
@@ -533,6 +549,12 @@ export class AntigravityManagedRunner {
     );
   }
 
+  retirementRefusal(revision: number, revalidate: () => void) {
+    if (this.#closingRevision !== revision) return;
+    revalidate();
+    return this.#shared?.retirementRefusal();
+  }
+
   get policyActiveTurn(): string | null {
     return this.#reportableTurn?.requestId ?? this.#turnId;
   }
@@ -555,6 +577,10 @@ export class AntigravityManagedRunner {
       replies.splice(active < 0 ? replies.length : active, 0, last);
     }
     return replies.slice(-limit);
+  }
+
+  workerHistoryComplete(): boolean {
+    return this.#hasCompleteNativeHistory && this.#completeHistoryProjection();
   }
 
   /** The session's ACP options as Antigravity last reported them. */
@@ -733,13 +759,22 @@ export class AntigravityManagedRunner {
       throw new Error("invalid Antigravity prompt");
     this.#checkRevision(expectedRevision);
     if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
-    if (!this.#idleForWrite()) throw new Error("session-busy");
+    if (!this.#idleForWrite()) {
+      if (this.#status === "waiting-approval")
+        throw new AntigravityDispatchRefusal("approval-blocked");
+      throw new Error("session-busy");
+    }
     this.#turnId = DISPATCHING_TURN_ID;
     this.#status = "running";
     this.#pendingUsage();
     this.invalidateSettingsScope();
     try {
       const startedAt = performance.now();
+      const alreadyObserved = (messageId: string) =>
+        this.#items.has(messageId) ||
+        [...this.#items.values()].some(
+          (item) => item.worker_report_native_message_id === antigravityAcpReportProof(messageId),
+        );
       const reportableTurn = reporting && {
         ...reporting,
         startedAt,
@@ -747,23 +782,20 @@ export class AntigravityManagedRunner {
           this.observeTurn?.started?.(reporting.requestId),
         ),
         ...(reporting.onNativeUserMessage && attachmentCount === 0
-          ? {
-              prompt: trackAcpWorkerReportPrompt(
-                text,
-                (messageId) =>
-                  this.#items.has(messageId) ||
-                  [...this.#items.values()].some(
-                    (item) =>
-                      item.worker_report_native_message_id === antigravityAcpReportProof(messageId),
-                  ),
-              ),
-            }
+          ? { prompt: trackAcpWorkerReportPrompt(text, alreadyObserved) }
           : {}),
       };
       const verify = () => {
         if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
         beforeDispatch?.();
         this.#reportableTurn = reportableTurn;
+        if (this.#recordActivity && this.#shared)
+          this.#promptActivity = new AntigravityPromptActivity(
+            reporting?.requestId ?? randomUUID(),
+            attachmentCount === 0 ? text : undefined,
+            this.#shared.activityHistory,
+            this.#recordActivity,
+          );
       };
       const id = await (this.#shared
         ? this.#shared.prompt(input, verify)
@@ -796,6 +828,7 @@ export class AntigravityManagedRunner {
       this.invalidateSettingsScope();
     } catch (error) {
       if (error instanceof AcpUndispatchedError) {
+        this.#discardActivity();
         this.#turnId = null;
         this.#status = "idle";
         this.invalidateSettingsScope();
@@ -820,6 +853,7 @@ export class AntigravityManagedRunner {
           throw new AcpUndispatchedError("session-not-running");
         beforeDispatch?.();
         this.#cancellingAt = Date.now();
+        this.#promptActivity?.discard();
       };
       await (this.#shared
         ? this.#shared.cancel(verify)
@@ -849,6 +883,7 @@ export class AntigravityManagedRunner {
       throw new Error("Antigravity approval is unavailable");
     if (!permission.availableDecisions.includes(optionId))
       throw new Error("Antigravity approval option is unavailable");
+    let settleActivity: ((sent: boolean) => void) | undefined;
     try {
       const verify = () => {
         if (
@@ -860,13 +895,17 @@ export class AntigravityManagedRunner {
         beforeDispatch?.();
       };
       await (this.#shared
-        ? this.#shared.respondPermission(permission.id, optionId, verify)
+        ? this.#shared.respondPermission(permission.id, optionId, verify, (inputBoundary) => {
+            settleActivity = this.#promptActivity?.sendDecision(requestId, inputBoundary);
+          })
         : (this.client as AntigravityAcp).respondPermission(permission.id, optionId, verify));
+      settleActivity?.(true);
       if (this.#turnId !== turnId) return;
       this.#approvals.delete(requestId);
       this.#status = this.#approvals.size ? "waiting-approval" : "running";
       this.invalidateSettingsScope();
     } catch (error) {
+      settleActivity?.(false);
       if (!(error instanceof AcpUndispatchedError)) this.#fail(error);
       throw error;
     }
@@ -875,6 +914,7 @@ export class AntigravityManagedRunner {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#discardActivity();
     for (const pending of this.#pendingResponses.values())
       pending.reject(new Error("session-runner-unavailable"));
     this.#pendingResponses.clear();
@@ -954,6 +994,10 @@ export class AntigravityManagedRunner {
           String(update.sessionUpdate),
         ) || antigravityObserveModelEcho(update, this.option("model"), this.#settingWrite);
       this.#applyUpdate(update, replay);
+      if (!replay && this.#promptActivity && this.#cancellingAt === null)
+        this.#promptActivity.observeUpdate(update, event.inputPosition);
+      else if (!replay && this.#turnId === null)
+        this.#shared?.activityHistory.observeHistoricalUpdate(update);
       settingsChanged = configChanged
         ? antigravityOptionsChanged(priorOptions, this.#confirmedConfig, this.#settingWrite)
         : !displayOnly;
@@ -988,7 +1032,9 @@ export class AntigravityManagedRunner {
       }
     } else if (event.type === "permission-cancelled") {
       if (event.sessionId !== this.sessionId) throw new Error("ACP cancellation session mismatch");
-      changed = this.#approvals.delete(acpIdText(event.id));
+      const key = acpIdText(event.id);
+      changed = this.#approvals.delete(key);
+      this.#promptActivity?.cancelDecision(key);
       if (this.#approvals.size === 0 && this.#status === "waiting-approval")
         this.#status = "running";
     } else if (event.type === "response" && this.#pendingResponses.has(acpIdText(event.id))) {
@@ -1011,6 +1057,14 @@ export class AntigravityManagedRunner {
         this.#reason = antigravityTurnFailure(event.error.message);
         outcome = this.#reason === "antigravity-usage-limited" ? "usage-limit" : "failed";
       } else outcome = result.stopReason === "end_turn" ? "completed" : String(result.stopReason);
+      if (!replay) {
+        this.#promptActivity?.terminal(
+          outcome === "completed" ? "completed" : outcome === "cancelled" ? "stopped" : "failed",
+          !event.error &&
+            ["end_turn", "max_tokens", "max_turn_requests"].includes(String(result.stopReason)),
+        );
+        this.#discardActivity();
+      }
       this.#completedTurn = this.#turnId;
       this.#turnId = null;
       this.#status = "idle";
@@ -1287,6 +1341,7 @@ export class AntigravityManagedRunner {
       availableDecisions: usable.map(({ optionId }) => optionId),
     });
     this.#status = "waiting-approval";
+    this.#promptActivity?.waitingForApproval(key, request.toolCall);
   }
 
   async #recoverNativeHistory(read: () => Promise<JsonRecord[] | undefined>): Promise<void> {
@@ -1335,6 +1390,7 @@ export class AntigravityManagedRunner {
   }
 
   #fail(error: unknown): void {
+    this.#discardActivity();
     for (const pending of this.#pendingResponses.values())
       pending.reject(error instanceof Error ? error : new Error(String(error)));
     this.#pendingResponses.clear();
@@ -1348,6 +1404,11 @@ export class AntigravityManagedRunner {
       reason: "connection-unavailable",
     };
     this.invalidateSettingsScope();
+  }
+
+  #discardActivity(): void {
+    this.#promptActivity?.discard();
+    this.#promptActivity = undefined;
   }
 
   #publishSnapshot(): void {

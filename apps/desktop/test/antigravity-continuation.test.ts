@@ -113,6 +113,7 @@ function fixture() {
     close: () => {
       state.connected = false;
     },
+    retirementRefusal: () => undefined,
   } as unknown as AntigravityManagedRunner;
   const connect = vi
     .spyOn(AntigravityManagedRunner, "connect")

@@ -1,10 +1,4 @@
-import {
-  continuationArchiveTool,
-  protectPublicContent,
-  REMOTE_ERROR_CODES,
-  workerControlAgyName,
-  workerControlMcpName,
-} from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
@@ -13,8 +7,7 @@ import path from "node:path";
 import { Commands } from "./commands";
 import { SessionReaders } from "./session-readers";
 import { sessionIdentity, type SessionStore, type NativeSession } from "./session-store";
-import { sanitizeSessionText } from "./session-handoff";
-import { homedir } from "node:os";
+import { sanitizeHandoffExport, sanitizeSessionText } from "./session-handoff";
 import { GrokSessions } from "./grok-sessions";
 import { CodexSessions } from "./agents/codex/codex-sessions";
 import { ClaudeSessions } from "./agents/claude/claude-sessions";
@@ -41,17 +34,15 @@ import { canonicalize, pathIdentity } from "./paths";
 import { belongsToWorkspace, jsonTimestamp, stableNativeRef } from "./session-history";
 import { userHome } from "./mcp-config-read";
 import type { SessionDocument } from "./session-model";
+import {
+  projectPublicToolResult,
+  publicDispatchToolSource,
+} from "./orchestration/worker-dispatch-public";
 import { historySourceIdentity } from "./history-search-source-identity";
 import { readJsonlSearchSource } from "./history-search-source-jsonl";
 import { readHermesSearchSource, readOpenClawSearchSource } from "./history-search-source-sql";
-import {
-  projectSearchRecord,
-  emitMessage,
-  object,
-  readSourceSnapshot,
-} from "./history-search-source-records";
+import { emitMessage, object, readSourceSnapshot } from "./history-search-source-records";
 import type {
-  HistorySourceCandidate,
   HistorySourceInput,
   HistorySourceRecord,
   HistorySourceResult,
@@ -168,7 +159,7 @@ export async function readHistorySearchSource(
   const seen = new Map<string, string>();
   const tools = new Map<
     string,
-    { name: string; workerTool?: HistorySourceCandidate["workerTool"] }
+    { name: string; source: ReturnType<typeof publicDispatchToolSource> }
   >();
   let count = 0,
     bytes = 0;
@@ -189,7 +180,7 @@ export async function readHistorySearchSource(
     stamp: (file, stat) => {
       stamps.set(file, fileStamp(stat));
     },
-    emit: async (record) => {
+    emit: async ({ toolNamespace, toolResultTruncated, ...record }) => {
       check();
       const size = Buffer.byteLength(record.content);
       if (size > 16 * 1024 * 1024) {
@@ -209,38 +200,39 @@ export async function readHistorySearchSource(
         .update(record.kind)
         .digest("hex");
       const originalHash = createHash("sha256").update(record.content).digest("hex");
-      const { workerTool, toolResult, ...candidate } = record;
-      const call = record.recordId.replace(/:(?:input|output)$/, ""),
-        name = record.toolName;
-      if (seen.has(recordId)) {
-        const prior = tools.get(call);
-        const changed = seen.get(recordId) !== originalHash || (!!name && prior?.name !== name);
-        const protectedName = (value: string | null | undefined) =>
-          workerControlMcpName(value) || continuationArchiveTool(value);
+      const call = record.recordId.replace(/:(?:input|output)$/, "");
+      const name = record.toolName;
+      const prior = tools.get(call);
+      if (record.kind === "tool-input" && name) {
+        const source = publicDispatchToolSource(name, input.summary.agent, toolNamespace);
         if (
-          changed &&
-          (workerTool || prior?.workerTool || protectedName(name) || protectedName(prior?.name))
+          prior &&
+          (prior.name !== name || prior.source !== source) &&
+          [source, prior.source].some((role) => role === "worker-send" || role === "archive")
         )
-          // A result based on the earlier identity may already be staged. Withdraw
-          // this source rather than publish a snapshot with conflicting evidence.
           throw new Error("history-source-redaction-failed");
-        if (changed) limitations.add("duplicate-record-identity");
+        tools.set(call, { name, source });
+      }
+      if (seen.has(recordId)) {
+        if (seen.get(recordId) !== originalHash) limitations.add("duplicate-record-identity");
         return;
       }
       seen.set(recordId, originalHash);
-      if (name) tools.set(call, { name, workerTool });
-      const tool = tools.get(call);
-      const toolName = tool?.name ?? null;
-      const projection = projectSearchRecord(record, toolName, tool?.workerTool, homedir());
-      const content = projection.text;
-      if (projection.kind === "omitted") limitations.add("damaged-tool-output");
-      if (projection.source.kind === "unverified" && record.kind === "tool-output") return;
+      const toolName = prior?.name ?? name;
+      const retirement =
+        record.kind === "tool-output"
+          ? projectPublicToolResult(
+              record.content,
+              prior?.source ?? "unattributed",
+              !toolResultTruncated,
+            )
+          : undefined;
+      if (retirement?.omitted) limitations.add("damaged-tool-output");
+      const content = sanitizeHistorySourceText(retirement?.text ?? record.content);
       if (!content.trim()) return;
-      sink.fingerprint(
-        JSON.stringify({ ...candidate, workerTool, toolResult, content: originalHash }),
-      );
+      sink.fingerprint(JSON.stringify({ ...record, content: originalHash }));
       await onRecord({
-        ...candidate,
+        ...record,
         recordId,
         ordinal: count++,
         content,
@@ -267,14 +259,9 @@ export async function readHistorySearchSource(
         JSON.stringify(["deepseek-harness", input.sessionId, String(page.revision)]),
       );
       while (page) {
-        for (const { truncated, failed, ...record } of dshSearchRecords(page.records, names)) {
+        for (const { truncated, ...record } of dshSearchRecords(page.records, names)) {
           if (truncated) sink.limit("source-record-limit");
-          const name = record.toolName;
-          await sink.emit({
-            ...record,
-            workerTool: name && /^worker_[a-z_]+$/.test(name) ? { name } : undefined,
-            toolResult: truncated ? "truncated" : failed ? "failed" : undefined,
-          });
+          await sink.emit({ ...record, ...(truncated && { toolResultTruncated: true }) });
         }
         if (page.nextAfter === null) break;
         page = await read();
@@ -604,7 +591,7 @@ export async function readHistorySearchSource(
             parseAntigravityReplay(updates, deadline),
           );
           if (parsed.losses.has("source-content-truncated")) sink.limit("unsupported-tool-content");
-          await emitTurns(parsed.turns, sink, workerControlAgyName);
+          await emitTurns(parsed.turns, sink);
         } finally {
           options.signal?.removeEventListener("abort", cancel);
           provider.close();
@@ -704,19 +691,20 @@ export async function readHistorySearchSource(
 
 /** Reuse handoff redaction for structured tool values as well as ordinary message text. */
 export function sanitizeHistorySourceText(content: string): string {
-  try {
-    return protectPublicContent(content, { home: homedir(), indent: 2 }).text;
-  } catch (error) {
-    // An invalid structure cannot publish a partially protected index.
-    throw new Error("history-source-redaction-failed", { cause: error });
+  if (/^\s*[[{]/.test(content)) {
+    try {
+      return sanitizeHandoffExport(content, "json").trimEnd();
+    } catch (error) {
+      // Only invalid JSON is prose. A structured-redaction failure must never fall
+      // back to the weaker text sanitizer or publish a partially protected index.
+      if (!(error instanceof SyntaxError))
+        throw new Error("history-source-redaction-failed", { cause: error });
+    }
   }
+  return sanitizeSessionText(content, { value: 0 });
 }
 
-async function emitTurns(
-  turns: SessionDocument["turns"],
-  sink: HistorySourceSink,
-  replayWorkerTool?: (name: string) => string | undefined,
-): Promise<void> {
+async function emitTurns(turns: SessionDocument["turns"], sink: HistorySourceSink): Promise<void> {
   for (const turn of turns) {
     sink.checkpoint();
     for (const [index, block] of turn.blocks.entries()) {
@@ -729,24 +717,21 @@ async function emitTurns(
           toolName: null,
           timestamp,
         });
-      else if (block.type === "tool-call") {
-        const name = replayWorkerTool?.(block.name);
+      else if (block.type === "tool-call")
         await sink.emit({
           recordId: `call:${block.call_id}:input`,
           kind: "tool-input",
           content: block.input,
           toolName: block.name,
           timestamp,
-          workerTool: name ? { name, replayEnvelope: true } : undefined,
         });
-      } else if (block.type === "tool-result")
+      else if (block.type === "tool-result")
         await sink.emit({
           recordId: `call:${block.call_id}:output`,
           kind: "tool-output",
           content: block.output,
           toolName: null,
           timestamp,
-          toolResult: block.is_error ? "failed" : undefined,
         });
     }
   }

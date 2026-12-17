@@ -1,4 +1,8 @@
-import { controlRequestFingerprint } from "./control-delivery-trace";
+import {
+  controlRequestFingerprint,
+  currentWorkerAdmissionFingerprint,
+  withWorkerSendTrace,
+} from "./control-delivery-trace";
 import { withSessionLockEvidence, type SessionLockEvidence } from "./session-lock-evidence";
 import {
   REMOTE_CONTROL_OUTCOMES,
@@ -9,12 +13,22 @@ import {
 import { readControlReceipt } from "./control-receipt";
 import { recordLocalRuntimeTrace } from "./local-runtime-activity";
 import { isTraceWorkerWrite, LOCAL_RUNTIME_TRACE_WORKER_METHOD } from "./local-runtime-trace";
-import { addLeadRecord, discardWorkerTaskTitle, type LeadRegistry } from "./orchestration-registry";
+import {
+  addLeadRecord,
+  discardWorkerTaskTitle,
+  type LaneAgent,
+  type LeadRegistry,
+} from "./orchestration-registry";
 import type { EndpointResult } from "./orchestration-endpoint";
 import type { LaneHost } from "./orchestration-service";
 import { workerToolReadOnly } from "./orchestration-tools";
 import { isObject } from "./orchestration-worker-state";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
+import {
+  matchesWorkerControlReceipt,
+  observeWorkerControlReceipt,
+  workerReceiptVerdict,
+} from "./orchestration/worker-dispatch-ledger";
 
 type WorkerControlOutcome = "accepted" | "not-dispatched" | "unknown";
 type Response = {
@@ -25,7 +39,18 @@ type Response = {
   reason?: RemoteErrorCode;
   reasonDetail?: RemoteErrorCode;
 };
-type ControlRequest = { operation: string; sessionId: string; requestId: string; deviceId: string };
+type ControlRequest = {
+  operation: string;
+  sessionId: string;
+  requestId: string;
+  deviceId: string;
+  workspaceId?: string;
+  runtimeBootId?: unknown;
+  agent?: LaneAgent;
+  leadId?: string;
+  laneId?: string;
+  source?: "worker-send" | "host-forwarded";
+};
 
 export type WorkerStopResult = Omit<Response, "controlOutcome"> & {
   controlOutcome?: WorkerControlOutcome;
@@ -75,9 +100,11 @@ function traceWorkerControl(
     (reason === codes.workerNotControllable && evidence !== undefined)
       ? evidence
       : undefined;
-  const requestFingerprint = lockDecision
-    ? (controlRequestFingerprint(ack.requestId) ?? controlRequestFingerprint(requestId))
-    : undefined;
+  const requestFingerprint =
+    currentWorkerAdmissionFingerprint() ??
+    (lockDecision
+      ? (controlRequestFingerprint(ack.requestId) ?? controlRequestFingerprint(requestId))
+      : undefined);
   const trace = {
     kind: "request" as const,
     method: LOCAL_RUNTIME_TRACE_WORKER_METHOD,
@@ -117,10 +144,19 @@ export async function observeWorkerTool(
   call: () => Promise<EndpointResult>,
 ): Promise<EndpointResult> {
   if (!isTraceWorkerWrite(name) || workerToolReadOnly(name, input)) return call();
+  const observe = () => observeWorkerControl(name, call, input.requestId);
+  return name === "worker_send" ? withWorkerSendTrace(observe) : observe();
+}
+
+export async function observeWorkerControl(
+  operation: string,
+  call: () => Promise<EndpointResult>,
+  requestId?: unknown,
+): Promise<EndpointResult> {
   const started = performance.now();
   return withSessionLockEvidence(async (read) => {
     const result = await call();
-    traceWorkerControl(name, "worker-control", started, result, read(), input.requestId);
+    traceWorkerControl(operation, "worker-control", started, result, read(), requestId);
     return result;
   });
 }
@@ -231,6 +267,7 @@ export function workerControlResult(
   let phase: WorkerControlOutcome;
   let reason =
     workerToolReason(ack.error) ?? workerToolReason(ack.reason) ?? workerToolReason(reply);
+  let reasonDetail = workerToolReason(ack.reasonDetail);
   if (ack.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown || ack.outcome === "unknown") {
     phase = REMOTE_CONTROL_OUTCOMES.unknown;
   } else if (ack.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) {
@@ -240,23 +277,20 @@ export function workerControlResult(
   } else {
     phase = REMOTE_CONTROL_OUTCOMES.unknown;
     try {
-      const receipt = readControlReceipt(dataDir, {
-        requestId: request.requestId,
-        deviceId: request.deviceId,
-      });
-      if (
-        receipt.found &&
-        "sessionId" in receipt &&
-        receipt.sessionId === request.sessionId &&
-        receipt.operation === request.operation &&
-        (receipt.status === "accepted" ||
-          receipt.status === REMOTE_CONTROL_OUTCOMES.notDispatched ||
-          receipt.status === REMOTE_CONTROL_OUTCOMES.unknown) &&
-        isObject(receipt.ack)
-      ) {
-        phase = receipt.status;
-        reason =
-          workerToolReason(receipt.ack.error) ?? workerToolReason(receipt.ack.reason) ?? reason;
+      const snapshot = request.workspaceId
+        ? observeWorkerControlReceipt(dataDir, { ...request, workspaceId: request.workspaceId })
+        : undefined;
+      const receipt = request.workspaceId
+        ? snapshot?.receipt
+        : readControlReceipt(dataDir, { requestId: request.requestId, deviceId: request.deviceId });
+      const recorded = request.workspaceId ? snapshot?.dispatch : null;
+      if (matchesWorkerControlReceipt(receipt, request, [request.operation], recorded)) {
+        phase = workerReceiptVerdict(receipt, request, recorded);
+        if (phase !== "unknown" && isObject(receipt.ack))
+          reason =
+            workerToolReason(receipt.ack.error) ?? workerToolReason(receipt.ack.reason) ?? reason;
+        if (phase !== "unknown" && isObject(receipt.ack))
+          reasonDetail = workerToolReason(receipt.ack.reasonDetail);
       }
     } catch {
       // A missing or unreadable receipt cannot prove that the original call was refused.
@@ -269,6 +303,9 @@ export function workerControlResult(
     requestId: request.requestId,
     controlOutcome: phase,
     ...(unknown ? { outcome: "unknown" as const } : {}),
+    ...(request.operation === "send" &&
+      phase === REMOTE_CONTROL_OUTCOMES.notDispatched &&
+      reasonDetail && { reasonDetail }),
     ...(!accepted
       ? { reason: reason ?? (unknown ? codes.controlOutcomeUnconfirmed : codes.requestFailed) }
       : {}),

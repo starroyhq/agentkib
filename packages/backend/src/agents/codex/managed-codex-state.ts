@@ -104,7 +104,7 @@ export class ManagedCodexState {
   /** The limit as the person sees it, and the continue armed for it (`usage-limit.ts`). */
   #usageLimit: UsageLimitView | null = null;
   #turnsStarted = 0;
-  #pendingStarts = new Set<string>();
+  #pendingStarts = new Map<string, boolean>();
   #workspaceResumeRestriction = false;
   #lastTurnOutcome: NonNullable<ReturnType<typeof codexTurnMeta>>["outcome"] | undefined;
 
@@ -171,8 +171,12 @@ export class ManagedCodexState {
     return this.#pendingStarts.size > 0;
   }
 
-  noteTurnDispatch(requestId: string): void {
-    this.#pendingStarts.add(requestId);
+  get pendingCompactionStart(): boolean {
+    return [...this.#pendingStarts.values()].includes(true);
+  }
+
+  noteTurnDispatch(requestId: string, method?: string): void {
+    this.#pendingStarts.set(requestId, method === "thread/compact/start");
   }
 
   settleTurnDispatch(requestId: string): void {

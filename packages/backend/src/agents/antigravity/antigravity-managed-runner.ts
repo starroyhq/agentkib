@@ -579,6 +579,10 @@ export class AntigravityManagedRunner {
     return replies.slice(-limit);
   }
 
+  workerHistoryComplete(): boolean {
+    return this.#hasCompleteNativeHistory && this.#completeHistoryProjection();
+  }
+
   /** The session's ACP options as Antigravity last reported them. */
   get configOptions(): readonly JsonRecord[] {
     return this.#configOptions;

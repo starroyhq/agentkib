@@ -1,6 +1,41 @@
+import type { Lead } from "../orchestration-registry";
+
 type Listener = (sessionId: string) => void;
 
 const listeners = new Map<string, Set<Listener>>();
+const readAuthorities = new Map<string, symbol>();
+
+export function leadReadAuthority(lead: Lead | null) {
+  return (
+    lead &&
+    JSON.stringify([
+      lead.createdAt,
+      lead.deviceId,
+      lead.reason === "authorization-changed",
+      [...lead.scope.workspaceIds].sort(),
+      [...(lead.scope.approvals ?? [])].sort(),
+      lead.scope.answers === true,
+    ])
+  );
+}
+
+function authorityKey(dataDir: string, id: string) {
+  return JSON.stringify([dataDir, id]);
+}
+
+export function invalidateLeadReadAuthority(dataDir: string, id: string): void {
+  readAuthorities.delete(authorityKey(dataDir, id));
+}
+
+export function captureLeadReadAuthority(dataDir: string, id: string) {
+  const key = authorityKey(dataDir, id);
+  const token = readAuthorities.get(key) ?? Symbol();
+  readAuthorities.delete(key);
+  readAuthorities.set(key, token);
+  // An evicted observation cannot establish uninterrupted authorization.
+  if (readAuthorities.size > 2048) readAuthorities.delete(readAuthorities.keys().next().value!);
+  return () => readAuthorities.get(key) === token;
+}
 
 export function observeRoleChanges(dataDir: string, listener: Listener): () => void {
   const registered = listeners.get(dataDir) ?? new Set<Listener>();
@@ -38,9 +73,10 @@ export function publishRoleChanges(
   after: ReadonlyMap<string, string>,
 ): void {
   const registered = listeners.get(dataDir);
-  if (!registered?.size) return;
   for (const id of new Set([...before.keys(), ...after.keys()])) {
     if (before.get(id) === after.get(id)) continue;
+    invalidateLeadReadAuthority(dataDir, id);
+    if (!registered) continue;
     for (const listener of registered) {
       try {
         listener(id);

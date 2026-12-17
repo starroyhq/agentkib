@@ -87,7 +87,7 @@ import {
   createIdlePromptPermits,
   startIdlePrompt,
 } from "../../../packages/dsh-bridge-plugin/idle-prompt.js";
-import { projectAgentFixture } from "./fixtures/project-agent";
+import { projectAgentFixture, projectAgentListFixture } from "./fixtures/project-agent";
 import { checkBridgeCallerWait } from "./fixtures/bridge-caller-wait";
 import activityProjections from "./fixtures/session-activities/dsh-projections.json";
 import {
@@ -6768,6 +6768,78 @@ describe("DeepSeek Harness sessions as a Project Agent's workers", () => {
 });
 
 describe("DeepSeek Harness sessions as Project Agents", () => {
+  it.each(["closed", "ambiguous", "stable"] as const)(
+    "checks the DSH controller at Worker list delivery when %s",
+    async (mode) => {
+      const sessionId = "ak-session-a";
+      const lead = await projectAgentListFixture(sessionId, "deepseek-harness");
+      cleanups.push(lead.close);
+      const f = await fixture({
+        lead: {
+          sessions: () => [sessionId],
+          tools: (id) => lead.service.leadToolSpecs(id),
+          call: (id, name, input, callerWait) => lead.service.call(id, name, input, { callerWait }),
+        },
+      });
+      const host = [...f.plugin.hosts.values()][0]!;
+      const read = () =>
+        post(host.socketPath, DSH_BRIDGE_PATHS.leadCall, {
+          token: host.token,
+          sessionId: "session-a",
+          name: "worker_list",
+          input: {},
+        });
+      const pending = read();
+      try {
+        expect(await Promise.race([lead.entered.then(() => "sampled"), pending])).toBe("sampled");
+        if (mode === "stable") {
+          lead.release();
+          expect(JSON.parse((await pending).text)).toMatchObject({
+            workers: [{ session: lead.worker }],
+            host: { cpuCores: 8 },
+          });
+          return;
+        }
+        if (mode === "closed") {
+          f.plugin.close();
+          await until(() => {
+            const status = f.bridge.management({
+              operation: "dsh-bridge-status",
+              deviceId: "agentkib-local-owner",
+            });
+            return Array.isArray(status.runtimes) && status.runtimes.length === 0;
+          });
+        } else {
+          const other = fakeDsh(f.workspace);
+          other.create("session-a", "Competing DSH session");
+          const plugin = createBridge(other.ctx, {
+            roots: [f.agentkibHome],
+            dshVersion: "0.2.2-rc.3",
+            discoveryMs: 50,
+            debounceMs: 10,
+            listThrottleMs: 20,
+            commandWaitMs: 150,
+          });
+          cleanups.push(() => {
+            plugin.close();
+            other.close();
+          });
+          await until(() => [...plugin.hosts.values()].some((host) => host.watch.has("session-a")));
+        }
+        const error =
+          mode === "closed"
+            ? { status: 401, code: "unknown-runtime" }
+            : { status: 403, code: "not-a-project-agent" };
+        await expect(read()).rejects.toMatchObject(error);
+        const denied = expect(pending).rejects.toMatchObject(error);
+        lead.release();
+        await denied;
+      } finally {
+        lead.release();
+      }
+    },
+  );
+
   it("registers assigned-worker tools and refuses retired calls through the plugin bridge", async () => {
     const lead = projectAgentFixture("ak-session-a", "workspace", "deepseek-harness");
     try {

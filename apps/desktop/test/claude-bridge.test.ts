@@ -73,7 +73,7 @@ import {
 } from "./fixtures/claude-v0372-records";
 import { createClaudeBridgeFixture } from "./fixtures/claude-bridge";
 import { checkBridgeCallerWait } from "./fixtures/bridge-caller-wait";
-import { projectAgentFixture } from "./fixtures/project-agent";
+import { projectAgentFixture, projectAgentListFixture } from "./fixtures/project-agent";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { claudeWorkerControlInput } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
@@ -93,6 +93,62 @@ afterEach(async () => {
 const fixture = createClaudeBridgeFixture(cleanups);
 
 describe.skipIf(process.platform === "win32")("native Claude borrowed-host broker", () => {
+  it.each(["disconnected", "replaced", "stable"] as const)(
+    "checks the Claude lease at Worker list delivery when %s",
+    async (mode) => {
+      const lead = await projectAgentListFixture("indexed-session", "claude-code");
+      cleanups.push(lead.close);
+      const f = await fixture(1000, {
+        tools: (id) => lead.service.leadToolSpecs(id),
+        call: (id, name, input, hostResources, callerWait) =>
+          lead.service.call(id, name, input, { hostResources, callerWait }),
+        userSpoke() {},
+      });
+      expect(
+        await f.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true }),
+      ).toMatchObject({ status: 200 });
+      const body = { name: "worker_list", input: {}, leadHostResources: true };
+      const retained = {
+        ...body,
+        bindingId: f.connection.bindingId,
+        leaseId: f.connection.leaseId,
+        nativeId: f.target.nativeId,
+        cwd: f.target.workspace,
+        instanceId: f.hello.instanceId,
+      };
+      const token = f.connection.token;
+      const read = () => f.http("/v1/lead-call", retained, token);
+      const pending = read();
+      try {
+        expect(await Promise.race([lead.entered.then(() => "sampled"), pending])).toBe("sampled");
+        if (mode === "stable") {
+          lead.release();
+          const result = await pending;
+          expect(result.status).toBe(200);
+          expect(JSON.parse(result.body.text)).toMatchObject({
+            workers: [{ session: lead.worker }],
+            host: { cpuCores: 8 },
+          });
+          return;
+        }
+        if (mode === "disconnected") {
+          await expect(f.manage("bridge-disconnect")).resolves.toMatchObject({
+            disconnected: true,
+          });
+        } else {
+          await f.reconnect();
+          expect(f.connection.leaseId).not.toBe(retained.leaseId);
+        }
+        const error = mode === "disconnected" ? "bridge-binding-revoked" : "stale-bridge-lease";
+        expect(await read()).toEqual({ status: 410, body: { error } });
+        lead.release();
+        expect(await pending).toEqual({ status: 410, body: { error } });
+      } finally {
+        lead.release();
+      }
+    },
+  );
+
   it("offers one idle reload on the original lease and confirms on a newer registered instance", async () => {
     const lead = projectAgentFixture("indexed-session", "workspace");
     cleanups.push(lead.close);

@@ -364,6 +364,38 @@ export class AntigravityTargets {
     throw new AcpUndispatchedError("session-unavailable");
   }
 
+  captureWorkerQueueBinding(sessionId: string, workspaceId: string) {
+    try {
+      const binding = this.#managedBinding(sessionId);
+      if (!binding || binding.workspaceId !== workspaceId) return;
+      const original = this.#boundTarget(binding, "initial-live");
+      return () => this.verifyBinding(sessionId, original, "initial-live");
+    } catch {
+      return;
+    }
+  }
+
+  verifyWorkerRead(
+    sessionId: string,
+    record: AntigravityRunnerRecord,
+    shared: AntigravitySharedBindings,
+  ): void {
+    if (this.checks.runner(sessionId) !== record)
+      throw new AcpUndispatchedError("session-unavailable");
+    this.verifyBinding(sessionId, record);
+    const { nativeId, workspace, binding } = record;
+    const version =
+      binding?.storageScope === "shared-slot"
+        ? shared.source(binding)?.proveSharedWorkspace(nativeId, workspace)
+        : this.checks.checkTrajectory(nativeId, binding);
+    // Appends do not change the owner of data held in a resident runner.
+    if (
+      !version?.cliDatabaseIdentity ||
+      version.cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity
+    )
+      throw new AcpUndispatchedError("session-unavailable");
+  }
+
   canReuseForSend(sessionId: string, resident: AntigravityRunnerRecord): boolean {
     if (
       this.checks.runner(sessionId) !== resident ||

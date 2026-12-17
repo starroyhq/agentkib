@@ -86,7 +86,9 @@ Devin 和 Antigravity Worker 在两轮之间可能已经空闲，但仍有待投
 
 工具的回执和拒绝原因都是固定的代码，例如 `delegation-paused`、`approval-not-delegated` 和 `codex-owner-busy`（Worker 正被 Codex 应用占用）。项目 Agent 只能操作用户指派给自己的 Worker。旧会话若仍调用 `worker_open` 或 `worker_close`，主机会返回 `tool-not-offered`。
 
-Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 和 `unknown`。只有明确未派发时才可按原因处理并考虑重试。结果未知时，用原来的 `worker` 和 `requestId` 调用 `worker_read`，以 `receipt.controlOutcome` 核对原派工。Codex 的原生队列或会话已记录该请求时可确认接收。没有证据时仍显示 `unknown`，请勿重发。`worker_list` 和 `worker_read` 在实时状态暂时读不到时返回原因，`worker_read` 用 `repliesReason` 单独标记回复读取失败。
+Worker 写操作回执的 `controlOutcome` 区分 `accepted`、`not-dispatched` 和 `unknown`。`not-dispatched` 表示这次没有发出。若同时有 `control-outcome-unconfirmed`，待核的是会话的控制状态。本次没有返回请求号时，无需补找原号。先等宿主解除限制，再走正常准入。真正结果未知时，只有拿到此次原号才用同一个 `worker` 和 `requestId` 调用 `worker_read`，以 `receipt.controlOutcome` 核对。请勿重发待核的操作。
+
+`worker_read` 用 `repliesReason` 标明读不到或未覆盖的历史。已显示的回复仍可阅读，`worker_list.lastReport` 仍表示收到的汇报。它们都不能证明一笔新任务已派发或会话现在可接单。
 
 在支持宿主队列的托管 Codex 上，忙时排入的任务由 AgentKib 保存。读取额度或等待额度续跑时，任务留在队列中。收到排队受理回执后，等原生开轮证据再将任务记为已开始。升级前已进入原生队列的任务继续由原生结算。
 

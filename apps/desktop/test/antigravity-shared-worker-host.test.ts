@@ -53,11 +53,14 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
-import { reviewRequestId } from "../../../packages/backend/src/worker-review/state";
+import { workerCatalogSession } from "../../../packages/backend/src/orchestration/lane-host";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { antigravityActivityOwner } from "../../../packages/backend/src/sessions/activity-identities";
 import { readManagedActivity } from "../../../packages/backend/src/sessions/activity-ledger";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
+import { reviewRequestId } from "../../../packages/backend/src/worker-review/state";
+import * as managedLedger from "../../../packages/backend/src/managed-ledger";
+import type { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 import {
   ActiveTurnHistoryBusy,
   streamHistoryForLive,
@@ -74,12 +77,12 @@ import {
   readManagedBinding,
   retireManagedBinding,
 } from "../../../packages/backend/src/sessions/managed-bindings";
+import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
+import { workerControlResult } from "../../../packages/backend/src/orchestration-tool-results";
 import {
   AntigravityWriter,
   antigravityWriterPresent,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
-import * as runtimeActivity from "../../../packages/backend/src/local-runtime-activity";
-import { workerControlResult } from "../../../packages/backend/src/orchestration-tool-results";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { projectSettings } from "../electron/main/web/session-projection";
@@ -368,17 +371,9 @@ function fixture(
         },
       })),
   );
-  const web = new WebReadRequests(
-    store,
-    readers,
-    data,
-    () => 0n,
-    env,
-    publish,
-    undefined,
-    undefined,
-    policy,
-  );
+  const restartHost = () =>
+    new WebReadRequests(store, readers, data, () => 0n, env, publish, undefined, undefined, policy);
+  const web = restartHost();
   onTestFinished(async () => {
     try {
       await web.closeAsync();
@@ -441,6 +436,12 @@ function fixture(
     });
   return {
     create,
+    restartHost,
+    data,
+    store,
+    duringResume(callback: (id: string) => void) {
+      duringResume = callback;
+    },
     recordedActivity(sessionId: string) {
       const current = binding(sessionId);
       if (current.status !== "active") throw new Error("expected an active shared binding");
@@ -476,11 +477,6 @@ function fixture(
         },
       });
     },
-    data,
-    store,
-    duringResume(callback: (id: string) => void) {
-      duringResume = callback;
-    },
     tool(sessionId: string, toolCallId: string) {
       respond({
         method: "session/update",
@@ -513,6 +509,16 @@ function fixture(
     },
     failNextHistoryAt(phase: "load" | "close") {
       historyFailure = phase;
+    },
+    moveSummary(id: string) {
+      const database = new DatabaseSync(path.join(slotDir, "conversation_summaries.db"));
+      try {
+        database
+          .prepare("UPDATE conversation_summaries SET workspace_uris=? WHERE conversation_id=?")
+          .run(JSON.stringify([pathToFileURL(home).href]), id);
+      } finally {
+        database.close();
+      }
     },
     requestPermission,
     permission: (
@@ -1839,6 +1845,329 @@ it("reopens a timed-out turn read-only with its last verified progress and no na
   ).toEqual(["session/new", "session/prompt"]);
 });
 
+it("observes verified AGY history and only clears a stale read after all old commands settle", async () => {
+  const f = fixture();
+  const provider = f.web.antigravitySessionProvider() as AntigravitySessionProvider;
+  const read = (id: string, workspace = workspaceId) =>
+    provider.workerReadSnapshot(id, workspace, 3);
+  expect(read("cold-session")).toBeUndefined();
+  expect(f.writes).toHaveLength(0);
+
+  const { sessionId } = await f.create();
+  const id = f.nativeId(sessionId);
+  f.reply(id, "Previously seen reply");
+  await f.finishTurn(sessionId);
+  const data = f.web.dataDir;
+  const before = f.writes.slice();
+  const evidence = { operation: "send", workspaceId };
+  const pending = [randomUUID(), randomUUID()];
+  for (const requestId of pending) {
+    expect(
+      managedLedger.claimManagedCommand(data, requestId, sessionId, requestId, deviceId, evidence),
+    ).toBeNull();
+    managedLedger.dispatchManagedCommand(data, requestId);
+  }
+  expect(read(sessionId, "another-workspace")).toBeUndefined();
+  expect(read(sessionId)).toMatchObject({
+    live: { status: "outcome-unknown", reason: "control-outcome-unconfirmed", sendEnabled: false },
+    replies: [expect.objectContaining({ content: "Previously seen reply" })],
+  });
+  managedLedger.finishManagedCommand(data, pending[0]!, {
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  expect(read(sessionId)?.live).toMatchObject({ status: "outcome-unknown" });
+  managedLedger.finishManagedCommand(data, pending[1]!, {
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  const recovered = read(sessionId)?.live;
+  expect(recovered).toMatchObject({ status: "idle", reason: null });
+  expect(f.writes).toEqual(before);
+  const request = {
+    operation: "send",
+    sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: recovered?.runtimeBootId,
+    expectedRevision: recovered?.revision,
+    experimentalEnabled: true,
+    text: "A separately authorized next turn",
+  };
+  const send = () =>
+    f.web.managedControl(request, false, { delegated: true, beforeWorkerDispatch: () => {} });
+  expect(await send()).toMatchObject({ accepted: true });
+  expect(await send()).toMatchObject({ accepted: true });
+  expect(
+    f.writes.slice(before.length).filter(({ method }) => method === "session/prompt"),
+  ).toMatchObject([{ params: { sessionId: id } }]);
+});
+
+it.each(["append", "replacement", "missing", "moved"] as const)(
+  "checks the resident Worker observation against the shared source after %s",
+  async (change) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const nativeId = f.nativeId(sessionId);
+    const provider = f.web.antigravitySessionProvider() as AntigravitySessionProvider;
+    f.reply(nativeId, "Verified reply");
+    await f.finishTurn(sessionId);
+    const before = [...f.writes];
+
+    if (change === "append") f.appendTrajectory(nativeId);
+    if (change === "replacement") f.replaceTrajectory(nativeId);
+    if (change === "missing") f.removeTrajectory(nativeId);
+    if (change === "moved") f.moveSummary(nativeId);
+
+    const snapshot = provider.workerReadSnapshot(sessionId, workspaceId, 3);
+    if (change === "append") {
+      expect(snapshot?.live).toMatchObject({ status: "idle" });
+      expect(snapshot?.replies).toEqual([expect.objectContaining({ content: "Verified reply" })]);
+    } else {
+      expect(snapshot).toBeUndefined();
+    }
+    expect(f.writes).toEqual(before);
+  },
+);
+
+it.each(["exit", "replacement", "retired"] as const)(
+  "keeps only independently proven Worker evidence when the source changes at delivery (%s)",
+  async (change) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const nativeId = f.nativeId(sessionId);
+    f.reply(nativeId, "Original reply");
+    await f.finishTurn(sessionId);
+    const live = await f.live(sessionId);
+    expect(
+      await f.web.managedControl({
+        operation: "queue-pause",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+      }),
+    ).toMatchObject({ accepted: true });
+    const provider = f.web.antigravitySessionProvider() as AntigravitySessionProvider;
+    const initial = provider.workerReadSnapshot(sessionId, workspaceId, 3);
+    expect(initial?.live).toMatchObject({ status: "idle" });
+    const frames = [...f.writes];
+    if (change === "exit") expect(f.confirmExit()).toBe(true);
+    if (change === "replacement") f.replaceTrajectory(nativeId);
+    if (change === "retired") {
+      const original = f.binding(sessionId);
+      if (original.status !== "active") throw new Error("expected active binding");
+      expect(retireManagedBinding(f.web.dataDir, original.binding).status).toBe("retired");
+    }
+    const after = initial?.refresh?.();
+    if (change === "retired") {
+      expect(after).toBeUndefined();
+    } else {
+      expect(after).toMatchObject({
+        live: null,
+        queue: { paused: true, reason: "user", requiresResume: true, canQueue: false },
+        historyComplete: false,
+      });
+      if (change === "replacement") expect(after?.replies).toEqual([]);
+    }
+    expect(f.writes).toEqual(frames);
+  },
+);
+
+it.each(["paused", "previous boot", "unverified restart"] as const)(
+  "keeps the durable Worker queue guard read-only after %s",
+  async (state) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const provider = f.web.antigravitySessionProvider() as AntigravitySessionProvider;
+    const live = await f.live(sessionId);
+    const queueControl = (fields: Record<string, unknown>) =>
+      f.web.managedControl({
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        ...fields,
+      });
+    expect(
+      await queueControl({ operation: "queue-add", text: "Durable queue entry" }),
+    ).toMatchObject({
+      accepted: true,
+    });
+    if (state !== "unverified restart") {
+      expect(await queueControl({ operation: "queue-pause" })).toMatchObject({ accepted: true });
+    }
+    const database = managedLedger.openManagedLedger(f.web.dataDir)!;
+    try {
+      if (state !== "paused") {
+        database.exec(
+          "UPDATE claude_host_states SET record=json_set(record,'$.bootId','old-boot')",
+        );
+      }
+      database.exec(`CREATE TRIGGER require_read_only BEFORE UPDATE ON claude_host_states
+        BEGIN SELECT RAISE(ABORT, 'unexpected queue write'); END`);
+      const before = database.prepare("SELECT record FROM claude_host_states").all();
+      const frames = [...f.writes];
+      const requestId = randomUUID();
+      expect(
+        managedLedger.claimManagedCommand(
+          f.web.dataDir,
+          requestId,
+          sessionId,
+          requestId,
+          deviceId,
+          {
+            operation: "send",
+            workspaceId,
+          },
+        ),
+      ).toBeNull();
+      managedLedger.dispatchManagedCommand(f.web.dataDir, requestId);
+      const pausedQueue = { paused: true, reason: "user", requiresResume: true, canQueue: false };
+      expect(provider.workerReadSnapshot(sessionId, workspaceId, 3)?.live).toMatchObject({
+        status: "outcome-unknown",
+        ...(state !== "unverified restart" && { workerQueue: pausedQueue }),
+      });
+      managedLedger.finishManagedCommand(f.web.dataDir, requestId, {
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+      const snapshot = provider.workerReadSnapshot(sessionId, workspaceId, 3);
+      if (state === "unverified restart") {
+        expect(snapshot?.live).toBeNull();
+      } else {
+        expect(snapshot?.live).toMatchObject({ status: "idle", workerQueue: pausedQueue });
+      }
+      expect(database.prepare("SELECT record FROM claude_host_states").all()).toEqual(before);
+      expect(f.writes).toEqual(frames);
+    } finally {
+      database.close();
+    }
+  },
+);
+
+it.each(["paused", "clear", "retired"] as const)(
+  "keeps only a proven Worker queue pause after a cold host start when %s",
+  async (mode) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const leadId = "fixture-cold-lead";
+    const originalBinding = f.binding(sessionId);
+    if (originalBinding.status !== "active") throw new Error("expected active binding");
+    const nativeControl = vi.fn(async () => {
+      throw new Error("unexpected native control");
+    });
+    const orchestration = (web: WebReadRequests) => {
+      const provider = web.antigravitySessionProvider();
+      const session = workerCatalogSession(
+        web.store,
+        (id) => (id === leadId ? workspaceId : null),
+        (id) => web.managedWorkspace(id),
+      );
+      return new OrchestrationService(
+        f.data,
+        provider.host.runtimeBootId,
+        {
+          projectAgentPlatform: "darwin",
+          antigravityAcpEnabled: true,
+          workerReads: { antigravity: (...args) => provider.workerReadSnapshot(...args) },
+          session,
+          workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
+          managed: async () => true,
+          control: nativeControl,
+          live: () => f.live(sessionId),
+          events: async () => {
+            throw new Error("unexpected history fallback");
+          },
+        },
+        (id) => id === leadId,
+      );
+    };
+
+    const warm = orchestration(f.web);
+    const warmBoot = f.web.antigravitySessionProvider().host.runtimeBootId;
+    try {
+      await warm.assignWorkers({ sessionId: leadId, deviceId, workspaceId, workers: [sessionId] });
+      if (mode !== "clear") {
+        const live = await f.live(sessionId);
+        expect(
+          await f.web.managedControl({
+            operation: "queue-pause",
+            sessionId,
+            deviceId,
+            requestId: randomUUID(),
+            runtimeBootId: live.runtimeBootId,
+            expectedRevision: live.revision,
+            experimentalEnabled: true,
+          }),
+        ).toMatchObject({ accepted: true });
+      }
+    } finally {
+      await warm.close();
+      await f.web.closeAsync();
+    }
+    f.confirmExit();
+    if (mode === "retired") {
+      expect(retireManagedBinding(f.data, originalBinding.binding).status).toBe("retired");
+    } else {
+      expect(f.binding(sessionId)).toEqual(originalBinding);
+    }
+
+    const web = f.restartHost();
+    const cold = orchestration(web);
+    try {
+      const provider = web.antigravitySessionProvider();
+      expect(provider.host.runtimeBootId).not.toBe(warmBoot);
+      if (mode === "paused") {
+        expect(provider.host.observeWorkerQueuePause(sessionId)).toEqual({
+          paused: true,
+          reason: "user",
+          requiresResume: true,
+          canQueue: false,
+        });
+      }
+      const db = managedLedger.openManagedLedger(f.data)!;
+      try {
+        const before = db.prepare("PRAGMA data_version").get();
+        const frames = [...f.writes];
+        const read = async () =>
+          JSON.parse((await cold.call(leadId, "worker_read", { worker: "worker-1" })).text);
+        const first = await read();
+        const list = JSON.parse((await cold.call(leadId, "worker_list", {})).text);
+        expect(list.workers).toHaveLength(1);
+        for (const view of [first, list.workers[0], await read()]) {
+          expect(view.status).toBe("unavailable");
+          if (mode === "paused") {
+            expect(view.queue).toEqual({
+              paused: true,
+              reason: "user",
+              requiresResume: true,
+              canQueue: false,
+            });
+          } else {
+            expect(view.queue).toBeUndefined();
+          }
+        }
+        expect(first.replies).toEqual([]);
+        expect(db.prepare("PRAGMA data_version").get()).toEqual(before);
+        expect(f.writes).toEqual(frames);
+        expect(nativeControl).not.toHaveBeenCalled();
+      } finally {
+        db.close();
+      }
+    } finally {
+      await cold.close();
+      await web.closeAsync();
+    }
+  },
+);
+
 it("never substitutes live controls for another turn, an idle session or an unverified read", async () => {
   const busy = new ActiveTurnHistoryBusy("42");
   const live = { status: "running", turnId: "42" };
@@ -2772,7 +3101,7 @@ it.each([
             },
       );
       if (conflict === "missing-dispatch" || conflict === "wrong-source") {
-        const db = openManagedLedger(f.data)!;
+        const db = managedLedger.openManagedLedger(f.data)!;
         try {
           db.prepare(
             conflict === "missing-dispatch"
@@ -3920,8 +4249,12 @@ it.each(["missing projection", "crossed execution"] as const)(
     await f.finishTurn(sessionId);
     const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
     const worker = await assignedWorker(f, sessionId, phase);
+    const provider = f.web.antigravitySessionProvider();
+    worker.service.lanes.workerReads = {
+      antigravity: (...args) => provider.workerReadSnapshot(...args),
+    };
     expect(await worker.send()).toMatchObject({ accepted: true, operation: "send" });
-    const db = openManagedLedger(f.data)!;
+    const db = managedLedger.openManagedLedger(f.data)!;
     try {
       const first = await worker.send();
       expect(first).toMatchObject({ accepted: true, operation: "queue-add" });
@@ -4004,3 +4337,61 @@ it.each(["missing projection", "crossed execution"] as const)(
     }
   },
 );
+
+it("reports the current local review refusal and withdraws that conclusion while its number is in flight", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const { sessionId: author } = await f.create();
+  await f.finishTurn(author);
+  const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
+  const worker = await assignedWorker(f, sessionId, phase, undefined, author);
+  const provider = f.web.antigravitySessionProvider();
+  worker.service.lanes.workerReads = {
+    antigravity: (...args) => provider.workerReadSnapshot(...args),
+  };
+  const refusal = {
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-open-elsewhere",
+  };
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  worker.control.mockResolvedValueOnce(refusal).mockImplementationOnce(async () => {
+    entered.resolve();
+    await release.promise;
+    return refusal;
+  });
+  const frames = f.writes.length;
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    await worker.review();
+    const requestId = String(worker.control.mock.calls[0]?.[0].requestId);
+    expect(await worker.read(requestId)).toMatchObject({
+      receipt: { requestId, controlOutcome: "not-dispatched" },
+    });
+    vi.setSystemTime(Date.now() + 20_000);
+    const retry = worker.catchUp();
+    await Promise.race([
+      entered.promise,
+      retry.then(() => {
+        throw new Error("the same-number retry never reached the control boundary");
+      }),
+    ]);
+    try {
+      expect(worker.control.mock.calls[1]?.[0].requestId).toBe(requestId);
+      expect(await worker.read(requestId)).toMatchObject({
+        receipt: { requestId, controlOutcome: "unknown" },
+      });
+    } finally {
+      release.resolve();
+      await retry;
+    }
+    expect(await worker.read(requestId)).toMatchObject({
+      receipt: { requestId, controlOutcome: "not-dispatched" },
+    });
+    expect(f.writes.slice(frames)).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});

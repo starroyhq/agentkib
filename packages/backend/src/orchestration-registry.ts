@@ -1,4 +1,9 @@
-import { publishRoleChanges, roleSnapshot } from "./orchestration/role-changes";
+import {
+  invalidateLeadReadAuthority,
+  leadReadAuthority,
+  publishRoleChanges,
+  roleSnapshot,
+} from "./orchestration/role-changes";
 import { reconcileTransferredView } from "./worker-report-ledger";
 import { leadReportRequestId } from "./orchestration/lead-report-identities";
 import {
@@ -365,6 +370,7 @@ export class LeadRegistry {
         .get(sessionId) as { record: string } | undefined;
       const stored = row ? this.#readRecord(row.record) : null;
       const previousRoles = roleSnapshot(stored?.lead ?? null);
+      const previousReadAuthority = leadReadAuthority(stored?.lead ?? null);
       const previousReports =
         this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
       const previousLanes = stored?.lead.lanes.slice() ?? [];
@@ -431,6 +437,8 @@ export class LeadRegistry {
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       database.exec("COMMIT");
+      if (leadReadAuthority(lead) !== previousReadAuthority)
+        invalidateLeadReadAuthority(this.dataDir, sessionId);
       publishRoleChanges(this.dataDir, previousRoles, roleSnapshot(lead));
       if (trimmed) console.warn(`AgentKib trimmed ${trimmed} released Worker task identities`);
       for (const id of settled) notifyManagedCommandResolution(this.dataDir, id);

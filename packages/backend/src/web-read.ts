@@ -300,6 +300,7 @@ export class WebReadRequests {
       projectAgentPlatform: providerPolicy.projectAgentPlatform,
       forgetSession,
       queueHasWork: (id) => this.#serialQueue.hasWork(id),
+      observeWorkerQueuePause: (id) => this.#serialQueue.observeAcpWorkerQueuePause(id),
       store,
       sessions,
       dataDir,
@@ -413,7 +414,6 @@ export class WebReadRequests {
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
   }
-
   close(): void {
     void this.closeAsync().catch(() => undefined);
   }

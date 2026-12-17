@@ -22,6 +22,9 @@ import {
   AcpSharedSessions,
 } from "./acp-shared-sessions";
 
+import { bindAcpPermission, type AcpPermission } from "../acp/permission-request";
+export type { AcpPermission } from "../acp/permission-request";
+
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
 export const MAX_ACP_PROMPT_BYTES = 64 * 1024;
 const SHARED_PROMPT_TIMEOUT_MS = 5 * 60_000;
@@ -46,11 +49,6 @@ export interface AcpCompatibility {
   resumeSession: boolean;
   promptAttachments: AcpPromptAttachmentSupport | undefined;
 }
-export interface AcpPermission {
-  sessionId: string;
-  toolCall: Record<string, unknown>;
-  options: { optionId: string; name: string; kind: string }[];
-}
 export type AcpEvent =
   | {
       type: "response";
@@ -73,6 +71,7 @@ export type AcpEvent =
       type: "session-update";
       sessionId: string;
       generation?: number;
+      inputPosition?: number;
       update: Record<string, unknown>;
     }
   | { type: "permission"; id: AcpId; generation?: number; request: AcpPermission }
@@ -234,6 +233,10 @@ export class AcpCompactionState {
     this.#records.set(id, record);
   }
 }
+type AcpRequestTrace = (
+  result: "not-written" | "possibly-written" | "acknowledged" | "unconfirmed",
+) => void;
+
 type AcpTransportOptions = {
   timeout?: number;
   deadline?: number;
@@ -243,6 +246,7 @@ type AcpTransportOptions = {
   allowLargeReplayImages?: boolean;
   /** The caller reads history from its store, independently of the load handshake. */
   isolateReplayUpdates?: boolean;
+  traceRequest?(method: string): AcpRequestTrace | undefined;
   stopChild?(pid: number): void;
 };
 
@@ -251,6 +255,7 @@ type PendingRequest = {
   sessionId: string | null;
   generation: number;
   expiresAt: number;
+  trace?: AcpRequestTrace;
   toolProgress?: Map<string, { rank: number; output: number }>;
 };
 
@@ -346,6 +351,7 @@ export class AntigravityAcp {
   #frameBytes = 0;
   #overflow?: AcpReplayEnvelope;
   #buffer: Buffer = Buffer.alloc(0);
+  #readBytes = 0;
   #child?: ChildProcess;
   #tree?: WindowsProcessTree;
   constructor(
@@ -711,21 +717,23 @@ export class AntigravityAcp {
     option: string | null,
     beforeDispatch?: () => void,
     session?: string,
+    onWrite?: (inputBoundary: number) => void,
   ): Promise<void> {
     const permission = this.#permissions.get(value);
     return this.#serialize(() => {
       if (
         (session !== undefined && permission?.sessionId !== session) ||
-        (this.#shared && this.#permissions.get(value) !== permission)
+        this.#permissions.get(value) !== permission
       )
         throw new AcpUndispatchedError("approval-not-waiting");
-      return this.#respondPermission(value, option, beforeDispatch);
+      return this.#respondPermission(value, option, beforeDispatch, onWrite);
     }, permission?.sessionId ?? null);
   }
   async #respondPermission(
     value: AcpId,
     option: string | null,
     beforeDispatch?: () => void,
+    onWrite?: (inputBoundary: number) => void,
   ): Promise<void> {
     this.#ready();
     const permission = this.#permissions.get(value);
@@ -736,15 +744,18 @@ export class AntigravityAcp {
         !permission.options.some((item) => item.optionId === option))
     )
       throw new AcpUndispatchedError("approval-not-waiting");
-    beforeDispatch?.();
-    await this.#write({
-      jsonrpc: "2.0",
-      id: value,
-      result: {
-        outcome:
-          option === null ? { outcome: "cancelled" } : { outcome: "selected", optionId: option },
+    await this.#write(
+      {
+        jsonrpc: "2.0",
+        id: value,
+        result: {
+          outcome:
+            option === null ? { outcome: "cancelled" } : { outcome: "selected", optionId: option },
+        },
       },
-    });
+      beforeDispatch,
+      onWrite,
+    );
     this.#permissions.delete(value);
     // Only the last answer for this turn starts another native response window.
     const session = permission.sessionId;
@@ -776,7 +787,12 @@ export class AntigravityAcp {
             return null;
           continue;
         }
-        const event = await this.#serialize(() => this.#frameEvent(frame), null, undefined, true);
+        const event = await this.#serialize(
+          () => this.#frameEvent(frame.value, frame.inputPosition),
+          null,
+          undefined,
+          true,
+        );
         if (event) return event;
         if (performance.now() >= deadline) return null;
       }
@@ -788,7 +804,10 @@ export class AntigravityAcp {
       this.#reading = false;
     }
   }
-  async #event(value: Record<string, unknown>): Promise<AcpEvent | undefined> {
+  async #event(
+    value: Record<string, unknown>,
+    inputPosition: number,
+  ): Promise<AcpEvent | undefined> {
     if (value.jsonrpc !== "2.0")
       throw new Error("ACP protocol error: expected JSON-RPC 2.0 object");
     if (Object.hasOwn(value, "method")) {
@@ -843,6 +862,7 @@ export class AntigravityAcp {
             type: "session-update",
             sessionId: fields.sessionId,
             generation: this.#shared.generation(fields.sessionId),
+            inputPosition,
             update,
           };
         }
@@ -897,6 +917,8 @@ export class AntigravityAcp {
       return;
     }
     this.#pending.delete(responseId);
+    // A valid RPC response settles transport observability even if its result is unusable.
+    pending.trace?.("acknowledged");
     const session = pending.sessionId;
     let result = value.result;
     if (session !== null) {
@@ -983,6 +1005,7 @@ export class AntigravityAcp {
   #retire(id: AcpId, pending: PendingRequest, reason: "timeout" | "closed" | "connection") {
     this.#pending.delete(id);
     const { method, sessionId, generation } = pending;
+    pending.trace?.("unconfirmed");
     if (sessionId === null && method !== "session/new") return;
     if (sessionId !== null && method === "session/prompt") {
       this.#active.delete(sessionId);
@@ -1024,22 +1047,25 @@ export class AntigravityAcp {
     )
       throw new Error("ACP protocol error: invalid permission request");
     const seen = new Set<string>();
-    const options = fields.options.map((value) => {
-      const fields = acpObject(value);
+    let duplicate = false;
+    const rawOptions = fields.options.map(acpObject);
+    const options = rawOptions.flatMap((fields) => {
       if (
         typeof fields.optionId !== "string" ||
         !fields.optionId ||
         typeof fields.name !== "string" ||
-        typeof fields.kind !== "string" ||
-        seen.has(fields.optionId)
+        typeof fields.kind !== "string"
       )
         throw new Error("ACP protocol error: invalid permission options");
+      duplicate ||= seen.has(fields.optionId);
       seen.add(fields.optionId);
-      return { optionId: fields.optionId, name: fields.name, kind: fields.kind };
+      if (Object.keys(fields).some((key) => !["optionId", "name", "kind"].includes(key))) return [];
+      return [{ optionId: fields.optionId, name: fields.name, kind: fields.kind }];
     });
     if (this.#permissions.has(requestId) || this.#permissions.size >= 128)
       throw new Error("ACP protocol error: duplicate or too many permission requests");
     if (
+      duplicate ||
       !this.#active.has(fields.sessionId) ||
       this.#cancelled.has(fields.sessionId) ||
       (this.#shared && !this.#shared.isCurrentTool(fields.sessionId, toolCall.toolCallId))
@@ -1052,7 +1078,11 @@ export class AntigravityAcp {
       if (this.#shared) return;
       return { type: "permission-cancelled", id: requestId, sessionId: fields.sessionId };
     }
-    const request = { sessionId: fields.sessionId, toolCall, options };
+    const paramsKnown = Object.keys(fields).every((key) =>
+      ["sessionId", "toolCall", "options"].includes(key),
+    );
+    const request = { sessionId: fields.sessionId, toolCall, options: paramsKnown ? options : [] };
+    bindAcpPermission(request, { params: fields, options: rawOptions });
     this.#permissions.set(requestId, request);
     // A pending permission holds the native slot while a person decides.
     // Cancellation, transport failure and session close remain independent.
@@ -1082,18 +1112,25 @@ export class AntigravityAcp {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
     if (request === 9223372036854775807n) throw new Error("ACP request id exhausted");
+    const trace = this.options.traceRequest?.(method);
     const pending = () => ({
       method,
+      trace,
       sessionId: session,
       generation: session === null ? 0 : (this.#shared?.generation(session) ?? 0),
       expiresAt: method === "session/prompt" ? this.#promptDeadline() : this.#operationDeadline,
     });
-    await this.#write({ jsonrpc: "2.0", id: request, method, params }, () => {
-      beforeDispatch?.();
-      this.#nextId++;
-      this.#pending.set(request, pending());
-      this.#wakeRead?.();
-    });
+    await this.#write(
+      { jsonrpc: "2.0", id: request, method, params },
+      () => {
+        beforeDispatch?.();
+        this.#nextId++;
+        this.#pending.set(request, pending());
+        this.#wakeRead?.();
+      },
+      undefined,
+      trace,
+    );
     return request;
   }
   #activePrompt(session: string) {
@@ -1167,25 +1204,37 @@ export class AntigravityAcp {
       },
     );
   }
-  async #write(value: unknown, beforeDispatch?: () => void): Promise<void> {
-    this.#check();
-    const bytes = Buffer.from(stringifyAcpJson(value) + "\n");
-    if (bytes.length > MAX_ACP_FRAME_BYTES) {
-      if (beforeDispatch) throw new AcpUndispatchedError("attachments_too_large");
-      throw new Error("Outgoing ACP frame exceeds limit");
-    }
-    const remaining = Math.min(
-      this.options.timeout ?? 10_000,
-      (this.options.deadline ?? Infinity) - performance.now(),
-      this.#operationDeadline - performance.now(),
-    );
-    if (remaining <= 0) {
-      if (this.#shared) throw new AcpUndispatchedError("operation-busy");
-      const error = timeoutError();
-      this.#poison(error);
+  async #write(
+    value: unknown,
+    beforeDispatch?: () => void,
+    onWrite?: (inputBoundary: number) => void,
+    trace?: AcpRequestTrace,
+  ): Promise<void> {
+    let bytes: Buffer;
+    let remaining: number;
+    try {
+      this.#check();
+      bytes = Buffer.from(stringifyAcpJson(value) + "\n");
+      if (bytes.length > MAX_ACP_FRAME_BYTES) {
+        if (beforeDispatch) throw new AcpUndispatchedError("attachments_too_large");
+        throw new Error("Outgoing ACP frame exceeds limit");
+      }
+      remaining = Math.min(
+        this.options.timeout ?? 10_000,
+        (this.options.deadline ?? Infinity) - performance.now(),
+        this.#operationDeadline - performance.now(),
+      );
+      if (remaining <= 0) {
+        if (this.#shared) throw new AcpUndispatchedError("operation-busy");
+        const error = timeoutError();
+        this.#poison(error);
+        throw error;
+      }
+      beforeDispatch?.();
+    } catch (error) {
+      trace?.("not-written");
       throw error;
     }
-    beforeDispatch?.();
     try {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(
@@ -1196,6 +1245,9 @@ export class AntigravityAcp {
           },
           Math.max(0, remaining),
         );
+        // Frames already received, even a partial one, cannot prove this decision was accepted.
+        onWrite?.(this.#readBytes + this.reader.readableLength);
+        trace?.("possibly-written");
         this.writer.write(bytes, (error) => {
           clearTimeout(timer);
           if (error) reject(error);
@@ -1216,7 +1268,7 @@ export class AntigravityAcp {
   #isolatedReplaySession() {
     if (this.options.isolateReplayUpdates && this.#pending.size === 1) return this.#replaySession();
   }
-  #frameEvent(frame: Buffer | AcpReplayEnvelope) {
+  #frameEvent(frame: Buffer | AcpReplayEnvelope, inputPosition: number) {
     if (frame instanceof AcpReplayEnvelope) {
       const session = this.#isolatedReplaySession();
       if (session && frame.matches(session)) return;
@@ -1234,7 +1286,7 @@ export class AntigravityAcp {
       }
       throw error;
     }
-    return this.#event(value);
+    return this.#event(value, inputPosition);
   }
   // A valid, previously stored image may exceed a normal RPC. Never expose larger
   // control messages or live updates to consumers.
@@ -1261,7 +1313,9 @@ export class AntigravityAcp {
     }
     throw new Error("ACP frame exceeds limit");
   }
-  async #readFrame(deadline: number): Promise<Buffer | AcpReplayEnvelope | null> {
+  async #readFrame(
+    deadline: number,
+  ): Promise<{ value: Buffer | AcpReplayEnvelope; inputPosition: number } | null> {
     while (true) {
       this.#check();
       if (performance.now() >= deadline) {
@@ -1300,6 +1354,7 @@ export class AntigravityAcp {
           if (!arrived && this.#shared) return null;
           continue;
         }
+        this.#readBytes += data.length;
         this.#buffer = data;
       }
       const newline = this.#buffer.indexOf(10),
@@ -1323,11 +1378,12 @@ export class AntigravityAcp {
       this.#frameBytes = size;
       this.#buffer = this.#buffer.subarray(count);
       if (newline >= 0) {
-        const frame = this.#overflow ?? Buffer.concat(this.#frame, this.#frameBytes);
+        const value = this.#overflow ?? Buffer.concat(this.#frame, this.#frameBytes);
+        const inputPosition = this.#readBytes - this.#buffer.length - this.#frameBytes;
         this.#overflow = undefined;
         this.#frame = [];
         this.#frameBytes = 0;
-        return frame;
+        return { value, inputPosition };
       }
     }
   }
@@ -1344,6 +1400,8 @@ export class AntigravityAcp {
       this.#shared.shutdown();
       this.#commands.shutdown();
       this.#retiredPrompts.clear();
+    } else {
+      for (const pending of this.#pending.values()) pending.trace?.("unconfirmed");
     }
     this.#permissions.clear();
     this.#pending.clear();

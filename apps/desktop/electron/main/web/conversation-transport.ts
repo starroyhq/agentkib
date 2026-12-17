@@ -428,7 +428,8 @@ export function isConversationPath(path: string, post: boolean) {
   const url = new URL(path, "http://local");
   if (url.origin !== "http://local") return false;
   const name = relativeConversationPath(url.pathname);
-  if (name === REMOTE_USER_TODO_CONTRACT.path) return true;
+  if (name === REMOTE_USER_TODO_CONTRACT.path || name === REMOTE_ROUTE.sendWhileRunningPreference)
+    return true;
   return post
     ? [
         REMOTE_ROUTE.pushPolicy,

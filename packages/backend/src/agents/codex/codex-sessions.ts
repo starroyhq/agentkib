@@ -39,6 +39,7 @@ type ListingSelection = {
   nativeRef?: string;
   nativeRefs?: Iterable<string>;
   matches?: (nativeRef: string) => boolean;
+  managedActivity?: (nativeRef: string) => boolean;
   /** Filter before rollout I/O and preserve matches from distinct scopes in a batch. */
   matchesScope?: (nativeRef: string, cwd: string, collection: SessionCollection | null) => boolean;
   parents?: ReadonlySet<string>;
@@ -381,9 +382,12 @@ export class CodexSessions {
       throw error;
     }
   }
-  #stateDatabases(home: string): string[] {
+  stateIndexFiles(home: string): string[] {
     const current = this.databases(home);
-    const databases = current.length ? current : this.databases(path.join(home, "sqlite"));
+    return current.length ? current : this.databases(path.join(home, "sqlite"));
+  }
+  #stateDatabases(home: string): string[] {
+    const databases = this.stateIndexFiles(home);
     this.#state.keep(databases);
     return databases;
   }
@@ -761,6 +765,7 @@ export class CodexSessions {
         first(["agent_nickname"]),
         first(["project_id"]),
         first(["git_origin_url"]),
+        first(["recency_at_ms", "recency_at"]),
       ];
       const query = `SELECT ${expressions.map((expression, index) => `${expression} AS k${index}`).join(",")} FROM threads`;
       return selection.nativeRef === undefined
@@ -937,7 +942,7 @@ export class CodexSessions {
             spawned_by_session_id: m.spawned_by_session_id,
             forked_from_session_id: m.forked_from_session_id,
             created_at: integerTime(row.k4),
-            updated_at: integerTime(row.k5),
+            updated_at: integerTime(selection.managedActivity?.(nativeRef) ? row.k16 : row.k5),
             message_count: null,
             git_branch: sessionTitle(row.k6),
             archived: Boolean(row.k7),

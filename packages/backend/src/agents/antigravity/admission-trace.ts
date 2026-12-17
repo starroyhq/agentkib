@@ -1,14 +1,42 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { currentWorkerFrameFingerprint } from "../../control-delivery-trace";
 import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
 import type { AntigravityAdmissionResult } from "../../local-runtime-trace";
+import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
+import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
+
+export type AntigravityAdmissionCheck = NonNullable<AntigravityAdmissionResult["check"]>;
+
+export function traceAntigravityStoreCheck(
+  before: AntigravityTrajectoryVersion,
+  after: AntigravityTrajectoryVersion,
+  check: AntigravityAdmissionCheck,
+) {
+  traceAntigravityAdmission(
+    {
+      stage: "store-evidence",
+      check,
+      result:
+        before.cliDatabaseIdentity !== after.cliDatabaseIdentity
+          ? "identity-changed"
+          : before.cli !== after.cli
+            ? "version-changed"
+            : "unchanged",
+    },
+    performance.now(),
+  );
+}
 
 export function traceAntigravityAdmission(
   event: AntigravityAdmissionResult,
   started: number,
+  requestFingerprint?: string,
 ): void {
   recordLocalRuntimeTrace({
     kind: "antigravity-worker-admission",
     ...event,
     durationMs: performance.now() - started,
+    ...(requestFingerprint && { requestFingerprint }),
   });
 }
 
@@ -86,15 +114,58 @@ export async function antigravityWorkerDispatch(
       checked = true;
       traceAntigravityAdmission({ stage: "dispatch-check", result: "ready" }, started);
     });
+    if (typeof reply !== "object" || reply === null || !("accepted" in reply)) return reply;
+    if (reply.accepted === true) result = "skipped";
+    // The worker tool already uses this registered reason for a read-only AGY session.
     if (
-      typeof reply === "object" &&
-      reply !== null &&
-      "accepted" in reply &&
-      reply.accepted === true
+      reply.accepted === false &&
+      "controlOutcome" in reply &&
+      reply.controlOutcome === "not-dispatched" &&
+      "reason" in reply &&
+      reply.reason === "session-read-only"
     )
-      result = "skipped";
+      return { ...reply, reason: ANTIGRAVITY_ACP_DISABLED };
     return reply;
   } finally {
     if (!checked) traceAntigravityAdmission({ stage: "dispatch-check", result }, started);
+  }
+}
+
+/** A frame entry is recorded only on the side of the transport boundary reached by that frame. */
+function antigravityFrameStage(method: unknown) {
+  switch (method) {
+    case "session/prompt":
+      return "business-frame";
+    case "session/new":
+    case "session/load":
+    case "session/resume":
+    case "session/set_config_option":
+    case "session/close":
+      return "management-frame";
+  }
+}
+
+export function traceAntigravityFrame(method: unknown) {
+  const stage = antigravityFrameStage(method);
+  if (!stage) return;
+  const fingerprint = currentWorkerFrameFingerprint();
+  const started = performance.now();
+  return AsyncLocalStorage.bind(
+    (result: "not-written" | "possibly-written" | "acknowledged" | "unconfirmed") =>
+      traceAntigravityAdmission({ stage, result }, started, fingerprint),
+  );
+}
+
+/** The caller must still distinguish a thrown claim from a receipt proving zero write. */
+export function traceAntigravityCommandClaim<T>(claim: () => T): T {
+  const started = performance.now();
+  let result: Extract<AntigravityAdmissionResult, { stage: "command-claim" }>["result"] =
+    "unverified";
+  try {
+    const previous = claim();
+    result = previous ? "replayed" : "claimed";
+    return previous;
+  } finally {
+    traceAntigravityAdmission({ stage: "command-claim", result }, started);
   }
 }

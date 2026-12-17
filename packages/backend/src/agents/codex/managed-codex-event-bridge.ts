@@ -1,4 +1,7 @@
 import type { CodexAppServerSession } from "./codex-app-server";
+import type { ManagedActivityFact } from "../../sessions/activity-ledger";
+import type { CodexActivityEvidence } from "./activity-evidence";
+import { ManagedCodexActivity } from "./managed-activity";
 import type {
   AppliedCodexEvent,
   ManagedCodexState,
@@ -17,11 +20,17 @@ export class ManagedCodexEventBridge {
   #closing?: Promise<void>;
   #streamDirty = false;
   #checkpointTimer?: ReturnType<typeof setTimeout>;
+  readonly activity: ManagedCodexActivity;
 
   constructor(
     readonly session: CodexAppServerSession,
     readonly state: ManagedCodexState,
-    readonly persist: (state: ManagedCodexState, event?: JsonObject) => Promise<void> | void,
+    readonly persist: (
+      state: ManagedCodexState,
+      event?: JsonObject,
+      receipt?: undefined,
+      activity?: ManagedActivityFact,
+    ) => Promise<void> | void,
     readonly onApplied?: (
       value: unknown,
       result: AppliedCodexEvent,
@@ -32,7 +41,10 @@ export class ManagedCodexEventBridge {
      * can confirm the complete message while its preview waits in the queue.
      */
     readonly ignore?: (value: unknown) => boolean,
+    readonly ignoreActivity?: (fact: ManagedActivityFact) => boolean,
+    activityEvidence?: CodexActivityEvidence,
   ) {
+    this.activity = new ManagedCodexActivity(activityEvidence);
     session.on("notification", (value: unknown) => this.#enqueue(value));
     session.on("serverRequest", (value: unknown) => this.#enqueue(value));
     session.on("close", () => this.#enqueue({ method: "agentkib/disconnected", params: {} }));
@@ -54,6 +66,16 @@ export class ManagedCodexEventBridge {
         runtimeBootId,
       },
     };
+  }
+
+  acceptStartedTurn(turn: JsonObject, expectedRevision?: number) {
+    if (typeof turn.id !== "string" || turn.status !== "inProgress") return;
+    const revision = this.state.revision;
+    if (expectedRevision === undefined) {
+      if (this.state.status !== "idle" || this.state.lastTurnId === turn.id) return;
+    } else if (this.state.turnId !== null || revision !== expectedRevision) return;
+    this.state.acceptStartedTurn(turn.id, revision);
+    return this.activity.opened(turn, Date.now());
   }
 
   async acceptVerifiedCompletion(
@@ -107,8 +129,12 @@ export class ManagedCodexEventBridge {
 
   #enqueue(value: unknown, verified?: { current: () => boolean; replyText?: string }): void {
     if (this.#closed || this.ignore?.(value)) return;
+    const observedAt = Date.now();
     this.#queue(async () => {
       if (this.ignore?.(value) || (verified && (this.#closed || !verified.current()))) return;
+      const priorTurn = this.state.turnId;
+      const maintenance =
+        isObject(value) && value.method === "turn/started" && this.state.pendingCompactionStart;
       const result = this.state.apply(value);
       if (result.reply) this.#reply(result.reply);
       if (result.changed) {
@@ -123,7 +149,17 @@ export class ManagedCodexEventBridge {
           this.#streamDirty = true;
           this.#scheduleCheckpoint();
         } else {
-          await this.#persist(result.event);
+          const candidate = this.activity.applied(
+            value,
+            this.state,
+            priorTurn,
+            maintenance,
+            observedAt,
+          );
+          await this.#persist(
+            result.event,
+            candidate && !this.ignoreActivity?.(candidate) ? candidate : undefined,
+          );
         }
         const observed = verified?.replyText
           ? { ...result, turnReply: verified.replyText }
@@ -149,9 +185,10 @@ export class ManagedCodexEventBridge {
     this.#checkpointTimer = undefined;
   }
 
-  async #persist(event?: JsonObject): Promise<void> {
+  async #persist(event?: JsonObject, activity?: ManagedActivityFact): Promise<void> {
     this.#cancelCheckpoint();
-    await this.persist(this.state, event);
+    if (activity) await this.persist(this.state, event, undefined, activity);
+    else await this.persist(this.state, event);
     this.#streamDirty = false;
   }
 

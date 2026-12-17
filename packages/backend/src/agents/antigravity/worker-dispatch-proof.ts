@@ -10,6 +10,10 @@ const toolNames = new Set([
   "Run mcp_agentkib_workers_worker_send",
 ]);
 
+export function antigravityWorkerSendName(value: string) {
+  return toolNames.has(value);
+}
+
 export const antigravityWorkerDispatchProof: WorkerDispatchAdapter = ({
   id,
   tool_name,

@@ -4,7 +4,8 @@ import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-ho
 import { readNativeQueueOrigin } from "../agents/dsh/queue-migration-origin";
 import { hasWorkerTasksTable } from "../orchestration-turn-sources";
 
-export const serialQueuePrefix = "serial-session-queue:";
+import { serialQueuePrefix } from "../orchestration/worker-queue-receipt-evidence";
+export { serialQueuePrefix };
 
 type WithdrawnTask = { origin: string; attempt: string | undefined };
 

@@ -16,6 +16,16 @@ import { projectCodexControlAck } from "./agents/codex/control-reasons";
 import { capturePersonStop } from "./sessions/person-stop";
 import { leadGenerationAtDelete } from "./orchestration/deleted-leads";
 import {
+  retireCodexActivity,
+  writeCodexSnapshotActivity,
+  type ManagedSnapshotActivity,
+} from "./sessions/activity-identities";
+import {
+  hasManagedActivity,
+  reportActivityFailure,
+  type ManagedActivityFact,
+} from "./sessions/activity-storage";
+import {
   addManagedReceiptRetention,
   ageManagedReceipts,
 } from "./sessions/managed-receipt-retention";
@@ -447,9 +457,18 @@ export function saveManagedRecord(dataDir: string, record: Record<string, unknow
   const database = openManagedLedger(dataDir, true);
   if (!database) throw new Error("session-unavailable");
   try {
+    const activity = hasManagedActivity(database);
+    if (activity) beginManagedLedgerWrite(database);
     const previous = upsertManagedRecord(database, id, record);
+    if (activity) {
+      retireCodexActivity(database, dataDir, previous, record);
+      database.exec("COMMIT");
+    }
     if (managedAttributionChanged(previous, record))
       changedManagedScope(dataDir, id, nativeIdFromStoredRecord(previous), record.native_id);
+  } catch (error) {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw error;
   } finally {
     database.close();
   }
@@ -467,10 +486,16 @@ export function deleteManagedSessionRecord(dataDir: string, sessionId: string): 
   const database = openManagedLedger(dataDir);
   if (!database) return;
   try {
+    beginManagedLedgerWrite(database);
     const deleted = database
       .prepare("DELETE FROM managed_sessions WHERE id=? RETURNING record")
       .get(sessionId);
+    retireCodexActivity(database, dataDir, deleted?.record);
+    database.exec("COMMIT");
     if (deleted) changedManagedScope(dataDir, sessionId, nativeIdFromStoredRecord(deleted.record));
+  } catch (error) {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw error;
   } finally {
     database.close();
   }
@@ -725,6 +750,7 @@ export function deleteManagedSessions(dataDir: string, ids: readonly string[]): 
         .prepare("DELETE FROM managed_sessions WHERE id=? RETURNING record")
         .get(id);
       if (deleted) {
+        retireCodexActivity(database, dataDir, deleted.record);
         sessions.push(id);
         const nativeId = nativeIdFromStoredRecord(deleted.record);
         if (nativeId) nativeIds.push(nativeId);
@@ -918,8 +944,9 @@ export function saveManagedSettingsReceipt(
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
-    resolvePreparedManagedCommand(database, record.id, { requestId, result });
     const previous = upsertManagedRecord(database, record.id, record);
+    if (record.released === true) retireCodexActivity(database, dataDir, previous, record);
+    resolvePreparedManagedCommand(database, record.id, { requestId, result });
     database.exec("COMMIT");
     if (managedAttributionChanged(previous, record))
       changedManagedScope(dataDir, record.id, nativeIdFromStoredRecord(previous), record.native_id);
@@ -1257,6 +1284,7 @@ export function persistManagedSnapshot(
   },
   event?: Record<string, unknown> | Record<string, unknown>[],
   receipt?: PreparedSettingsReceipt,
+  activity?: ManagedSnapshotActivity & { fact: ManagedActivityFact },
 ): number {
   const nextRevision = revisionOf(snapshot.revision);
   if (nextRevision === null) throw new Error("invalid-managed-revision");
@@ -1300,6 +1328,7 @@ export function persistManagedSnapshot(
       .prepare("UPDATE managed_sessions SET record=? WHERE id=?")
       .run(JSON.stringify(record), expected.id);
     const events = Array.isArray(event) ? event : event ? [event] : [];
+    let inputSequence: number | undefined;
     if (events.length) {
       // Skipping existing rows before INSERT also avoids advancing sqlite_sequence on replay.
       const insert = database.prepare(
@@ -1315,6 +1344,14 @@ export function persistManagedSnapshot(
         if (typeof item.id !== "string") continue;
         const { id, ...payload } = item;
         const inserted = insert.run(expected.id, id, JSON.stringify(payload), expected.id, id);
+        if (
+          inserted.changes !== 0 &&
+          activity?.fact.event.kind === "steer" &&
+          payload.kind === "user-message" &&
+          payload.turn_id === activity.fact.event.turnId &&
+          id === activity.fact.event.inputId
+        )
+          inputSequence = Number(inserted.lastInsertRowid);
         // A finished turn adds metadata without replacing the first-written item body.
         if (inserted.changes === 0 && isObject(payload.turn_meta)) {
           const turnMeta = JSON.stringify(payload.turn_meta);
@@ -1322,8 +1359,17 @@ export function persistManagedSnapshot(
         }
       }
     }
+    const activityChanged =
+      activity && writeCodexSnapshotActivity(database, dataDir, record, activity, inputSequence);
     if (receipt) resolvePreparedManagedCommand(database, expected.id, receipt);
     database.exec("COMMIT");
+    if (activityChanged) {
+      try {
+        activity.notify?.();
+      } catch {
+        reportActivityFailure("write");
+      }
+    }
     if (currentNative !== updates.nativeId)
       changedManagedScope(dataDir, expected.id, currentNative, updates.nativeId);
     return nextRevision;
@@ -1350,6 +1396,7 @@ export function createManagedSnapshotWriter(
     native_id?: string | null;
     snapshot?: Record<string, unknown>;
   },
+  activity?: ManagedSnapshotActivity,
 ) {
   let nativeId = typeof record.native_id === "string" ? record.native_id : null;
   let ledgerRevision = revisionOf(record.snapshot?.revision) ?? 0;
@@ -1361,6 +1408,7 @@ export function createManagedSnapshotWriter(
     },
     event?: Record<string, unknown> | Record<string, unknown>[],
     receipt?: PreparedSettingsReceipt,
+    fact?: ManagedActivityFact,
   ) => {
     const current = state.record;
     const snapshot = state.snapshot("", false);
@@ -1396,6 +1444,7 @@ export function createManagedSnapshotWriter(
       },
       event,
       receipt,
+      fact && activity ? { ...activity, fact } : undefined,
     );
     nativeId = state.nativeId;
     ledgerRevision = nextRevision;

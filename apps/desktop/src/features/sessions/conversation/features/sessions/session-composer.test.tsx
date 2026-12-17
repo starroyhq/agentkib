@@ -18,6 +18,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UploadedAttachment } from "@agentkib/web-client";
 import {
   composerAddCopy,
+  SendWhileRunningProvider,
+  type SendWhileRunning,
   createComposerAttachmentDrafts,
   sessionContinuationCopy,
   offerNewSessionDraft,
@@ -90,8 +92,22 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function renderComposer(message = "Draft message") {
-  const view = render(<SessionComposer />);
+function renderComposer(message = "Draft message", mode?: SendWhileRunning) {
+  const source = mode
+    ? {
+        sendWhileRunningPreference: async () => ({ preference: mode }),
+        onSendWhileRunningChanged: () => () => {},
+      }
+    : undefined;
+  const view = render(
+    source ? (
+      <SendWhileRunningProvider source={source}>
+        <SessionComposer />
+      </SendWhileRunningProvider>
+    ) : (
+      <SessionComposer />
+    ),
+  );
   const input = screen.getByRole("textbox", { name: "Message" });
   fireEvent.change(input, { target: { value: message } });
   return { ...view, input, form: input.closest("form")! };
@@ -659,12 +675,11 @@ describe("composer sending shortcuts", () => {
   });
 
   it.each([
-    [null, "steer", "queue-add", { metaKey: true }],
-    ["queue", "queue-add", "steer", { ctrlKey: true }],
+    ["steer", "steer", "queue-add", { metaKey: true }],
+    [undefined, "queue-add", "steer", { ctrlKey: true }],
   ] as const)(
     "uses the stored preference %s for Send and alternates for one message",
     async (preference, action, alternate, modifier) => {
-      if (preference) localStorage.setItem("agentkib.send-while-running", preference);
       doubles.session.access = {
         ...doubles.session.access,
         status: "approved",
@@ -682,9 +697,9 @@ describe("composer sending shortcuts", () => {
         approvals: [],
         questions: [],
       } as SessionController["live"];
-      const { input } = renderComposer();
+      const { input } = renderComposer("Draft message", preference);
       const label = action === "steer" ? sessionCopy["en-US"].steer : sessionCopy["en-US"].queueAdd;
-      const send = screen.getByRole("button", { name: label });
+      const send = await screen.findByRole("button", { name: label });
       expect(send).toBeEnabled();
       expect(screen.queryByRole("button", { name: sessionCopy["en-US"].advanced })).toBeNull();
       expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
@@ -713,7 +728,7 @@ describe("composer sending shortcuts", () => {
         }),
       );
       await waitFor(() => expect(input).toHaveValue(""));
-      expect(localStorage.getItem("agentkib.send-while-running")).toBe(preference);
+      expect(localStorage.getItem("agentkib.send-while-running")).toBeNull();
       expect(doubles.control).not.toHaveBeenCalled();
     },
   );
@@ -810,7 +825,6 @@ describe("composer sending shortcuts", () => {
   it.each(["devin", "antigravity"])(
     "only queues follow-ups for %s even with the steering preference",
     async (agent) => {
-      localStorage.setItem("agentkib.send-while-running", "steer");
       doubles.session.current = { id: "session", agent } as SessionController["current"];
       doubles.session.access = {
         ...doubles.session.access,
@@ -823,7 +837,8 @@ describe("composer sending shortcuts", () => {
         status: "running",
         turnId: "turn",
       };
-      const { input } = renderComposer();
+      const { input } = renderComposer("Draft message", "steer");
+      await act(async () => {});
       fireEvent.keyDown(input, { key: "Enter" });
       await waitFor(() => expect(input).toHaveValue(""));
       fireEvent.change(input, { target: { value: "Another follow-up" } });
@@ -854,7 +869,8 @@ describe("composer sending shortcuts", () => {
       approvals: [],
       questions: [],
     } as SessionController["live"];
-    const { input } = renderComposer();
+    const { input } = renderComposer("Draft message", "steer");
+    await act(async () => {});
     fireEvent.keyDown(input, { key: "Enter" });
     expect(doubles.runSessionAction).not.toHaveBeenCalled();
     fireEvent.keyDown(input, { key: "Enter", metaKey: true });

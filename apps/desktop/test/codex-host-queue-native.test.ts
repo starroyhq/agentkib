@@ -92,7 +92,10 @@ describe("managed Codex host queue native handoff", () => {
       ["thread/queue/start", nativeError("thread already has an active or pending turn")],
       ["thread/queue/delete", { deleted: true }],
     ]);
-    await expect(f.dispatch()).resolves.toEqual({ outcome: "not-dispatched" });
+    await expect(f.dispatch()).resolves.toEqual({
+      outcome: "not-dispatched",
+      reason: "worker-busy",
+    });
     expect(f.frames.map(([name]) => name)).toEqual([
       "thread/queue/add",
       "thread/queue/start",

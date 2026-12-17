@@ -79,6 +79,7 @@ import {
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
 import { reserveColdWorkerRestart } from "./fixtures/worker-restart-lease";
+import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -296,7 +297,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     pending = id;
     if (read("turn-approval")) return send({ jsonrpc: "2.0", id: "devin-approval", method: "session/request_permission", params: {
       sessionId: params.sessionId,
-      toolCall: { toolCallId: "read-notes", title: "Read notes", kind: "read" },
+      toolCall: {
+        toolCallId: "read-notes", title: "Read notes", kind: "read",
+        rawInput: { path: path.join(${JSON.stringify(workspace)}, "notes.md") },
+      },
       options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }],
     } });
     return void turn();
@@ -3346,6 +3350,31 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     await expect(lead.assign()).resolves.toMatchObject({ designated: true });
     return lead;
   }
+
+  it.each(["personal", "worker"] as const)(
+    "keeps Devin's %s ACP send out of Antigravity admission diagnostics",
+    async (source) => {
+      const f = fixture();
+      const lead = project(f);
+      if (source === "worker") await lead.assign();
+      const turn = Promise.withResolvers<void>();
+      f.web.observeLanes({ waiting: () => {}, turnEnded: () => turn.resolve() });
+      const diagnostics = runtimeDiagnostics.startLocalRuntimeDiagnostics(f.root);
+      try {
+        const text = "Devin fixture message";
+        const result =
+          source === "worker"
+            ? await lead.call("worker_send", { worker: "worker-1", text })
+            : await f.send(text);
+        expect(result).toMatchObject({ accepted: true });
+        await turn.promise;
+        expect(f.log("prompts.log")).toBe(text + "\n");
+      } finally {
+        await diagnostics.close();
+      }
+      expect((await readRuntimeDiagnostics(f.root)).recentAntigravityAdmissions).toEqual([]);
+    },
+  );
 
   it("assigns a trusted native workspace across a cold host restart without opening a session", async () => {
     const f = fixture();

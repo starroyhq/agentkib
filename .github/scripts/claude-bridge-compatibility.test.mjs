@@ -58,7 +58,7 @@ test("the workflow runs once per UTC day and preserves manual, PR and read-only 
   assert.deepEqual(workflow.permissions, { contents: "read" });
   const job = workflow.jobs.compatibility;
   assert.equal(job.if, undefined, "Scheduled runs must reach the compatibility job");
-  assert.equal(job["runs-on"], "macos-15");
+  assert.equal(job["runs-on"], "macos-15-intel");
   assert.equal(job.strategy["fail-fast"], false);
   assert.deepEqual(job.strategy.matrix.version, ["minimum", "latest"]);
   assert.equal(

@@ -5,6 +5,9 @@ import {
   withLeadCallerWaitForResponse,
   type LeadCallerWait,
 } from "../../orchestration/caller-wait";
+import { workerToolReadOnly } from "../../orchestration-tools";
+import { bridgeWorkerReadReply } from "../../orchestration/worker-read-delivery";
+import type { ClaudeBridge } from "./claude-bridge";
 import type { Connection } from "./claude-bridge-connection";
 import type { ClaudeBridgeTarget } from "./claude-bridge-files";
 import type { ReturnedTerminalReport, StoreReturnedTerminalReports } from "./claude-bridge-reports";
@@ -51,30 +54,56 @@ export interface BridgeLead {
 }
 
 export async function callClaudeBridgeLead(
-  lead: BridgeLead | undefined,
-  connection: Pick<Connection, "leadTools" | "leadOptionalTools">,
-  sessionId: string,
-  value: unknown,
-  response: ServerResponse,
-  validate: () => void,
+  host: Pick<ConstructorParameters<typeof ClaudeBridge>[0], "lead" | "validate">,
+  connection: Pick<Connection, "leadTools" | "leadOptionalTools" | "leadOnly">,
+  binding: { target: ClaudeBridgeTarget; bindingId: string; revoked: boolean },
+  {
+    value,
+    response,
+    reply,
+    current,
+  }: {
+    value: unknown;
+    response: ServerResponse;
+    reply(status: number, value: unknown): void;
+    current(): boolean;
+  },
 ) {
   const input = bridgeLeadCallSchema.parse(value);
+  const { lead } = host;
+  const { target, bindingId } = binding;
   if (
     !connection.leadTools ||
     !lead ||
     !ClaudeLeadToolsRegistration.allows(input.name, connection.leadOptionalTools)
   )
     throw new Error("bridge-feature-unavailable");
-  validate();
-  return withLeadCallerWaitForResponse(response, (callerWait) =>
+  if (!connection.leadOnly) host.validate(target, true, bindingId);
+  const answer = await withLeadCallerWaitForResponse(response, (callerWait) =>
     lead.call(
-      sessionId,
+      target.sessionId,
       input.name,
       input.input,
       input.name === "worker_list" && input.leadHostResources === true,
       callerWait,
     ),
   );
+  const projected = bridgeWorkerReadReply(answer);
+  if (workerToolReadOnly(input.name, input.input)) {
+    // The captured terminal lease can lose authority after the tool service has resolved.
+    const leaseError = () =>
+      binding.revoked ? "bridge-binding-revoked" : !current() ? "stale-bridge-lease" : undefined;
+    let error = leaseError();
+    if (!error) {
+      if (connection.leadOnly) {
+        host.validate(target, false, bindingId, true);
+        if (lead.canAttachBound?.(target) !== true) throw new Error("bridge-feature-unavailable");
+      } else host.validate(target, true, bindingId);
+      error = leaseError();
+    }
+    if (error) return reply(410, { error });
+  }
+  return reply(200, projected);
 }
 
 export function offeredLeadTools(

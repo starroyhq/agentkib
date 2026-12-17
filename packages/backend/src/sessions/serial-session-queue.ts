@@ -39,7 +39,7 @@ import {
 } from "../orchestration/worker-dispatch-ledger";
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
-import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
+import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "../orchestration/worker-queue-receipt-evidence";
 import { replaceQueueText, serialQueueInput, serialQueuePreview } from "./serial-queue-input";
 import { serialQueueMode } from "./validate/serial-queue";
 import {
@@ -51,7 +51,11 @@ import {
 import type { ManagedControlRequest } from "./control-admission";
 import { messageText } from "../session-events";
 import { resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
-import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
+import {
+  SCHEDULE_DISPATCH_REFUSED,
+  scheduleRejection,
+  scheduleRejectionReason,
+} from "../schedule-rejection";
 import { copyWorkerReportRequestProofInTransaction } from "../worker-report-ledger";
 
 export type SerialQueueTarget = {
@@ -257,6 +261,16 @@ function submission(item: ClaudeHostWork) {
     clientUserMessageId: item.originRequestId,
     status: item.status,
   };
+}
+
+function workerQueuePause(state: ClaudeHostState | null) {
+  if (!state?.paused) return;
+  return {
+    paused: true,
+    reason: state.reason === "user-paused" || state.reason === "cancelled" ? "user" : "system",
+    requiresResume: true,
+    canQueue: false,
+  } as const;
 }
 
 /** Durable inputs taken one at a time by a provider's guarded send. */
@@ -567,18 +581,18 @@ export class SerialSessionQueue {
       withManagedLedgerReader(this.#store.dataDir, (database) =>
         hasEligibleQueueWork(database, sessionId, work),
       ) !== false;
-    return {
-      workerQueueBacklog: backlog,
-      ...(state?.paused && {
-        workerQueue: {
-          paused: true,
-          reason:
-            state.reason === "user-paused" || state.reason === "cancelled" ? "user" : "system",
-          requiresResume: true,
-          canQueue: false,
-        },
-      }),
-    };
+    const workerQueue = workerQueuePause(state);
+    return { workerQueueBacklog: backlog, ...(workerQueue && { workerQueue }) };
+  }
+
+  observeAcpWorkerQueuePause(sessionId: string) {
+    const scope = this.scope(sessionId);
+    if (!scope) return null;
+    // Cross-boot recovery belongs to the scheduler. Do not call the recovering state reader here.
+    const state = this.#store.peek(scope.key, "no-wait");
+    if (state && state.bootId !== this.bootId && !state.paused && state.work.some(isPendingWork))
+      return null;
+    return workerQueuePause(state);
   }
 
   async tryQueueAcpSend(
@@ -1320,6 +1334,13 @@ export class SerialSessionQueue {
     ) {
       const busy = structuredQueueOptions[scope.agent]?.busy;
       const reason = result.reason ?? result.error;
+      // A confirmed Codex refusal follows a native write. An expired permit can
+      // carry the same reason without reaching that write.
+      const codexRefusal =
+        codex &&
+        dispatched &&
+        result.controlOutcome === "not-dispatched" &&
+        reason === SCHEDULE_DISPATCH_REFUSED;
       const rejection =
         result.accepted === true ? "unknown" : scheduleRejection(reason, result.controlOutcome);
       const held =
@@ -1336,7 +1357,8 @@ export class SerialSessionQueue {
         }
         if (
           !held &&
-          ((rejection === "unknown" && !codex) || (rejection !== "transient" && !state.paused))
+          ((rejection === "unknown" && !codex) ||
+            ((codexRefusal || rejection !== "transient") && !state.paused))
         ) {
           schedulePaused = true;
           state.paused = true;

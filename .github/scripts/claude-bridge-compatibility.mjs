@@ -11,6 +11,10 @@ const repository = path.resolve(import.meta.dirname, "../..");
 const registry = "https://registry.npmjs.org";
 const systemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
 export const SANDBOX_STARTUP_TIMEOUT_MS = 45_000;
+// Intel hosted runners can take longer to start the six-suite sandboxed
+// regression process. Keep this below the job timeout while avoiding a
+// platform-dependent false failure.
+export const BRIDGE_REGRESSION_TIMEOUT_MS = 300_000;
 const bridgeRegressionSuites = [
   "test/claude-bridge-plugin.test.ts",
   "test/claude-bridge-capability-contract.test.ts",
@@ -324,7 +328,11 @@ export async function checkCompatibility({ version = "latest", cli, bridgeTests 
             `--outputFile.json=${report}`,
             ...bridgeRegressionSuites,
           ],
-          { ...options, cwd: path.join(repository, "apps/desktop"), timeout: 120_000 },
+          {
+            ...options,
+            cwd: path.join(repository, "apps/desktop"),
+            timeout: BRIDGE_REGRESSION_TIMEOUT_MS,
+          },
         );
         console.log(
           JSON.stringify({ check: "bridge-test-counts", ...bridgeTestSummary(bridgeOutput) }),

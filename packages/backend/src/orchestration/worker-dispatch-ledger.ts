@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { observeControlReceipt } from "../control-receipt";
 import {
   parseRemoteErrorCode,
   REMOTE_CONTROL_OUTCOMES,
@@ -13,8 +14,20 @@ import {
   openManagedLedger,
   withManagedLedgerReader,
 } from "../managed-ledger";
-import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
+import type { Lane, LaneAgent, Lead, LeadRegistry } from "../orchestration-registry";
+import { hasWorkerTasksTable } from "../orchestration-turn-sources";
+import { isObject } from "../orchestration-worker-state";
 import type { WorkerRoleDelivery } from "./worker-role-delivery";
+import {
+  classifyWorkerReceipt,
+  hasQueueCounterevidence,
+  nativeQueueReceipt,
+  workerReceiptMode,
+  type DispatchEvidence,
+  readWorkerReceiptOperation,
+  type WorkerReceiptOutcome,
+} from "./worker-receipt-evidence";
+import { queuedExecutionId, workerQueueEvidence } from "./worker-queue-receipt-evidence";
 
 export type DispatchOperation = "send" | "steer" | "queue-add";
 type DispatchOutcome = { status: WorkerDispatchStatus; reason?: RemoteErrorCode };
@@ -23,6 +36,8 @@ type DispatchReceipt = {
   operation: DispatchOperation | "queue-steer";
   result: string | null;
   worker_id: string;
+  lead_id: string;
+  device_id: string;
   work_id: string | null;
   steer_request_id: string | null;
 };
@@ -58,7 +73,8 @@ function receiptQuery(queueItems: boolean): string {
   const steer = queueItems ? "item.steer_request_id" : "NULL";
   const operation = `CASE WHEN ${steer} IS NULL THEN dispatch.operation ELSE 'queue-steer' END`;
   return `
-  SELECT dispatch.request_id, dispatch.worker_id, ${operation} AS operation, command.result,
+  SELECT dispatch.request_id, dispatch.worker_id, dispatch.lead_id, dispatch.device_id,
+    ${operation} AS operation, command.result,
     ${queueItems ? "item.work_id" : "NULL"} AS work_id, ${steer} AS steer_request_id
   FROM worker_dispatches AS dispatch
   ${queueItems ? "LEFT JOIN worker_dispatch_queue_items AS item ON item.dispatch_id=dispatch.request_id" : ""}
@@ -73,6 +89,331 @@ function receiptQuery(queueItems: boolean): string {
 }
 const READ_BATCH = 32;
 const MAX_DISPATCHES_PER_LEAD = 2_000;
+
+type RecordedWorkerDispatch = DispatchEvidence & {
+  operation: unknown;
+  source: unknown;
+  taskSource: string | null;
+};
+type StoredWorkerDispatch = RecordedWorkerDispatch & {
+  lead_id: string;
+  worker_id: string;
+  workspace_id: string;
+  device_id: string;
+};
+
+type WorkerReceiptScope = {
+  requestId: string;
+  sessionId: string;
+  workspaceId?: string;
+  deviceId?: string;
+  runtimeBootId?: unknown;
+  agent?: LaneAgent;
+  leadId?: string;
+  laneId?: string;
+  source?: "worker-send" | "host-forwarded";
+};
+
+/** The device must already have been checked by the device-bound receipt reader. */
+export function matchesWorkerControlReceipt(
+  receipt: unknown,
+  scope: WorkerReceiptScope,
+  operations: readonly string[],
+  dispatch: RecordedWorkerDispatch | null | undefined,
+): receipt is Record<string, unknown> & { operation: string } {
+  return (
+    isObject(receipt) &&
+    receipt.found === true &&
+    receipt.requestId === scope.requestId &&
+    receipt.sessionId === scope.sessionId &&
+    (scope.workspaceId === undefined || receipt.workspaceId === scope.workspaceId) &&
+    (typeof scope.runtimeBootId !== "string" || receipt.runtimeBootId === scope.runtimeBootId) &&
+    typeof receipt.operation === "string" &&
+    operations.includes(receipt.operation) &&
+    (!scope.source || !dispatch || dispatch.source === scope.source) &&
+    (!dispatch || dispatch.taskSource === null || dispatch.taskSource === dispatch.source) &&
+    (scope.agent && readWorkerReceiptOperation(receipt.operation)
+      ? !!dispatch &&
+        dispatch.operation === receipt.operation &&
+        workerReceiptMode(scope.agent, receipt.executionMode)
+      : dispatch === null || dispatch?.operation === receipt.operation)
+  );
+}
+
+/** A receipt status is a projection. Require an explicit, consistent acknowledgement. */
+export function workerReceiptVerdict(
+  receipt: Record<string, unknown> & { operation: string },
+  scope: WorkerReceiptScope,
+  dispatch: RecordedWorkerDispatch | null | undefined,
+): WorkerReceiptOutcome {
+  const ack = receipt.ack;
+  if (!isObject(ack) || !["accepted", "not-dispatched"].includes(String(receipt.status)))
+    return "unknown";
+  const identity = {
+    requestId: scope.requestId,
+    sessionId: scope.sessionId,
+    workspaceId: receipt.workspaceId,
+    deviceId: scope.deviceId,
+    runtimeBootId: receipt.runtimeBootId,
+    operation: receipt.operation,
+    executionMode: receipt.executionMode,
+  };
+  if (Object.entries(identity).some(([key, value]) => ack[key] !== undefined && ack[key] !== value))
+    return "unknown";
+  const { accepted, controlOutcome, outcome } = ack;
+  if (
+    (receipt.status === "accepted" &&
+      (accepted !== true ||
+        (controlOutcome !== undefined && controlOutcome !== "accepted") ||
+        (outcome !== undefined && outcome !== "accepted"))) ||
+    (receipt.status === "not-dispatched" &&
+      (accepted !== false ||
+        controlOutcome !== "not-dispatched" ||
+        (outcome !== undefined && outcome !== "not-dispatched")))
+  )
+    return "unknown";
+  const operation = readWorkerReceiptOperation(receipt.operation);
+  const { runtimeBootId, executionMode, workspaceId } = receipt;
+  const native = nativeQueueReceipt(receipt);
+  const turnId = typeof receipt.turnId === "string" ? receipt.turnId : undefined;
+  const expectedRevision = Number.isSafeInteger(receipt.expectedRevision)
+    ? Number(receipt.expectedRevision)
+    : undefined;
+  // A settled refusal can permit another review attempt. It must also attest to
+  // the currently registered task, even when the dispatch projection survives.
+  if (
+    operation &&
+    receipt.status === "not-dispatched" &&
+    dispatch?.source === "host-forwarded" &&
+    dispatch.taskSource !== dispatch.source
+  )
+    return "unknown";
+  if (
+    operation &&
+    scope.agent &&
+    ((!dispatch && !native) ||
+      !workerReceiptMode(scope.agent, executionMode) ||
+      typeof runtimeBootId !== "string" ||
+      !runtimeBootId.trim() ||
+      ack.runtimeBootId !== runtimeBootId)
+  )
+    return "unknown";
+  if (operation && scope.source === "host-forwarded" && !dispatch) return "unknown";
+  if (
+    ack.status === "waiting-for-owner" &&
+    ((executionMode !== "codex-managed" && executionMode !== "codex-follower") ||
+      operation !== "send" ||
+      !dispatch ||
+      (ack.reason !== undefined && ack.reason !== REMOTE_ERROR_CODES.codexWaitingForOwner))
+  )
+    return "unknown";
+  if (
+    operation &&
+    (dispatch || native) &&
+    typeof runtimeBootId === "string" &&
+    typeof executionMode === "string" &&
+    typeof workspaceId === "string" &&
+    scope.deviceId &&
+    // Owner-wait has its own native queue evidence and is never a refusal.
+    ack.status !== "waiting-for-owner" &&
+    !(operation === "send" && ack.status === "queued")
+  )
+    return classifyWorkerReceipt(
+      {
+        ...scope,
+        workspaceId,
+        runtimeBootId,
+        executionMode,
+        operation,
+        deviceId: scope.deviceId,
+        ...(turnId !== undefined && { turnId }),
+        ...(expectedRevision !== undefined && { expectedRevision }),
+      },
+      { ...ack, runtimeBootId },
+      {
+        ...(dispatch ?? {
+          operation,
+          source: scope.source ?? "worker-send",
+          taskSource: null,
+          status: receipt.status,
+        }),
+        nativeQueue: native,
+      },
+    );
+  if (
+    receipt.status === "not-dispatched" &&
+    ack.completed !== true &&
+    ack.completionObserved !== true &&
+    ack.queuedSubmission === undefined &&
+    (ack.status === undefined || ack.status === "not-dispatched") &&
+    !dispatch?.started &&
+    !dispatch?.item &&
+    !hasQueueCounterevidence(dispatch?.queue) &&
+    dispatch?.status !== "sent" &&
+    dispatch?.status !== "queued"
+  )
+    return "not-dispatched";
+  if (
+    receipt.status === "accepted" &&
+    (dispatch?.status !== "not-dispatched" || receipt.operation === "queue-add") &&
+    ack.status !== "unknown" &&
+    ack.status !== "cancelled" &&
+    ack.error === undefined &&
+    ack.reason === undefined
+  )
+    return "accepted";
+  return "unknown";
+}
+
+export function workerDispatchCounterevidence(
+  db: DatabaseSync,
+  scope: Pick<WorkerReceiptScope, "requestId" | "sessionId" | "leadId" | "laneId"> & {
+    deviceId: string;
+  },
+  executionId?: string,
+) {
+  const tasks = hasWorkerTasksTable(db)
+    ? db
+        .prepare(`SELECT source, turn_id FROM orchestration_worker_tasks
+        WHERE request_id=? AND (? IS NULL OR lead_id=?) AND (? IS NULL OR lane_id=?)
+        ORDER BY turn_id IS NULL LIMIT 2`)
+        .all(
+          scope.requestId,
+          scope.leadId ?? null,
+          scope.leadId ?? null,
+          scope.laneId ?? null,
+          scope.laneId ?? null,
+        )
+    : [];
+  const source = tasks.length === 1 ? tasks[0]?.source : null;
+  return {
+    started: tasks.some(({ turn_id }) => turn_id !== null),
+    taskSource: typeof source === "string" ? source : null,
+    queue: workerQueueEvidence(db, scope.sessionId, scope.deviceId, scope.requestId, executionId),
+  };
+}
+
+/** The retained row attests to the dispatched operation and origin after task cleanup. */
+export function readRecordedWorkerDispatch(
+  dataDir: string,
+  lead: { sessionId?: string; deviceId: string },
+  lane: Pick<Lane, "sessionId" | "workspaceId"> & { id?: string },
+  requestId: string,
+  snapshot?: DatabaseSync,
+): RecordedWorkerDispatch | null | undefined {
+  const read = (db: DatabaseSync) => {
+    if (
+      !db
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
+        .get()
+    )
+      return { dispatch: null };
+    const row = db
+      .prepare(`SELECT operation, source, status, lead_id, worker_id, workspace_id, device_id
+        FROM worker_dispatches WHERE request_id=?`)
+      .get(requestId) as StoredWorkerDispatch | undefined;
+    if (!row) return { dispatch: null };
+    if (
+      (lead.sessionId !== undefined && row.lead_id !== lead.sessionId) ||
+      row.worker_id !== lane.sessionId ||
+      row.workspace_id !== lane.workspaceId ||
+      row.device_id !== lead.deviceId
+    )
+      return {};
+    const item = hasQueueItems(db)
+      ? db
+          .prepare("SELECT worker_id,work_id FROM worker_dispatch_queue_items WHERE dispatch_id=?")
+          .get(requestId)
+      : undefined;
+    const execution =
+      row.operation === "queue-add" &&
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_commands'").get()
+        ? db
+            .prepare(`SELECT CASE WHEN json_valid(result)
+            THEN json_extract(result,'$.queuedSubmission.requestId') END AS execution
+          FROM managed_commands WHERE request_id=?`)
+            .get(requestId)?.execution
+        : undefined;
+    const counterevidence = workerDispatchCounterevidence(
+      db,
+      {
+        requestId,
+        sessionId: lane.sessionId,
+        deviceId: lead.deviceId,
+        leadId: row.lead_id,
+        laneId: lane.id,
+      },
+      queuedExecutionId(execution),
+    );
+    return {
+      dispatch: {
+        operation: row.operation,
+        source: row.source,
+        status: row.status,
+        ...counterevidence,
+        item: item && { sessionId: item.worker_id, id: item.work_id },
+      },
+    };
+  };
+  try {
+    return (
+      snapshot
+        ? read(snapshot)
+        : withManagedLedgerReader(
+            dataDir,
+            (db) => {
+              db.exec("BEGIN");
+              try {
+                return read(db);
+              } finally {
+                db.exec("ROLLBACK");
+              }
+            },
+            "no-wait",
+          )
+    )?.dispatch;
+  } catch {
+    // An unreadable ledger cannot attest to a receipt.
+    return undefined;
+  }
+}
+
+export function observeWorkerControlReceipt(
+  dataDir: string,
+  scope: WorkerReceiptScope & {
+    deviceId: string;
+    workspaceId: string;
+  },
+) {
+  try {
+    return withManagedLedgerReader(
+      dataDir,
+      (db) => {
+        db.exec("BEGIN");
+        try {
+          const observation = observeControlReceipt(db, scope.requestId, scope.deviceId);
+          const dispatch = readRecordedWorkerDispatch(
+            dataDir,
+            { deviceId: scope.deviceId, sessionId: scope.leadId },
+            { sessionId: scope.sessionId, workspaceId: scope.workspaceId, id: scope.laneId },
+            scope.requestId,
+            db,
+          );
+          return {
+            ...observation,
+            dispatch,
+            counterevidence: dispatch ?? workerDispatchCounterevidence(db, scope),
+          };
+        } finally {
+          db.exec("ROLLBACK");
+        }
+      },
+      "no-wait",
+    );
+  } catch {
+    return undefined;
+  }
+}
 
 function receiptOutcome({ result, operation }: DispatchReceipt): DispatchOutcome | undefined {
   if (result === null)
@@ -250,10 +591,17 @@ export class WorkerDispatchLedger {
       try {
         db.exec(TABLE);
         db.prepare(
-          `INSERT OR IGNORE INTO worker_dispatches(
+          `INSERT INTO worker_dispatches(
             request_id,lead_id,worker_id,workspace_id,device_id,operation,source,label,role,title,
             body_start,body_fingerprint,status
-          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'unknown')`,
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'unknown')
+          ON CONFLICT(request_id) DO UPDATE SET device_id=excluded.device_id,
+            operation=excluded.operation, body_start=excluded.body_start,
+            body_fingerprint=excluded.body_fingerprint, status='unknown', reason=NULL,
+            observed_receipt=0
+          WHERE worker_dispatches.source='host-forwarded' AND excluded.source='host-forwarded'
+            AND worker_dispatches.status='not-dispatched' AND worker_dispatches.lead_id=excluded.lead_id
+            AND worker_dispatches.worker_id=excluded.worker_id AND worker_dispatches.workspace_id=excluded.workspace_id`,
         ).run(
           request.requestId,
           lead.sessionId,
@@ -378,7 +726,13 @@ export class WorkerDispatchLedger {
             settleWorkerDispatchQueueItem(db, workerId, workId, outcome, steerRequestId),
           );
         } else
-          this.#outcome(row.request_id, outcome, true, !!workId && outcome.status === "queued");
+          this.#outcome(
+            row.request_id,
+            outcome,
+            true,
+            !!workId && outcome.status === "queued",
+            row,
+          );
       }
       return rows;
     } catch {
@@ -392,31 +746,62 @@ export class WorkerDispatchLedger {
     { status, reason }: DispatchOutcome,
     fromReceipt: boolean,
     mappedAdmission = false,
+    receipt?: DispatchReceipt,
   ): void {
     // A mapped add acknowledges queue admission. A later dispatch observation wins.
-    this.#write(
-      (db) =>
-        db
-          .prepare(
-            `UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=?
+    const apply = (db: DatabaseSync) =>
+      db
+        .prepare(
+          `UPDATE worker_dispatches SET status=?,reason=?,observed_receipt=?
         WHERE request_id=? AND status IN ('queued','unknown')
           AND (?=1 OR observed_receipt=0)
           AND NOT (?=1 AND status='unknown' AND observed_receipt=1)
           AND (status<>? OR reason IS NOT ? OR observed_receipt<?)
         RETURNING lead_id`,
+        )
+        .get(
+          status,
+          reason ?? null,
+          Number(fromReceipt),
+          requestId,
+          Number(fromReceipt),
+          Number(mappedAdmission),
+          status,
+          reason ?? null,
+          Number(fromReceipt),
+        ) as { lead_id: string } | undefined;
+    this.#write((db) => {
+      if (status !== "not-dispatched" || !receipt) return apply(db);
+      beginManagedLedgerWrite(db);
+      try {
+        const current = db
+          .prepare(
+            `${receiptQuery(hasQueueItems(db))} AND dispatch.request_id=? AND command.request_id=?`,
           )
-          .get(
-            status,
-            reason ?? null,
-            Number(fromReceipt),
-            requestId,
-            Number(fromReceipt),
-            Number(mappedAdmission),
-            status,
-            reason ?? null,
-            Number(fromReceipt),
-          ) as { lead_id: string } | undefined,
-    );
+          .get(requestId, requestId);
+        const { started, queue } = workerDispatchCounterevidence(db, {
+          requestId,
+          sessionId: receipt.worker_id,
+          deviceId: receipt.device_id,
+          leadId: receipt.lead_id,
+        });
+        const updated =
+          current?.result === receipt.result &&
+          current.operation === receipt.operation &&
+          current.worker_id === receipt.worker_id &&
+          current.lead_id === receipt.lead_id &&
+          current.device_id === receipt.device_id &&
+          !started &&
+          !hasQueueCounterevidence(queue)
+            ? apply(db)
+            : undefined;
+        db.exec("COMMIT");
+        return updated;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    });
   }
 
   #write(action: (db: DatabaseSync) => { lead_id: string } | void, create = false): void {

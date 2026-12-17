@@ -51,6 +51,7 @@ const get = {
   readState: sessionRead(read("read-state")),
   sessionImages: sessionRead(refusal(400, "invalid_image_request")),
   pushPolicy: ["", policyReply],
+  sendWhileRunningPreference: ["", ok({ preference: null })],
   pushActivity: ["", ok({ activity: { waiting: 0, running: 0 } })],
   approvalAudit: ["?limit=0", refusal(400, "invalid_approval_audit_query")],
   approvalRules: ["", refusal(404, "capability_unavailable")],
@@ -85,6 +86,7 @@ const get = {
 const post = {
   abandonRequest: [{}, invalidInput],
   pushPolicy: [{}, policyReply],
+  sendWhileRunningPreference: [{ preference: "steer" }, ok({ preference: "steer" })],
   readState: [{}, refusal(400, "invalid_read_state_request")],
   attachments: [{}, invalidInput],
   managedProjectAgent: [{ operation: "unsupported" }, invalidInput],
@@ -206,6 +208,7 @@ beforeAll(async () => {
     historyRequest: async (method) => operationReply(method),
     receiptRequest: async ({ requestId }) => ({ found: false, requestId }),
     notificationPolicy: policy,
+    sendWhileRunningPreference: async (input) => ({ preference: input.preference ?? null }),
     verifiedCodex: true,
     verifiedExperimental: true,
     sessionRequest: async ({ host: { request } }) => {

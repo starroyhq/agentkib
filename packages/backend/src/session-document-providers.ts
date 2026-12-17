@@ -861,6 +861,11 @@ export function readCodexDocument(source: DocumentSource, file: string): Session
         typeof get(value, "payload", "name") === "string"
           ? (get(value, "payload", "name") as string)
           : "tool";
+      const namespace = get(value, "payload", "namespace");
+      const qualifiedName =
+        typeof namespace === "string" && /^[a-z0-9_-]+$/i.test(namespace)
+          ? `mcp__${namespace.replace(/^mcp__/, "")}__${name}`
+          : name;
       knownCalls.add(callId);
       const input = get(value, "payload", "arguments") ?? get(value, "payload", "input");
       turns.push({
@@ -871,7 +876,7 @@ export function readCodexDocument(source: DocumentSource, file: string): Session
           {
             type: "tool-call",
             call_id: callId,
-            name,
+            name: qualifiedName,
             input: input === undefined ? "" : compactJson(input),
           },
         ],

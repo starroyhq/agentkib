@@ -7,6 +7,13 @@ import type {
   LocalAgentAccountStatus,
 } from "../local-runtime-ipc";
 import { userHome } from "../mcp-config-read";
+import {
+  accountBlocking,
+  AccountLoginBlocked,
+  type AccountRuntime,
+  withAccountHandoff,
+  withAccountLaunch,
+} from "./account-blocking";
 import { launchAccountTerminal } from "./interactive-terminal";
 import type { ProviderPolicy } from "./provider-policy";
 import {
@@ -153,7 +160,8 @@ type AccountContext = {
   commands: Commands;
   environment: NodeJS.ProcessEnv;
   policy: Pick<ProviderPolicy, "dataDir" | "isEnabled" | "launchRevision">;
-  launchClaude(): Promise<unknown>;
+  runtime: AccountRuntime;
+  launchClaude(check: () => void): Promise<unknown>;
 };
 type AccountAdapter = {
   status(context: AccountContext): LocalAgentAccountStatus | Promise<LocalAgentAccountStatus>;
@@ -163,28 +171,37 @@ type AccountAdapter = {
 
 const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter> = {
   codex: {
-    async status({ environment }) {
+    async status({ environment, runtime }) {
       const executable = codexExecutable(environment);
       if (!path.isAbsolute(codexSessionHome(environment)))
         return { state: "unknown", loginAvailable: false };
       return {
         state: executable ? await readCodexAccountState(executable, environment) : "unknown",
-        loginAvailable: executable !== null,
+        loginAvailable: executable !== null && !!runtime.accountBlock,
       };
     },
-    login: ({ commands, environment }, assertEnabled) =>
-      launchAccountTerminal(commands, environment, () => {
-        assertEnabled();
-        const executable = codexExecutable(environment);
-        const home = codexSessionHome(environment);
-        if (!executable || !path.isAbsolute(home)) throw new Error("account_unavailable");
-        return {
-          executable,
-          arguments: ["login"],
-          cwd: userHome(environment),
-          environment: { CODEX_HOME: home },
-        };
-      }),
+    login: ({ commands, environment, runtime }, assertEnabled) =>
+      launchAccountTerminal(
+        commands,
+        environment,
+        async () => {
+          assertEnabled();
+          const executable = codexExecutable(environment);
+          const home = codexSessionHome(environment);
+          if (!executable || !path.isAbsolute(home) || !runtime.accountBlock)
+            throw new Error("account_unavailable");
+          const blocked = await runtime.accountBlock();
+          assertEnabled();
+          if (blocked) throw new AccountLoginBlocked(blocked.reason);
+          return {
+            executable,
+            arguments: ["login"],
+            cwd: userHome(environment),
+            environment: { CODEX_HOME: home },
+          };
+        },
+        (handoff) => withAccountHandoff(runtime, handoff),
+      ),
   },
   "claude-code": {
     async status({ commands, environment }) {
@@ -204,7 +221,7 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
       );
       return { state, loginAvailable: true };
     },
-    login: ({ launchClaude }) => launchClaude(),
+    login: ({ launchClaude }, check) => launchClaude(check),
   },
   devin: {
     async status({ environment }) {
@@ -234,9 +251,13 @@ const accountAdapters: Record<LocalAgentAccountRequest["agent"], AccountAdapter>
       antigravityAccountStatus(commands, environment, policy.dataDir, () =>
         policy.launchRevision("antigravity"),
       ),
-    login: ({ commands, environment, policy }) =>
-      launchAntigravityAccountLogin(commands, environment, policy.dataDir, () =>
-        policy.launchRevision("antigravity"),
+    login: ({ commands, environment, policy }, check) =>
+      launchAntigravityAccountLogin(
+        commands,
+        environment,
+        policy.dataDir,
+        () => policy.launchRevision("antigravity"),
+        check,
       ),
   },
   "deepseek-harness": {
@@ -263,17 +284,25 @@ export async function requestProviderAccount(
   context: AccountContext,
 ): Promise<LocalAgentAccountStatus | LocalAgentAccountLaunch> {
   const enabled = () => context.policy.isEnabled(request.agent);
+  const runtime = context.runtime;
   const adapter = accountAdapters[request.agent];
   if (request.action === "status") {
     if (!enabled()) return { state: "unknown", loginAvailable: false };
     const status = await adapter.status(context);
-    return enabled() ? status : { state: "unknown", loginAvailable: false };
+    if (!enabled()) return { state: "unknown", loginAvailable: false };
+    let blocking = status.blocking ?? accountBlocking(runtime);
+    if (!blocking && status.loginAvailable && runtime.accountBlock) {
+      try {
+        const native = await runtime.accountBlock();
+        if (!enabled()) return { state: "unknown", loginAvailable: false };
+        blocking = accountBlocking(runtime) ?? native;
+      } catch {
+        return { state: enabled() ? status.state : "unknown", loginAvailable: false };
+      }
+    }
+    return blocking ? { ...status, loginAvailable: false, blocking } : status;
   }
-  const assertEnabled = () => {
-    if (!enabled()) throw new Error("account_unavailable");
-  };
-  assertEnabled();
-  await adapter.login(context, assertEnabled);
+  await withAccountLaunch(runtime, enabled, (check) => adapter.login(context, check));
   return { started: adapter.launcher ?? "terminal" };
 }
 
@@ -281,15 +310,25 @@ const accountCommands = new Commands();
 
 export function requestHostProviderAccount(
   input: LocalAgentAccountRequest,
-  host: { environment: NodeJS.ProcessEnv; launchClaudeLogin(): Promise<unknown> },
+  host: {
+    environment: NodeJS.ProcessEnv;
+    launchClaudeLogin(scope: undefined, check: () => void): Promise<unknown>;
+  },
   policy: AccountContext["policy"] | undefined,
+  runtime: AccountRuntime | undefined,
 ) {
   if (!policy) throw new Error("account_unavailable");
+  if (!runtime) {
+    if (input.action === "status" && !policy.isEnabled(input.agent))
+      return Promise.resolve({ state: "unknown", loginAvailable: false } as const);
+    throw new Error("account_unavailable");
+  }
   return requestProviderAccount(input, {
     commands: accountCommands,
     environment: { ...process.env, ...host.environment },
     policy,
-    launchClaude: () => host.launchClaudeLogin(),
+    runtime,
+    launchClaude: (check) => host.launchClaudeLogin(undefined, check),
   });
 }
 

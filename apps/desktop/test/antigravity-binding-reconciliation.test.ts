@@ -171,7 +171,7 @@ async function startLifecycle(f: ReturnType<typeof antigravityBindingReconciliat
     USERPROFILE: f.home,
     APPDATA: path.join(f.home, "appdata"),
     AGENTKIB_HOME: path.join(f.home, "agentkib"),
-    CLAUDE_CONFIG_DIR: path.join(f.home, "claude"),
+    CLAUDE_CONFIG_DIR: path.join(f.home, ".claude"),
     CODEX_HOME: path.join(f.home, "codex"),
     DEVIN_SESSIONS_DIR: path.join(f.home, "devin"),
     DSH_HOME: path.join(f.home, "dsh"),

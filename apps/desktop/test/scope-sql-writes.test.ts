@@ -184,6 +184,9 @@ it("confines registration and session-scope SQL to versioned transactions", () =
     "session-store.ts:forget:writeAttribution",
     "session-store.ts:replaceRows:",
     "session-store.ts:sync:writeAttribution",
+    "sessions/activity-storage.ts:removeManagedActivity:",
+    "sessions/activity-storage.ts:removeManagedActivityOwners:",
+    "sessions/activity-storage.ts:saveManagedActivity:",
     // These migrations run before the stores start serving a new boot.
     "store-migrations.ts:migrateSharedSchema:",
     "store-migrations.ts:normalizeLegacyWorkspaceTimestamps:",

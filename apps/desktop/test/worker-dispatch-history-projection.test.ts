@@ -3,15 +3,27 @@ import {
   claudeWorkerControlInput,
 } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
+import { parseAntigravityReplay } from "../../../packages/backend/src/agents/antigravity/antigravity-replay";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { WorkerDispatchLedger } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
 import { LeadRegistry, type Lane } from "../../../packages/backend/src/orchestration-registry";
 import { SessionSentAttachments } from "../../../packages/backend/src/session-sent-attachments";
+import {
+  acpToolCall,
+  codexItemTool,
+  claudeToolDetail,
+  claudeToolResult,
+} from "../../../packages/backend/src/conversation-tools";
+import { projectWorkerDispatches } from "../../../packages/backend/src/orchestration/worker-dispatch-projection";
+import { workerDispatchProof } from "../../../packages/backend/src/orchestration/worker-dispatch-proof";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
+
+import { readCodexDocument } from "../../../packages/backend/src/session-document-providers";
+import { renderHandoffPreview } from "../../../packages/backend/src/session-handoff";
 
 const leadId = "lead";
 const lane: Lane = {
@@ -245,6 +257,329 @@ it("evicts a dispatch card and its mapping without removing the queued work", ()
     }
   } finally {
     ledger.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+it.each([false, true])(
+  "projects a Claude dispatch refusal for display with escaped fields=%s",
+  (escaped) => {
+    const receipt = {
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "operation_busy",
+      reasonDetail: "session-retiring",
+      requestId,
+      operation: "send",
+      token: "dispatch-credential-canary",
+    };
+    const output = escaped
+      ? JSON.stringify(receipt)
+          .replace("reasonDetail", "reason\\u0044etail")
+          .replace("session-retiring", "session\\u002dretiring")
+      : JSON.stringify(receipt);
+    const mcp = "mcp__agentkib-bridge__worker_send";
+    const tool = claudeToolDetail(
+      mcp,
+      {},
+      claudeToolResult(undefined, [{ type: "text", text: output }]),
+    );
+    const event = {
+      id: "synthetic-result",
+      kind: "tool-summary",
+      tool_name: mcp,
+      tool_status: "failed",
+      tool,
+    };
+    const ordinary = { id: "ordinary", kind: "user-message", content: output };
+    const page = projectWorkerDispatches(undefined, leadId, { events: [event, ordinary] });
+    const shown = JSON.stringify(page.events[0]);
+    expect(shown).toContain("Not sent");
+    expect(shown).not.toMatch(/session-retiring|reasonDetail|dispatch-credential-canary/);
+    expect(workerDispatchProof(page.events[0]!)).toEqual({ operation: "send", requestId });
+    expect(page.events[1]).toEqual(ordinary);
+    expect(JSON.parse(output)).toEqual(receipt);
+  },
+);
+
+it.each(["missing", "unreadable", "contradictory", "matching"] as const)(
+  "projects a replay envelope with a %s alternate result",
+  (alternate) => {
+    const receipt = {
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "operation_busy",
+      reasonDetail: "session-retiring",
+      requestId,
+      operation: "send",
+    };
+    const encoded = JSON.stringify(receipt).replace("session-retiring", "session\\u002dretiring");
+    const other = {
+      missing: "",
+      unreadable: '{"reasonDetail":"session-ret',
+      contradictory: JSON.stringify({ ...receipt, controlOutcome: "unknown" }),
+      matching: encoded,
+    }[alternate];
+    const { events, turns } = parseAntigravityReplay([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "synthetic-call",
+        title: "mcp_agentkib_workers_worker_send",
+        status: "in_progress",
+        rawInput: { note: "literal session-retiring in input" },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "synthetic-call",
+        status: "in_progress",
+        rawOutput: JSON.parse(encoded),
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "synthetic-call",
+        status: "failed",
+        content: [{ type: "content", content: { type: "text", text: other } }],
+      },
+    ]);
+    expect(events[0]?.content).toContain("literal session-retiring in input");
+    expect(events[1]?.content).toBe("Dispatch result unavailable.");
+    const result = events.at(-1)!;
+    if (alternate === "matching") {
+      expect(result.content).toContain("Not sent");
+      expect(JSON.parse(result.content!).requestId).toBe(requestId);
+    } else expect(result.content).toBe("Dispatch result unavailable.");
+    expect(result.content).not.toMatch(/session-retiring|reasonDetail/);
+    expect(JSON.stringify(turns.at(-1))).toContain("reasonDetail");
+  },
+);
+
+it("uses the public result for a worker MCP call with an ACP shell kind", () => {
+  const receipt = {
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "operation_busy",
+    reasonDetail: "session-retiring",
+    requestId,
+    operation: "send",
+  };
+  const output = JSON.stringify(receipt);
+  const projected = acpToolCall(
+    { kind: "execute", rawInput: { command: "echo Private" } },
+    { status: "failed", content: [{ type: "content", content: { type: "text", text: output } }] },
+    "mcp__agentkib-bridge__worker_send",
+  );
+  expect(JSON.stringify(projected)).toContain("Not sent");
+  expect(JSON.stringify(projected)).not.toMatch(/session-retiring|reasonDetail/);
+});
+
+it("hides an archived machine result in ordinary details and preserves a same-text archive note", () => {
+  const reasonDetail = "session-retiring";
+  const raw = {
+    archive_id: requestId,
+    chunk_count: 2,
+    hits: [
+      {
+        block_type: "tool-result",
+        chunk_id: "chunk-000001",
+        part: 1,
+        parts: 1,
+        content: JSON.stringify({
+          call_id: "original-call",
+          output: JSON.stringify({ reasonDetail, controlOutcome: "not-dispatched" }),
+          is_error: true,
+        }),
+        snippet: "reasonDetail",
+      },
+      {
+        block_type: "text",
+        chunk_id: "chunk-000002",
+        part: 1,
+        parts: 1,
+        content: "ordinary-note session-retiring",
+      },
+    ],
+  };
+  const original = JSON.stringify(raw);
+  const tool = claudeToolDetail(
+    "mcp__agentkib__session_search",
+    {},
+    claudeToolResult(undefined, [{ type: "text", text: original }]),
+  );
+  const output = JSON.stringify(tool);
+  expect(output).toContain("Dispatch result unavailable.");
+  expect(output).not.toContain("reasonDetail");
+  expect(output.match(/session-retiring/g)).toHaveLength(1);
+  expect(output).toContain("ordinary-note session-retiring");
+  expect(JSON.stringify(raw)).toBe(original);
+});
+
+it("omits an incomplete archive envelope even when its retirement reason is escaped", () => {
+  const original = JSON.stringify({
+    rawOutput: {
+      chunk_id: "chunk-000001",
+      block_type: "tool-result",
+      content: '{"reasonDetail":"session\\u002dretiring","controlOutcome":"not-dispatched"}',
+    },
+    contentText: "{",
+  });
+  const tool = claudeToolDetail(
+    "mcp__agentkib__session_read_chunk",
+    {},
+    claudeToolResult(undefined, [{ type: "text", text: original }]),
+  );
+  const output = JSON.stringify(tool);
+  expect(output).toContain("Dispatch result unavailable.");
+  expect(output).not.toContain("reasonDetail");
+});
+
+const unconfirmedReceipt = {
+  accepted: false,
+  controlOutcome: "not-dispatched",
+  reason: "session-unavailable",
+  reasonDetail: "session-retiring",
+  requestId,
+  operation: "send",
+};
+
+it.each(["repeat", "alternate", "rename", "rename-after"] as const)(
+  "keeps AGY replay proof and both byte counts on %s",
+  (shape) => {
+    const body = JSON.stringify(unconfirmedReceipt);
+    const update = { sessionUpdate: "tool_call_update", toolCallId: "call", status: "failed" };
+    const start = {
+      ...update,
+      sessionUpdate: "tool_call",
+      status: "pending",
+      title: "mcp_agentkib_workers_worker_send",
+    };
+    const first = { ...update, rawOutput: unconfirmedReceipt };
+    const follow = {
+      repeat: first,
+      alternate: {
+        ...update,
+        content: [{ type: "content", content: { type: "text", text: body } }],
+      },
+      rename: { ...first, title: "Task failed" },
+      "rename-after": { ...update, title: "Task failed" },
+    }[shape];
+    const replay = parseAntigravityReplay([start, first, follow]);
+    const output = replay.events.at(-1)?.content;
+    expect(output).toContain("could not confirm");
+    expect(output).not.toMatch(/session-retiring|reasonDetail/);
+    const raw = replay.turns.at(-1)?.blocks[0];
+    expect(raw).toMatchObject({
+      type: "tool-result",
+      output: expect.stringContaining("session-retiring"),
+    });
+    expect(replay.toolOutputBytes).toBe(
+      Buffer.byteLength(raw?.type === "tool-result" ? raw.output : "") + Buffer.byteLength(output!),
+    );
+  },
+);
+
+it.each(["session_search", "session_read_chunk"])(
+  "protects then truncates long ordinary %s",
+  (name) => {
+    const note = "ordinary-note-" + "n".repeat(5000) + "-readable-tail";
+    const block = { block_type: "text", chunk_id: "chunk-000001", content: note };
+    const payload = name === "session_search" ? { hits: [block] } : block;
+    const tool = claudeToolDetail(
+      `mcp__agentkib__${name}`,
+      {},
+      claudeToolResult(undefined, [{ type: "text", text: JSON.stringify(payload) }]),
+    );
+    const { events } = projectWorkerDispatches(undefined, leadId, {
+      events: [{ kind: "tool-summary", tool_name: name, tool }],
+    });
+    expect(events[0]?.tool?.content).toContainEqual(
+      expect.objectContaining({
+        label: "output",
+        text: expect.stringContaining("readable-tail"),
+        truncated: true,
+      }),
+    );
+  },
+);
+
+it("protects secret keys in retained archive fields after interpreting the tool result", () => {
+  const payload = {
+    hits: [
+      {
+        chunk_id: "chunk-000001",
+        block_type: "tool-result",
+        content: JSON.stringify(unconfirmedReceipt),
+      },
+    ],
+    extra: JSON.stringify({ token: "synthetic-archive-secret", label: "keep-ordinary-label" }),
+  };
+  const tool = codexItemTool({
+    type: "mcpToolCall",
+    server: "agentkib",
+    tool: "session_search",
+    status: "completed",
+    result: {
+      content: [{ type: "text", text: JSON.stringify(payload) }],
+      structuredContent: payload,
+    },
+  });
+  expect(JSON.stringify(tool)).toContain("keep-ordinary-label");
+  expect(JSON.stringify(tool)).not.toMatch(
+    /synthetic-archive-secret|reasonDetail|session-retiring/,
+  );
+});
+
+it.each(["markdown", "json"] as const)("retains Codex call provenance in %s handoff", (format) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "ak-protected-codex-handoff-"));
+  try {
+    const file = join(dataDir, "rollout.jsonl");
+    const row = (payload: Record<string, unknown>) =>
+      JSON.stringify({ type: "response_item", payload });
+    const archive = JSON.stringify({
+      chunk_id: "chunk-000001",
+      block_type: "tool-result",
+      content: JSON.stringify(unconfirmedReceipt),
+    });
+    writeFileSync(
+      file,
+      [
+        row({
+          type: "function_call",
+          call_id: "private",
+          namespace: "mcp__agentkib",
+          name: "session_read_chunk",
+        }),
+        row({ type: "function_call_output", call_id: "private", output: archive }),
+        row({
+          type: "function_call",
+          call_id: "ordinary",
+          namespace: "mcp__third_party",
+          name: "session_read_chunk",
+        }),
+        row({
+          type: "function_call_output",
+          call_id: "ordinary",
+          output: "ordinary tool-result session-retiring",
+        }),
+      ].join("\n"),
+    );
+    const doc = readCodexDocument(
+      {
+        agent: "codex",
+        workspace_id: "workspace",
+        title: null,
+        created_at: null,
+        updated_at: null,
+        git_branch: null,
+      },
+      file,
+    );
+    const preview = renderHandoffPreview(doc, "codex", format, "2026-12-16T00:00:00Z", "Notice");
+    expect(preview.content).not.toContain("reasonDetail");
+    expect(preview.content.match(/session-retiring/g)).toHaveLength(1);
+    expect(preview.content).toContain("ordinary tool-result session-retiring");
+    expect(preview.losses).toContainEqual({ code: "source-content-truncated", count: 1 });
+    expect(JSON.stringify(doc)).toContain("reasonDetail");
+  } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

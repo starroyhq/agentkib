@@ -228,6 +228,16 @@ describe("Antigravity read-only history aggregation", () => {
       });
     },
   );
+  it("recomputes the local directory and withdraws a source row after it disappears", async () => {
+    const history = new AntigravityHistory({});
+    localRecords([record("app")]);
+    await expect(history.list(workspace)).resolves.toMatchObject({
+      sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
+    });
+    localRecords([]);
+    await expect(history.list(workspace)).resolves.toMatchObject({ sessions: [] });
+    await history.close();
+  });
   it("prefers the newer IDE history over an older migrated App copy", async () => {
     localRecords([
       { ...record("ide"), updated_at: "2026-11-10T01:00:00Z", title: "newer IDE title" },
@@ -284,6 +294,21 @@ describe("Antigravity read-only history aggregation", () => {
       sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
     });
     expect(sources.acp.list).not.toHaveBeenCalled();
+  });
+  it("merges an ACP case variant into the verified local alias", async () => {
+    localRecords([record("app")]);
+    sources.acp.list.mockResolvedValue({
+      sessions: [{ native_ref: ID.toUpperCase() }],
+      incomplete: false,
+    });
+    const alias = antigravityLocalRef("app", ID);
+    const listing = await new AntigravityHistory(acpOptIn, enabledPolicy).list(
+      workspace,
+      (value) => value === alias,
+    );
+    expect(listing.sessions).toHaveLength(1);
+    expect(listing.sessions[0]?.native_ref).toBe(alias);
+    expect(listing.sessions[0]?.cwd).toBe(workspace);
   });
   it("keeps each indexed App/IDE alias when its ACP ID is also listed", async () => {
     localRecords([record("app"), record("ide", OTHER_ID)]);

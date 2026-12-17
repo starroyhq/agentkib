@@ -1,7 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
-import { beginManagedLedgerWrite } from "../managed-ledger";
+import { beginManagedLedgerWrite, withManagedLedgerReader } from "../managed-ledger";
 import { withdrawWorkerQueue } from "../sessions/worker-queue-withdrawal";
+import type { Lane, Lead } from "../orchestration-registry";
 import type { WorkerReview } from "./model";
+import { hasCurrentReviewAttempt } from "./state";
 
 const MAX_ACTIVE_REVIEWS = 16;
 const MAX_ARCHIVED_REVIEWS = 50;
@@ -34,6 +36,38 @@ type Row = { record: string };
 
 function readReview(row: Row): WorkerReview {
   return JSON.parse(row.record) as WorkerReview;
+}
+
+/** A review may reuse its UUID after a refusal that never reached the Provider ledger. */
+export function reviewDispatchUnsettled(
+  dataDir: string,
+  lead: Lead,
+  lane: Lane,
+  requestId: string,
+): boolean {
+  try {
+    return (
+      withManagedLedgerReader(
+        dataDir,
+        (db) => {
+          if (!WorkerReviewLedger.exists(db)) return false;
+          return (
+            db
+              .prepare(`SELECT 1 FROM orchestration_worker_reviews
+        WHERE lead_id=? AND json_extract(record, '$.delivery.requestId')=?
+          AND json_extract(record, '$.delivery.deviceId')=?
+          AND json_extract(record, '$.delivery.status') IN ('dispatching','unknown')
+          AND json_extract(record, '$.participants.' || json_extract(record, '$.waitingFor') || '.laneId')=?
+        LIMIT 1`)
+              .get(lead.sessionId, requestId, lead.deviceId, lane.id) !== undefined
+          );
+        },
+        "no-wait",
+      ) ?? true
+    );
+  } catch {
+    return true;
+  }
 }
 
 /** The caller owns the managed ledger connection and initializes the lead registry. */
@@ -98,7 +132,11 @@ export class WorkerReviewLedger {
   }
 
   /** Persist the conclusion, state and next delivery together, before sending anything. */
-  replace(previous: WorkerReview, next: WorkerReview): boolean {
+  replace(
+    previous: WorkerReview,
+    next: WorkerReview,
+    confirmReceipt?: (db: DatabaseSync) => boolean,
+  ): boolean {
     if (
       previous.leadId !== next.leadId ||
       previous.exchange !== next.exchange ||
@@ -107,6 +145,17 @@ export class WorkerReviewLedger {
     )
       return false;
     return this.#write(() => {
+      if (confirmReceipt) {
+        const current = this.get(previous.leadId, previous.exchange);
+        if (
+          !current ||
+          !hasCurrentReviewAttempt(current) ||
+          current.delivery.requestId !== previous.delivery.requestId ||
+          current.delivery.deviceId !== previous.delivery.deviceId ||
+          !confirmReceipt(this.database)
+        )
+          return false;
+      }
       if (
         previous.delivery.status === "pending" &&
         next.delivery.status === "dispatching" &&
@@ -135,6 +184,20 @@ export class WorkerReviewLedger {
           { id: recipient.laneId, sessionId: recipient.sessionId },
           { requestId: previous.delivery.requestId },
         );
+        if (
+          this.database
+            .prepare(
+              "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='orchestration_worker_tasks'",
+            )
+            .get()
+        )
+          this.database
+            .prepare(
+              `DELETE FROM orchestration_worker_tasks
+               WHERE lead_id=? AND lane_id=? AND request_id=?
+                 AND source='host-forwarded' AND turn_id IS NULL`,
+            )
+            .run(previous.leadId, recipient.laneId, previous.delivery.requestId);
       }
       return Number(result.changes) === 1;
     });

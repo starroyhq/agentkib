@@ -27,6 +27,7 @@ import { networkInterfaces } from "node:os";
 import type { ArtifactService } from "./artifacts";
 import { AttachmentStore } from "./attachments";
 import type { LivePreviewService } from "./live-preview";
+import { matchFollowUpPreference } from "./follow-up-preference";
 import { WebAccessSnapshot, type Credential } from "./access-state";
 import {
   claudeSendAccess,
@@ -1402,6 +1403,7 @@ export class WebAccessService {
       const context = { ...route, body, legacyOperation };
       // Each matcher claims its branch synchronously, before the handler can suspend.
       const match =
+        matchFollowUpPreference(this, route, body) ??
         matchUserTodoWrite(this, context) ??
         matchControlPreflight(this, context) ??
         matchDeviceSessionWrite(this, context) ??
@@ -1415,6 +1417,7 @@ export class WebAccessService {
     this.grant(hash);
     shadowSessionRead(this, res, path, url, hash, legacyCodex);
     const match =
+      matchFollowUpPreference(this, route) ??
       matchUserTodoRead(this, route) ??
       matchNotificationRead(this, route) ??
       matchApprovalRead(this, route) ??

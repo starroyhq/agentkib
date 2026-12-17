@@ -1,8 +1,10 @@
+import { followUpPreferenceObservation } from "../preferences/send-while-running-observation";
 import { publishUserTodoUpdate } from "../../user-todo/user-todo-observation";
 import { createConversationStore, type SessionStreamEvent } from "@agentkib/conversation-state";
 import {
   applyConversationCatalogPatch,
   conversationCatalogPatch,
+  SEND_WHILE_RUNNING_CHANGED,
   type ConversationCatalogPatch,
   type ConversationSessionSummary,
   type Live,
@@ -127,6 +129,7 @@ export function readableCatalogEvidence(
 
 export function observeSessionCatalog(options: Observation) {
   const store = createConversationStore<Live>("");
+  const followUp = followUpPreferenceObservation(options.client);
   let closed = false;
   let resetPending = false;
   let exhausted = false;
@@ -148,6 +151,7 @@ export function observeSessionCatalog(options: Observation) {
     resetPending = true;
     // Discard callbacks from a rejected stream even before it closes.
     connectionEpoch++;
+    followUp.setReady(false);
     queueMicrotask(() => {
       if (!current()) return;
       close?.();
@@ -163,6 +167,7 @@ export function observeSessionCatalog(options: Observation) {
   };
   function connect() {
     const connection = ++connectionEpoch;
+    followUp.setReady(false);
     const active = () => current() && connection === connectionEpoch && !resetPending && !exhausted;
     const reader = options.createReader(active);
     let ready = false;
@@ -206,18 +211,26 @@ export function observeSessionCatalog(options: Observation) {
         open: () => {
           if (!active()) return;
           ready = false;
+          followUp.setReady(false);
           options.onOpen();
           reloadNow();
         },
         error: (error, recovery) => {
           if (!active()) return;
           ready = false;
+          followUp.setReady(false);
           const reload = options.onError(error);
           if (recovery === "stopped") exhaust();
           else if (reload) scheduleReload();
         },
         event: (type, data) => {
           if (!active()) return false;
+          if (type === "unavailable" || type === "access-ended" || type === "access-changed")
+            followUp.setReady(false);
+          if (type === SEND_WHILE_RUNNING_CHANGED) {
+            followUp.changed();
+            return false;
+          }
           if (type === "access-ended") {
             if (options.taskSummary) publishUserTodoUpdate(options.client, "reset");
             options.onAccessEnded();
@@ -261,6 +274,7 @@ export function observeSessionCatalog(options: Observation) {
                 // Web directory streams have a ready marker but no session-event baseline.
                 resets = 0;
                 ready = true;
+                followUp.setReady(true);
                 if (options.taskSummary) publishUserTodoUpdate(options.client, marker);
                 options.setFailed(false);
               }
@@ -329,6 +343,7 @@ export function observeSessionCatalog(options: Observation) {
     },
     stop() {
       closed = true;
+      followUp.setReady(false);
       options.bindRefresh();
       close?.();
     },

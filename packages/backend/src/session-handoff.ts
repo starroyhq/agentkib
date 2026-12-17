@@ -1,4 +1,3 @@
-import { homedir } from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
 import type { SessionDocument } from "./session-model";
@@ -6,148 +5,18 @@ import type { SessionDocument } from "./session-model";
 export const handoffFormat = z.enum(["markdown", "json"]);
 export const DEFAULT_HISTORY_BUDGET_TOKENS = 120_000;
 export const HISTORY_BUDGET_OPTIONS = [64_000, 120_000, 180_000] as const;
-const maximumBytes = 256 * 1024 * 1024;
 const maximumActiveBlockTokens = 16_000;
-const sensitiveKeys = new Set([
-  "authorization",
-  "proxyauthorization",
-  "cookie",
-  "cookies",
-  "setcookie",
-  "apikey",
-  "apikeys",
-  "accesskey",
-  "accesskeys",
-  "accesskeyid",
-  "privatekey",
-  "privatekeys",
-  "token",
-  "tokens",
-  "accesstoken",
-  "refreshtoken",
-  "idtoken",
-  "authtoken",
-  "bearertoken",
-  "sessiontoken",
-  "tokenvalue",
-  "secret",
-  "secrets",
-  "clientsecret",
-  "apisecret",
-  "webhooksecret",
-  "password",
-  "passwords",
-  "passwordhash",
-  "passwd",
-  "passphrase",
-  "credential",
-  "credentials",
-  "databaseurl",
-  "dsn",
-]);
-const normalizeKey = (key: string) => key.replace(/[^a-z\d]/gi, "").toLowerCase();
-export function isSensitiveSessionKey(key: string): boolean {
-  return sensitiveKeys.has(normalizeKey(key));
-}
-function redactPrefixedCredentials(value: string, count: { value: number }): string {
-  return value.replace(
-    /(^|[^A-Za-z0-9_-])(sk-|ghp_|github_pat_|xoxb-|xoxp-)([A-Za-z0-9_-]{12,})/gi,
-    (_match, boundary: string) => {
-      count.value += 1;
-      return `${boundary}[REDACTED]`;
-    },
-  );
-}
+import {
+  projectPublicToolResult,
+  publicDispatchToolSource,
+} from "./orchestration/worker-dispatch-public";
 
-function sanitizeLine(line: string, count: { value: number }): string {
-  let output = line;
-  output = output.replace(
-    /(--(?:api[-_]?key|access[-_]?token|auth[-_]?token|password|secret|credential)(?:=|\s+))([^\s'"`]+)/gi,
-    (_match, option: string) => {
-      count.value += 1;
-      return `${option}[REDACTED]`;
-    },
-  );
-  const keyValue = /(^|[\s,{;])([A-Za-z][A-Za-z\d _-]{0,80})(\s*[:=]\s*)([^,;}]*)/g;
-  output = output.replace(
-    keyValue,
-    (match, before: string, key: string, delimiter: string, raw: string) => {
-      if (!isSensitiveSessionKey(key)) return match;
-      const value = raw.trim();
-      if (!value || value.startsWith("[REDACTED]")) return match;
-      count.value += 1;
-      return `${before}${key}${delimiter}[REDACTED]`;
-    },
-  );
-  output = output.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*/gi, (_match, scheme: string) => {
-    count.value += 1;
-    return `${scheme} [REDACTED]`;
-  });
-  return redactPrefixedCredentials(output, count);
-}
-
-function sanitizeText(value: string, count: { value: number }): string {
-  let output = value;
-  const home = homedir();
-  if (home && output.includes(home)) {
-    const occurrences = output.split(home).length - 1;
-    output = output.replaceAll(home, "$HOME");
-    count.value += occurrences;
-  }
-  const lines: string[] = [];
-  let privateKeyEnd: string | undefined;
-  for (const line of output.split("\n")) {
-    if (privateKeyEnd) {
-      if (line.trim().toUpperCase() === privateKeyEnd) privateKeyEnd = undefined;
-      continue;
-    }
-    const marker = line
-      .trim()
-      .toUpperCase()
-      .match(/^-----BEGIN (.*PRIVATE KEY)-----$/);
-    if (marker) {
-      lines.push("[REDACTED PRIVATE KEY]");
-      privateKeyEnd = `-----END ${marker[1]}-----`;
-      count.value += 1;
-      continue;
-    }
-    lines.push(sanitizeLine(line, count));
-  }
-  return lines.join("\n");
-}
-
-export function sanitizeSessionText(value: string, redactions: { value: number }): string {
-  return sanitizeText(value, redactions);
-}
-
-function sanitizeJson(value: unknown, count: { value: number }, key?: string): unknown {
-  if (key && isSensitiveSessionKey(key)) {
-    count.value += 1;
-    return "[REDACTED]";
-  }
-  if (typeof value === "string") return sanitizeText(value, count);
-  if (Array.isArray(value)) return value.map((item) => sanitizeJson(item, count));
-  if (value !== null && typeof value === "object")
-    return Object.fromEntries(
-      Object.entries(value)
-        .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-        .map(([childKey, child]) => [childKey, sanitizeJson(child, count, childKey)]),
-    );
-  return value;
-}
-
-export function sanitizeHandoffExport(content: string, format: "markdown" | "json"): string {
-  if (Buffer.byteLength(content, "utf8") > maximumBytes)
-    throw new Error("Handoff content exceeds 256 MiB");
-  const redactions = { value: 0 };
-  const sanitized =
-    format === "markdown"
-      ? sanitizeText(content, redactions)
-      : `${JSON.stringify(sanitizeJson(JSON.parse(content), redactions), null, 2)}\n`;
-  if (Buffer.byteLength(sanitized, "utf8") > maximumBytes)
-    throw new Error("Handoff content exceeds 256 MiB");
-  return sanitized;
-}
+import { sanitizeSessionText } from "./sessions/session-redaction";
+export {
+  isSensitiveSessionKey,
+  sanitizeHandoffExport,
+  sanitizeSessionText,
+} from "./sessions/session-redaction";
 
 export interface SessionImportStats {
   turn_count: number;
@@ -330,7 +199,65 @@ export function fingerprintSessionDocument(document: SessionDocument): string {
   return createHash("sha256").update(JSON.stringify(document), "utf8").digest("hex");
 }
 
+function publicHandoffDocument(document: SessionDocument): SessionDocument {
+  const calls = new Map<string, ReturnType<typeof publicDispatchToolSource>>();
+  for (const turn of document.turns) {
+    for (const block of turn.blocks) {
+      if (block.type !== "tool-call" || block.call_id === "missing-call-id") continue;
+      calls.set(
+        block.call_id,
+        calls.has(block.call_id)
+          ? "unattributed"
+          : publicDispatchToolSource(block.name, document.source.agent),
+      );
+    }
+  }
+  let omissions = 0;
+  const turns = document.turns.map((turn) => ({
+    ...turn,
+    blocks: turn.blocks.map((block) => {
+      if (block.type !== "tool-result") return block;
+      const projected = projectPublicToolResult(
+        block.output,
+        calls.get(block.call_id) ?? "unattributed",
+      );
+      if (projected.text === block.output && !projected.omitted) return block;
+      if (projected.omitted) omissions++;
+      return { ...block, output: projected.text };
+    }),
+  }));
+  if (!omissions) return { ...document, turns };
+  const prior = document.losses.find(({ code }) => code === "source-content-truncated");
+  const losses = document.losses.filter(({ code }) => code !== "source-content-truncated");
+  losses.push({ code: "source-content-truncated", count: (prior?.count ?? 0) + omissions });
+  return { ...document, turns, losses };
+}
+
 export function renderHandoff(
+  source: SessionDocument,
+  targetAgent: string,
+  format: "markdown" | "json",
+  generatedAt: string,
+  notice: string,
+): string {
+  return renderHandoffPreview(source, targetAgent, format, generatedAt, notice).content;
+}
+
+export function renderHandoffPreview(
+  source: SessionDocument,
+  targetAgent: string,
+  format: "markdown" | "json",
+  generatedAt: string,
+  notice: string,
+) {
+  const document = publicHandoffDocument(source);
+  return {
+    content: renderProjectedHandoff(document, targetAgent, format, generatedAt, notice),
+    losses: document.losses,
+  };
+}
+
+function renderProjectedHandoff(
   document: SessionDocument,
   targetAgent: string,
   format: "markdown" | "json",

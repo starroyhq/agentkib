@@ -40,6 +40,7 @@ export interface DesktopConversationBridge {
   unsubscribe(subscriptionId: string): Promise<void>;
   onEvent(listener: (event: SessionStreamEvent<Live>) => void): () => void;
   onUnavailable(listener: () => void): () => void;
+  onSendWhileRunningChanged?(listener: () => void): () => void;
   onControlChanged(listener: (sessionId: string) => void): () => void;
 }
 

@@ -115,6 +115,21 @@ export class CodexDesktopFollower {
     return follower.stream.snapshot();
   }
 
+  /** Only connected, current desktop snapshots can block account handoff. */
+  *activeThreadIds() {
+    for (const { nativeId, bridge } of this.#codexFollowers.values()) {
+      const state = bridge.selectedState;
+      if (!bridge.connected || state?.revision == null || state.conversationId !== nativeId)
+        continue;
+      if (
+        state.status === "running" ||
+        state.status === "awaiting-approval" ||
+        state.activity === "compacting"
+      )
+        yield nativeId;
+    }
+  }
+
   activeTurn(nativeId: string, workspaceIdentity: string): string | null {
     for (const follower of this.#codexFollowers.values()) {
       if (

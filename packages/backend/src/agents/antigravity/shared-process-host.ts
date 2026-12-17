@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { macProcessExecutableIdentity } from "../../mac-owned-process-tree";
 import { canonicalize } from "../../paths";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
+import { traceAntigravityFrame } from "./admission-trace";
 import { AntigravityAcp } from "./antigravity-acp";
 import {
   acquireAntigravityAuthOwnershipLease,
@@ -96,6 +97,7 @@ const host: AntigravitySharedProcessHost = {
       {
         timeout: 10_000,
         sharedSessions: {},
+        traceRequest: traceAntigravityFrame,
         beforeLoginRetirement,
         exitConfirmed,
         loginEnvironment: environment,

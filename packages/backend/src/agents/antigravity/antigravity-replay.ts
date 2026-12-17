@@ -1,3 +1,9 @@
+import {
+  publicDispatchToolSource,
+  projectPublicToolResult,
+  type PublicSource,
+} from "../../orchestration/worker-dispatch-public";
+import { antigravityWorkerSendName } from "./worker-dispatch-proof";
 import { performance } from "node:perf_hooks";
 import { AcpCompactionState } from "./antigravity-acp";
 import { acpObject, acpTimestamp, stringifyAcpJson } from "../../acp-json";
@@ -24,6 +30,8 @@ interface Tool {
   name: string;
   nameSource: string | null;
   nameFields: Record<string, string>;
+  origin: string;
+  source: PublicSource;
   status: string;
   rawOutput: unknown;
   contentText: string | null;
@@ -158,6 +166,11 @@ function toolContent(parsed: AntigravityReplay, value: unknown): string {
   }
   return fragments.join("\n");
 }
+const nativeWorkerTool = "mcp__agentkib_workers__worker_send";
+
+function publicResult(content: string | null, source: PublicSource, complete = true) {
+  return content === null ? null : projectPublicToolResult(content, source, complete).text;
+}
 function updateTool(
   parsed: AntigravityReplay,
   id: string,
@@ -216,48 +229,54 @@ function updateTool(
   const callBlock = parsed.turns[call.callTurn]!.blocks[0]!;
   if (callBlock.type !== "tool-call") throw new Error("Invalid Antigravity tool call turn");
   if (nameChanged) {
-    account(parsed, "toolNameBytes", bytes(callBlock.name), bytes(call.name));
-    callBlock.name = call.name;
+    if (call.source !== "worker-send" && call.source !== "archive") {
+      account(parsed, "toolNameBytes", bytes(callBlock.name), bytes(call.name));
+      callBlock.name = call.name;
+    }
   }
   if (present(update.rawInput)) callBlock.input = jsonText(update.rawInput);
   if (!["completed", "failed"].includes(call.status)) {
     if (!initial) {
       const content = hasOutput ? output(call) : null;
-      account(parsed, "toolOutputBytes", 0, bytes(content));
+      const visible = publicResult(content, call.source, false);
+      account(parsed, "toolOutputBytes", 0, bytes(visible));
       account(parsed, "toolNameBytes", 0, bytes(call.name));
-      parsed.events.push(event(id, "tool-summary", content, call.name, call.status));
+      parsed.events.push(event(id, "tool-summary", visible, call.name, call.status));
     }
     return;
   }
-  if (call.resultPosition !== null && !hasOutput) {
-    const result = parsed.events[call.resultPosition[1]]!;
-    if (nameChanged) {
-      account(parsed, "toolNameBytes", bytes(result.tool_name), bytes(call.name));
-      result.tool_name = call.name;
-    }
-    result.tool_status = call.status;
+  const name = call.source === "worker-send" ? call.origin : call.name;
+  const previous = call.resultPosition === null ? null : parsed.events[call.resultPosition[1]]!;
+  if (previous && call.resultPosition && !hasOutput) {
+    account(parsed, "toolNameBytes", bytes(previous.tool_name), bytes(name));
+    previous.tool_name = name;
     return;
   }
-  const content = output(call) ?? `Antigravity tool status: ${call.status}`,
-    previous = call.resultPosition === null ? null : parsed.events[call.resultPosition[1]]!;
-  account(parsed, "toolOutputBytes", bytes(previous?.content) * 2, bytes(content) * 2);
-  if (previous === null || nameChanged)
-    account(parsed, "toolNameBytes", bytes(previous?.tool_name), bytes(call.name));
+  const content = output(call) ?? `Antigravity tool status: ${call.status}`;
+  const visible = publicResult(content, call.source);
+  const previousBlock = call.resultPosition && parsed.turns[call.resultPosition[0]]!.blocks[0];
+  const priorOutput = previousBlock?.type === "tool-result" ? previousBlock.output : null;
+  account(
+    parsed,
+    "toolOutputBytes",
+    bytes(previous?.content) + bytes(priorOutput),
+    bytes(content) + bytes(visible),
+  );
+  account(parsed, "toolNameBytes", bytes(previous?.tool_name), bytes(name));
   const block: Block = {
     type: "tool-result",
     call_id: callId,
     output: content,
     is_error: call.status === "failed",
   };
-  if (call.resultPosition !== null) {
+  if (call.resultPosition && previous) {
     parsed.turns[call.resultPosition[0]]!.blocks[0] = block;
-    previous!.content = content;
-    if (nameChanged) previous!.tool_name = call.name;
-    previous!.tool_status = call.status;
+    previous.content = visible;
+    previous.tool_name = name;
   } else {
     call.resultPosition = [parsed.turns.length, parsed.events.length];
     const resultId = `${id}-result`;
-    parsed.events.push(event(resultId, "tool-summary", content, call.name, call.status));
+    parsed.events.push(event(resultId, "tool-summary", visible, name, call.status));
     parsed.turns.push({ id: resultId, role: "tool", timestamp: null, blocks: [block] });
   }
 }
@@ -473,19 +492,28 @@ export function parseAntigravityReplay(
       const value = callId(update),
         name = toolName(update);
       if (tools.has(value)) throw new Error("Duplicate Antigravity tool call ID");
+      const source = antigravityWorkerSendName(name)
+        ? "worker-send"
+        : name === "tool"
+          ? "unattributed"
+          : publicDispatchToolSource(name);
+      const origin =
+        source === "worker-send" && antigravityWorkerSendName(name) ? nativeWorkerTool : name;
       const call: Tool = {
-          name,
-          nameSource: null,
-          nameFields: {},
-          status: "pending",
-          rawOutput: undefined,
-          contentText: null,
-          locationsReported: false,
-          callTurn: parsed.turns.length,
-          resultPosition: null,
-        },
-        input = Object.hasOwn(update, "rawInput") ? jsonText(update.rawInput) : "";
-      account(parsed, "toolNameBytes", 0, bytes(name) * 2);
+        name,
+        origin: name,
+        source,
+        nameSource: null,
+        nameFields: {},
+        status: "pending",
+        rawOutput: undefined,
+        contentText: null,
+        locationsReported: false,
+        callTurn: parsed.turns.length,
+        resultPosition: null,
+      };
+      const input = Object.hasOwn(update, "rawInput") ? jsonText(update.rawInput) : "";
+      account(parsed, "toolNameBytes", 0, bytes(name) + bytes(origin));
       parsed.events.push(
         event(
           id,
@@ -499,7 +527,7 @@ export function parseAntigravityReplay(
         id,
         role: "tool",
         timestamp: null,
-        blocks: [{ type: "tool-call", call_id: value, name, input }],
+        blocks: [{ type: "tool-call", call_id: value, name: origin, input }],
       });
       updateTool(parsed, id, value, call, update, true);
       tools.set(value, call);

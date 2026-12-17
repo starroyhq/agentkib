@@ -821,17 +821,23 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
         );
         expect(cli.responses()).toEqual([]);
         const [card] = items;
-        expect(card).toMatchObject({ kind: "approval", enabled: decision !== null });
+        expect(card).toMatchObject({ kind: "approval", enabled: true });
         if (card.kind !== "approval") throw new Error("Expected an approval card");
         const request = approvals.get(card.key)!;
         expect(request.requestId).toBe(frame.id);
         if (decision === null) {
-          expect(card.model.choices).toEqual([]);
+          expect(card.model.choices).toEqual([
+            { key: "deny", decision: "deny", label: "Deny", quick: "deny" },
+          ]);
           expect(card.model.details).not.toContain("synthetic private argument");
           await expect(
             runner.approve(String(request.requestId), request.turnId, "allow", live.revision),
-          ).rejects.toThrow("Antigravity approval is unavailable");
+          ).rejects.toThrow("Antigravity approval option is unavailable");
           expect(cli.responses()).toEqual([]);
+          await runner.approve(String(request.requestId), request.turnId, "deny", live.revision);
+          expect(cli.responses()).toMatchObject([
+            { id: frame.id, result: { outcome: { outcome: "selected", optionId: "deny" } } },
+          ]);
           return;
         }
         // A lead can decide a worker's plain commands, but ACP's execute label also covers MCP.
@@ -984,6 +990,151 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
   );
 
   it.each([
+    { CommandLine: "pwd", BypassSandbox: true },
+    { command: "pwd", cwd: "/tmp", BypassSandbox: true },
+    { command: "pwd", cwd: "/tmp", executionScope: "future" },
+  ])("withholds shell approval for an unverified scope %#", async (input) => {
+    const cli = fakeCli();
+    const waiting = Promise.withResolvers<void>();
+    const runner = await AntigravityManagedRunner.connect(
+      "/bin/agy",
+      "/tmp",
+      "known",
+      {},
+      (_type, _payload, live) => {
+        if (live.status === "waiting-approval") waiting.resolve();
+      },
+    );
+    try {
+      cli.prompt(() =>
+        cli.send({
+          id: 914,
+          method: "session/request_permission",
+          params: {
+            sessionId: "known",
+            toolCall: {
+              sessionUpdate: "tool_call",
+              toolCallId: "shell",
+              name: "run_command",
+              kind: "execute",
+              rawInput: input,
+              args: input,
+            },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        }),
+      );
+      await runner.send("Request approval", Number(runner.snapshot().revision));
+      await waiting.promise;
+      const live = runner.snapshot() as unknown as Live;
+      expect(live.approvals).toMatchObject([{ supported: true, availableDecisions: ["deny"] }]);
+      await expect(runner.approve("914", live.turnId!, "allow", live.revision)).rejects.toThrow();
+      expect(cli.responses()).toEqual([]);
+      await runner.approve("914", live.turnId!, "deny", live.revision);
+      expect(cli.responses()).toMatchObject([
+        { id: 914, result: { outcome: { outcome: "selected", optionId: "deny" } } },
+      ]);
+    } finally {
+      runner.close();
+    }
+  });
+
+  it("does not treat a complete diff as proof of an unexplained edit input", () => {
+    const native = {
+      toolCallId: "edit",
+      kind: "edit",
+      rawInput: { Path: "/tmp/synthetic.txt", Target: "before", Replacement: "after" },
+      content: [{ type: "diff", path: "/tmp/synthetic.txt", oldText: "before", newText: "after" }],
+    };
+    expect(projectPermissionToolCall(normalizeCliToolCall(native), true).supported).toBe(true);
+    const additionalScope = { ...native, rawInput: { ...native.rawInput, OtherPaths: ["/other"] } };
+    expect(projectPermissionToolCall(normalizeCliToolCall(additionalScope), true).supported).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    { rawInput: { Path: "/tmp/second.txt", Target: "before", Replacement: "after" } },
+    { rawInput: { Path: "/tmp/synthetic.txt", Target: "wrong", Replacement: "after" } },
+    { rawInput: { Path: "/tmp/synthetic.txt", Target: "before", Replacement: "wrong" } },
+    { locations: [{ path: "/tmp/second.txt" }] },
+  ])("never sends allow for inconsistent native edit details %#", async (change) => {
+    const native = {
+      toolCallId: "edit",
+      kind: "edit",
+      rawInput: { Path: "/tmp/synthetic.txt", Target: "before", Replacement: "after" },
+      content: [{ type: "diff", path: "/tmp/synthetic.txt", oldText: "before", newText: "after" }],
+      ...change,
+    };
+    const cli = fakeCli();
+    const waiting = Promise.withResolvers<void>();
+    const runner = await AntigravityManagedRunner.connect(
+      "/bin/agy",
+      "/tmp",
+      "known",
+      {},
+      (_type, _payload, live) => {
+        if (live.status === "waiting-approval") waiting.resolve();
+      },
+    );
+    try {
+      cli.prompt(() =>
+        cli.send({
+          id: 915,
+          method: "session/request_permission",
+          params: {
+            sessionId: "known",
+            toolCall: native,
+            options: [
+              { optionId: "allow", name: "Allow once", kind: "allow_once" },
+              { optionId: "deny", name: "Reject", kind: "reject_once" },
+            ],
+          },
+        }),
+      );
+      await runner.send("Request approval", Number(runner.snapshot().revision));
+      await waiting.promise;
+      const live = runner.snapshot() as unknown as Live;
+      expect(live.approvals).toMatchObject([{ availableDecisions: ["deny"] }]);
+      await expect(runner.approve("915", live.turnId!, "allow", live.revision)).rejects.toThrow();
+      expect(cli.responses()).toEqual([]);
+      await runner.approve("915", live.turnId!, "deny", live.revision);
+      expect(cli.responses()).toMatchObject([
+        { id: 915, result: { outcome: { outcome: "selected", optionId: "deny" } } },
+      ]);
+    } finally {
+      runner.close();
+    }
+  });
+
+  it("normalizes an equivalent edit path with a bounded native line", () => {
+    const native = {
+      toolCallId: "edit",
+      kind: "edit",
+      rawInput: { Path: "/tmp/./synthetic.txt", Target: "before", Replacement: "after" },
+      content: [{ type: "diff", path: "/tmp/synthetic.txt", oldText: "before", newText: "after" }],
+      locations: [{ path: "/tmp/./synthetic.txt", line: 1n }],
+    };
+    expect(projectPermissionToolCall(normalizeCliToolCall(native), true)).toMatchObject({
+      supported: true,
+      value: { locations: [{ path: "/tmp/./synthetic.txt", line: 1 }] },
+    });
+    for (const line of [-1n, 0x1_0000_0000n])
+      expect(
+        projectPermissionToolCall(
+          normalizeCliToolCall({
+            ...native,
+            locations: [{ path: native.locations[0]!.path, line }],
+          }),
+          true,
+        ).supported,
+      ).toBe(false);
+  });
+
+  it.each([
     ["a non-MCP tool", { name: "unidentified_tool", rawInput: { query: "visible" } }],
     ["redacted arguments", { rawInput: { token: "synthetic private argument" } }],
     [
@@ -1094,7 +1245,7 @@ const fileRead = {
   title: "File ../../../../../../synthetic/work/.git/HEAD",
   args: { Path: headPath },
   rawInput: { Path: headPath },
-  locations: [{ path: headPath }],
+  locations: [{ path: headPath, line: 1 }],
 };
 
 describe("Antigravity CLI file read approvals", () => {
@@ -1139,7 +1290,7 @@ describe("Antigravity CLI file read approvals", () => {
           toolCall: {
             kind: "read",
             rawInput: { path: shownHead },
-            locations: [{ path: shownHead }],
+            locations: [{ path: shownHead, line: 1 }],
           },
         });
         expect(interactionEvidence("antigravity", "approval", { ...approval }).riskInput).toEqual({

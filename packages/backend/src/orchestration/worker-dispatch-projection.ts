@@ -1,6 +1,12 @@
 import { parseRemoteErrorCode, type WorkerDispatchView } from "@agentkib/runtime-protocol";
 import { withManagedLedgerReader } from "../managed-ledger";
 import { isObject } from "../orchestration-worker-state";
+import {
+  projectPublicToolResult,
+  isProtectedToolPreview,
+  publicDispatchMcpSource,
+  publicDispatchToolSource,
+} from "./worker-dispatch-public";
 import { workerDispatchProof, type WorkerDispatchAdapter } from "./worker-dispatch-proof";
 
 function sentDispatch(dispatchId: string, row: unknown): WorkerDispatchView | undefined {
@@ -26,6 +32,53 @@ function sentDispatch(dispatchId: string, row: unknown): WorkerDispatchView | un
     status,
     ...(typeof title === "string" && { title }),
     ...(reason && { reason }),
+  };
+}
+
+function publicDispatchTool(
+  event: Record<string, unknown>,
+  nativeProof: boolean,
+): Record<string, unknown> {
+  if (event.kind !== "tool-summary") return event;
+  const tool = isObject(event.tool) ? event.tool : undefined;
+  const mcp = tool && isObject(tool.mcp) ? tool.mcp : undefined;
+  const name = typeof event.tool_name === "string" ? event.tool_name : undefined;
+  const source = mcp
+    ? publicDispatchMcpSource(mcp.server, mcp.tool)
+    : nativeProof
+      ? "worker-send"
+      : publicDispatchToolSource(name);
+  if (source === "ordinary") return event;
+  const body =
+    typeof event.content === "string"
+      ? projectPublicToolResult(event.content, source, event.truncated !== true)
+      : undefined;
+  const blocks: unknown[] | undefined = Array.isArray(tool?.content) ? tool.content : undefined;
+  const outputCount = blocks?.filter((entry) => isObject(entry) && entry.label === "output").length;
+  const outputs = blocks?.map((value: unknown) => {
+    if (
+      !isObject(value) ||
+      isProtectedToolPreview(value) ||
+      value.label !== "output" ||
+      typeof value.text !== "string"
+    )
+      return value;
+    const complete = outputCount === 1 && event.truncated !== true && value.truncated !== true;
+    const projected = projectPublicToolResult(value.text, source, complete);
+    return projected.text !== value.text
+      ? {
+          ...value,
+          text: projected.text,
+          truncated: projected.omitted ? undefined : value.truncated,
+        }
+      : value;
+  });
+  if (!body && (!outputs || outputs.every((entry, index) => entry === blocks![index])))
+    return event;
+  return {
+    ...event,
+    ...(body && { content: body.text }),
+    ...(outputs && { tool: { ...tool, content: outputs } }),
   };
 }
 
@@ -65,8 +118,9 @@ function projectItems(
     const proof = proofs[index];
     const entry = proof && cards.get(proof.requestId);
     const card = entry && entry.operation === proof.operation ? entry.view : undefined;
-    if (!card && !Object.hasOwn(item, "worker_dispatch")) return item;
-    const { worker_dispatch: _, ...event } = item;
+    const publiclyVisible = publicDispatchTool(item, !!proof);
+    if (!card && !Object.hasOwn(publiclyVisible, "worker_dispatch")) return publiclyVisible;
+    const { worker_dispatch: _, ...event } = publiclyVisible;
     return card ? { ...event, worker_dispatch: card } : event;
   });
 }

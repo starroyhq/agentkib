@@ -105,6 +105,24 @@ describe("SessionWindowToolbar", () => {
     }
   });
 
+  it("shows verified Worker identity on a read-only title without exposing a hidden team", () => {
+    const hub = vi.mocked(useSessionHub)();
+    vi.mocked(useSessionHub).mockReturnValue({
+      ...hub,
+      selected: {
+        ...session,
+        availability: "metadata-only",
+        orchestration: { role: "worker", name: "lane-7", leadId: "hidden-lead" },
+      },
+    });
+    const view = render(<SessionWindowToolbar />);
+    expect(screen.getByRole("heading").parentElement).toHaveTextContent("Worker");
+    expect(view.container).not.toHaveTextContent(/lane-7|hidden-lead/);
+    vi.mocked(useSessionHub).mockReturnValue({ ...hub, selected: { ...session, id: "other" } });
+    view.rerender(<SessionWindowToolbar />);
+    expect(screen.queryByText("Worker")).not.toBeInTheDocument();
+  });
+
   it("places the connection status slot directly beside the session title", () => {
     vi.mocked(useSessionHub).mockReturnValue({
       localEnabled: true,

@@ -18,6 +18,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
+import type { LocalAgentAccountStatus } from "./local-runtime-ipc";
 import type { WorkerRestartRequest, WorkerRestartResult } from "./orchestration-service";
 import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import { projectSessionExecution } from "./sessions/execution";
@@ -48,8 +49,11 @@ interface SessionExecutor {
     live: Record<string, unknown>,
     generation: bigint,
   ): string | null;
-  /** Running turns confirmed by resident state, without connecting to a native process. */
-  runningSessionIds?(): Iterable<string>;
+  /** Yield running turns for resource counts. The optional observer also
+   * visits resident work such as approvals that must block a login. */
+  runningSessionIds?(inspect?: (id: string) => void): Iterable<string>;
+  /** Optional additional native evidence, read without resuming a session. */
+  accountBlock?(): Promise<LocalAgentAccountStatus["blocking"]>;
   workerSettingsObservation?(sessionId: string, source?: "worker"): Promise<unknown>;
   query(request: SessionQuery): Promise<unknown>;
   control(request: Record<string, unknown>): Promise<unknown>;

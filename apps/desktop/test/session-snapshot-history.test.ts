@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   SessionSnapshotHistory,
+  snapshotHistoryFromNativePage,
   snapshotHistoryFromPage,
 } from "../../../packages/backend/src/session-snapshot-history";
 
@@ -36,6 +37,18 @@ describe("snapshot history completeness", () => {
         blockSourceScope: scope,
       });
     }
+  });
+
+  it("keeps native stream pages independent of managed ledger projection", () => {
+    const page = {
+      ...empty,
+      events: [{ id: "native", content: "reply", worker_report_request_id: "request" }],
+    };
+    expect(snapshotHistoryFromNativePage(page)).toEqual({
+      items: page.events,
+      completeItems: true,
+      blockSourceScope: scope,
+    });
   });
 });
 

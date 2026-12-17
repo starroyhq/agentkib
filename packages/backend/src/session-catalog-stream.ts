@@ -19,6 +19,7 @@ import {
   CATALOG_LEAD_SUMMARIES,
   type CatalogLeadSummaries,
 } from "./sessions/catalog-lead-summaries";
+import { recentCatalogRows } from "./sessions/catalog-window";
 
 const CATALOG_SETTLE_MS = 2_500;
 const CATALOG_ACTIVITY_WINDOW_MS = 100;
@@ -107,6 +108,7 @@ export function catalogRequestParams(params: RecordValue) {
 }
 
 interface CatalogReadVersion {
+  activity: number;
   revision: number;
   scope?: ScopeStamp;
   index?: bigint;
@@ -127,6 +129,7 @@ interface CatalogProjectionOptions {
 export class SessionCatalogRead {
   #generation = 0;
   #revision = 0;
+  #activity = 0;
   #projectionEpoch = 0;
   #completed?: { version: CatalogReadVersion; value: unknown; at: number };
   #flight?: {
@@ -143,6 +146,7 @@ export class SessionCatalogRead {
 
   #version(): CatalogReadVersion {
     return {
+      activity: this.#activity,
       revision: this.#revision,
       scope: this.scopeStamp?.(),
       index: this.indexGeneration?.(),
@@ -153,7 +157,10 @@ export class SessionCatalogRead {
     return this.#revision;
   }
 
-  invalidate() {
+  activityRevision = () => this.#activity;
+
+  invalidate(activity = false) {
+    if (activity) this.#activity += 1;
     this.#generation += 1;
     this.#revision += 1;
     this.#invalidateProjection();
@@ -227,6 +234,15 @@ export class SessionCatalogRead {
           result = { ...value, sessions: projectReadState(value.sessions, readerScope) };
           finishCatalogReadStage("projection", startedAt);
         }
+        // The shared projection also serves scope checks, admission and task summaries.
+        // Only the directory and its reconciliation stream use a recent window.
+        if (
+          !fresh &&
+          (display || caller === "stream-reconcile") &&
+          isCatalogRecord(result) &&
+          Array.isArray(result.sessions)
+        )
+          result = { ...result, sessions: recentCatalogRows(result.sessions) };
         const scope = confirmScope();
         let leadSummaries: CatalogLeadSummaries | undefined;
         if (isCatalogRecord(result) && CATALOG_LEAD_SUMMARIES in result) {
@@ -288,6 +304,8 @@ export class SessionCatalogRead {
         promise: Promise.resolve()
           .then(read)
           .then((value) => {
+            if (version.activity !== this.#activity)
+              throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
             if (!isDeepStrictEqual(version, this.#version())) return value;
             const projected = continuations.size
               ? applyCatalogContinuations(value, continuations)

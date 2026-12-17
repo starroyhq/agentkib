@@ -34,6 +34,10 @@ import { canonicalize, pathIdentity } from "./paths";
 import { belongsToWorkspace, jsonTimestamp, stableNativeRef } from "./session-history";
 import { userHome } from "./mcp-config-read";
 import type { SessionDocument } from "./session-model";
+import {
+  projectPublicToolResult,
+  publicDispatchToolSource,
+} from "./orchestration/worker-dispatch-public";
 import { historySourceIdentity } from "./history-search-source-identity";
 import { readJsonlSearchSource } from "./history-search-source-jsonl";
 import { readHermesSearchSource, readOpenClawSearchSource } from "./history-search-source-sql";
@@ -153,7 +157,10 @@ export async function readHistorySearchSource(
   const hash = createHash("sha256");
   const limitations = new Set<string>();
   const seen = new Map<string, string>();
-  const toolNames = new Map<string, string>();
+  const tools = new Map<
+    string,
+    { name: string; source: ReturnType<typeof publicDispatchToolSource> }
+  >();
   let count = 0,
     bytes = 0;
   let openClawBinding: OpenClawHistorySourceBinding | undefined = input.openClawBinding;
@@ -173,7 +180,7 @@ export async function readHistorySearchSource(
     stamp: (file, stat) => {
       stamps.set(file, fileStamp(stat));
     },
-    emit: async (record) => {
+    emit: async ({ toolNamespace, toolResultTruncated, ...record }) => {
       check();
       const size = Buffer.byteLength(record.content);
       if (size > 16 * 1024 * 1024) {
@@ -193,17 +200,36 @@ export async function readHistorySearchSource(
         .update(record.kind)
         .digest("hex");
       const originalHash = createHash("sha256").update(record.content).digest("hex");
+      const call = record.recordId.replace(/:(?:input|output)$/, "");
+      const name = record.toolName;
+      const prior = tools.get(call);
+      if (record.kind === "tool-input" && name) {
+        const source = publicDispatchToolSource(name, input.summary.agent, toolNamespace);
+        if (
+          prior &&
+          (prior.name !== name || prior.source !== source) &&
+          [source, prior.source].some((role) => role === "worker-send" || role === "archive")
+        )
+          throw new Error("history-source-redaction-failed");
+        tools.set(call, { name, source });
+      }
       if (seen.has(recordId)) {
         if (seen.get(recordId) !== originalHash) limitations.add("duplicate-record-identity");
         return;
       }
       seen.set(recordId, originalHash);
-      const content = sanitizeHistorySourceText(record.content);
+      const toolName = prior?.name ?? name;
+      const retirement =
+        record.kind === "tool-output"
+          ? projectPublicToolResult(
+              record.content,
+              prior?.source ?? "unattributed",
+              !toolResultTruncated,
+            )
+          : undefined;
+      if (retirement?.omitted) limitations.add("damaged-tool-output");
+      const content = sanitizeHistorySourceText(retirement?.text ?? record.content);
       if (!content.trim()) return;
-      const call = record.recordId.replace(/:(?:input|output)$/, ""),
-        name = record.toolName;
-      if (name) toolNames.set(call, name);
-      const toolName = name ?? toolNames.get(call) ?? null;
       sink.fingerprint(JSON.stringify({ ...record, content: originalHash }));
       await onRecord({
         ...record,
@@ -235,7 +261,7 @@ export async function readHistorySearchSource(
       while (page) {
         for (const { truncated, ...record } of dshSearchRecords(page.records, names)) {
           if (truncated) sink.limit("source-record-limit");
-          await sink.emit(record);
+          await sink.emit({ ...record, ...(truncated && { toolResultTruncated: true }) });
         }
         if (page.nextAfter === null) break;
         page = await read();

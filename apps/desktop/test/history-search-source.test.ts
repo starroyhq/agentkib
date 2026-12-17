@@ -45,6 +45,8 @@ import { prepareCursorIdePayload } from "../../../packages/backend/src/cursor-id
 import { stableNativeRef } from "../../../packages/backend/src/session-history";
 import { canonicalize } from "../../../packages/backend/src/paths";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
+import { renderHandoff, renderHandoffPreview } from "../../../packages/backend/src/session-handoff";
+import { readClaudeDocument } from "../../../packages/backend/src/session-document-providers";
 import type { SessionDocument } from "../../../packages/backend/src/session-model";
 import {
   assistant,
@@ -2298,14 +2300,14 @@ describe("Claude compaction in the content search source", () => {
       (result) => result.value as string,
     );
     expect(JSON.parse(claudeIdentity!)).toMatchObject({
-      version: 7,
+      version: 8,
       sanitizerVersion: HISTORY_SEARCH_SANITIZER_VERSION,
       agent: "claude-code",
       claudeLineage: 3,
     });
     expect(codexIdentity).not.toContain("claudeLineage");
     expect(JSON.parse(codexIdentity!)).toMatchObject({
-      version: 7,
+      version: 8,
       sanitizerVersion: HISTORY_SEARCH_SANITIZER_VERSION,
       agent: "codex",
     });
@@ -2329,7 +2331,7 @@ describe("Claude compaction in the content search source", () => {
       );
     const former = (agent: string) =>
       JSON.stringify({
-        version: 7,
+        version: 8,
         sanitizerVersion: HISTORY_SEARCH_SANITIZER_VERSION,
         sessionId: "session",
         agent,
@@ -2411,4 +2413,136 @@ describe("Claude compaction in the content search source", () => {
       .location;
     expect(cache.locate(newLocation, allowed).content).toBe("alpha-question");
   });
+});
+
+it("uses one retirement projection for rebuilt search, locations and both public handoff formats", async () => {
+  const f = fixture("claude-code");
+  f.resolve();
+  const output = JSON.stringify({
+    accepted: false,
+    requestId: "b03ed6f8-9328-464e-98d6-dd39a32b77ba",
+    operation: "send",
+    controlOutcome: "not-dispatched",
+    reason: "operation_busy",
+    reasonDetail: "session-retiring",
+    nested: JSON.stringify({ token: "dispatch-credential-canary" }),
+  });
+  f.write([
+    {
+      type: "user",
+      uuid: "u",
+      parentUuid: null,
+      message: { role: "user", content: "ordinary-note session-retiring" },
+    },
+    {
+      type: "assistant",
+      uuid: "a",
+      parentUuid: "u",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "call", name: "mcp__agentkib-bridge__worker_send", input: {} },
+        ],
+      },
+    },
+    {
+      type: "user",
+      uuid: "r",
+      parentUuid: "a",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "call",
+            is_error: true,
+            content: [{ type: "text", text: output }],
+          },
+        ],
+      },
+    },
+  ]);
+  const current = await f.read();
+  const projected = current.records.find(({ kind }) => kind === "tool-output")!;
+  expect(projected.content).toContain("Not sent");
+  expect(projected.content).not.toMatch(/session-retiring|reasonDetail|dispatch-credential-canary/);
+
+  const filename = path.join(f.root, "search.sqlite");
+  const session = {
+    sessionId: f.input.sessionId,
+    workspaceId: f.input.summary.workspace_id,
+    agent: f.input.summary.agent,
+    title: f.input.summary.title,
+    updatedAt: f.input.summary.updated_at,
+    archived: false,
+    ownerKey: "synthetic-claude-owner",
+  };
+  const save = (cache: HistorySearchStore, records: HistorySourceRecord[], revision: string) => {
+    const generation = cache.begin(session);
+    for (const record of records) cache.append(session.sessionId, generation, record, () => {});
+    cache.finish(session.sessionId, generation, revision, "ready", []);
+  };
+  let cache = new HistorySearchStore(filename, true);
+  save(cache, [{ ...projected, content: output }], "old-unsafe");
+  const query = (text: string) => cache.query({ query: text }, [session.sessionId], () => {}).hits;
+  const staleLocation = query("reasonDetail")[0]!.location;
+  cache.db.prepare("UPDATE metadata SET value='2' WHERE key='sanitizer_version'").run();
+  cache.close();
+  cache = new HistorySearchStore(filename, true);
+  close.push(() => cache.close());
+  expect(query("session-retiring")).toHaveLength(0);
+  save(cache, current.records, current.sourceRevision);
+  expect(query("reasonDetail")).toHaveLength(0);
+  expect(query("dispatch-credential-canary")).toHaveLength(0);
+  const [note] = query("session-retiring");
+  expect(query("session-retiring")).toHaveLength(1);
+  expect(cache.locate(note!.location, [session.sessionId]).content).toContain(
+    "ordinary-note session-retiring",
+  );
+  expect(cache.locate(query("Not sent")[0]!.location, [session.sessionId]).content).toBe(
+    projected.content,
+  );
+  expect(() => cache.locate(staleLocation, [session.sessionId])).toThrow("history-source-stale");
+
+  const document = readClaudeDocument(f.input.summary, f.file, false);
+  for (const format of ["json", "markdown"] as const) {
+    const publicDocument = renderHandoff(document, "codex", format, timestamp, "Notice");
+    expect(publicDocument).toContain("Not sent");
+    expect(publicDocument).toContain("ordinary-note session-retiring");
+    expect(publicDocument).not.toMatch(/reasonDetail|dispatch-credential-canary/);
+    expect(publicDocument.match(/session-retiring/g)).toHaveLength(1);
+  }
+  expect(JSON.stringify(document)).toContain("reasonDetail");
+  await expect((await import("node:fs/promises")).readFile(f.file, "utf8")).resolves.toContain(
+    "reasonDetail",
+  );
+});
+
+it("reports an isolated result as incomplete in the handoff preview and preserves the private document", () => {
+  const document = {
+    schema_version: 1,
+    source: { agent: "codex", workspace_id: "registered" },
+    redaction_count: 0,
+    losses: [],
+    turns: [
+      {
+        id: "active-turn",
+        role: "tool",
+        blocks: [
+          {
+            type: "tool-result",
+            call_id: "older-archived-call",
+            is_error: true,
+            output: '{"reasonDetail":"session-retiring","controlOutcome":"not-dispatched"}',
+          },
+        ],
+      },
+    ],
+  } satisfies SessionDocument;
+  const preview = renderHandoffPreview(document, "claude-code", "json", timestamp, "Notice");
+  expect(preview.content).toContain("Dispatch result unavailable.");
+  expect(preview.content).not.toMatch(/reasonDetail|session-retiring|not-dispatched/);
+  expect(preview.losses).toEqual([{ code: "source-content-truncated", count: 1 }]);
+  expect(document.turns[0].blocks[0].output).toContain("session-retiring");
+  expect(document.losses).toHaveLength(0);
 });

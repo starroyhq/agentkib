@@ -47,6 +47,26 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0396"></a>
+
+### Updating to 0.39.6
+
+Update the desktop host using the normal upgrade path, then reopen or refresh the session directory. No data migration or cleanup is required. The directory shows up to 128 sessions per workspace and 768 per host, prioritizing active, assigned, and pinned sessions. Use history search for older conversations outside the directory. Existing pairings and assignments are preserved.
+
+<a id="updating-to-0395"></a>
+
+### Updating to 0.39.5
+
+Workspaces, conversation history, and Worker assignments are preserved. Turns in flight when AgentKib restarts are interrupted as before; let important turns finish first. After the update, sessions that previously showed repeated false "connection interrupted" banners should remain stable during transient network jitter; genuine disconnects are still detected and reported.
+
+<a id="updating-to-0394"></a>
+
+### Updating to 0.39.4
+
+Before switching Codex accounts, check that the affected turns have finished and the native queue is empty. AgentKib keeps the login entry unavailable while it finds pending work or cannot verify the queue. The entry becomes available again once it can confirm that the affected queues are empty and no turns are active.
+
+Other Codex clients can still queue work after the final check. Work submitted then, or waiting in a separate conversation store that AgentKib cannot see, can still run during the account switch and may count toward the new account’s usage.
+
 <a id="updating-to-0393"></a>
 
 ### Updating to 0.39.3
@@ -295,6 +315,26 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0396"></a>
+
+### 更新至 0.39.6
+
+按常规方式更新桌面宿主，然后重新打开或刷新会话目录。无需迁移或清理数据。目录每个工作区最多显示 128 条会话，每台宿主最多显示 768 条，优先显示活跃、已指派和置顶的会话。未列入目录的旧会话仍可通过历史搜索打开。现有配对与指派会保留。
+
+<a id="更新至-0395"></a>
+
+### 更新至 0.39.5
+
+工作区、会话历史与 Worker 指派都会保留。重启时在途的轮次仍会中断，重要轮次请先完成。更新后，此前反复误弹"连接中断"横幅的会话应在短暂网络抖动中保持稳定；真实断连仍会被检测并上报。
+
+<a id="更新至-0394"></a>
+
+### 更新至 0.39.4
+
+切换 Codex 账号前，请先确认相关轮次已结束、原生待发队列已清空。AgentKib 检测到待发或无法核实队列时，会暂时禁用登录入口。确认相关队列为空且没有执行中的轮次后，入口恢复可用。
+
+在最后一次核对之后，其他 Codex 客户端仍可能加入任务。此时新增的任务，或位于 AgentKib 无法发现的独立会话库中的任务，仍可能在切换账号期间运行并计入新账号的用量。
 
 <a id="更新至-0393"></a>
 

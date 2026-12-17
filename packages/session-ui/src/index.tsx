@@ -112,6 +112,19 @@ export {
   type SettingsNotice,
 } from "./conversation/sessions/use-session-controller";
 export {
+  ONLINE_DEGRADATION_FAILURE_THRESHOLD,
+  ONLINE_DEGRADATION_WINDOW_MS,
+  ONLINE_FAILURE_COALESCE_MS,
+  ONLINE_MAX_BUSY_PROBES_PER_WINDOW,
+  ONLINE_MAX_PROBES_PER_WINDOW,
+  ONLINE_PROBE_DELAY_MS,
+  ONLINE_PROBE_TIMEOUT_MS,
+  createOnlineDegradationTracker,
+  type OnlineDegradationFailureResult,
+  type OnlineDegradationOptions,
+  type OnlineDegradationTracker,
+} from "./conversation/sessions/session-online-degradation";
+export {
   sessionCopy,
   sessionCopyForSurface,
   sessionReason,
@@ -195,6 +208,8 @@ export {
 export { SessionReadOnly } from "./conversation/sessions/session-read-only";
 export { webLayoutCopy } from "./conversation/sessions/web-layout-copy";
 export {
+  SessionHeaderIdentity,
+  SessionHeaderSchedulingStatus,
   SessionHeaderStatus,
   SessionWriterRestartBadge,
 } from "./conversation/sessions/session-header-status";
@@ -234,11 +249,14 @@ export {
 } from "./conversation/preferences/web-accent";
 export {
   alternateFollowUpShortcut,
-  useSendWhileRunning,
-  setSendWhileRunning,
   runningSendAction,
-  type SendWhileRunning,
 } from "./conversation/preferences/send-while-running";
+export { type SendWhileRunning } from "@agentkib/web-client";
+export { followUpPreferenceObservation } from "./conversation/preferences/send-while-running-observation";
+export {
+  SendWhileRunningProvider,
+  useSendWhileRunningSetting,
+} from "./conversation/preferences/send-while-running-provider";
 export {
   claudeConnectionCopy,
   claudeConnectionReason,

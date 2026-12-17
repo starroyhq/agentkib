@@ -16,6 +16,7 @@ import { CodexSessions } from "./codex-sessions";
 import { within } from "../../files";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
 import { isReparseOrSymlink } from "../../native-files";
+import { pathIdentity } from "../../paths";
 import { sanitizeSessionText } from "../../session-handoff";
 import { Sql } from "../../sql";
 import { timestamp } from "../../timestamps";
@@ -179,11 +180,7 @@ export class CodexExternalTurns {
   async #observe(home: string, now: number): Promise<Map<string, ExternalTurn>> {
     const running = new Map<string, ExternalTurn>();
     try {
-      const locks = new Map<string, string>();
-      for (const name of await lockFiles(home)) {
-        const id = name.slice(0, -".lock".length);
-        if (THREAD_ID.test(id)) locks.set(id.toLowerCase(), name);
-      }
+      const locks = await lockFiles(home);
       prune(this.#threads, locks);
       prune(this.#missingUntil, locks);
       prune(this.#scans, locks);
@@ -320,40 +317,12 @@ export class CodexExternalTurns {
       (key) => !this.#threads.has(key) && now >= (this.#missingUntil.get(key) ?? 0),
     );
     if (!wanted.length) return;
-    const current = codex.databases(home);
-    let retrySoon = false;
-    for (const file of current.length ? current : codex.databases(path.join(home, "sqlite"))) {
-      const pending = wanted.filter((key) => !this.#threads.has(key));
-      if (!pending.length) break;
-      try {
-        const db = new DatabaseSync(file, { readOnly: true });
-        try {
-          db.exec("PRAGMA busy_timeout=0");
-          const sql = new Sql(db);
-          const columns = new Set(
-            sql.rows("PRAGMA table_info(threads)").map((row) => String(row.name)),
-          );
-          if (!columns.has("id") || !columns.has("rollout_path")) continue;
-          for (let start = 0; start < pending.length; start += 500) {
-            const ids = pending.slice(start, start + 500);
-            for (const row of sql.rows(
-              `SELECT id, rollout_path FROM threads WHERE id COLLATE NOCASE IN (${ids.map(() => "?").join(",")})`,
-              ...ids,
-            )) {
-              if (typeof row.id !== "string" || typeof row.rollout_path !== "string") continue;
-              const key = row.id.toLowerCase();
-              if (row.rollout_path.trim() && !this.#threads.has(key))
-                this.#threads.set(key, { id: row.id, recorded: row.rollout_path });
-            }
-          }
-        } finally {
-          db.close();
-        }
-      } catch {
-        // A busy or migrating database is not evidence the thread is absent.
-        retrySoon = true;
-      }
-    }
+    const retrySoon = readThreadIndex(
+      codex.stateIndexFiles(home),
+      wanted,
+      this.#threads,
+      "display",
+    );
     for (const key of wanted)
       if (this.#threads.has(key)) this.#missingUntil.delete(key);
       else this.#missingUntil.set(key, now + (retrySoon ? LOOKUP_RETRY_MS : MISSING_TTL_MS));
@@ -376,7 +345,7 @@ export class CodexExternalTurns {
       if (!this.#isCurrentRollout(file, stat, now)) return null;
       for (const candidate of [this.#scans.get(key), this.#activeGuards.get(key)]) {
         if (sameRollout(candidate, file, stat))
-          return this.#displayTurn(candidate?.turn, held)?.turnId ?? null;
+          return displayTurn(candidate?.turn, held)?.turnId ?? null;
       }
       const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
       try {
@@ -389,7 +358,7 @@ export class CodexExternalTurns {
         if (!this.#activeGuards.has(key) && this.#activeGuards.size >= MAX_TRACKED_THREADS)
           this.#activeGuards.delete(this.#activeGuards.keys().next().value!);
         this.#activeGuards.set(key, { ...rolloutIdentity(file, current), turn });
-        return this.#displayTurn(turn, held)?.turnId ?? null;
+        return displayTurn(turn, held)?.turnId ?? null;
       } finally {
         closeSync(fd);
       }
@@ -420,19 +389,6 @@ export class CodexExternalTurns {
     }
   }
 
-  #displayTurn(turn: Turn | null | undefined, lock: Stats): ExternalTurn | null {
-    if (!turn?.open) return null;
-    // A lock file newer than the turn belongs to a client that opened it after
-    // the turn began, and the client that began it is gone.
-    const started = turn.startedAt === null ? Number.NaN : Date.parse(turn.startedAt);
-    if (Number.isFinite(started) && lock.mtimeMs > started + CLOCK_SLACK_MS) return null;
-    return {
-      status: "running",
-      startedAt: turn.startedAt,
-      ...(turn.id ? { turnId: turn.id } : {}),
-    };
-  }
-
   async #turn(
     home: string,
     key: string,
@@ -456,7 +412,7 @@ export class CodexExternalTurns {
     // A long cold read can outlive the writer lock. Never project that turn as active.
     const lock = this.#heldLock(home, key, lockName, Date.now());
     if (!lock || lock.dev !== held.dev || lock.ino !== held.ino) return null;
-    return this.#displayTurn(scan?.turn, lock);
+    return displayTurn(scan?.turn, lock);
   }
 
   #lockHeld(key: string, lock: string, stat: Stats, now: number): boolean {
@@ -744,13 +700,160 @@ function prune(cache: Map<string, unknown>, keep: Map<string, unknown>) {
   for (const key of cache.keys()) if (!keep.has(key)) cache.delete(key);
 }
 
-async function lockFiles(home: string): Promise<string[]> {
+async function lockFiles(home: string) {
+  const locks = new Map<string, string>();
   try {
-    return (await readdir(path.join(home, LOCK_DIRECTORY))).filter((name) =>
-      name.endsWith(".lock"),
-    );
+    for (const name of await readdir(path.join(home, LOCK_DIRECTORY))) {
+      if (!name.endsWith(".lock")) continue;
+      const id = name.slice(0, -".lock".length);
+      if (THREAD_ID.test(id)) locks.set(id.toLowerCase(), name);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return locks;
+}
+
+function readThreadIndex(
+  files: string[],
+  wanted: string[],
+  threads: Map<string, Thread>,
+  purpose: "display" | "account",
+) {
+  const strict = purpose === "account";
+  // Match indexedHistoryRollout: the latest index wins, and a busy
+  // preferred index must not be masked by an older idle row.
+  if (strict) files.reverse();
+  let retrySoon = false;
+  for (const file of files) {
+    const pending = wanted.filter((key) => !threads.has(key));
+    if (!pending.length) break;
+    try {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        db.exec("PRAGMA busy_timeout=0");
+        const sql = new Sql(db);
+        const columns = new Set(
+          sql.rows("PRAGMA table_info(threads)").map((row) => String(row.name)),
+        );
+        if (!columns.has("id") || !columns.has("rollout_path")) {
+          if (strict) throw new Error("account_unavailable");
+          continue;
+        }
+        for (let start = 0; start < pending.length; start += 500) {
+          const ids = pending.slice(start, start + 500);
+          for (const row of sql.rows(
+            `SELECT id, rollout_path FROM threads WHERE id COLLATE NOCASE IN (${ids.map(() => "?").join(",")})`,
+            ...ids,
+          )) {
+            if (
+              typeof row.id !== "string" ||
+              typeof row.rollout_path !== "string" ||
+              !row.rollout_path.trim()
+            ) {
+              if (strict) throw new Error("account_unavailable");
+              continue;
+            }
+            const key = row.id.toLowerCase();
+            if (!threads.has(key)) threads.set(key, { id: row.id, recorded: row.rollout_path });
+          }
+        }
+      } finally {
+        db.close();
+      }
+    } catch (error) {
+      if (strict) throw error;
+      // A busy or migrating database is not evidence the thread is absent.
+      retrySoon = true;
+    }
+  }
+  return retrySoon;
+}
+
+function matchesWriter(turn: Turn, lock: Stats): boolean {
+  // A lock file newer than the turn belongs to a client that opened it after
+  // the turn began, and the client that began it is gone.
+  const started = turn.startedAt === null ? Number.NaN : Date.parse(turn.startedAt);
+  return !Number.isFinite(started) || lock.mtimeMs <= started + CLOCK_SLACK_MS;
+}
+
+function displayTurn(turn: Turn | null | undefined, lock: Stats): ExternalTurn | null {
+  if (!turn?.open || !matchesWriter(turn, lock)) return null;
+  return {
+    status: "running",
+    startedAt: turn.startedAt,
+    ...(turn.id ? { turnId: turn.id } : {}),
+  };
+}
+
+/** Account handoff must not join a display scan, reuse a negative lookup or
+ * treat a failed read as an idle profile. A writer lock alone can be idle. */
+export async function activeAccountThreads(
+  home: string,
+  sqliteHome: string,
+  excluded: ReadonlySet<string>,
+) {
+  const active = new Set<string>();
+  try {
+    const locks = await lockFiles(home);
+    for (const [key, name] of locks) {
+      if (excluded.has(key) || !existingFileLeaseBusy(path.join(home, LOCK_DIRECTORY, name)))
+        locks.delete(key);
+    }
+    if (!locks.size) return active;
+    const redirected = pathIdentity(sqliteHome) !== pathIdentity(home);
+    const configured = redirected ? codex.databases(sqliteHome) : [];
+    const configuredFiles = new Set(configured.map(pathIdentity));
+    const defaultFiles = codex
+      .stateIndexFiles(home)
+      .filter((file) => !configuredFiles.has(pathIdentity(file)));
+    const threads: [string, Thread][] = [];
+    const seen = new Set<string>();
+    // An older client may still be using the default store. A row in one store
+    // cannot mask the preferred row in the other, even for the same thread ID.
+    for (const files of [configured, defaultFiles]) {
+      const indexed = new Map<string, Thread>();
+      readThreadIndex(files, [...locks.keys()], indexed, "account");
+      for (const [key, thread] of indexed) {
+        threads.push([key, thread]);
+        seen.add(key);
+      }
+    }
+    for (const [key, thread] of threads) {
+      if (active.has(key)) continue;
+      const lock = path.join(home, LOCK_DIRECTORY, locks.get(key)!);
+      const file = resolveRollout(
+        path.isAbsolute(thread.recorded) ? thread.recorded : path.join(home, thread.recorded),
+      );
+      if (!within(file, home)) throw new Error("account_unavailable");
+      const stat = await lstat(file);
+      if (!stat.isFile() || isReparseOrSymlink(file, stat)) throw new Error("account_unavailable");
+      if (isCompressedRollout(file)) continue;
+      const handle = await openSessionLog(file);
+      try {
+        const floor = Math.max(0, stat.size - MAX_SCAN_BYTES);
+        const latest = await latestTurnAsync(handle, stat.size, floor, "account");
+        const turn =
+          latest.turn ?? (floor > 0 ? projectedTurn(home, thread.id, floor, stat.size) : null);
+        const observed = rolloutIdentity(file, stat);
+        if (
+          !sameRollout(observed, file, await handle.stat()) ||
+          !sameRollout(observed, file, await lstat(file)) ||
+          latest.offset !== stat.size ||
+          (!turn && floor > 0)
+        )
+          throw new Error("account_unavailable");
+        if (turn?.open && existingFileLeaseBusy(lock) && matchesWriter(turn, lstatSync(lock)))
+          active.add(key);
+      } finally {
+        await handle.close();
+      }
+    }
+    if (!active.size && redirected && (!configured.length || seen.size !== locks.size))
+      throw new Error("account_unavailable");
+    return active;
   } catch {
-    return [];
+    throw new Error("account_unavailable");
   }
 }
 
@@ -959,11 +1062,14 @@ async function latestTurnAsync(
   handle: SessionLogSnapshot,
   size: number,
   floor: number,
+  purpose: "display" | "account" = "display",
 ): Promise<LatestTurn> {
-  const scan = latestTurnReads(size, floor, true);
+  const scan = latestTurnReads(size, floor, purpose === "display");
   let next = scan.next();
   while (!next.done)
-    next = scan.next(await readChunk(handle, next.value.position, next.value.length));
+    next = scan.next(
+      await readChunk(handle, next.value.position, next.value.length, purpose === "account"),
+    );
   return next.value;
 }
 

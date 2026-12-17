@@ -1,8 +1,8 @@
 import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
-import { sessionProviderDeclaration } from "@agentkib/web-client";
 import {
   homeSessionCopy,
   IconAction,
+  latestSessionSchedule,
   newSessionAgentOf,
   newSessionCopy,
   type NewSessionTarget,
@@ -10,6 +10,7 @@ import {
   requestReadStateRefresh,
   SessionActivityButton,
   SessionActivitiesProvider,
+  SessionHeaderIdentity,
   SessionHeaderStatus,
   SessionPanelToolbarEnd,
   subscribeSessionForegroundRefresh,
@@ -85,10 +86,11 @@ function WorkspaceShell() {
   const inDetail = creating || reading;
   const disabledSelection = sessionProviderPolicyDisabled(access, session.current?.agent);
   const [filesRequested, setFilesOpen] = useState(false);
+  const currentRoute =
+    reading && !!selected && pathname === `/sessions/${encodeURIComponent(selected)}`;
   const canShowFiles = reading && !!selected && !!access?.device?.files;
   // Navigation and selection can arrive in either order.
-  const filesOpen =
-    filesRequested && canShowFiles && pathname === `/sessions/${encodeURIComponent(selected)}`;
+  const filesOpen = filesRequested && canShowFiles && currentRoute;
   const [actionsOpen, setActionsOpen] = useState(false);
   const requestedActions = useRef<string | undefined>(undefined);
   const [logoutOpen, setLogoutOpen] = useState(false);
@@ -204,9 +206,9 @@ function WorkspaceShell() {
   }
   const copy = webLayoutCopy[locale];
   const status = sessionDisplayState(session, "web");
-  const activityCapabilities =
-    session.current?.id === selected
-      ? sessionProviderDeclaration(session.current.agent)?.activities
+  const headerSession =
+    currentRoute && !disabledSelection && session.current?.id === selected
+      ? session.current
       : undefined;
   const content = (
     <SessionPanelsContext
@@ -280,18 +282,35 @@ function WorkspaceShell() {
                 <ArrowLeft />
               </Button>
               <div className="min-w-0 flex-1 py-2">
-                <h1 className="truncate text-sm font-semibold" title={currentTitle}>
-                  {currentTitle}
-                </h1>
-                <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-                  <span className="max-w-[45%] truncate md:max-w-40" title={currentWorkspace?.path}>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <h1 className="min-w-0 truncate text-sm font-semibold" title={currentTitle}>
+                    {currentTitle}
+                  </h1>
+                  <SessionHeaderIdentity
+                    locale={locale}
+                    role={headerSession?.orchestration?.role}
+                  />
+                </div>
+                <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground [&>[role=status]]:max-w-full [&>[role=status]]:shrink-0 [&>[role=status]]:wrap-anywhere [&>[role=status]]:whitespace-normal">
+                  <span className="max-w-[35%] truncate md:max-w-40" title={currentWorkspace?.path}>
                     {currentWorkspace?.name}
                   </span>
                   <SessionHeaderStatus
                     locale={locale}
                     status={status}
                     reconnecting={session.streamReconnecting && !session.error}
-                    live={session.live?.sessionId === selected ? session.live : undefined}
+                    live={
+                      headerSession && session.live?.sessionId === selected
+                        ? session.live
+                        : undefined
+                    }
+                    schedule={
+                      headerSession
+                        ? latestSessionSchedule(selected, session.live, session.capabilities)
+                        : undefined
+                    }
+                    orchestration={headerSession?.orchestration}
+                    recheckQuota={() => void refresh(false, true)}
                   />
                 </div>
               </div>
@@ -340,8 +359,6 @@ function WorkspaceShell() {
                 <SessionActivityButton
                   sessionId={selected}
                   locale={locale}
-                  capabilities={activityCapabilities}
-                  live={session.live}
                   Button={Button}
                   variant="ghost"
                   className="session-panel-action size-11 rounded-lg p-0 text-muted-foreground aria-expanded:text-foreground sm:size-9"
@@ -598,5 +615,9 @@ function WorkspaceShell() {
       </Dialog>
     </SessionPanelsContext>
   );
-  return <SessionActivitiesProvider session={session}>{content}</SessionActivitiesProvider>;
+  return (
+    <SessionActivitiesProvider session={session} visible={currentRoute && !disabledSelection}>
+      {content}
+    </SessionActivitiesProvider>
+  );
 }

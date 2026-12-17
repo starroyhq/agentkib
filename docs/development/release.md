@@ -456,3 +456,11 @@ has been verified.
 
 ARM64 Windows and Linux packages remain preview-only until they have been
 verified on representative hardware.
+
+### macOS arm64 runner 饥荒应急
+
+发布工作流的 macOS arm64 包固定使用 `macos-15`。组织当前没有可用的 GitHub-hosted larger runner，不能把 `macos-15-xlarge` 作为工作流回退标签。`macos-14` arm64 已退役。
+
+如果 tag 发布中的 macOS arm64 job 因 hosted runner 饥荒被取消或排队丢弃，先在原 workflow run 上执行 **Re-run failed jobs**。原 run 已被丢弃时，取消仍在排队的同 tag run，再用 workflow dispatch 选择同一个 `release_tag` 重跑。preflight 会重新校验版本、tag 指向的 commit 和 `main` 祖先关系，签名、公证、产物名和发布校验保持原路径。
+
+不要重新创建 tag，也不要使用不同 commit 的 workflow dispatch。发布记录应保留原 run 和重跑 run 的链接。

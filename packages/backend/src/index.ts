@@ -115,6 +115,7 @@ import { routeLeadReports } from "./agents/lead-report-routing";
 import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
+import { workerCatalogSession } from "./orchestration/lane-host";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
 import { workerObserver } from "./orchestration-worker-observer";
@@ -219,7 +220,11 @@ import {
   SessionCatalogRead,
 } from "./session-catalog-stream";
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
-import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
+import {
+  SessionSnapshotHistory,
+  snapshotHistoryFromNativePage,
+  snapshotHistoryFromPage,
+} from "./session-snapshot-history";
 import {
   observeManagedCommandResolutions,
   retainManagedLedgerReaders,
@@ -260,6 +265,7 @@ import {
   readPreferences,
   parseQuotaPreferences,
   normalizeQuotaPreferences,
+  requestFollowUpPreference,
 } from "./preferences";
 import {
   refreshReceipt,
@@ -270,7 +276,6 @@ import {
   type DiscoveryPlan,
   type InspectedWorkspace,
 } from "./workspaces";
-
 import {
   BACKEND_INITIALIZE,
   BACKEND_PREFERENCES,
@@ -333,9 +338,9 @@ export class TypeScriptBackend {
   #catalogIndex = () => this.#sessionIndex?.generation();
   #catalogRead = new SessionCatalogRead(this.#catalogScope, this.#catalogIndex);
   #catalogCheckoutWork?: CatalogCheckoutWork;
-  #catalogChanged(reason: CatalogInvalidationReason, full = true) {
+  #catalogChanged(reason: CatalogInvalidationReason, full = true, activity = false) {
     recordCatalogInvalidation(reason, full ? "full" : "reconcile");
-    if (reason !== "read-state") this.#catalogRead.invalidate();
+    if (reason !== "read-state") this.#catalogRead.invalidate(activity);
     this.#sessionStream?.invalidateCatalog(reason === "read-state" ? reason : full);
   }
   #webRead?: WebReadRequests;
@@ -378,14 +383,15 @@ export class TypeScriptBackend {
     readonly projectAgentPlatform?: NodeJS.Platform,
   ) {}
 
-  launchClaudeLogin(scope?: string) {
+  launchClaudeLogin(scope?: string, check?: () => void) {
     if (!this.#claudeManaged) throw new Error("backend-not-ready");
-    return this.#claudeManaged.launchLogin(scope);
+    return this.#claudeManaged.launchLogin(scope, check);
   }
-
   requestAgentAccount = (input: LocalAgentAccountRequest) =>
-    requestHostProviderAccount(input, this, this.#stopping ? undefined : this.#providerPolicy);
-
+    this.#withWebRead(({ sessionProviders }) => {
+      const policy = this.#stopping ? undefined : this.#providerPolicy;
+      return requestHostProviderAccount(input, this, policy, sessionProviders.get(input.agent));
+    });
   async applyClaudeLoginRecovery(scope: string, generation: string, id: string) {
     return (await this.#claudeManaged?.applyLoginRecovery(scope, generation, id)) ?? false;
   }
@@ -1377,9 +1383,10 @@ export class TypeScriptBackend {
             signal.throwIfAborted();
             live.subagents = subagents;
             // Cache the native events. Availability and opaque references are projected on each read.
-            const { workerDispatchAdapter } = sentAttachments;
             const project = (page: unknown) =>
-              snapshotHistoryFromPage(page, dataDir, sessionId, workerDispatchAdapter);
+              page && typeof page === "object" && !Array.isArray(page)
+                ? snapshotHistoryFromNativePage(page as Record<string, unknown>)
+                : snapshotHistoryFromNativePage({});
             const readNativeHistory = async () =>
               project(
                 await this.#requestHostSession({
@@ -1466,6 +1473,7 @@ export class TypeScriptBackend {
           },
           this.#catalogScope,
           (updates, scope) => this.#catalogRead.continuationChanged(updates, scope),
+          this.#catalogRead.activityRevision,
         );
         this.#remoteAgent = RemoteAgent.open(
           dataDir,
@@ -1919,6 +1927,8 @@ export class TypeScriptBackend {
           "ja-JP",
         ]);
       }
+      case RUNTIME_METHODS.sendWhileRunningPreference:
+        return requestFollowUpPreference(this.#dataDir, params);
       case RUNTIME_METHODS.setThemePreference:
         return this.#setChoice(params, "theme_preference", ["system", "light", "dark"]);
       case RUNTIME_METHODS.setAccentThemePreference:
@@ -2589,21 +2599,11 @@ export class TypeScriptBackend {
     const claudeHostState = new ClaudeHostStateStore(dataDir, claudeBootId);
     const dsh = (sessionId: string) =>
       this.#dshBridge?.handles(sessionId) ? this.#dshBridge : null;
-    const session = (sessionId: string) => {
-      const summary = store.sessions.get(sessionId);
-      if (summary)
-        return {
-          agent: summary.agent,
-          workspaceId: summary.workspace_id,
-          title: summary.title ?? null,
-        };
-      const claude =
-        this.#claudeManaged?.managedWorkspace(sessionId) ??
-        this.#claudeBridge?.workspaceOf(sessionId);
-      if (claude) return { agent: "claude-code", workspaceId: claude, title: null };
-      const codex = this.#webRead?.managedWorkspace(sessionId);
-      return codex ? { agent: "codex", workspaceId: codex, title: null } : null;
-    };
+    const session = workerCatalogSession(
+      store,
+      (id) => this.#claudeManaged?.managedWorkspace(id) ?? this.#claudeBridge?.workspaceOf(id),
+      (id) => this.#webRead?.managedWorkspace(id),
+    );
     const live: LaneHost["live"] = async (sessionId, intent) => {
       const bridge = dsh(sessionId);
       if (bridge) return this.#withWebRead((owner) => owner.dshQueueLive(sessionId));
@@ -2672,6 +2672,12 @@ export class TypeScriptBackend {
       },
       session,
       live,
+      workerReads: {
+        antigravity: (id, workspaceId, limit) =>
+          (
+            this.#webRead?.antigravitySessionProvider() as AntigravitySessionProvider | undefined
+          )?.workerReadSnapshot(id, workspaceId, limit),
+      },
       sessionSettings: async (value) => (await this.#requestTypedSession(value, "worker")).result,
       sessionSettingsSummary: (id, source) =>
         this.#withWebRead((owner) =>
@@ -2917,6 +2923,7 @@ export class TypeScriptBackend {
             () => this.#scope.registry(store.workspaces, this.#dataDir!, { unambiguous: true }),
             (params, selection) => this.#readCatalog(params, selection),
             (rows, readerScope, source) => this.#readStates!.project(rows, readerScope, source),
+            this.#catalogRead.activityRevision,
           ),
       },
       { ...host, scope: host.scope },
@@ -3373,11 +3380,7 @@ export class TypeScriptBackend {
       const pinned = this.#sessionPins?.project(withRoles) ?? withRoles;
       const organized = claude.projectLocalTitles(pinned);
       finishCatalogReadStage("projection", projectionStartedAt);
-      return {
-        ...catalog,
-        ...orchestration,
-        sessions: organized,
-      };
+      return { ...catalog, ...orchestration, sessions: organized };
     });
   }
 
@@ -3460,7 +3463,7 @@ export class TypeScriptBackend {
             this.#publishSession(sessionId, type, payload, live, item),
           (sessionId) => this.#sessionStream?.hasSubscribers(sessionId) ?? false,
           this.#sessionIndex,
-          () => this.#catalogChanged("session-publish", false),
+          (activity) => this.#catalogChanged("session-publish", false, activity === "activity"),
           this.#claudeSessionProvider,
           this.#dshSessionProvider,
           this.#workerObserver.controlled,
@@ -3633,14 +3636,12 @@ export class TypeScriptBackend {
       throw new Error("session-unavailable");
     return result;
   }
-
   #setChoice(params: Record<string, unknown>, key: string, values: string[]): unknown {
     if (typeof params.preference !== "string" || !values.includes(params.preference))
       invalid(`Invalid ${key}`);
     writePreference(this.#dataDir!, key, params.preference);
     return this.#preferences();
   }
-
   #usesStreamSubagents(live: Record<string, unknown>): boolean {
     return (
       live.executionMode === "claude-managed" ||

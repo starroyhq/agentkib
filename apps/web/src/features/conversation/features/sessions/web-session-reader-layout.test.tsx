@@ -242,75 +242,111 @@ it("prevents the resizable conversation wrapper from adding a second vertical sc
   expect(view.viewport).not.toContainElement(composer);
 });
 
-it("restores the transcript file preview after returning from an activity", async () => {
-  vi.stubGlobal("matchMedia", (query: string) => ({
-    matches: query === "(min-width: 1280px)",
-    addEventListener() {},
-    removeEventListener() {},
-  }));
-  const output = {
-    id: "activity-output",
-    name: "activity.txt",
-    kind: "file",
-    mime: "text/plain",
-    size: 10,
-    modifiedAt: "2026-12-01T00:00:00Z",
-    revision: "activity-1",
-    previewKind: "text",
-  } satisfies ArtifactEntry;
-  const referenced = { ...output, id: "reference", name: "report.txt", revision: "report-1" };
-  const client = new WebClient();
-  const request = vi.spyOn(client, "request").mockImplementation(async (path) => {
-    if (path === "files/workspaces") return { workspaces: [{ id: "workspace", name: "Project" }] };
-    if (path.startsWith("artifacts/resolve?")) return { artifact: referenced };
-    if (path.startsWith("artifacts?")) return { artifacts: [output] };
-    if (path.startsWith("files/text?"))
-      return { text: path.includes("artifactId=reference") ? "Referenced file" : "Activity file" };
-    throw new Error(`Unexpected request: ${path}`);
-  });
-  state = {
-    ...state,
-    client,
-    access: {
-      ...state.access!,
-      status: "approved",
-      device: { ...state.access?.device, files: true },
-    },
-    current: { ...state.current!, availability: "readable", workspace_id: "workspace" },
-    page: { ...state.page!, events: [item("path", "Report: \`src/report.txt\`")] },
-  } as Session;
-  function ReaderWithPanels() {
-    const [filesOpen, setFilesOpen] = useState(false);
-    return (
-      <SessionActivitiesProvider session={state}>
-        <SessionPanelsContext
-          value={{ filesOpen, setFilesOpen, actionsOpen: false, setActionsOpen: vi.fn() }}
-        >
-          <SessionActivityButton Button={Button} sessionId={state.selected} locale={state.locale} />
-          <SessionReader />
-        </SessionPanelsContext>
-      </SessionActivitiesProvider>
-    );
-  }
+it.each([760, 840])(
+  "keeps activities in the conversation and restores the previous file at %ipx",
+  async (width) => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+      return this.id === "conversation" ? width : 0;
+    });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(min-width: 1280px)",
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    const output = {
+      id: "activity-output",
+      name: "activity.txt",
+      kind: "file",
+      mime: "text/plain",
+      size: 10,
+      modifiedAt: "2026-12-01T00:00:00Z",
+      revision: "activity-1",
+      previewKind: "text",
+    } satisfies ArtifactEntry;
+    const referenced = { ...output, id: "reference", name: "report.txt", revision: "report-1" };
+    const client = new WebClient();
+    const request = vi.spyOn(client, "request").mockImplementation(async (path) => {
+      if (path === "files/workspaces")
+        return { workspaces: [{ id: "workspace", name: "Project" }] };
+      if (path.startsWith("artifacts/resolve?")) return { artifact: referenced };
+      if (path.startsWith("artifacts?")) return { artifacts: [output] };
+      if (path.startsWith("files/text?"))
+        return {
+          text: path.includes("artifactId=reference") ? "Referenced file" : "Activity file",
+        };
+      throw new Error(`Unexpected request: ${path}`);
+    });
+    state = {
+      ...state,
+      client,
+      access: {
+        ...state.access!,
+        status: "approved",
+        device: { ...state.access?.device, files: true },
+      },
+      current: { ...state.current!, availability: "readable", workspace_id: "workspace" },
+      page: { ...state.page!, events: [item("path", "Report: \`src/report.txt\`")] },
+    } as Session;
+    function ReaderWithPanels() {
+      const [filesOpen, setFilesOpen] = useState(false);
+      return (
+        <SessionActivitiesProvider session={state}>
+          <SessionPanelsContext
+            value={{ filesOpen, setFilesOpen, actionsOpen: false, setActionsOpen: vi.fn() }}
+          >
+            <SessionActivityButton
+              Button={Button}
+              sessionId={state.selected}
+              locale={state.locale}
+            />
+            <SessionReader />
+          </SessionPanelsContext>
+        </SessionActivitiesProvider>
+      );
+    }
 
-  render(<ReaderWithPanels />);
-  await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: "src/report.txt" }));
-  });
-  expect(screen.getByText("Referenced file")).toBeVisible();
-  request.mockClear();
-  fireEvent.click(screen.getByRole("button", { name: "Session activities" }));
-  await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: "activity.txt" }));
-  });
-  expect(screen.getByText("Activity file")).toBeVisible();
-  await act(async () => {
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-  });
-  expect(screen.getByText("Referenced file")).toBeVisible();
-  expect(
-    request.mock.calls.filter(([path]) =>
-      /^(artifacts\/resolve|files\/text.*artifactId=reference)/.test(path),
-    ),
-  ).toHaveLength(0);
-});
+    render(<ReaderWithPanels />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "src/report.txt" }));
+    });
+    expect(screen.getByText("Referenced file")).toBeVisible();
+    request.mockClear();
+    const toggle = screen.getByRole("button", { name: "Session activities" });
+    if (width === 760) fireEvent.click(toggle);
+    const list = screen.getByRole(width === 760 ? "dialog" : "complementary", {
+      name: "Session activities",
+    });
+    expect(document.getElementById("conversation")).toContainElement(list);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "activity.txt" }));
+    });
+    expect(screen.getByText("Activity file")).toBeVisible();
+    if (width === 760) {
+      expect(list).not.toBeInTheDocument();
+      fireEvent.click(toggle);
+      fireEvent.keyDown(screen.getByRole("dialog", { name: "Session activities" }), {
+        key: "Escape",
+      });
+      expect(toggle).toHaveFocus();
+      expect(screen.queryByRole("dialog", { name: "Session activities" })).toBeNull();
+      expect(screen.getByText("Activity file")).toBeVisible();
+    } else
+      expect(screen.getByRole("button", { name: "activity.txt" })).toHaveAttribute(
+        "aria-current",
+        "true",
+      );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    });
+    expect(screen.getByText("Referenced file")).toBeVisible();
+    if (width === 840)
+      expect(screen.getByRole("button", { name: "activity.txt" })).not.toHaveAttribute(
+        "aria-current",
+      );
+    expect(
+      request.mock.calls.filter(([path]) =>
+        /^(artifacts\/resolve|files\/text.*artifactId=reference)/.test(path),
+      ),
+    ).toHaveLength(0);
+  },
+);

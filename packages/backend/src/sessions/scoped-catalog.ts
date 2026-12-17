@@ -15,18 +15,20 @@ import type { BackendStore } from "../store";
 import { catalogAliasOwners, retainCatalogAliases } from "./catalog-aliases";
 import { CATALOG_LEAD_SUMMARIES, type CatalogLeadSummaries } from "./catalog-lead-summaries";
 import { catalogLinkScope } from "./catalog-link-scope";
+import { recentCatalogRows } from "./catalog-window";
 
 export interface CatalogSelection {
   workspaces: ReadonlySet<string>;
   agents?: ReadonlySet<string>;
 }
 
-export function requestScopedCatalog(
+export async function requestScopedCatalog(
   request: Record<string, unknown>,
   claim: SessionScopeClaim,
   registry: () => ScopeRegistry,
   read: (params: Record<string, unknown>, selection: CatalogSelection) => Promise<unknown>,
   project: (rows: unknown[], readerScope: string, observationSource: string) => unknown[],
+  activityRevision: () => number,
 ): Promise<ScopedSessionReply> {
   const { params, readerScope, caller } = catalogRequestParams(request);
   if (Object.keys(params).length !== 1) invalidParams("Invalid catalog parameters");
@@ -35,7 +37,8 @@ export function requestScopedCatalog(
     claim.workspaces === "registered" ? claim.workspaces : [...claim.workspaces].sort(),
     claim.agents ? [...claim.agents].sort() : null,
   ]);
-  return readScopedCatalog(claim, registry, async (workspaces, agents) => {
+  const activity = activityRevision();
+  const reply = await readScopedCatalog(claim, registry, async (workspaces, agents) => {
     recordCatalogRead(caller ?? "remote");
     const result = await read(params, { workspaces, agents });
     if (!readerScope || !isCatalogRecord(result) || !Array.isArray(result.sessions)) return result;
@@ -47,6 +50,8 @@ export function requestScopedCatalog(
     finishCatalogReadStage("projection", startedAt);
     return projected;
   });
+  if (activity !== activityRevision()) throw new Error(REMOTE_ERROR_CODES.catalogStaleDetail);
+  return reply;
 }
 
 /** A proof describes the registry at the same instant as the filtered reply. */
@@ -80,10 +85,16 @@ export async function readScopedCatalog(
       after.digest === before.digest
     ) {
       if ("error" in outcome) throw outcome.error;
+      // Apply the window after checking the claimed workspaces and providers.
+      const result = projectCatalog(
+        outcome.result,
+        { workspaces, agents },
+        after.workspaces,
+        new Map(),
+      );
       return {
         scope: { boot, registry: revision, attribution, workspaces: [...workspaces] },
-        // A scoped read may skip other workspaces before constructing its catalog.
-        result: projectCatalog(outcome.result, { workspaces, agents }, after.workspaces, new Map()),
+        result: { ...result, sessions: recentCatalogRows(result.sessions) },
       };
     }
     if (boot !== before.boot) break;

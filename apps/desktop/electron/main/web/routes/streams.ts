@@ -3,6 +3,7 @@ import {
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   REMOTE_ROUTE,
+  SEND_WHILE_RUNNING_CHANGED,
   claudeUpdateSummariesRequested,
   withoutClaudeUpdateStreamSummary,
   withoutClaudeUpdateSummaries,
@@ -168,6 +169,7 @@ export async function handleStreams(
     let processing = false;
     let readyCursor: string | undefined;
     let controlChangedPending = false;
+    let followUpChangedPending = false;
     const catalogChanges = new CatalogChanges();
     let taskSummaryVersion: string | undefined;
     let queuedBytes = 0;
@@ -206,6 +208,7 @@ export async function handleStreams(
       hub.off("catalog-invalidated", catalogChanged);
       hub.off("unavailable", unavailable);
       svc.controlEvents.off("changed", controlChanged);
+      svc.controlEvents.off(SEND_WHILE_RUNNING_CHANGED, followUpChanged);
       svc.streams.delete(res);
       if (subscriptionId) void hub.unsubscribe(subscriptionId).catch(() => undefined);
     };
@@ -417,6 +420,12 @@ export async function handleStreams(
           // Readiness must name the last frame preceding the marker.
           if (readyCursor) readyCursor = value.cursor;
         }
+        if (followUpChangedPending && !closed) {
+          followUpChangedPending = false;
+          const device = authorized();
+          if (svc.isFullAccess(device) && device.settings && svc.controlsEnabled(undefined, device))
+            await write(`event: ${SEND_WHILE_RUNNING_CHANGED}\ndata: {}\n\n`);
+        }
         if (controlChangedPending && !closed) {
           controlChangedPending = false;
           // A global receipt wakeup must not disclose another session's id.
@@ -462,7 +471,11 @@ export async function handleStreams(
         processing = false;
         if (
           !closed &&
-          (queue.length || controlChangedPending || catalogChanges.pending || readyCursor)
+          (queue.length ||
+            controlChangedPending ||
+            followUpChangedPending ||
+            catalogChanges.pending ||
+            readyCursor)
         )
           void flush();
       }
@@ -480,6 +493,11 @@ export async function handleStreams(
     const controlChanged = (changedSessionId: string) => {
       if (closed || (sessionId && changedSessionId !== sessionId)) return;
       controlChangedPending = true;
+      void flush();
+    };
+    const followUpChanged = () => {
+      if (closed || !ready || sessionId) return;
+      followUpChangedPending = true;
       void flush();
     };
     const catalogChanged = (event?: SessionStreamEvent) => {
@@ -512,6 +530,7 @@ export async function handleStreams(
     res.once("finish", cleanup);
     hub.on("unavailable", unavailable);
     svc.controlEvents.on("changed", controlChanged);
+    svc.controlEvents.on(SEND_WHILE_RUNNING_CHANGED, followUpChanged);
 
     try {
       const subscription = await hub.subscribe(

@@ -238,9 +238,31 @@ export function discardUnstartedWorkerTask(
   laneId: string,
   requestId: string,
 ): void {
+  const reviewTable = database
+    .prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='orchestration_worker_reviews'",
+    )
+    .get();
+  if (!reviewTable) {
+    database
+      .prepare(
+        "DELETE FROM orchestration_worker_tasks WHERE lead_id=? AND lane_id=? AND request_id=? AND turn_id IS NULL",
+      )
+      .run(leadId, laneId, requestId);
+    return;
+  }
   database
     .prepare(
-      "DELETE FROM orchestration_worker_tasks WHERE lead_id=? AND lane_id=? AND request_id=? AND turn_id IS NULL",
+      `DELETE FROM orchestration_worker_tasks
+       WHERE lead_id=? AND lane_id=? AND request_id=? AND turn_id IS NULL
+         AND NOT (
+           source='host-forwarded' AND EXISTS (
+             SELECT 1 FROM orchestration_worker_reviews review
+             WHERE review.lead_id=orchestration_worker_tasks.lead_id
+               AND review.finished_at IS NULL
+               AND json_extract(review.record,'$.delivery.requestId')=orchestration_worker_tasks.request_id
+           )
+         )`,
     )
     .run(leadId, laneId, requestId);
 }

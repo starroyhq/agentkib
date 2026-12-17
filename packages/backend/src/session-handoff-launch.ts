@@ -383,11 +383,15 @@ export async function launchClaudeLoginTerminal(
   cwd: string,
   commands: Commands,
   env: NodeJS.ProcessEnv,
+  check?: () => void,
 ): Promise<{ terminal: string }> {
-  return launchAccountTerminal(commands, env, () => ({
-    executable,
-    arguments: ["auth", "login"],
-    cwd,
-    environment: { CLAUDE_CONFIG_DIR: configDirectory },
-  }));
+  return launchAccountTerminal(commands, env, () => {
+    check?.();
+    return {
+      executable,
+      arguments: ["auth", "login"],
+      cwd,
+      environment: { CLAUDE_CONFIG_DIR: configDirectory },
+    };
+  });
 }

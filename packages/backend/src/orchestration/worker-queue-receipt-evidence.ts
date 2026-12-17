@@ -46,13 +46,22 @@ export function workerQueueEvidence(
     for (const item of state.work) {
       if (item.kind !== "queue") continue;
       const origin = item.originRequestId;
+      const reviewOrigin =
+        isObject(item.workerReview) && identifier(item.workerReview.requestId)
+          ? item.workerReview.requestId
+          : undefined;
       const device = item.originDeviceId;
       const id = item.id;
       const execution = item.requestId;
-      if (origin === requestId && device === deviceId && identifier(id) && identifier(execution))
+      if (
+        (origin === requestId || reviewOrigin === requestId) &&
+        device === deviceId &&
+        identifier(id) &&
+        identifier(execution)
+      )
         result.original.push({ id, origin, device, execution });
-      else if (origin === requestId) result.complete = false;
-      else if (executionId && [origin, id, execution].includes(executionId))
+      else if (origin === requestId || reviewOrigin === requestId) result.complete = false;
+      else if (executionId && [origin, reviewOrigin, id, execution].includes(executionId))
         result.conflicts.push(executionId);
     }
   }
@@ -63,6 +72,21 @@ export function workerQueueEvidence(
       .prepare(`SELECT 1 FROM worker_dispatch_queue_items
       WHERE dispatch_id<>? AND (dispatch_id=? OR steer_request_id=? OR (worker_id=? AND work_id=?))`)
       .get(requestId, executionId, executionId, sessionId, executionId)
+  )
+    result.conflicts.push(executionId);
+  if (
+    executionId &&
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_dispatches'").get() &&
+    db
+      .prepare(`SELECT 1
+        FROM worker_dispatches AS dispatch
+        LEFT JOIN managed_commands AS command ON command.request_id=dispatch.request_id
+        WHERE dispatch.request_id<>? AND dispatch.worker_id=? AND dispatch.device_id=?
+          AND (dispatch.request_id=? OR
+            json_extract(command.result,'$.queuedSubmission.requestId')=? OR
+            json_extract(command.result,'$.queuedSubmission.id')=?)
+        LIMIT 1`)
+      .get(requestId, sessionId, deviceId, executionId, executionId, executionId)
   )
     result.conflicts.push(executionId);
   return result;

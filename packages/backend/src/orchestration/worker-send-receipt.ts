@@ -132,11 +132,8 @@ export async function readWorkerSendReceipt(
   const reviewFingerprint = workerReviewRequestFingerprint(requestId);
   const scoped = {
     ...scope,
-    // Existing deployments can have receipts predating execution-mode evidence.
-    ...(reviewFingerprint ||
-    (original && "executionMode" in original && typeof original.executionMode === "string")
-      ? { agent: lane.agent ?? ("codex" as const) }
-      : {}),
+    // Compatibility: Missing execution-mode evidence stays unknown.
+    agent: lane.agent ?? ("codex" as const),
     source: reviewFingerprint ? ("host-forwarded" as const) : ("worker-send" as const),
   };
   const matches = (value: unknown, recorded: NonNullable<typeof initial>["dispatch"]) =>

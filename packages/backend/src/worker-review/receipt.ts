@@ -83,11 +83,11 @@ function observe(
   if (
     row.device_id !== deviceId ||
     row.session_id !== worker.sessionId ||
-    row.phase !== "resolved" ||
-    typeof row.evidence !== "string" ||
-    typeof row.result !== "string"
+    typeof row.evidence !== "string"
   )
     return;
+  if (row.phase !== "resolved" || typeof row.result !== "string")
+    return { identity: JSON.stringify([identity, row]), receipt: { status: "pending" } };
   const evidence: unknown = JSON.parse(row.evidence);
   const ack: unknown = JSON.parse(row.result);
   if (!isObject(evidence) || !isObject(ack)) return;

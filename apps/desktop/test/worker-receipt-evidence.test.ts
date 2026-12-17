@@ -41,6 +41,36 @@ describe("original Worker operation receipt evidence", () => {
     );
   });
 
+  it("requires the native queue turn and revision to match the admitted request", () => {
+    const nativeAttempt = {
+      ...attempt,
+      operation: "queue-add" as const,
+      executionMode: "codex-managed",
+      turnId: "turn-1",
+      expectedRevision: 7,
+    };
+    const nativeAck = {
+      ...accepted,
+      executionMode: nativeAttempt.executionMode,
+      turnId: nativeAttempt.turnId,
+      expectedRevision: nativeAttempt.expectedRevision,
+      controlOutcome: "accepted",
+      status: "queued",
+    };
+    const dispatch = { status: "queued", nativeQueue: true };
+    expect(classifyWorkerReceipt(nativeAttempt, nativeAck, dispatch)).toBe("accepted");
+    expect(
+      classifyWorkerReceipt(nativeAttempt, { ...nativeAck, turnId: "turn-other" }, dispatch),
+    ).toBe("unknown");
+    expect(
+      classifyWorkerReceipt(
+        nativeAttempt,
+        { ...nativeAck, expectedRevision: nativeAttempt.expectedRevision + 1 },
+        dispatch,
+      ),
+    ).toBe("unknown");
+  });
+
   it.each([
     ["a reported delivery", rejected, "sent"],
     ["a refusal", accepted, "not-dispatched"],

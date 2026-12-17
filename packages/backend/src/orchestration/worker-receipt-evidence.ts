@@ -18,6 +18,8 @@ type Attempt = {
   runtimeBootId: string;
   operation: WorkerReceiptOperation;
   executionMode: string;
+  turnId?: string;
+  expectedRevision?: number;
 };
 
 export type DispatchEvidence = {
@@ -73,6 +75,16 @@ export function classifyWorkerReceipt(
     return "unknown";
 
   const { operation, requestId, sessionId } = attempt;
+  if (dispatch.nativeQueue && operation === "queue-add") {
+    if (
+      typeof attempt.turnId !== "string" ||
+      !attempt.turnId ||
+      !Number.isSafeInteger(attempt.expectedRevision) ||
+      (ack.turnId !== undefined && ack.turnId !== attempt.turnId) ||
+      (ack.expectedRevision !== undefined && ack.expectedRevision !== attempt.expectedRevision)
+    )
+      return "unknown";
+  }
   const { item, status } = dispatch;
   const { accepted, completed, completionObserved, controlOutcome, outcome, queuedSubmission } =
     ack;

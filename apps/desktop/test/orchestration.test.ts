@@ -3428,6 +3428,7 @@ describe("Worker control outcomes", () => {
             operation: conflict === "operation" ? "queue-add" : "send",
             workspaceId: conflict === "workspace" ? "w2" : "w1",
             runtimeBootId,
+            executionMode: "antigravity-acp-managed",
           },
         );
         dispatchManagedCommand(root, id);
@@ -3611,7 +3612,7 @@ describe("Worker control outcomes", () => {
     { recorded: "steer", reconciled: null, queued: false, outcome: "unknown" },
     { recorded: "send", reconciled: "queue-add", queued: false, outcome: "unknown" },
     { recorded: "send", reconciled: "send", queued: false, outcome: "accepted" },
-    { recorded: "queue-add", reconciled: null, queued: true, outcome: "accepted" },
+    { recorded: "queue-add", reconciled: null, queued: true, outcome: "unknown" },
   ] as const)(
     "checks receipt operation ($recorded, reconciled: $reconciled, queued: $queued)",
     async ({ recorded, reconciled, queued, outcome }) => {
@@ -3621,21 +3622,26 @@ describe("Worker control outcomes", () => {
       const orchestration = service(lanes, root);
       await assignWorker(orchestration);
       if (queued) lives.set(WORKER, { status: "running", queueEnabled: true, turnId: "busy" });
-      const control = vi.fn<LaneHost["control"]>(async ({ requestId, operation }) => {
-        expect(operation).toBe(queued ? "queue-add" : "send");
-        claimManagedCommand(root, String(requestId), WORKER, "fixture", DEVICE, {
-          operation: recorded,
-          workspaceId: "w1",
-        });
-        dispatchManagedCommand(root, String(requestId));
-        if (!reconciled)
-          finishManagedCommand(root, String(requestId), {
-            accepted: true,
-            controlOutcome: "accepted",
-            ...(queued && { status: "queued" }),
+      const control = vi.fn<LaneHost["control"]>(
+        async ({ requestId, operation, runtimeBootId }) => {
+          expect(operation).toBe(queued ? "queue-add" : "send");
+          claimManagedCommand(root, String(requestId), WORKER, "fixture", DEVICE, {
+            operation: recorded,
+            workspaceId: "w1",
+            executionMode: "codex-managed",
+            runtimeBootId,
           });
-        return { accepted: false, controlOutcome: "unknown" };
-      });
+          dispatchManagedCommand(root, String(requestId));
+          if (!reconciled)
+            finishManagedCommand(root, String(requestId), {
+              accepted: true,
+              controlOutcome: "accepted",
+              runtimeBootId,
+              ...(queued && { status: "queued" }),
+            });
+          return { accepted: false, controlOutcome: "unknown" };
+        },
+      );
       lanes.control = control;
       if (reconciled)
         lanes.workerReceipt = vi.fn(async (receipt) => {
@@ -3646,6 +3652,7 @@ describe("Worker control outcomes", () => {
               controlOutcome: "accepted",
               requestId,
               sessionId: WORKER,
+              runtimeBootId: "boot",
             });
           return {
             ...(receipt as Record<string, unknown>),

@@ -174,6 +174,11 @@ export function workerReceiptVerdict(
     return "unknown";
   const operation = readWorkerReceiptOperation(receipt.operation);
   const { runtimeBootId, executionMode, workspaceId } = receipt;
+  const native = nativeQueueReceipt(receipt);
+  const turnId = typeof receipt.turnId === "string" ? receipt.turnId : undefined;
+  const expectedRevision = Number.isSafeInteger(receipt.expectedRevision)
+    ? Number(receipt.expectedRevision)
+    : undefined;
   // A settled refusal can permit another review attempt. It must also attest to
   // the currently registered task, even when the dispatch projection survives.
   if (
@@ -186,16 +191,25 @@ export function workerReceiptVerdict(
   if (
     operation &&
     scope.agent &&
-    (!dispatch ||
+    ((!dispatch && !native) ||
       !workerReceiptMode(scope.agent, executionMode) ||
       typeof runtimeBootId !== "string" ||
       !runtimeBootId.trim() ||
       ack.runtimeBootId !== runtimeBootId)
   )
     return "unknown";
+  if (operation && scope.source === "host-forwarded" && !dispatch) return "unknown";
+  if (
+    ack.status === "waiting-for-owner" &&
+    ((executionMode !== "codex-managed" && executionMode !== "codex-follower") ||
+      operation !== "send" ||
+      !dispatch ||
+      (ack.reason !== undefined && ack.reason !== REMOTE_ERROR_CODES.codexWaitingForOwner))
+  )
+    return "unknown";
   if (
     operation &&
-    dispatch &&
+    (dispatch || native) &&
     typeof runtimeBootId === "string" &&
     typeof executionMode === "string" &&
     typeof workspaceId === "string" &&
@@ -205,9 +219,26 @@ export function workerReceiptVerdict(
     !(operation === "send" && ack.status === "queued")
   )
     return classifyWorkerReceipt(
-      { ...scope, workspaceId, runtimeBootId, executionMode, operation, deviceId: scope.deviceId },
+      {
+        ...scope,
+        workspaceId,
+        runtimeBootId,
+        executionMode,
+        operation,
+        deviceId: scope.deviceId,
+        ...(turnId !== undefined && { turnId }),
+        ...(expectedRevision !== undefined && { expectedRevision }),
+      },
       { ...ack, runtimeBootId },
-      { ...dispatch, nativeQueue: nativeQueueReceipt(receipt) },
+      {
+        ...(dispatch ?? {
+          operation,
+          source: scope.source ?? "worker-send",
+          taskSource: null,
+          status: receipt.status,
+        }),
+        nativeQueue: native,
+      },
     );
   if (
     receipt.status === "not-dispatched" &&

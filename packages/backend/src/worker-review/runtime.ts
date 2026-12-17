@@ -103,6 +103,7 @@ type WorkerReviewAccess = {
 export class WorkerReviewRuntime {
   readonly pump: WorkerReviewDeliveryPump;
   readonly #nextQuotaProbe = new Map<string, number>();
+  readonly #sessionAvailability = new Map<string, boolean>();
 
   constructor(
     private readonly registry: LeadRegistry,
@@ -195,15 +196,17 @@ export class WorkerReviewRuntime {
     return (
       !this.options.closed() &&
       this.options.enabledLead(lead.sessionId) &&
-      Object.values(review.participants).every((participant) =>
-        lead.lanes.some(
-          (lane) =>
-            lane.id === participant.laneId &&
-            lane.sessionId === participant.sessionId &&
-            lane.workspaceId === participant.workspaceId &&
-            (lane.agent ?? "codex") === (participant.agent ?? "codex") &&
-            this.options.inAssignedWorkspace(lane),
-        ),
+      Object.values(review.participants).every(
+        (participant) =>
+          this.#sessionAvailability.get(participant.sessionId) !== false &&
+          lead.lanes.some(
+            (lane) =>
+              lane.id === participant.laneId &&
+              lane.sessionId === participant.sessionId &&
+              lane.workspaceId === participant.workspaceId &&
+              (lane.agent ?? "codex") === (participant.agent ?? "codex") &&
+              this.options.inAssignedWorkspace(lane),
+          ),
       )
     );
   }
@@ -239,6 +242,8 @@ export class WorkerReviewRuntime {
     });
     if (pause && pause !== "lead-usage-limit") return ready("paused");
     const { live, reason } = await this.options.readState(worker.sessionId);
+    if (live !== null || this.#sessionAvailability.has(worker.sessionId))
+      this.#sessionAvailability.set(worker.sessionId, live !== null);
     const current = this.registry.get(review.leadId);
     if (!current || !this.validAssignment(current, review)) return { state: "removed" };
     const currentPause = reviewLeadPause(current);

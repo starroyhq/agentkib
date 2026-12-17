@@ -289,7 +289,8 @@ export function workerControlResult(
         if (phase !== "unknown" && isObject(receipt.ack))
           reason =
             workerToolReason(receipt.ack.error) ?? workerToolReason(receipt.ack.reason) ?? reason;
-        if (isObject(receipt.ack)) reasonDetail = workerToolReason(receipt.ack.reasonDetail);
+        if (phase !== "unknown" && isObject(receipt.ack))
+          reasonDetail = workerToolReason(receipt.ack.reasonDetail);
       }
     } catch {
       // A missing or unreadable receipt cannot prove that the original call was refused.

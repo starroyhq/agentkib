@@ -5,6 +5,7 @@ import type { JsonSchemaType, JsonSchemaValidator } from "@modelcontextprotocol/
 import type { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { createLeadCallerWait, type LeadCallerWait } from "./orchestration/caller-wait";
+import { deliverWorkerRead } from "./orchestration/worker-read-delivery";
 
 export type EndpointTool = {
   name: string;
@@ -38,6 +39,26 @@ type Connection = {
 };
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
+
+function workerSendOutcomeNote(name: string, result: EndpointResult): string | undefined {
+  if (name !== "worker_send" || !result.isError) return;
+  try {
+    const ack: unknown = JSON.parse(result.text);
+    if (!isObject(ack)) return;
+    if (
+      ack.controlOutcome === "not-dispatched" &&
+      (ack.reason === "control-outcome-unconfirmed" ||
+        ack.reasonDetail === "control-outcome-unconfirmed")
+    )
+      return "This request was not sent. The session still has a control operation to verify.";
+    if (ack.controlOutcome === "unknown")
+      return typeof ack.requestId === "string"
+        ? "This request might have been sent. Use worker_read with the original requestId before sending again."
+        : "This request might have been sent. Do not send again while it is unconfirmed.";
+  } catch {
+    // Only the structured result can establish a dispatch outcome.
+  }
+}
 
 async function readBody(request: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
@@ -183,9 +204,14 @@ export async function openLeadEndpoint(options: {
         } finally {
           callerWait.settle();
         }
+        result = deliverWorkerRead(result);
+        const note = workerSendOutcomeNote(name, result);
         return {
           ...(result.isError ? { isError: true } : {}),
-          content: [{ type: "text", text: result.text }],
+          content: [
+            { type: "text", text: result.text },
+            ...(note ? [{ type: "text", text: note }] : []),
+          ],
         };
       });
       transport.onclose = () => {

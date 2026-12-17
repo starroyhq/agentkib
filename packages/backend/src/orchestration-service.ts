@@ -1,7 +1,15 @@
 import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
-import { codexWorkerSendOwner, type LaneHost } from "./orchestration/lane-host";
+import { codexWorkerSendOwner, deferredCodexSend, type LaneHost } from "./orchestration/lane-host";
+import { authorizeWorkerRead, deliverWorkerRead } from "./orchestration/worker-read-delivery";
+import {
+  captureWorkerRead,
+  hasWorkerReadSnapshot,
+  projectWorkerList,
+  readWorkerReplies,
+  usesScopedWorkerRead,
+} from "./orchestration/worker-reads";
 import type { LeadCallerWait } from "./orchestration/caller-wait";
 export type { LaneHost } from "./orchestration/lane-host";
 import { LeadReportTransfers } from "./orchestration/lead-report-transfer";
@@ -121,6 +129,7 @@ import {
   refuseWorkerQueueAppendWithoutScope,
   sendReceiptScope,
 } from "./orchestration/worker-send-receipt";
+import { observeWorkerSendReceipt } from "./orchestration/worker-receipt-observation";
 import {
   bounded,
   delegatedApproval,
@@ -154,7 +163,6 @@ import {
   preserveWorkerOutcome,
   readWorkerState,
   recordWorkerControl,
-  traceWorkerFailure,
   workerCallRefusal,
   workerControl,
   workerControlText,
@@ -319,20 +327,6 @@ const CODEX_OWNER_WAIT_REASON = "codex-waiting-for-owner";
 const LONG_COMMAND_FACTOR = 6;
 /** Pauses that end when the person sends the lead a message (`userSpoke`). */
 const RESUMED_BY_MESSAGE = new Set(["auto-turn-limit", "auto-turn-runaway", "usage-limit"]);
-
-function deferredCodexSend(
-  lane: Lane,
-  live: Record<string, unknown> | null,
-): { requestId: string; status: "waiting-for-owner" | "paused" } | null {
-  const wait = live?.ownerWait;
-  return isObject(wait) &&
-    wait.source === "worker" &&
-    wait.laneId === lane.id &&
-    typeof wait.requestId === "string" &&
-    (wait.status === "waiting-for-owner" || wait.status === "paused")
-    ? { requestId: wait.requestId, status: wait.status }
-    : null;
-}
 
 const text = (value: unknown) => ({ text: JSON.stringify(value) });
 /** What decides which tools a lead has: whether it may decide approvals, and which, or answers. */
@@ -2154,7 +2148,9 @@ export class OrchestrationService {
     input: Record<string, unknown>,
     options: { hostResources?: boolean; callerWait?: LeadCallerWait } = {},
   ): Promise<EndpointResult> {
-    return observeWorkerTool(name, input, () => this.#call(leadId, name, input, options));
+    return observeWorkerTool(name, input, () => this.#call(leadId, name, input, options)).then(
+      deliverWorkerRead,
+    );
   }
 
   async #call(
@@ -2167,8 +2163,14 @@ export class OrchestrationService {
       // Older CLI contexts can call names that are no longer offered.
       if (name === "worker_open" || name === "worker_close") return refuse("tool-not-offered");
       if (!this.#enabledLead(leadId)) return refuse("not-a-project-agent");
-      const lead = this.registry.get(leadId);
-      if (!lead) return refuse(this.registry.missingLeadToolReason(leadId));
+      const preview = this.lanes.workerReads && (name === "worker_list" || name === "worker_read");
+      const observed = preview ? this.registry.observeLead(leadId) : null;
+      const scoped = !!preview && usesScopedWorkerRead(this.lanes, observed, name, input.worker);
+      const lead = scoped ? observed : this.registry.get(leadId);
+      if (!lead)
+        return refuse(
+          preview ? "not-a-project-agent" : this.registry.missingLeadToolReason(leadId),
+        );
       if (name === userTodoTool.name) return text(this.userTodos.tool(lead, input));
       const mutating = !workerToolReadOnly(name, input);
       const cancelReview =
@@ -2191,13 +2193,22 @@ export class OrchestrationService {
         case "worker_notice":
           return workerNotices.applyWorkerNotice(this, lead, input);
         case "worker_list":
-          return await this.#authorizedWorkerRead(lead, name, () =>
-            withClaudeReadSources(() => this.#list(lead, options.hostResources !== false)),
+          return await this.#authorizedWorkerRead(
+            lead,
+            name,
+            () => withClaudeReadSources(() => this.#list(lead, options.hostResources !== false)),
+            scoped,
           );
         case "worker_send":
           return await this.#send(lead, input, undefined, options.callerWait);
         case "worker_read":
-          return await this.#authorizedWorkerRead(lead, name, () => this.#read(lead, input));
+          return await this.#authorizedWorkerRead(
+            lead,
+            name,
+            () => this.#read(lead, input),
+            scoped,
+            input.worker,
+          );
         case "worker_settings":
           if (Object.hasOwn(input, "role")) {
             assertWorkerRoleToolInput(input);
@@ -2234,20 +2245,19 @@ export class OrchestrationService {
   async #authorizedWorkerRead(
     lead: Lead,
     name: "worker_list" | "worker_read" | "worker_settings" | "worker_review",
-    read: () => Promise<EndpointResult>,
+    read: () => Promise<EndpointResult | ((current: Lead) => EndpointResult)>,
+    scoped = false,
+    worker?: unknown,
   ): Promise<EndpointResult> {
-    const revoked = () =>
-      name === "worker_list"
-        ? text({ paused: true, reason: "authorization-changed", workers: [] })
-        : refuse("delegation-paused", { why: "authorization-changed" });
-    if (lead.reason === "authorization-changed") return revoked();
-    const result = await read().catch(workerCallRefusal);
-    // The authorization or the lead itself can change while its provider reads are in flight.
-    const current = this.registry.get(lead.sessionId);
-    if (!current || current.createdAt !== lead.createdAt || !this.#enabledLead(lead.sessionId))
-      return refuse("not-a-project-agent");
-    if (current.deviceId !== lead.deviceId) return refuse("delegation-paused");
-    return current.reason === "authorization-changed" ? revoked() : result;
+    return authorizeWorkerRead(
+      this,
+      () => !this.#closed && this.#enabledLead(lead.sessionId),
+      lead,
+      name,
+      read,
+      scoped,
+      worker,
+    );
   }
 
   #lane(lead: Lead, input: Record<string, unknown>): Lane {
@@ -2345,9 +2355,11 @@ export class OrchestrationService {
     };
   }
 
-  async #list(lead: Lead, includeHost: boolean): Promise<EndpointResult> {
+  async #list(lead: Lead, includeHost: boolean) {
     const lanes = await Promise.all(
       lead.lanes.map(async (lane) => {
+        if (hasWorkerReadSnapshot(this.lanes, lane))
+          return { id: lane.id, snapshot: captureWorkerRead(this, lead, lane, 0) };
         const enabled = this.#enabledProvider(lane.agent);
         const { live, reason: stateReason } = enabled
           ? await this.#readState(lane.sessionId)
@@ -2374,23 +2386,8 @@ export class OrchestrationService {
       }),
     );
     const host = includeHost ? await this.lanes.hostResources?.() : undefined;
-    const current = this.registry.get(lead.sessionId);
-    if (!current) return refuse("not-a-project-agent");
-    const assigned = new Map(current.lanes.map((lane) => [lane.id, lane]));
-    const reviews = this.#reviews.list(lead.sessionId);
-    return text({
-      paused: current.paused,
-      ...(reviews.length && { reviews }),
-      ...workerNotices.workerNoticeView(current.notice),
-      ...(current.reason ? { reason: current.reason } : {}),
-      workers: lanes.flatMap(({ id, view }) => {
-        const lane = assigned.get(id);
-        if (!lane) return [];
-        const { title, role } = lane;
-        return [{ ...view, title, ...(role && { role }) }];
-      }),
-      ...(host && { host }),
-    });
+    const reviews = (visible: ReadonlySet<string>) => this.#reviews.list(lead.sessionId, visible);
+    return (current: Lead) => text(projectWorkerList(this, lead, current, lanes, reviews, host));
   }
 
   #workerSession(sessionId: string): { agent: LaneAgent; workspaceId: string } {
@@ -2622,28 +2619,24 @@ export class OrchestrationService {
       ...(waiting && { status: "waiting-for-owner", reason: CODEX_OWNER_WAIT_REASON }),
     });
   }
-  async #read(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
+  async #read(lead: Lead, input: Record<string, unknown>) {
     const lane = this.#lane(lead, input);
+    const observe = hasWorkerReadSnapshot(this.lanes, lane);
     if (Object.hasOwn(input, "requestId"))
-      return readWorkerSendReceipt(this, lead, lane, input.requestId);
+      return observe
+        ? () => observeWorkerSendReceipt(this, lead, lane, input.requestId)
+        : readWorkerSendReceipt(this, lead, lane, input.requestId);
     const limit = Number.isSafeInteger(input.limit)
       ? Math.min(10, Math.max(1, Number(input.limit)))
       : 3;
-    let replies: Array<{ turn: unknown; text: string }> = [];
-    let repliesReason: ReturnType<typeof workerToolReason>;
-    const started = performance.now();
-    try {
-      replies = (await this.lanes.events(lane.sessionId, 50))
-        .filter((event) => event.kind === "agent-message" && typeof event.content === "string")
-        .slice(-limit)
-        .map((event) => ({
-          turn: event.turn_id ?? null,
-          text: bounded(String(event.content), MAX_REPLY),
-        }));
-    } catch (error) {
-      repliesReason = workerToolReason(error) ?? REMOTE_ERROR_CODES.workerHistoryReadFailed;
-      traceWorkerFailure("worker-history-read", started, repliesReason);
+    if (observe) {
+      const read = captureWorkerRead(this, lead, lane, limit);
+      return () => {
+        const snapshot = read?.();
+        return snapshot ? text(snapshot) : refuse("worker-not-assigned");
+      };
     }
+    const replies = await readWorkerReplies(this.lanes, lane.sessionId, limit);
     const { live, reason: stateReason } = await this.#readState(lane.sessionId);
     const health = await this.#healthView(lane, live);
     const settings = await this.#settingsSummary(lane, live, lead.paused, "worker");
@@ -2664,8 +2657,7 @@ export class OrchestrationService {
       title: currentLane?.title ?? null,
       ...(currentLane?.role && { role: currentLane.role }),
       waitingForUser: waiting,
-      replies,
-      ...(repliesReason ? { repliesReason } : {}),
+      ...replies,
     });
   }
 

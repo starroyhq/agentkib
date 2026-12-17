@@ -2763,19 +2763,15 @@ export class ClaudeBridge {
         return;
       }
       if (request.url === CLAUDE_BRIDGE_PATHS.leadCall) {
-        const answer = await callClaudeBridgeLead(
-          this.options.lead,
-          connection,
-          row.target.sessionId,
+        return await callClaudeBridgeLead(this.options, connection, row, {
           value,
           response,
-          () => {
-            // The binding must still be one AgentKib lets control this session.
-            if (!connection.leadOnly) this.options.validate(row.target, true, row.bindingId);
-          },
-        );
-        reply(200, { text: answer.text, isError: answer.isError === true });
-        return;
+          reply,
+          current: () =>
+            !this.#closed &&
+            this.#bindings.get(row.target.sessionId) === row &&
+            this.#connections.get(row.target.sessionId) === connection,
+        });
       }
       if (request.url === CLAUDE_BRIDGE_PATHS.results) {
         const input = bridgeResultSchema.parse(value);

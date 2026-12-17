@@ -33,3 +33,57 @@ export function projectAgentFixture(sessionId: string, workspaceId: string, agen
     },
   };
 }
+
+/** Hold a real list between collection of the original members and delivery. */
+export async function projectAgentListFixture(
+  sessionId: string,
+  agent: "claude-code" | "deepseek-harness",
+) {
+  const workspaceId = "workspace";
+  const worker = "bridge-list-member";
+  const fixture = projectAgentFixture(sessionId, workspaceId, agent);
+  const { service } = fixture;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const identity = { sessionId: worker, workspaceId, runtimeBootId: "fixture-boot" };
+  const live = { ...identity, status: "idle", revision: 1, sendEnabled: true };
+  Object.assign(service.lanes, {
+    projectAgentPlatform: "darwin",
+    antigravityAcpEnabled: true,
+    workerReads: {
+      antigravity: () => ({ ...identity, live, replies: [], historyComplete: true }),
+    },
+    session: (id: string) =>
+      id === worker
+        ? { agent: "antigravity", workspaceId, title: "Private worker title" }
+        : id === sessionId
+          ? { agent, workspaceId, title: null }
+          : null,
+    managed: async () => true,
+    live: async () => live,
+    hostResources: async () => {
+      entered.resolve();
+      await release.promise;
+      return {
+        load1m: 2.5,
+        cpuCores: 8,
+        memoryPressure: "unknown",
+        backendStalls: { count: 0, longestMs: 0 },
+        runningSessions: 1,
+        level: "normal",
+      };
+    },
+  });
+  try {
+    await service.assignWorkers({
+      sessionId,
+      deviceId: "desktop-local",
+      workspaceId,
+      workers: [worker],
+    });
+    return { ...fixture, worker, entered: entered.promise, release: release.resolve };
+  } catch (error) {
+    await fixture.close();
+    throw error;
+  }
+}

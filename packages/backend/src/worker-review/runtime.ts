@@ -335,8 +335,18 @@ export class WorkerReviewRuntime {
     }
   }
 
-  list(leadId: string) {
-    return this.#read((ledger) => ledger.active(leadId).map(view)) ?? [];
+  list(leadId: string, visible: ReadonlySet<string>) {
+    return (
+      this.#read((ledger) =>
+        ledger
+          .active(leadId)
+          .filter(
+            ({ participants }) =>
+              visible.has(participants.author.laneId) && visible.has(participants.reviewer.laneId),
+          )
+          .map(view),
+      ) ?? []
+    );
   }
 
   overview(

@@ -73,7 +73,7 @@ export function workerTools(scope: Pick<LeadScope, "approvals" | "answers">): En
     {
       name: "worker_send",
       readOnly: false,
-      description: `Give a worker a task or a follow-up (at most ${MAX_TEXT} characters including any assigned role and active project notice, which AgentKib adds; put longer material in a file and give its path). Returns at once with a receipt; the result comes later as a report. While the worker runs, \`mode\` "queue" (default) runs the message after its turn and "steer" adds it to the turn. Host queues that resume automatically accept queued work during a pause. If a host queue requires user action or is checking an earlier dispatch, queued work is refused with \`worker-queue-paused\`. \`title\` names the task in worker_list. If the outcome is unknown, call worker_read with the same worker and requestId. Only receipt.controlOutcome verifies the original dispatch. Do not send again while the outcome is unknown.`,
+      description: `Give a worker a task or a follow-up (at most ${MAX_TEXT} characters including any assigned role and active project notice, which AgentKib adds; put longer material in a file and give its path). Returns at once with a receipt; the result comes later as a report. While the worker runs, \`mode\` "queue" (default) runs the message after its turn and "steer" adds it to the turn. Host queues that resume automatically accept queued work during a pause. If a host queue requires user action or is checking an earlier dispatch, queued work is refused with \`worker-queue-paused\`. \`title\` names the task in worker_list. Read controlOutcome separately from the reason. not-dispatched means this request did not go out, even when the session already has an operation to verify. Never ask for an original requestId if none was returned. If the outcome is unknown and you have the original ID, call worker_read with the same worker and requestId. Only receipt.controlOutcome verifies the original dispatch. Do not send again while the outcome is unknown.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -90,7 +90,7 @@ export function workerTools(scope: Pick<LeadScope, "approvals" | "answers">): En
       name: "worker_read",
       readOnly: true,
       description:
-        "Read a worker's state, model settings and role, its latest replies (most recent last, each cut to 4,000 characters) and what it waits for from the user. A paused host queue reports the same reason and resume requirement as worker_list. Pass a requestId from worker_send to check only that dispatch for this Worker.",
+        "Read a worker's state, model settings and role, its latest replies (most recent last, each cut to 4,000 characters) and what it waits for from the user. A paused host queue reports the same reason and resume requirement as worker_list. A repliesReason means some history could not be verified, even if replies are present. A visible reply or report does not verify a new dispatch. Pass a requestId from worker_send to check only that dispatch for this Worker.",
       inputSchema: {
         type: "object",
         properties: {

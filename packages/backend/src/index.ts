@@ -115,6 +115,7 @@ import { routeLeadReports } from "./agents/lead-report-routing";
 import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
+import { workerCatalogSession } from "./orchestration/lane-host";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
 import { workerObserver } from "./orchestration-worker-observer";
@@ -2593,21 +2594,11 @@ export class TypeScriptBackend {
     const claudeHostState = new ClaudeHostStateStore(dataDir, claudeBootId);
     const dsh = (sessionId: string) =>
       this.#dshBridge?.handles(sessionId) ? this.#dshBridge : null;
-    const session = (sessionId: string) => {
-      const summary = store.sessions.get(sessionId);
-      if (summary)
-        return {
-          agent: summary.agent,
-          workspaceId: summary.workspace_id,
-          title: summary.title ?? null,
-        };
-      const claude =
-        this.#claudeManaged?.managedWorkspace(sessionId) ??
-        this.#claudeBridge?.workspaceOf(sessionId);
-      if (claude) return { agent: "claude-code", workspaceId: claude, title: null };
-      const codex = this.#webRead?.managedWorkspace(sessionId);
-      return codex ? { agent: "codex", workspaceId: codex, title: null } : null;
-    };
+    const session = workerCatalogSession(
+      store,
+      (id) => this.#claudeManaged?.managedWorkspace(id) ?? this.#claudeBridge?.workspaceOf(id),
+      (id) => this.#webRead?.managedWorkspace(id),
+    );
     const live: LaneHost["live"] = async (sessionId, intent) => {
       const bridge = dsh(sessionId);
       if (bridge) return this.#withWebRead((owner) => owner.dshQueueLive(sessionId));
@@ -2676,6 +2667,12 @@ export class TypeScriptBackend {
       },
       session,
       live,
+      workerReads: {
+        antigravity: (id, workspaceId, limit) =>
+          (
+            this.#webRead?.antigravitySessionProvider() as AntigravitySessionProvider | undefined
+          )?.workerReadSnapshot(id, workspaceId, limit),
+      },
       sessionSettings: async (value) => (await this.#requestTypedSession(value, "worker")).result,
       sessionSettingsSummary: (id, source) =>
         this.#withWebRead((owner) =>

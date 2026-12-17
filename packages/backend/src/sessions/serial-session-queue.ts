@@ -263,6 +263,16 @@ function submission(item: ClaudeHostWork) {
   };
 }
 
+function workerQueuePause(state: ClaudeHostState | null) {
+  if (!state?.paused) return;
+  return {
+    paused: true,
+    reason: state.reason === "user-paused" || state.reason === "cancelled" ? "user" : "system",
+    requiresResume: true,
+    canQueue: false,
+  } as const;
+}
+
 /** Durable inputs taken one at a time by a provider's guarded send. */
 export class SerialSessionQueue {
   #store: ClaudeHostStateStore;
@@ -571,18 +581,18 @@ export class SerialSessionQueue {
       withManagedLedgerReader(this.#store.dataDir, (database) =>
         hasEligibleQueueWork(database, sessionId, work),
       ) !== false;
-    return {
-      workerQueueBacklog: backlog,
-      ...(state?.paused && {
-        workerQueue: {
-          paused: true,
-          reason:
-            state.reason === "user-paused" || state.reason === "cancelled" ? "user" : "system",
-          requiresResume: true,
-          canQueue: false,
-        },
-      }),
-    };
+    const workerQueue = workerQueuePause(state);
+    return { workerQueueBacklog: backlog, ...(workerQueue && { workerQueue }) };
+  }
+
+  observeAcpWorkerQueuePause(sessionId: string) {
+    const scope = this.scope(sessionId);
+    if (!scope) return null;
+    // Cross-boot recovery belongs to the scheduler. Do not call the recovering state reader here.
+    const state = this.#store.peek(scope.key, "no-wait");
+    if (state && state.bootId !== this.bootId && !state.paused && state.work.some(isPendingWork))
+      return null;
+    return workerQueuePause(state);
   }
 
   async tryQueueAcpSend(

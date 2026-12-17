@@ -1121,7 +1121,6 @@ export function useSessionController<Words extends ControllerWords>(
           } catch (error) {
             if (error instanceof ApiError && error.code === REMOTE_ERROR_CODES.accessEnded)
               throw error;
-            // A missing receipt or transient read error never grants permission to replay.
           } finally {
             outcomeReads.current.delete(entry.requestId);
           }
@@ -2172,6 +2171,7 @@ export function useSessionController<Words extends ControllerWords>(
     selected,
     historyReferences,
     setHistorySearchOpen,
+    setHistoryReferences,
   );
   /**
    * Nothing of a deleted conversation can be read again. Fence it and drop its row until the

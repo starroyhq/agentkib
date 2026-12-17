@@ -25,7 +25,10 @@ function invalidate(references: readonly ResolvedHistoryReference[]) {
 }
 
 function definitiveReferenceFailure(error: unknown) {
-  return error instanceof ApiError && [400, 401, 403, 404, 409, 410].includes(error.status);
+  return (
+    (error instanceof ApiError || (typeof error === "object" && error !== null)) &&
+    [400, 401, 403, 404, 409, 410].includes((error as { status?: unknown }).status as number)
+  );
 }
 
 /** Refresh the authority for selected quotes without silently editing the user's draft. */
@@ -35,6 +38,7 @@ export function useHistoryReferenceRevalidation(
   sessionId: string,
   references: readonly ResolvedHistoryReference[],
   closeSearch?: (open: boolean) => void,
+  setReferences?: (references: ResolvedHistoryReference[]) => void,
 ) {
   useEffect(() => {
     if (!references.length) return;
@@ -43,6 +47,7 @@ export function useHistoryReferenceRevalidation(
     const reject = (items: readonly ResolvedHistoryReference[]) => {
       if (abort.signal.aborted || !items.length) return;
       invalidate(items);
+      setReferences?.(references.filter((reference) => !items.includes(reference)));
       closeSearch?.(false);
     };
     const verify = async () => {
@@ -96,5 +101,5 @@ export function useHistoryReferenceRevalidation(
       abort.abort();
       clearInterval(timer);
     };
-  }, [client, scope, sessionId, references, closeSearch]);
+  }, [client, scope, sessionId, references, closeSearch, setReferences]);
 }

@@ -331,9 +331,15 @@ export function settleSessionInputReceipt(
   const executionModes = current ? expectedExecutionModes[current.agent] : undefined;
   if (
     !current ||
-    (current.workspace_id !== undefined && result.workspaceId !== current.workspace_id) ||
-    (entry.workspaceId !== undefined && result.workspaceId !== entry.workspaceId) ||
-    (executionModes && (!result.executionMode || !executionModes.includes(result.executionMode))) ||
+    (current.workspace_id !== undefined &&
+      result.workspaceId !== undefined &&
+      result.workspaceId !== current.workspace_id) ||
+    (entry.workspaceId !== undefined &&
+      result.workspaceId !== undefined &&
+      result.workspaceId !== entry.workspaceId) ||
+    (executionModes &&
+      typeof result.executionMode === "string" &&
+      !executionModes.includes(result.executionMode)) ||
     (ack?.executionMode && (!executionModes || !executionModes.includes(ack.executionMode))) ||
     (ack?.runtimeBootId !== undefined && ack.runtimeBootId !== result.runtimeBootId) ||
     (ack?.controlOutcome !== undefined && ack.controlOutcome !== result.status) ||

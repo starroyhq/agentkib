@@ -242,7 +242,7 @@ export function projectPublicToolResult(
   ) {
     const projected = projectReceiptOutput(
       output,
-      { kind: "worker", operation: source === "worker-send" ? "worker_send" : source },
+      { kind: "worker", operation: source },
       {
         completeness: complete ? "complete" : "fragment",
         requireResult: !complete,

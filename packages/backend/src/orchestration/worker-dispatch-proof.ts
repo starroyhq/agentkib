@@ -80,6 +80,10 @@ export function workerDispatchProof(
     return undefined;
 
   const eventProof = (event as Record<PropertyKey, unknown>)[workerDispatchProofSymbol];
+  const proofRecord =
+    eventProof && typeof eventProof === "object"
+      ? (eventProof as Record<string, unknown>)
+      : undefined;
   const nativeWorkerSend =
     name === "worker_send" ||
     name === "mcp_agentkib_workers_worker_send" ||
@@ -88,12 +92,10 @@ export function workerDispatchProof(
     if (
       adapter &&
       nativeWorkerSend &&
-      eventProof &&
-      typeof eventProof === "object" &&
-      typeof eventProof.requestId === "string" &&
-      (eventProof.operation === "send" ||
-        eventProof.operation === "steer" ||
-        eventProof.operation === "queue-add")
+      typeof proofRecord?.requestId === "string" &&
+      (proofRecord.operation === "send" ||
+        proofRecord.operation === "steer" ||
+        proofRecord.operation === "queue-add")
     )
       return eventProof as WorkerDispatchProof;
     return adapter?.(event);
@@ -114,8 +116,10 @@ export function workerDispatchProof(
   const [output] = outputs;
   if (outputs.length !== 1 || output?.truncated === true || typeof output?.text !== "string")
     return undefined;
-  return normalizedProofs.get(tool) ??
-    (eventProof && typeof eventProof === "object" && typeof eventProof.requestId === "string"
-      ? (eventProof as WorkerDispatchProof)
-      : workerDispatchOutputProof(output.text));
+  return (
+    normalizedProofs.get(tool) ??
+    (typeof proofRecord?.requestId === "string"
+      ? (proofRecord as unknown as WorkerDispatchProof)
+      : workerDispatchOutputProof(output.text))
+  );
 }

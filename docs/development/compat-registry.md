@@ -265,6 +265,12 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | `packages/backend/src/sessions/activity-identities.ts` | `Compatibility: Prior writers can reacquire a released Codex record with the same creation time.` | 旧宿主可用相同创建时间接回已交还的 Codex 会话。活动读取也以原有已确认交还回执区分托管代次，旧活动不进入新目录投影。 | 尚未在交还时清理私有活动记录的受支持宿主 | 所有支持的升级和降级版本都能在交还事务内清理活动行，且降级再升级验证通过后方可移除。 |
 
+
+| `packages/runtime-protocol/src/worker-dispatch-receipt.ts` | `Compatibility for archive details clipped before a client receives the enclosing object.` | 旧检索出口可能只交付归档片段，先按完整块边界投影再显示。 | 仍可读旧检索缓存的桌面和 Web。 | 旧缓存全部按新投影重建后移除片段兼容。 |
+| `packages/runtime-protocol/src/worker-dispatch-receipt.ts` | `Compatibility: Earlier worker list previews can contain complete rows in a clipped result.` | 旧 Worker 列表裁剪结果仍保留可确认的完整行并统一脱敏。 | 仍返回旧裁剪列表的受支持宿主。 | 所有受支持宿主均返回完整投影后移除。 |
+| `packages/runtime-protocol/src/worker-dispatch-receipt.ts` | `Compatibility: Earlier hosts can return unprojected search chunks.` | 旧宿主检索块未预投影时，在公开出口按来源重建并脱敏。 | 仍有未投影检索缓存的受支持宿主。 | 检索缓存全部完成 v4 重建后移除。 |
+| `packages/session-ui/src/conversation/sessions/session-reader.tsx` | `rejectedDraftFallback` | 旧拒写回执仍需从当前会话核实草稿后展示，避免内部拒因直接进入输入区。 | 仍读取旧拒写回执的桌面和 Web。 | 所有受支持回执均带可核验稿件绑定后移除回退。 |
+
 ## 已停发的错误码
 
 | 契约位置 | 错误码 | 保留原因 | 支持版本 | 删除条件 |

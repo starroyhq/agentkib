@@ -279,8 +279,7 @@ function updateTool(
     call.resultPosition = [parsed.turns.length, parsed.events.length];
     const resultId = `${id}-result`;
     parsed.events.push(event(resultId, "tool-summary", visible, name, call.status));
-    if (call.source === "worker-send")
-      rememberWorkerDispatchOutput(parsed.events.at(-1)!, content);
+    if (call.source === "worker-send") rememberWorkerDispatchOutput(parsed.events.at(-1)!, content);
     parsed.turns.push({ id: resultId, role: "tool", timestamp: null, blocks: [block] });
   }
 }

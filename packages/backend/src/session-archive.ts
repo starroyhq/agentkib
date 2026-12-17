@@ -126,7 +126,7 @@ function withToolResultDisplay<T extends ArchiveChunk>(document: SessionDocument
       const call = calls.get(block.call_id);
       const shown = projectHandoffToolOutput(block.output, block.is_error, call);
       const raw = splitUtf8(blockPayload(block)[1]);
-      const projected = shown.changed ? splitUtf8(shown.text) : raw;
+      const projected = shown.text !== block.output ? splitUtf8(shown.text) : raw;
       // The final fragment also carries any final display bytes from translated status fields.
       if (projected.length > raw.length) projected.push(projected.splice(raw.length - 1).join(""));
       evidence.set(id, { turnId: turn.id, raw, projected });

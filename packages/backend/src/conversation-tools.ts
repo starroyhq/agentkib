@@ -640,9 +640,7 @@ function workerStatusProjectionNeedsTruncation(raw: string, operation: string): 
   if (operation !== "worker_list") return false;
   try {
     const value: unknown = JSON.parse(raw);
-    return (
-      isRecord(value) && Array.isArray(value.workers) && value.workers.length >= 12
-    );
+    return isRecord(value) && Array.isArray(value.workers) && value.workers.length >= 12;
   } catch {
     return false;
   }
@@ -1048,12 +1046,9 @@ export interface ClaudeToolResult {
   patchTruncated?: boolean;
   created?: boolean;
 }
-function workerResultOperation(value: string):
-  | "worker_send"
-  | "worker_list"
-  | "worker_read"
-  | "worker_review"
-  | "worker_settings" {
+function workerResultOperation(
+  value: string,
+): "worker_send" | "worker_list" | "worker_read" | "worker_review" | "worker_settings" {
   try {
     const parsed: unknown = JSON.parse(value);
     const record = isRecord(parsed) ? parsed : undefined;
@@ -1331,8 +1326,10 @@ export function claudeToolDetail(
             ? projectedOutput(
                 result.workerRetirement.text,
                 false,
-                (!!result.rawResult && byteLength(result.rawResult) > TOOL_DETAIL_LIMITS.textBytes) ||
-                  (!!result.rawResult && workerStatusProjectionNeedsTruncation(result.rawResult, tool)),
+                (!!result.rawResult &&
+                  byteLength(result.rawResult) > TOOL_DETAIL_LIMITS.textBytes) ||
+                  (!!result.rawResult &&
+                    workerStatusProjectionNeedsTruncation(result.rawResult, tool)),
               )
             : undefined;
       const detail = finalizeDetail({

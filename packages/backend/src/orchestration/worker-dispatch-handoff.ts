@@ -3,10 +3,7 @@ import {
   workerControlAgyName,
   workerControlMcpName,
 } from "@agentkib/runtime-protocol";
-import {
-  projectPublicToolResult,
-  type PublicSource,
-} from "./worker-dispatch-public";
+import { projectPublicToolResult, type PublicSource } from "./worker-dispatch-public";
 import type { SessionDocument } from "../session-model";
 
 type DispatchCall = { operation: string; replay?: true; archive?: true; ambiguous?: true };

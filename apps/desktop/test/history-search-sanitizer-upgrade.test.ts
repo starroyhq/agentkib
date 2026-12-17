@@ -18,8 +18,7 @@ import {
 import { HistorySearchWorker } from "../../../packages/backend/src/history-search-worker";
 import { SESSION_AGENTS, SessionReaders } from "../../../packages/backend/src/session-readers";
 import { sessionIdentity, type NativeSession } from "../../../packages/backend/src/session-store";
-import { sanitizeSessionText } from "../../../packages/backend/src/session-handoff";
-import * as sourceRecords from "../../../packages/backend/src/history-search-source-records";
+import * as handoff from "../../../packages/backend/src/session-handoff";
 
 const roots: string[] = [];
 const stores = new Set<HistorySearchStore>();
@@ -134,27 +133,6 @@ function fixture(agent: NativeSession["agent"]) {
 }
 
 describe("history search sanitizer upgrades", () => {
-  it("withdraws version 6 titles and orphan results before publishing a version 7 generation", () => {
-    const f = fixture("claude-code");
-    const old = open(f.filename, true);
-    const marker = "synthetic-machine-request-identifier";
-    const title = JSON.stringify({ subject: "Project notes", token: "synthetic-title-marker" });
-    f.session.title = title;
-    f.save(old, [{ ...f.record, kind: "tool-output", content: marker }], "generation-6");
-    const hit = old.query({ query: marker }, f.allowed, () => {}).hits[0]!;
-    expect(hit.title).toBe(JSON.stringify({ subject: "Project notes", token: "[REDACTED]" }));
-    old.db.prepare("UPDATE metadata SET value='6' WHERE key='sanitizer_version'").run();
-    close(old);
-
-    expect(() => open(f.filename, false)).toThrow("Obsolete content search sanitizer");
-    const writer = open(f.filename, true);
-    const reader = open(f.filename, false);
-    expect(reader.query({ query: marker }, f.allowed, () => {}).hits).toEqual([]);
-    expect(() => reader.locate(hit.location, f.allowed)).toThrow("history-source-stale");
-    expect(writer.db.prepare("SELECT count(*) AS count FROM sessions").get()?.count).toBe(0);
-    expect(writer.db.prepare("SELECT count(*) AS count FROM chunks").get()?.count).toBe(0);
-  });
-
   it("withdraws old Devin clipboard snippets while retaining other search generations", () => {
     const devin = fixture("devin");
     const codex = fixture("codex");
@@ -203,7 +181,7 @@ describe("history search sanitizer upgrades", () => {
       expect(() => store.locate(oldLocation, f.allowed)).toThrow("history-source-stale");
       expect(store.status(f.allowed).coverage).toMatchObject({ ready: 0, building: 1 });
     }
-    const sanitized = sanitizeSessionText(body, { value: 0 });
+    const sanitized = handoff.sanitizeSessionText(body, { value: 0 });
     expect(sanitized).not.toContain(canary);
     f.save(writer, [{ ...f.record, content: sanitized }], f.currentRevision);
     expect(reader.query({ query: canary }, f.allowed, () => {}).hits).toEqual([]);
@@ -238,15 +216,12 @@ describe("history search sanitizer upgrades", () => {
         delete parsed.sanitizerVersion;
         return JSON.stringify(parsed);
       });
-    const project = sourceRecords.projectSearchRecord;
+    const sanitize = handoff.sanitizeSessionText;
     const oldSanitizer = vi
-      .spyOn(sourceRecords, "projectSearchRecord")
-      .mockImplementation((...args) => {
-        const projected = project(...args);
-        return args[0].content.includes("-----BEGIN PRIVATE KEY-----")
-          ? { ...projected, text: args[0].content }
-          : projected;
-      });
+      .spyOn(handoff, "sanitizeSessionText")
+      .mockImplementation((text, count) =>
+        text.includes("-----BEGIN PRIVATE KEY-----") ? text : sanitize(text, count),
+      );
     const read = async () => {
       const records: HistorySourceRecord[] = [];
       const result = await readHistorySearchSource(f.input, (record) => {

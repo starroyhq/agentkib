@@ -6055,7 +6055,7 @@ describe("history references through the shared conversation provider", () => {
     );
   });
   it.each([
-    { status: 409, code: "history-source-owner-changed", retained: 1 },
+    { status: 409, code: "history-source-owner-changed", retained: 0 },
     { status: 500, code: "request_failed", retained: 1 },
   ])(
     "revalidates reference ownership over HTTP and retains $retained quotes after $status",

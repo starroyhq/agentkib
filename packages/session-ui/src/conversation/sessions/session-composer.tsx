@@ -802,7 +802,7 @@ export function SessionComposer({
       readOnlyTerminalWait ||
       (action === "queue-add" && !queueAddReady) ||
       (action === "steer" && !steerReady) ||
-      (action === "steer" && steerOffered && followUpRequired && !hasCurrentFollowUpPreference()) ||
+      (action !== "send" && followUpRequired && !hasCurrentFollowUpPreference()) ||
       session.blocksOutcome?.(action) ||
       (startupGoal && action !== "send") ||
       !online ||

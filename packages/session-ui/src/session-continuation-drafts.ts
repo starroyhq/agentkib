@@ -378,6 +378,19 @@ export function readRejectedSessionDraft(
   return version && (consumed(version) ? blank : version.input);
 }
 
+export function readUnconfirmedSessionDraft(
+  client: WebClient,
+  current: ConversationSessionSummary | undefined,
+  access: Access | undefined,
+) {
+  const version = readDrafts(client, current, access)?.source?.version;
+  return version &&
+    !consumed(version) &&
+    [...version.requests.values()].some((outcome) => outcome === "unknown")
+    ? version.input
+    : undefined;
+}
+
 export function updateRejectedSessionDraft(
   client: WebClient,
   current: ConversationSessionSummary | undefined,

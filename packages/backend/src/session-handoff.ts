@@ -8,11 +8,7 @@ export const HISTORY_BUDGET_OPTIONS = [64_000, 120_000, 180_000] as const;
 const maximumActiveBlockTokens = 16_000;
 import { projectHandoffWorkerResults } from "./orchestration/worker-dispatch-handoff";
 
-import {
-  sanitizeHandoffExport,
-  sanitizeSessionText,
-  sanitizeToolResult,
-} from "./sessions/session-redaction";
+import { sanitizeHandoffExport, sanitizeToolResult } from "./sessions/session-redaction";
 export {
   isSensitiveSessionKey,
   sanitizeHandoffExport,

@@ -61,7 +61,10 @@ import {
   type SettingsFeedback,
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
-import { reconcileSessionContinuationCatalog } from "../../session-continuation-drafts";
+import {
+  readUnconfirmedSessionDraft,
+  reconcileSessionContinuationCatalog,
+} from "../../session-continuation-drafts";
 import {
   acceptSessionDegradationScope,
   clearSessionDegradationScope,
@@ -1917,15 +1920,17 @@ export function useSessionController<Words extends ControllerWords>(
       setModal(undefined);
       const restored = restoredDrafts.current.get(id);
       restoredDrafts.current.delete(id);
+      const unconfirmed = readUnconfirmedSessionDraft(client, record, accessRef.current);
       setMessage(
         draft ??
           restored ??
           (canRetainPage() ? retention?.getDraft(id) : undefined) ??
           movedText.current.get(id) ??
+          unconfirmed?.text ??
           "",
       );
       setPendingSend(undefined);
-      setHistoryReferences([]);
+      setHistoryReferences(unconfirmed?.references ?? []);
       setHistorySearchOpen(false);
       setNotice(undefined);
       setSettingsFeedback(undefined);

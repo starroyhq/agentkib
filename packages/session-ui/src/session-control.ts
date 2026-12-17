@@ -1475,12 +1475,32 @@ export function createSessionControl<Pending extends SessionControlPending>({
             if (enteredTransport) await recover();
             else void recover().catch((error) => fail(error, g));
           } else {
+            const outcomeUnknown =
+              e instanceof ApiError && e.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown;
             if (!card || !scope) setNotice("uncertain", undefined, kind);
-            if (scope && kind === "send" && command === undefined && !detachInput)
+            if (
+              !outcomeUnknown &&
+              scope &&
+              kind === "send" &&
+              command === undefined &&
+              !detachInput
+            )
               detachOutcomeDraft(id, requestId);
-            await refresh();
+            if (!outcomeUnknown) await refresh();
           }
         }
+      }
+      // An unknown outcome never grants another write. If this request crossed a
+      // controller generation without changing the selected session, retain the
+      // original editor text instead of leaving the user with a blank composer.
+      if (
+        e instanceof ApiError &&
+        e.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown &&
+        selection.current === id &&
+        !messageValue.current &&
+        submittedMessage
+      ) {
+        setDraftText(submittedMessage);
       }
     } finally {
       continuationInput?.finish();

@@ -184,13 +184,20 @@ export class WorkerReviewLedger {
           { id: recipient.laneId, sessionId: recipient.sessionId },
           { requestId: previous.delivery.requestId },
         );
-        this.database
-          .prepare(
-            `DELETE FROM orchestration_worker_tasks
-             WHERE lead_id=? AND lane_id=? AND request_id=?
-               AND source='host-forwarded' AND turn_id IS NULL`,
-          )
-          .run(previous.leadId, recipient.laneId, previous.delivery.requestId);
+        if (
+          this.database
+            .prepare(
+              "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='orchestration_worker_tasks'",
+            )
+            .get()
+        )
+          this.database
+            .prepare(
+              `DELETE FROM orchestration_worker_tasks
+               WHERE lead_id=? AND lane_id=? AND request_id=?
+                 AND source='host-forwarded' AND turn_id IS NULL`,
+            )
+            .run(previous.leadId, recipient.laneId, previous.delivery.requestId);
       }
       return Number(result.changes) === 1;
     });

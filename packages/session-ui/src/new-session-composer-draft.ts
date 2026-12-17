@@ -253,9 +253,16 @@ export function settleNewSessionCreateReceipt(
   };
   const allowedModes = submission.agent ? executionModes[submission.agent] : undefined;
   if (!(receipt.found && "ack" in receipt)) return false;
-  type ReceiptAck = NonNullable<Extract<ControlReceipt, { found: true }>['ack']> & {
+  type ReceiptAck = {
+    accepted?: boolean;
+    completed?: boolean;
     controlOutcome?: string;
     executionMode?: string;
+    recovery?: string;
+    requestId?: string;
+    runtimeBootId?: string | null;
+    sessionId?: string;
+    queuedSubmission?: unknown;
   };
   const ack = receipt.ack as ReceiptAck | undefined;
   // Only the original, workspace-bound evidence can release a carried draft.

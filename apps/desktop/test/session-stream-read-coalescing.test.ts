@@ -698,6 +698,71 @@ describe("session stream snapshot reads", () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it("reads a current first page for a new catalog subscriber during the existing batch", async () => {
+    vi.useFakeTimers();
+    let version = 0;
+    const row = {
+      id: "managed",
+      workspace_id: "workspace",
+      updated_at: "2026-12-15T00:00:01Z",
+    };
+    const updated = { ...row, updated_at: "2026-12-15T00:00:02Z" };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(catalogSnapshot([row]))
+      .mockResolvedValue(catalogSnapshot([updated]));
+    const notify = vi.fn();
+    const hub = new SessionStreamHub(
+      "boot",
+      read,
+      notify,
+      undefined,
+      undefined,
+      undefined,
+      () => version,
+    );
+    hubs.push(hub);
+    const first = await hub.subscribe("");
+    version++;
+    hub.invalidateCatalog(false);
+    const second = await hub.subscribe("");
+    expect(second.events[0]?.payload.live).toEqual({ sessions: [updated] });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(notify).not.toHaveBeenCalled();
+    const reconnected = await hub.subscribe("", first.cursor);
+    expect(reconnected.events[0]).toMatchObject({
+      type: "snapshot",
+      payload: { live: { sessions: [updated] } },
+    });
+
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(notify.mock.calls.map(([event]) => event.subscriptionId)).toContain(
+      first.subscriptionId,
+    );
+    expect((await hub.subscribe("")).events[0]?.payload.live).toEqual({ sessions: [updated] });
+  });
+
+  it("does not deliver a first catalog page invalidated during its read", async () => {
+    let version = 0;
+    const old = deferred<Snapshot>();
+    const read = vi.fn().mockReturnValue(old.promise);
+    const hub = new SessionStreamHub(
+      "boot",
+      read,
+      vi.fn(),
+      undefined,
+      undefined,
+      undefined,
+      () => version,
+    );
+    hubs.push(hub);
+    const pending = expect(hub.subscribe("")).rejects.toThrow("catalog-stale");
+    expect(read).toHaveBeenCalledOnce();
+    version++;
+    old.resolve(catalogSnapshot([]));
+    await pending;
+  });
+
   it("batches read-state invalidations without recomputing the shared catalog", async () => {
     vi.useFakeTimers();
     const scope = { boot: "boot", registry: 1, attribution: 1 };
@@ -1599,6 +1664,30 @@ describe("session stream snapshot reads", () => {
     await vi.waitFor(() => expect(reader).toHaveBeenCalledTimes(2));
     second.resolve("new");
     expect(await Promise.all([after, other])).toEqual(["new", "new"]);
+    expect(reader).toHaveBeenCalledTimes(2);
+  });
+
+  it("replaces an in-flight catalog observation after newer managed activity", async () => {
+    const started = deferred<void>();
+    const first = deferred<{ sessions: { updated_at: string }[] }>();
+    const newRow = { sessions: [{ updated_at: "2026-12-15T14:00:02Z" }] };
+    const reader = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return first.promise;
+      })
+      .mockResolvedValueOnce(newRow);
+    const catalog = new SessionCatalogRead();
+    const earlier = catalog.read(reader, { display: true });
+    const stale = expect(earlier).rejects.toThrow("catalog-stale");
+    await started.promise;
+    catalog.invalidate(true);
+    const current = catalog.read(reader, { display: true });
+    first.resolve({ sessions: [{ updated_at: "2026-12-15T14:00:01Z" }] });
+    await stale;
+    await expect(current).resolves.toEqual(newRow);
+    await expect(catalog.read(reader, { display: true })).resolves.toEqual(newRow);
     expect(reader).toHaveBeenCalledTimes(2);
   });
 

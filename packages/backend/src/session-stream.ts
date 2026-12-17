@@ -201,8 +201,9 @@ export class SessionStreamHub {
       updates: readonly CatalogContinuationUpdate[] | null,
       scope?: ScopeStamp,
     ) => void,
+    catalogActivityRevision?: () => number,
   ) {
-    this.#snapshotReads = new SessionSnapshotReads(readSnapshot);
+    this.#snapshotReads = new SessionSnapshotReads(readSnapshot, catalogActivityRevision);
     this.#timer = setInterval(() => this.#poll(), SNAPSHOT_INTERVAL_MS);
     this.#timer.unref();
   }
@@ -259,11 +260,7 @@ export class SessionStreamHub {
     try {
       seed = await readOpeningHistory(opening, async () => {
         let seedError: unknown;
-        // A running catalog subscription maintains one baseline for all observers.
-        const read =
-          previousSource && !sessionId
-            ? Promise.resolve(previousSource.snapshot)
-            : this.#snapshotReads.read(sessionId, previousSource, key);
+        const read = this.#snapshotReads.opening(sessionId, previousSource, key);
         const snapshot = guard
           ? await read.catch((error: unknown) => {
               seedError = error;
@@ -283,6 +280,7 @@ export class SessionStreamHub {
     if (!valid || pending?.moved || (guard && !this.#currentScope(guard)))
       return this.#terminatedSeed(sessionId);
     if (!snapshot) throw seedError;
+    if (!sessionId) this.#snapshotReads.requireCurrentCatalog(snapshot);
     let source = this.#sources.get(key);
     if (!source) {
       // The reconciliation may settle before the read awakened by its start installs a source.
@@ -369,7 +367,9 @@ export class SessionStreamHub {
         : undefined;
     const cursorSequence = previousSequence ?? baseline?.seq;
     const earliest = source.replay[0]?.seq ?? source.seq;
+    const staleCatalog = !sessionId && !this.#snapshotReads.currentCatalog(source.snapshot);
     const replayIsAvailable =
+      !staleCatalog &&
       cursorSequence !== undefined &&
       cursorSequence <= source.seq &&
       cursorSequence + 1 >= earliest;
@@ -379,9 +379,13 @@ export class SessionStreamHub {
           ...source.replay.filter((event) => event.seq > cursorSequence),
         ].map((event) => ({ ...event, subscriptionId }))
       : [
-          this.#event(sessionId, subscriptionId, source, "snapshot", {
-            ...this.#snapshotPayload(source),
-          }),
+          this.#event(
+            sessionId,
+            subscriptionId,
+            source,
+            "snapshot",
+            this.#snapshotPayload(source, staleCatalog ? snapshot.live : source.snapshot.live),
+          ),
         ];
     this.#subscriptions.set(subscriptionId, {
       source,
@@ -867,6 +871,7 @@ export class SessionStreamHub {
       if (this.#sources.get(source.key) !== source || !this.#available(source)) return;
       source.pollFailures = 0;
       if (source.catalog) {
+        this.#snapshotReads.requireCurrentCatalog(read);
         const live = source.catalog.finishRead(
           read.live,
           source.snapshot.live,
@@ -1377,9 +1382,9 @@ export class SessionStreamHub {
     }
   }
 
-  #snapshotPayload(source: Source): Record<string, unknown> {
+  #snapshotPayload(source: Source, live = source.snapshot.live): Record<string, unknown> {
     return {
-      live: source.snapshot.live,
+      live,
       items: source.snapshot.items,
       replaceItems: !source.snapshot.stateOnly,
       preserveItemsOutsideCoverage: !source.snapshot.completeItems,

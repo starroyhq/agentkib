@@ -14,6 +14,7 @@ import { PassThrough, Writable } from "node:stream";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { streamHistoryForLive } from "../../../packages/backend/src/session-stream-reconciliation";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import {
   AntigravityAcp,
@@ -62,6 +63,7 @@ function fixture(promptTimeout?: number) {
   let omitCreateReply = false;
   let sessionCounter = 0;
   let delayedResume: Record<string, unknown> | undefined;
+  let historyReplay: "complete" | "load-error" | "close-error" | undefined;
   const textFrame = (sessionId: string, text: string) =>
     reply({
       method: "session/update",
@@ -123,9 +125,27 @@ function fixture(promptTimeout?: number) {
             const sessionId = `new-${++sessionCounter}`;
             states.add(sessionId);
             reply({ id: frame.id, result: { sessionId } });
+          } else if (frame.method === "session/load" && historyReplay) {
+            reply({
+              method: "session/update",
+              params: {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "historical-reply",
+                  content: { type: "text", text: "prior turn" },
+                },
+              },
+            });
+            if (historyReplay === "load-error")
+              reply({ id: frame.id, error: { code: -32603n, message: "load rejected" } });
+            else reply({ id: frame.id, result: {} });
           } else if (frame.method === "session/close") {
             states.delete(params.sessionId!);
-            reply({ id: frame.id, result: {} });
+            if (historyReplay === "close-error" && params.sessionId === "replay") {
+              historyReplay = undefined;
+              reply({ id: frame.id, error: { code: -32603n, message: "close rejected" } });
+            } else reply({ id: frame.id, result: {} });
           }
           done();
         },
@@ -164,6 +184,9 @@ function fixture(promptTimeout?: number) {
     },
     restoreCreateReply: () => {
       omitCreateReply = false;
+    },
+    replayHistory: (mode: "complete" | "load-error" | "close-error") => {
+      historyReplay = mode;
     },
     delayedResume: () => delayedResume,
     finishResume: () => {
@@ -448,6 +471,50 @@ it("verifies each coalesced history reader independently while a native turn blo
   await a.close();
   f.exit();
 });
+
+it.each(["complete", "load-error", "close-error"] as const)(
+  "preserves verified history identities after %s across a same-slot attachment",
+  async (mode) => {
+    const f = fixture();
+    const anchor = await f.processOwner.connect(f.target("anchor"));
+    const target = { ...f.target("replay"), slotId: anchor.lease.slotId };
+    expect(
+      registerSharedManagedBinding(
+        f.options.dataDir,
+        {
+          sessionId: "replay-binding",
+          nativeId: target.nativeId,
+          hostId: f.options.bindingHostId,
+          provider: "antigravity",
+          storageScope: "shared-slot",
+          ownershipMode: "agentkib-managed",
+          slotId: target.slotId,
+          verifiedCwd: target.workspace,
+          workspaceId: "fixture-workspace",
+          workspaceRoot: target.workspace,
+        },
+        anchor.lease,
+      ).status,
+    ).toBe("created");
+    f.replayHistory(mode);
+    const replay = f.processOwner.history({ ...target, beforeDispatch: () => {} });
+    if (mode === "complete") {
+      await expect(replay).resolves.toMatchObject([{ messageId: "historical-reply" }]);
+    } else {
+      await expect(replay).rejects.toMatchObject({ code: -32603n });
+    }
+    await anchor.close();
+    f.exit();
+
+    const reattached = await f.processOwner.connect(target);
+    expect(reattached.activityHistory.observe("assistant", "historical-reply")).toBe("seen");
+    expect(reattached.activityHistory.observe("assistant", "unknown-reply")).toBe(
+      mode === "complete" ? "new" : "unproven",
+    );
+    await reattached.close();
+    f.exit();
+  },
+);
 
 it("keeps login and idle retirement fenced after a written prompt times out", async () => {
   const f = fixture(40);

@@ -67,6 +67,7 @@ import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
 import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
 import { AntigravitySharedBindings } from "./shared-binding";
+import { antigravityActivityWriter } from "./managed-activity";
 import {
   AntigravityTargets,
   currentRunner,
@@ -86,6 +87,7 @@ type AntigravitySessionHost = {
   dataDir: string;
   environment: NodeJS.ProcessEnv;
   runtimeBootId: string;
+  activityChanged?(sessionId: string): void;
   publishConversationEvent?: (
     sessionId: string,
     type: "snapshot" | "state" | "text-delta" | "item-upsert" | "invalidate",
@@ -515,6 +517,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         launchRevision,
       };
       if (created) this.#runners.set(created, record);
+      this.#observeActivity(record);
       this.#settings.save(nativeId, runner.confirmedSettings);
       await runner.send(
         request.prompt,
@@ -1092,11 +1095,24 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       };
       this.#settings.save(nativeId, runner.confirmedSettings);
       this.#runners.set(sessionId, record);
+      this.#observeActivity(record);
       return record;
     } catch (error) {
       runner.close();
       throw error;
     }
+  }
+
+  #observeActivity(record: AntigravityRunnerRecord) {
+    const { binding, runner } = record;
+    const lease = runner.sharedLease;
+    if (!binding || !lease || binding.slotId !== lease.slotId) return;
+    const current = () =>
+      this.acpEnabled &&
+      runner.connected &&
+      this.#runners.get(binding.sessionId) === record &&
+      this.host.launchRevision?.() === record.launchRevision;
+    runner.observeActivity(antigravityActivityWriter(this.host, binding, lease, current));
   }
 
   async #prepareControl(request: AntigravityControl) {

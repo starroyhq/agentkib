@@ -333,9 +333,9 @@ export class TypeScriptBackend {
   #catalogIndex = () => this.#sessionIndex?.generation();
   #catalogRead = new SessionCatalogRead(this.#catalogScope, this.#catalogIndex);
   #catalogCheckoutWork?: CatalogCheckoutWork;
-  #catalogChanged(reason: CatalogInvalidationReason, full = true) {
+  #catalogChanged(reason: CatalogInvalidationReason, full = true, activity = false) {
     recordCatalogInvalidation(reason, full ? "full" : "reconcile");
-    if (reason !== "read-state") this.#catalogRead.invalidate();
+    if (reason !== "read-state") this.#catalogRead.invalidate(activity);
     this.#sessionStream?.invalidateCatalog(reason === "read-state" ? reason : full);
   }
   #webRead?: WebReadRequests;
@@ -1467,6 +1467,7 @@ export class TypeScriptBackend {
           },
           this.#catalogScope,
           (updates, scope) => this.#catalogRead.continuationChanged(updates, scope),
+          this.#catalogRead.activityRevision,
         );
         this.#remoteAgent = RemoteAgent.open(
           dataDir,
@@ -2920,6 +2921,7 @@ export class TypeScriptBackend {
             () => this.#scope.registry(store.workspaces, this.#dataDir!, { unambiguous: true }),
             (params, selection) => this.#readCatalog(params, selection),
             (rows, readerScope, source) => this.#readStates!.project(rows, readerScope, source),
+            this.#catalogRead.activityRevision,
           ),
       },
       { ...host, scope: host.scope },
@@ -3376,11 +3378,7 @@ export class TypeScriptBackend {
       const pinned = this.#sessionPins?.project(withRoles) ?? withRoles;
       const organized = claude.projectLocalTitles(pinned);
       finishCatalogReadStage("projection", projectionStartedAt);
-      return {
-        ...catalog,
-        ...orchestration,
-        sessions: organized,
-      };
+      return { ...catalog, ...orchestration, sessions: organized };
     });
   }
 
@@ -3463,7 +3461,7 @@ export class TypeScriptBackend {
             this.#publishSession(sessionId, type, payload, live, item),
           (sessionId) => this.#sessionStream?.hasSubscribers(sessionId) ?? false,
           this.#sessionIndex,
-          () => this.#catalogChanged("session-publish", false),
+          (activity) => this.#catalogChanged("session-publish", false, activity === "activity"),
           this.#claudeSessionProvider,
           this.#dshSessionProvider,
           this.#workerObserver.controlled,

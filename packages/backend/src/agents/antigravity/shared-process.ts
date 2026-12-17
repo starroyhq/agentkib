@@ -19,11 +19,13 @@ import {
   type AntigravityAcp,
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
+import { AntigravityActivityHistory } from "./activity-evidence";
 import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
 const START_SPACING_MS = 15_000;
 const READ_WINDOW_MS = 1_000;
+const MAX_ACTIVITY_HISTORIES = 64;
 const hostInstanceId = randomUUID();
 const unavailable = () => new AcpUndispatchedError("session-unavailable");
 
@@ -84,6 +86,7 @@ export class AntigravityHistoryBusy extends AcpUndispatchedError {
 
 type Reference = Pick<Attach, "mcpServers" | "onEvent"> & {
   workspace: string;
+  activityHistory?: AntigravityActivityHistory;
   turnUncertain?: string;
   turnItems?: (turnId: string) => Record<string, unknown>[];
   loading?: (event: AcpEvent) => void;
@@ -117,6 +120,7 @@ export class AntigravitySharedProcess {
   #closing?: Promise<boolean>;
   #settledExit?: Promise<boolean>;
   #lastStart = -Infinity;
+  readonly #activityHistories = new Map<string, AntigravityActivityHistory>();
 
   constructor(
     readonly options: AntigravitySharedProcessOptions,
@@ -327,18 +331,31 @@ export class AntigravitySharedProcess {
     const updates: Record<string, unknown>[] = [];
     let bytes = 0;
     let rejected = false;
+    let replay: ReturnType<AntigravityActivityHistory["beginReplay"]> | undefined;
     reference.loading = (event) => {
-      if (event.type !== "session-update" || rejected) return;
-      bytes += Buffer.byteLength(stringifyAcpJson(event.update));
+      if (event.type !== "session-update" || !replay) return;
+      replay.observe(event.update);
+      if (rejected) return;
+      try {
+        bytes += Buffer.byteLength(stringifyAcpJson(event.update));
+      } catch {
+        rejected = true;
+        return;
+      }
       if (updates.length >= 100_000 || bytes > 256 * 1024 * 1024) rejected = true;
       else updates.push(event.update);
     };
     try {
       await this.#request(connection, () =>
-        connection.client.loadSession(id, reference.workspace, [], verify),
+        connection.client.loadSession(id, reference.workspace, [], () => {
+          verify?.();
+          replay = this.#activityHistory(connection, id, reference).beginReplay();
+        }),
       );
       await this.#request(connection, () => connection.client.closeSession(id, verify));
       if (rejected) throw unavailable();
+      verify?.();
+      replay?.confirmComplete();
       return updates;
     } finally {
       delete reference.loading;
@@ -361,11 +378,34 @@ export class AntigravitySharedProcess {
         onEvent: target.onEvent,
       };
       connection.refs.set(sessionId, reference);
-      return this.#reference(connection, sessionId, reference, configuration);
+      return this.#reference(connection, sessionId, reference, configuration, true);
     });
   }
 
-  #reference(connection: Connection, id: string, reference: Reference, configuration: unknown) {
+  #activityHistory(connection: Connection, id: string, reference: Reference, created = false) {
+    if (reference.activityHistory) return reference.activityHistory;
+    const key = historyKey({
+      nativeId: id,
+      slotId: connection.lease.slotId,
+      workspace: reference.workspace,
+    });
+    let history = this.#activityHistories.get(key);
+    if (!history) {
+      history = new AntigravityActivityHistory(created);
+      if (this.#activityHistories.size >= MAX_ACTIVITY_HISTORIES)
+        this.#activityHistories.delete(this.#activityHistories.keys().next().value!);
+      this.#activityHistories.set(key, history);
+    }
+    return (reference.activityHistory = history);
+  }
+
+  #reference(
+    connection: Connection,
+    id: string,
+    reference: Reference,
+    configuration: unknown,
+    created = false,
+  ) {
     const scoped = historyKey({
       nativeId: id,
       slotId: connection.lease.slotId,
@@ -420,6 +460,7 @@ export class AntigravitySharedProcess {
       nativeId: id,
       lease: connection.lease,
       configuration,
+      activityHistory: this.#activityHistory(connection, id, reference, created),
       pendingHistory: () => this.#readFlights.get(scoped),
       get transportOpen() {
         return (
@@ -461,10 +502,15 @@ export class AntigravitySharedProcess {
             connection.client.setConfigOption(id, key, value, verify),
           );
         }),
-      respondPermission: (request: AcpId, option: string | null, verify?: () => void) =>
+      respondPermission: (
+        request: AcpId,
+        option: string | null,
+        verify?: () => void,
+        onWrite?: (inputBoundary: number) => void,
+      ) =>
         this.#operation(connection, async () => {
           checked();
-          return connection.client.respondPermission(request, option, verify, id);
+          return connection.client.respondPermission(request, option, verify, id, onWrite);
         }),
       close: (verify?: () => void) =>
         change(async () => {

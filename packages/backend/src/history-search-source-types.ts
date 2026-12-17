@@ -1,4 +1,5 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { protectPublicContent, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { homedir } from "node:os";
 import type { BigIntStats } from "node:fs";
 import type { DshBridgeDocumentPage, HistoryRecordKind } from "@agentkib/runtime-protocol";
 import type { CursorBridgeContext } from "./cursor-bridge";
@@ -7,6 +8,11 @@ import type { SessionStore } from "./session-store";
 // Shared by persisted caches and source fingerprints. Bump when common redaction changes,
 // so startup rejects old text before source discovery or background rebuilding can run.
 export const HISTORY_SEARCH_SANITIZER_VERSION = "7";
+
+/** Session labels cross the search boundary and can contain structured provider metadata. */
+export function sanitizeHistoryTitle(value: string): string {
+  return protectPublicContent(value, { home: homedir() }).text;
+}
 
 /** A whole snapshot failed; it must not replace a previously committed generation. */
 export class HistorySourceSnapshotError extends Error {

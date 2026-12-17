@@ -1,3 +1,5 @@
+import { protectPublicContent } from "./public-content-protection";
+
 /** Additive history-search contract shared by the host and both conversation clients. */
 export const HISTORY_SEARCH_METHODS = {
   query: "sessions.searchContent",
@@ -137,7 +139,10 @@ export function literalHistoryMatchRanges(content: string, query: string): Array
 export function formatHistoryReferences(references: readonly ResolvedHistoryReference[]): string {
   return references
     .map(({ title, agent, kind, toolName, content }) => {
-      const source = [title || "Untitled", agent, kind, toolName].filter(Boolean).join(" · ");
+      const safeTitle = title ? protectPublicContent(title).text : title;
+      const source = [safeTitle || "Untitled", agent, kind, toolName]
+        .filter(Boolean)
+        .join(" · ");
       return `[History reference: ${source.replace(/[\r\n]/g, " ")}]\n${content}\n[/History reference]`;
     })
     .join("\n\n");

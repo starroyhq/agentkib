@@ -25,6 +25,7 @@ import {
 } from "./history-search-store";
 import {
   HistorySourceInvalidatedError,
+  sanitizeHistoryTitle,
   type HistorySourceInput,
 } from "./history-search-source-types";
 import { sanitizeSessionText } from "./session-handoff";
@@ -138,7 +139,7 @@ export class HistorySearch {
             sessionId: summary.id,
             workspaceId: id,
             agent: summary.agent,
-            title: summary.title === null ? null : sanitizeSessionText(summary.title, { value: 0 }),
+            title: summary.title === null ? null : sanitizeHistoryTitle(summary.title),
             updatedAt: summary.updated_at ?? summary.created_at,
             archived: summary.archived,
             ownerKey,

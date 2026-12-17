@@ -298,6 +298,7 @@ export function useNewSession({
           () => currentVisit.current === visit,
           onAccepted,
           continuation,
+          agent,
         );
         if (
           continuation &&

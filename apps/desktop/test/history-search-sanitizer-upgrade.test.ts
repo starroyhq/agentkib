@@ -134,16 +134,16 @@ function fixture(agent: NativeSession["agent"]) {
 }
 
 describe("history search sanitizer upgrades", () => {
-  it("withdraws version 7 titles and orphan results before publishing a version 8 generation", () => {
+  it("withdraws version 6 titles and orphan results before publishing a version 7 generation", () => {
     const f = fixture("claude-code");
     const old = open(f.filename, true);
     const marker = "synthetic-machine-request-identifier";
     const title = JSON.stringify({ subject: "Project notes", token: "synthetic-title-marker" });
     f.session.title = title;
-    f.save(old, [{ ...f.record, kind: "tool-output", content: marker }], "generation-7");
+    f.save(old, [{ ...f.record, kind: "tool-output", content: marker }], "generation-6");
     const hit = old.query({ query: marker }, f.allowed, () => {}).hits[0]!;
-    expect(hit.title).toBe(title);
-    old.db.prepare("UPDATE metadata SET value='7' WHERE key='sanitizer_version'").run();
+    expect(hit.title).toBe(JSON.stringify({ subject: "Project notes", token: "[REDACTED]" }));
+    old.db.prepare("UPDATE metadata SET value='6' WHERE key='sanitizer_version'").run();
     close(old);
 
     expect(() => open(f.filename, false)).toThrow("Obsolete content search sanitizer");

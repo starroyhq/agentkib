@@ -295,22 +295,54 @@ export function settleSessionInputReceipt(
   if (!isSessionInputControl(entry.kind)) return true;
   if (isLegacyPreparedReceipt(result, entry.requestId))
     return !findSourceSessionInput(client, entry.requestId);
+  if (result.status !== REMOTE_CONTROL_OUTCOMES.notDispatched && result.status !== "accepted")
+    return false;
   if (
     !entry.sessionId ||
     result.requestId !== entry.requestId ||
     result.sessionId !== entry.sessionId ||
-    (result.operation && result.operation !== entry.kind) ||
+    result.operation !== entry.kind ||
     (result.ack?.requestId !== undefined && result.ack.requestId !== entry.requestId) ||
     (result.ack?.sessionId !== undefined && result.ack.sessionId !== entry.sessionId)
   )
     return false;
   const current = catalog.find(({ id }) => id === entry.sessionId);
+  const ack = result.ack as
+    | (NonNullable<typeof result.ack> & {
+        controlOutcome?: string;
+        executionMode?: string;
+        runtimeBootId?: string | null;
+        completed?: boolean;
+      })
+    | undefined;
+  const expectedExecutionModes: Record<string, readonly string[]> = {
+    antigravity: ["acp-managed", "antigravity-acp-managed"],
+    "claude-code": ["claude-managed", "claude-follower"],
+    codex: ["codex-managed", "codex-follower"],
+    devin: ["devin-print"],
+    "deepseek-harness": ["managed-resume", "dsh-follower"],
+  };
+  const executionModes = current ? expectedExecutionModes[current.agent] : undefined;
+  if (
+    !current ||
+    (current.workspace_id !== undefined && result.workspaceId !== current.workspace_id) ||
+    (entry.workspaceId !== undefined && result.workspaceId !== entry.workspaceId) ||
+    (executionModes &&
+      (!result.executionMode || !executionModes.includes(result.executionMode))) ||
+    (ack?.executionMode &&
+      (!executionModes || !executionModes.includes(ack.executionMode))) ||
+    (ack?.runtimeBootId !== undefined && ack.runtimeBootId !== result.runtimeBootId) ||
+    (ack?.controlOutcome !== undefined && ack.controlOutcome !== result.status) ||
+    (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
+      (ack?.accepted === true || ack?.completed === true || ack?.queuedSubmission !== undefined))
+  )
+    return false;
   const evidence = {
     action: result.operation ?? undefined,
     runtime: result.runtimeBootId ?? undefined,
+    revision: result.expectedRevision ?? undefined,
   };
   if (
-    (result.workspaceId && result.workspaceId !== current?.workspace_id) ||
     !matchesSourceSessionInputReceipt(client, current, access, entry.requestId, evidence)
   )
     return false;

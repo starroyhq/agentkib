@@ -615,7 +615,7 @@ export function matchesSourceSessionInputReceipt(
   current: ConversationSessionSummary | undefined,
   access: Access | undefined,
   requestId: string,
-  evidence: { action?: string; runtime?: string },
+  evidence: { action?: string; runtime?: string; revision?: number },
 ) {
   const tracked = findSourceSessionInput(client, requestId);
   return (
@@ -628,13 +628,14 @@ export function matchesSourceSessionInputReceipt(
 
 function matchesAttempt(
   attempt: Pick<SourceAttempt, "action" | "observed">,
-  evidence?: { action?: string; runtime?: string },
+  evidence?: { action?: string; runtime?: string; revision?: number },
 ) {
   return (
     (!evidence?.action || !attempt.action || evidence.action === attempt.action) &&
     (!evidence?.runtime ||
       !attempt.observed.runtimeBootId ||
-      evidence.runtime === attempt.observed.runtimeBootId)
+      evidence.runtime === attempt.observed.runtimeBootId) &&
+    (evidence?.revision === undefined || evidence.revision === attempt.observed.revision)
   );
 }
 
@@ -644,7 +645,7 @@ export function settleSourceSessionInput(
   access: Access | undefined,
   requestId: string,
   result: Outcome,
-  evidence?: { action?: string; runtime?: string },
+  evidence?: { action?: string; runtime?: string; revision?: number },
 ) {
   const drafts = readDrafts(client, current, access);
   const bound = drafts?.requests.get(requestId);

@@ -568,7 +568,7 @@ function WorkspaceShell() {
             )}
           >
             <HomeViewContext value={homeView}>
-              <NewSessionEntryContext value={newTarget}>
+              <NewSessionEntryContext value={{ initial: newTarget }}>
                 {!disabledSelection && <Outlet />}
               </NewSessionEntryContext>
             </HomeViewContext>

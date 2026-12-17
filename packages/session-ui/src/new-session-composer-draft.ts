@@ -4,6 +4,7 @@ import type {
   ApiError,
   ControlReceipt,
   ManagedActionResult,
+  ManagedAgent,
   ResolvedHistoryReference,
   SessionResource,
 } from "@agentkib/web-client";
@@ -166,6 +167,7 @@ const submissions = new Map<
   {
     policyId?: string;
     continuation?: SessionContinuationClaim;
+    agent?: ManagedAgent;
     accept: (sessionId: string) => Promise<void>;
   }
 >();
@@ -177,11 +179,13 @@ export function trackNewSessionDraftReceipt(
   isActive: () => boolean,
   accept: AcceptedDraft,
   continuation?: SessionContinuationClaim,
+  agent?: ManagedAgent,
 ) {
   const key = JSON.stringify([scope, requestId]);
   submissions.set(key, {
     policyId,
     continuation,
+    agent,
     accept: async (sessionId) => accept(sessionId, isActive()),
   });
   return () => takeNewSessionDraftReceipt(scope, requestId);
@@ -237,37 +241,66 @@ export function settleNewSessionCreateReceipt(
   workspaceId: string | undefined,
   receipt: ControlReceipt,
 ) {
-  const continuation = submissions.get(JSON.stringify([scope, requestId]))?.continuation;
+  const submission = submissions.get(JSON.stringify([scope, requestId]));
+  const continuation = submission?.continuation;
   if (!continuation) return true;
+  const executionModes: Record<ManagedAgent, readonly string[]> = {
+    antigravity: ["acp-managed", "antigravity-acp-managed"],
+    "claude-code": ["claude-managed", "claude-follower"],
+    codex: ["codex-managed", "codex-follower"],
+    devin: ["devin-print"],
+    "deepseek-harness": ["managed-resume", "dsh-follower"],
+  };
+  const allowedModes = submission.agent ? executionModes[submission.agent] : undefined;
+  if (!(receipt.found && "ack" in receipt)) return false;
+  type ReceiptAck = NonNullable<Extract<ControlReceipt, { found: true }>['ack']> & {
+    controlOutcome?: string;
+    executionMode?: string;
+  };
+  const ack = receipt.ack as ReceiptAck | undefined;
   // Only the original, workspace-bound evidence can release a carried draft.
   if (
-    !receipt.found ||
     receipt.requestId !== requestId ||
     receipt.recovery !== undefined ||
     receipt.operation !== "create" ||
     !workspaceId ||
     receipt.workspaceId !== workspaceId ||
-    receipt.ack?.requestId !== requestId ||
-    receipt.ack.recovery !== undefined ||
-    ("runtimeBootId" in receipt.ack && receipt.ack.runtimeBootId !== receipt.runtimeBootId) ||
-    !("controlOutcome" in receipt.ack)
+    !ack ||
+    ack?.requestId !== requestId ||
+    ack.recovery !== undefined ||
+    ("runtimeBootId" in ack && ack.runtimeBootId !== receipt.runtimeBootId) ||
+    !("controlOutcome" in ack) ||
+    (allowedModes &&
+      (!receipt.executionMode ||
+        !allowedModes.includes(receipt.executionMode) ||
+        ("executionMode" in ack &&
+          !!ack.executionMode &&
+          !allowedModes.includes(ack.executionMode)))) ||
+    ("controlOutcome" in ack && ack.controlOutcome !== receipt.status) ||
+    (receipt.status === "not-dispatched" &&
+      (receipt.sessionId !== continuedCreateReceiptPlaceholder(requestId) ||
+        (ack.sessionId !== undefined &&
+          ack.sessionId !== continuedCreateReceiptPlaceholder(requestId)) ||
+        ack.accepted === true ||
+        ack.completed === true ||
+        ack.queuedSubmission !== undefined))
   )
     return false;
   if (
     receipt.status === "accepted" &&
-    receipt.ack.controlOutcome === "accepted" &&
-    receipt.ack.accepted === true &&
+    ack.controlOutcome === "accepted" &&
+    ack.accepted === true &&
     receipt.sessionId &&
     receipt.sessionId !== continuedCreateReceiptPlaceholder(requestId) &&
-    receipt.ack.sessionId === receipt.sessionId
+    ack.sessionId === receipt.sessionId
   ) {
     continuation.settle(requestId, "accepted");
     return true;
   }
   if (
     receipt.status === "not-dispatched" &&
-    receipt.ack.accepted === false &&
-    receipt.ack.controlOutcome === "not-dispatched"
+    ack.accepted === false &&
+    ack.controlOutcome === "not-dispatched"
   ) {
     continuation.settle(requestId, "not-dispatched");
     return true;

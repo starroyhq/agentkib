@@ -57,6 +57,7 @@ import {
   type SettingsFeedback,
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
+import { sessionDegradationMemory } from "./session-control-notice";
 import {
   useContinuationDraft,
   useForkNavigation,
@@ -65,7 +66,15 @@ import {
 } from "./continuation-draft";
 import { createComposerAttachmentDrafts } from "../../use-composer-attachments";
 import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
-import { historyMessageText, historyReferenceDraft } from "../history/history-reference-model";
+import {
+  validHistoryMessage,
+  historyMessageText,
+  historyReferenceDraft,
+} from "../history/history-reference-model";
+import {
+  useHistoryReferenceRevalidation,
+  useHistoryReferenceValidity,
+} from "../history/history-reference-validity";
 import {
   abandonPending,
   forgetPending,
@@ -217,6 +226,7 @@ export function useSessionController<Words extends ControllerWords>(
     historyReferencesValue.current = references;
     publishHistoryReferences(references);
   }, []);
+  useHistoryReferenceValidity();
   const [capabilitiesEpoch, setCapabilitiesEpoch] = useState(0);
   const [client] = useState(
     () => providedClient ?? new WebClient(undefined, connection ?? legacyOrigin),
@@ -2119,52 +2129,13 @@ export function useSessionController<Words extends ControllerWords>(
     setModal(undefined);
     setHistorySearchOpen(false);
   }, [selected, terminalPresent, terminalMode, terminalGeneration, online]);
-  useEffect(() => {
-    if (!historyReferences.length) return;
-    const abort = new AbortController();
-    const expectedScope = access?.historySearchScope;
-    let checking = false;
-    const verify = async () => {
-      if (checking) return;
-      checking = true;
-      try {
-        const next = await client.access(abort.signal);
-        if (abort.signal.aborted) return;
-        if (
-          next.status !== "approved" ||
-          !next.historySearch ||
-          !next.device?.send ||
-          next.historySearchScope !== expectedScope
-        ) {
-          setHistoryReferences([]);
-          setHistorySearchOpen(false);
-          return;
-        }
-        await client.historyReferences(
-          historyReferences.map((item) => item.reference),
-          abort.signal,
-        );
-      } catch (error) {
-        // A connection failure does not authorize another send, but it also does
-        // not erase a user's draft. Definitive revocation/staleness removes quotes.
-        if (
-          !abort.signal.aborted &&
-          error instanceof ApiError &&
-          [400, 401, 403, 404, 409, 410].includes(error.status)
-        ) {
-          setHistoryReferences([]);
-          setHistorySearchOpen(false);
-        }
-      } finally {
-        checking = false;
-      }
-    };
-    const timer = setInterval(() => void verify(), 5000);
-    return () => {
-      abort.abort();
-      clearInterval(timer);
-    };
-  }, [historyReferences, access?.historySearchScope, client, selected, setHistoryReferences]);
+  useHistoryReferenceRevalidation(
+    client,
+    access?.historySearchScope,
+    selected,
+    historyReferences,
+    setHistorySearchOpen,
+  );
   /**
    * Nothing of a deleted conversation can be read again. Fence it and drop its row until the
    * catalog, which the host invalidates, arrives without it. An open view leaves it.
@@ -2179,6 +2150,9 @@ export function useSessionController<Words extends ControllerWords>(
     setExcludedSessionIds(excludedIds.current);
     setSessions(catalogSessions.current);
   }
+  const hasWriteRefusal = (kind: PendingControl["kind"]) =>
+    isSessionInputControl(kind) && !!sessionDegradationMemory(client).parked(current)?.refusal;
+
   async function runSessionAction(
     action: SessionAction,
     fields: Omit<
@@ -2595,6 +2569,8 @@ export function useSessionController<Words extends ControllerWords>(
     setModal,
     refresh,
     fail,
+    hasWriteRefusal,
+    validHistoryMessage,
     forgetPending,
     rememberPending,
     readPending,
@@ -2798,6 +2774,7 @@ export function useSessionController<Words extends ControllerWords>(
     ),
     settingsChangedHere,
     settingsNotice: selectedSettingsNotice,
+    writeRefusal: sessionDegradationMemory(client).parked(current)?.refusal,
     settingsOnlyBlocked: !!(
       settingsWriteActive &&
       !modelWriting &&

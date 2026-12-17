@@ -1,5 +1,6 @@
 import {
   continuationArchiveTool,
+  projectArchiveWorkerReceipts,
   workerControlAgyName,
   workerControlMcpName,
 } from "@agentkib/runtime-protocol";
@@ -20,11 +21,14 @@ function looksLikeUnverifiedMachineResult(output: string): boolean {
     return (
       (typeof value.requestId === "string" || typeof value.controlOutcome === "string") &&
       (typeof value.reason === "string" ||
+        typeof value.reasonDetail === "string" ||
         value.accepted === false ||
         typeof value.deliveryRefusalReason === "string")
     );
   } catch {
-    return /(?:controlOutcome|deliveryRefusalReason|requestId|accepted|reason)\s*[=:]/.test(output);
+    return /["']?(?:controlOutcome|deliveryRefusalReason|requestId|accepted|reason)["']?\s*[=:]/.test(
+      output,
+    );
   }
 }
 
@@ -56,7 +60,9 @@ export function handoffWorkerCalls(document: SessionDocument): DispatchCalls {
         ? { operation }
         : continuationArchiveTool(block.name)
           ? { operation: block.name, archive: true as const }
-          : nativeCalls[document.source.agent]?.(turn.id, block.name);
+          : (nativeCalls[document.source.agent]?.(turn.id, block.name) ?? {
+              operation: "ordinary" as const,
+            });
       if (seen.has(block.call_id)) {
         const protectedCall = calls.get(block.call_id) ?? call;
         if (protectedCall) calls.set(block.call_id, { ...protectedCall, ambiguous: true });
@@ -73,6 +79,7 @@ export function projectHandoffToolOutput(
   output: string,
   isError: boolean,
   call: DispatchCall | undefined,
+  includeStatusNotice = true,
 ) {
   const source: PublicSource = call?.archive
     ? "archive"
@@ -81,8 +88,29 @@ export function projectHandoffToolOutput(
       : isError && looksLikeUnverifiedMachineResult(output)
         ? "unattributed"
         : "ordinary";
-  const projected = projectPublicToolResult(output, source, !(call?.ambiguous || isError));
-  if (call && publicStatusOperations.has(call.operation) && projected.text !== output) {
+  if (source === "unattributed" && isError && looksLikeUnverifiedMachineResult(output))
+    return {
+      text: output.includes("session-retiring")
+        ? "Dispatch result unavailable."
+        : "Internal dispatch details omitted.",
+      omitted: true,
+      transformed: true,
+    };
+  if (source === "archive") {
+    const archive = projectArchiveWorkerReceipts(output, "en-US", true);
+    if (archive !== undefined)
+      return {
+        text: archive.replace(/^Internal dispatch details omitted\.\n/u, ""),
+        transformed: true,
+      };
+  }
+  const projected = projectPublicToolResult(output, source, !call?.ambiguous);
+  if (
+    call &&
+    publicStatusOperations.has(call.operation) &&
+    projected.text !== output &&
+    includeStatusNotice
+  ) {
     const text =
       call.operation !== "worker_send"
         ? projected.text.replaceAll("Disconnected", "State unverified")
@@ -111,6 +139,7 @@ export function projectHandoffWorkerResults(
         block.output,
         block.is_error,
         calls.get(block.call_id),
+        document.source.title === undefined,
       );
       if (shown.text === block.output) return block;
       projectedOutputs++;
@@ -129,7 +158,7 @@ export function projectHandoffWorkerResults(
             ...document,
             turns,
             losses,
-            redaction_count: document.redaction_count + projectedOutputs,
+            redaction_count: document.redaction_count + omissions,
           }
         : document,
     projectedOutputs,

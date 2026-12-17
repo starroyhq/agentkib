@@ -389,12 +389,13 @@ function archiveReceipts(values: unknown[], locale: string, omitUnbound: boolean
     const { tool_result_display: shown, ...rest } = chunk;
     if (chunk.block_type === "tool-result" && typeof shown === "string") {
       verified.add(chunk);
-      if (shown === chunk.content) continue;
+      const display = shown.replace(/^Internal dispatch details omitted\.\n/u, "");
+      if (display === chunk.content) continue;
       revisions.set(chunk, {
         ...rest,
-        content: shown,
+        content: display,
         ...(typeof chunk.snippet === "string" && {
-          snippet: Array.from(shown).slice(0, 500).join(""),
+          snippet: Array.from(display).slice(0, 500).join(""),
         }),
       });
       continue;

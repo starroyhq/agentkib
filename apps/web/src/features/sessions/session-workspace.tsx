@@ -1,9 +1,8 @@
 import { sessionProviderPolicyDisabled } from "@agentkib/session-ui";
 import {
-  hasMetadataOnlySessionHistory,
   homeSessionCopy,
   IconAction,
-  latestSessionSchedule,
+  hasMetadataOnlySessionHistory,
   newSessionAgentOf,
   newSessionCopy,
   type NewSessionTarget,
@@ -11,7 +10,6 @@ import {
   requestReadStateRefresh,
   SessionActivityButton,
   SessionActivitiesProvider,
-  SessionHeaderIdentity,
   SessionHeaderStatus,
   SessionPanelToolbarEnd,
   subscribeSessionForegroundRefresh,
@@ -140,11 +138,13 @@ function WorkspaceShell() {
   const canCreate = canStartSessions(access);
   const newEntryStatus = newSessionEntryStatus(session);
   const newEntryDisabled = !!newEntryStatus || !!session.error;
-  const currentForContinuation = metadataSession ?? session.current;
+  const current =
+    metadataSession ??
+    (currentRoute && session.current?.id === selected ? session.current : undefined);
   const continuation = useContinuedSessionDraft(
     session,
     creating ? continuedDraftId : undefined,
-    currentForContinuation,
+    current,
     newEntryDisabled,
   );
   const homeView = useMemo(() => ({ showAll: () => setPhoneView("all") }), []);
@@ -171,6 +171,7 @@ function WorkspaceShell() {
     leaveSession();
     void navigate({ to: "/sessions/new" });
   }
+  const metadataTitle = metadataSession ? metadataSession.title || t.untitled : undefined;
   function goHome() {
     leaveSession();
     setPhoneView("home");
@@ -233,11 +234,6 @@ function WorkspaceShell() {
   }
   const copy = webLayoutCopy[locale];
   const status = sessionDisplayState(session, "web");
-  const headerSession =
-    currentRoute && !disabledSelection && (metadataSession ?? session.current)?.id === selected
-      ? (metadataSession ?? session.current)
-      : undefined;
-  const headerTitle = metadataSession?.title || currentTitle;
   const content = (
     <SessionPanelsContext
       value={{
@@ -310,37 +306,28 @@ function WorkspaceShell() {
                 <ArrowLeft />
               </Button>
               <div className="min-w-0 flex-1 py-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <h1 className="min-w-0 truncate text-sm font-semibold" title={headerTitle}>
-                    {headerTitle}
-                  </h1>
-                  <SessionHeaderIdentity
-                    locale={locale}
-                    role={headerSession?.orchestration?.role}
-                  />
-                </div>
-                <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground [&>[role=status]]:max-w-full [&>[role=status]]:shrink-0 [&>[role=status]]:wrap-anywhere [&>[role=status]]:whitespace-normal">
-                  <span className="max-w-[35%] truncate md:max-w-40" title={currentWorkspace?.path}>
-                    {currentWorkspace?.name}
-                  </span>
-                  <SessionHeaderStatus
-                    locale={locale}
-                    status={status}
-                    reconnecting={session.streamReconnecting && !session.error}
-                    live={
-                      headerSession && session.live?.sessionId === selected
-                        ? session.live
-                        : undefined
-                    }
-                    schedule={
-                      headerSession
-                        ? latestSessionSchedule(selected, session.live, session.capabilities)
-                        : undefined
-                    }
-                    orchestration={headerSession?.orchestration}
-                    recheckQuota={() => void refresh(false, true)}
-                  />
-                </div>
+                <h1
+                  className="truncate text-sm font-semibold"
+                  title={metadataTitle ?? currentTitle}
+                >
+                  {metadataTitle ?? currentTitle}
+                </h1>
+                {!metadataSession && (
+                  <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                    <span
+                      className="max-w-[45%] truncate md:max-w-40"
+                      title={currentWorkspace?.path}
+                    >
+                      {currentWorkspace?.name}
+                    </span>
+                    <SessionHeaderStatus
+                      locale={locale}
+                      status={status}
+                      reconnecting={session.streamReconnecting && !session.error}
+                      live={session.live?.sessionId === selected ? session.live : undefined}
+                    />
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -368,7 +355,7 @@ function WorkspaceShell() {
                 void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
               }}
             />
-            {reading ? (
+            {reading && !metadataSession ? (
               <>
                 <IconAction
                   label={copy.actions}
@@ -521,7 +508,8 @@ function WorkspaceShell() {
               selected={selected}
               onAgentFilterChange={setAgentFilter}
               onSelect={(id) => {
-                void choose(id);
+                const record = sessions.find((candidate) => candidate.id === id);
+                if (!hasMetadataOnlySessionHistory(record)) void choose(id);
                 void navigate({
                   to: "/sessions/$sessionId",
                   params: { sessionId: id },
@@ -597,7 +585,10 @@ function WorkspaceShell() {
           >
             <HomeViewContext value={homeView}>
               <NewSessionEntryContext
-                value={{ ...continuation, initial: continuation.initial ?? newTarget }}
+                value={{
+                  ...continuation,
+                  initial: continuation.initial ?? newTarget,
+                }}
               >
                 {!disabledSelection && <Outlet />}
               </NewSessionEntryContext>

@@ -184,9 +184,18 @@ function createSessionDegradationMemory() {
         result?.kind === "refused" ? "not-dispatched" : (result?.kind ?? "unknown"),
         evidence,
       );
-      if (!settled?.latest) return;
-      if (result?.kind !== "refused" || !settled.refused) {
-        updateScope(scope, { recoveredInput: requestId });
+      if (result?.kind !== "refused" || !settled?.refused) {
+        if (result?.kind === "accepted") {
+          const unsettled = refusals.get(scope);
+          const cleared = new Set([requestId, ...(settled?.clearedRefusalRequestIds ?? [])]);
+          if (unsettled && [...cleared].some((id) => unsettled.delete(id))) {
+            if (unsettled.size) updateScope(scope, { refusal: [...unsettled.values()].at(-1) });
+            else {
+              refusals.delete(scope);
+              updateScope(scope, { refusal: undefined });
+            }
+          }
+        }
         return;
       }
       const { attempt, latest } = settled;

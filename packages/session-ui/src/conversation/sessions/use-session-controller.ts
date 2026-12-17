@@ -12,10 +12,12 @@ import {
 import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
+  trackSessionInput,
   useSendDraftRegistration,
   useSendPreviews,
   useRefusedSends,
   type OutcomeDraftItems,
+  retryDraftItems,
   isQueuedSendAcknowledgement,
   sessionControlRefusalReason,
   sendAfterSteerTurn,
@@ -42,6 +44,8 @@ import {
   describeSettingsWrite,
   closeSettingsWriteFeedback,
   settleSettingsWriteAfterLeaving,
+  settleSessionInputReceipt,
+  sessionInputReceiptPresentation,
   isDismissibleOwnerWait,
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
@@ -57,11 +61,13 @@ import {
   type SettingsFeedback,
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
+import { reconcileSessionContinuationCatalog } from "../../session-continuation-drafts";
 import {
   acceptSessionDegradationScope,
   clearSessionDegradationScope,
   sessionDegradationMemory,
   useSessionDegradationEvidence,
+  prepareSessionActionInput,
 } from "./session-control-notice";
 import {
   useContinuationDraft,
@@ -873,6 +879,7 @@ export function useSessionController<Words extends ControllerWords>(
       // the previous render must not reopen a record the new catalog excludes.
       excludedIds.current = excluded;
       catalogSessions.current = visible;
+      reconcileSessionContinuationCatalog(client, visible);
       observeForkNavigation();
       setExcludedSessionIds(excluded);
       setSessions(visible);
@@ -1038,11 +1045,21 @@ export function useSessionController<Words extends ControllerWords>(
               () => scope === durableScope.current && accessRef.current?.bootId === bootId,
               recordInteractionOutcome,
             );
-            if (!result) return;
-            const orphaned = result.status === "unknown";
+            if (
+              !result ||
+              !settleSessionInputReceipt(
+                client,
+                accessRef.current,
+                catalogSessions.current,
+                entry,
+                result,
+              )
+            )
+              return;
             const settings = isSessionSettingsAction(entry.kind);
             if (settings && !matchesPendingSettingsReceipt(result, entry)) return;
             if (settings) settleModelDraftReceipt(client, entry.requestId, result);
+            const orphaned = result.status === "unknown";
             const intent = forkNavigation.current;
             if (entry.kind === "fork" && result.status === "accepted") {
               const childId = completedForkReceipt(
@@ -1091,31 +1108,15 @@ export function useSessionController<Words extends ControllerWords>(
                 return;
               }
               if (isSessionInputControl(entry.kind) && currentInput !== entry.requestId) return;
-              const source = entry.kind !== "create" ? entry.kind : undefined;
-              setNotice(
-                orphaned ? undefined : result.status === "accepted" ? "accepted" : "notDispatched",
-                reason,
-                source,
+              const presentation = sessionInputReceiptPresentation(
+                entry,
+                result,
+                draft,
+                messageValue.current,
               );
-              if (
-                result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
-                draft &&
-                !draft.onRefused &&
-                draft.text &&
-                !messageValue.current
-              )
-                setMessage(draft.text);
-              // A receipt confirms admission, never resolves or removes native approvals.
-              if (result.status === "accepted")
-                receipt.current =
-                  entry.kind === "send" && isQueuedSendAcknowledgement(result.ack)
-                    ? undefined
-                    : {
-                        sessionId: result.sessionId,
-                        requestId: entry.requestId,
-                        turnId: result.turnId ?? undefined,
-                        observedActive: entry.kind !== "send",
-                      };
+              setNotice(presentation.notice, reason, presentation.source);
+              if (presentation.restored) setMessage(presentation.restored);
+              if (result.status === "accepted") receipt.current = presentation.receipt;
             }
           } catch (error) {
             if (error instanceof ApiError && error.code === REMOTE_ERROR_CODES.accessEnded)
@@ -1691,6 +1692,7 @@ export function useSessionController<Words extends ControllerWords>(
         wakeDeferredRefresh();
         if (!selection.current || id !== selection.current)
           publishSessionInvalidation(client, "", ["receipts"]);
+        else publishSessionInvalidation(client, id, ["receipts"]);
       },
       onAdvanced: (bootId) => {
         sessionImages.noteSessionImageBoot(client, bootId, "catalog");
@@ -1825,12 +1827,15 @@ export function useSessionController<Words extends ControllerWords>(
         // A native update can name an unselected row. Refresh its catalog
         // metadata without reloading history, rescanning or replaying a control.
         if (id && domains.includes("catalog")) void catalogInvalidationRead.current?.();
-        if (domains.includes("receipts")) void checkPendingOutcomes();
+        if (domains.includes("receipts")) {
+          void reconcilePending().catch(fail);
+          void checkPendingOutcomes();
+        }
         if (id && id !== selection.current) return;
         if (domains.some((domain) => ["capabilities", "settings", "ownership"].includes(domain)))
           setCapabilitiesEpoch((value) => value + 1);
       }),
-    [client, checkPendingOutcomes],
+    [client, checkPendingOutcomes, fail, reconcilePending],
   );
   const streamReconnecting = useSessionLive({
     surface,
@@ -2183,7 +2188,7 @@ export function useSessionController<Words extends ControllerWords>(
     setSessions(catalogSessions.current);
   }
   const hasWriteRefusal = (kind: PendingControl["kind"]) =>
-    isSessionInputControl(kind) && !!degradationEvidence.writeRefusal;
+    isSessionInputControl(kind) && !!sessionDegradationMemory(client).parked(current)?.refusal;
 
   async function runSessionAction(
     action: SessionAction,
@@ -2218,11 +2223,20 @@ export function useSessionController<Words extends ControllerWords>(
       capabilities?.sessionId !== selected ||
       !capabilities?.features[action]?.available ||
       (live.activity === "compacting" && blockedWhileCompacting(action)) ||
-      blocksOutcome(selected, action)
+      blocksOutcome(selected, action) ||
+      hasWriteRefusal(action)
     ) {
       if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       return;
     }
+    const input = prepareSessionActionInput(
+      { client, current, access, action },
+      { messageValue, historyReferencesValue },
+      draftAtClick,
+      draftItems,
+    );
+    if (input?.blocked) return;
+    const inputClaim = input?.claim;
     mutating.current = true;
     let requestId = crypto.randomUUID();
     const id = selected;
@@ -2261,6 +2275,7 @@ export function useSessionController<Words extends ControllerWords>(
       setSettingsFeedback((previous) => closeSettingsWriteFeedback(previous, scope, id, requestId));
     };
     const releaseAction = () => {
+      inputClaim?.finish();
       mutating.current = false;
       if (settingsContext) closeSettingsWrite();
       else setBusy(false);
@@ -2300,10 +2315,12 @@ export function useSessionController<Words extends ControllerWords>(
       mutating.current = false;
       try {
         return await sendAfterSteerTurn(control, fields, draftItems, message, {
+          continuationInput: inputClaim,
           take: draftAtClick?.take,
           afterEventId: pageValue.current?.events.at(-1)?.id,
         });
       } finally {
+        inputClaim?.finish();
         if (!mutating.current) setBusy(false);
       }
     }
@@ -2342,7 +2359,7 @@ export function useSessionController<Words extends ControllerWords>(
             generation: g,
             action,
             fields,
-            draftItems,
+            draftItems: retryDraftItems(draftItems),
           });
           setNotice(outcomeUnknown ? "uncertain" : "notDispatched", undefined, action);
         }
@@ -2471,6 +2488,8 @@ export function useSessionController<Words extends ControllerWords>(
       }
     }
     const attempt = async (refreshedRevision?: number) => {
+      if (hasWriteRefusal(action))
+        throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       if (refreshedRevision !== undefined) requestId = crypto.randomUUID();
       try {
         activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
@@ -2481,14 +2500,24 @@ export function useSessionController<Words extends ControllerWords>(
       } catch {
         throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
       }
-      return perform({
+      const revision = refreshedRevision ?? live.revision ?? 0;
+      const body = {
         ...fields,
         sessionId: id,
         bootId: access.bootId,
-        expectedRevision: refreshedRevision ?? live.revision ?? 0,
+        expectedRevision: revision,
         ...(queueAppend && queueAppendEvidence(live, desktop)),
         requestId,
-      });
+      };
+      return trackSessionInput(
+        client,
+        input?.attempt(requestId, { revision, runtimeBootId }),
+        accessRef,
+        catalogSessions,
+        sessionControlRefusalReason,
+        () => perform(body),
+        inputClaim,
+      );
     };
     try {
       const result = await retryStaleQueueAppend(
@@ -2513,9 +2542,12 @@ export function useSessionController<Words extends ControllerWords>(
       setNotice("accepted", undefined, action);
       if (["steer", "queue-add"].includes(action)) {
         settleResources(draftItems?.resourceSelections);
-        setHistoryReferences([]);
-        if (typeof fields.text === "string" && messageValue.current.trim() === fields.text.trim())
-          setMessage("");
+        if (!inputClaim || inputClaim.ownsEditor()) {
+          if (inputClaim) draftAtClick?.take();
+          setHistoryReferences([]);
+          if (typeof fields.text === "string" && messageValue.current.trim() === fields.text.trim())
+            setMessage("");
+        }
       }
       if (action === "delete") dropDeletedSession(id);
       else if (action === "fork") void refresh(true);
@@ -2528,7 +2560,13 @@ export function useSessionController<Words extends ControllerWords>(
       if (refusal) finishPending();
       if (queueAppend ? stillCurrent() : generation.current === g) {
         const reason = refusal && sessionControlRefusalReason(sessionAgent, refusal.code);
-        retryAction.sync(!!refusal, { sessionId: id, generation: g, action, fields, draftItems });
+        retryAction.sync(!!refusal, {
+          sessionId: id,
+          generation: g,
+          action,
+          fields,
+          draftItems: retryDraftItems(draftItems),
+        });
         setNotice(refusal ? "notDispatched" : "uncertain", reason, action);
         setControlReady(false);
         refreshRequired.current = true;

@@ -295,7 +295,13 @@ export function settleSessionInputReceipt(
   if (!isSessionInputControl(entry.kind)) return true;
   if (isLegacyPreparedReceipt(result, entry.requestId))
     return !findSourceSessionInput(client, entry.requestId);
-  if (result.status !== REMOTE_CONTROL_OUTCOMES.notDispatched && result.status !== "accepted")
+  const retiredUnknown =
+    result.status === "unknown" && result.ack?.recovery === "orphaned-claude-command";
+  if (
+    result.status !== REMOTE_CONTROL_OUTCOMES.notDispatched &&
+    result.status !== "accepted" &&
+    !retiredUnknown
+  )
     return false;
   if (
     !entry.sessionId ||

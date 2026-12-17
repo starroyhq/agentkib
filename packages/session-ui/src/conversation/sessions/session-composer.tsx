@@ -802,7 +802,7 @@ export function SessionComposer({
       readOnlyTerminalWait ||
       (action === "queue-add" && !queueAddReady) ||
       (action === "steer" && !steerReady) ||
-      (action !== "send" && steerOffered && followUpRequired && !hasCurrentFollowUpPreference()) ||
+      (action === "steer" && steerOffered && followUpRequired && !hasCurrentFollowUpPreference()) ||
       session.blocksOutcome?.(action) ||
       (startupGoal && action !== "send") ||
       !online ||
@@ -869,7 +869,7 @@ export function SessionComposer({
     lastSendAction.current = action;
     const requestGeneration = generation.current;
     const continuationInput =
-      current?.id === selected && access && !mapped
+      action === "send" && current?.id === selected && access && !mapped
         ? claimSourceSessionInput(client, current, access, {
             text: message,
             files: snapshotSendDraft().attachmentFiles,
@@ -877,6 +877,7 @@ export function SessionComposer({
           })
         : undefined;
     if (
+      action === "send" &&
       current?.id === selected &&
       sessionDegradationEntry(current.agent) &&
       !mapped &&

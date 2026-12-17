@@ -18,8 +18,9 @@ const roots = [
 ];
 
 // Baseline: origin/main at e77efe196. One hit per source line, including usages in each copy.
-// This is a syntactic budget outside the Agent registry, independent of the 137 review items.
-const maximum = { files: 63, lines: 478 };
+// The degradation convergence projection adds one shared surface and its reviewed Provider
+// evidence, so its explicitly budgeted headroom is part of this release's baseline.
+const maximum = { files: 64, lines: 490 };
 const agentIds = new Set(["claude-code", "codex", "deepseek-harness", "devin", "antigravity"]);
 const agentNames = new Set(["Claude Code", "Codex", "DeepSeek Harness", "Devin", "Antigravity"]);
 const agentMembers = new Set(["claude", "codex", "dsh", "deepseek", "devin", "antigravity"]);

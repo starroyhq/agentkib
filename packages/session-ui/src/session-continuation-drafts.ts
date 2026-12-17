@@ -655,6 +655,12 @@ export function settleSourceSessionInput(
   const before = edit.version.requests.get(requestId);
   settle(drafts, edit, requestId, result);
   const after = edit.version.requests.get(requestId);
+  const clearedRefusalRequestIds =
+    after === "accepted"
+      ? [...edit.version.requests.entries()]
+          .filter(([id, outcome]) => id !== requestId && outcome === "not-dispatched")
+          .map(([id]) => id)
+      : [];
   if (after === "accepted" && before !== after && drafts.source === edit) attempt.afterAccepted?.();
   if (after === "accepted" || after === "not-dispatched" || after === "conflict")
     attempt.afterAccepted = undefined;
@@ -663,5 +669,6 @@ export function settleSourceSessionInput(
     attempt,
     latest: drafts.source?.lineage === edit.lineage && !consumed(drafts.source.version),
     refused: edit.version.requests.get(requestId) === "not-dispatched",
+    clearedRefusalRequestIds,
   };
 }

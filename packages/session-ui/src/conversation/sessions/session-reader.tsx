@@ -56,6 +56,7 @@ import {
   type ComposerDegradation,
 } from "../../agents/session-degradation-slot";
 import {
+  readConfirmedSessionInput,
   useConfirmedSessionInputs,
   type ContinueInNewSession,
 } from "../../session-continuation-drafts";
@@ -432,6 +433,17 @@ export function SessionReader({
     hasSendOutcome: sendOutcomes?.some((outcome) => session.canContinueOutcome?.(outcome) === true),
   };
   const degraded = degradation?.resolve(degradationInput);
+  const rejectedRequestId = session.writeRefusal?.requestId;
+  const rejectedDraftFallback =
+    degraded?.kind === "refused" && rejectedRequestId && current
+      ? readConfirmedSessionInput(client, current, access, rejectedRequestId)
+      : undefined;
+  const refusalDraftsVisible = degraded?.kind === "refused" || !!session.writeRefusal;
+  const visibleRejectedDrafts = !refusalDraftsVisible
+    ? []
+    : rejectedDrafts.length || !rejectedRequestId || !rejectedDraftFallback
+      ? rejectedDrafts
+      : [{ requestId: rejectedRequestId, draft: rejectedDraftFallback }];
   const sendOutcome = degradation?.sendOutcome(degradationInput);
   const degradationCopy = degradation?.copy[locale];
   const canContinue =
@@ -443,7 +455,7 @@ export function SessionReader({
       ? {
           state: degraded,
           copy: degradationCopy,
-          rejectedDrafts,
+          rejectedDrafts: visibleRejectedDrafts,
           openNewSession,
           openRejectedDraft,
         }

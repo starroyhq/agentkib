@@ -220,7 +220,11 @@ import {
   SessionCatalogRead,
 } from "./session-catalog-stream";
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
-import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
+import {
+  SessionSnapshotHistory,
+  snapshotHistoryFromNativePage,
+  snapshotHistoryFromPage,
+} from "./session-snapshot-history";
 import {
   observeManagedCommandResolutions,
   retainManagedLedgerReaders,
@@ -1379,9 +1383,10 @@ export class TypeScriptBackend {
             signal.throwIfAborted();
             live.subagents = subagents;
             // Cache the native events. Availability and opaque references are projected on each read.
-            const { workerDispatchAdapter } = sentAttachments;
             const project = (page: unknown) =>
-              snapshotHistoryFromPage(page, dataDir, sessionId, workerDispatchAdapter);
+              page && typeof page === "object" && !Array.isArray(page)
+                ? snapshotHistoryFromNativePage(page as Record<string, unknown>)
+                : snapshotHistoryFromNativePage({});
             const readNativeHistory = async () =>
               project(
                 await this.#requestHostSession({

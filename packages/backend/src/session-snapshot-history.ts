@@ -9,6 +9,9 @@ export interface SnapshotHistory {
   blockSourceScope?: string;
 }
 
+const record = (item: unknown): item is Record<string, unknown> =>
+  !!item && typeof item === "object" && !Array.isArray(item);
+
 const incompleteHistoryWarnings = new Set([
   "TRANSCRIPT_DAMAGED_LINES",
   "TRANSCRIPT_OVERSIZED_LINES",
@@ -22,8 +25,6 @@ export function snapshotHistoryFromPage(
   sessionId: string,
   workerDispatchAdapter?: WorkerDispatchAdapter,
 ): SnapshotHistory {
-  const record = (item: unknown): item is Record<string, unknown> =>
-    !!item && typeof item === "object" && !Array.isArray(item);
   const page = record(value)
     ? projectWorkerDispatches(
         dataDir,
@@ -32,6 +33,14 @@ export function snapshotHistoryFromPage(
         workerDispatchAdapter,
       )
     : {};
+  return snapshotHistoryFromNativePage(page, value);
+}
+
+/** Convert a native page for live streams without consulting the managed ledger. */
+export function snapshotHistoryFromNativePage(
+  page: Record<string, unknown>,
+  original: unknown = page,
+): SnapshotHistory {
   const blockSourceScope = conversationBlockSourceScope(page.block_source_scope);
   // Exhausting the cursor only proves the scan reached the beginning. A scan
   // that lost rows or turn associations cannot make omissions authoritative.

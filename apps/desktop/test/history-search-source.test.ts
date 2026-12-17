@@ -39,6 +39,8 @@ import { OpenCodeSessions } from "../../../packages/backend/src/opencode-session
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { antigravityLocalRef } from "../../../packages/backend/src/agents/antigravity/antigravity-local-history";
+import { AntigravityBindingCatalog } from "../../../packages/backend/src/agents/antigravity/binding-catalog";
+import { managedBindingHostId } from "../../../packages/backend/src/sessions/managed-bindings";
 import { prepareCursorIdePayload } from "../../../packages/backend/src/cursor-ide-sessions";
 import { stableNativeRef } from "../../../packages/backend/src/session-history";
 import { canonicalize } from "../../../packages/backend/src/paths";
@@ -1528,6 +1530,117 @@ describe("complete history search source extraction", () => {
       expect(document).toHaveBeenCalledExactlyOnceWith(f.input.sessionId);
       expect(localDocument).not.toHaveBeenCalled();
     }
+  });
+
+  it.each(["default replay", "local fallback", "provider document"] as const)(
+    "keeps a proven Antigravity shared slot out of the default library (%s)",
+    async (route) => {
+      const nativeId = "11111111-2222-4333-8444-555555555555";
+      const f = fixture("antigravity", nativeId);
+      f.input.environment.AGENTKIB_ENABLE_ANTIGRAVITY_ACP = "1";
+      vi.spyOn(AntigravityBindingCatalog.prototype, "sharedSource").mockReturnValue({
+        native: f.native,
+        binding: {
+          provider: "antigravity",
+          nativeId,
+          sessionId: f.input.sessionId,
+          workspaceId: f.input.summary.workspace_id,
+          workspaceRoot: f.project,
+          verifiedCwd: f.project,
+          hostId: managedBindingHostId(f.input.identitySalt),
+          storageScope: "shared-slot",
+          ownershipMode: "agentkib-managed",
+          slotId: "synthetic",
+          createdAt: 1,
+          retiredAt: null,
+        },
+        version: { cli: "synthetic", cliDatabaseIdentity: "shared-db", appIde: null },
+      });
+      vi.spyOn(SessionReaders.prototype, "antigravityIsAppIdeReference").mockReturnValue(
+        route === "local fallback",
+      );
+      vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(
+        route === "provider document" ? "session-open-elsewhere" : null,
+      );
+      vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+        executable: "synthetic",
+        args: ["acp"],
+      });
+      const replay = vi.spyOn(AntigravitySessions.prototype, "readReplay").mockResolvedValue({
+        session: {
+          id: nativeId,
+          workspace: f.project,
+          title: null,
+          created_at: null,
+          updated_at: null,
+        },
+        updates: [
+          {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "wrong library" },
+          },
+        ],
+      });
+      const makeDocument = (text: string): SessionDocument => ({
+        schema_version: 1,
+        source: { agent: "antigravity", workspace_id: f.input.summary.workspace_id },
+        turns: [{ id: "a", role: "assistant", blocks: [{ type: "text", text }] }],
+        losses: [],
+        redaction_count: 0,
+      });
+      const local = vi
+        .spyOn(SessionReaders.prototype, "antigravityLocalDocument")
+        .mockResolvedValue(makeDocument("wrong library"));
+      const document = vi
+        .spyOn(SessionReaders.prototype, "document")
+        .mockResolvedValue(makeDocument("shared library"));
+      if (route === "provider document") {
+        await expect(f.read()).resolves.toMatchObject({
+          records: [{ content: "shared library" }],
+        });
+        expect(document).toHaveBeenCalledExactlyOnceWith(f.input.sessionId);
+      } else {
+        await expect(f.read()).rejects.toThrow("history-source-unavailable");
+        expect(document).not.toHaveBeenCalled();
+      }
+      expect(local).not.toHaveBeenCalled();
+      expect(replay).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [false, false],
+    [true, true],
+    [true, false],
+    [false, true],
+  ])("rechecks Antigravity source selection after reading (%s → %s)", async (first, last) => {
+    const f = fixture("antigravity", "11111111-2222-4333-8444-555555555555");
+    vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue(null);
+    vi.spyOn(SessionReaders.prototype, "antigravityIsAppIdeReference").mockReturnValue(false);
+    const resolve = (shared: boolean) => ({
+      summary: f.input.summary,
+      native: f.native,
+      workspace: f.project,
+      ...(shared && { providerResolved: true as const }),
+    });
+    const lookup = vi
+      .spyOn(SessionReaders.prototype, "resolve")
+      .mockResolvedValueOnce(resolve(first))
+      .mockResolvedValueOnce(resolve(last));
+    const document = vi.spyOn(SessionReaders.prototype, "document").mockResolvedValue({
+      schema_version: 1,
+      source: { agent: "antigravity", workspace_id: f.input.summary.workspace_id },
+      turns: [{ id: "a", role: "assistant", blocks: [{ type: "text", text: "search excerpt" }] }],
+      losses: [],
+      redaction_count: 0,
+    });
+    if (first === last) {
+      await expect(f.read()).resolves.toMatchObject({ records: [{ content: "search excerpt" }] });
+    } else {
+      await expect(f.read()).rejects.toThrow("history-source-unavailable");
+    }
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(document).toHaveBeenCalledExactlyOnceWith(f.input.sessionId);
   });
 
   it("uses the host policy ledger before attempting ACP replay in search", async () => {

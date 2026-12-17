@@ -563,7 +563,8 @@ describe("offline Antigravity histories", () => {
         complete: false,
         reasons: ["antigravity-acp-list"],
       });
-      await index.refresh({ workspaceId: "workspace" });
+      // A manual refresh can recheck coverage immediately during automatic backoff.
+      await index.refresh({ workspaceId: "workspace", force: true });
       expect(spawn).toHaveBeenCalledTimes(1);
       spawn.mockClear();
       await history.readEvents(ID, null, 20, f.workspace);

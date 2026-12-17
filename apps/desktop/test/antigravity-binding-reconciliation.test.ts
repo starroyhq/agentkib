@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
@@ -7,6 +8,7 @@ import { antigravityLocalRef } from "../../../packages/backend/src/agents/antigr
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
+import { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { ActiveTurnHistoryBusy } from "../../../packages/backend/src/session-stream-reconciliation";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
@@ -28,7 +30,10 @@ import {
 } from "../../../packages/backend/src/sessions/managed-bindings";
 import { antigravityBindingReconciliationFixture } from "./fixtures/antigravity-binding-reconciliation";
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
 
 it("reopens the committed default binding and native file after interruption before projection", () => {
   const f = antigravityBindingReconciliationFixture();
@@ -184,6 +189,58 @@ async function startLifecycle(f: ReturnType<typeof antigravityBindingReconciliat
   await rpc(BACKEND_INITIALIZE, { dataDir: f.dataDir });
   return { rpc, list };
 }
+
+it.each([false, true])(
+  "keeps AGY backoff during Claude automatic pairing (directory read in flight: %s)",
+  async (overlap) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const f = antigravityBindingReconciliationFixture();
+    vi.spyOn(ClaudeBridge.prototype, "supported", "get").mockReturnValue(true);
+    let autoTarget: ClaudeBridge["options"]["autoTarget"];
+    vi.spyOn(ClaudeBridge.prototype, "initialize").mockImplementation(
+      function (this: ClaudeBridge) {
+        expect(this.autoAvailable).toBe(true);
+        autoTarget = this.options.autoTarget;
+      },
+    );
+    const reads = vi.spyOn(SessionReaders.prototype, "list");
+    const { rpc, list } = await startLifecycle(f);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    list.mockImplementation(async () => {
+      entered.resolve();
+      if (overlap) await release.promise;
+      throw new Error("synthetic AGY list failure");
+    });
+    expect(autoTarget).toBeTypeOf("function");
+    const refresh = (force = false) =>
+      rpc(RUNTIME_METHODS.refreshWorkspaceSessions, { workspaceId: f.binding.workspaceId, force });
+    const nativeId = randomUUID();
+    const pair = () =>
+      expect(autoTarget!(nativeId, f.workspace, true)).rejects.toThrow("session-not-indexed");
+    const first = refresh();
+    if (overlap) {
+      await entered.promise;
+      const attempts = [pair(), pair(), pair()];
+      release.resolve();
+      await Promise.all([first, ...attempts]);
+    } else {
+      await first;
+      await refresh();
+      await pair();
+      await pair();
+    }
+    expect(list).toHaveBeenCalledTimes(1);
+    const callsBySource = new Map<string, number>();
+    for (const [agent] of reads.mock.calls)
+      callsBySource.set(agent, (callsBySource.get(agent) ?? 0) + 1);
+    expect(callsBySource.get("claude-code")).toBe(overlap ? 2 : 3);
+    await refresh();
+    expect(list).toHaveBeenCalledTimes(1);
+    await refresh(true);
+    expect(list).toHaveBeenCalledTimes(2);
+  },
+);
 
 it("delivers a control snapshot through sessions.subscribe while the current turn blocks replay", async () => {
   const f = antigravityBindingReconciliationFixture();

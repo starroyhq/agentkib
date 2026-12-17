@@ -647,7 +647,18 @@ export class SessionStore {
           agent,
         )?.count,
       );
-      if (nativeRefs && catalog?.nestedWorkspaces)
+      // An Antigravity binding projection or partial listing can update rows
+      // without proving that the entire workspace source was readable.
+      if (agent === "antigravity" && !complete)
+        this.sql.run(
+          `INSERT INTO ${status}(workspace_id,agent,session_count,last_attempt_at) VALUES (?,?,?,?)
+           ON CONFLICT(workspace_id,agent) DO UPDATE SET session_count=excluded.session_count`,
+          workspace,
+          agent,
+          count,
+          indexed,
+        );
+      else if (nativeRefs && catalog?.nestedWorkspaces)
         this.sql.run(
           `INSERT INTO ${status}(workspace_id,agent,session_count,last_attempt_at,last_success_at,error_key,error_detail)
            VALUES (?,?,?,?,?,NULL,NULL) ON CONFLICT(workspace_id,agent) DO UPDATE SET

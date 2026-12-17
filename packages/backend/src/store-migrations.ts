@@ -8,7 +8,8 @@ export const CODEX_SESSION_CLASSIFICATION_REVISION = "3";
 // Revision 1 recognizes Claude Code's programmatic sessions (SDK, `-p`, daemons and `/loop`).
 export const CLAUDE_SESSION_CLASSIFICATION_REVISION = "1";
 // Revision 1 records each session's working directory and Codex origin remote.
-export const SESSION_DIRECTORY_REVISION = "1";
+// Revision 2 requires Antigravity coverage from a full scan.
+export const SESSION_DIRECTORY_REVISION = "2";
 
 /** Keep the shared on-disk schema readable by both prior and current AgentKib releases. */
 export function migrateSharedSchema(database: DatabaseSync): void {
@@ -115,9 +116,17 @@ export function migrateSharedSchema(database: DatabaseSync): void {
       .prepare("SELECT value FROM schema_meta WHERE key='session_directory_revision'")
       .get()?.value;
     if (directories !== SESSION_DIRECTORY_REVISION) {
-      // Cached rows stay listed; the next refresh fills in their directories.
-      for (const table of ["conversation_index_status", "conversation_collection_status"])
-        database.exec(`UPDATE ${table} SET last_success_at=NULL`);
+      if (directories === "1") {
+        // Compatibility: Revision 1 can mark a binding projection as a full Antigravity scan.
+        // Rows with a recorded error are already due for a refresh.
+        database.exec(
+          "UPDATE conversation_index_status SET last_success_at=NULL WHERE agent='antigravity' AND error_detail IS NULL",
+        );
+      } else {
+        // Cached rows stay listed; the next refresh fills in their directories.
+        for (const table of ["conversation_index_status", "conversation_collection_status"])
+          database.exec(`UPDATE ${table} SET last_success_at=NULL`);
+      }
       database
         .prepare(
           "INSERT INTO schema_meta(key,value) VALUES ('session_directory_revision',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

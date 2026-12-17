@@ -8,7 +8,11 @@ export const HISTORY_BUDGET_OPTIONS = [64_000, 120_000, 180_000] as const;
 const maximumActiveBlockTokens = 16_000;
 import { projectHandoffWorkerResults } from "./orchestration/worker-dispatch-handoff";
 
-import { sanitizeSessionText } from "./sessions/session-redaction";
+import {
+  sanitizeHandoffExport,
+  sanitizeSessionText,
+  sanitizeToolResult,
+} from "./sessions/session-redaction";
 export {
   isSensitiveSessionKey,
   sanitizeHandoffExport,
@@ -214,8 +218,9 @@ export function renderHandoffPreview(
   notice: string,
 ) {
   const document = projectHandoffWorkerResults(source).document;
+  const rendered = renderProjectedHandoff(document, targetAgent, format, generatedAt, notice);
   return {
-    content: renderProjectedHandoff(document, targetAgent, format, generatedAt, notice),
+    content: sanitizeHandoffExport(rendered, format),
     losses: document.losses,
   };
 }
@@ -227,6 +232,15 @@ function renderProjectedHandoff(
   generatedAt: string,
   notice: string,
 ): string {
+  document = {
+    ...document,
+    turns: document.turns.map((turn) => ({
+      ...turn,
+      blocks: turn.blocks.map((block) =>
+        block.type === "tool-call" ? { ...block, input: sanitizeToolResult(block.input) } : block,
+      ),
+    })),
+  };
   if (format === "json")
     return `${JSON.stringify({ generated_at: generatedAt, instruction: notice, schema_version: 1, session: document, target_agent: targetAgent }, null, 2)}\n`;
   let output = `# AgentKib session continuation\n\n> ${notice}\n\n- Source Agent: ${document.source.agent}\n- Target Agent: ${targetAgent}\n- Generated: ${generatedAt}\n\n## Timeline\n`;
@@ -242,7 +256,7 @@ function renderProjectedHandoff(
     for (const block of turn.blocks) {
       if (block.type === "text") output += `${block.text}\n`;
       else if (block.type === "tool-call")
-        output += `\`\`\`tool-call\n${JSON.stringify({ id: block.call_id, input: block.input, name: block.name })}\n\`\`\`\n`;
+        output += `\`\`\`tool-call\n${JSON.stringify({ id: block.call_id, input: sanitizeToolResult(block.input), name: block.name })}\n\`\`\`\n`;
       else if (block.type === "tool-result")
         output += `\`\`\`tool-result\n${JSON.stringify({ id: block.call_id, is_error: block.is_error, output: block.output })}\n\`\`\`\n`;
       else

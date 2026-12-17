@@ -49,10 +49,19 @@ export function workerDispatchOutputProof(output: unknown): WorkerDispatchProof 
 // A host-only association keeps the evidence from the complete result before it is
 // rendered for people. It is never serialized as part of a conversation tool detail.
 const normalizedProofs = new WeakMap<object, WorkerDispatchProof>();
+/** Host-only proof carried on replay events through spread/normalization. Symbols are ignored by JSON. */
+export const workerDispatchProofSymbol = Symbol("worker dispatch proof");
 
 export function rememberWorkerDispatchOutput(detail: object, output: string) {
   const proof = workerDispatchOutputProof(output);
-  if (proof) normalizedProofs.set(detail, proof);
+  if (!proof) return;
+  normalizedProofs.set(detail, proof);
+  Object.defineProperty(detail, workerDispatchProofSymbol, {
+    configurable: true,
+    enumerable: true,
+    value: proof,
+    writable: true,
+  });
 }
 
 export function workerDispatchProof(
@@ -70,7 +79,25 @@ export function workerDispatchProof(
   )
     return undefined;
 
-  if (!isObject(tool)) return adapter?.(event);
+  const eventProof = (event as Record<PropertyKey, unknown>)[workerDispatchProofSymbol];
+  const nativeWorkerSend =
+    name === "worker_send" ||
+    name === "mcp_agentkib_workers_worker_send" ||
+    name === "Run mcp_agentkib_workers_worker_send";
+  if (!isObject(tool)) {
+    if (
+      adapter &&
+      nativeWorkerSend &&
+      eventProof &&
+      typeof eventProof === "object" &&
+      typeof eventProof.requestId === "string" &&
+      (eventProof.operation === "send" ||
+        eventProof.operation === "steer" ||
+        eventProof.operation === "queue-add")
+    )
+      return eventProof as WorkerDispatchProof;
+    return adapter?.(event);
+  }
   const mcp = tool.mcp;
   if (
     !isObject(mcp) ||
@@ -87,5 +114,8 @@ export function workerDispatchProof(
   const [output] = outputs;
   if (outputs.length !== 1 || output?.truncated === true || typeof output?.text !== "string")
     return undefined;
-  return normalizedProofs.get(tool) ?? workerDispatchOutputProof(output.text);
+  return normalizedProofs.get(tool) ??
+    (eventProof && typeof eventProof === "object" && typeof eventProof.requestId === "string"
+      ? (eventProof as WorkerDispatchProof)
+      : workerDispatchOutputProof(output.text));
 }

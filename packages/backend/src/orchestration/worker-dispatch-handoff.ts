@@ -1,14 +1,21 @@
-import { homedir } from "node:os";
 import {
   continuationArchiveTool,
-  projectPublicToolOutput,
-  type PublicToolSource,
   workerControlAgyName,
   workerControlMcpName,
 } from "@agentkib/runtime-protocol";
+import {
+  projectPublicToolResult,
+  type PublicSource,
+} from "./worker-dispatch-public";
 import type { SessionDocument } from "../session-model";
 
 type DispatchCall = { operation: string; replay?: true; archive?: true; ambiguous?: true };
+const publicStatusOperations = new Set([
+  "worker_list",
+  "worker_read",
+  "worker_review",
+  "worker_settings",
+]);
 
 function looksLikeUnverifiedMachineResult(output: string): boolean {
   try {
@@ -70,18 +77,26 @@ export function projectHandoffToolOutput(
   isError: boolean,
   call: DispatchCall | undefined,
 ) {
-  const source: PublicToolSource = call?.archive
-    ? { kind: "archive" }
+  const source: PublicSource = call?.archive
+    ? "archive"
     : call
-      ? { kind: "worker", operation: call.operation, replay: call.replay }
+      ? (call.operation as PublicSource)
       : isError && looksLikeUnverifiedMachineResult(output)
-        ? { kind: "unverified" }
-        : { kind: "ordinary" };
-  return projectPublicToolOutput(output, source, {
-    home: homedir(),
-    requireResult: isError,
-    completeness: call?.ambiguous ? "fragment" : "complete",
-  });
+        ? "unattributed"
+        : "ordinary";
+  const projected = projectPublicToolResult(output, source, !(call?.ambiguous || isError));
+  if (call && publicStatusOperations.has(call.operation) && projected.text !== output) {
+    const text =
+      call.operation !== "worker_send"
+        ? projected.text.replaceAll("Disconnected", "State unverified")
+        : projected.text;
+    return {
+      ...projected,
+      text: `Internal dispatch details omitted.\n${text}`,
+      omitted: true as const,
+    };
+  }
+  return projected;
 }
 
 /** Human-readable export only. The native writer and archival fingerprint retain the source. */
@@ -90,6 +105,7 @@ export function projectHandoffWorkerResults(
   calls = handoffWorkerCalls(document),
 ) {
   let projectedOutputs = 0;
+  let omissions = 0;
   const turns = document.turns.map((turn) => ({
     ...turn,
     blocks: turn.blocks.map((block) => {
@@ -99,15 +115,26 @@ export function projectHandoffWorkerResults(
         block.is_error,
         calls.get(block.call_id),
       );
-      if (!shown.changed) return block;
+      if (shown.text === block.output) return block;
       projectedOutputs++;
+      if (shown.omitted) omissions++;
       return { ...block, output: shown.text };
     }),
   }));
+  const losses = document.losses.filter(({ code }) => code !== "source-content-truncated");
+  const prior = document.losses.find(({ code }) => code === "source-content-truncated");
+  if (omissions)
+    losses.push({ code: "source-content-truncated", count: (prior?.count ?? 0) + omissions });
   return {
-    document: projectedOutputs
-      ? { ...document, turns, redaction_count: document.redaction_count + projectedOutputs }
-      : document,
+    document:
+      projectedOutputs || omissions
+        ? {
+            ...document,
+            turns,
+            losses,
+            redaction_count: document.redaction_count + projectedOutputs,
+          }
+        : document,
     projectedOutputs,
   };
 }

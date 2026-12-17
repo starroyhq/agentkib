@@ -180,11 +180,13 @@ function publicArchiveRetirement(
     const part = receiptEvidence(chunk.content);
     const block = part.complete && part.records.length === 1 ? part.records[0] : undefined;
     const inner = typeof block?.output === "string" ? block.output : chunk.content;
-    if (!interpretWorkerRetirement(inner, "unattributed")) return chunk;
+    const worker = projectPublicToolResult(inner, "worker-send");
+    const retirement = interpretWorkerRetirement(inner, "unattributed");
+    if (!worker.transformed && !worker.omitted && !retirement) return chunk;
     changed = true;
     return {
       ...chunk,
-      content: omission,
+      content: worker.transformed || worker.omitted ? worker.text : omission,
       ...(typeof chunk.snippet === "string" && { snippet: omission }),
     };
   });
@@ -207,11 +209,46 @@ export function projectPublicToolResult(
   source: PublicSource,
   complete = true,
 ): PublicToolResult {
-  if (source !== "archive" && source !== "ordinary" && source !== "unattributed") {
+  const workerSendNeedsProjection =
+    source === "worker-send" &&
+    !output.includes(codes.sessionRetiring) &&
+    /(?:"(?:accepted|controlOutcome|reason|deliveryRefusalReason)"\s*:|\\"(?:accepted|controlOutcome|reason|deliveryRefusalReason)\\"\s*:)/u.test(
+      output,
+    ) &&
+    !/"accepted"\s*:\s*true/u.test(output) &&
+    !output.includes(codes.codexWaitingForOwner);
+  if (workerSendNeedsProjection) {
+    const projected = projectReceiptOutput(
+      output,
+      { kind: "worker", operation: "worker_send" },
+      {
+        completeness: complete ? "complete" : "fragment",
+        requireResult: !complete,
+        describeReason: (reason) =>
+          reason === codes.sessionUnavailable ? "Disconnected" : undefined,
+      },
+    );
+    return {
+      text: projected.text,
+      ...(projected.kind === "omitted" && { omitted: true }),
+      ...(projected.changed && { transformed: true }),
+    };
+  }
+  if (
+    source !== "archive" &&
+    source !== "ordinary" &&
+    source !== "unattributed" &&
+    source !== "worker-send"
+  ) {
     const projected = projectReceiptOutput(
       output,
       { kind: "worker", operation: source === "worker-send" ? "worker_send" : source },
-      { completeness: complete ? "complete" : "fragment", requireResult: !complete },
+      {
+        completeness: complete ? "complete" : "fragment",
+        requireResult: !complete,
+        describeReason: (reason) =>
+          reason === codes.sessionUnavailable ? "Disconnected" : undefined,
+      },
     );
     return {
       text: projected.text,

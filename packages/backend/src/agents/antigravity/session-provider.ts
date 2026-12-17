@@ -264,35 +264,28 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.#retiredRevisions.clear();
     return closing;
   }
-
   *runningSessionIds(inspect?: (id: string, turnId: string) => void): Iterable<string> {
     for (const [id, { runner }] of this.#runners) {
       if (inspect && runner.policyActiveTurn) inspect(id, runner.policyActiveTurn);
       if (runner.running) yield id;
     }
   }
-
   async contextUsage(sessionId: string) {
     return this.host.normalizeContextUsage(await this.live(sessionId));
   }
-
   queue(request: Parameters<NonNullable<AntigravityExecutor["queue"]>>[0]) {
     return this.host.queue(request);
   }
-
   #runnerBusyForDeletion(id: string): boolean {
     const runner = this.#runners.get(id)?.runner;
     return !!runner?.connected && runner.snapshot().sendEnabled !== true;
   }
-
   managedDelete(value: unknown) {
     return this.#deletion.delete(value);
   }
-
   blocksQueueAdd(id: string): boolean {
     return this.#deletion.blocksQueueAdd(id);
   }
-
   async control(
     value: Record<string, unknown>,
     beforeNativeDispatch?: () => void,
@@ -311,7 +304,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         throw new Error("request-id-reused-with-different-input");
       return existing.result;
     }
-
     // Reserve before reading the durable receipt. The first call can still be attaching or
     // have an issued receipt that cannot yet tell a replay the result of this native write.
     const result = Promise.resolve().then(admit);
@@ -322,11 +314,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.#controlFlights.delete(requestId);
     }
   }
-
   updateSettings(value: Record<string, unknown>) {
     return this.control(value);
   }
-
   /** A session's effective ACP options, including the confirmed choices for the next load. */
   async settingsState(value: Record<string, unknown>): Promise<Record<string, unknown>> {
     const sessionId = typeof value.sessionId === "string" ? value.sessionId : "";
@@ -354,7 +344,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       settingsScope: record.settingsScope,
     };
   }
-
   /** Project Agent summaries may observe a connection, but should never open one. */
   workerSettingsObservation(sessionId: string): Promise<Record<string, unknown>> {
     return this.#targets.read(sessionId, false, (target) => {
@@ -364,7 +353,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       return { available: false, selected: { model: saved.model, effort: saved.thought_level } };
     });
   }
-
   /**
    * What a new Antigravity session can start with, read from a session the CLI opens and never
    * stores (it has no message), in a private temporary directory.
@@ -372,7 +360,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   options() {
     return this.#options.options();
   }
-
   /**
    * Starts an Antigravity session with its first message through the CLI's `agy acp`, with the
    * chosen model, thought level and mode, and answers once Antigravity stores it.
@@ -397,7 +384,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       antigravityPermissionRequiresFullAccess(request.permissionMode)
     )
       return result("not-dispatched", { reason: REMOTE_ERROR_CODES.permissionDenied });
-
     const useShared = this.#shared.supportsCreate;
     const refusal = await this.#writerRefusal(true, useShared);
     if (refusal) return result("not-dispatched", { reason: refusal });
@@ -599,7 +585,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
     }
   }
-
   request<Request extends SessionProviderRequest>(
     request: Request,
   ): Promise<SessionProviderResponse<Request["operation"]>>;
@@ -611,7 +596,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       result: sessionResultProjectors[operation](this.agent, raw, this.host.projectAgentPlatform),
     } as SessionProviderResponse;
   }
-
   async #request(request: SessionProviderRequest): Promise<unknown> {
     switch (request.operation) {
       case "create":
@@ -642,7 +626,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
     }
   }
-
   async query(request: SessionQuery) {
     const experimental = request.experimentalEnabled === true;
     const live = await this.#live(

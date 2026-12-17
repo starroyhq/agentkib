@@ -1128,6 +1128,7 @@ export class AntigravityAcp {
         this.#pending.set(request, pending());
         this.#wakeRead?.();
       },
+      undefined,
       trace,
     );
     return request;

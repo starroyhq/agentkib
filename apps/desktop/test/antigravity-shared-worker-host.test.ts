@@ -475,6 +475,7 @@ function fixture(
           },
         },
       });
+    },
     data,
     store,
     duringResume(callback: (id: string) => void) {

@@ -220,7 +220,11 @@ import {
   SessionCatalogRead,
 } from "./session-catalog-stream";
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
-import { SessionSnapshotHistory, snapshotHistoryFromPage } from "./session-snapshot-history";
+import {
+  SessionSnapshotHistory,
+  snapshotHistoryFromNativePage,
+  snapshotHistoryFromPage,
+} from "./session-snapshot-history";
 import {
   observeManagedCommandResolutions,
   retainManagedLedgerReaders,

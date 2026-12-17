@@ -5,13 +5,17 @@ import {
   type WorkerReportPart,
 } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
-import { readControlReceipt } from "../control-receipt";
 import { recordLocalRuntimeTrace } from "../local-runtime-activity";
 import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
 import type { EndpointResult } from "../orchestration-endpoint";
 import { isReviewTurnLimited, type LaneReport } from "../orchestration-report-content";
 import { addLeadRecord, type Lane, type Lead, type LeadRegistry } from "../orchestration-registry";
-import { workerCallRefusal, workerRefusal, workerToolReason } from "../orchestration-tool-results";
+import {
+  observeWorkerControl,
+  workerCallRefusal,
+  workerRefusal,
+  workerToolReason,
+} from "../orchestration-tool-results";
 import {
   isObject,
   workerIsRunning,
@@ -24,18 +28,15 @@ import type { WorkerTaskSource } from "../orchestration-turn-sources";
 import { withInternalLeadCallerWait, type LeadCallerWait } from "../orchestration/caller-wait";
 import { recordReports, type ReportDelivery } from "../report-delivery";
 import { workerReportPart } from "../worker-report-parts";
-import {
-  WorkerReviewDeliveryPump,
-  type ReviewDeliveryOptions,
-  type ReviewDispatch,
-  type ReviewPreflight,
-} from "./delivery";
+import { WorkerReviewDeliveryPump, type ReviewDispatch, type ReviewPreflight } from "./delivery";
 import { WorkerReviewLedger } from "./ledger";
 import type { WorkerReviewReply } from "./messages";
+import { readReviewReceipt } from "./receipt";
 import { reviewLeadPause, type ReviewParticipant, type WorkerReview } from "./model";
 import {
   createWorkerReview,
   finishWorkerReview,
+  hasCurrentReviewAttempt,
   holdForParticipantQuota,
   observeWorkerReviewEnd,
   observeWorkerReviewStart,
@@ -102,6 +103,7 @@ type WorkerReviewAccess = {
 export class WorkerReviewRuntime {
   readonly pump: WorkerReviewDeliveryPump;
   readonly #nextQuotaProbe = new Map<string, number>();
+  readonly #sessionAvailability = new Map<string, boolean>();
 
   constructor(
     private readonly registry: LeadRegistry,
@@ -118,7 +120,20 @@ export class WorkerReviewRuntime {
       {
         active: () => this.#read((ledger) => ledger.active()) ?? [],
         unreported: () => this.#read((ledger) => ledger.unreported()) ?? [],
-        replace: (previous, next) => this.#write((ledger) => ledger.replace(previous, next)),
+        replace: (previous, next, confirm) =>
+          this.#write((ledger) => {
+            const uncertain =
+              previous.delivery.status === "dispatching" || previous.delivery.status === "unknown";
+            if (!uncertain && previous.finishedAt === undefined)
+              return ledger.replace(previous, next, confirm);
+            return ledger.replace(previous, next, (database) => {
+              const lead = this.registry.observeLead(previous.leadId, database);
+              return (
+                this.#maySettleDelivery(previous, lead) &&
+                (confirm === undefined || confirm(database))
+              );
+            });
+          }),
         prune: (now) => {
           if (this.#read(() => true)) this.#write((ledger) => ledger.prune(now));
         },
@@ -126,10 +141,14 @@ export class WorkerReviewRuntime {
       {
         preflight: (review, worker) => this.#reviewPreflight(review, worker),
         dispatch: (review, worker) => this.#dispatchReview(review, worker),
-        readReceipt: async (review, worker) => this.#receipt(review, worker),
+        readReceipt: async (review, worker) =>
+          readReviewReceipt(this.registry, review, worker, (lead) =>
+            this.validAssignment(lead, review),
+          ),
         report: async (review, report) => {
-          if (!this.registry.get(review.leadId)) return;
           this.registry.updateReports(review.leadId, (lead, keys) => {
+            if (!this.#maySettleDelivery(review, lead))
+              throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
             const lanes = [review.participants.author, review.participants.reviewer]
               .map(({ laneId }) => lead.lanes.find(({ id }) => id === laneId))
               .filter((lane) => lane !== undefined);
@@ -177,16 +196,33 @@ export class WorkerReviewRuntime {
     return (
       !this.options.closed() &&
       this.options.enabledLead(lead.sessionId) &&
-      Object.values(review.participants).every((participant) =>
-        lead.lanes.some(
-          (lane) =>
-            lane.id === participant.laneId &&
-            lane.sessionId === participant.sessionId &&
-            lane.workspaceId === participant.workspaceId &&
-            this.options.inAssignedWorkspace(lane),
-        ),
+      Object.values(review.participants).every(
+        (participant) =>
+          this.#sessionAvailability.get(participant.sessionId) !== false &&
+          lead.lanes.some(
+            (lane) =>
+              lane.id === participant.laneId &&
+              lane.sessionId === participant.sessionId &&
+              lane.workspaceId === participant.workspaceId &&
+              (lane.agent ?? "codex") === (participant.agent ?? "codex") &&
+              this.options.inAssignedWorkspace(lane),
+          ),
       )
     );
+  }
+
+  #maySettleDelivery(review: WorkerReview, lead: Lead | null) {
+    if (
+      !lead ||
+      lead.reason === "authorization-changed" ||
+      (review.delivery.deviceId && lead.deviceId !== review.delivery.deviceId) ||
+      !hasCurrentReviewAttempt(review)
+    )
+      return false;
+    // An already committed result may still report to its original lead after members leave.
+    return review.finishedAt === undefined
+      ? this.validAssignment(lead, review)
+      : !this.options.closed() && this.options.enabledLead(lead.sessionId);
   }
 
   async #reviewPreflight(
@@ -206,6 +242,8 @@ export class WorkerReviewRuntime {
     });
     if (pause && pause !== "lead-usage-limit") return ready("paused");
     const { live, reason } = await this.options.readState(worker.sessionId);
+    if (live !== null || this.#sessionAvailability.has(worker.sessionId))
+      this.#sessionAvailability.set(worker.sessionId, live !== null);
     const current = this.registry.get(review.leadId);
     if (!current || !this.validAssignment(current, review)) return { state: "removed" };
     const currentPause = reviewLeadPause(current);
@@ -265,8 +303,10 @@ export class WorkerReviewRuntime {
       return { outcome: "not-dispatched", reason: REMOTE_ERROR_CODES.delegationPaused };
     const lane = lead.lanes.find(({ id }) => id === worker.laneId)!;
     const reply = await withInternalLeadCallerWait((wait) =>
-      this.options.send(lead, lane.name, review, wait),
-    ).catch(workerCallRefusal);
+      observeWorkerControl("worker_send", () =>
+        this.options.send(lead, lane.name, review, wait).catch(workerCallRefusal),
+      ),
+    );
     const result: unknown = JSON.parse(reply.text);
     if (!isObject(result)) return { outcome: "unknown" };
     if (result.controlOutcome === "not-dispatched")
@@ -293,35 +333,6 @@ export class WorkerReviewRuntime {
     } finally {
       database.close();
     }
-  }
-
-  #receipt(
-    review: WorkerReview,
-    worker: ReviewParticipant,
-  ): Awaited<ReturnType<ReviewDeliveryOptions["readReceipt"]>> {
-    if (!review.delivery.deviceId) return { status: "pending" };
-    const receipt = readControlReceipt(this.registry.dataDir, {
-      requestId: review.delivery.requestId,
-      deviceId: review.delivery.deviceId,
-    });
-    if (!receipt.found) return { status: "missing" };
-    if (
-      !("sessionId" in receipt) ||
-      receipt.sessionId !== worker.sessionId ||
-      (receipt.operation !== "send" && receipt.operation !== "queue-add")
-    )
-      return { status: "pending" };
-    if (receipt.status === "accepted") return { status: "accepted" };
-    const ack = receipt.ack as Record<string, unknown> | null;
-    if (receipt.status === "not-dispatched")
-      return {
-        status: "not-dispatched",
-        reason:
-          workerToolReason(ack?.error) ??
-          workerToolReason(ack?.reason) ??
-          REMOTE_ERROR_CODES.workerActionFailed,
-      };
-    return { status: ack?.recovery === "orphaned-claude-command" ? "unconfirmed" : "pending" };
   }
 
   list(leadId: string) {
@@ -369,6 +380,7 @@ export class WorkerReviewRuntime {
       !!current &&
       current.finishedAt === undefined &&
       current.delivery.status === "dispatching" &&
+      hasCurrentReviewAttempt(current) &&
       current.delivery.requestId === claim.delivery.requestId &&
       current.delivery.deviceId === lead.deviceId
     );

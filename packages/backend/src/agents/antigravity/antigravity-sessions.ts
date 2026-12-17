@@ -1,5 +1,9 @@
 import { prepareAntigravityLaunch } from "../acp/native-launch";
-import { traceAntigravityAdmission, traceAntigravityListCheck } from "./admission-trace";
+import {
+  traceAntigravityAdmission,
+  traceAntigravityFrame,
+  traceAntigravityListCheck,
+} from "./admission-trace";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import path from "node:path";
@@ -440,6 +444,7 @@ export class AntigravitySessions {
       client = AntigravityAcp.spawn(ticket, command.args, canonicalize(cwd), this.env, {
         timeout,
         deadline,
+        traceRequest: traceAntigravityFrame,
       });
     } finally {
       if (traceList)

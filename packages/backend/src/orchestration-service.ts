@@ -119,6 +119,7 @@ import { workerTaskTerminalKey, workerTaskUnknownKey } from "./orchestration-wor
 import {
   readWorkerSendReceipt,
   refuseWorkerQueueAppendWithoutScope,
+  sendReceiptScope,
 } from "./orchestration/worker-send-receipt";
 import {
   bounded,
@@ -166,6 +167,7 @@ import {
   workerToolReason,
   type WorkerStopResult,
 } from "./orchestration-tool-results";
+import { currentWorkerSendRequestId } from "./control-delivery-trace";
 import * as workerNotices from "./orchestration/worker-notice";
 import {
   applyWorkerRole,
@@ -2412,7 +2414,6 @@ export class OrchestrationService {
       lastReport: null,
     };
   }
-
   async #send(
     lead: Lead,
     input: Record<string, unknown>,
@@ -2431,6 +2432,7 @@ export class OrchestrationService {
     const title = stringField(input, "title", MAX_TITLE);
     const mode = input.mode === undefined ? "queue" : input.mode;
     if (mode !== "queue" && mode !== "steer") return refuse("invalid-mode");
+    const requestId = currentWorkerSendRequestId() ?? review?.delivery.requestId ?? randomUUID();
     let { live, reason: stateReason } = await this.#readState(lane.sessionId, "send");
     if (this.lanes.projectAgentRole) {
       const { availability } = await this.#workerEligibility(
@@ -2522,7 +2524,6 @@ export class OrchestrationService {
       return refuse(REMOTE_ERROR_CODES.workerRunning);
     if (operation === "send" && live.sendEnabled !== true && !canWait)
       return refuse(workerReason(live) ?? "worker-busy");
-    const requestId = review?.delivery.requestId ?? randomUUID();
     const managedQueueAppend = operation === "queue-add" && live.executionMode === "claude-managed";
     const queueAppendScope =
       managedQueueAppend && typeof live.queueAppendScope === "string"
@@ -2573,7 +2574,8 @@ export class OrchestrationService {
       : desktopOwnerHandoff
         ? "desktop-owner-handoff"
         : undefined;
-    const reply = await workerControl(this.registry.dataDir, request, async () => {
+    const receiptRequest = sendReceiptScope(request, lead, assigned, live, !!review);
+    const { raw, result } = await workerControl(this.registry.dataDir, receiptRequest, async () => {
       const remember = this.#dispatches.registerTask(
         lead,
         assigned,
@@ -2600,14 +2602,12 @@ export class OrchestrationService {
         return this.lanes.control(request, undefined, undefined, revalidate);
       return this.lanes.control(request);
     });
-    const { result } = reply;
     if (result.controlOutcome === "not-dispatched")
       preserveWorkerOutcome(() =>
         this.registry.discardUnstartedWorkerTask(lead.sessionId, lane.id, request.requestId),
       );
-    const waiting =
-      result.accepted && isObject(reply.raw) && reply.raw.status === "waiting-for-owner";
-    this.#dispatches.initial(request, result, isObject(reply.raw) ? reply.raw.status : undefined);
+    const waiting = result.accepted && isObject(raw) && raw.status === "waiting-for-owner";
+    this.#dispatches.initial(request, result, isObject(raw) ? raw.status : undefined);
     if (result.accepted && !waiting && operation === "send") this.#clearStall(lane.id, null);
     recordWorkerControl(
       this.registry,

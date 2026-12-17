@@ -39,7 +39,7 @@ import {
 } from "../orchestration/worker-dispatch-ledger";
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
-import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "./worker-queue-withdrawal";
+import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "../orchestration/worker-queue-receipt-evidence";
 import { replaceQueueText, serialQueueInput, serialQueuePreview } from "./serial-queue-input";
 import { serialQueueMode } from "./validate/serial-queue";
 import {

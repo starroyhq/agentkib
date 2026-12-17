@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { REMOTE_CONTROL_OUTCOMES } from "@agentkib/runtime-protocol";
 import {
@@ -180,6 +181,67 @@ function projectControlAck(
   return result;
 }
 
+function projectReceipt(
+  row: ReceiptRow,
+  requestId: string,
+  ack: unknown,
+  evidenceRecord: Record<string, unknown>,
+) {
+  const ackRecord = object(ack) ? ack : {};
+  const status =
+    row.phase !== "resolved" || ackRecord.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown
+      ? REMOTE_CONTROL_OUTCOMES.unknown
+      : ackRecord.accepted === true
+        ? "accepted"
+        : REMOTE_CONTROL_OUTCOMES.notDispatched;
+  return {
+    found: true,
+    requestId,
+    sessionId: row.session_id,
+    workspaceId: evidenceRecord.workspaceId ?? null,
+    operation: evidenceRecord.operation ?? null,
+    executionMode: evidenceRecord.executionMode ?? null,
+    runtimeBootId: evidenceRecord.runtimeBootId ?? null,
+    expectedRevision: evidenceRecord.expectedRevision ?? null,
+    turnId: evidenceRecord.turnId ?? null,
+    ...(typeof evidenceRecord.historyInputHash === "string" &&
+    /^[a-f0-9]{64}$/.test(evidenceRecord.historyInputHash)
+      ? { historyInputHash: evidenceRecord.historyInputHash }
+      : {}),
+    ...(typeof evidenceRecord.publicInputHash === "string" &&
+    /^[a-f0-9]{64}$/.test(evidenceRecord.publicInputHash)
+      ? { publicInputHash: evidenceRecord.publicInputHash }
+      : {}),
+    status,
+    ack: object(ack) ? projectControlAck(ack, evidenceRecord) : ack,
+    completionObserved:
+      status === "accepted" &&
+      ackRecord.completed === true &&
+      ackRecord.completionObserved === true &&
+      (evidenceRecord.operation !== "stop" ||
+        (typeof evidenceRecord.turnId === "string" && ackRecord.turnId === evidenceRecord.turnId)),
+  };
+}
+
+/** Observe one exact device-bound claim without resolving it. */
+export function observeControlReceipt(database: DatabaseSync, requestId: string, deviceId: string) {
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_commands'").get())
+    return { receipt: { found: false as const, requestId }, hasClaim: false };
+  const row = database
+    .prepare(
+      "SELECT session_id,phase,result,evidence,device_id,claim_version FROM managed_commands WHERE request_id=?",
+    )
+    .get(requestId) as ReceiptRow | undefined;
+  if (!row || row.device_id !== deviceId)
+    return { receipt: { found: false as const, requestId }, hasClaim: row !== undefined };
+  const evidence: unknown = row.evidence === null ? null : JSON.parse(row.evidence);
+  const ack: unknown = row.result === null ? null : JSON.parse(row.result);
+  return {
+    receipt: projectReceipt(row, requestId, ack, object(evidence) ? evidence : {}),
+    hasClaim: true,
+  };
+}
+
 /** Resolve a device-bound control receipt from the durable managed-session ledger. */
 export function readControlReceipt(dataDir: string, value: unknown) {
   const { requestId, deviceId } = requestSchema.parse(value);
@@ -232,41 +294,8 @@ export function readControlReceipt(dataDir: string, value: unknown) {
       database.exec("COMMIT");
       return { found: false, requestId };
     }
-    const status =
-      row.phase !== "resolved" || ackRecord.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown
-        ? REMOTE_CONTROL_OUTCOMES.unknown
-        : ackRecord.accepted === true
-          ? "accepted"
-          : REMOTE_CONTROL_OUTCOMES.notDispatched;
     database.exec("COMMIT");
-    return {
-      found: true,
-      requestId,
-      sessionId: row.session_id,
-      workspaceId: evidenceRecord.workspaceId ?? null,
-      operation: evidenceRecord.operation ?? null,
-      executionMode: evidenceRecord.executionMode ?? null,
-      runtimeBootId: evidenceRecord.runtimeBootId ?? null,
-      expectedRevision: evidenceRecord.expectedRevision ?? null,
-      turnId: evidenceRecord.turnId ?? null,
-      ...(typeof evidenceRecord.historyInputHash === "string" &&
-      /^[a-f0-9]{64}$/.test(evidenceRecord.historyInputHash)
-        ? { historyInputHash: evidenceRecord.historyInputHash }
-        : {}),
-      ...(typeof evidenceRecord.publicInputHash === "string" &&
-      /^[a-f0-9]{64}$/.test(evidenceRecord.publicInputHash)
-        ? { publicInputHash: evidenceRecord.publicInputHash }
-        : {}),
-      status,
-      ack: object(ack) ? projectControlAck(ack, evidenceRecord) : ack,
-      completionObserved:
-        status === "accepted" &&
-        ackRecord.completed === true &&
-        ackRecord.completionObserved === true &&
-        (evidenceRecord.operation !== "stop" ||
-          (typeof evidenceRecord.turnId === "string" &&
-            ackRecord.turnId === evidenceRecord.turnId)),
-    };
+    return projectReceipt(row, requestId, ack, evidenceRecord);
   } catch (error) {
     try {
       database.exec("ROLLBACK");

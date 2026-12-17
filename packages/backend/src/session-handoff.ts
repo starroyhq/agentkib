@@ -6,10 +6,7 @@ export const handoffFormat = z.enum(["markdown", "json"]);
 export const DEFAULT_HISTORY_BUDGET_TOKENS = 120_000;
 export const HISTORY_BUDGET_OPTIONS = [64_000, 120_000, 180_000] as const;
 const maximumActiveBlockTokens = 16_000;
-import {
-  projectPublicToolResult,
-  publicDispatchToolSource,
-} from "./orchestration/worker-dispatch-public";
+import { projectHandoffWorkerResults } from "./orchestration/worker-dispatch-handoff";
 
 import { sanitizeSessionText } from "./sessions/session-redaction";
 export {
@@ -199,40 +196,6 @@ export function fingerprintSessionDocument(document: SessionDocument): string {
   return createHash("sha256").update(JSON.stringify(document), "utf8").digest("hex");
 }
 
-function publicHandoffDocument(document: SessionDocument): SessionDocument {
-  const calls = new Map<string, ReturnType<typeof publicDispatchToolSource>>();
-  for (const turn of document.turns) {
-    for (const block of turn.blocks) {
-      if (block.type !== "tool-call" || block.call_id === "missing-call-id") continue;
-      calls.set(
-        block.call_id,
-        calls.has(block.call_id)
-          ? "unattributed"
-          : publicDispatchToolSource(block.name, document.source.agent),
-      );
-    }
-  }
-  let omissions = 0;
-  const turns = document.turns.map((turn) => ({
-    ...turn,
-    blocks: turn.blocks.map((block) => {
-      if (block.type !== "tool-result") return block;
-      const projected = projectPublicToolResult(
-        block.output,
-        calls.get(block.call_id) ?? "unattributed",
-      );
-      if (projected.text === block.output && !projected.omitted) return block;
-      if (projected.omitted) omissions++;
-      return { ...block, output: projected.text };
-    }),
-  }));
-  if (!omissions) return { ...document, turns };
-  const prior = document.losses.find(({ code }) => code === "source-content-truncated");
-  const losses = document.losses.filter(({ code }) => code !== "source-content-truncated");
-  losses.push({ code: "source-content-truncated", count: (prior?.count ?? 0) + omissions });
-  return { ...document, turns, losses };
-}
-
 export function renderHandoff(
   source: SessionDocument,
   targetAgent: string,
@@ -250,7 +213,7 @@ export function renderHandoffPreview(
   generatedAt: string,
   notice: string,
 ) {
-  const document = publicHandoffDocument(source);
+  const document = projectHandoffWorkerResults(source).document;
   return {
     content: renderProjectedHandoff(document, targetAgent, format, generatedAt, notice),
     losses: document.losses,

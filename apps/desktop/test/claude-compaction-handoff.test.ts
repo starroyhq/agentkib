@@ -311,7 +311,8 @@ describe("Project Agent dispatch handoff", () => {
         ).toBe(clipboard);
         for (const visible of [draft.content, clipboard]) {
           expect(visible).toContain(worker.title);
-          expect(visible).toContain("Internal dispatch details omitted.");
+          expect(visible).not.toContain("Internal dispatch details omitted.");
+          expect(visible).toMatch(/Outcome unconfirmed|State unverified/);
           expect(visible.split("control-outcome-unconfirmed")).toHaveLength(2);
           expect(visible.split("session-unavailable")).toHaveLength(
             operation === "worker_read" ? 2 : 1,
@@ -394,10 +395,10 @@ describe("Project Agent dispatch handoff", () => {
         const file = plan.change_set.changes.find(({ target }) => target.endsWith(draft.filename));
         expect(file?.after).toBe(copy);
         expect(draft.losses).toEqual([]);
-        expect(draft.redaction_count).toBe(containsReceipt ? 1 : 0);
+        expect(draft.redaction_count).toBe(0);
         expect(copy).toContain("Fixture note about");
         expect(copy.split("control-outcome-unconfirmed")).toHaveLength(2);
-        expect(copy.includes("Internal dispatch details omitted.")).toBe(containsReceipt);
+        expect(copy.includes("Continuation paused")).toBe(containsReceipt);
         expect(copy).not.toContain("20000000-0000-4000-8000-000000000000");
       }
     },
@@ -417,7 +418,7 @@ describe("Project Agent dispatch handoff", () => {
     const draft = await f.prepare();
     expect(draft.window_strategy).toBe("windowed");
     expect(draft.content).toContain("archived an oversized block");
-    expect(draft.content).toContain("Not sent");
+    expect(draft.content).toContain("Internal dispatch details omitted.");
     expect(draft.content).not.toContain("control-outcome-unconfirmed");
     expect(readFileSync(f.transcript, "utf8")).toBe(transcript);
   });

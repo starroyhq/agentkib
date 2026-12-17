@@ -176,7 +176,8 @@ it.each(results)(
           } else {
             expect(copied).not.toContain(reason);
             expect(copied).not.toContain("tool_result_display");
-            expect(copied).toContain("Internal dispatch details omitted.");
+            expect(copied).not.toContain("Internal dispatch details omitted.");
+            expect(copied).toMatch(/Not sent|Continuation paused|Outcome unconfirmed|State unverified/);
           }
         }
       }

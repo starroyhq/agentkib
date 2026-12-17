@@ -1812,7 +1812,6 @@ export function useSessionController<Words extends ControllerWords>(
         setMessage(messageValue.current ? `${messageValue.current}\n\n${draft.text}` : draft.text);
       setSettingsFeedback((previous) => (previous?.requestId === requestId ? undefined : previous));
       setNotice(undefined);
-      // Continuing a draft never sends the saved command or reuses its request identity.
       void refresh(false, true);
     } catch (error) {
       if (error instanceof ApiError && error.code === REMOTE_ERROR_CODES.accessEnded)
@@ -1990,7 +1989,6 @@ export function useSessionController<Words extends ControllerWords>(
             }
             return historyRead;
           });
-          // Receipt reads continue independently of the selected conversation baseline.
           void reconcilePending(id).catch((error) => fail(error, g));
           const [historyRead, state] = await Promise.all([historyPromise, client.live(id)]);
           if (busyHandled || historyRead?.type === "busy") return;
@@ -2118,7 +2116,6 @@ export function useSessionController<Words extends ControllerWords>(
   });
   useEffect(() => {
     if (!live || live.sessionId !== selected) return;
-    // Late events from retained streams must not restore badges for unreadable sessions.
     if (readableSessionIds.current.has(selected))
       setPendingSessions((previous) => ({
         ...previous,

@@ -869,7 +869,7 @@ export function SessionComposer({
     lastSendAction.current = action;
     const requestGeneration = generation.current;
     const continuationInput =
-      action === "send" && current?.id === selected && access && !mapped
+      (action === "send" || action === "queue-add") && current?.id === selected && access && !mapped
         ? claimSourceSessionInput(client, current, access, {
             text: message,
             files: snapshotSendDraft().attachmentFiles,

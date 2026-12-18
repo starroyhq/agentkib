@@ -90,6 +90,17 @@ describe("unchanged stream history", () => {
     expect(load).toHaveBeenCalledTimes(3);
   });
 
+  it("reloads when a structured projection changes without a native append", async () => {
+    let projection = "before";
+    const cache = new SessionSnapshotHistory(undefined, () => projection);
+    const load = vi.fn(async () => history(projection));
+    const version = async () => "same-native-version";
+    await cache.read("session", version, load);
+    projection = "after";
+    expect(await cache.read("session", version, load)).toEqual(history("after"));
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
   it("fails closed when current identity verification fails instead of returning cached history", async () => {
     const cache = new SessionSnapshotHistory();
     const load = vi.fn(async () => history("old"));

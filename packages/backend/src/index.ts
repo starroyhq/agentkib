@@ -245,6 +245,7 @@ import {
   leadReportTransferReceiptReader,
 } from "./message-lead-reports";
 import { SessionSentAttachments } from "./session-sent-attachments";
+import { workerReportProjectionVersion } from "./worker-report-ledger";
 import { readDispatchProof, requestHostProviderAccount } from "./sessions/providers";
 import type { LocalAgentAccountRequest } from "./local-runtime-ipc";
 import { usageLimitAutoContinue, usageLimitView } from "./usage-limit";
@@ -295,7 +296,6 @@ import {
   QUIT_WORK_RESULTS_CHANGED,
 } from "@agentkib/runtime-protocol";
 import { SCHEDULE_CHANGED, schedulesMayBeReady } from "@agentkib/runtime-protocol";
-
 const directMethodSignal = new AbortController().signal;
 
 export { quitWorkDecisionSchema };
@@ -373,7 +373,6 @@ export class TypeScriptBackend {
   #closing?: Promise<void>;
   #methodScheduler = new RuntimeMethodScheduler();
   #registeredMethods = this.#registerReadAndBatchMethods();
-
   constructor(
     readonly environment: NodeJS.ProcessEnv = process.env,
     readonly notify: (method: string, params: unknown) => void = () => {},
@@ -1349,6 +1348,7 @@ export class TypeScriptBackend {
         const runtimeBootId = randomUUID();
         const snapshotHistory = new SessionSnapshotHistory(
           (ids) => this.#sessions?.hasImageReferences(ids) === true,
+          (sessionId) => workerReportProjectionVersion(dataDir, sessionId),
         );
         this.#snapshotHistory = snapshotHistory;
         this.#sessionStream = new SessionStreamHub(
@@ -2230,7 +2230,6 @@ export class TypeScriptBackend {
       );
     throw new Error("Unknown session handoff method");
   }
-
   #dshHistoryImport(): DshHistoryImport {
     return new DshHistoryImport(this.#dataDir!, this.#store!, this.#sessions!, this.#dshBridge, {
       ...process.env,

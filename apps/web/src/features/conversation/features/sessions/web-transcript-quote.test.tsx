@@ -457,7 +457,9 @@ it("F7 multi-range: keeps Paired Web toolbar and quotes both segments when first
   const textarea = view.container.querySelector<HTMLTextAreaElement>(
     '[data-slot="session-composer"] > textarea[data-slot="textarea"]',
   )!;
-  expect(textarea.value).toBe(`KEEP\n\n> const\n> item.status\n>\n> — Codex · ${expectedTime}\n\n`);
+  expect(textarea.value).toBe(
+    `KEEP\n\n> \`\`\`\n> const\n> item.status\n> \`\`\`\n>\n> — Codex · ${expectedTime}\n\n`,
+  );
   expect(textarea.value).not.toContain("alpha");
   expect(control).not.toHaveBeenCalled();
 
@@ -594,7 +596,9 @@ it("F7续: merges Firefox overlapping/adjacent code ranges into a single quoted 
   // Button click quotes a single unbroken identifier line
   fireEvent.mouseUp(pre);
   fireEvent.click(screen.getByRole("button", { name: /Quote/ }));
-  expect(textarea.value).toBe(`KEEP\n\n> selectedItems\n>\n> — Codex · ${expectedTime}\n\n`);
+  expect(textarea.value).toBe(
+    `KEEP\n\n> \`\`\`\n> selectedItems\n> \`\`\`\n>\n> — Codex · ${expectedTime}\n\n`,
+  );
   expect(control).not.toHaveBeenCalled();
 
   // Reverse overlapping drag + Option+Shift+Q shortcut also yields one unbroken line
@@ -602,6 +606,108 @@ it("F7续: merges Firefox overlapping/adjacent code ranges into a single quoted 
   activeRanges.splice(0, activeRanges.length, makeRange(6, 13), makeRange(0, 8));
   fireEvent.mouseUp(pre);
   fireEvent.keyDown(window, { key: "Œ", code: "KeyQ", altKey: true, shiftKey: true });
-  expect(textarea.value).toBe(`KEEP\n\n> selectedItems\n>\n> — Codex · ${expectedTime}\n\n`);
+  expect(textarea.value).toBe(
+    `KEEP\n\n> \`\`\`\n> selectedItems\n> \`\`\`\n>\n> — Codex · ${expectedTime}\n\n`,
+  );
+  expect(control).not.toHaveBeenCalled();
+});
+
+it("blocks quoting and dismisses active toolbar in Antigravity degraded refused and replacement states (#1095)", () => {
+  const control = vi.fn();
+  const setMessage = vi.fn();
+
+  function DegradedHarness({ mode }: { mode: "writable" | "refused" | "replacement" }) {
+    vi.mocked(useSession).mockReturnValue({
+      selected: "session-agy",
+      current: { id: "session-agy", agent: "antigravity" },
+      client: {},
+      locale: "en-US",
+      t: dictionaries["en-US"],
+      access: {
+        status: "approved",
+        protocolVersion: 2,
+        experimentalEnabled: true,
+        device: { accessMode: "full", send: true, approve: true, files: false },
+      },
+      page: {
+        events: [
+          {
+            id: "a-agy",
+            kind: "agent-message",
+            content: "Antigravity response body",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ],
+        warnings: [],
+        next_cursor: null,
+      },
+      capabilities: {
+        sessionId: "session-agy",
+        status: mode === "replacement" ? "unsupported" : "supported",
+        reason: mode === "replacement" ? "control-outcome-unconfirmed" : undefined,
+        features: { send: { enabled: mode !== "replacement" } },
+      },
+      live: {
+        sessionId: "session-agy",
+        status: mode === "replacement" ? "unsupported" : "idle",
+        reason: mode === "replacement" ? "control-outcome-unconfirmed" : undefined,
+        revision: 1,
+        sendEnabled: mode === "writable",
+        approvals: [],
+      },
+      writeRefusal:
+        mode === "refused"
+          ? {
+              sessionId: "session-agy",
+              reason: "session-unavailable",
+              revision: 1,
+            }
+          : undefined,
+      liveContentVersion: 1,
+      online: true,
+      controlReady: true,
+      busy: false,
+      canSend: mode === "writable",
+      canStop: false,
+      message: "Draft kept",
+      setMessage,
+      scroll: { current: null },
+      setModal: vi.fn(),
+      control,
+      earlier: vi.fn(),
+      historyReferences: [],
+      setHistoryReferences: vi.fn(),
+      refresh: vi.fn(),
+      sourceTitle: vi.fn(),
+      historySearchOpen: false,
+    } as unknown as Session);
+    return <SessionReader />;
+  }
+
+  // Activate while writable
+  const view = render(<DegradedHarness mode="writable" />);
+  const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+  viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+  const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+  selectText(bubble, "Antigravity response");
+  fireEvent.mouseUp(bubble);
+  expect(screen.getByRole("toolbar", { name: "Quote selection" })).toBeInTheDocument();
+
+  // Degraded refused state keeps textarea mounted & enabled, yet MUST withdraw and block quoting
+  view.rerender(<DegradedHarness mode="refused" />);
+  expect(screen.queryByRole("toolbar", { name: "Quote selection" })).toBeNull();
+  selectText(bubble, "Antigravity response");
+  fireEvent.mouseUp(bubble);
+  expect(screen.queryByRole("toolbar", { name: "Quote selection" })).toBeNull();
+  fireEvent.keyDown(window, { key: "Œ", code: "KeyQ", altKey: true, shiftKey: true });
+  expect(setMessage).not.toHaveBeenCalled();
+
+  // Degraded replacement state MUST also block quoting
+  view.rerender(<DegradedHarness mode="replacement" />);
+  selectText(bubble, "Antigravity response");
+  fireEvent.mouseUp(bubble);
+  expect(screen.queryByRole("toolbar", { name: "Quote selection" })).toBeNull();
+  expect(setMessage).not.toHaveBeenCalled();
   expect(control).not.toHaveBeenCalled();
 });

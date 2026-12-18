@@ -25,7 +25,7 @@ import {
   type SessionTurnLive,
 } from "./session-turn-status";
 import { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
-import { insertQuoteIntoDraft } from "./transcript-quote";
+import { planQuoteDraftEdit } from "./transcript-quote";
 import { useTranscriptFollow, type TranscriptReadingPositionStore } from "./use-transcript-follow";
 import { SessionIndexRail } from "./session-index-rail";
 import { useTopHistoryPaging } from "./use-top-history-paging";
@@ -171,6 +171,8 @@ export function SessionDetail({
   const quoteRef = useRef(quote);
   const composerInteractedRef = useRef(false);
   const pendingQuoteCaretRef = useRef<{ expected: string; caret: number } | null>(null);
+  const applyingQuoteEditRef = useRef(false);
+  const quoteInputObservedRef = useRef(false);
   const activeComposerTextarea = useCallback((): HTMLTextAreaElement | null => {
     const container = composerRef.current;
     if (!container) return null;
@@ -201,16 +203,46 @@ export function SessionDetail({
       if (!currentQuote) return;
       const textarea = activeComposerTextarea();
       if (!textarea) return;
+      const baseText =
+        textarea.value === currentQuote.message ? textarea.value : currentQuote.message;
       const selection = composerInteractedRef.current
         ? {
-            start: textarea.selectionStart ?? currentQuote.message.length,
-            end: textarea.selectionEnd ?? currentQuote.message.length,
+            start: textarea.selectionStart ?? baseText.length,
+            end: textarea.selectionEnd ?? baseText.length,
           }
         : null;
-      const next = insertQuoteIntoDraft(currentQuote.message, markdown, selection);
-      pendingQuoteCaretRef.current = { expected: next.text, caret: next.caret };
+      const plan = planQuoteDraftEdit(baseText, markdown, selection);
       composerInteractedRef.current = true;
-      currentQuote.onChangeMessage(next.text);
+
+      let appliedViaUndoTransaction = false;
+      if (
+        typeof document !== "undefined" &&
+        typeof document.execCommand === "function" &&
+        textarea.value === baseText
+      ) {
+        textarea.focus({ preventScroll: true });
+        textarea.setSelectionRange(plan.replaceStart, plan.replaceEnd);
+        applyingQuoteEditRef.current = true;
+        quoteInputObservedRef.current = false;
+        try {
+          const ok = document.execCommand("insertText", false, plan.inserted);
+          appliedViaUndoTransaction = ok && textarea.value === plan.text;
+        } catch {
+          appliedViaUndoTransaction = false;
+        } finally {
+          applyingQuoteEditRef.current = false;
+        }
+      }
+
+      pendingQuoteCaretRef.current = { expected: plan.text, caret: plan.caret };
+      if (appliedViaUndoTransaction) {
+        textarea.setSelectionRange(plan.caret, plan.caret);
+        if (!quoteInputObservedRef.current) {
+          currentQuote.onChangeMessage(plan.text);
+        }
+      } else {
+        currentQuote.onChangeMessage(plan.text);
+      }
       setQuoteFocusTick((tick) => tick + 1);
     },
     [activeComposerTextarea],
@@ -336,7 +368,11 @@ export function SessionDetail({
       onInputCapture={(event) => {
         if ((event.target as HTMLElement | null)?.matches?.(MAIN_COMPOSER_TEXTAREA_SELECTOR)) {
           composerInteractedRef.current = true;
-          pendingQuoteCaretRef.current = null;
+          if (applyingQuoteEditRef.current) {
+            quoteInputObservedRef.current = true;
+          } else {
+            pendingQuoteCaretRef.current = null;
+          }
         }
       }}
     >

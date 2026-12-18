@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useRef, useState } from "react";
@@ -7,6 +9,7 @@ import type { ConversationEvent } from "@agentkib/web-client";
 import {
   BasicSessionComposer,
   QUOTE_MAX_CHARS,
+  SafeMarkdown,
   SessionDetail,
   SessionTranscript,
   formatQuoteShortcut,
@@ -546,7 +549,7 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
     fireEvent.click(screen.getByRole("button", { name: /引用/ }));
     const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
     expect(textarea.value).toBe(
-      "> function demo() {\n>   const x = 1;\n>   return x;\n> }\n>\n> — Agent Alpha\n\n",
+      "> ```\n> function demo() {\n>   const x = 1;\n>   return x;\n> }\n> ```\n>\n> — Agent Alpha\n\n",
     );
     expect(textarea.value).not.toContain("TypeScript");
   });
@@ -892,7 +895,7 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
 
     const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
     expect(textarea.value).toBe(
-      "> 代码前正文\n>\n> const ok = 1;\n>\n> 代码后正文\n>\n> — Agent Alpha\n\n",
+      "> 代码前正文\n>\n> ```\n> const ok = 1;\n> ```\n>\n> 代码后正文\n>\n> — Agent Alpha\n\n",
     );
     expect(textarea.value).not.toContain(errorEl.textContent!.trim());
     expect(textarea.value).not.toContain("TypeScript");
@@ -928,7 +931,9 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
     fireEvent.click(screen.getByRole("button", { name: /引用/ }));
 
     const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
-    expect(textarea.value).toBe(">\n>\n>\n>   return first;\n> }\n>\n> — Agent Alpha\n\n");
+    expect(textarea.value).toBe(
+      "> ```\n>\n>\n>\n>   return first;\n> }\n> ```\n>\n> — Agent Alpha\n\n",
+    );
 
     // Reset draft and test mixed prose + code selection preserving both blank lines inside code
     fireEvent.change(textarea, { target: { value: "" } });
@@ -940,7 +945,7 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
     fireEvent.click(screen.getByRole("button", { name: /引用/ }));
 
     expect(textarea.value).toBe(
-      "> 前段说明\n>\n> function demo() {\n>   const first = 7;\n>\n>\n>   return first;\n> }\n>\n> 后段说明\n>\n> — Agent Alpha\n\n",
+      "> 前段说明\n>\n> ```\n> function demo() {\n>   const first = 7;\n>\n>\n>   return first;\n> }\n> ```\n>\n> 后段说明\n>\n> — Agent Alpha\n\n",
     );
   });
 
@@ -1127,7 +1132,7 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
     fireEvent.keyDown(window, { key: "l", metaKey: true });
     const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
     expect(textarea.value).toBe(
-      `KEEP\n\n> const\n> item.status\n>\n> — Agent Alpha · ${expectedTime}\n\n`,
+      `KEEP\n\n> \`\`\`\n> const\n> item.status\n> \`\`\`\n>\n> — Agent Alpha · ${expectedTime}\n\n`,
     );
     expect(textarea.value).not.toContain("alpha");
     expect(onSend).not.toHaveBeenCalled();
@@ -1150,7 +1155,7 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
 
     fireEvent.keyDown(window, { key: "l", metaKey: true });
     expect(textarea.value).toBe(
-      `KEEP\n\n> const\n> item.status\n>\n> — Agent Alpha · ${expectedTime}\n\n`,
+      `KEEP\n\n> \`\`\`\n> const\n> item.status\n> \`\`\`\n>\n> — Agent Alpha · ${expectedTime}\n\n`,
     );
     expect(textarea.value).not.toContain("alpha");
 
@@ -1334,28 +1339,28 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
     const adj1 = identRectRange(0, 6);
     const adj2 = identRectRange(6, 13);
     expect(quoteRanges([adj1, adj2], "button")).toBe(
-      "KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n",
+      "KEEP\n\n> ```\n> selectedItems\n> ```\n>\n> — Agent Alpha\n\n",
     );
     // Live selection Range objects must never be mutated in place
     expect(adj1.endOffset).toBe(identOffset + 6);
     expect(quoteRanges([adj1, adj2], "shortcut")).toBe(
-      "KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n",
+      "KEEP\n\n> ```\n> selectedItems\n> ```\n>\n> — Agent Alpha\n\n",
     );
 
     // 2. Partially overlapping ranges (forward and reverse drag order): "selected" [0,8) + "edItems" [6,13)
     expect(quoteRanges([identRectRange(0, 8), identRectRange(6, 13)])).toBe(
-      "KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n",
+      "KEEP\n\n> ```\n> selectedItems\n> ```\n>\n> — Agent Alpha\n\n",
     );
     expect(quoteRanges([identRectRange(6, 13), identRectRange(0, 8)])).toBe(
-      "KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n",
+      "KEEP\n\n> ```\n> selectedItems\n> ```\n>\n> — Agent Alpha\n\n",
     );
 
     // 3. Duplicate identical ranges, fully contained range, and chained overlap + adjacency
     expect(quoteRanges([identRectRange(0, 8), identRectRange(0, 8)])).toBe(
-      "KEEP\n\n> selected\n>\n> — Agent Alpha\n\n",
+      "KEEP\n\n> ```\n> selected\n> ```\n>\n> — Agent Alpha\n\n",
     );
     expect(quoteRanges([identRectRange(0, 13), identRectRange(2, 8)])).toBe(
-      "KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n",
+      "KEEP\n\n> ```\n> selectedItems\n> ```\n>\n> — Agent Alpha\n\n",
     );
     expect(
       quoteRanges([
@@ -1364,7 +1369,7 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
         identRectRange(7, 10),
         identRectRange(9, 13),
       ]),
-    ).toBe("KEEP\n\n> selectedItems\n>\n> — Agent Alpha\n\n");
+    ).toBe("KEEP\n\n> ```\n> selectedItems\n> ```\n>\n> — Agent Alpha\n\n");
 
     // 4. Adjacent across syntax-highlighted inline span boundary: "item" + "." + "status"
     const itemNode = findTextNode(pre, "item");
@@ -1392,7 +1397,7 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
       () => rect,
     );
     expect(quoteRanges([itemRange, dotRange, statusRange])).toBe(
-      "KEEP\n\n> item.status\n>\n> — Agent Alpha\n\n",
+      "KEEP\n\n> ```\n> item.status\n> ```\n>\n> — Agent Alpha\n\n",
     );
 
     // 5. Disjoint ranges separated only by whitespace/unselected code must stay separated without leaking middle source
@@ -1405,10 +1410,10 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
       () => rect,
     );
     expect(quoteRanges([constRange, identRectRange(0, 13)])).toBe(
-      "KEEP\n\n> const\n> selectedItems\n>\n> — Agent Alpha\n\n",
+      "KEEP\n\n> ```\n> const\n> selectedItems\n> ```\n>\n> — Agent Alpha\n\n",
     );
     expect(quoteRanges([constRange, itemRange])).toBe(
-      "KEEP\n\n> const\n> item\n>\n> — Agent Alpha\n\n",
+      "KEEP\n\n> ```\n> const\n> item\n> ```\n>\n> — Agent Alpha\n\n",
     );
   });
 
@@ -1468,5 +1473,633 @@ describe("transcript quote selection, toolbar, and composer integration", () => 
     fireEvent.keyDown(closeButton, { key: "l", ctrlKey: true });
     expect(textarea.value).toBe("Original");
     expect(document.activeElement).not.toBe(textarea);
+  });
+
+  it("F1.1: rejects selections with endpoints outside quotable message bodies while preserving cross-bubble body selections and valid multi-range filtering", () => {
+    const view = render(
+      <DemoReader
+        initialDraft="KEEP"
+        events={[
+          {
+            id: "u1",
+            kind: "user-message",
+            timestamp: "2026-12-15T06:00:00.000Z",
+            content: "qrst",
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "t1",
+            kind: "tool-summary",
+            turn_id: "turn-1",
+            tool_status: "completed",
+            content: "read_file",
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "a1",
+            kind: "agent-message",
+            turn_id: "turn-1",
+            timestamp: "2026-12-15T06:01:00.000Z",
+            content: "ABCDE\n\n```ts\nconst codeLine = 1;\n```",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+
+    const bodies = view.container.querySelectorAll<HTMLElement>("[data-message-body]");
+    expect(bodies).toHaveLength(2);
+    const firstBody = bodies[0]!;
+    const secondBody = bodies[1]!;
+    const firstText = findTextNode(firstBody, "qrst");
+    const secondText = findTextNode(secondBody, "ABCDE");
+    const times = view.container.querySelectorAll<HTMLElement>("time");
+    expect(times.length).toBeGreaterThanOrEqual(2);
+    const firstTimeText = times[0]!.firstChild as Text;
+    const secondTimeText = times[1]!.firstChild as Text;
+    const processButton = view.container.querySelector<HTMLElement>("button[aria-expanded]")!;
+    const processText = findTextNode(processButton, "执行过程");
+    const toolbarLang = view.container.querySelector<HTMLElement>(
+      ".session-code-block-language span",
+    )!;
+    const toolbarLangText = toolbarLang.firstChild as Text;
+    const codeText = findTextNode(
+      secondBody.querySelector("pre.session-code-block-content")!,
+      "codeLine",
+    );
+
+    // 1. External drag-in: <time> -> body ABCDE must NOT activate
+    selectDomRange(firstTimeText, 1, secondText, 2, makeRect(180));
+    fireEvent.mouseUp(secondBody);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // 2. External drag-out: body qrst -> <time> must NOT activate
+    selectDomRange(firstText, 1, firstTimeText, firstTimeText.data.length, makeRect(180));
+    fireEvent.mouseUp(times[0]!);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // 3. Both endpoints external timestamps enclosing the second bubble must NOT activate
+    selectDomRange(firstTimeText, 0, secondTimeText, secondTimeText.data.length, makeRect(180));
+    fireEvent.mouseUp(times[1]!);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // 4. Process row button text -> body ABCDE must NOT activate
+    selectDomRange(processText, 0, secondText, 3, makeRect(180));
+    fireEvent.mouseUp(secondBody);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // 5. Ignored code toolbar label -> code text must NOT activate
+    selectDomRange(toolbarLangText, 0, codeText, 4, makeRect(180));
+    fireEvent.mouseUp(secondBody);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // 6. Valid cross-bubble selection (body 1 -> body 2 crossing time/process UI) MUST still clip to first bubble
+    selectDomRange(firstText, 1, secondText, 3, makeRect(180));
+    fireEvent.mouseUp(secondBody);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    expect(textarea.value).toContain("> rst");
+    expect(textarea.value).not.toContain("ABC");
+
+    // 7. Mixed multi-range: invalid external range + valid body range -> drops invalid range and quotes valid body range
+    fireEvent.change(textarea, { target: { value: "KEEP" } });
+    const invalidExternalRange = createDomRange(firstTimeText, 0, secondText, 2, () =>
+      makeRect(180),
+    );
+    const validBodyRange = createDomRange(secondText, 2, secondText, 5, () => makeRect(210));
+    vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (this: Range) {
+      return [makeRect(210)] as unknown as DOMRectList;
+    });
+    mockMultiRangeSelection([invalidExternalRange, validBodyRange]);
+    fireEvent.mouseUp(secondBody);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+    expect(textarea.value).toContain("> CDE");
+    expect(textarea.value).not.toContain("> AB");
+  });
+
+  it("R2.4: skips first bubble when only touched at a zero-character boundary without switching away from an offscreen non-empty first bubble", () => {
+    const view = render(
+      <DemoReader
+        initialDraft="KEEP"
+        events={[
+          {
+            id: "u1",
+            kind: "user-message",
+            content: "FIRST",
+            attachment_count: 0,
+            truncated: false,
+          },
+          {
+            id: "a1",
+            kind: "agent-message",
+            content: "SECOND body",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+
+    const bodies = view.container.querySelectorAll<HTMLElement>("[data-message-body]");
+    const firstText = findTextNode(bodies[0]!, "FIRST");
+    const secondText = findTextNode(bodies[1]!, "SECOND body");
+
+    // Trailing offset of bubble 1 (0 selected chars in bubble 1) -> offset 3 of bubble 2 ("SEC")
+    selectDomRange(firstText, firstText.data.length, secondText, 3, makeRect(200));
+    fireEvent.mouseUp(bodies[1]!);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    expect(textarea.value).toBe("KEEP\n\n> SEC\n>\n> — Agent Alpha\n\n");
+
+    // Counter-check: when bubble 1 DOES have selected text ("RST") that is offscreen, must NOT switch to visible bubble 2
+    fireEvent.change(textarea, { target: { value: "KEEP" } });
+    vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (this: Range) {
+      if (this.startContainer === firstText) return [makeRect(-100)] as unknown as DOMRectList;
+      if (this.startContainer === secondText) return [makeRect(200)] as unknown as DOMRectList;
+      return [] as unknown as DOMRectList;
+    });
+    selectDomRange(firstText, 2, secondText, 3, makeRect(-100));
+    fireEvent.mouseUp(bodies[1]!);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+  });
+
+  it("R2.1: binds quote selection against streaming mutations, endpoint drift, row replacement, and mid-drag updates while keeping untouched selections active", async () => {
+    function StreamingHarness({
+      events,
+      streamText,
+      liveTurnId = "turn-live",
+    }: {
+      events: ConversationEvent[];
+      streamText?: string;
+      liveTurnId?: string;
+    }) {
+      const viewportRef = useRef<HTMLElement | null>(null);
+      const [message, setMessage] = useState("KEEP");
+      return (
+        <SessionDetail
+          layout="desktop"
+          sessionId="s-stream"
+          locale="zh-CN"
+          labels={labels}
+          jumpLabel="回到最新"
+          viewportRef={viewportRef}
+          history={{
+            page: { events, warnings: [] },
+            live: streamText
+              ? {
+                  sessionId: "s-stream",
+                  status: "running",
+                  turnId: liveTurnId,
+                  streamText,
+                  approvals: [],
+                }
+              : null,
+          }}
+          quote={{ agentLabel: "Assistant", message, onChangeMessage: setMessage }}
+          composer={
+            <BasicSessionComposer
+              sessionId="s-stream"
+              locale="zh-CN"
+              labels={labels}
+              value={message}
+              busy={false}
+              canSend
+              canStop={false}
+              onChange={setMessage}
+              onSend={vi.fn(async () => {})}
+              onStop={vi.fn()}
+              references={null}
+              contextUsage={null}
+            />
+          }
+        />
+      );
+    }
+
+    const historyEvent: ConversationEvent = {
+      id: "h-1",
+      kind: "agent-message",
+      content: "History paragraph untouched",
+      attachment_count: 0,
+      truncated: false,
+    };
+
+    const view = render(<StreamingHarness events={[historyEvent]} streamText="Short" />);
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+
+    // 1. Same-node streaming append ("Short" -> "Short text extension") must dismiss toolbar and block commit
+    let bodies = view.container.querySelectorAll<HTMLElement>("[data-message-body]");
+    const shortNode = findTextNode(bodies[1]!, "Short");
+    selectDomRange(shortNode, 0, shortNode, 5, makeRect(220));
+    fireEvent.mouseUp(bodies[1]!);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+
+    view.rerender(<StreamingHarness events={[historyEvent]} streamText="Short text extension" />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+    fireEvent.keyDown(window, { key: "l", metaKey: true });
+    expect(textarea.value).toBe("KEEP");
+
+    // 2. Cross-paragraph endpoint drift ("ABCD\n\nSecond part" -> "ABCD\n\nSecond part appended", endOffset 6 -> 0)
+    view.rerender(<StreamingHarness events={[historyEvent]} streamText={"ABCD\n\nSecond part"} />);
+    bodies = view.container.querySelectorAll<HTMLElement>("[data-message-body]");
+    const p1Text = findTextNode(bodies[1]!, "ABCD");
+    const p2Text = findTextNode(bodies[1]!, "Second part");
+    const driftRange = selectDomRange(p1Text, 2, p2Text, 6, makeRect(220));
+    fireEvent.mouseUp(bodies[1]!);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+
+    view.rerender(
+      <StreamingHarness events={[historyEvent]} streamText={"ABCD\n\nSecond part appended"} />,
+    );
+    // Simulate Chromium endpoint drift from offset 6 -> 0 after streaming re-parse
+    const updatedP2 = findTextNode(
+      view.container.querySelectorAll<HTMLElement>("[data-message-body]")[1]!,
+      "Second part appended",
+    );
+    driftRange.setEnd(updatedP2, 0);
+    act(() => {
+      document.dispatchEvent(new Event("selectionchange"));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+    fireEvent.keyDown(window, { key: "l", metaKey: true });
+    expect(textarea.value).toBe("KEEP");
+
+    // 3. Untouched historical message selection remains active while streaming message grows
+    bodies = view.container.querySelectorAll<HTMLElement>("[data-message-body]");
+    const historyText = findTextNode(bodies[0]!, "History");
+    selectDomRange(historyText, 0, historyText, "History".length, makeRect(120));
+    fireEvent.mouseUp(bodies[0]!);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+
+    view.rerender(
+      <StreamingHarness events={[historyEvent]} streamText={"ABCD\n\nSecond part appended more"} />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+    expect(textarea.value).toBe("KEEP\n\n> History\n>\n> — Assistant\n\n");
+
+    // 3b. Untouched paragraph 1 ("ABCD") inside the streaming bubble remains active when paragraph 2 appends
+    fireEvent.change(textarea, { target: { value: "KEEP" } });
+    bodies = view.container.querySelectorAll<HTMLElement>("[data-message-body]");
+    const stableP1 = findTextNode(bodies[1]!, "ABCD");
+    selectDomRange(stableP1, 0, stableP1, 4, makeRect(200));
+    fireEvent.mouseUp(bodies[1]!);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+
+    view.rerender(
+      <StreamingHarness
+        events={[historyEvent]}
+        streamText={"ABCD\n\nSecond part appended even more"}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+    expect(textarea.value).toBe("KEEP\n\n> ABCD\n>\n> — Assistant\n\n");
+
+    // 4. Row replacement: ephemeral live row replaced by persisted history row with same content must dismiss
+    fireEvent.change(textarea, { target: { value: "KEEP" } });
+    view.rerender(<StreamingHarness events={[historyEvent]} streamText="Final reply" />);
+    bodies = view.container.querySelectorAll<HTMLElement>("[data-message-body]");
+    const liveFinalText = findTextNode(bodies[1]!, "Final reply");
+    selectDomRange(liveFinalText, 0, liveFinalText, "Final reply".length, makeRect(220));
+    fireEvent.mouseUp(bodies[1]!);
+    expect(screen.getByRole("toolbar", { name: "引用选中内容" })).toBeInTheDocument();
+
+    view.rerender(
+      <StreamingHarness
+        events={[
+          historyEvent,
+          {
+            id: "a-persisted",
+            kind: "agent-message",
+            content: "Final reply",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+        streamText={undefined}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+
+    // 5. Streaming mutation during an unfinished drag (between mousedown and mouseup) must NOT activate on that bubble
+    view.rerender(<StreamingHarness events={[historyEvent]} streamText="Dragging draft" />);
+    bodies = view.container.querySelectorAll<HTMLElement>("[data-message-body]");
+    const liveBody = bodies[1]!;
+    fireEvent.mouseDown(liveBody);
+    view.rerender(<StreamingHarness events={[historyEvent]} streamText="Dragging draft mutated" />);
+    const mutatedLiveBody = view.container.querySelectorAll<HTMLElement>("[data-message-body]")[1]!;
+    const mutatedText = findTextNode(mutatedLiveBody, "Dragging draft mutated");
+    selectDomRange(mutatedText, 0, mutatedText, 8, makeRect(220));
+    fireEvent.mouseUp(mutatedLiveBody);
+    expect(screen.queryByRole("toolbar", { name: "引用选中内容" })).toBeNull();
+  });
+
+  it("R2.2: inserts and replaces draft selections through a native undoable edit transaction without submitting", () => {
+    const onSend = vi.fn(async () => {});
+    const view = render(
+      <DemoReader
+        initialDraft="abcXYZdef"
+        onSend={onSend}
+        events={[
+          {
+            id: "a1",
+            kind: "agent-message",
+            content: "Alpha",
+            attachment_count: 0,
+            truncated: false,
+          },
+        ]}
+      />,
+    );
+
+    const viewport = view.container.querySelector<HTMLElement>("section.reader-scroll")!;
+    viewport.getBoundingClientRect = () => makeRect(0, 0, 800, 600);
+    const textarea = screen.getByLabelText("输入消息") as HTMLTextAreaElement;
+    const nativeValueSetter = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )!.set!;
+
+    type UndoEntry = {
+      beforeValue: string;
+      beforeStart: number;
+      beforeEnd: number;
+      afterValue: string;
+      afterCaret: number;
+    };
+    const undoStack: UndoEntry[] = [];
+    const redoStack: UndoEntry[] = [];
+    const execCommandCalls: Array<{ command: string; value: string }> = [];
+
+    const applyTextareaValue = (
+      el: HTMLTextAreaElement,
+      nextValue: string,
+      caretStart: number,
+      caretEnd = caretStart,
+    ) => {
+      nativeValueSetter.call(el, nextValue);
+      el.setSelectionRange(caretStart, caretEnd);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, "execCommand");
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      writable: true,
+      value: vi.fn((command: string, _showUI?: boolean, value = "") => {
+        execCommandCalls.push({ command, value });
+        const active = document.activeElement;
+        if (!(active instanceof HTMLTextAreaElement)) return false;
+        if (command === "insertText") {
+          const beforeValue = active.value;
+          const beforeStart = active.selectionStart ?? beforeValue.length;
+          const beforeEnd = active.selectionEnd ?? beforeValue.length;
+          const afterValue =
+            beforeValue.slice(0, beforeStart) + value + beforeValue.slice(beforeEnd);
+          const afterCaret = beforeStart + value.length;
+          undoStack.push({ beforeValue, beforeStart, beforeEnd, afterValue, afterCaret });
+          redoStack.length = 0;
+          applyTextareaValue(active, afterValue, afterCaret);
+          return true;
+        }
+        if (command === "undo") {
+          const entry = undoStack.pop();
+          if (!entry) return false;
+          redoStack.push(entry);
+          applyTextareaValue(active, entry.beforeValue, entry.beforeStart, entry.beforeEnd);
+          return true;
+        }
+        if (command === "redo") {
+          const entry = redoStack.pop();
+          if (!entry) return false;
+          undoStack.push(entry);
+          applyTextareaValue(active, entry.afterValue, entry.afterCaret);
+          return true;
+        }
+        return false;
+      }),
+    });
+
+    try {
+      // Select "XYZ" [3, 6) inside "abcXYZdef"
+      fireEvent.focus(textarea);
+      textarea.setSelectionRange(3, 6);
+      fireEvent.select(textarea);
+
+      const bubble = view.container.querySelector<HTMLElement>("[data-message-body]")!;
+      const textNode = findTextNode(bubble, "Alpha");
+      selectDomRange(textNode, 0, textNode, textNode.data.length, makeRect(200));
+      fireEvent.mouseUp(bubble);
+      fireEvent.click(screen.getByRole("button", { name: /引用/ }));
+
+      const expectedAfterQuote = "abc\n\n> Alpha\n>\n> — Agent Alpha\n\ndef";
+      expect(execCommandCalls).toEqual([
+        { command: "insertText", value: "\n\n> Alpha\n>\n> — Agent Alpha\n\n" },
+      ]);
+      expect(undoStack).toHaveLength(1);
+      expect(textarea.value).toBe(expectedAfterQuote);
+      expect(document.activeElement).toBe(textarea);
+      expect(textarea.selectionStart).toBe(expectedAfterQuote.length - 3);
+      expect(textarea.selectionEnd).toBe(expectedAfterQuote.length - 3);
+      expect(onSend).not.toHaveBeenCalled();
+
+      // Single undo restores "abcXYZdef" and its replaced range; single redo restores the quote
+      act(() => {
+        document.execCommand("undo");
+      });
+      expect(textarea.value).toBe("abcXYZdef");
+      expect(textarea.selectionStart).toBe(3);
+      expect(textarea.selectionEnd).toBe(6);
+
+      act(() => {
+        document.execCommand("redo");
+      });
+      expect(textarea.value).toBe(expectedAfterQuote);
+
+      // Subsequent typing stacks cleanly after the quote transaction and unwinds in order
+      act(() => {
+        document.execCommand("insertText", false, "TAIL");
+      });
+      expect(textarea.value).toBe("abc\n\n> Alpha\n>\n> — Agent Alpha\n\nTAILdef");
+      act(() => {
+        document.execCommand("undo");
+      });
+      expect(textarea.value).toBe(expectedAfterQuote);
+      act(() => {
+        document.execCommand("undo");
+      });
+      expect(textarea.value).toBe("abcXYZdef");
+      expect(onSend).not.toHaveBeenCalled();
+    } finally {
+      if (originalExecCommand) {
+        Object.defineProperty(document, "execCommand", originalExecCommand);
+      } else {
+        Reflect.deleteProperty(document, "execCommand");
+      }
+    }
+  });
+
+  it("R2.3: keeps quoted Markdown metacharacters, links, images, code fences, truncation boundaries, and attribution literal under SafeMarkdown", () => {
+    const vectors = [
+      {
+        raw: "# Heading",
+        assert: (root: HTMLElement) => {
+          expect(root.querySelector("h1, h2, h3, h4, h5, h6")).toBeNull();
+          expect(root.textContent).toContain("# Heading");
+        },
+      },
+      {
+        raw: "```",
+        assert: (root: HTMLElement) => {
+          expect(root.querySelector("pre")).toBeNull();
+          expect(root.textContent).toContain("```");
+          const paragraphs = Array.from(root.querySelectorAll("blockquote > p")).map((p) =>
+            p.textContent?.trim(),
+          );
+          expect(paragraphs).toContain("— 你");
+        },
+      },
+      {
+        raw: "<b>MARK</b>",
+        assert: (root: HTMLElement) => {
+          expect(root.querySelector("b")).toBeNull();
+          expect(root.textContent).toContain("<b>MARK</b>");
+        },
+      },
+      {
+        raw: "[label](https://example.invalid/)",
+        assert: (root: HTMLElement) => {
+          expect(root.querySelector("a")).toBeNull();
+          expect(root.textContent).toContain("[label](https://example.invalid/)");
+        },
+      },
+      {
+        raw: "[label](mailto:review@example.invalid)",
+        assert: (root: HTMLElement) => {
+          expect(root.querySelector("a")).toBeNull();
+          expect(root.textContent).toContain("[label](mailto:review@example.invalid)");
+        },
+      },
+      {
+        raw: "![badge](https://example.invalid/)",
+        assert: (root: HTMLElement) => {
+          expect(root.querySelector('img, [role="img"]')).toBeNull();
+          expect(root.textContent).toContain("![badge](https://example.invalid/)");
+        },
+      },
+      {
+        raw: "![badge](./fixture.png)",
+        assert: (root: HTMLElement) => {
+          expect(root.querySelector('img, [role="img"]')).toBeNull();
+          expect(root.textContent).toContain("![badge](./fixture.png)");
+        },
+      },
+      {
+        raw: "https://www.example.invalid/path and www.example.invalid and review@example.invalid",
+        assert: (root: HTMLElement) => {
+          expect(root.querySelector("a")).toBeNull();
+          expect(root.textContent).toContain(
+            "https://www.example.invalid/path and www.example.invalid and review@example.invalid",
+          );
+        },
+      },
+    ];
+
+    for (const vector of vectors) {
+      const formatted = formatTranscriptQuote({
+        text: vector.raw,
+        role: "user",
+        locale: "zh-CN",
+      });
+      const { container, unmount } = render(<SafeMarkdown text={formatted} locale="zh-CN" />);
+      vector.assert(container);
+      unmount();
+    }
+
+    // Code block containing ``` must stay closed so attribution stays an independent paragraph
+    const fencedQuote = formatTranscriptQuote({
+      text: "const fence = '```';\n  return fence;",
+      role: "assistant",
+      agentLabel: "Agent Alpha",
+      inCodeBlock: true,
+      locale: "zh-CN",
+    });
+    const fencedView = render(<SafeMarkdown text={fencedQuote} locale="zh-CN" />);
+    const renderedPre = fencedView.container.querySelector("blockquote pre");
+    expect(renderedPre).not.toBeNull();
+    expect(renderedPre!.textContent).toContain("const fence = '```';");
+    expect(renderedPre!.textContent).toContain("  return fence;");
+    expect(renderedPre!.textContent).not.toContain("— Agent Alpha");
+    expect(fencedView.container.querySelector("blockquote > p")?.textContent).toBe("— Agent Alpha");
+    fencedView.unmount();
+
+    // Truncation MUST happen before escaping/fencing so boundary markers never break out
+    const truncatedHtml = formatTranscriptQuote({
+      text: `${"a".repeat(QUOTE_MAX_CHARS - 1)}<b>MARK</b>`,
+      role: "user",
+      locale: "zh-CN",
+    });
+    const truncView = render(<SafeMarkdown text={truncatedHtml} locale="zh-CN" />);
+    expect(truncView.container.querySelector("b")).toBeNull();
+    expect(truncView.container.textContent).toContain("<…（已截断）");
+    truncView.unmount();
+
+    // Multiline / Markdown-containing agentLabel must stay a single literal attribution line inside blockquote
+    const hostileAuthor = formatTranscriptQuote({
+      text: "Safe body",
+      role: "assistant",
+      agentLabel: "Bot\n# Injected\n[click](https://example.invalid/)\n<b>X</b>",
+      locale: "zh-CN",
+    });
+    const authorLines = hostileAuthor.split("\n");
+    expect(authorLines.every((line) => line.startsWith(">"))).toBe(true);
+    const authorView = render(<SafeMarkdown text={hostileAuthor} locale="zh-CN" />);
+    expect(authorView.container.querySelector("h1, a, b")).toBeNull();
+    expect(authorView.container.textContent).toContain(
+      "— Bot # Injected [click](https://example.invalid/) <b>X</b>",
+    );
+    authorView.unmount();
+
+    // CSS toolbar animation tokens align with the shared --motion-* token registry (#1099/#1077)
+    const toolbarCss = readFileSync(
+      resolve(
+        __dirname,
+        "../../../../../../../../packages/session-ui/src/transcript-quote-toolbar.css",
+      ),
+      "utf8",
+    );
+    expect(toolbarCss).toContain("var(--motion-normal, 180ms)");
+    expect(toolbarCss).toContain("var(--motion-micro, 120ms)");
+    expect(toolbarCss).toContain("var(--motion-ease-standard, cubic-bezier(0.22, 1, 0.36, 1))");
   });
 });

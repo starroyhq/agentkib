@@ -29,7 +29,7 @@ import {
 } from "./conversation-images";
 import { displayUserMessageText } from "./message-image-text";
 import { TranscriptQuoteToolbar } from "./transcript-quote-toolbar";
-import type { QuoteLayout } from "./transcript-quote";
+import { quoteContentVersion, type QuoteLayout } from "./transcript-quote";
 import {
   ToolDetailRow,
   TurnFileChanges,
@@ -410,6 +410,8 @@ function EventRow({
           {hasText && (
             <div
               data-message-body
+              data-quote-event-id={event.id}
+              data-quote-content-version={quoteContentVersion(content)}
               data-quote-role={isUser ? "user" : "assistant"}
               data-quote-timestamp={event.timestamp ?? groupTimestamp ?? undefined}
               className="select-text"

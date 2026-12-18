@@ -1,3 +1,8 @@
+/*
+ * Quote toolbar motion tokens align with the shared `--motion-*` registry in
+ * `packages/session-ui/src/motion-tokens.css` (PR #1099) and Desktop `theme-tokens.css`
+ * (PR #1077), keeping explicit CSS default values until single-source token convergence.
+ */
 @keyframes transcript-quote-toolbar-in-above {
   from {
     opacity: 0;
@@ -28,18 +33,21 @@
 
 .transcript-quote-toolbar[data-placement="above"] {
   transform: translate(-50%, -100%);
-  animation: transcript-quote-toolbar-in-above 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: transcript-quote-toolbar-in-above var(--motion-normal, 180ms)
+    var(--motion-ease-standard, cubic-bezier(0.22, 1, 0.36, 1)) both;
 }
 
 .transcript-quote-toolbar[data-placement="below"] {
   transform: translate(-50%, 0);
-  animation: transcript-quote-toolbar-in-below 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: transcript-quote-toolbar-in-below var(--motion-normal, 180ms)
+    var(--motion-ease-standard, cubic-bezier(0.22, 1, 0.36, 1)) both;
 }
 
 .transcript-quote-toolbar-button {
   transition:
-    background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color var(--motion-micro, 120ms)
+      var(--motion-ease-standard, cubic-bezier(0.22, 1, 0.36, 1)),
+    color var(--motion-micro, 120ms) var(--motion-ease-standard, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 @media (prefers-reduced-motion: reduce) {

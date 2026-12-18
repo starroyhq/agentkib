@@ -645,7 +645,11 @@ export function SessionReader({
           onOpenSession={onOpenSession ?? session.choose}
           Transcript={Transcript}
           quote={
-            composerSurface !== "history" && !writerRestart && !writeLockLabel
+            composerSurface !== "history" &&
+            !writerRestart &&
+            !writeLockLabel &&
+            degraded?.kind !== "replacement" &&
+            degraded?.kind !== "refused"
               ? {
                   agentLabel: agent,
                   message,

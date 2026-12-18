@@ -118,7 +118,7 @@ export function SessionDirectory({
   const { access: hostAccess } = useDesktopNewSessionAccess();
   const drawerCopy = workerDrawerCopy[locale];
   const [drawerStatusRevision, setDrawerStatusRevision] = useState(0);
-  const directoryRef = useRef<HTMLDivElement>(null);
+  const [directoryElement, setDirectoryElement] = useState<HTMLDivElement | null>(null);
   const workerDetailsRef = useRef<{
     leadId: string;
     workers: Map<string, WorkerStatusDetail>;
@@ -398,7 +398,7 @@ export function SessionDirectory({
 
   return (
     <div
-      ref={directoryRef}
+      ref={setDirectoryElement}
       className="session-directory flex min-w-0 min-h-0 flex-1 flex-col text-sm [&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-ring [&_button:focus-visible]:outline-offset-2"
       aria-label={tr("sessions.directory")}
     >
@@ -950,9 +950,10 @@ export function SessionDirectory({
       </div>
       <SidebarWorkerDrawer
         model={drawerModel}
+        ready={directoryReady}
         sidebarActions={sidebarActions}
         access={hostAccess}
-        directoryRef={directoryRef}
+        directoryElement={directoryElement}
         selectedSessionId={selectedId}
         workerCandidateSessions={ownerLeadGroup?.sessions ?? []}
         dropState={workerDrop.drawerDropState}

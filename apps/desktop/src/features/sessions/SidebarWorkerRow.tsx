@@ -52,6 +52,7 @@ export function SidebarWorkerRow({
   selected,
   readOnly,
   providerDisabled = false,
+  exiting = false,
   access,
   busy,
   onSelect,
@@ -68,6 +69,7 @@ export function SidebarWorkerRow({
   selected: boolean;
   readOnly: boolean;
   providerDisabled?: boolean;
+  exiting?: boolean;
   access?: DrawerProviderAccess;
   busy: boolean;
   onSelect: () => void;
@@ -154,26 +156,31 @@ export function SidebarWorkerRow({
     <div
       data-worker-row={worker.id}
       data-active={selected ? "true" : undefined}
-      data-has-actions={readOnly ? undefined : "true"}
-      data-menu-open={menuOpen ? "true" : undefined}
+      data-has-actions={readOnly || exiting ? undefined : "true"}
+      data-menu-open={!exiting && menuOpen ? "true" : undefined}
       data-session-menu-row
       className={cn(
         "worker-drawer-row relative flex h-[34px] min-h-[34px] items-center gap-1 rounded-lg px-1.5 transition-colors",
       )}
     >
-      <SessionDirectoryHoverCard title={title} details={hoverDetails} disabled={menuOpen}>
+      <SessionDirectoryHoverCard
+        title={title}
+        details={hoverDetails}
+        disabled={menuOpen || exiting}
+      >
         <Button
           type="button"
           variant="bare"
           size="content"
-          draggable={!readOnly && !busy}
+          tabIndex={exiting ? -1 : undefined}
+          draggable={!readOnly && !busy && !exiting}
           aria-current={selected ? "page" : undefined}
-          onDragStart={readOnly ? undefined : onDragStart}
-          onDragEnd={readOnly ? undefined : onDragEnd}
-          onClick={onSelect}
+          onDragStart={readOnly || exiting ? undefined : onDragStart}
+          onDragEnd={readOnly || exiting ? undefined : onDragEnd}
+          onClick={exiting ? undefined : onSelect}
           className={cn(
             "flex h-full min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1 text-left text-[12.5px] leading-tight",
-            !readOnly && "cursor-grab active:cursor-grabbing",
+            !readOnly && !exiting && "cursor-grab active:cursor-grabbing",
           )}
         >
           <AgentIcon agent={worker.agent} compact />
@@ -213,7 +220,7 @@ export function SidebarWorkerRow({
           ))}
       </span>
 
-      {!readOnly && (
+      {!readOnly && !exiting && (
         <div
           data-worker-row-actions=""
           className="worker-drawer-row-actions flex items-center gap-0.5"

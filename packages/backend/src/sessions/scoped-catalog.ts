@@ -146,7 +146,9 @@ export function projectCatalog(
     ? {
         ...taskSummarySourceCoverage,
         sources: scopedSources(taskSummarySourceCoverage.sources) ?? [],
-        sourceStates: scopedSources(taskSummarySourceCoverage.sourceStates) ?? [],
+        ...(Array.isArray(taskSummarySourceCoverage.sourceStates) && {
+          sourceStates: scopedSources(taskSummarySourceCoverage.sourceStates) ?? [],
+        }),
       }
     : undefined;
   if (coverage && (agents || workspaces.size !== registrations.length))

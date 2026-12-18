@@ -1098,14 +1098,15 @@ export class WebReadRequests {
                 .map(({ id }) => id),
             )
             .filter(({ agent }) => visibleAgent(agent)) ?? [],
-        sourceStates:
-          this.sessionIndex
-            ?.catalogSourceStates(
+        ...(this.sessionIndex && {
+          sourceStates: this.sessionIndex
+            .catalogSourceStates(
               allWorkspaces
                 .filter(({ id }) => !registered || registered.has(id))
                 .map(({ id }) => id),
             )
-            .filter(({ agent }) => visibleAgent(agent)) ?? [],
+            .filter(({ agent }) => visibleAgent(agent)),
+        }),
       });
       if (!enabled && managed.length === 0)
         return {

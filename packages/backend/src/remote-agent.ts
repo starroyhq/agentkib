@@ -1374,7 +1374,7 @@ export class RemoteAgent {
         indexEnabled: true,
         managedComplete: catalogComplete,
         sources,
-        sourceStates,
+        ...(sourceStates.length ? { sourceStates } : {}),
       },
       workspaces: workspaces.map((workspace) => {
         const checkout = facts?.workspaces.get(workspace.id);

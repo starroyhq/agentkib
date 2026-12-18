@@ -5,7 +5,10 @@ import {
   acceptSessionDegradationScope,
   trackSessionInput,
 } from "../../../../../packages/session-ui/src/conversation/sessions/session-control-notice";
-import { settleSessionInputReceipt } from "../../../../../packages/session-ui/src/session-control-receipts";
+import {
+  sessionInputReceiptPresentation,
+  settleSessionInputReceipt,
+} from "../../../../../packages/session-ui/src/session-control-receipts";
 
 const source: ConversationSessionSummary = {
   id: "source",
@@ -136,4 +139,46 @@ it("settles a matching admitted source without reopening its continuation", asyn
   ).toBe(true);
   expect(outcome.canContinue()).toBe(false);
   expect(outcome.onAccept).toHaveBeenCalledOnce();
+});
+
+it("marks a matching Devin draft for editor cleanup when a late accepted receipt arrives", () => {
+  const result = sessionInputReceiptPresentation(
+    { requestId: "devin-request", sessionId: "devin-session", kind: "send" },
+    {
+      found: true,
+      requestId: "devin-request",
+      sessionId: "devin-session",
+      workspaceId: "workspace",
+      operation: "send",
+      executionMode: "devin-print",
+      runtimeBootId: "runtime",
+      expectedRevision: 1,
+      status: "accepted",
+      completionObserved: false,
+      ack: { accepted: true, requestId: "devin-request", sessionId: "devin-session" },
+    },
+    { text: "Devin message", onRefused: undefined },
+    "Devin message",
+  );
+  expect(result.clearDraft).toBe(true);
+  expect(
+    sessionInputReceiptPresentation(
+      { requestId: "devin-request", sessionId: "devin-session", kind: "send" },
+      {
+        found: true,
+        requestId: "devin-request",
+        sessionId: "devin-session",
+        workspaceId: "workspace",
+        operation: "send",
+        executionMode: "devin-print",
+        runtimeBootId: "runtime",
+        expectedRevision: 1,
+        status: "accepted",
+        completionObserved: false,
+        ack: { accepted: true, requestId: "devin-request", sessionId: "devin-session" },
+      },
+      { text: "Devin message", onRefused: undefined },
+      "New local edit",
+    ).clearDraft,
+  ).toBe(false);
 });

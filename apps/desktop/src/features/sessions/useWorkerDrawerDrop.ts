@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
 import { PROJECT_AGENT_WORKER_NOTICE_THRESHOLD } from "@agentkib/runtime-protocol";
 import {
   extractProjectAgentFailure,
@@ -146,7 +146,10 @@ export function useWorkerDrawerDrop({
   const [drawerDropState, setDrawerDropState] = useState<"idle" | "valid" | "invalid">("idle");
   const [dropRefusal, setDropRefusal] = useState<string>();
   const [upperRemoveActive, setUpperRemoveActive] = useState(false);
-  const [transientOverTenNotice, setTransientOverTenNotice] = useState(false);
+  const [transientOverTen, setTransientOverTen] = useState<{
+    scopeKey: string;
+    seenOverTen: boolean;
+  } | null>(null);
   const [inFlightWorkerId, setInFlightWorkerId] = useState<string>();
 
   const lockRef = useRef(false);
@@ -156,6 +159,54 @@ export function useWorkerDrawerDrop({
   const hoverExpandTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mountedRef = useRef(true);
+  const modelKindRef = useRef(model.kind);
+  const drawerOpenRef = useRef(drawerOpen);
+  const ownerLeadId =
+    model.kind === "hidden" || model.kind === "disabled" ? undefined : model.ownerLead.id;
+  const ownerLeadIdRef = useRef(ownerLeadId);
+  const liveWorkerIds =
+    model.kind === "hidden" || model.kind === "disabled"
+      ? []
+      : model.workers.map((worker) => worker.id);
+  const liveWorkerIdsKey = liveWorkerIds.join("\n");
+  const liveWorkerIdsRef = useRef<Set<string>>(new Set(liveWorkerIds));
+  const liveWorkerCount = liveWorkerIds.length;
+  const liveOverTen = liveWorkerCount > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD;
+  const dropScopeKey = ownerLeadId ?? model.kind;
+  const [trackedScopeKey, setTrackedScopeKey] = useState(dropScopeKey);
+  const removeSourceStillLive =
+    activeDrag?.kind === "remove"
+      ? drawerOpen &&
+        model.kind !== "hidden" &&
+        model.kind !== "disabled" &&
+        activeDrag.leadId === ownerLeadId &&
+        liveWorkerIds.includes(activeDrag.worker.id)
+      : true;
+  if (trackedScopeKey !== dropScopeKey) {
+    setTrackedScopeKey(dropScopeKey);
+    if (drawerDropState !== "idle") setDrawerDropState("idle");
+    if (dropRefusal !== undefined) setDropRefusal(undefined);
+    if (transientOverTen !== null) setTransientOverTen(null);
+    if (activeDrag?.kind === "remove" && !removeSourceStillLive) {
+      setActiveDrag(null);
+      setUpperRemoveActive(false);
+    }
+  } else {
+    if (activeDrag?.kind === "remove" && !removeSourceStillLive) {
+      setActiveDrag(null);
+      if (upperRemoveActive) setUpperRemoveActive(false);
+    }
+    if (transientOverTen !== null) {
+      if (transientOverTen.scopeKey !== dropScopeKey) {
+        setTransientOverTen(null);
+      } else if (liveOverTen && !transientOverTen.seenOverTen) {
+        setTransientOverTen({ scopeKey: dropScopeKey, seenOverTen: true });
+      } else if (!liveOverTen && transientOverTen.seenOverTen) {
+        setTransientOverTen(null);
+      }
+    }
+  }
+  const transientOverTenNotice = transientOverTen !== null;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -171,11 +222,12 @@ export function useWorkerDrawerDrop({
     hoverExpandTimerRef.current = undefined;
   }, []);
 
-  const showTransientOverTen = useCallback(() => {
+  const showTransientOverTen = useCallback((leadId: string, seenOverTen: boolean) => {
     clearTimeout(noticeTimerRef.current);
-    setTransientOverTenNotice(true);
+    setTransientOverTen({ scopeKey: leadId, seenOverTen });
     noticeTimerRef.current = setTimeout(() => {
-      if (mountedRef.current) setTransientOverTenNotice(false);
+      noticeTimerRef.current = undefined;
+      if (mountedRef.current) setTransientOverTen(null);
     }, OVER_TEN_NOTICE_MS);
   }, []);
 
@@ -188,6 +240,63 @@ export function useWorkerDrawerDrop({
     setDrawerDropState("idle");
     setUpperRemoveActive(false);
   }, [clearHoverExpand]);
+
+  // Clear the transient over-10 timer strictly with the same scope / visibility that owns the
+  // notice, so switching between a lead and its own workers keeps the 5s auto-dismiss timer intact.
+  useEffect(() => {
+    if (transientOverTen === null) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = undefined;
+    }
+  }, [dropScopeKey, transientOverTen]);
+
+  // Cancel stale hover-expand timers and cached assignment checks when the drawer hides, disables,
+  // or switches to another team so exiting drawers never trigger side effects.
+  useEffect(() => {
+    clearHoverExpand();
+    if (model.kind === "hidden" || model.kind === "disabled") {
+      assignCheckRef.current = null;
+      return;
+    }
+    if (assignCheckRef.current && assignCheckRef.current.leadId !== ownerLeadId) {
+      assignCheckRef.current = null;
+    }
+  }, [clearHoverExpand, model.kind, ownerLeadId]);
+
+  // Synchronize live drawer refs and cancel any in-flight remove drag immediately when the drawer
+  // collapses, hides, disables, switches teams, or loses the dragged worker row so exiting or
+  // unmounted rows never strand remove-drag indicators or stale drop refs.
+  useLayoutEffect(() => {
+    modelKindRef.current = model.kind;
+    drawerOpenRef.current = drawerOpen;
+    ownerLeadIdRef.current = ownerLeadId;
+    const workerIdSet = new Set(liveWorkerIdsKey ? liveWorkerIdsKey.split("\n") : []);
+    liveWorkerIdsRef.current = workerIdSet;
+    const drag = activeDragRef.current;
+    if (
+      drag?.kind === "remove" &&
+      (model.kind === "hidden" ||
+        model.kind === "disabled" ||
+        !drawerOpen ||
+        drag.leadId !== ownerLeadId ||
+        !workerIdSet.has(drag.worker.id))
+    ) {
+      activeDragRef.current = null;
+    }
+  }, [drawerOpen, liveWorkerIdsKey, model.kind, ownerLeadId]);
+
+  // Listen for dragend at window capture level so drag cleanup remains decoupled from whether
+  // the source row became inert or unmounted during a drawer collapse or list update.
+  useEffect(() => {
+    if (!activeDrag) return;
+    const handleWindowDragEnd = () => {
+      finishWorkerDrag();
+    };
+    window.addEventListener("dragend", handleWindowDragEnd, true);
+    return () => {
+      window.removeEventListener("dragend", handleWindowDragEnd, true);
+    };
+  }, [activeDrag, finishWorkerDrag]);
 
   const prefetchAssignOptions = useCallback(
     (leadId: string, candidate: ConversationSessionSummary, dragId: number) => {
@@ -325,6 +434,11 @@ export function useWorkerDrawerDrop({
 
   const handleDrawerDragOver = useCallback(
     (event: DragEvent) => {
+      if (model.kind === "hidden" || model.kind === "disabled") {
+        clearHoverExpand();
+        setDrawerDropState("idle");
+        return;
+      }
       const drag = activeDragRef.current;
       if (!drag) return;
       if (drag.kind === "remove") {
@@ -346,13 +460,18 @@ export function useWorkerDrawerDrop({
       if (!drawerOpen && hoverExpandTimerRef.current === undefined) {
         hoverExpandTimerRef.current = setTimeout(() => {
           hoverExpandTimerRef.current = undefined;
-          if (mountedRef.current && activeDragRef.current?.kind === "assign") {
+          if (
+            mountedRef.current &&
+            activeDragRef.current?.kind === "assign" &&
+            modelKindRef.current !== "hidden" &&
+            modelKindRef.current !== "disabled"
+          ) {
             setDrawerOpen(true);
           }
         }, COLLAPSED_HOVER_EXPAND_MS);
       }
     },
-    [canAcceptCurrentAssign, clearHoverExpand, drawerOpen, setDrawerOpen],
+    [canAcceptCurrentAssign, clearHoverExpand, drawerOpen, model.kind, setDrawerOpen],
   );
 
   const handleDrawerDragLeave = useCallback(
@@ -470,8 +589,15 @@ export function useWorkerDrawerDrop({
         });
         await onChanged();
         onStatusChanged?.();
-        if (previousCount + 1 > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD && mountedRef.current) {
-          showTransientOverTen();
+        if (
+          previousCount + 1 > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD &&
+          mountedRef.current &&
+          ownerLeadIdRef.current === targetLead.id
+        ) {
+          showTransientOverTen(
+            targetLead.id,
+            previousCount > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD,
+          );
         }
       } catch (error) {
         if (dialogs && mountedRef.current) {
@@ -573,18 +699,36 @@ export function useWorkerDrawerDrop({
     ],
   );
 
-  const handleUpperDragOver = useCallback((event: DragEvent) => {
-    const drag = activeDragRef.current;
-    if (!drag || drag.kind !== "remove") return;
-    if (lockRef.current) {
-      event.dataTransfer.dropEffect = "none";
-      setUpperRemoveActive(false);
-      return;
-    }
-    event.preventDefault();
-    event.dataTransfer.dropEffect = "move";
-    setUpperRemoveActive(true);
+  const isRemoveDragStillLive = useCallback((drag: WorkerDrawerDragPayload | null) => {
+    if (!drag || drag.kind !== "remove") return false;
+    return (
+      drawerOpenRef.current &&
+      modelKindRef.current !== "hidden" &&
+      modelKindRef.current !== "disabled" &&
+      ownerLeadIdRef.current === drag.leadId &&
+      liveWorkerIdsRef.current.has(drag.worker.id)
+    );
   }, []);
+
+  const handleUpperDragOver = useCallback(
+    (event: DragEvent) => {
+      const drag = activeDragRef.current;
+      if (!drag || drag.kind !== "remove") return;
+      if (!isRemoveDragStillLive(drag)) {
+        finishWorkerDrag();
+        return;
+      }
+      if (lockRef.current) {
+        event.dataTransfer.dropEffect = "none";
+        setUpperRemoveActive(false);
+        return;
+      }
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      setUpperRemoveActive(true);
+    },
+    [finishWorkerDrag, isRemoveDragStillLive],
+  );
 
   const handleUpperDragLeave = useCallback((event: DragEvent) => {
     const nextTarget = event.relatedTarget as Node | null;
@@ -596,12 +740,16 @@ export function useWorkerDrawerDrop({
     (event: DragEvent) => {
       const drag = activeDragRef.current;
       if (!drag || drag.kind !== "remove") return;
+      if (!isRemoveDragStillLive(drag)) {
+        finishWorkerDrag();
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       finishWorkerDrag();
       void requestRemoveWorker(drag.leadId, drag.worker);
     },
-    [finishWorkerDrag, requestRemoveWorker],
+    [finishWorkerDrag, isRemoveDragStillLive, requestRemoveWorker],
   );
 
   return {

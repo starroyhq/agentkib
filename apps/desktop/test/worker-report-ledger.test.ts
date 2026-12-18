@@ -8,6 +8,7 @@ import {
   bindWorkerReportMessage,
   projectWorkerReports,
   rememberWorkerReport,
+  workerReportProjectionVersion,
 } from "../../../packages/backend/src/worker-report-ledger";
 
 const lead = "fixture-lead";
@@ -54,6 +55,21 @@ describe("Worker report delivery projection", () => {
   function remember(id: string, text: string, meta: typeof complete | typeof approval) {
     rememberWorkerReport(dataDir, lead, { reportId: id, text, parts: [{ text, meta }] });
   }
+
+  it("changes the projection version after a delivery and its native binding are recorded", () => {
+    expect(workerReportProjectionVersion(dataDir, lead)).toBeNull();
+    remember("report-a", first, complete);
+    const afterDelivery = workerReportProjectionVersion(dataDir, lead);
+    expect(afterDelivery).toContain("worker_report_deliveries:1:");
+    bindWorkerReportMessage(
+      dataDir,
+      lead,
+      { type: "native-message", id: native },
+      ["report-a"],
+      first,
+    );
+    expect(workerReportProjectionVersion(dataDir, lead)).not.toBe(afterDelivery);
+  });
 
   it("requires both the native message identity and matching delivered content in the same lead", () => {
     remember("report-a", first, complete);

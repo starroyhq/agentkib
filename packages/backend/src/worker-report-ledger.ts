@@ -66,6 +66,45 @@ export function rememberWorkerReport(
   });
 }
 
+/**
+ * Version of the report projection for one lead session.
+ *
+ * Native history versions do not change when a delivery receipt is written. A history snapshot
+ * read before that receipt is therefore stale until the native transcript changes as well. Keep
+ * the small ledger row counters in the cache key so the next desktop/Web read observes the
+ * structured report projection.
+ */
+export function workerReportProjectionVersion(dataDir: string, sessionId: string): string | null {
+  try {
+    return withManagedLedgerReader(dataDir, (database) => {
+      const tables = new Set(
+        (
+          database
+            .prepare(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('worker_report_deliveries','worker_report_messages')",
+            )
+            .all() as Array<{ name: string }>
+        ).map(({ name }) => name),
+      );
+      if (!tables.size) return null;
+      const parts: string[] = [];
+      for (const table of ["worker_report_deliveries", "worker_report_messages"]) {
+        if (!tables.has(table)) continue;
+        const row = database
+          .prepare(
+            `SELECT count(*) AS count, coalesce(max(rowid), 0) AS last_rowid FROM ${table} WHERE session_id=?`,
+          )
+          .get(sessionId) as { count: number; last_rowid: number };
+        parts.push(`${table}:${row.count}:${row.last_rowid}`);
+      }
+      return parts.join("|");
+    });
+  } catch {
+    // A missing or unreadable projection must not make the transcript unavailable.
+    return null;
+  }
+}
+
 export function bindWorkerReportMessageInTransaction(
   database: DatabaseSync,
   sessionId: string,

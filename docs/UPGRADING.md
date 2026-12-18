@@ -47,6 +47,14 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0400"></a>
+
+### Updating to 0.40.0
+
+Update the desktop host using the normal upgrade path. Workspaces, conversation history, and Worker assignments are preserved. On first launch the search index rebuilds once in the background because the redaction projection format changed; history search may return incomplete results for a few minutes on large hosts. No manual cleanup is required.
+
+If a Worker turn is in flight during the update it is interrupted as before; let important turns finish first. Sessions that previously showed repeated `request_failed` or "session open elsewhere" refusals under load should accept dispatches normally after the update.
+
 <a id="updating-to-0396"></a>
 
 ### Updating to 0.39.6
@@ -315,6 +323,14 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0400"></a>
+
+### 更新至 0.40.0
+
+按常规升级路径更新桌面宿主。工作区、会话历史和 Worker 指派全部保留。首次启动时检索索引会在后台重建一次（脱敏投影格式变更），大型宿主上历史搜索可能有几分钟结果不全，无需手动清理。
+
+更新时若有 Worker 回合在跑，仍会照旧中断——重要回合先跑完。此前在负载下反复出现 `request_failed` 或"会话已在别处打开"拒绝的会话，更新后应可正常派工。
 
 <a id="更新至-0396"></a>
 

@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.40.0
+
+### English
+
+- Fixed spurious Worker dispatch failures under load: on hosts with large session histories, dispatch and session reads no longer collapse into repeated `request_failed` or "session open elsewhere" refusals. Real-time session snapshots now read native sources directly instead of passing through the dispatch ledger, removing the coupling that turned slow enumerations into phantom refusals.
+- Worker dispatch refusals now distinguish a retiring shared connection from genuine conflicts and ordinary busy states, so the Project Agent retries at the right time instead of reporting a generic failure.
+- Managed sessions now sort by verified activity: a Worker starting or finishing a turn moves its session up in the directory, while queued items, scans, and renames no longer count as activity.
+- Privacy redaction now projects consistently: redacted content appears the same across archive, search, and handoff views. Drafts whose send outcome is unknown are no longer resent automatically, and Antigravity session drafts can be recovered by reopening the session.
+- Hardened Antigravity local indexing: a damaged index now degrades gracefully instead of breaking the session directory, large histories keep full coordinate precision, and outdated index versions are retired.
+- Antigravity history reads no longer depend on the catalog staying warm, so reopening an older session is faster and more reliable.
+
+#### Known limitations
+
+- Antigravity can still report partial directory coverage when its ACP list is unavailable. Tracked in issue #1119.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0400).
+
+### 简体中文
+
+- 修复负载下的派工误失败：宿主会话历史庞大时，派工与会话读取不再接连崩溃为重复的 `request_failed` 或"会话已在别处打开"拒绝。实时会话快照现在直读原生来源，不再经过派工账本——慢枚举连锁成幻影拒绝的耦合已拆除。
+- 派工拒绝现在区分共享连接退租中、真实冲突与普通忙碌，主控得以在正确的时机重试，而不是收到笼统失败。
+- 托管会话现在按已核实的活动排序：Worker 开轮或结束会把会话顶到目录前列，排队受理、扫描和改名不再计入活动。
+- 隐私脱敏现在一致投影：脱敏内容在归档、检索和交接视图表现一致。发送结果未知的稿件不再自动重发，Antigravity 会话稿件重开会话即可恢复。
+- 加固 Antigravity 本地索引：索引损坏时优雅降级而不是拖垮会话目录，大历史保留完整坐标精度，过时索引版本自动清退。
+- Antigravity 历史读取不再依赖目录保活，重开较老会话更快更稳。
+
+#### 已知限制
+
+- Antigravity 的 ACP 枚举不可用时，目录仍可能提示部分可用。跟踪见 issue #1119。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0400)。
+
+### 繁體中文
+
+- 修正負載下的派工誤失敗：宿主對話歷史龐大時，派工與對話讀取不再接連崩潰為重複的 `request_failed` 或「對話已在別處開啟」拒絕。即時對話快照現在直讀原生來源，不再經過派工帳本——慢列舉連鎖成幻影拒絕的耦合已拆除。
+- 派工拒絕現在區分共享連線退租中、真實衝突與普通忙碌，主控得以在正確的時機重試，而不是收到籠統失敗。
+- 託管對話現在按已核實的活動排序：Worker 開輪或結束會把對話頂到目錄前列，排隊受理、掃描和改名不再計入活動。
+- 隱私脫敏現在一致投影：脫敏內容在歸檔、檢索和交接視圖表現一致。傳送結果未知的稿件不再自動重發，Antigravity 對話稿件重開對話即可恢復。
+- 加固 Antigravity 本地索引：索引損壞時優雅降級而不是拖垮對話目錄，大歷史保留完整座標精度，過時索引版本自動清退。
+- Antigravity 歷史讀取不再依賴目錄保活，重開較舊對話更快更穩。
+
+#### 已知限制
+
+- Antigravity 的 ACP 清單無法讀取時，目錄仍可能顯示部分可用。追蹤見 issue #1119。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0400)。
+
 ## 0.39.6
 
 ### English

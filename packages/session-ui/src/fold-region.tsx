@@ -1,9 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  DEFAULT_FOLD_DURATION_MS,
-  DEFAULT_FOLD_EASING,
-  MOTION_EASE_STANDARD_TOKEN,
-  MOTION_NORMAL_TOKEN,
   readMotionDurationMs,
   readMotionEasing,
   supportsWebAnimations,
@@ -33,15 +29,39 @@ function measureContentHeight(shell: HTMLElement, body: HTMLElement): number {
   return body.scrollHeight;
 }
 
-function readLiveHeight(shell: HTMLElement, body: HTMLElement): number {
+function readLiveHeight(shell: HTMLElement): number {
   const rectHeight = shell.getBoundingClientRect().height;
-  if (rectHeight > 0) return rectHeight;
-  return measureContentHeight(shell, body);
+  return Number.isFinite(rectHeight) && rectHeight >= 0 ? rectHeight : 0;
 }
 
 function readLiveOpacity(element: HTMLElement, defaultOpacity: number): number {
   const parsed = Number.parseFloat(window.getComputedStyle(element).opacity);
   return Number.isFinite(parsed) ? Math.min(1, Math.max(0, parsed)) : defaultOpacity;
+}
+
+function detachAnimationCallbacks(active: ActiveFoldAnimations) {
+  active.shell.onfinish = null;
+  active.shell.oncancel = null;
+  active.body.onfinish = null;
+  active.body.oncancel = null;
+}
+
+function startFoldAnimations(
+  shell: HTMLElement,
+  body: HTMLElement,
+  shellKeyframes: Keyframe[],
+  bodyKeyframes: Keyframe[],
+  options: KeyframeAnimationOptions,
+): ActiveFoldAnimations | null {
+  let shellAnim: Animation | null = null;
+  try {
+    shellAnim = shell.animate(shellKeyframes, options);
+    const bodyAnim = body.animate(bodyKeyframes, options);
+    return { shell: shellAnim, body: bodyAnim };
+  } catch {
+    shellAnim?.cancel();
+    return null;
+  }
 }
 
 /**
@@ -50,7 +70,7 @@ function readLiveOpacity(element: HTMLElement, defaultOpacity: number): number {
  * - Zero animations on initial mount or settled content updates.
  * - Synchronized shell height + body opacity transitions on user toggle.
  * - Preserves DOM identity & inner scrollTop during collapse (`inert` + `aria-hidden`).
- * - Smooth mid-flight reversals from live visual height & opacity.
+ * - Smooth mid-flight reversals from live visual height & opacity (including 0px edges).
  * - Reactive runtime `prefers-reduced-motion: reduce` cancellation.
  */
 export function FoldRegion({ open, id, className, bodyClassName, children }: FoldRegionProps) {
@@ -77,8 +97,7 @@ export function FoldRegion({ open, id, className, bodyClassName, children }: Fol
     const active = activeRef.current;
     if (active) {
       activeRef.current = null;
-      active.shell.onfinish = null;
-      active.body.onfinish = null;
+      detachAnimationCallbacks(active);
       active.shell.cancel();
       active.body.cancel();
     }
@@ -107,7 +126,7 @@ export function FoldRegion({ open, id, className, bodyClassName, children }: Fol
 
     if (open && !prevOpen) {
       const hadActive = activeRef.current !== null;
-      const fromHeight = hadActive ? readLiveHeight(shell, body) : 0;
+      const fromHeight = hadActive ? readLiveHeight(shell) : 0;
       const fromOpacity = hadActive ? readLiveOpacity(body, 0) : 0;
       cancelActive(shell);
 
@@ -116,37 +135,39 @@ export function FoldRegion({ open, id, className, bodyClassName, children }: Fol
         return;
       }
 
-      const duration = readMotionDurationMs(MOTION_NORMAL_TOKEN, DEFAULT_FOLD_DURATION_MS);
-      const easing = readMotionEasing(MOTION_EASE_STANDARD_TOKEN, DEFAULT_FOLD_EASING);
+      const duration = readMotionDurationMs("normal");
+      const easing = readMotionEasing("standard");
       if (duration <= 0) return;
 
       const runId = ++runIdRef.current;
       shell.dataset.foldAnimating = "true";
-      const shellAnim = shell.animate(
+      const started = startFoldAnimations(
+        shell,
+        body,
         [
           { height: `${fromHeight}px`, overflow: "hidden" },
           { height: `${targetHeight}px`, overflow: "hidden" },
         ],
+        [{ opacity: fromOpacity }, { opacity: 1 }],
         { duration, easing, fill: "both" },
       );
-      const bodyAnim = body.animate([{ opacity: fromOpacity }, { opacity: 1 }], {
-        duration,
-        easing,
-        fill: "both",
-      });
-      activeRef.current = { shell: shellAnim, body: bodyAnim };
-      shellAnim.onfinish = () => {
+      if (!started) {
+        delete shell.dataset.foldAnimating;
+        return;
+      }
+      activeRef.current = started;
+      const settleExpand = () => {
         if (runIdRef.current !== runId) return;
         cancelActive(shell);
       };
+      started.shell.onfinish = settleExpand;
+      started.shell.oncancel = settleExpand;
       return;
     }
 
     if (!open && exiting && prevOpen) {
       const hadActive = activeRef.current !== null;
-      const fromHeight = hadActive
-        ? readLiveHeight(shell, body)
-        : measureContentHeight(shell, body);
+      const fromHeight = hadActive ? readLiveHeight(shell) : measureContentHeight(shell, body);
       const fromOpacity = hadActive ? readLiveOpacity(body, 1) : 1;
 
       if (document.activeElement instanceof HTMLElement && shell.contains(document.activeElement)) {
@@ -154,8 +175,8 @@ export function FoldRegion({ open, id, className, bodyClassName, children }: Fol
       }
       cancelActive(shell);
 
-      const duration = readMotionDurationMs(MOTION_NORMAL_TOKEN, DEFAULT_FOLD_DURATION_MS);
-      const easing = readMotionEasing(MOTION_EASE_STANDARD_TOKEN, DEFAULT_FOLD_EASING);
+      const duration = readMotionDurationMs("normal");
+      const easing = readMotionEasing("standard");
       if (fromHeight <= 0 || duration <= 0) {
         setExiting(false);
         return;
@@ -163,22 +184,31 @@ export function FoldRegion({ open, id, className, bodyClassName, children }: Fol
 
       const runId = ++runIdRef.current;
       shell.dataset.foldAnimating = "true";
-      const shellAnim = shell.animate(
+      const started = startFoldAnimations(
+        shell,
+        body,
         [
           { height: `${fromHeight}px`, overflow: "hidden" },
           { height: "0px", overflow: "hidden" },
         ],
+        [{ opacity: fromOpacity }, { opacity: 0 }],
         { duration, easing, fill: "forwards" },
       );
-      const bodyAnim = body.animate([{ opacity: fromOpacity }, { opacity: 0 }], {
-        duration,
-        easing,
-        fill: "forwards",
-      });
-      activeRef.current = { shell: shellAnim, body: bodyAnim };
-      shellAnim.onfinish = () => {
-        if (runIdRef.current !== runId) return;
+      if (!started) {
         delete shell.dataset.foldAnimating;
+        setExiting(false);
+        return;
+      }
+      activeRef.current = started;
+      started.shell.onfinish = () => {
+        if (runIdRef.current !== runId) return;
+        detachAnimationCallbacks(started);
+        delete shell.dataset.foldAnimating;
+        setExiting(false);
+      };
+      started.shell.oncancel = () => {
+        if (runIdRef.current !== runId) return;
+        cancelActive(shell);
         setExiting(false);
       };
     }

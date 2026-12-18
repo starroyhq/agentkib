@@ -5,7 +5,14 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConversationEvent } from "@agentkib/web-client";
-import { SessionTranscript, ToolDetailRow } from "@agentkib/session-ui";
+import {
+  MOTION_DURATION_MS,
+  MOTION_EASING,
+  SessionTranscript,
+  ToolDetailRow,
+  readMotionDurationMs,
+  readMotionEasing,
+} from "@agentkib/session-ui";
 
 const transcriptProps = {
   labels: {
@@ -538,10 +545,29 @@ describe("message stream process and tool activity fold motion", () => {
     const tokensCss = readFileSync(resolve(sessionUiSrc, "motion-tokens.css"), "utf8");
     const foldCss = readFileSync(resolve(sessionUiSrc, "fold-region.css"), "utf8");
 
+    expect(tokensCss).toMatch(/--motion-instant:\s*0ms;/);
     expect(tokensCss).toMatch(/--motion-normal:\s*180ms;/);
+    expect(tokensCss).toMatch(/--motion-panel:\s*260ms;/);
     expect(tokensCss).toMatch(
       /--motion-ease-standard:\s*cubic-bezier\(0\.22,\s*1,\s*0\.36,\s*1\);/,
     );
+    expect(tokensCss).toMatch(/--motion-ease-exit:\s*cubic-bezier\(0\.4,\s*0,\s*1,\s*1\);/);
+    expect(MOTION_DURATION_MS).toEqual({
+      instant: 0,
+      micro: 120,
+      fast: 150,
+      normal: 180,
+      panel: 260,
+    });
+    expect(MOTION_EASING).toEqual({
+      standard: "cubic-bezier(0.22, 1, 0.36, 1)",
+      exit: "cubic-bezier(0.4, 0, 1, 1)",
+    });
+    expect(readMotionDurationMs("instant")).toBe(0);
+    expect(readMotionDurationMs("normal")).toBe(180);
+    expect(readMotionDurationMs("panel")).toBe(260);
+    expect(readMotionEasing("standard")).toBe("cubic-bezier(0.22, 1, 0.36, 1)");
+    expect(readMotionEasing("exit")).toBe("cubic-bezier(0.4, 0, 1, 1)");
     expect(foldCss).toMatch(
       /\.session-fold-chevron[\s\S]*transition-duration:\s*var\(--motion-normal,\s*180ms\)/,
     );
@@ -554,5 +580,138 @@ describe("message stream process and tool activity fold motion", () => {
     expect(foldCss).toMatch(
       /\.session-fold-region\[data-fold-state="exiting"\][\s\S]*pointer-events:\s*none/,
     );
+  });
+
+  it("animates worker dispatch RawToolParameters inside ToolDetailRow without clipping or losing inert cleanup", () => {
+    const harness = createMotionHarness({ naturalHeight: 180 });
+    const dispatchEvent: ConversationEvent = {
+      id: "dispatch-raw-1",
+      kind: "tool-summary",
+      turn_id: "turn-dispatch",
+      tool_name: "mcp__agentkib_workers__worker_read",
+      tool_status: "completed",
+      content: JSON.stringify({
+        worker: "Fixture",
+        agent: "antigravity",
+        status: "unsupported",
+        reason: "control-outcome-unconfirmed",
+        offline: { durationMs: 10, reason: "session-unavailable" },
+        replies: [{ turn: null, text: "Worker summary" }],
+        waitingForUser: [],
+      }),
+      attachment_count: 0,
+      truncated: false,
+    };
+
+    render(<SessionTranscript {...transcriptProps} events={[dispatchEvent]} />);
+
+    // Expand process block and settle.
+    const processToggle = screen.getByRole("button", { name: /Process/ });
+    fireEvent.click(processToggle);
+    expect(harness.animations).toHaveLength(2);
+    act(() => harness.animations[0]!.complete());
+
+    // Expand outer ToolDetailRow -> reveals projected prose + Raw parameters toggle.
+    const toolToggle = screen.getByRole("button", { name: /worker_read/ });
+    expect(toolToggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toolToggle);
+    expect(toolToggle).toHaveAttribute("aria-expanded", "true");
+    expect(harness.animations).toHaveLength(4);
+    act(() => harness.animations[2]!.complete());
+
+    const rawToggle = screen.getByRole("button", { name: "Raw parameters" });
+    expect(rawToggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/session-unavailable/)).not.toBeInTheDocument();
+
+    // Expand nested RawToolParameters -> animates with 180ms ease-standard FoldRegion.
+    fireEvent.click(rawToggle);
+    expect(rawToggle).toHaveAttribute("aria-expanded", "true");
+    expect(harness.animations).toHaveLength(6);
+    expect(harness.animations[4]!.options).toMatchObject({
+      duration: 180,
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+    });
+    expect(harness.animations[4]!.keyframes).toEqual([
+      { height: "0px", overflow: "hidden" },
+      { height: "180px", overflow: "hidden" },
+    ]);
+    act(() => harness.animations[4]!.complete());
+    expect(screen.getByText(/session-unavailable/)).toBeInTheDocument();
+
+    // Collapse outer ToolDetailRow while nested RawToolParameters is focused and open.
+    rawToggle.focus();
+    expect(rawToggle).toHaveFocus();
+    fireEvent.click(toolToggle);
+    expect(rawToggle).not.toHaveFocus();
+    const outerBody = document.getElementById(toolToggle.getAttribute("aria-controls")!)!;
+    expect(outerBody).toHaveAttribute("data-fold-state", "exiting");
+    expect(outerBody.hasAttribute("inert")).toBe(true);
+    act(() => harness.animations[6]!.complete());
+    expect(document.getElementById(toolToggle.getAttribute("aria-controls")!)).toBeNull();
+  });
+
+  it("handles zero-height mid-flight reversals without jumping to natural height", () => {
+    const harness = createMotionHarness({ naturalHeight: 240 });
+    render(<SessionTranscript {...transcriptProps} events={[makeToolEvent("zero-edge")]} />);
+    const toggle = screen.getByRole("button", { name: /Process/ });
+
+    // Start expand, then immediately reverse while live height is still 0px -> instant clean exit.
+    fireEvent.click(toggle);
+    const bodyId = toggle.getAttribute("aria-controls")!;
+    const shell = document.getElementById(bodyId)!;
+    harness.setLiveHeight(shell, 0);
+    fireEvent.click(toggle);
+    expect(harness.animations).toHaveLength(2);
+    expect(document.getElementById(bodyId)).toBeNull();
+
+    // Expand and settle, start collapse, then reverse right at 0px -> smoothly animates 0px -> 240px.
+    fireEvent.click(toggle);
+    act(() => harness.animations[2]!.complete());
+    fireEvent.click(toggle);
+    const exitingShell = document.getElementById(bodyId)!;
+    const exitingBody = exitingShell.querySelector<HTMLElement>("[data-fold-body]")!;
+    harness.setLiveHeight(exitingShell, 0);
+    harness.setLiveOpacity(exitingBody, 0);
+    fireEvent.click(toggle);
+    expect(harness.animations).toHaveLength(8);
+    expect(harness.animations[6]!.keyframes).toEqual([
+      { height: "0px", overflow: "hidden" },
+      { height: "240px", overflow: "hidden" },
+    ]);
+    expect(harness.animations[7]!.keyframes).toEqual([{ opacity: 0 }, { opacity: 1 }]);
+  });
+
+  it("cancels active animations on unmount and recovers cleanly if animate() throws", () => {
+    const harness = createMotionHarness({ naturalHeight: 200 });
+    const view = render(
+      <SessionTranscript {...transcriptProps} events={[makeToolEvent("leak-1")]} />,
+    );
+    const toggle = screen.getByRole("button", { name: /Process/ });
+    fireEvent.click(toggle);
+    const [shellAnim, bodyAnim] = harness.animations;
+    view.unmount();
+    expect(shellAnim.cancel).toHaveBeenCalledTimes(1);
+    expect(bodyAnim.cancel).toHaveBeenCalledTimes(1);
+    expect(shellAnim.onfinish).toBeNull();
+    expect(bodyAnim.onfinish).toBeNull();
+
+    // If WAAPI throws on expand or collapse, FoldRegion cleans up data-fold-animating and exits cleanly.
+    const throwingAnimate = vi.fn(() => {
+      throw new Error("animation rejected");
+    });
+    Object.defineProperty(HTMLElement.prototype, "animate", {
+      configurable: true,
+      value: throwingAnimate,
+    });
+    render(<SessionTranscript {...transcriptProps} events={[makeToolEvent("throw-1")]} />);
+    const nextToggle = screen.getByRole("button", { name: /Process/ });
+    fireEvent.click(nextToggle);
+    const bodyId = nextToggle.getAttribute("aria-controls")!;
+    const shell = document.getElementById(bodyId)!;
+    expect(shell).toBeInTheDocument();
+    expect(shell).not.toHaveAttribute("data-fold-animating");
+
+    fireEvent.click(nextToggle);
+    expect(document.getElementById(bodyId)).toBeNull();
   });
 });

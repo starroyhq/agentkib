@@ -631,11 +631,16 @@ export { FoldRegion, type FoldRegionProps } from "./fold-region";
 export {
   DEFAULT_FOLD_DURATION_MS,
   DEFAULT_FOLD_EASING,
+  MOTION_DURATION_MS,
+  MOTION_EASING,
   MOTION_EASE_STANDARD_TOKEN,
   MOTION_NORMAL_TOKEN,
   readMotionDurationMs,
   readMotionEasing,
+  supportsWebAnimations,
   usePrefersReducedMotion,
+  type MotionDurationToken,
+  type MotionEasingToken,
 } from "./motion-tokens";
 export { animateSidebarFold } from "./sidebar-fold-motion";
 export { worktreeCopy, worktreeLabel, worktreeChip } from "./worktree-copy";

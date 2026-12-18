@@ -13,6 +13,12 @@ type Palette = Record<string, string>;
 const desktopCss = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
 const desktopTokensCss = readFileSync(new URL("../theme-tokens.css", import.meta.url), "utf8");
 const webCss = readFileSync(new URL("../../../web/src/style.css", import.meta.url), "utf8");
+// Paired Web imports the shared session-ui stylesheet through the package entry point. Keep the
+// palette scanner on that same source instead of copying motion tokens into every Web theme.
+const sharedMotionTokensCss = readFileSync(
+  new URL("../../../../packages/session-ui/src/motion-tokens.css", import.meta.url),
+  "utf8",
+);
 const conversationCss = readFileSync(
   new URL("../features/sessions/conversation/conversation.css", import.meta.url),
   "utf8",
@@ -107,7 +113,7 @@ const desktopBlocks = [
   ...parseTopLevelBlocks(desktopTokensCss),
   ...parseTopLevelBlocks(desktopCss),
 ];
-const webBlocks = parseTopLevelBlocks(webCss);
+const webBlocks = [...parseTopLevelBlocks(webCss), ...parseTopLevelBlocks(sharedMotionTokensCss)];
 
 function collectMatching(
   allBlocks: CssBlock[],

@@ -1087,27 +1087,26 @@ export class WebReadRequests {
       const allWorkspaces = selection
         ? scopedCatalogWorkspaces(this.store, selection.workspaces)
         : (this.store.listWorkspaces() as { id: string; name: string; path: string }[]);
-      const sourceCoverage = (registered?: ReadonlySet<string>) => ({
-        indexEnabled: enabled,
-        managedComplete: catalog.complete,
-        sources:
-          this.sessionIndex
-            ?.catalogSources(
-              allWorkspaces
-                .filter(({ id }) => !registered || registered.has(id))
-                .map(({ id }) => id),
-            )
-            .filter(({ agent }) => visibleAgent(agent)) ?? [],
-        ...(this.sessionIndex && {
-          sourceStates: this.sessionIndex
-            .catalogSourceStates(
-              allWorkspaces
-                .filter(({ id }) => !registered || registered.has(id))
-                .map(({ id }) => id),
-            )
-            .filter(({ agent }) => visibleAgent(agent)),
-        }),
-      });
+      const sourceCoverage = (registered?: ReadonlySet<string>) => {
+        const sourceStates = this.sessionIndex
+          ?.catalogSourceStates(
+            allWorkspaces.filter(({ id }) => !registered || registered.has(id)).map(({ id }) => id),
+          )
+          .filter(({ agent }) => visibleAgent(agent));
+        return {
+          indexEnabled: enabled,
+          managedComplete: catalog.complete,
+          sources:
+            this.sessionIndex
+              ?.catalogSources(
+                allWorkspaces
+                  .filter(({ id }) => !registered || registered.has(id))
+                  .map(({ id }) => id),
+              )
+              .filter(({ agent }) => visibleAgent(agent)) ?? [],
+          ...(sourceStates?.length ? { sourceStates } : {}),
+        };
+      };
       if (!enabled && managed.length === 0)
         return {
           workspaces: [],

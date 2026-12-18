@@ -1115,8 +1115,8 @@ export function useSessionController<Words extends ControllerWords>(
                 messageValue.current,
               );
               setNotice(presentation.notice, reason, presentation.source);
-              if (presentation.clearDraft) setMessage("");
-              else if (presentation.restored) setMessage(presentation.restored);
+              if (presentation.clearDraft || presentation.restored)
+                setMessage(presentation.clearDraft ? "" : presentation.restored);
               if (result.status === "accepted") receipt.current = presentation.receipt;
             }
           } catch (error) {
@@ -2190,7 +2190,6 @@ export function useSessionController<Words extends ControllerWords>(
   }
   const hasWriteRefusal = (kind: PendingControl["kind"]) =>
     isSessionInputControl(kind) && !!sessionDegradationMemory(client).parked(current)?.refusal;
-
   async function runSessionAction(
     action: SessionAction,
     fields: Omit<

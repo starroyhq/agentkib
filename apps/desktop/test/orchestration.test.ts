@@ -9176,6 +9176,57 @@ describe("orchestration service", () => {
     });
   });
 
+  it.each([false, true])(
+    "rechecks the empty cold-start Codex quota pause and honors revocation (%s)",
+    async (revoked) => {
+      const proof = Promise.withResolvers<boolean>();
+      const started = Promise.withResolvers<void>();
+      const verify = vi.fn(async () => {
+        started.resolve();
+        return proof.promise;
+      });
+      const root = directory();
+      const fixture = host();
+      const lanes: LaneHost = {
+        ...fixture.lanes,
+        session: (id) =>
+          id === LEAD
+            ? { agent: "codex", workspaceId: "w1", title: null }
+            : fixture.lanes.session(id),
+        refreshWorkerUsageLimit: verify,
+        managed: async () => true,
+      };
+      fixture.lives.set(LEAD, {
+        sessionId: LEAD,
+        workspaceId: "w1",
+        status: "idle",
+        runtimeBootId: "cold-start",
+        executionMode: "codex-managed",
+        usageLimit: null,
+        sendEnabled: true,
+      });
+      const before = service(lanes, root, "old-boot");
+      before.designate(OWNER);
+      before.pause(LEAD, "usage-limit");
+      await before.close();
+
+      const after = service(lanes, root, "cold-start");
+      // The scan must neither release from the empty projection alone nor rely on limitEnded.
+      const catchUp = after.catchUp();
+      await Promise.race([started.promise, catchUp]);
+      try {
+        expect(after.leadPauseReason(LEAD)).toBe("usage-limit");
+        expect(verify).toHaveBeenCalledExactlyOnceWith(LEAD, "cold-lead");
+        if (revoked) after.pause(LEAD, "authorization-changed");
+      } finally {
+        proof.resolve(true);
+        await catchUp;
+      }
+      expect(after.leadPauseReason(LEAD)).toBe(revoked ? "authorization-changed" : null);
+      expect(fixture.calls).toEqual([]);
+    },
+  );
+
   it("keeps legacy Antigravity reports parked through a new personal turn, quota reset and a device change", async () => {
     const root = directory();
     const { lanes } = host({ antigravityAcpEnabled: true, managed: async () => true });

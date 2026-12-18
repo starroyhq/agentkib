@@ -936,14 +936,17 @@ describe("direct send draft", () => {
   async function openIdleSession(
     sendAdmissionVersion?: number,
     liveSendAdmissionVersion: number | null | undefined = sendAdmissionVersion,
+    agent: ConversationSessionSummary["agent"] = "claude-code",
+    executionMode: Live["executionMode"] = "claude-managed",
   ) {
-    const { client, host } = fixture(false, {
-      executionMode: "claude-managed",
+    const { client, host, sessions } = fixture(false, {
+      executionMode,
       sendAdmissionVersion: liveSendAdmissionVersion ?? undefined,
       runtimeBootId: "runtime",
       executionLocation: "agentkib",
       model: "haiku",
     });
+    sessions[0]!.agent = agent;
     const readAccess = client.access.bind(client);
     vi.spyOn(client, "access").mockImplementation(async (...args) => {
       const access = await readAccess(...args);
@@ -953,7 +956,7 @@ describe("direct send draft", () => {
     });
     vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
       sessionId,
-      executionMode: "claude-managed",
+      executionMode,
       status: "idle",
       features: { send: { available: true }, attachments: { available: true } },
     }));
@@ -981,6 +984,41 @@ describe("direct send draft", () => {
       });
     return { client, host, view, writes, send, perform };
   }
+
+  it("clears the composer after an accepted Devin send", async () => {
+    const { view, perform, writes } = await openIdleSession(
+      undefined,
+      undefined,
+      "devin",
+      "devin-print",
+    );
+    const draft = {
+      attachmentNames: [],
+      attachmentFiles: [],
+      resources: [],
+      restore: () => true,
+    };
+    act(() =>
+      view.result.current.registerSendDraft({
+        hasContext: true,
+        take: () => draft,
+        restore: () => {},
+        focus: () => {},
+      }),
+    );
+    await act(async () =>
+      view.result.current.control("send", undefined, undefined, undefined, undefined, {
+        draft: {
+          message: view.result.current.message,
+          references: [],
+          take: () => draft,
+          preserveText: false,
+        },
+      }),
+    );
+    expect(writes).toHaveLength(1);
+    expect(view.result.current.message).toBe("");
+  });
 
   it("keeps the send preflight when only access advertises admission", async () => {
     const { client, writes, perform, view } = await openIdleSession(1, null);

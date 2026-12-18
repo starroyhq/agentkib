@@ -18,7 +18,11 @@ import {
 import type { catalogCopy } from "../../catalog-copy";
 import { SessionDetailOperations } from "../../session-detail-operations";
 import { useSessionPlatform } from "../../session-platform";
-import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
+import {
+  resolveSessionProvider,
+  sessionProviderControlsDisabled,
+  providerHandlesQuotaRecovery,
+} from "../../session-provider";
 import { SessionInfoGroup } from "../catalog/session-details-dialog";
 import { ProjectAgentPanel, type ProjectAgentPanelClient } from "./project-agent-panel";
 import {
@@ -159,6 +163,7 @@ export function SessionOperations({
                   formatCatalogTime={session.formatCatalogTime}
                   client={projectAgentClient}
                   device={access?.device}
+                  providerHandlesQuota={session.online && providerHandlesQuotaRecovery(currentLive)}
                   providerDisabled={providerDisabled}
                   releaseOnly={releaseOnlyLead}
                   sessions={session.sessions}

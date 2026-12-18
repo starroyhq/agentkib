@@ -34,15 +34,19 @@ it.skipIf(process.platform !== "darwin")(
 );
 
 const started: ChildProcess[] = [];
-afterEach(() => {
-  for (const child of started.splice(0)) {
-    try {
-      if (child.pid && child.exitCode === null && child.signalCode === null)
+afterEach(async () => {
+  await Promise.all(
+    started.splice(0).map(async (child) => {
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+      const exited = once(child, "exit");
+      try {
         process.kill(-child.pid, "SIGKILL");
-    } catch {
-      // Already gone.
-    }
-  }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+      await exited;
+    }),
+  );
 });
 
 /** The root's direct children as `ps` shows them: PID and state ("Z" for one not yet reaped). */
@@ -100,9 +104,9 @@ describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", ()
   });
 
   it("uses kernel birth time and executable to fence signals to a detached process", async () => {
-    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], {
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
       detached: true,
-      stdio: "ignore",
+      stdio: ["pipe", "ignore", "ignore"],
     });
     started.push(child);
     await once(child, "spawn");
@@ -123,7 +127,7 @@ describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", ()
   it("keeps original argument boundaries in a live same-user process", async () => {
     const args = [
       "-e",
-      "setInterval(() => {}, 10000)",
+      "process.stdin.resume()",
       "--",
       "",
       "--gemini-dir",
@@ -134,7 +138,7 @@ describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", ()
     ];
     const child = spawn(process.execPath, args, {
       detached: true,
-      stdio: "ignore",
+      stdio: ["pipe", "ignore", "ignore"],
       env: { AK_ARGV_FIXTURE: "--gemini-dir=/tmp/environment-is-not-an-argument" },
     });
     started.push(child);

@@ -93,6 +93,13 @@ async function runtimeFixture() {
     }),
   );
 
+  const ownerGuard = path.join(directory, "runtime-test-owner.cjs");
+  writeFileSync(
+    ownerGuard,
+    `const check = () => { if (process.ppid !== ${process.pid}) process.exit(0); };
+check();
+setInterval(check, 100).unref();`,
+  );
   const children: ChildProcess[] = [];
   const previousOwnerAtLaunch: boolean[] = [];
   cleanups.push(async () => {
@@ -111,9 +118,13 @@ async function runtimeFixture() {
     );
   });
 
-  const spawnDaemon: typeof spawn = (...args: Parameters<typeof spawn>) => {
+  const spawnDaemon: typeof spawn = (executable, args, options) => {
     previousOwnerAtLaunch.push(existingFileLeaseBusy(localRuntimePaths(shared.root).lock));
-    const child = spawn(...args);
+    const child = spawn(
+      executable,
+      ["--require", ownerGuard, ...(args as readonly string[])],
+      options,
+    );
     children.push(child);
     return child;
   };

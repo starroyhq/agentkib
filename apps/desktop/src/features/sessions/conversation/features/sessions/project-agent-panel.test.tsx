@@ -76,11 +76,15 @@ function DesktopPanel({
   locale = "en-US",
   sessions,
   providerDisabled,
+  providerHandlesQuota,
+  compactDrawerMode,
   platformComponents,
 }: {
   locale?: string;
   sessions?: { id: string; agent: string }[];
   providerDisabled?: boolean;
+  providerHandlesQuota?: boolean;
+  compactDrawerMode?: boolean;
   platformComponents?: Partial<typeof components>;
 }) {
   return (
@@ -100,6 +104,8 @@ function DesktopPanel({
         formatCatalogTime={() => "2026/12/07 13:51:04"}
         client={desktopProjectAgentClient}
         providerDisabled={providerDisabled}
+        providerHandlesQuota={providerHandlesQuota}
+        compactDrawerMode={compactDrawerMode}
         sessions={sessions}
       />
     </SessionPlatformProvider>
@@ -422,6 +428,16 @@ it("keeps the host notice visible without a countdown when the overview has no h
   expect(await screen.findByText("Host announcement.")).toBeVisible();
   expect(screen.getByText("Current notice").parentElement).toHaveTextContent(/^Current notice$/);
 });
+
+it.each([false, true])(
+  "shows Devin quota but no manual delegation resume in the desktop panel (compact: %s)",
+  async (compactDrawerMode) => {
+    request.mockResolvedValue(agent({ paused: true, reason: "usage-limit", recovering: true }));
+    render(<DesktopPanel providerHandlesQuota compactDrawerMode={compactDrawerMode} />);
+    expect(await screen.findByText(/usage limit/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+  },
+);
 
 it("binds desktop designation to the scope that was previewed and does not offer it on Web", async () => {
   const status = {

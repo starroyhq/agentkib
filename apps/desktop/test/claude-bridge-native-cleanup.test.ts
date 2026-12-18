@@ -32,16 +32,16 @@ async function fixture() {
   mkdirSync(evidence);
   const child = spawn(
     process.execPath,
-    ["-e", 'process.stdout.write("ready"); setInterval(() => {}, 1000);'],
+    ["-e", 'process.stdout.write("ready"); process.stdin.resume();'],
     {
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["pipe", "pipe", "ignore"],
     },
   );
   const terminal = {
     async close() {
       if (child.exitCode !== null || child.signalCode !== null) return;
       const closed = once(child, "close");
-      child.kill("SIGTERM");
+      child.stdin!.end();
       await closed;
     },
   };

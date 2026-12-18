@@ -4,7 +4,8 @@
 // terminal Project Agent against a synthetic localhost provider and an in-process AgentKib: the
 // real broker and orchestration, workers stood in for. No model account is used.
 import { randomUUID } from "node:crypto";
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { startClaudeNativeTerminal as terminal } from "./fixtures/claude-native-pty";
 import { createServer, type ServerResponse } from "node:http";
 import {
   cpSync,
@@ -31,90 +32,6 @@ import {
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 
 type Json = Record<string, any>;
-
-const PYTHON_PTY = String.raw`
-import os, sys, pty, select, json, signal, fcntl, termios, struct
-pid, fd = pty.fork()
-if pid == 0:
-    os.chdir(sys.argv[1])
-    os.execvpe(sys.argv[2], sys.argv[2:], os.environ)
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 36, 120, 0, 0))
-pending = b''
-try:
-    while True:
-        ready, _, _ = select.select([fd, 0], [], [], 1)
-        if fd in ready:
-            try: data = os.read(fd, 65536)
-            except OSError: break
-            if not data: break
-            print(json.dumps({'data': data.decode('utf-8', 'replace')}), flush=True)
-        if 0 in ready:
-            data = os.read(0, 65536)
-            if not data: break
-            pending += data
-            while b'\n' in pending:
-                row, pending = pending.split(b'\n', 1)
-                message = json.loads(row)
-                if message.get('stop'):
-                    os.kill(pid, signal.SIGTERM)
-                else:
-                    os.write(fd, message['text'].encode())
-        ended, status = os.waitpid(pid, os.WNOHANG)
-        if ended:
-            print(json.dumps({'exit': status}), flush=True)
-            break
-finally:
-    try: os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError: pass
-    os.close(fd)
-`;
-
-function terminal(executable: string, args: string[], workspace: string, env: NodeJS.ProcessEnv) {
-  const child: ChildProcessWithoutNullStreams = spawn(
-    "python3",
-    ["-u", "-c", PYTHON_PTY, workspace, executable, ...args],
-    { env, stdio: "pipe" },
-  );
-  let transcript = "",
-    pending = "";
-  child.stdout.on("data", (chunk: Buffer) => {
-    pending += chunk.toString();
-    let newline: number;
-    while ((newline = pending.indexOf("\n")) >= 0) {
-      const line = pending.slice(0, newline);
-      pending = pending.slice(newline + 1);
-      const value = JSON.parse(line);
-      if (typeof value.data === "string") transcript += value.data;
-    }
-  });
-  child.stderr.on("data", (chunk: Buffer) => {
-    transcript += chunk.toString();
-  });
-  return {
-    child,
-    write(text: string) {
-      child.stdin.write(JSON.stringify({ text }) + "\n");
-    },
-    get text() {
-      // oxlint-disable-next-line no-control-regex -- Native PTY output contains ANSI control sequences.
-      return transcript.replace(/\x1b\[[0-9;?<>]*[A-Za-z]/g, "").replace(/\x1b\][^\x07]*\x07/g, "");
-    },
-    async close() {
-      if (child.exitCode !== null) return;
-      child.stdin.write(JSON.stringify({ stop: true }) + "\n");
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          child.kill("SIGTERM");
-          resolve();
-        }, 3000);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    },
-  };
-}
 
 function event(response: ServerResponse, type: string, value: object) {
   response.write(`event: ${type}\ndata: ${JSON.stringify(value)}\n\n`);
@@ -522,11 +439,14 @@ describe.skipIf(process.platform !== "darwin" || process.env.AGENTKIB_CLAUDE_BRI
       } catch (error) {
         throw new Error(`${(error as Error).message}\n--- terminal ---\n${tty.text.slice(-4000)}`);
       } finally {
-        await tty.close();
-        await bridge.close();
-        await orchestration.close();
-        await new Promise<void>((resolve) => server.close(() => resolve()));
-        rmSync(root, { recursive: true, force: true });
+        try {
+          await tty.close();
+        } finally {
+          await bridge.close();
+          await orchestration.close();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+          rmSync(root, { recursive: true, force: true });
+        }
       }
     }
 

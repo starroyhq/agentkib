@@ -161,3 +161,100 @@ describe("Web SessionOperations Project Agent release entry", () => {
     );
   });
 });
+
+describe("Web SessionOperations quota delegation", () => {
+  it.each([
+    {
+      label: "a verified Devin quota hold",
+      agent: "devin",
+      mode: "devin-print",
+      reason: "usage-limit",
+      currentLive: true,
+      resumes: false,
+    },
+    {
+      label: "a DSH quota hold",
+      agent: "deepseek-harness",
+      mode: "dsh-follower",
+      reason: "usage-limit",
+      currentLive: true,
+      resumes: true,
+    },
+    {
+      label: "an explicit Devin pause",
+      agent: "devin",
+      mode: "devin-print",
+      reason: "user-paused",
+      currentLive: true,
+      resumes: true,
+    },
+    {
+      label: "a Devin live frame for a different session",
+      agent: "devin",
+      mode: "devin-print",
+      reason: "usage-limit",
+      currentLive: false,
+      resumes: true,
+    },
+  ] as const)(
+    "shows the permitted recovery for $label",
+    async ({ agent, mode, reason, currentLive, resumes }) => {
+      const selected = "lead";
+      const projectAgentClient = {
+        projectAgent: vi.fn(async () => ({
+          lead: {
+            sessionId: selected,
+            paused: true,
+            reason,
+            scope: { workspaceIds: ["w1"], policies: [], maxLanes: 4, maxAutoTurns: 25 },
+            workers: [],
+          },
+        })),
+        manageProjectAgent: vi.fn(async () => ({ lead: null })),
+      };
+      const session = makeSession({
+        selected,
+        current: {
+          id: selected,
+          agent,
+          projectAgent: { lead: true, worker: true },
+          orchestration: { role: "lead", workers: 0, paused: true, reason },
+        } as ReturnType<typeof useSession>["current"],
+        live: {
+          sessionId: currentLive ? selected : "previous-lead",
+          executionMode: mode,
+          status: "idle",
+          revision: 2,
+          sendEnabled: true,
+          approvals: [],
+        },
+        capabilities: undefined,
+      });
+      render(
+        <SessionOperations
+          open
+          onOpenChange={vi.fn()}
+          session={{ ...session, t: dictionaries["en-US"] }}
+          projectAgentClient={projectAgentClient}
+          ExecutionControls={({ shortcuts }) => <section>{shortcuts}</section>}
+        />,
+      );
+      expect((await screen.findAllByText("0 workers · Delegation paused"))[0]).toBeVisible();
+      const button = screen.queryByRole("button", { name: "Resume delegation" });
+      if (!resumes) {
+        expect(button).not.toBeInTheDocument();
+        expect(screen.getAllByText(/Project Agent hit its usage limit/)[0]).toBeVisible();
+        expect(projectAgentClient.manageProjectAgent).not.toHaveBeenCalled();
+      } else {
+        expect(button).toBeEnabled();
+        fireEvent.click(button!);
+        await waitFor(() =>
+          expect(projectAgentClient.manageProjectAgent).toHaveBeenCalledWith({
+            sessionId: selected,
+            operation: "resume",
+          }),
+        );
+      }
+    },
+  );
+});

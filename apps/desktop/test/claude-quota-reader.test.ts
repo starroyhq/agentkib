@@ -69,7 +69,8 @@ function fixture(plan: Record<string, unknown> = {}, createReader = createClaude
       record({ spawn: true, args, cwd: process.cwd(), leaked: [
         'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDECODE',
       ].filter(key => key in process.env) });
-      readline.createInterface({ input: process.stdin }).on('line', line => {
+      readline.createInterface({ input: process.stdin }).on('close', () => process.exit(0))
+        .on('line', line => {
         const frame = JSON.parse(line);
         record(frame);
         if (frame.type === 'control_request') {

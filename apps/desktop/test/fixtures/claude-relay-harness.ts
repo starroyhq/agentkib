@@ -18,6 +18,8 @@ import {
   type Registration,
 } from "../../electron/main/web/relay/manager";
 
+import { ownFixturePtys } from "./owned-pty-fixture";
+
 export const claudeRelayEnabled = process.env.AGENTKIB_TEST_CLAUDE_RELAY === "1";
 
 const listen = (server: Server) =>
@@ -124,13 +126,20 @@ export async function startClaudeRelay(directory: string, targetPort: number) {
   const processes: ChildProcess[] = [];
   const clients = new Set<WebSocket>();
   const logs: string[] = [];
+  const group = process.platform === "win32" ? undefined : ownFixturePtys(directory);
   let manager: RelayManager | undefined;
   const close = async () => {
     for (const client of clients) client.terminate();
-    await manager?.stop();
-    await Promise.all(
-      processes.map(async (child) => {
-        if (child.exitCode !== null || child.signalCode !== null) return;
+    const errors: unknown[] = [];
+    try {
+      await manager?.stop();
+    } catch (error) {
+      errors.push(error);
+    }
+    const stopped = await Promise.allSettled([
+      group?.close(),
+      ...processes.map(async (child) => {
+        if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
         const exited = once(child, "exit");
         child.kill("SIGTERM");
         const timer = setTimeout(() => child.kill("SIGKILL"), 2_000);
@@ -141,7 +150,8 @@ export async function startClaudeRelay(directory: string, targetPort: number) {
           clearTimeout(timer);
         }
       }),
-    );
+    ]);
+    for (const result of stopped) if (result.status === "rejected") errors.push(result.reason);
     for (const socket of sockets) socket.destroy();
     await Promise.all(
       servers.map(
@@ -152,6 +162,7 @@ export async function startClaudeRelay(directory: string, targetPort: number) {
           }),
       ),
     );
+    if (errors.length) throw new AggregateError(errors, "Claude relay fixture cleanup failed");
   };
   const track = (server: Server) => {
     servers.push(server);
@@ -240,9 +251,12 @@ export async function startClaudeRelay(directory: string, targetPort: number) {
       [frpsPath, "frps.toml"],
       [frpcPath, "frpc.toml"],
     ]) {
-      const child = spawn(binary!, ["-c", join(directory, configuration!)], {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const args = ["-c", join(directory, configuration!)];
+      const child = spawn(
+        group ? process.execPath : binary!,
+        group ? group.nativeCommand(binary!, args) : args,
+        { detached: !!group, stdio: ["ignore", "pipe", "pipe"] },
+      );
       processes.push(child);
       child.on("error", (error) => logs.push(error.message));
       for (const stream of [child.stdout, child.stderr])

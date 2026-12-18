@@ -141,6 +141,7 @@ export function ProjectAgentNarrowedPanel({
   formatCatalogTime,
   busy,
   resumeBusy,
+  quotaResumeUnavailable,
   showResumeSpinner,
   providerDisabled,
   mayToggle,
@@ -163,6 +164,7 @@ export function ProjectAgentNarrowedPanel({
   formatCatalogTime(value: string): string;
   busy: boolean;
   resumeBusy: boolean;
+  quotaResumeUnavailable?: boolean;
   showResumeSpinner: boolean;
   providerDisabled: boolean;
   mayToggle: boolean;
@@ -196,7 +198,7 @@ export function ProjectAgentNarrowedPanel({
     (worker) => worker.status === "running" || worker.status === "starting",
   ).length;
   const recovering = agent.paused && agent.recovering === true;
-  const showPaused = agent.paused && !recovering;
+  const showPaused = agent.paused && (!recovering || quotaResumeUnavailable === true);
   const pauseReasonText =
     !agent.reason || agent.reason === "user-paused"
       ? text.pausedBadge

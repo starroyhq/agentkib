@@ -385,6 +385,41 @@ describe("Codex app-server shutdown completion", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each([
+    ["unknown", false],
+    ["workspaceRoutingReady", true],
+  ] as const)(
+    "reads one cold quota sample on the same metadata connection across %s",
+    async (reason, allowed) => {
+      const f = childFixture();
+      const reader = new CodexAppServerReader({});
+      f.child.stdin.on("data", (chunk: Buffer) => {
+        const frame = JSON.parse(chunk.toString("utf8"));
+        if (frame.method === "account/rateLimits/read")
+          f.child.stdout.write(
+            JSON.stringify({ method: "account/updated", params: { reason } }) + "\n",
+          );
+      });
+      const sample = reader.readColdLeadQuota("/synthetic/codex", "/workspace", "/home");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(spawn).toHaveBeenCalledOnce();
+      expect(f.frames).toMatchObject([
+        { method: "initialize" },
+        { method: "initialized" },
+        { method: "accountSession/list", params: {} },
+        { method: "account/rateLimits/read", params: { excludeResetCreditDetails: true } },
+        { method: "accountSession/list", params: {} },
+      ]);
+      f.finish();
+      await expect(sample).resolves.toEqual(
+        allowed
+          ? { before: { accepted: true }, quota: { accepted: true }, after: { accepted: true } }
+          : undefined,
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
   it("bounds metadata children while their shutdown is unconfirmed", async () => {
     useWindows();
     const children = Array.from({ length: 5 }, childFixture);

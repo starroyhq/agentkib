@@ -12,6 +12,14 @@ const SHUTDOWN_TIMEOUT_MS = 3_000;
 const TERMINATION_TIMEOUT_MS = 1_000;
 const MAX_METADATA_READERS = 4;
 
+export const CODEX_ACCOUNT_LIMIT_METHOD = "account/rateLimits/read";
+export const CODEX_ACCOUNT_LIMIT_PARAMS = { excludeResetCreditDetails: true };
+export const CODEX_ACCOUNT_SESSIONS_METHOD = "accountSession/list";
+
+export function codexAccountUpdateChangesIdentity(reason: unknown): boolean {
+  return reason !== "workspaceRoutingReady";
+}
+
 type Response = { id?: unknown; result?: unknown; error?: unknown };
 
 /** A native rejection is distinct from losing the response after a write. */
@@ -381,6 +389,26 @@ export class CodexAppServerReader {
       },
     );
     return { thread, goal };
+  }
+
+  async readColdLeadQuota(executable: string, workspace: string, home: string) {
+    let accountChanged = false;
+    const [before, quota, after] = await this.requestMany(executable, workspace, home, [
+      [
+        CODEX_ACCOUNT_SESSIONS_METHOD,
+        {},
+        (session) => {
+          session.on("notification", (value: unknown) => {
+            if (!isObject(value) || value.method !== "account/updated") return;
+            const reason = isObject(value.params) ? value.params.reason : undefined;
+            if (codexAccountUpdateChangesIdentity(reason)) accountChanged = true;
+          });
+        },
+      ],
+      [CODEX_ACCOUNT_LIMIT_METHOD, CODEX_ACCOUNT_LIMIT_PARAMS],
+      [CODEX_ACCOUNT_SESSIONS_METHOD, {}],
+    ]);
+    if (!accountChanged) return { before, quota, after };
   }
 
   async request(

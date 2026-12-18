@@ -7,6 +7,7 @@ import {
   CodexAppServerDisconnected,
   CodexAppServerError,
   CodexAppServerTimeout,
+  codexAccountUpdateChangesIdentity,
   type CodexAppServerSession,
 } from "./codex-app-server";
 
@@ -31,7 +32,7 @@ const generations = new WeakMap<object, object>();
 export function invalidateCodexSendAccount(scope: object, reason?: unknown) {
   verified.delete(scope);
   // Codex emits this after discovering routing for the same authenticated owner.
-  if (reason !== "workspaceRoutingReady") generations.set(scope, {});
+  if (codexAccountUpdateChangesIdentity(reason)) generations.set(scope, {});
 }
 
 type AccountRead = "external" | CodexAccountReadFailure | undefined;

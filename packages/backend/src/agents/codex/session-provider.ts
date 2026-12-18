@@ -650,6 +650,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       readAccountLimit: (id) =>
         this.#readUsageAccount(id, CODEX_ACCOUNT_LIMIT_METHOD, CODEX_ACCOUNT_LIMIT_PARAMS),
       readAccount: (id) => this.#readUsageAccount(id, CODEX_ACCOUNT_SESSIONS_METHOD, {}),
+      readColdLeadQuota: (id) => this.#readUsageAccount(id),
       reloadIdleRunner: async (id) => {
         await this.restartManagedRunner(id);
         if (this.#managedRunners.has(id) || this.#startingRunners.has(id))
@@ -658,15 +659,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     });
     this.#retirementTimer = setInterval(() => void this.#retireIdleRunners(), 1000).unref();
   }
-  async #readUsageAccount(id: string, method: string, params: Record<string, unknown>) {
+  async #readUsageAccount(id: string, method?: string, params?: Record<string, unknown>) {
     const executable = this.#codexReader();
     if (!executable) throw new Error("codex-cli-unavailable");
     const record = await this.#inactiveRecord(id);
-    const cwd = this.#managedCwd(record),
-      home = this.#assertManagedHome(record);
-    return this.#codex.request(executable, cwd, home, method, params);
+    const args = [executable, this.#managedCwd(record), this.#assertManagedHome(record)] as const;
+    if (method === undefined) return this.#codex.readColdLeadQuota(...args);
+    return this.#codex.request(...args, method, params);
   }
-
   #hostQueueTarget(id: string) {
     const record = readCodexHostQueueRecord(this.host.dataDir, id);
     if (!record?.native_id) return;
@@ -3855,8 +3855,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     return this.#usageLimits.isLimited(sessionId);
   }
 
-  refreshWorkerUsageLimit(sessionId: string): Promise<boolean> {
-    return this.host.runOperation(() => this.#usageLimits.refreshWorker(sessionId));
+  refreshWorkerUsageLimit(id: string, scope?: "cold-lead"): Promise<boolean> {
+    return this.host.runOperation(() => this.#usageLimits.refreshWorker(id, scope));
   }
 
   /** A device lost access: AgentKib no longer continues in its name after a usage limit. */
@@ -5989,7 +5989,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           const reason = isObject(value.params) ? value.params.reason : undefined;
           invalidateCodexSendAccount(session, reason);
           invalidateCodexSendAccount(this, reason);
-          this.#usageLimits.observeAccount(true);
+          this.#usageLimits.observeAccountUpdate(reason);
         }
         if (leadAdoption && !verifiedLeadAdoption) return;
         // The temporary thread that names this one runs no turn of the session's.

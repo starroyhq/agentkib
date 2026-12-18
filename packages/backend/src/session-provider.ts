@@ -63,7 +63,7 @@ interface SessionExecutor {
     request: WorkerRestartRequest,
     beforeDispatch: () => void,
   ): Promise<WorkerRestartResult>;
-  refreshWorkerUsageLimit?(sessionId: string): Promise<boolean>;
+  refreshWorkerUsageLimit?(sessionId: string, scope?: "cold-lead"): Promise<boolean>;
   queue?(request: Extract<SessionProviderRequest, { operation: "queue-list" }>): Promise<unknown>;
   blocksQueueAdd?(sessionId: string): boolean;
   resumeCommand?(sessionId: string): Promise<unknown>;

@@ -67,7 +67,11 @@ import {
 } from "../../agents/claude-code/session-reconcile";
 import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
-import { resolveSessionProvider } from "../../session-provider";
+import {
+  quotaDelegationResumeUnavailable,
+  resolveSessionProvider,
+  providerHandlesQuotaRecovery,
+} from "../../session-provider";
 import type { SessionTranscriptProps } from "../../session-transcript";
 import { WorkerDisplayNameProvider, type WorkerDisplaySession } from "../../worker-display-name";
 import type { MessageReceiptPhase } from "../../message-actions";
@@ -393,9 +397,17 @@ export function SessionReader({
   const connectionLost = useDelayedBusy(!online && wasOnline.current, 2000);
   const rejectedDrafts = useConfirmedSessionInputs(client, current, access);
   if (!access || !selected) return null;
-  // The same operation as the Project Agent panel's resume; the host checks the device.
+  const orchestration = current?.id === selected ? current.orchestration : undefined;
+  const hideDelegationResume =
+    online &&
+    orchestration?.role === "lead" &&
+    quotaDelegationResumeUnavailable(orchestration, providerHandlesQuotaRecovery(selectedLive));
+  // The host also checks all delegation workspaces and the Lead's approval scope.
+  const device = access.device;
   const mayResumeDelegation =
-    kind === "desktop" || (access.device?.accessMode === "full" && access.device?.manage === true);
+    !hideDelegationResume &&
+    (kind === "desktop" ||
+      (device?.accessMode === "full" && device.send && device.manage && device.advancedControl));
   const delegationState = delegationStates[selected] ?? { busy: false };
   const delegationClient = projectAgentClient ?? client;
   const resumeDelegation = () => {
@@ -712,8 +724,9 @@ export function SessionReader({
                 locale={locale}
                 delegation={{
                   onResume: mayResumeDelegation ? resumeDelegation : undefined,
+                  hideResume: hideDelegationResume,
                   busy: delegationState.busy,
-                  failure: delegationState.failure,
+                  failure: hideDelegationResume ? undefined : delegationState.failure,
                 }}
               />
             ) : undefined

@@ -10,6 +10,8 @@ import { WorktreeNote } from "./worktree-note";
 export type SessionDelegationResume = {
   /** Absent when this device may not resume it; the button stays, dimmed. */
   onResume?: () => void;
+  /** Omits recovery when the current pause has no manual resume action. */
+  hideResume?: boolean;
   busy: boolean;
   /** The host's refusal, as a short phrase. */
   failure?: string;
@@ -38,16 +40,20 @@ export function DelegationPausedSlot({
       className="mx-auto w-full max-w-3xl"
       label={catalogCopy[locale].delegationPaused}
       scope={delegation.failure}
-      actions={[
-        {
-          id: "delegation-resume",
-          label: projectAgentCopy(locale).resume,
-          variant: "primary",
-          busy: delegation.busy,
-          disabled: !delegation.onResume || delegation.busy,
-          onClick: () => delegation.onResume?.(),
-        },
-      ]}
+      actions={
+        delegation.hideResume
+          ? undefined
+          : [
+              {
+                id: "delegation-resume",
+                label: projectAgentCopy(locale).resume,
+                variant: "primary",
+                busy: delegation.busy,
+                disabled: !delegation.onResume || delegation.busy,
+                onClick: () => delegation.onResume?.(),
+              },
+            ]
+      }
     />
   );
 }

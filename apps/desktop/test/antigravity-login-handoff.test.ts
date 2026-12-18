@@ -114,8 +114,11 @@ it.skipIf(process.platform !== "darwin")(
     const script = path.join(dir, "client");
     writeFileSync(script, '#!/bin/sh\nprintf "locked\n"\nread -r input\n', { mode: 0o700 });
     const terminal = spawn("/usr/bin/lockf", ["-ksn", "-t", "0", login.file, script]);
-    onTestFinished(() => terminal.kill());
     const exited = once(terminal, "close");
+    onTestFinished(async () => {
+      terminal.stdin.end();
+      await exited;
+    });
     expect(String((await once(terminal.stdout, "data"))[0])).toBe("locked\n");
     expect(login.busy()).toBe(true);
     expect(() => login.acquireClient()).toThrow("session-managed-by-another-runtime");

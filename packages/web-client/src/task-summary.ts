@@ -33,6 +33,14 @@ export interface ConversationTaskSource {
   agent: string;
   complete: boolean;
   reasons?: ConversationTaskSourceReason[];
+  state?:
+    | "not-scanned"
+    | "refreshing"
+    | "writer-refused"
+    | "list-failed"
+    | "list-partial"
+    | "stale"
+    | "complete";
 }
 
 export interface ConversationTaskCoverage {

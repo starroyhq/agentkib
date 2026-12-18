@@ -17,6 +17,15 @@ export type DshSessionSource = Pick<DshBridge, "list" | "events" | "image" | "do
 export interface NativeListing {
   sessions: NativeSession[];
   incomplete: boolean;
+  /** A transient source diagnosis that must not be persisted as session data. */
+  sourceState?:
+    | "not-scanned"
+    | "refreshing"
+    | "writer-refused"
+    | "list-failed"
+    | "list-partial"
+    | "stale"
+    | "complete";
   issues?: SessionListingIssue[];
   /** The source could not be opened or read. Preserve the last successful index. */
   sourceFailed?: true;

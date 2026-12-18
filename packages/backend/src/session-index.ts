@@ -92,6 +92,7 @@ export class SessionIndex {
   #classification = new Map<string, ReturnType<typeof setTimeout>>();
   #classificationRetryAfter = new Map<string, number>();
   #sourceRetryAfter = new Map<string, number>();
+  #sourceStates = new Map<string, NonNullable<NativeListing["sourceState"]>>();
   #reportedRecordIssues = new Set<string>();
   #changed?: ReturnType<typeof setTimeout>;
   #fullSourceChange = false;
@@ -166,6 +167,7 @@ export class SessionIndex {
     this.#classification.clear();
     this.#classificationRetryAfter.clear();
     this.#sourceRetryAfter.clear();
+    this.#sourceStates.clear();
     if (this.#changed) clearTimeout(this.#changed);
     this.#changed = undefined;
     this.#fullSourceChange = false;
@@ -276,6 +278,30 @@ export class SessionIndex {
         };
       });
     });
+  }
+  catalogSourceStates(workspaceIds: readonly string[]) {
+    return [...new Set(workspaceIds)].flatMap((workspaceId) =>
+      sessionCollection(workspaceId)
+        ? []
+        : (() => {
+            const status = this.store
+              .status(workspaceId)
+              .find((value) => value.agent === "antigravity");
+            return [
+              {
+                workspaceId,
+                agent: "antigravity" as const,
+                state:
+                  this.#sourceStates.get(`${workspaceId}:antigravity`) ??
+                  (status?.last_success_at
+                    ? status.error_key
+                      ? ("stale" as const)
+                      : ("complete" as const)
+                    : ("not-scanned" as const)),
+              },
+            ];
+          })(),
+    );
   }
   #due(workspaceId: string, pass: ScanPass): Set<SessionAgent> {
     const agents = sessionCollection(workspaceId) ? ["codex" as const] : SESSION_AGENTS;
@@ -491,6 +517,12 @@ export class SessionIndex {
       this.#assertCurrent(epoch);
       const antigravity = agent === "antigravity";
       const retryKey = `${workspaceId}:${agent}`;
+      const hadSuccessfulSource = antigravity
+        ? this.store
+            .status(workspaceId)
+            .some((status) => status.agent === agent && status.last_success_at !== null)
+        : false;
+      if (antigravity) this.#sourceStates.set(retryKey, "refreshing");
       if (this.#sweepAgents.has(agent)) this.#observationGeneration = randomUUID();
       let listing: NativeListing;
       if (agent === "codex" && pendingClassification)
@@ -518,6 +550,8 @@ export class SessionIndex {
           JSON.stringify([reason]),
           canRetrySessionSource(reason),
         );
+        if (antigravity)
+          this.#sourceStates.set(retryKey, hadSuccessfulSource ? "stale" : "list-failed");
         if (antigravity) this.#deferSourceRetry(retryKey, [reason]);
         due.delete(agent);
         this.#sourceChanged(false);
@@ -539,6 +573,12 @@ export class SessionIndex {
           { metadata: listing.retainedMetadataIds, sessions: listing.retainedSessionIds },
         );
       }
+      if (antigravity)
+        this.#sourceStates.set(
+          retryKey,
+          listing.sourceState ??
+            (listing.incomplete ? (hadSuccessfulSource ? "stale" : "list-partial") : "complete"),
+        );
       if (agent === "codex" && !this.store.codexClassificationPending(workspaceId))
         this.#classificationRetryAfter.delete(workspaceId);
       if (
@@ -563,8 +603,14 @@ export class SessionIndex {
           failureReasons.some(canRetrySessionSource),
         );
         if (antigravity) this.#deferSourceRetry(retryKey, failureReasons);
-      } else if (antigravity && !listing.incomplete && !listing.sourceFailed) {
+      } else if (
+        antigravity &&
+        !listing.incomplete &&
+        !listing.sourceFailed &&
+        listing.sourceState !== "not-scanned"
+      ) {
         this.#sourceRetryAfter.delete(retryKey);
+        this.#sourceStates.set(retryKey, "complete");
       }
       due.delete(agent);
       // Let directory observers reconcile the committed changes. A scan can

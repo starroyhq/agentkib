@@ -318,7 +318,24 @@ export type DevinUsageProbeFailure = (typeof devinUsageProbeFailures)[number];
 const reviewObservations = ["advanced", "finished", "no-verdict", "duplicate", "late"] as const;
 
 const antigravityAdmissionResults = {
-  "directory-source": ["cached", "refresh", "joined", "unavailable", "disabled"],
+  "directory-source": [
+    "cached",
+    "refresh",
+    "joined",
+    "unavailable",
+    "disabled",
+    "started",
+    "handshake",
+    "requested",
+    "complete",
+    "partial",
+    "list-failed",
+    "writer-refused",
+    "not-scanned",
+    // Keep parsing traces emitted before the hotfix.
+    "failed",
+    "disabled",
+  ],
   "target-scope": ["default", "shared", "local-reference", "unverified"],
   "binding-evidence": ["verified", "missing", "changed", "unverified"],
   "runner-path": ["resident", "cold"],
@@ -385,7 +402,11 @@ export type AntigravityAdmissionResult = {
     stage: Stage;
     result: (typeof antigravityAdmissionResults)[Stage][number];
   };
-}[keyof typeof antigravityAdmissionResults] & { check?: AntigravityAdmissionCheck };
+}[keyof typeof antigravityAdmissionResults] & {
+  check?: AntigravityAdmissionCheck;
+  sourceGeneration?: number;
+  sourceReason?: "antigravity-acp-list" | "writer-refused" | "source-partial" | "not-scanned";
+};
 
 export type AntigravityAdmissionTrace = AntigravityAdmissionResult & {
   kind: "antigravity-worker-admission";
@@ -689,6 +710,11 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
           result,
           durationMs,
           ...(isTraceFingerprint(requestFingerprint) && { requestFingerprint }),
+          ...(counter(value.sourceGeneration) && { sourceGeneration: value.sourceGeneration }),
+          ...(typeof value.sourceReason === "string" &&
+            ["antigravity-acp-list", "writer-refused", "source-partial", "not-scanned"].includes(
+              value.sourceReason,
+            ) && { sourceReason: value.sourceReason }),
           ...(check && { check }),
         } as AntigravityAdmissionTrace;
       break;

@@ -3,6 +3,7 @@ import {
   traceAntigravityAdmission,
   traceAntigravityFrame,
   traceAntigravityListCheck,
+  traceAntigravityListState,
 } from "./admission-trace";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -351,8 +352,16 @@ export class AntigravitySessions {
   ) {
     const filter = workspace === null ? null : canonicalize(workspace),
       filterIdentity = filter === null ? null : lexicalPathIdentity(filter),
-      cwd = filter ?? canonicalize(process.cwd()),
+      cwd = filter ?? canonicalize(process.cwd());
+    const sourceGeneration = traceList ? permit() : undefined;
+    if (traceList) traceAntigravityListState("started", sourceGeneration);
+    let client: AntigravityAcp;
+    try {
       client = await this.#connect(command, cwd, deadline, permit, traceList);
+    } catch (error) {
+      if (traceList) traceAntigravityListState("list-failed", sourceGeneration);
+      throw error;
+    }
     const started = performance.now();
     let result: "ready" | "incomplete" | "failed" = "failed";
     try {
@@ -362,8 +371,10 @@ export class AntigravitySessions {
         issues: SessionListingIssue[] = [],
         seen = new Set<string>(),
         listDeadline = Math.min(deadline, performance.now() + 10_000);
+      if (traceList) traceAntigravityListState("handshake", sourceGeneration);
       let cursor: string | null = null;
       for (let page = 0; page < 100; page++) {
+        if (traceList) traceAntigravityListState("requested", sourceGeneration);
         const request = await client.listSessions(filter, cursor),
           response = acpObject(await this.#wait(client, request, "session/list", listDeadline));
         if (!Array.isArray(response.sessions))
@@ -403,6 +414,12 @@ export class AntigravitySessions {
             unique.set(session.id, session);
           }
           result = issues.some((issue) => issue.scope === "workspace") ? "incomplete" : "ready";
+          if (traceList)
+            traceAntigravityListState(
+              result === "ready" ? "complete" : "partial",
+              sourceGeneration,
+              result === "ready" ? undefined : "source-partial",
+            );
           return {
             sessions: [...unique.values()].sort((a, b) => compareUtf8(a.id, b.id)),
             issues,
@@ -417,6 +434,8 @@ export class AntigravitySessions {
       }
       throw new Error("Antigravity ACP session/list exceeds the page limit");
     } finally {
+      if (traceList && result === "failed")
+        traceAntigravityListState("list-failed", sourceGeneration, "antigravity-acp-list");
       if (traceList) traceAntigravityAdmission({ stage: "list-rpc", result }, started);
       this.#release(client);
     }

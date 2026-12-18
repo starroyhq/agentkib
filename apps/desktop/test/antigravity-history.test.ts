@@ -282,6 +282,7 @@ describe("Antigravity read-only history aggregation", () => {
     expect(await history.list(workspace)).toEqual({
       incomplete: false,
       sessions: [],
+      sourceState: "not-scanned",
       retainUnlisted: true,
     });
     expect(sources.acp.list).not.toHaveBeenCalled();
@@ -338,6 +339,7 @@ describe("Antigravity read-only history aggregation", () => {
         new AntigravityHistory(acpOptIn, enabledPolicy).list(workspace),
       ).resolves.toMatchObject({
         incomplete: true,
+        sourceState: "writer-refused",
         sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
         issues: [localIssue, { code: "antigravity-acp-list", scope: "source" }],
       });
@@ -349,6 +351,7 @@ describe("Antigravity read-only history aggregation", () => {
     sources.acp.list.mockRejectedValue(new Error("configured server failed"));
     expect(await new AntigravityHistory(acpOptIn, enabledPolicy).list(workspace)).toMatchObject({
       incomplete: true,
+      sourceState: "list-failed",
       sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
       issues: [{ code: "antigravity-acp-list", scope: "source" }],
     });
@@ -377,6 +380,7 @@ describe("Antigravity read-only history aggregation", () => {
     sources.acp.list.mockRejectedValue(new Error("configured server failed"));
     expect(await new AntigravityHistory(acpOptIn, enabledPolicy).list(workspace)).toEqual({
       incomplete: true,
+      sourceState: "list-failed",
       sessions: [],
       issues: [{ code: "antigravity-acp-list", scope: "source" }],
     });

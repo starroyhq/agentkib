@@ -385,6 +385,7 @@ export function sessionInputReceiptPresentation(
   return {
     notice,
     source: entry.kind !== "create" ? entry.kind : undefined,
+    clearDraft: result.status === "accepted" && !!draft?.text && currentText === draft.text,
     restored:
       result.status === REMOTE_CONTROL_OUTCOMES.notDispatched && !currentText && !draft?.onRefused
         ? draft?.text

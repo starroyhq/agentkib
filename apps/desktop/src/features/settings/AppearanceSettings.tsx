@@ -10,6 +10,7 @@ import {
   accentThemePreference,
   applyAccentTheme,
   applyTheme,
+  beginManualAccentUpdate,
   cacheAccentTheme,
   clearRendererAccentTheme,
   resolveRuntimeAccentTheme,
@@ -282,6 +283,7 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
 
   const updateAccent = async (preference: AccentThemeId) => {
     if (preference === selectedAccent || busy) return;
+    const finishAccentUpdate = beginManualAccentUpdate();
     setBusy(true);
     setError("");
     await withAsyncCleanup(
@@ -297,7 +299,10 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
           setError(localizeMessage(reason));
         }
       },
-      () => setBusy(false),
+      () => {
+        finishAccentUpdate();
+        setBusy(false);
+      },
     );
   };
 

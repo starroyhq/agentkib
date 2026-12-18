@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import { changeLocale, initializeI18n } from "@/core/i18n";
+import { resetAccentPreferenceSyncForTest } from "@/core/theme";
 import { api } from "@/core/api";
 import { deferred } from "@/test/deferred";
 import {
@@ -16,6 +17,7 @@ import { useWorkspaceStore } from "@/features/workspace/workspace-store";
 import { useAppStore } from "@/stores/app-store";
 import type { DesktopRuntimeStatus, QuitRequest } from "../../../electron/api";
 import { AppRuntimeBridge, quitWorkNames } from "./AppRuntimeBridge";
+import { AppearanceSettings } from "@/features/settings/AppearanceSettings";
 import { useSidebarWidthStore } from "./sidebar-width-store";
 
 const { runtimeInfo, addWorkspace, setAccentThemePreference, setSidebarWidthPreference } =
@@ -56,6 +58,7 @@ describe("AppRuntimeBridge", () => {
     vi.clearAllMocks();
     window.localStorage.clear();
     resetOnboardingPreferenceForTest();
+    resetAccentPreferenceSyncForTest();
     document.documentElement.removeAttribute("data-accent-theme");
     useAppStore.getState().reset();
     useWorkspaceStore.setState(useWorkspaceStore.getInitialState());
@@ -701,6 +704,7 @@ describe("AppRuntimeBridge", () => {
       expect(useAppStore.getState().runtime?.accent_theme_preference).toBe("violet"),
     );
     expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBeNull();
+    expect(useWorkspaceStore.getState().message).toBe("");
   });
 
   it("preserves a host accent that changed after the local Iris selection", async () => {
@@ -758,5 +762,315 @@ describe("AppRuntimeBridge", () => {
     await act(async () => resolve(initial));
     expect(useSidebarWidthStore.getState().width).toBe(360);
     expect(useAppStore.getState().runtime?.sidebar_width_preference).toBe(360);
+  });
+
+  it("does not let an in-flight focus migration overwrite a manual accent selection", async () => {
+    seedLocalIris("vtron");
+    let persistedAccent = "vtron";
+    const baseRuntime = {
+      effective_theme: "dark" as const,
+      theme_preference: "dark" as const,
+      effective_locale: "en-US" as const,
+    };
+    runtimeInfo.mockImplementation(async () => ({
+      ...baseRuntime,
+      accent_theme_preference: persistedAccent,
+    }));
+    setAccentThemePreference.mockRejectedValueOnce(new Error("transient io failure"));
+
+    function Harness() {
+      const runtime = useAppStore((state) => state.runtime);
+      const setRuntime = useAppStore((state) => state.setRuntime);
+      return (
+        <>
+          <AppRuntimeBridge />
+          <AppearanceSettings runtime={runtime} onChanged={setRuntime} />
+        </>
+      );
+    }
+
+    await initializeI18n("en-US");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const mounted = render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <Harness />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(useWorkspaceStore.getState().message).toContain("transient io failure"),
+    );
+    expect(setAccentThemePreference).toHaveBeenCalledExactlyOnceWith("violet");
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).not.toBeNull();
+
+    // Delayed focus read sees stale "vtron", while user clicks Rose before that read returns.
+    const focusRead = deferred<typeof baseRuntime & { accent_theme_preference: string }>();
+    const manualWrite = deferred<typeof baseRuntime & { accent_theme_preference: string }>();
+    runtimeInfo.mockReturnValueOnce(focusRead.promise);
+    setAccentThemePreference.mockImplementation((preference: string) => {
+      if (preference === "sakura") return manualWrite.promise;
+      persistedAccent = preference;
+      return Promise.resolve({ ...baseRuntime, accent_theme_preference: preference });
+    });
+
+    fireEvent(window, new Event("focus"));
+    fireEvent.click(screen.getByRole("button", { name: "Rose" }));
+    expect(setAccentThemePreference).toHaveBeenCalledTimes(2);
+    expect(setAccentThemePreference).toHaveBeenLastCalledWith("sakura");
+
+    // Stale focus read returns while manual save is in flight: must NOT fire auto-migration.
+    await act(async () => {
+      focusRead.resolve({ ...baseRuntime, accent_theme_preference: "vtron" });
+    });
+    expect(setAccentThemePreference).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      persistedAccent = "sakura";
+      manualWrite.resolve({ ...baseRuntime, accent_theme_preference: "sakura" });
+    });
+
+    expect(persistedAccent).toBe("sakura");
+    expect(useAppStore.getState().runtime?.accent_theme_preference).toBe("sakura");
+    expect(document.documentElement.dataset.accentTheme).toBe("sakura");
+    expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("sakura");
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBeNull();
+    expect(useWorkspaceStore.getState().message).toBe("");
+
+    // Simulated restart reads persisted host preference and keeps Rose without extra writes.
+    mounted.unmount();
+    document.documentElement.removeAttribute("data-accent-theme");
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <Harness />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(document.documentElement.dataset.accentTheme).toBe("sakura"));
+    expect(setAccentThemePreference).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores a stale focus response that settles after a completed manual accent save", async () => {
+    seedLocalIris("vtron");
+    const baseRuntime = {
+      effective_theme: "dark" as const,
+      theme_preference: "dark" as const,
+      effective_locale: "en-US" as const,
+    };
+    runtimeInfo.mockResolvedValue({ ...baseRuntime, accent_theme_preference: "vtron" });
+    setAccentThemePreference.mockRejectedValueOnce(new Error("transient io failure"));
+
+    function Harness() {
+      const runtime = useAppStore((state) => state.runtime);
+      const setRuntime = useAppStore((state) => state.setRuntime);
+      return (
+        <>
+          <AppRuntimeBridge />
+          <AppearanceSettings runtime={runtime} onChanged={setRuntime} />
+        </>
+      );
+    }
+
+    await initializeI18n("en-US");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <Harness />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(useWorkspaceStore.getState().message).toContain("transient io failure"),
+    );
+
+    const staleFocusRead = deferred<typeof baseRuntime & { accent_theme_preference: string }>();
+    runtimeInfo.mockReturnValueOnce(staleFocusRead.promise);
+    setAccentThemePreference.mockResolvedValueOnce({
+      ...baseRuntime,
+      accent_theme_preference: "sakura",
+    });
+
+    fireEvent(window, new Event("focus"));
+    fireEvent.click(screen.getByRole("button", { name: "Rose" }));
+    await waitFor(() =>
+      expect(useAppStore.getState().runtime?.accent_theme_preference).toBe("sakura"),
+    );
+
+    await act(async () => {
+      staleFocusRead.resolve({ ...baseRuntime, accent_theme_preference: "vtron" });
+    });
+
+    expect(setAccentThemePreference).toHaveBeenCalledTimes(2);
+    expect(useAppStore.getState().runtime?.accent_theme_preference).toBe("sakura");
+    expect(document.documentElement.dataset.accentTheme).toBe("sakura");
+    expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("sakura");
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBeNull();
+  });
+
+  it("preserves Iris migration evidence when a competing manual save fails and retries on next focus", async () => {
+    seedLocalIris("vtron");
+    const baseRuntime = {
+      effective_theme: "dark" as const,
+      theme_preference: "dark" as const,
+      effective_locale: "en-US" as const,
+    };
+    runtimeInfo.mockResolvedValue({ ...baseRuntime, accent_theme_preference: "vtron" });
+    setAccentThemePreference.mockRejectedValueOnce(new Error("initial io failure"));
+
+    function Harness() {
+      const runtime = useAppStore((state) => state.runtime);
+      const setRuntime = useAppStore((state) => state.setRuntime);
+      return (
+        <>
+          <AppRuntimeBridge />
+          <AppearanceSettings runtime={runtime} onChanged={setRuntime} />
+        </>
+      );
+    }
+
+    await initializeI18n("en-US");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <Harness />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(useWorkspaceStore.getState().message).toContain("initial io failure"),
+    );
+
+    const focusRead = deferred<typeof baseRuntime & { accent_theme_preference: string }>();
+    const manualWrite = deferred<typeof baseRuntime & { accent_theme_preference: string }>();
+    runtimeInfo.mockReturnValueOnce(focusRead.promise);
+    setAccentThemePreference.mockReturnValueOnce(manualWrite.promise);
+
+    fireEvent(window, new Event("focus"));
+    fireEvent.click(screen.getByRole("button", { name: "Rose" }));
+    await act(async () => {
+      focusRead.resolve({ ...baseRuntime, accent_theme_preference: "vtron" });
+    });
+    expect(setAccentThemePreference).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      manualWrite.reject(new Error("manual write failed"));
+    });
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).not.toBeNull();
+
+    // Next focus can still retry and complete the preserved Iris migration.
+    setAccentThemePreference.mockResolvedValueOnce({
+      ...baseRuntime,
+      accent_theme_preference: "violet",
+    });
+    fireEvent(window, new Event("focus"));
+    await waitFor(() =>
+      expect(useAppStore.getState().runtime?.accent_theme_preference).toBe("violet"),
+    );
+    expect(setAccentThemePreference).toHaveBeenLastCalledWith("violet");
+    expect(document.documentElement.dataset.accentTheme).toBe("violet");
+    expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("iris");
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBeNull();
+    expect(useWorkspaceStore.getState().message).toBe("");
+  });
+
+  it("ignores an out-of-order migration completion after a manual accent selection starts", async () => {
+    seedLocalIris("vtron");
+    const baseRuntime = {
+      effective_theme: "dark" as const,
+      theme_preference: "dark" as const,
+      effective_locale: "en-US" as const,
+    };
+    runtimeInfo.mockResolvedValue({ ...baseRuntime, accent_theme_preference: "vtron" });
+    setAccentThemePreference.mockRejectedValueOnce(new Error("initial io failure"));
+
+    function Harness() {
+      const runtime = useAppStore((state) => state.runtime);
+      const setRuntime = useAppStore((state) => state.setRuntime);
+      return (
+        <>
+          <AppRuntimeBridge />
+          <AppearanceSettings runtime={runtime} onChanged={setRuntime} />
+        </>
+      );
+    }
+
+    await initializeI18n("en-US");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <Harness />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(useWorkspaceStore.getState().message).toContain("initial io failure"),
+    );
+
+    const migrationWrite = deferred<typeof baseRuntime & { accent_theme_preference: string }>();
+    const manualWrite = deferred<typeof baseRuntime & { accent_theme_preference: string }>();
+    setAccentThemePreference
+      .mockReturnValueOnce(migrationWrite.promise)
+      .mockReturnValueOnce(manualWrite.promise);
+
+    fireEvent(window, new Event("focus"));
+    await waitFor(() => expect(setAccentThemePreference).toHaveBeenCalledTimes(2));
+    expect(setAccentThemePreference).toHaveBeenLastCalledWith("violet");
+
+    // User clicks Rose while auto-migration write is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Rose" }));
+    expect(setAccentThemePreference).toHaveBeenCalledTimes(3);
+    expect(setAccentThemePreference).toHaveBeenLastCalledWith("sakura");
+
+    await act(async () => {
+      manualWrite.resolve({ ...baseRuntime, accent_theme_preference: "sakura" });
+    });
+    await act(async () => {
+      migrationWrite.resolve({ ...baseRuntime, accent_theme_preference: "violet" });
+    });
+
+    expect(useAppStore.getState().runtime?.accent_theme_preference).toBe("sakura");
+    expect(document.documentElement.dataset.accentTheme).toBe("sakura");
+    expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("sakura");
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBeNull();
+  });
+
+  it("clears only its own accent migration error after recovery without dismissing newer notices", async () => {
+    seedLocalIris("vtron");
+    const current = {
+      effective_theme: "dark",
+      effective_locale: "zh-CN",
+      accent_theme_preference: "vtron",
+    };
+    runtimeInfo.mockResolvedValue(current);
+    setAccentThemePreference
+      .mockRejectedValueOnce(new Error("fixture accent persistence failure"))
+      .mockResolvedValue({ ...current, accent_theme_preference: "violet" });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AppDialogProvider>
+          <AppRuntimeBridge />
+        </AppDialogProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(useWorkspaceStore.getState().message).toContain("fixture accent persistence failure"),
+    );
+
+    act(() => {
+      useWorkspaceStore.getState().setMessage("newer workspace action error");
+    });
+
+    fireEvent(window, new Event("focus"));
+    await waitFor(() =>
+      expect(useAppStore.getState().runtime?.accent_theme_preference).toBe("violet"),
+    );
+    expect(useWorkspaceStore.getState().message).toBe("newer workspace action error");
   });
 });

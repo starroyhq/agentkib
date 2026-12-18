@@ -137,3 +137,62 @@ export function resolveRuntimeAccentTheme(
 export function applyAccentTheme(theme: AccentThemeId) {
   document.documentElement.dataset.accentTheme = theme;
 }
+
+let accentPreferenceRevision = 0;
+let manualAccentWritesInFlight = 0;
+let accentMigrationInFlight = false;
+
+export function accentPreferenceVersion(): number {
+  return accentPreferenceRevision;
+}
+
+export function isAccentPreferenceCurrent(version: number): boolean {
+  return (
+    manualAccentWritesInFlight === 0 &&
+    !accentMigrationInFlight &&
+    accentPreferenceRevision === version
+  );
+}
+
+export function beginManualAccentUpdate(): () => void {
+  accentPreferenceRevision += 1;
+  manualAccentWritesInFlight += 1;
+  let finished = false;
+  return () => {
+    if (finished) return;
+    finished = true;
+    manualAccentWritesInFlight = Math.max(0, manualAccentWritesInFlight - 1);
+    accentPreferenceRevision += 1;
+  };
+}
+
+export function beginAccentMigration(
+  expectedVersion: number,
+): { complete: () => boolean; abort: () => void } | null {
+  if (!isAccentPreferenceCurrent(expectedVersion)) return null;
+  accentMigrationInFlight = true;
+  let settled = false;
+  return {
+    complete: () => {
+      if (settled) return false;
+      settled = true;
+      accentMigrationInFlight = false;
+      if (manualAccentWritesInFlight > 0 || accentPreferenceRevision !== expectedVersion) {
+        return false;
+      }
+      accentPreferenceRevision += 1;
+      return true;
+    },
+    abort: () => {
+      if (settled) return;
+      settled = true;
+      accentMigrationInFlight = false;
+    },
+  };
+}
+
+export function resetAccentPreferenceSyncForTest() {
+  accentPreferenceRevision = 0;
+  manualAccentWritesInFlight = 0;
+  accentMigrationInFlight = false;
+}

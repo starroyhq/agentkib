@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.39.7
+## 0.40.0
 
 ### English
 
@@ -15,7 +15,7 @@
 
 - Antigravity can still report partial directory coverage when its ACP list is unavailable. Tracked in issue #1119.
 
-See the [upgrade guide](docs/UPGRADING.md#updating-to-0397).
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0400).
 
 ### 简体中文
 
@@ -30,7 +30,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0397).
 
 - Antigravity 的 ACP 枚举不可用时，目录仍可能提示部分可用。跟踪见 issue #1119。
 
-详见[升级指南](docs/UPGRADING.md#更新至-0397)。
+详见[升级指南](docs/UPGRADING.md#更新至-0400)。
 
 ### 繁體中文
 
@@ -45,7 +45,7 @@ See the [upgrade guide](docs/UPGRADING.md#updating-to-0397).
 
 - Antigravity 的 ACP 清單無法讀取時，目錄仍可能顯示部分可用。追蹤見 issue #1119。
 
-詳見[升級指南](docs/UPGRADING.md#更新至-0397)。
+詳見[升級指南](docs/UPGRADING.md#更新至-0400)。
 
 ## 0.39.6
 

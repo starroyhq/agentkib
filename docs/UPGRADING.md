@@ -47,9 +47,9 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
-<a id="updating-to-0397"></a>
+<a id="updating-to-0400"></a>
 
-### Updating to 0.39.7
+### Updating to 0.40.0
 
 Update the desktop host using the normal upgrade path. Workspaces, conversation history, and Worker assignments are preserved. On first launch the search index rebuilds once in the background because the redaction projection format changed; history search may return incomplete results for a few minutes on large hosts. No manual cleanup is required.
 
@@ -324,9 +324,9 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
 
-<a id="更新至-0397"></a>
+<a id="更新至-0400"></a>
 
-### 更新至 0.39.7
+### 更新至 0.40.0
 
 按常规升级路径更新桌面宿主。工作区、会话历史和 Worker 指派全部保留。首次启动时检索索引会在后台重建一次（脱敏投影格式变更），大型宿主上历史搜索可能有几分钟结果不全，无需手动清理。
 

@@ -1,0 +1,18 @@
+/*
+ * Shared motion tokens for Desktop and Paired Web (frozen spec:
+ * designs/ui-spec/motion-and-loading/README.md §1.2-1.3).
+ *
+ * Single source of truth for future convergence: desktop-local `:root`
+ * declarations (such as `theme-tokens.css` in PR #1077) share these exact
+ * custom property names and values so both surfaces converge onto this
+ * stylesheet without divergence.
+ */
+:root {
+  --motion-instant: 0ms;
+  --motion-micro: 120ms;
+  --motion-fast: 150ms;
+  --motion-normal: 180ms;
+  --motion-panel: 260ms;
+  --motion-ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+}

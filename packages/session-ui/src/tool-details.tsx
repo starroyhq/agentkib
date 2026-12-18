@@ -1,6 +1,7 @@
 import { useId, useState, type ReactNode } from "react";
 import { Wrench } from "lucide-react";
 import { toolRawParameters } from "./agents/worker-dispatch-presentation";
+import { FoldRegion } from "./fold-region";
 
 /*
  * Views for `tool-summary` items that carry a typed `tool` detail. The types
@@ -461,13 +462,21 @@ function Note({ children }: { children: ReactNode }) {
   return <p className="text-[11px] leading-5 text-muted-foreground">{children}</p>;
 }
 
-function Chevron({ open, vertical = false }: { open: boolean; vertical?: boolean }) {
+function Chevron({
+  open,
+  vertical = false,
+  syncMotion = false,
+}: {
+  open: boolean;
+  vertical?: boolean;
+  syncMotion?: boolean;
+}) {
   const rotation = vertical ? (open ? "-rotate-90" : "rotate-90") : open ? "rotate-90" : "";
   return (
     <svg
       aria-hidden="true"
       viewBox="0 0 16 16"
-      className={`ml-auto size-3.5 shrink-0 opacity-60 transition-transform ${rotation}`}
+      className={`ml-auto size-3.5 shrink-0 opacity-60 ${syncMotion ? "session-fold-chevron" : "transition-transform"} ${rotation}`}
     >
       <path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" strokeWidth="1.5" />
     </svg>
@@ -568,7 +577,9 @@ function RawToolParameters({
       >
         {label}
       </button>
-      <div id={bodyId}>{open && <ToolDetailBody tool={tool} locale={locale} />}</div>
+      <FoldRegion open={open} id={bodyId}>
+        <ToolDetailBody tool={tool} locale={locale} />
+      </FoldRegion>
     </div>
   );
 }
@@ -686,7 +697,7 @@ export function ToolDetailRow({
           onClick={() => setOpen((value) => !value)}
         >
           {summary}
-          <Chevron open={open} />
+          <Chevron open={open} syncMotion />
         </button>
       ) : (
         <div
@@ -697,23 +708,25 @@ export function ToolDetailRow({
           {clippedWithoutPreview && <span className="shrink-0">{copy.detailTrimmed}</span>}
         </div>
       )}
-      {expandable && open && (
-        <div id={bodyId} className="mb-1.5 ml-2.5 mt-1.5 border-l-2 border-border/70 pl-3">
-          {rawParameters ? (
-            <>
-              <p className="text-xs text-foreground">{event.content}</p>
-              {hasBody(rawParameters.tool) && (
-                <RawToolParameters
-                  tool={rawParameters.tool}
-                  locale={locale}
-                  label={rawParameters.label}
-                />
-              )}
-            </>
-          ) : (
-            <ToolDetailBody tool={tool} locale={locale} showExitCode={exitCode === undefined} />
-          )}
-        </div>
+      {expandable && (
+        <FoldRegion open={open} id={bodyId}>
+          <div className="mb-1.5 ml-2.5 mt-1.5 border-l-2 border-border/70 pl-3">
+            {rawParameters ? (
+              <>
+                <p className="text-xs text-foreground">{event.content}</p>
+                {hasBody(rawParameters.tool) && (
+                  <RawToolParameters
+                    tool={rawParameters.tool}
+                    locale={locale}
+                    label={rawParameters.label}
+                  />
+                )}
+              </>
+            ) : (
+              <ToolDetailBody tool={tool} locale={locale} showExitCode={exitCode === undefined} />
+            )}
+          </div>
+        </FoldRegion>
       )}
     </div>
   );

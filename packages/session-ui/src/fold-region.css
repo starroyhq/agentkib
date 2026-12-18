@@ -1,0 +1,25 @@
+.session-fold-chevron {
+  transition-property: transform;
+  transition-duration: var(--motion-normal, 180ms);
+  transition-timing-function: var(--motion-ease-standard, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.session-fold-region[data-fold-animating="true"],
+.session-fold-region[data-fold-state="exiting"] {
+  overflow: hidden;
+}
+
+.session-fold-region[data-fold-state="exiting"] {
+  pointer-events: none;
+  user-select: none;
+}
+
+.session-fold-body {
+  display: flow-root;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-fold-chevron {
+    transition: none;
+  }
+}

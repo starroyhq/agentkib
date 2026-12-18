@@ -50,6 +50,8 @@ import {
   UNMEASURED_WORKER_DRAWER_LAYOUT,
   WORKER_DRAWER_EMPTY_HEIGHT,
   WORKER_DRAWER_KEYBOARD_STEP,
+  WORKER_DRAWER_MIN_HEIGHT,
+  workerDrawerHeightUpperBound,
   type WorkerDrawerDragState,
   type WorkerDrawerLayoutBounds,
 } from "./worker-drawer-height";
@@ -273,6 +275,7 @@ export function SidebarWorkerDrawer({
     };
   }, [liveCanResize, liveOwnerLeadId]);
 
+  const currentMaxHeight = workerDrawerHeightUpperBound(layoutBounds);
   const liveExpandedHeight = liveIsEmpty
     ? WORKER_DRAWER_EMPTY_HEIGHT
     : activeDrag !== undefined
@@ -303,6 +306,7 @@ export function SidebarWorkerDrawer({
     model,
     expanded,
     expandedHeight: liveExpandedHeight,
+    maxHeight: currentMaxHeight,
     savedHeight,
     workerDetails,
     selectedSessionId,
@@ -349,12 +353,27 @@ export function SidebarWorkerDrawer({
 
   const handleResizePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || isExitingDrawer || !liveCanResize) return;
+    if (activeResizeDragRef.current) return;
     event.preventDefault();
-    activeResizeDragRef.current?.();
+
+    const pointerId = typeof event.pointerId === "number" ? event.pointerId : undefined;
+    const handleElement = event.currentTarget;
+    const matchesPointer = (pointerEvent: globalThis.PointerEvent) =>
+      pointerId === undefined || pointerEvent.pointerId === pointerId;
+
+    let capturedPointer = false;
+    if (pointerId !== undefined && typeof handleElement.setPointerCapture === "function") {
+      try {
+        handleElement.setPointerCapture(pointerId);
+        capturedPointer = true;
+      } catch {
+        // Synthetic pointer events without an active browser pointer cannot be captured.
+      }
+    }
 
     const currentBounds = readLayoutBounds();
     syncLayoutBounds(currentBounds);
-    const animatedHeight = takeOverForDrag();
+    const animatedHeight = takeOverForDrag(workerDrawerHeightUpperBound(currentBounds));
     let finished = false;
     const initialDrag = createWorkerDrawerDragState({
       startY: event.clientY,
@@ -368,8 +387,26 @@ export function SidebarWorkerDrawer({
     const removeListeners = () => {
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
-      window.removeEventListener("pointercancel", abortDrag);
+      window.removeEventListener("pointercancel", handleCancel);
       window.removeEventListener("blur", abortDrag);
+      handleElement.removeEventListener("lostpointercapture", handleLostCapture);
+      if (
+        capturedPointer &&
+        pointerId !== undefined &&
+        typeof handleElement.releasePointerCapture === "function"
+      ) {
+        capturedPointer = false;
+        try {
+          if (
+            typeof handleElement.hasPointerCapture !== "function" ||
+            handleElement.hasPointerCapture(pointerId)
+          ) {
+            handleElement.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Pointer capture may already have been released by the browser.
+        }
+      }
     };
 
     const abortDrag = () => {
@@ -383,8 +420,19 @@ export function SidebarWorkerDrawer({
       setActiveDrag(undefined);
     };
 
+    const handleCancel = (cancelEvent: globalThis.PointerEvent) => {
+      if (!matchesPointer(cancelEvent)) return;
+      abortDrag();
+    };
+
+    const handleLostCapture = (captureEvent: globalThis.PointerEvent) => {
+      if (!matchesPointer(captureEvent)) return;
+      capturedPointer = false;
+      abortDrag();
+    };
+
     const handleMove = (moveEvent: globalThis.PointerEvent) => {
-      if (finished || !activeDragRef.current) return;
+      if (finished || !activeDragRef.current || !matchesPointer(moveEvent)) return;
       const nextBounds = readLayoutBounds();
       syncLayoutBounds(nextBounds);
       const nextDrag = advanceWorkerDrawerDrag(activeDragRef.current, {
@@ -397,8 +445,8 @@ export function SidebarWorkerDrawer({
       setActiveDrag(nextDrag);
     };
 
-    const handleUp = () => {
-      if (finished) return;
+    const handleUp = (upEvent: globalThis.PointerEvent) => {
+      if (finished || !matchesPointer(upEvent)) return;
       finished = true;
       removeListeners();
       if (activeResizeDragRef.current === abortDrag) {
@@ -414,20 +462,28 @@ export function SidebarWorkerDrawer({
         savedHeight,
         bounds: releaseBounds,
       });
+      const roundedNetDelta = Math.round(reconciled.startY - reconciled.currentY);
+      const direction = roundedNetDelta > 0 ? "up" : roundedNetDelta < 0 ? "down" : "none";
       const startDisplayAtRelease =
         animatedHeight !== undefined
-          ? clampWorkerDrawerHeight(animatedHeight, releaseBounds)
+          ? animatedHeight < WORKER_DRAWER_MIN_HEIGHT && direction === "down"
+            ? resolveWorkerDrawerHeight(savedHeight, releaseBounds)
+            : Math.round(
+                Math.max(0, Math.min(workerDrawerHeightUpperBound(releaseBounds), animatedHeight)),
+              )
           : resolveWorkerDrawerHeight(savedHeight, releaseBounds);
-      const nextDisplayAtRelease = resolveWorkerDrawerDragHeight(reconciled, {
-        savedHeight,
-        bounds: releaseBounds,
-      });
-      const roundedNetDelta = Math.round(reconciled.startY - reconciled.currentY);
+      const nextDisplayAtRelease = clampWorkerDrawerHeight(
+        resolveWorkerDrawerDragHeight(reconciled, {
+          savedHeight,
+          bounds: releaseBounds,
+        }),
+        releaseBounds,
+      );
       const nextToSave = resolveWorkerDrawerResizeCommit({
         startDisplayHeight: startDisplayAtRelease,
         nextDisplayHeight: nextDisplayAtRelease,
         savedHeight,
-        direction: roundedNetDelta > 0 ? "up" : roundedNetDelta < 0 ? "down" : "none",
+        direction,
         allowAdjustedDownward: reconciled.detachedBelowBaseline,
       });
       if (nextToSave !== undefined) {
@@ -438,8 +494,9 @@ export function SidebarWorkerDrawer({
     activeResizeDragRef.current = abortDrag;
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", handleUp);
-    window.addEventListener("pointercancel", abortDrag);
+    window.addEventListener("pointercancel", handleCancel);
     window.addEventListener("blur", abortDrag);
+    handleElement.addEventListener("lostpointercapture", handleLostCapture);
   };
 
   const handleResizeKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -485,10 +542,12 @@ export function SidebarWorkerDrawer({
       ? copy.locateLeadLabel(displaySessionTitle(displayModel.ownerLead.title, tr))
       : undefined;
 
+  const clampDisplayHeight = (height: number) =>
+    Number.isFinite(currentMaxHeight) ? Math.min(height, currentMaxHeight) : height;
   const sectionStyle: CSSProperties | undefined = displayExpanded
-    ? { height: `${displaySnapshot.expandedHeight}px` }
+    ? { height: `${clampDisplayHeight(displaySnapshot.expandedHeight)}px` }
     : exitingBody !== null
-      ? { height: `${exitingBody.expandedHeight}px` }
+      ? { height: `${clampDisplayHeight(exitingBody.expandedHeight)}px` }
       : undefined;
   const bodySnapshot = displayExpanded ? displaySnapshot : exitingBody;
   const isExitingBody = !displayExpanded && exitingBody !== null;
@@ -568,7 +627,7 @@ export function SidebarWorkerDrawer({
                     ? noop
                     : (event) => onStartRemoveDrag(event, bodyModel.ownerLead.id, worker)
                 }
-                onDragEnd={bodyExiting ? noop : onFinishDrag}
+                onDragEnd={onFinishDrag}
               />
             );
           }}

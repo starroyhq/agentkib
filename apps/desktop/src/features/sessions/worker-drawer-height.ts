@@ -159,13 +159,23 @@ export interface WorkerDrawerDragState {
   lastUpperBound: number;
 }
 
+function clampAnimatedDragHeight(
+  requested: number,
+  floor: number,
+  bounds: WorkerDrawerLayoutBounds,
+): number {
+  const upperBound = workerDrawerHeightUpperBound(bounds);
+  const effectiveFloor = Math.min(floor, upperBound);
+  return Math.max(effectiveFloor, Math.min(upperBound, requested));
+}
+
 function dragBaselineAtBounds(
   savedHeight: number | undefined,
   animatedHeight: number | undefined,
   bounds: WorkerDrawerLayoutBounds,
 ): number {
   return animatedHeight !== undefined
-    ? clampWorkerDrawerHeight(animatedHeight, bounds)
+    ? clampAnimatedDragHeight(animatedHeight, 0, bounds)
     : resolveWorkerDrawerHeight(savedHeight, bounds);
 }
 
@@ -271,7 +281,7 @@ export function advanceWorkerDrawerDrag(
     return reconciled;
   }
   const baseline = dragBaselineAtBounds(savedHeight, reconciled.animatedHeight, bounds);
-  const requested = Math.round(reconciled.anchorHeight + (reconciled.anchorY - clientY));
+  const requested = reconciled.anchorHeight + (reconciled.anchorY - clientY);
   return {
     ...reconciled,
     currentY: clientY,
@@ -284,7 +294,8 @@ export function advanceWorkerDrawerDrag(
  * Resolve the displayed height during an active pointer drag under the current layout bounds.
  * Both render preview and release commit evaluate the exact same continuous 1:1 anchor formula
  * (`anchorHeight + (anchorY - currentY)` clamped to current bounds), guaranteeing no step jump
- * when crossing the press origin after a mid-drag ceiling change.
+ * when crossing the press origin after a mid-drag ceiling change or when taking over an early
+ * `< 120px` expand animation.
  */
 export function resolveWorkerDrawerDragHeight(
   drag: WorkerDrawerDragState,
@@ -297,6 +308,17 @@ export function resolveWorkerDrawerDragHeight(
   },
 ): number {
   const reconciled = reconcileWorkerDrawerDragBounds(drag, { savedHeight, bounds });
+  if (reconciled.animatedHeight !== undefined) {
+    if (!reconciled.hasMoved) {
+      return clampAnimatedDragHeight(reconciled.anchorHeight, 0, bounds);
+    }
+    const dragFloor = Math.min(WORKER_DRAWER_MIN_HEIGHT, reconciled.anchorHeight);
+    return clampAnimatedDragHeight(
+      reconciled.anchorHeight + (reconciled.anchorY - reconciled.currentY),
+      dragFloor,
+      bounds,
+    );
+  }
   return clampWorkerDrawerHeight(
     reconciled.anchorHeight + (reconciled.anchorY - reconciled.currentY),
     bounds,

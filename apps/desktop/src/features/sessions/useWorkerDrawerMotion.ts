@@ -1,18 +1,14 @@
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type RefObject,
-} from "react";
-import { readMotionDurationMs, readMotionEasing } from "@/core/motion-tokens";
+  readMotionDurationMs,
+  readMotionEasing,
+  supportsWebAnimations,
+  usePrefersReducedMotion,
+} from "@/core/motion-tokens";
 import type { WorkerStatusDetail } from "./SidebarWorkerRow";
 import type { WorkerDrawerModel } from "./worker-drawer-dnd";
 
 export const COLLAPSED_DRAWER_HEIGHT = 38;
-
-const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
 export interface WorkerDrawerSnapshot {
   model: Exclude<WorkerDrawerModel, { kind: "hidden" }>;
@@ -41,38 +37,31 @@ interface ActiveHeightAnimation {
   retainsExitingBody: boolean;
 }
 
-function subscribeReducedMotion(onChange: () => void): () => void {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return () => {};
-  }
-  const media = window.matchMedia(REDUCED_MOTION_QUERY);
-  if (typeof media.addEventListener === "function") {
-    media.addEventListener("change", onChange);
-    return () => media.removeEventListener("change", onChange);
-  }
-  if (typeof media.addListener === "function") {
-    media.addListener(onChange);
-    return () => media.removeListener(onChange);
-  }
-  return () => {};
+interface DetachedBodyAnimation {
+  animation: Animation;
+  from: number;
+  to: number;
+  duration: number;
+}
+
+function clampToMaxHeight(height: number, maxHeight: number): number {
+  return Number.isFinite(maxHeight) ? Math.min(height, maxHeight) : height;
+}
+
+function remainingAnimationDurationMs(active: ActiveHeightAnimation): number {
+  if (active.duration <= 0) return 0;
+  const rawTime = active.animation.currentTime;
+  const elapsed =
+    typeof rawTime === "number" && Number.isFinite(rawTime)
+      ? Math.max(0, Math.min(active.duration, rawTime))
+      : 0;
+  return Math.max(Math.min(active.duration, 16), Math.round(active.duration - elapsed));
 }
 
 function cancelAnimationSafely(animation: Animation | null | undefined) {
   if (!animation) return;
   animation.onfinish = null;
   animation.cancel();
-}
-
-export function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia(REDUCED_MOTION_QUERY).matches
-  );
-}
-
-function usePrefersReducedMotion(): boolean {
-  return useSyncExternalStore(subscribeReducedMotion, prefersReducedMotion, () => false);
 }
 
 function buildTransitionMeta(model: WorkerDrawerModel, expanded: boolean): TransitionMeta {
@@ -99,25 +88,30 @@ function isSameDrawerFoldTransition(prev: TransitionMeta, next: TransitionMeta):
 function readVisualOpacity(
   body: HTMLElement | null,
   active: ActiveHeightAnimation | null,
+  detachedBody: DetachedBodyAnimation | null,
   expanding: boolean,
 ): number {
-  if (active?.bodyAnimation) {
+  const source = active?.bodyAnimation
+    ? {
+        animation: active.bodyAnimation,
+        from: active.bodyFromOpacity,
+        to: active.bodyToOpacity,
+        duration: active.duration,
+      }
+    : detachedBody;
+  if (source) {
     if (body && typeof getComputedStyle === "function") {
       const computed = Number.parseFloat(getComputedStyle(body).opacity);
       if (Number.isFinite(computed)) return Math.max(0, Math.min(1, computed));
     }
-    const rawTime = active.bodyAnimation.currentTime;
-    if (typeof rawTime === "number" && Number.isFinite(rawTime) && active.duration > 0) {
-      const progress = Math.max(0, Math.min(1, rawTime / active.duration));
-      return active.bodyFromOpacity + (active.bodyToOpacity - active.bodyFromOpacity) * progress;
+    const rawTime = source.animation.currentTime;
+    if (typeof rawTime === "number" && Number.isFinite(rawTime) && source.duration > 0) {
+      const progress = Math.max(0, Math.min(1, rawTime / source.duration));
+      return source.from + (source.to - source.from) * progress;
     }
-    return active.bodyFromOpacity;
+    return source.from;
   }
   return expanding ? 0 : 1;
-}
-
-function supportsWebAnimations(): boolean {
-  return typeof HTMLElement !== "undefined" && typeof HTMLElement.prototype.animate === "function";
 }
 
 function isExpandedSnapshot(snapshot: WorkerDrawerSnapshot): boolean {
@@ -184,7 +178,7 @@ export interface UseWorkerDrawerMotionResult {
   displaySnapshot: WorkerDrawerSnapshot | null;
   exitingBody: WorkerDrawerSnapshot | null;
   isExitingDrawer: boolean;
-  takeOverForDrag: () => number | undefined;
+  takeOverForDrag: (boundMaxHeight?: number) => number | undefined;
 }
 
 export function useWorkerDrawerMotion({
@@ -197,6 +191,7 @@ export function useWorkerDrawerMotion({
   model,
   expanded,
   expandedHeight,
+  maxHeight = Number.POSITIVE_INFINITY,
   savedHeight,
   workerDetails,
   selectedSessionId,
@@ -214,6 +209,7 @@ export function useWorkerDrawerMotion({
   model: WorkerDrawerModel;
   expanded: boolean;
   expandedHeight: number;
+  maxHeight?: number;
   savedHeight?: number;
   workerDetails?: Map<string, WorkerStatusDetail>;
   selectedSessionId?: string;
@@ -294,6 +290,8 @@ export function useWorkerDrawerMotion({
   const settledHeightRef = useRef<number>(0);
   const wasDraggingRef = useRef(false);
   const activeAnimationRef = useRef<ActiveHeightAnimation | null>(null);
+  const detachedBodyAnimationRef = useRef<DetachedBodyAnimation | null>(null);
+  const interruptedDragRemainingMsRef = useRef<number | null>(null);
   const pendingHoldAnimationRef = useRef<Animation | null>(null);
   const pendingBodyHoldAnimationRef = useRef<Animation | null>(null);
 
@@ -304,12 +302,40 @@ export function useWorkerDrawerMotion({
     pendingBodyHoldAnimationRef.current = null;
   };
 
-  const cancelActiveAnimation = () => {
+  const cancelActiveHeightAnimation = () => {
     const active = activeAnimationRef.current;
     if (!active) return;
     activeAnimationRef.current = null;
     cancelAnimationSafely(active.animation);
     cancelAnimationSafely(active.bodyAnimation);
+  };
+
+  const cancelDetachedBodyAnimation = () => {
+    const detached = detachedBodyAnimationRef.current;
+    if (!detached) return;
+    detachedBodyAnimationRef.current = null;
+    cancelAnimationSafely(detached.animation);
+  };
+
+  const cancelAllAnimations = () => {
+    cancelActiveHeightAnimation();
+    cancelDetachedBodyAnimation();
+  };
+
+  const detachBodyAnimation = (
+    animation: Animation,
+    from: number,
+    to: number,
+    duration: number,
+  ) => {
+    cancelDetachedBodyAnimation();
+    const record: DetachedBodyAnimation = { animation, from, to, duration };
+    detachedBodyAnimationRef.current = record;
+    animation.onfinish = () => {
+      if (detachedBodyAnimationRef.current !== record) return;
+      detachedBodyAnimationRef.current = null;
+      animation.cancel();
+    };
   };
 
   const transitionKey = buildTransitionKey(model, expanded, showOverTenBanner, showDropBanner);
@@ -334,14 +360,14 @@ export function useWorkerDrawerMotion({
     const measureTargetHeight = (): number => {
       if (model.kind === "hidden") return 0;
       if (model.kind !== "disabled" && expanded) {
-        return expandedHeight;
+        return clampToMaxHeight(expandedHeight, maxHeight);
       }
       const surface = surfaceRef.current;
       const header = headerRef.current;
       const measuredHeader = header?.getBoundingClientRect().height ?? 0;
       const borderTop = surface ? parseFloat(getComputedStyle(surface).borderTopWidth) || 0 : 0;
       if (measuredHeader <= 0) {
-        return COLLAPSED_DRAWER_HEIGHT;
+        return clampToMaxHeight(COLLAPSED_DRAWER_HEIGHT, maxHeight);
       }
       const overTenNode = overTenBannerRef.current;
       const overTenHeight = overTenNode
@@ -350,7 +376,93 @@ export function useWorkerDrawerMotion({
           (parseFloat(getComputedStyle(overTenNode).marginBottom) || 0)
         : 0;
       const dropBannerHeight = dropBannerRef.current?.getBoundingClientRect().height ?? 0;
-      return borderTop + measuredHeader + overTenHeight + dropBannerHeight;
+      return clampToMaxHeight(
+        borderTop + measuredHeader + overTenHeight + dropBannerHeight,
+        maxHeight,
+      );
+    };
+
+    const startHeightAnimation = ({
+      shell,
+      body,
+      fromHeight,
+      toHeight,
+      duration,
+      easing,
+      animateBody,
+      fromBodyOpacity,
+      toBodyOpacity,
+      retainsExitingBody,
+    }: {
+      shell: HTMLElement;
+      body: HTMLElement | null;
+      fromHeight: number;
+      toHeight: number;
+      duration: number;
+      easing: string;
+      animateBody: boolean;
+      fromBodyOpacity: number;
+      toBodyOpacity: number;
+      retainsExitingBody: boolean;
+    }) => {
+      const animation = shell.animate(
+        { height: [`${fromHeight}px`, `${toHeight}px`] },
+        {
+          duration,
+          easing,
+          fill: "both",
+        },
+      );
+      const bodyAnimation =
+        animateBody && body
+          ? body.animate(
+              { opacity: [fromBodyOpacity, toBodyOpacity] },
+              {
+                duration,
+                easing,
+                fill: "both",
+              },
+            )
+          : null;
+
+      const record: ActiveHeightAnimation = {
+        animation,
+        bodyAnimation,
+        from: fromHeight,
+        to: toHeight,
+        duration,
+        bodyFromOpacity: fromBodyOpacity,
+        bodyToOpacity: toBodyOpacity,
+        transitionKey,
+        retainsExitingBody,
+      };
+      activeAnimationRef.current = record;
+
+      animation.onfinish = () => {
+        if (activeAnimationRef.current !== record) return;
+        activeAnimationRef.current = null;
+        settledHeightRef.current = record.to;
+
+        if (record.to === 0) {
+          // Hold 0px with fill:"both" until React unmounts the exiting drawer.
+          pendingHoldAnimationRef.current = animation;
+          pendingBodyHoldAnimationRef.current = bodyAnimation;
+          setExitingDrawer(null);
+          setExitingBody(null);
+          return;
+        }
+
+        if (record.retainsExitingBody) {
+          // Hold collapsed height & faded opacity until exitingBody unmounts in the next layout pass.
+          pendingHoldAnimationRef.current = animation;
+          pendingBodyHoldAnimationRef.current = bodyAnimation;
+          setExitingBody(null);
+          return;
+        }
+
+        animation.cancel();
+        bodyAnimation?.cancel();
+      };
     };
 
     // Release finished hold animations once React has committed the unmount of exiting content.
@@ -364,8 +476,9 @@ export function useWorkerDrawerMotion({
 
     // Never animate before the directory is ready or on the initial ready paint.
     if (!ready) {
-      cancelActiveAnimation();
+      cancelAllAnimations();
       clearPendingHold();
+      interruptedDragRemainingMsRef.current = null;
       wasReadyRef.current = false;
       prevTransitionKeyRef.current = transitionKey;
       prevTransitionMetaRef.current = transitionMeta;
@@ -385,13 +498,14 @@ export function useWorkerDrawerMotion({
       return;
     }
 
-    // Live pointer resize tracks 1:1 with zero transition while staying in the same drawer state.
+    // Live pointer resize tracks 1:1 with zero height transition while keeping any in-flight
+    // body fade-in alive so grabbing the handle mid-expand never snaps opacity to 1.
     if (isDragging && transitionKey === prevTransitionKeyRef.current) {
       wasDraggingRef.current = true;
       prevSavedHeightRef.current = savedHeight;
-      cancelActiveAnimation();
+      cancelActiveHeightAnimation();
       clearPendingHold();
-      settledHeightRef.current = expandedHeight;
+      settledHeightRef.current = clampToMaxHeight(expandedHeight, maxHeight);
       return;
     }
 
@@ -404,59 +518,167 @@ export function useWorkerDrawerMotion({
     const targetHeight = measureTargetHeight();
 
     if (!motionEnabled) {
-      cancelActiveAnimation();
+      cancelAllAnimations();
       clearPendingHold();
+      interruptedDragRemainingMsRef.current = null;
       prevTransitionKeyRef.current = transitionKey;
       prevTransitionMetaRef.current = transitionMeta;
       settledHeightRef.current = targetHeight;
       return;
     }
 
+    const shell = shellRef.current;
+    const body = bodyRef.current;
+
     if (transitionKey === prevTransitionKeyRef.current) {
       prevTransitionMetaRef.current = transitionMeta;
-      if (isExitingDrawer) {
-        return;
-      }
       if (dragJustEnded || savedHeightChanged) {
-        // Pointer-up commit or keyboard resize snaps cleanly without adding latency.
-        cancelActiveAnimation();
+        cancelActiveHeightAnimation();
         clearPendingHold();
+        const resumeFrom = clampToMaxHeight(settledHeightRef.current, maxHeight);
+        const interruptedDuration = interruptedDragRemainingMsRef.current;
+        interruptedDragRemainingMsRef.current = null;
+        if (
+          dragJustEnded &&
+          interruptedDuration !== null &&
+          !isExitingDrawer &&
+          shell &&
+          Math.abs(targetHeight - resumeFrom) >= 0.5
+        ) {
+          startHeightAnimation({
+            shell,
+            body,
+            fromHeight: resumeFrom,
+            toHeight: targetHeight,
+            duration: interruptedDuration,
+            easing: readMotionEasing("standard"),
+            animateBody: false,
+            fromBodyOpacity: 1,
+            toBodyOpacity: 1,
+            retainsExitingBody: exitingBody !== null,
+          });
+          return () => {
+            disposed = true;
+          };
+        }
+        // Pointer-up commit, settled drag abort, or keyboard resize snaps cleanly without latency.
         settledHeightRef.current = targetHeight;
         return;
       }
+
       const active = activeAnimationRef.current;
-      if (active && Math.abs(targetHeight - active.to) >= 0.5) {
-        // Container height changed while animating; keep moving on the same timeline to the new clamped bound.
-        active.to = targetHeight;
-        const effect = active.animation.effect;
-        if (effect && "setKeyframes" in effect && typeof effect.setKeyframes === "function") {
-          effect.setKeyframes({ height: [`${active.from}px`, `${targetHeight}px`] });
+      if (active) {
+        // Sample real-time live height and retarget/clamp with a fresh continuation animation so
+        // widening never jumps along elapsed easing progress and shrinking enforces `maxHeight`
+        // across expand, collapse, hide, and team-switch transitions.
+        const liveHeight = readVisualHeight(
+          shell,
+          prevTransitionKeyRef.current,
+          active,
+          settledHeightRef.current,
+        );
+        const clampedLiveHeight = clampToMaxHeight(liveHeight, maxHeight);
+        const targetChanged = Math.abs(targetHeight - active.to) >= 0.5;
+        const exceedsCeiling = liveHeight > clampedLiveHeight + 0.5;
+
+        if (targetChanged || exceedsCeiling) {
+          const activeBodyAnimation = active.bodyAnimation;
+          const hasBodyAnimation = activeBodyAnimation !== null;
+          const liveBodyOpacity = hasBodyAnimation
+            ? readVisualOpacity(
+                body,
+                active,
+                detachedBodyAnimationRef.current,
+                active.bodyToOpacity > active.bodyFromOpacity,
+              )
+            : active.bodyToOpacity;
+          const bodyFromOpacity = active.bodyFromOpacity;
+          const bodyToOpacity = active.bodyToOpacity;
+          const activeDuration = active.duration;
+          const retainsExitingBody = active.retainsExitingBody;
+          const remainingDuration = remainingAnimationDurationMs(active);
+          const easing = readMotionEasing("standard");
+
+          clearPendingHold();
+
+          if (!shell || Math.abs(targetHeight - clampedLiveHeight) < 0.5) {
+            activeAnimationRef.current = null;
+            cancelAnimationSafely(active.animation);
+            if (activeBodyAnimation && bodyToOpacity === 1) {
+              detachBodyAnimation(
+                activeBodyAnimation,
+                bodyFromOpacity,
+                bodyToOpacity,
+                activeDuration,
+              );
+            } else {
+              cancelAnimationSafely(activeBodyAnimation);
+            }
+            settledHeightRef.current = targetHeight;
+            if (isExitingDrawer || retainsExitingBody) {
+              queueMicrotask(() => {
+                if (disposed) return;
+                if (isExitingDrawer) setExitingDrawer(null);
+                if (retainsExitingBody) setExitingBody(null);
+              });
+            }
+            return () => {
+              disposed = true;
+            };
+          }
+
+          cancelActiveHeightAnimation();
+          startHeightAnimation({
+            shell,
+            body,
+            fromHeight: clampedLiveHeight,
+            toHeight: targetHeight,
+            duration: remainingDuration,
+            easing,
+            animateBody: hasBodyAnimation,
+            fromBodyOpacity: liveBodyOpacity,
+            toBodyOpacity: bodyToOpacity,
+            retainsExitingBody,
+          });
+          return () => {
+            disposed = true;
+          };
         }
-      } else if (!active) {
+        return;
+      }
+
+      if (!isExitingDrawer) {
         settledHeightRef.current = targetHeight;
       }
       return;
     }
 
-    const shell = shellRef.current;
-    const body = bodyRef.current;
+    interruptedDragRemainingMsRef.current = null;
     const prevMeta = prevTransitionMetaRef.current;
     const isFoldTransition = isSameDrawerFoldTransition(prevMeta, transitionMeta);
-    const fromHeight = readVisualHeight(
-      shell,
-      prevTransitionKeyRef.current,
-      activeAnimationRef.current,
-      settledHeightRef.current,
+    const fromHeight = clampToMaxHeight(
+      readVisualHeight(
+        shell,
+        prevTransitionKeyRef.current,
+        activeAnimationRef.current,
+        settledHeightRef.current,
+      ),
+      maxHeight,
     );
     const fromBodyOpacity = isFoldTransition
-      ? readVisualOpacity(body, activeAnimationRef.current, transitionMeta.expanded)
+      ? readVisualOpacity(
+          body,
+          activeAnimationRef.current,
+          detachedBodyAnimationRef.current,
+          transitionMeta.expanded,
+        )
       : 1;
     const toBodyOpacity = transitionMeta.expanded ? 1 : 0;
 
     prevTransitionKeyRef.current = transitionKey;
     prevTransitionMetaRef.current = transitionMeta;
 
-    cancelActiveAnimation();
+    cancelAllAnimations();
     clearPendingHold();
 
     if (!shell || Math.abs(targetHeight - fromHeight) < 0.5) {
@@ -477,65 +699,18 @@ export function useWorkerDrawerMotion({
     // height + body opacity + chevron rotation; session/panel transitions use `panel` (260ms).
     const duration = readMotionDurationMs(isFoldTransition ? "normal" : "panel");
     const easing = readMotionEasing("standard");
-    const animation = shell.animate(
-      { height: [`${fromHeight}px`, `${targetHeight}px`] },
-      {
-        duration,
-        easing,
-        fill: "both",
-      },
-    );
-    const bodyAnimation =
-      isFoldTransition && body
-        ? body.animate(
-            { opacity: [fromBodyOpacity, toBodyOpacity] },
-            {
-              duration,
-              easing,
-              fill: "both",
-            },
-          )
-        : null;
-
-    const retainsExitingBody = exitingBody !== null;
-    const record: ActiveHeightAnimation = {
-      animation,
-      bodyAnimation,
-      from: fromHeight,
-      to: targetHeight,
+    startHeightAnimation({
+      shell,
+      body,
+      fromHeight,
+      toHeight: targetHeight,
       duration,
-      bodyFromOpacity: fromBodyOpacity,
-      bodyToOpacity: toBodyOpacity,
-      transitionKey,
-      retainsExitingBody,
-    };
-    activeAnimationRef.current = record;
-
-    animation.onfinish = () => {
-      if (activeAnimationRef.current !== record) return;
-      activeAnimationRef.current = null;
-      settledHeightRef.current = record.to;
-
-      if (record.to === 0) {
-        // Hold 0px with fill:"both" until React unmounts the exiting drawer.
-        pendingHoldAnimationRef.current = animation;
-        pendingBodyHoldAnimationRef.current = bodyAnimation;
-        setExitingDrawer(null);
-        setExitingBody(null);
-        return;
-      }
-
-      if (record.retainsExitingBody) {
-        // Hold collapsed height & faded opacity until exitingBody unmounts in the next layout pass.
-        pendingHoldAnimationRef.current = animation;
-        pendingBodyHoldAnimationRef.current = bodyAnimation;
-        setExitingBody(null);
-        return;
-      }
-
-      animation.cancel();
-      bodyAnimation?.cancel();
-    };
+      easing,
+      animateBody: isFoldTransition,
+      fromBodyOpacity,
+      toBodyOpacity,
+      retainsExitingBody: exitingBody !== null,
+    });
 
     return () => {
       disposed = true;
@@ -549,6 +724,7 @@ export function useWorkerDrawerMotion({
     headerRef,
     isDragging,
     isExitingDrawer,
+    maxHeight,
     model.kind,
     motionEnabled,
     overTenBannerRef,
@@ -562,23 +738,34 @@ export function useWorkerDrawerMotion({
 
   useEffect(() => {
     return () => {
-      cancelActiveAnimation();
+      cancelAllAnimations();
       clearPendingHold();
     };
   }, []);
 
-  const takeOverForDrag = (): number | undefined => {
+  const takeOverForDrag = (boundMaxHeight?: number): number | undefined => {
     clearPendingHold();
     const active = activeAnimationRef.current;
     if (!active) return undefined;
+    const effectiveMaxHeight = boundMaxHeight ?? maxHeight;
     const shell = shellRef.current;
-    const visualHeight = readVisualHeight(
-      shell,
-      prevTransitionKeyRef.current,
-      active,
-      settledHeightRef.current,
+    const visualHeight = clampToMaxHeight(
+      readVisualHeight(shell, prevTransitionKeyRef.current, active, settledHeightRef.current),
+      effectiveMaxHeight,
     );
-    cancelActiveAnimation();
+    interruptedDragRemainingMsRef.current = remainingAnimationDurationMs(active);
+    activeAnimationRef.current = null;
+    cancelAnimationSafely(active.animation);
+    if (active.bodyAnimation && active.bodyToOpacity === 1) {
+      detachBodyAnimation(
+        active.bodyAnimation,
+        active.bodyFromOpacity,
+        active.bodyToOpacity,
+        active.duration,
+      );
+    } else {
+      cancelAnimationSafely(active.bodyAnimation);
+    }
     settledHeightRef.current = visualHeight;
     return visualHeight;
   };

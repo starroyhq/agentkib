@@ -5,6 +5,7 @@
 }
 
 :root {
+  /* Mirrors `packages/session-ui/src/motion-tokens.css` (PR #1099, future single source). */
   --motion-instant: 0ms;
   --motion-micro: 120ms;
   --motion-fast: 150ms;

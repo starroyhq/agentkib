@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import { desktopApi } from "@/core/desktop";
 import { initializeI18n } from "@/core/i18n";
+import * as motionTokens from "@/core/motion-tokens";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 import { SessionDirectory } from "./SessionDirectory";
 import { useSessionHub } from "./SessionHubContext";
@@ -1960,5 +1961,692 @@ describe("SidebarWorkerDrawer motion & exit isolation", () => {
       /\.worker-drawer-chevron\s*\{[^}]*var\(--motion-normal\)[^}]*var\(--motion-ease-standard\)/s,
     );
     expect(drawerCss).not.toContain("260ms");
+    expect(motionTokens.MOTION_DURATION_MS).toEqual({
+      instant: 0,
+      micro: 120,
+      fast: 150,
+      normal: 180,
+      panel: 260,
+    });
+    expect(motionTokens.MOTION_NORMAL_TOKEN).toBe("--motion-normal");
+    expect(motionTokens.MOTION_EASE_STANDARD_TOKEN).toBe("--motion-ease-standard");
+    expect(motionTokens.DEFAULT_FOLD_DURATION_MS).toBe(180);
+    expect(motionTokens.DEFAULT_FOLD_EASING).toBe(SPEC_STANDARD_EASING);
+    expect(typeof motionTokens.supportsWebAnimations).toBe("function");
+    expect(typeof motionTokens.usePrefersReducedMotion).toBe("function");
+  });
+
+  it("B1: mid-flight resize retargets from live shell height without jumping and enforces upper-list ceiling during collapse/hide", () => {
+    const observers: Array<{ target: Element; callback: ResizeObserverCallback }> = [];
+    const originalResizeObserver = globalThis.ResizeObserver;
+    class FakeResizeObserver {
+      callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+      }
+      observe(target: Element) {
+        observers.push({ target, callback: this.callback });
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    let directoryHeight = 516;
+    const headerHeight = 128;
+    const treeMarginBottom = 4;
+
+    const clientHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("session-directory")) return directoryHeight;
+        if (this.classList.contains("session-directory-header")) return headerHeight;
+        return 0;
+      });
+    const offsetHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("session-directory")) return directoryHeight;
+        if (this.classList.contains("session-directory-header")) return headerHeight;
+        return 0;
+      });
+    const baseGetComputedStyle = window.getComputedStyle.bind(window);
+    const computedStyleSpy = vi
+      .spyOn(window, "getComputedStyle")
+      .mockImplementation((element: Element, pseudo?: string | null) => {
+        const style = baseGetComputedStyle(element, pseudo);
+        if (
+          element instanceof HTMLElement &&
+          element.classList.contains("session-directory-tree")
+        ) {
+          return new Proxy(style, {
+            get(target, prop) {
+              if (prop === "marginBottom") return `${treeMarginBottom}px`;
+              const value = Reflect.get(target, prop, target);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        }
+        return style;
+      });
+
+    const notifyLayout = () => {
+      act(() => {
+        for (const entry of observers) {
+          if (entry.target.matches(".session-directory")) {
+            entry.callback([{ target: entry.target } as ResizeObserverEntry], {} as ResizeObserver);
+          }
+        }
+      });
+    };
+
+    try {
+      useSessionViewStore.setState({ workerDrawerOpen: false, workerDrawerHeight: 650 });
+      const lead = makeSession({
+        id: "lead-b1",
+        title: "B1 主控",
+        orchestration: { role: "lead", workers: 2, paused: false },
+      });
+      const w1 = makeSession({
+        id: "w-b1-1",
+        title: "B1 成员 1",
+        orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+      });
+      const w2 = makeSession({
+        id: "w-b1-2",
+        title: "B1 成员 2",
+        orchestration: { role: "worker", leadId: lead.id, name: "w2" },
+      });
+      const hiddenSession = makeSession({
+        id: "hidden-b1",
+        title: "非主控会话",
+        agent: "cursor",
+        availability: "readable",
+      });
+      hub.sessions = [lead, w1, w2, hiddenSession];
+      hub.selected = lead;
+
+      const { container, rerender } = renderDirectory();
+      const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+      const toggle = within(drawer).getByRole("button", {
+        name: workerDrawerCopy["zh-CN"].title(2),
+      });
+
+      // B1-a: Expand in 516px directory (maxHeight = 204px), then widen to 716px (maxHeight = 404px)
+      // at 90/180ms when live shell height is 197.63px -> must continue from 197.63px with 0px jump.
+      fireEvent.click(toggle);
+      const expandAnim = latestHeightAnimation();
+      expect(heightFramesOf(expandAnim)).toEqual(["38px", "204px"]);
+      expandAnim.currentTime = 90;
+      const expandBodyAnim = latestOpacityAnimation();
+      if (expandBodyAnim) expandBodyAnim.currentTime = 90;
+      mockDrawerHeight(drawer, 197.63);
+
+      directoryHeight = 716;
+      notifyLayout();
+
+      expect(expandAnim.effect.setKeyframes).not.toHaveBeenCalled();
+      expect(expandAnim.cancelled).toBe(true);
+      const widenContinuation = latestHeightAnimation();
+      expect(widenContinuation).not.toBe(expandAnim);
+      expect(heightFramesOf(widenContinuation)).toEqual(["197.63px", "404px"]);
+      expect(widenContinuation.options.duration).toBe(90);
+
+      act(() => {
+        widenContinuation.finish();
+      });
+
+      // B1-b: Collapse from 404px in 716px directory, then shrink to 596px (maxHeight = 284px)
+      // at 6/180ms when live shell height is 350.61px -> must clamp immediately to 284px -> 38px.
+      mockDrawerHeight(drawer, 404);
+      fireEvent.click(toggle);
+      const collapseAnim = latestHeightAnimation();
+      const collapseBodyAnim = latestOpacityAnimation();
+      expect(heightFramesOf(collapseAnim)).toEqual(["404px", "38px"]);
+      collapseAnim.currentTime = 6;
+      if (collapseBodyAnim) collapseBodyAnim.currentTime = 6;
+      mockDrawerHeight(drawer, 350.61);
+
+      directoryHeight = 596;
+      notifyLayout();
+
+      expect(collapseAnim.cancelled).toBe(true);
+      const clampedCollapse = latestHeightAnimation();
+      expect(clampedCollapse).not.toBe(collapseAnim);
+      expect(heightFramesOf(clampedCollapse)).toEqual(["284px", "38px"]);
+      expect(clampedCollapse.options.duration).toBe(174);
+      expect(directoryHeight - (headerHeight + treeMarginBottom) - 284).toBe(180);
+
+      act(() => {
+        clampedCollapse.finish();
+      });
+      expect(drawer.querySelector("[data-worker-drawer-list]")).toBeNull();
+
+      // B1-c: Hide from 404px in 716px directory, then shrink to 596px (maxHeight = 284px)
+      // at 10/260ms when live shell height is 360px -> must clamp immediately to 284px -> 0px.
+      directoryHeight = 716;
+      notifyLayout();
+      fireEvent.click(toggle);
+      act(() => {
+        latestHeightAnimation().finish();
+      });
+      mockDrawerHeight(drawer, 404);
+
+      hub.selected = hiddenSession;
+      rerender(
+        <AppDialogProvider>
+          <SessionDirectory />
+        </AppDialogProvider>,
+      );
+      const hideAnim = latestHeightAnimation();
+      expect(heightFramesOf(hideAnim)).toEqual(["404px", "0px"]);
+      expect(hideAnim.options.duration).toBe(SPEC_PANEL_DURATION_MS);
+      hideAnim.currentTime = 10;
+      mockDrawerHeight(drawer, 360);
+
+      directoryHeight = 596;
+      notifyLayout();
+
+      expect(hideAnim.cancelled).toBe(true);
+      const clampedHide = latestHeightAnimation();
+      expect(clampedHide).not.toBe(hideAnim);
+      expect(heightFramesOf(clampedHide)).toEqual(["284px", "0px"]);
+      expect(clampedHide.options.duration).toBe(SPEC_PANEL_DURATION_MS - 10);
+
+      act(() => {
+        clampedHide.finish();
+      });
+      expect(container.querySelector("[data-worker-drawer]")).toBeNull();
+    } finally {
+      computedStyleSpy.mockRestore();
+      offsetHeightSpy.mockRestore();
+      clientHeightSpy.mockRestore();
+      vi.stubGlobal("ResizeObserver", originalResizeObserver);
+    }
+  });
+
+  it("B2: drag takeover during expand preserves live height (<120px and normal mid-flight), avoids opacity snap, resumes smoothly on zero-move release with zero write, and commits real drags", () => {
+    const observers: Array<{ target: Element; callback: ResizeObserverCallback }> = [];
+    const originalResizeObserver = globalThis.ResizeObserver;
+    class FakeResizeObserver {
+      callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+      }
+      observe(target: Element) {
+        observers.push({ target, callback: this.callback });
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    const directoryHeight = 716;
+    const headerHeight = 128;
+    const treeMarginBottom = 4;
+
+    const clientHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("session-directory")) return directoryHeight;
+        if (this.classList.contains("session-directory-header")) return headerHeight;
+        return 0;
+      });
+    const offsetHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("session-directory")) return directoryHeight;
+        if (this.classList.contains("session-directory-header")) return headerHeight;
+        return 0;
+      });
+    const baseGetComputedStyle = window.getComputedStyle.bind(window);
+    const computedStyleSpy = vi
+      .spyOn(window, "getComputedStyle")
+      .mockImplementation((element: Element, pseudo?: string | null) => {
+        const style = baseGetComputedStyle(element, pseudo);
+        if (
+          element instanceof HTMLElement &&
+          element.classList.contains("session-directory-tree")
+        ) {
+          return new Proxy(style, {
+            get(target, prop) {
+              if (prop === "marginBottom") return `${treeMarginBottom}px`;
+              const value = Reflect.get(target, prop, target);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        }
+        return style;
+      });
+
+    try {
+      useSessionViewStore.setState({ workerDrawerOpen: false, workerDrawerHeight: 650 });
+      localStorage.setItem("agentkib.worker-drawer-height", "650");
+      const lead = makeSession({
+        id: "lead-b2",
+        title: "B2 主控",
+        orchestration: { role: "lead", workers: 2, paused: false },
+      });
+      const w1 = makeSession({
+        id: "w-b2-1",
+        title: "B2 成员 1",
+        orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+      });
+      const w2 = makeSession({
+        id: "w-b2-2",
+        title: "B2 成员 2",
+        orchestration: { role: "worker", leadId: lead.id, name: "w2" },
+      });
+      hub.sessions = [lead, w1, w2];
+      hub.selected = lead;
+
+      const { container } = renderDirectory();
+      const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+      const surface = drawer.querySelector<HTMLElement>(".worker-drawer")!;
+      const toggle = within(drawer).getByRole("button", {
+        name: workerDrawerCopy["zh-CN"].title(2),
+      });
+
+      // Group 1: Takeover at < 120px (92.38px at 6ms) + zero-move release.
+      fireEvent.click(toggle);
+      const expand1 = latestHeightAnimation();
+      const bodyFade1 = latestOpacityAnimation()!;
+      expect(heightFramesOf(expand1)).toEqual(["38px", "404px"]);
+      expand1.currentTime = 6;
+      bodyFade1.currentTime = 6;
+      mockDrawerHeight(drawer, 92.38);
+
+      const separator = within(drawer).getByRole("separator", {
+        name: workerDrawerCopy["zh-CN"].resizeLabel,
+      });
+      fireEvent.pointerDown(separator, { button: 0, clientY: 500 });
+      expect(surface.style.height).toBe("92.38px");
+      expect(expand1.cancelled).toBe(true);
+      expect(bodyFade1.cancelled).toBe(false);
+
+      fireEvent.pointerUp(window, { clientY: 500 });
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(650);
+      expect(localStorage.getItem("agentkib.worker-drawer-height")).toBe("650");
+      const resume1 = latestHeightAnimation();
+      expect(resume1).not.toBe(expand1);
+      expect(heightFramesOf(resume1)).toEqual(["92.38px", "404px"]);
+      expect(resume1.options.duration).toBe(174);
+      expect(resume1.options.easing).toBe(SPEC_STANDARD_EASING);
+
+      act(() => {
+        resume1.finish();
+        bodyFade1.finish();
+      });
+      expect(surface.style.height).toBe("404px");
+
+      // Group 2: Takeover at normal in-flight height (246.66px at 28ms) + zero-move release.
+      mockDrawerHeight(drawer, 404);
+      fireEvent.click(toggle);
+      act(() => {
+        latestHeightAnimation().finish();
+      });
+      fireEvent.click(toggle);
+      const expand2 = latestHeightAnimation();
+      const bodyFade2 = latestOpacityAnimation()!;
+      expand2.currentTime = 28;
+      bodyFade2.currentTime = 28;
+      mockDrawerHeight(drawer, 246.66);
+
+      const separator2 = within(drawer).getByRole("separator", {
+        name: workerDrawerCopy["zh-CN"].resizeLabel,
+      });
+      fireEvent.pointerDown(separator2, { button: 0, clientY: 500 });
+      expect(surface.style.height).toBe("246.66px");
+      expect(bodyFade2.cancelled).toBe(false);
+
+      fireEvent.pointerUp(window, { clientY: 500 });
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(650);
+      expect(localStorage.getItem("agentkib.worker-drawer-height")).toBe("650");
+      const resume2 = latestHeightAnimation();
+      expect(resume2).not.toBe(expand2);
+      expect(heightFramesOf(resume2)).toEqual(["246.66px", "404px"]);
+      expect(resume2.options.duration).toBe(152);
+
+      act(() => {
+        resume2.finish();
+        bodyFade2.finish();
+      });
+
+      // Group 3: Real drag displacement from < 120px (92.38px) tracks 1:1 and commits cleanly,
+      // and real drag downward from 246.66px commits the new height.
+      mockDrawerHeight(drawer, 404);
+      fireEvent.click(toggle);
+      act(() => {
+        latestHeightAnimation().finish();
+      });
+      fireEvent.click(toggle);
+      const expand3 = latestHeightAnimation();
+      expand3.currentTime = 6;
+      mockDrawerHeight(drawer, 92.38);
+
+      const separator3 = within(drawer).getByRole("separator", {
+        name: workerDrawerCopy["zh-CN"].resizeLabel,
+      });
+      fireEvent.pointerDown(separator3, { button: 0, clientY: 500 });
+      expect(surface.style.height).toBe("92.38px");
+      fireEvent.pointerMove(window, { clientY: 485 }); // +15px -> 107.38px (still < 120px, no jump)
+      expect(surface.style.height).toBe("107.38px");
+      fireEvent.pointerMove(window, { clientY: 360 }); // +140px -> 232.38px
+      expect(surface.style.height).toBe("232.38px");
+      fireEvent.pointerUp(window, { clientY: 360 });
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(232);
+      expect(localStorage.getItem("agentkib.worker-drawer-height")).toBe("232");
+      expect(surface.style.height).toBe("232px");
+
+      // Also verify real downward drag from normal in-flight height 246.66px.
+      useSessionViewStore.getState().setWorkerDrawerHeight(650);
+      mockDrawerHeight(drawer, 404);
+      fireEvent.click(toggle);
+      act(() => {
+        latestHeightAnimation().finish();
+      });
+      fireEvent.click(toggle);
+      const expand4 = latestHeightAnimation();
+      expand4.currentTime = 28;
+      mockDrawerHeight(drawer, 246.66);
+
+      const separator4 = within(drawer).getByRole("separator", {
+        name: workerDrawerCopy["zh-CN"].resizeLabel,
+      });
+      fireEvent.pointerDown(separator4, { button: 0, clientY: 500 });
+      fireEvent.pointerMove(window, { clientY: 550 }); // -50px -> 196.66px
+      expect(surface.style.height).toBe("196.66px");
+      fireEvent.pointerUp(window, { clientY: 550 });
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(197);
+      expect(surface.style.height).toBe("197px");
+    } finally {
+      computedStyleSpy.mockRestore();
+      offsetHeightSpy.mockRestore();
+      clientHeightSpy.mockRestore();
+      vi.stubGlobal("ResizeObserver", originalResizeObserver);
+    }
+  });
+
+  it("B3: same-team collapse and source removal cancel active worker remove drag on both retained-exiting-node and reduced-motion paths", () => {
+    const runCollapseCase = (reduce: boolean) => {
+      cleanup();
+      animations = [];
+      reducedMotion = reduce;
+      useSessionViewStore.setState({ workerDrawerOpen: true, workerDrawerHeight: 240 });
+      claudeRequest.mockClear();
+
+      const lead = makeSession({
+        id: `lead-b3-${reduce ? "reduced" : "motion"}`,
+        title: "B3 主控",
+        orchestration: { role: "lead", workers: 2, paused: false },
+      });
+      const w1 = makeSession({
+        id: `w-b3-1-${reduce ? "reduced" : "motion"}`,
+        title: "待移除成员 1",
+        orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+      });
+      const w2 = makeSession({
+        id: `w-b3-2-${reduce ? "reduced" : "motion"}`,
+        title: "待移除成员 2",
+        orchestration: { role: "worker", leadId: lead.id, name: "w2" },
+      });
+      hub.sessions = [lead, w1, w2];
+      hub.selected = lead;
+
+      const { container } = renderDirectory();
+      const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+      const treeViewport = container.querySelector<HTMLElement>(".session-directory-tree")!;
+      const workerRow = within(drawer)
+        .getByText("待移除成员 1")
+        .closest<HTMLElement>("[draggable='true']")!;
+      const toggle = within(drawer).getByRole("button", {
+        name: workerDrawerCopy["zh-CN"].title(2),
+      });
+
+      const dt = {
+        effectAllowed: "all",
+        dropEffect: "none",
+        setData: vi.fn(),
+        getData: vi.fn(() => ""),
+        types: [] as string[],
+      };
+
+      fireEvent.dragStart(workerRow, { dataTransfer: dt });
+      fireEvent.dragOver(treeViewport, { dataTransfer: dt });
+      expect(treeViewport.getAttribute("data-worker-remove-drop")).toBe("active");
+      expect(container.querySelector("[data-worker-remove-banner]")).not.toBeNull();
+
+      // Collapse the same team's drawer while dragging.
+      fireEvent.click(toggle);
+
+      // Remove-drag indicator and active state must be cleared immediately on collapse.
+      expect(treeViewport.getAttribute("data-worker-remove-drop")).toBeNull();
+      expect(container.querySelector("[data-worker-remove-banner]")).toBeNull();
+
+      if (!reduce) {
+        // Exiting row is still mounted and inert during animation; firing dragend or drop must not leave or trigger removal.
+        const exitingList = drawer.querySelector("[data-worker-drawer-list]");
+        expect(exitingList).not.toBeNull();
+        fireEvent.dragEnd(workerRow, { dataTransfer: dt });
+        fireEvent.drop(treeViewport, { dataTransfer: dt });
+        act(() => {
+          latestHeightAnimation().finish();
+        });
+      } else {
+        // Reduced motion unmounts body immediately (0 animations).
+        expect(animations).toHaveLength(0);
+        expect(drawer.querySelector("[data-worker-drawer-list]")).toBeNull();
+        fireEvent.drop(treeViewport, { dataTransfer: dt });
+      }
+
+      expect(treeViewport.getAttribute("data-worker-remove-drop")).toBeNull();
+      expect(container.querySelector("[data-worker-remove-banner]")).toBeNull();
+      expect(
+        claudeRequest.mock.calls.some(
+          ([params]) => (params as Record<string, unknown>)?.operation === "lead-remove-worker",
+        ),
+      ).toBe(false);
+    };
+
+    runCollapseCase(false);
+    runCollapseCase(true);
+
+    // Also verify: if the dragged worker disappears from model.workers while drawer stays open,
+    // remove-drag state clears immediately and upper drop does nothing.
+    cleanup();
+    animations = [];
+    reducedMotion = false;
+    useSessionViewStore.setState({ workerDrawerOpen: true, workerDrawerHeight: 240 });
+    claudeRequest.mockClear();
+
+    const lead = makeSession({
+      id: "lead-b3-source-gone",
+      title: "B3 源行消失主控",
+      orchestration: { role: "lead", workers: 2, paused: false },
+    });
+    const w1 = makeSession({
+      id: "w-b3-gone-1",
+      title: "消失成员 1",
+      orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+    });
+    const w2 = makeSession({
+      id: "w-b3-gone-2",
+      title: "保留成员 2",
+      orchestration: { role: "worker", leadId: lead.id, name: "w2" },
+    });
+    hub.sessions = [lead, w1, w2];
+    hub.selected = lead;
+
+    const { container, rerender } = renderDirectory();
+    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+    const treeViewport = container.querySelector<HTMLElement>(".session-directory-tree")!;
+    const workerRow = within(drawer)
+      .getByText("消失成员 1")
+      .closest<HTMLElement>("[draggable='true']")!;
+    const dt = {
+      effectAllowed: "all",
+      dropEffect: "none",
+      setData: vi.fn(),
+      getData: vi.fn(() => ""),
+      types: [] as string[],
+    };
+
+    fireEvent.dragStart(workerRow, { dataTransfer: dt });
+    fireEvent.dragOver(treeViewport, { dataTransfer: dt });
+    expect(treeViewport.getAttribute("data-worker-remove-drop")).toBe("active");
+
+    hub.sessions = [lead, w2];
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(treeViewport.getAttribute("data-worker-remove-drop")).toBeNull();
+    expect(container.querySelector("[data-worker-remove-banner]")).toBeNull();
+    fireEvent.drop(treeViewport, { dataTransfer: dt });
+    expect(
+      claudeRequest.mock.calls.some(
+        ([params]) => (params as Record<string, unknown>)?.operation === "lead-remove-worker",
+      ),
+    ).toBe(false);
+  });
+
+  it("B4: resize drag binds active pointerId, ignores foreign pointers, and aborts cleanly on lostpointercapture", () => {
+    const originalResizeObserver = globalThis.ResizeObserver;
+    class FakeResizeObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    const directoryHeight = 716;
+    const headerHeight = 128;
+    const treeMarginBottom = 4;
+
+    const clientHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("session-directory")) return directoryHeight;
+        if (this.classList.contains("session-directory-header")) return headerHeight;
+        return 0;
+      });
+    const offsetHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("session-directory")) return directoryHeight;
+        if (this.classList.contains("session-directory-header")) return headerHeight;
+        return 0;
+      });
+    const baseGetComputedStyle = window.getComputedStyle.bind(window);
+    const computedStyleSpy = vi
+      .spyOn(window, "getComputedStyle")
+      .mockImplementation((element: Element, pseudo?: string | null) => {
+        const style = baseGetComputedStyle(element, pseudo);
+        if (
+          element instanceof HTMLElement &&
+          element.classList.contains("session-directory-tree")
+        ) {
+          return new Proxy(style, {
+            get(target, prop) {
+              if (prop === "marginBottom") return `${treeMarginBottom}px`;
+              const value = Reflect.get(target, prop, target);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+        }
+        return style;
+      });
+
+    const dispatchPointer = (
+      target: EventTarget,
+      type: string,
+      props: { pointerId: number; button?: number; clientY?: number },
+    ) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(event, {
+        pointerId: { value: props.pointerId },
+        button: { value: props.button ?? 0 },
+        clientY: { value: props.clientY ?? 0 },
+      });
+      act(() => {
+        target.dispatchEvent(event);
+      });
+    };
+
+    try {
+      useSessionViewStore.setState({ workerDrawerOpen: true, workerDrawerHeight: 650 });
+      const lead = makeSession({
+        id: "lead-b4",
+        title: "B4 主控",
+        orchestration: { role: "lead", workers: 2, paused: false },
+      });
+      const w1 = makeSession({
+        id: "w-b4-1",
+        title: "B4 成员 1",
+        orchestration: { role: "worker", leadId: lead.id, name: "w1" },
+      });
+      hub.sessions = [lead, w1];
+      hub.selected = lead;
+
+      const { container } = renderDirectory();
+      const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
+      const surface = drawer.querySelector<HTMLElement>(".worker-drawer")!;
+      const separator = within(drawer).getByRole("separator", {
+        name: workerDrawerCopy["zh-CN"].resizeLabel,
+      });
+
+      const capturedIds = new Set<number>();
+      const setPointerCapture = vi.fn((id: number) => {
+        capturedIds.add(id);
+      });
+      const releasePointerCapture = vi.fn((id: number) => {
+        capturedIds.delete(id);
+      });
+      const hasPointerCapture = vi.fn((id: number) => capturedIds.has(id));
+      Object.defineProperties(separator, {
+        setPointerCapture: { configurable: true, value: setPointerCapture },
+        releasePointerCapture: { configurable: true, value: releasePointerCapture },
+        hasPointerCapture: { configurable: true, value: hasPointerCapture },
+      });
+
+      expect(surface.style.height).toBe("404px");
+
+      // Pointer 1 drags 404 -> 304px.
+      dispatchPointer(separator, "pointerdown", { pointerId: 1, button: 0, clientY: 500 });
+      expect(setPointerCapture).toHaveBeenCalledWith(1);
+      dispatchPointer(window, "pointermove", { pointerId: 1, clientY: 600 });
+      expect(surface.style.height).toBe("304px");
+
+      // Pointer 2 events (down, move, up, cancel, lostpointercapture) MUST NOT commit or disturb Pointer 1.
+      dispatchPointer(separator, "pointerdown", { pointerId: 2, button: 0, clientY: 520 });
+      dispatchPointer(window, "pointermove", { pointerId: 2, clientY: 700 });
+      dispatchPointer(window, "pointerup", { pointerId: 2, clientY: 700 });
+      dispatchPointer(window, "pointercancel", { pointerId: 2, clientY: 700 });
+      dispatchPointer(separator, "lostpointercapture", { pointerId: 2 });
+      expect(surface.style.height).toBe("304px");
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(650);
+
+      // Pointer 1 still owns the drag and moves to 284px.
+      dispatchPointer(window, "pointermove", { pointerId: 1, clientY: 620 });
+      expect(surface.style.height).toBe("284px");
+
+      // Pointer 1 losing capture aborts without writing a saved height.
+      dispatchPointer(separator, "lostpointercapture", { pointerId: 1 });
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(650);
+
+      // Fresh Pointer 1 drag commits on Pointer 1's own pointerup and releases capture.
+      dispatchPointer(separator, "pointerdown", { pointerId: 1, button: 0, clientY: 500 });
+      dispatchPointer(window, "pointermove", { pointerId: 1, clientY: 600 });
+      expect(surface.style.height).toBe("304px");
+      dispatchPointer(window, "pointerup", { pointerId: 1, clientY: 600 });
+      expect(useSessionViewStore.getState().workerDrawerHeight).toBe(304);
+      expect(releasePointerCapture).toHaveBeenCalledWith(1);
+    } finally {
+      computedStyleSpy.mockRestore();
+      offsetHeightSpy.mockRestore();
+      clientHeightSpy.mockRestore();
+      vi.stubGlobal("ResizeObserver", originalResizeObserver);
+    }
   });
 });

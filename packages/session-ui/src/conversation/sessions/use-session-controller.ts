@@ -1115,8 +1115,8 @@ export function useSessionController<Words extends ControllerWords>(
                 messageValue.current,
               );
               setNotice(presentation.notice, reason, presentation.source);
-              if (presentation.clearDraft || presentation.restored)
-                setMessage(presentation.clearDraft ? "" : presentation.restored);
+              if (presentation.clearDraft) setMessage("");
+              else if (presentation.restored !== undefined) setMessage(presentation.restored);
               if (result.status === "accepted") receipt.current = presentation.receipt;
             }
           } catch (error) {

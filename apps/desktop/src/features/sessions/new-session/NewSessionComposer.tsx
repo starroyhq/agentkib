@@ -25,6 +25,10 @@ import {
   composerGoalCopy,
   ComposerGoalFields,
   ComposerPrimaryAction,
+  continuedFirstMessageCopy,
+  DEFAULT_NEW_SESSION_AGENT,
+  HistoryReferenceChips,
+  SessionPlatformProvider,
   SessionComposerToolbar,
   fillCopy,
   NEW_SESSION_AGENTS,
@@ -34,6 +38,7 @@ import {
   useLocalComposerAttachments,
   useNewSessionModel,
   sessionCreationDescription,
+  sessionDegradationEntry,
   isNewSessionPermissionFailure,
   useNewSessionPermission,
   newSessionPermissionFallbackTitle,
@@ -44,6 +49,8 @@ import {
   slashCommandCopy,
   useNewSessionAdd,
   useNewSessionComposerDraft,
+  useSessionContinuationBlocked,
+  claimSessionContinuation,
   useSlashCommandMenu,
   offerNewSessionDraft,
   keepNewSessionDraftUnsent,
@@ -72,7 +79,10 @@ import { cn } from "cn";
 import { sessionCopy, sessionReason } from "../conversation/session-copy";
 import { composerLayoutCopy, DelayedSpinner } from "@agentkib/session-ui";
 import { Dialog } from "../conversation/components/dialog";
-import { readDesktopClipboardFiles } from "../conversation/session-platform";
+import {
+  readDesktopClipboardFiles,
+  useDesktopSessionPlatform,
+} from "../conversation/session-platform";
 import { sessionMessageFits, sessionMessageLimit } from "@agentkib/runtime-protocol";
 import { desktopNewSessionDraft } from "./desktop-new-session-draft";
 import { defaultDesktopNewSessionAgent } from "./desktop-new-session-entry";
@@ -90,6 +100,8 @@ export interface NewSessionComposerProps {
   notInstalled?: ReadonlySet<string>;
   /** The workspace and Agent to start from; otherwise the ones the last new session used. */
   initial?: Partial<NewSessionTarget>;
+  continuedDraft?: NewSessionDraftStore;
+  onContinuedDraftConsumed?: () => void;
   editorRef?: Ref<HTMLTextAreaElement>;
   /** Opens the new session, or reports why the wait ended. */
   onCreated: (sessionId: string) => Promise<NewSessionOpenResult | void> | void;
@@ -104,34 +116,40 @@ export interface NewSessionComposerProps {
  * so a message that cannot go out stays there as the draft.
  */
 export function NewSessionComposer(props: NewSessionComposerProps) {
-  const { workspaces, notInstalled, onCreated, onAddWorkspace, onOpenSettings } = props;
+  const { workspaces, notInstalled, onCreated, onAddWorkspace, onOpenSettings, continuedDraft } =
+    props;
   const { locale, localizeMessage, tr } = useI18n();
   const copy = newSessionCopy(locale);
-  const store = desktopNewSessionDraft;
+  const store = continuedDraft ?? desktopNewSessionDraft;
   const {
     snapshot,
     setText,
     setFiles,
     setPlanning: setStartupPlanning,
   } = useNewSessionComposerDraft(store);
+  const continuationBlocked = useSessionContinuationBlocked(continuedDraft);
   const [savedTarget] = useState(readNewSessionTarget);
   const [initial] = useState(props.initial);
   const target = snapshot.draft.target;
   const connection = useDesktopNewSessionAccess();
-  const agent = defaultDesktopNewSessionAgent(
-    [target?.agent, initial?.agent, savedTarget?.agent],
-    notInstalled,
-    connection.access?.disabledSessionProviders,
-  );
+  const platform = useDesktopSessionPlatform(connection.client);
+  const agent = continuedDraft
+    ? (target?.agent ?? DEFAULT_NEW_SESSION_AGENT)
+    : defaultDesktopNewSessionAgent(
+        [target?.agent, initial?.agent, savedTarget?.agent],
+        notInstalled,
+        connection.access?.disabledSessionProviders,
+      );
   const agentNotInstalled = notInstalled?.has(agent) === true;
   const missingAgentReason = NEW_SESSION_AGENTS.every((item) => notInstalled?.has(item))
     ? copy.noInstalledAgent
     : `${AGENT_LABELS[agent]} · ${copy.notInstalled}`;
-  const workspace =
-    [target?.workspaceId, initial?.workspaceId, savedTarget?.workspaceId]
-      .map((candidate) => workspaces.find((item) => item.id === candidate))
-      .find(Boolean) ?? recentContinuationWorkspaces(workspaces as WorkspaceSummary[], 1)[0];
-  const { text, files, additions, planning = false } = snapshot.draft;
+  const workspace = continuedDraft
+    ? workspaces.find((item) => item.id === target?.workspaceId)
+    : ([target?.workspaceId, initial?.workspaceId, savedTarget?.workspaceId]
+        .map((candidate) => workspaces.find((item) => item.id === candidate))
+        .find(Boolean) ?? recentContinuationWorkspaces(workspaces as WorkspaceSummary[], 1)[0]);
+  const { text, files, historyReferences, additions, planning = false } = snapshot.draft;
   useLayoutEffect(() => {
     if (
       connection.access === undefined ||
@@ -155,6 +173,11 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     promptAtCreate: boolean;
     target: NewSessionTarget;
   };
+  function consume(submission: Submission) {
+    submission.store.consume(submission.snapshot, submission.draft);
+    if (submission.store === continuedDraft && !submission.store.read().draft.target)
+      props.onContinuedDraftConsumed?.();
+  }
   // The composer stays busy until the new session opens.
   const handOff = async (sessionId: string, submission: Submission, active: boolean) => {
     rememberNewSessionTarget(submission.target);
@@ -163,15 +186,14 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       : offerNewSessionDraft(sessionId, submission.draft);
     if (!active) {
       keepNewSessionDraftUnsent(sessionId);
-      submission.store.consume(submission.snapshot, submission.draft);
+      consume(submission);
       return;
     }
     setSending(true);
     try {
       const timedOut = (await onCreated(sessionId)) === "timed-out";
       setSessionNotListed(timedOut);
-      if (!timedOut || !reclaimDraft?.())
-        submission.store.consume(submission.snapshot, submission.draft);
+      if (!timedOut || !reclaimDraft?.()) consume(submission);
     } finally {
       setSending(false);
     }
@@ -181,6 +203,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     agent,
     workspaceId: workspace?.id,
     locale,
+    continuedDraft,
     readOptions: !agentNotInstalled,
   });
   const options = session.optionsData;
@@ -304,6 +327,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
   const goalNeedsMessage = !!goal && !hasMessage && planning && planField === "mode";
   const sendLabel = goal && !hasMessage ? sessionCopy[locale].goalCreate : copy.send;
   const canSend =
+    (!continuedDraft || (!!target?.agent && promptAtCreate && !continuationBlocked)) &&
     !agentNotInstalled &&
     sessionMessageFits(
       text.trim(),
@@ -321,12 +345,11 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     (!goal || goalsAllowed) &&
     !goalNeedsMessage &&
     (acceptsAttachments || files.length === 0) &&
+    !historyReferences?.length &&
     (hasMessage || !!goal);
 
   async function send() {
     if (!canSend || !workspace) return;
-    setSending(true);
-    setSessionNotListed(false);
     const fields = newSessionCreateFields(
       {
         agent,
@@ -355,12 +378,20 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
         ...(goal ? { goal } : {}),
       },
     };
+    const continuation = continuedDraft
+      ? claimSessionContinuation(continuedDraft, snapshot, submission.target)
+      : undefined;
+    if (continuedDraft && !continuation) return;
+    setSending(true);
+    setSessionNotListed(false);
     try {
       await session.create(
         promptAtCreate ? { ...fields, prompt: text } : fields,
         (sessionId, active) => handOff(sessionId, submission, active),
+        continuation,
       );
     } finally {
+      continuation?.cancelUnsent();
       setSending(false);
     }
   }
@@ -413,7 +444,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
       {terminalNote && terminalNote.detail === terminalDetail && (
         <span className="mt-1 block">{terminalNote.text}</span>
       )}
-      {session.failure.detail && (
+      {session.failure.detail && !sessionDegradationEntry(agent) && (
         <Disclosure className="mt-1">
           <DisclosureSummary>{copy.details}</DisclosureSummary>
           <code className="break-all">{session.failure.detail}</code>
@@ -446,7 +477,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     <Notice tone="muted">{sessionCopy[locale].limit}</Notice>
   ) : null;
 
-  if (!workspaces.length)
+  if (!workspaces.length && !continuedDraft)
     return (
       <section className="grid justify-items-start gap-2 rounded-2xl border border-dashed border-border bg-card p-5">
         <FolderPlus className="size-5 text-muted-foreground" aria-hidden />
@@ -467,50 +498,61 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     <section aria-label={copy.newSession} className="@container grid w-full gap-2">
       {notice}
       <div className="flex min-w-0 items-center gap-1">
-        <WorkspacePicker
-          workspaces={workspaces}
-          selected={workspace?.id}
-          side={side}
-          disabled={locked}
-          onSelect={selectWorkspace}
-          onAdd={() => void addWorkspace()}
-        />
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={<Button variant="ghost" className={chip} disabled={locked} />}
-            aria-label={`${copy.agent}: ${AGENT_LABELS[agent]}`}
-          >
+        {continuedDraft ? (
+          <span className="flex min-w-0 items-center gap-1.5 px-2.5 text-sm text-muted-foreground">
+            <Folder className="size-3.5 shrink-0" aria-hidden />
+            <span className="truncate">{workspace?.name ?? copy.workspace}</span>
             <AgentIcon agent={agent} compact />
-            <span className="truncate @max-[28rem]:sr-only">{AGENT_LABELS[agent]}</span>
-            {unavailableReason && (
-              <TriangleAlert className="size-3.5 shrink-0 text-amber-600" aria-hidden />
-            )}
-            <ChevronDown className="size-3.5 shrink-0" aria-hidden />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent className="w-60">
-            {NEW_SESSION_AGENTS.filter((item) => !sessionProviderPolicyDisabled(session, item)).map(
-              (item) => (
-                <DropdownMenuItem
-                  key={item}
-                  disabled={notInstalled?.has(item) || !!session.disabledSessionProviders?.[item]}
-                  onClick={() => {
-                    if (item === agent) return;
-                    store.selectTarget({ agent: item, workspaceId: workspace?.id ?? "" });
-                    sessionModel.reset();
-                    permission.reset();
-                    setStartupPlanning(false);
-                    setAgentPreset(undefined);
-                    setAddMenuOpen(false);
-                  }}
-                >
-                  <AgentIcon agent={item} compact />
-                  <span className="min-w-0 flex-1 truncate">{AGENT_LABELS[item]}</span>
-                  {item === agent && <Check className="size-4" aria-hidden />}
-                </DropdownMenuItem>
-              ),
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
+            <span>{AGENT_LABELS[agent]}</span>
+          </span>
+        ) : (
+          <>
+            <WorkspacePicker
+              workspaces={workspaces}
+              selected={workspace?.id}
+              side={side}
+              disabled={locked}
+              onSelect={selectWorkspace}
+              onAdd={() => void addWorkspace()}
+            />
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={<Button variant="ghost" className={chip} disabled={locked} />}
+                aria-label={`${copy.agent}: ${AGENT_LABELS[agent]}`}
+              >
+                <AgentIcon agent={agent} compact />
+                <span className="truncate @max-[28rem]:sr-only">{AGENT_LABELS[agent]}</span>
+                {unavailableReason && (
+                  <TriangleAlert className="size-3.5 shrink-0 text-amber-600" aria-hidden />
+                )}
+                <ChevronDown className="size-3.5 shrink-0" aria-hidden />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent className="w-60">
+                {NEW_SESSION_AGENTS.filter(
+                  (item) => !sessionProviderPolicyDisabled(session, item),
+                ).map((item) => (
+                  <DropdownMenuItem
+                    key={item}
+                    disabled={notInstalled?.has(item) || !!session.disabledSessionProviders?.[item]}
+                    onClick={() => {
+                      if (item === agent) return;
+                      store.selectTarget({ agent: item, workspaceId: workspace?.id ?? "" });
+                      sessionModel.reset();
+                      permission.reset();
+                      setStartupPlanning(false);
+                      setAgentPreset(undefined);
+                      setAddMenuOpen(false);
+                    }}
+                  >
+                    <AgentIcon agent={item} compact />
+                    <span className="min-w-0 flex-1 truncate">{AGENT_LABELS[item]}</span>
+                    {item === agent && <Check className="size-4" aria-hidden />}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </>
+        )}
         {showPresets && presets.length > 0 && (
           <DropdownMenu>
             <DropdownMenuTrigger
@@ -577,6 +619,29 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
         afterEditor={slash.menu}
         beforeEditor={
           <>
+            {continuedDraft && (!!files.length || !!historyReferences?.length) && (
+              <p role="status" className="px-2 text-xs text-muted-foreground">
+                {continuedFirstMessageCopy(locale)}
+              </p>
+            )}
+            {!!historyReferences?.length && (
+              <SessionPlatformProvider platform={platform}>
+                <HistoryReferenceChips
+                  access={connection.access ?? undefined}
+                  locale={locale}
+                  references={historyReferences}
+                  message={text}
+                  disabled={locked}
+                  onRemove={(removed) =>
+                    store.update((draft) => ({
+                      historyReferences: draft.historyReferences?.filter(
+                        (entry) => entry !== removed,
+                      ),
+                    }))
+                  }
+                />
+              </SessionPlatformProvider>
+            )}
             <ComposerAttachmentStrip
               items={localAttachments.items}
               copy={{

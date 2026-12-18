@@ -182,6 +182,32 @@ export {
   SessionReader,
   type ReaderContextUsageProps,
 } from "./conversation/sessions/session-reader";
+export {
+  sessionDegradationEntry,
+  sessionDegradationAuthority,
+  hasMetadataOnlySessionHistory,
+  type SessionDegradationDraft,
+} from "./agents/session-degradation";
+export {
+  sessionDegradationMemory,
+  clearSessionDegradationScope,
+  continueFromMetadataOnlyHistory,
+} from "./conversation/sessions/session-control-notice";
+export {
+  claimSessionContinuation,
+  consumeSessionContinuation,
+  openSessionContinuation,
+  readSessionContinuation,
+  sessionContinuationToken,
+  useSessionContinuationBlocked,
+  type SessionContinuationClaim,
+  type ContinueInNewSession,
+} from "./session-continuation-drafts";
+export {
+  MetadataOnlySessionHistory,
+  SessionDegradationSlot,
+  type ComposerDegradation,
+} from "./agents/session-degradation-slot";
 export { ClaudeBackgroundSetting } from "./agents/claude-code/claude-background-setting";
 export { ClaudeBridgePanel } from "./agents/claude-code/claude-bridge-panel";
 export { DevinTurnNotice } from "./agents/devin/turn-notice";
@@ -676,7 +702,11 @@ export {
   SessionComposerInput,
 } from "./session-composer-input";
 export { SessionComposerToolbar } from "./session-composer-toolbar";
-export { createComposerAttachmentDrafts, useComposerAttachments } from "./use-composer-attachments";
+export {
+  composerAttachmentDraftKey,
+  createComposerAttachmentDrafts,
+  useComposerAttachments,
+} from "./use-composer-attachments";
 export {
   AttachmentFilename,
   AttachmentTypeIcon,
@@ -741,9 +771,13 @@ export {
 
 export {
   createNewSessionDraftStore,
+  continuedFirstMessageCopy,
   useNewSessionComposerDraft,
   trackNewSessionDraftReceipt,
   takeNewSessionDraftReceipt,
+  isConfirmedNewSessionCreate,
+  isConfirmedNewSessionCreateRefusal,
+  settleNewSessionCreateReceipt,
   type NewSessionComposerDraft,
   type NewSessionDraftStore,
 } from "./new-session-composer-draft";

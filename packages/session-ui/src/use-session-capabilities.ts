@@ -33,16 +33,20 @@ export function useSessionCapabilities({
   client,
   selected,
   agent,
+  workspaceId,
   access,
   live,
   epoch,
+  revisionBound,
 }: {
   client: WebClient;
   selected: string;
   agent: string | undefined;
+  workspaceId?: string | null;
   access: Access | undefined;
   live: Live | undefined;
   epoch: number;
+  revisionBound?: boolean;
 }) {
   const owner = live?.sessionId === selected ? live.execution?.owner : undefined;
   const identity =
@@ -50,23 +54,22 @@ export function useSessionCapabilities({
       ? JSON.stringify([
           selected,
           agent,
+          workspaceId,
           capabilityAccessBinding(access),
+          access.accountLogin?.accountId,
+          access.accountLogin?.bound,
+          live?.sessionId === selected,
+          live?.runtimeBootId,
           live?.executionMode,
           live?.connectionGeneration,
           owner,
         ])
       : "";
-  const [visit, setVisit] = useState({ identity, client, version: 0 });
-  const currentVisit =
-    visit.identity === identity && visit.client === client
-      ? visit
-      : { identity, client, version: visit.version + 1 };
-  if (currentVisit !== visit) setVisit(currentVisit);
-  const binding = identity ? JSON.stringify([identity, currentVisit.version]) : "";
   const mode = live?.sessionId === selected ? live.executionMode : undefined;
-  const key = JSON.stringify([
-    binding,
+  const runtime = live?.sessionId === selected ? live.runtimeBootId : undefined;
+  const query = JSON.stringify([
     epoch,
+    revisionBound ? live?.revision : undefined,
     live?.status,
     live?.reason,
     live?.sendEnabled,
@@ -74,12 +77,22 @@ export function useSessionCapabilities({
     live?.approvals.some((item) => item.supported),
     live?.questions?.some((item) => item.supported),
   ]);
+  const [visit, setVisit] = useState({ identity, client, query, bindingId: 0, readId: 0 });
+  const bindingChanged = visit.identity !== identity || visit.client !== client;
+  const readChanged = bindingChanged || visit.query !== query;
+  const bindingId = visit.bindingId + Number(bindingChanged);
+  const readId = visit.readId + Number(readChanged);
+  // Returning to an earlier state starts a new read even when its query is identical.
+  if (readChanged) setVisit({ identity, client, query, bindingId, readId });
+  const binding = identity ? JSON.stringify([identity, bindingId]) : "";
+  const key = JSON.stringify([binding, readId]);
   const scope = useRef({ binding, key });
   useLayoutEffect(() => {
     scope.current = { binding, key };
   }, [binding, key]);
   const [settled, setSettled] = useState<{
     binding: string;
+    key: string;
     value?: SessionCapabilities;
   }>();
   const request = useRef<
@@ -104,16 +117,17 @@ export function useSessionCapabilities({
             value.sessionId !== selected ||
             !value.features ||
             (mode && value.executionMode && mode !== value.executionMode) ||
+            (runtime && value.runtimeBootId && runtime !== value.runtimeBootId) ||
             (owner !== undefined && value.execution && owner !== value.execution.owner)
           ) {
-            setSettled({ binding });
+            setSettled({ binding, key });
             return;
           }
-          setSettled({ binding, value });
+          setSettled({ binding, key, value });
           return value;
         },
         () => {
-          if (!abort.signal.aborted && scope.current.key === key) setSettled({ binding });
+          if (!abort.signal.aborted && scope.current.key === key) setSettled({ binding, key });
           return undefined;
         },
       )
@@ -124,7 +138,7 @@ export function useSessionCapabilities({
       });
     request.current = { key, abort, promise };
     return promise;
-  }, [agent, binding, client, key, mode, owner, selected]);
+  }, [agent, binding, client, key, mode, owner, runtime, selected]);
   useEffect(() => {
     void verifyCapabilities();
     return () => {
@@ -143,6 +157,7 @@ export function useSessionCapabilities({
       capabilities,
       capabilitiesLoading: !!binding && settled?.binding !== binding,
     },
+    verifiedCapabilities: settled?.key === key ? capabilities : undefined,
     verifyCapabilities,
     clearCapabilities,
   };

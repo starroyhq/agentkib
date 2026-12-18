@@ -35,7 +35,7 @@ import {
 } from "lucide-react";
 import { cn } from "cn";
 import { withAsyncCleanup } from "@/lib/utils";
-import { WorkspaceChangeDiff as Diff } from "@/features/workspace/WorkspaceChangeDiff";
+import { WorkspaceFileChangeDiff } from "@/features/workspace/WorkspaceChangeDiff";
 import type { ChangeSet, ContextDoctorReport, SessionHandoffLaunchRequest } from "@/core/types";
 import { AGENT_LABELS as agentLabels } from "@/core/agents";
 import { isClaudeGlobalConfig } from "@/core/claude-global-config";
@@ -444,7 +444,7 @@ export function Changes({
                 {tr(`status.risk.${change.risk}`)}
               </span>
             </div>
-            <Diff before={change.before} after={change.after} />
+            <WorkspaceFileChangeDiff change={change} origin={origin} />
           </>
         ) : (
           <Empty

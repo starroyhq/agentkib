@@ -88,7 +88,7 @@ function collectSourceFiles(dir: string): string[] {
 }
 
 describe("web and shared session-ui outcome copy gate", () => {
-  it("contains zero banned explanatory outcome phrases across all four locales", () => {
+  it("reserves the approved send outcome phrase for the AGY transcript fallback", () => {
     const webRoot = path.resolve(import.meta.dirname, "../../..");
     const sessionUiRoot = path.resolve(webRoot, "../../packages/session-ui/src");
     const files = [
@@ -97,10 +97,17 @@ describe("web and shared session-ui outcome copy gate", () => {
     ];
 
     const hits: string[] = [];
+    const agyCopyFile = path.join(sessionUiRoot, "agents/antigravity/session-degradation.ts");
+    const agyTailSentences = [
+      'outcomeSend: "本次发送结果未确认 · 不会自动重发",',
+      'outcomeSend: "今回の送信結果は未確認 · 自動再送なし",',
+    ];
     for (const file of files) {
       const lines = readFileSync(file, "utf8").split("\n");
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
+        // The AGY split specification approves these exact flow-tail strings only.
+        if (file === agyCopyFile && agyTailSentences.includes(line.trim())) continue;
         for (const pattern of BANNED_PATTERNS) {
           if (pattern.test(line)) {
             hits.push(`${path.relative(webRoot, file)}:${i + 1} [${pattern}] ${line.trim()}`);

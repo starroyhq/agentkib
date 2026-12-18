@@ -67,6 +67,7 @@ import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
 import { settingsNoticeGroup } from "../../session-control-receipts";
 import { useSessionPlatform } from "../../session-platform";
 import { sessionModelSettings } from "../../agents/session-model-settings";
+import { sessionDegradationEntry } from "../../agents/session-degradation";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useComposerModelPanel } from "../../use-composer-model-panel";
 import { useComposerModelDisplay } from "../../use-composer-model-display";
@@ -1282,7 +1283,9 @@ export function SessionComposerControls({
               (localSettingsError
                 ? { status: "notDispatched", reason: localSettingsError }
                 : undefined)),
-        reason,
+        (code) =>
+          sessionDegradationEntry(settingsAgent ?? undefined)?.settingsRefusal(locale, code) ??
+          reason(code),
         t?.notDispatched ?? copy.settingUnavailable,
       );
   useEffect(() => {

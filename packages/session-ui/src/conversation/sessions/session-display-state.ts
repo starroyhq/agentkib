@@ -20,6 +20,10 @@ import { sessionReason } from "./session-copy";
 import { managedControlCopyForSurface } from "./managed-control-copy";
 import type { SessionController } from "./use-session-controller";
 import { webLayoutCopy } from "./web-layout-copy";
+import {
+  sessionDegradationEntry,
+  type SessionDegradationState,
+} from "../../agents/session-degradation";
 
 type State = Pick<
   SessionController,
@@ -36,8 +40,11 @@ type State = Pick<
   | "notice"
 > & {
   pendingSend?: SessionController["pendingSend"];
+  noticeReason?: SessionController["noticeReason"];
+  noticeSource?: SessionController["noticeSource"];
   settingsNotice?: Pick<NonNullable<SessionController["settingsNotice"]>, "status">;
   settingsOnlyBlocked?: boolean;
+  writeEvidenceVerified?: boolean;
 };
 
 type DisplayState = {
@@ -47,6 +54,7 @@ type DisplayState = {
   loading?: boolean;
   offline?: boolean;
   writerRestart?: string;
+  degradation?: SessionDegradationState["kind"];
   continuation?:
     | "idle"
     | "starting"
@@ -88,6 +96,18 @@ export function sessionDisplayState(
     )
   )
     return { label: "", reason: "", tone: "muted" };
+  const degradation = online ? sessionDegradationEntry(state.current?.agent) : undefined;
+  const degraded = degradation?.resolve(state);
+  if (degradation && degraded) {
+    const badge = degradation.badge(degraded);
+    return {
+      label: degradation.copy[locale][badge],
+      reason: "",
+      tone: badge === "viewOnly" ? "muted" : "warning",
+      degradation: degraded.kind,
+      continuation: degraded.kind === "outcome" ? "status-unknown" : undefined,
+    };
+  }
   // An explicit fence classification excludes pending message outcomes. Only controllers without
   // that signal infer a settings-only receipt from the current session's idle host projection.
   const settingsReceiptOnly =

@@ -1,7 +1,18 @@
-import type { HistoryRecordKind } from "@agentkib/runtime-protocol";
+import {
+  continuationArchiveTool,
+  projectPublicToolOutput,
+  protectPublicContent,
+  workerControlMcpName,
+  type PublicToolSource,
+  type HistoryRecordKind,
+} from "@agentkib/runtime-protocol";
 import { jsonTimestamp } from "./session-history";
 import { compactJson } from "./session-document-providers";
-import { HistorySourceSnapshotError, type HistorySourceSink } from "./history-search-source-types";
+import {
+  HistorySourceSnapshotError,
+  type HistorySourceCandidate,
+  type HistorySourceSink,
+} from "./history-search-source-types";
 
 export function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -76,6 +87,68 @@ export function contentText(value: unknown, sink: HistorySourceSink): string {
     .join("\n");
 }
 
+function looksLikeUnverifiedMachineResult(value: string): boolean {
+  try {
+    const parsed = JSON.parse(value) as Record<string, unknown>;
+    return (
+      (typeof parsed.requestId === "string" || typeof parsed.controlOutcome === "string") &&
+      (typeof parsed.reason === "string" ||
+        parsed.accepted === false ||
+        typeof parsed.deliveryRefusalReason === "string")
+    );
+  } catch {
+    return /(?:controlOutcome|deliveryRefusalReason|requestId|accepted|reason)\s*[=:]/.test(value);
+  }
+}
+
+export function projectSearchRecord(
+  record: HistorySourceCandidate,
+  toolName: string | null,
+  nativeTool: HistorySourceCandidate["workerTool"],
+  home?: string,
+) {
+  const operation =
+    record.kind === "tool-output"
+      ? (nativeTool?.name ?? workerControlMcpName(toolName))
+      : undefined;
+  if (
+    record.kind === "tool-output" &&
+    toolName &&
+    !workerControlMcpName(toolName) &&
+    !continuationArchiveTool(toolName) &&
+    !nativeTool
+  ) {
+    return {
+      ...protectPublicContent(record.content, { home, indent: 2 }),
+      kind: "ordinary" as const,
+      source: { kind: "ordinary" as const },
+      completeness:
+        record.toolResult === "truncated" ? ("fragment" as const) : ("complete" as const),
+      receipt: undefined,
+      changed: false,
+    };
+  }
+  const source: PublicToolSource =
+    record.kind === "tool-output" && continuationArchiveTool(toolName)
+      ? { kind: "archive" }
+      : operation
+        ? { kind: "worker", operation, replay: nativeTool?.replayEnvelope }
+        : record.kind === "tool-output" &&
+            record.toolResult === "failed" &&
+            looksLikeUnverifiedMachineResult(record.content)
+          ? { kind: "unverified" }
+          : { kind: "ordinary" };
+  return projectPublicToolOutput(record.content, source, {
+    home,
+    indent: 2,
+    completeness: record.toolResult === "truncated" ? "fragment" : "complete",
+    requireResult: record.toolResult === "failed",
+    onProtectionError(error) {
+      throw new Error("history-source-redaction-failed", { cause: error });
+    },
+  });
+}
+
 export async function emitMessage(
   value: Record<string, unknown>,
   key: string,
@@ -116,20 +189,35 @@ export async function emitMessage(
     kind: HistoryRecordKind,
     content: string,
     toolName: string | null = null,
+    failed = false,
   ) => {
-    if (!content.trim()) return;
-    await sink.emit({ recordId, kind, content, toolName, timestamp });
+    // An empty tool input can still establish the identity of its later output.
+    if (!content.trim() && !toolName) return;
+    await sink.emit({
+      recordId,
+      kind,
+      content,
+      toolName,
+      timestamp,
+      ...(failed && { toolResult: "failed" }),
+    });
   };
   const call = async (raw: unknown, index: number) => {
     const item = object(raw),
       fn = item.function == null ? item : object(item.function);
     const id = text(item.id) ?? text(item.call_id) ?? `${key}:${index}`;
     const input = fn.arguments ?? fn.input;
-    if (input === undefined || typeof fn.name !== "string") {
+    if (typeof fn.name !== "string") {
       sink.limit("unsupported-tool-input");
       return;
     }
-    await emit(`call:${id}:input`, "tool-input", compactJson(input), fn.name);
+    if (input === undefined) sink.limit("unsupported-tool-input");
+    await emit(
+      `call:${id}:input`,
+      "tool-input",
+      input === undefined ? "" : compactJson(input),
+      fn.name,
+    );
   };
   const content = message.content ?? message.text;
   // Assistant messages can contain only tool calls or excluded reasoning/attachments.
@@ -154,6 +242,7 @@ export async function emitMessage(
       "tool-output",
       contentText(content, sink),
       text(message.tool_name) ?? text(message.toolName) ?? text(message.name),
+      message.is_error === true,
     );
   } else if (typeof content === "string") {
     if (!excludeText?.(content)) await emit(`${key}:text`, role as "user" | "assistant", content);
@@ -179,6 +268,7 @@ export async function emitMessage(
           "tool-output",
           contentText(part.content ?? part.output, sink),
           text(part.name),
+          part.is_error === true,
         );
       } else if (!excluded.has(kind)) sink.limit("unsupported-content-block");
     }

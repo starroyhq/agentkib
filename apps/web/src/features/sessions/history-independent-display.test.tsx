@@ -8,9 +8,11 @@ import {
   type ConversationClientBridge,
   type ConversationEventPage,
   type Live,
+  type ResolvedHistoryReference,
   type SessionStreamHandlers,
 } from "@agentkib/web-client";
 import { duplicateConversationBlocks } from "@agentkib/conversation-state";
+import { openSessionContinuation } from "@agentkib/session-ui";
 import { useSessionController } from "@/features/conversation/web-session-controller";
 
 beforeEach(() => sessionStorage.clear());
@@ -44,7 +46,7 @@ const live = (sessionId = "first", revision = 1): Live => ({
   questions: [],
 });
 
-async function fixture(execution = false, agent = "claude-code") {
+async function fixture(execution = false, agent = "claude-code", historySearch = false) {
   const streams = new Map<string, SessionStreamHandlers>();
   const closeStream = vi.fn<(id: string) => void>();
   const bridge: ConversationClientBridge = {
@@ -59,6 +61,7 @@ async function fixture(execution = false, agent = "claude-code") {
               csrfToken: "synthetic",
               bootId: "boot",
               experimentalEnabled: true,
+              ...(historySearch && { historySearch: true, historySearchScope: "workspace" }),
               device: { id: "test", send: true, approve: true, manage: true },
             }
           : operation === "catalog"
@@ -181,6 +184,227 @@ describe("independent history display", () => {
     host.emit(0);
     expect(host.result.current.canSend).toBe(true);
   });
+
+  it("keeps the Antigravity refusal bound across edits until a newer writable state arrives", async () => {
+    const host = await fixture(false, "antigravity");
+    const initial = { ...live(), executionMode: "acp-managed" as const };
+    vi.spyOn(host.client, "live").mockResolvedValue(initial);
+    const capabilities = vi.spyOn(host.client, "sessionCapabilities").mockResolvedValue({
+      sessionId: "first",
+      status: "idle",
+      executionMode: "acp-managed",
+      features: { send: { available: true } },
+    });
+    const request = host.client.request.bind(host.client);
+    const write = vi.fn(async () => {
+      throw new ApiError(409, "control_preflight_rejected", "not-dispatched");
+    });
+    vi.spyOn(host.client, "request").mockImplementation((path, ...args) =>
+      path === "send" ? write() : request(path, ...args),
+    );
+    await act(async () => host.result.current.choose("first"));
+    host.emit(0, "snapshot", { live: initial });
+    host.ready(0);
+    act(() => host.result.current.setMessage("keep this draft"));
+    await act(async () => host.result.current.control("send"));
+    expect(write).toHaveBeenCalledOnce();
+    expect(host.result.current.writeRefusal?.reason).toBe("control_preflight_rejected");
+    act(() => host.result.current.setMessage("keep this draft!"));
+    expect(host.result.current.message).toBe("keep this draft!");
+    expect(host.result.current.writeRefusal?.reason).toBe("control_preflight_rejected");
+    host.emit(1, "state", { ...initial, revision: 2, sendEnabled: false });
+    expect(host.result.current.writeRefusal?.reason).toBe("control_preflight_rejected");
+    const currentCapability = deferred<Awaited<ReturnType<WebClient["sessionCapabilities"]>>>();
+    const capabilityStarted = deferred<void>();
+    capabilities.mockImplementationOnce(() => {
+      capabilityStarted.resolve();
+      return currentCapability.promise;
+    });
+    host.emit(2, "state", { ...initial, revision: 3 });
+    await capabilityStarted.promise;
+    expect(host.result.current.writeRefusal?.reason).toBe("control_preflight_rejected");
+    await act(async () => host.result.current.control("send"));
+    expect(write).toHaveBeenCalledOnce();
+    await act(async () => {
+      currentCapability.resolve({
+        sessionId: "first",
+        status: "idle",
+        executionMode: "acp-managed",
+        features: { send: { available: true } },
+      });
+      await currentCapability.promise;
+    });
+    expect(host.result.current.writeRefusal).toBeUndefined();
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    "before leaving",
+    "while away",
+    "after returning",
+    "after editing again",
+    "unknown",
+    "new authority",
+  ] as const)(
+    "handles a prior Antigravity send receipt %s without mixing drafts or granting a write",
+    async (arrival) => {
+      const host = await fixture(false, "antigravity", true);
+      const initial = { ...live(), executionMode: "acp-managed" as const };
+      vi.spyOn(host.client, "live").mockResolvedValue(initial);
+      vi.spyOn(host.client, "sessionCapabilities").mockResolvedValue({
+        sessionId: "first",
+        status: "idle",
+        executionMode: "acp-managed",
+        features: { send: { available: true } },
+      });
+      const request = host.client.request.bind(host.client);
+      const sent = deferred<void>();
+      const response = deferred<never>();
+      const send = vi.fn(() => {
+        sent.resolve();
+        return response.promise;
+      });
+      vi.spyOn(host.client, "request").mockImplementation((path, ...args) =>
+        path === "send" ? send() : request(path, ...args),
+      );
+      const create = vi.spyOn(host.client, "managedAction");
+      await act(async () => host.result.current.choose("first"));
+      host.emit(0, "snapshot", { live: initial });
+      host.ready(0);
+      const text = "  first line\n\tsecond line　 ";
+      const file = new File(["local bytes"], "saved.png", { type: "image/png" });
+      const quoted: ResolvedHistoryReference = {
+        agent: "antigravity",
+        title: "Quoted reply",
+        content: "Original",
+        kind: "assistant",
+        toolName: null,
+        reference: {
+          sessionId: "first",
+          recordId: "answer",
+          chunkId: "text",
+          sourceRevision: "one",
+          start: 0,
+          end: 8,
+          contentHash: "hash",
+        },
+      };
+      let unregister!: () => void;
+      act(() => {
+        host.result.current.setMessage(text);
+        host.result.current.setHistoryReferences([quoted]);
+        unregister = host.result.current.registerSendDraft({
+          hasContext: true,
+          peekFiles: () => [file],
+          take: () => ({
+            attachmentNames: [file.name],
+            attachmentFiles: [file],
+            resources: [],
+            restore: () => true,
+          }),
+          restore: vi.fn(),
+          focus: vi.fn(),
+        });
+      });
+      let sending!: ReturnType<typeof host.result.current.control>;
+      await act(async () => {
+        sending = host.result.current.control("send");
+        await sent.promise;
+      });
+      const leave = () =>
+        act(() => {
+          host.result.current.leaveSession();
+          unregister();
+        });
+      const reopen = () => act(async () => host.result.current.choose("first"));
+      if (arrival !== "before leaving") leave();
+      if (arrival === "new authority") {
+        const access = host.result.current.access!;
+        const accessRead = vi.spyOn(host.client, "access");
+        await act(async () => {
+          accessRead.mockResolvedValue({
+            ...access,
+            device: { ...access.device!, id: "other-device" },
+          });
+          await host.result.current.refresh();
+        });
+        // Re-entering the original authority must not revive its previous in-flight request.
+        await act(async () => {
+          accessRead.mockResolvedValue(access);
+          await host.result.current.refresh();
+        });
+      }
+      if (arrival === "after returning" || arrival === "after editing again") await reopen();
+      const nextText = "A newer local edit";
+      if (arrival === "after editing again") act(() => host.result.current.setMessage(nextText));
+      await act(async () => {
+        response.reject(
+          arrival === "unknown"
+            ? new ApiError(409, "outcome_unknown", "unknown")
+            : new ApiError(409, "control_preflight_rejected", "not-dispatched"),
+        );
+        await sending;
+      });
+      if (arrival === "before leaving") leave();
+      if (!host.result.current.selected) await reopen();
+
+      const { current, access, message, historyReferences, writeRefusal } = host.result.current;
+      const empty = { text: "", files: [], references: [] };
+      const draft = writeRefusal?.requestId
+        ? openSessionContinuation(
+            host.client,
+            current,
+            access,
+            empty,
+            writeRefusal.requestId,
+          )?.read().draft
+        : undefined;
+      if (arrival === "unknown" || arrival === "new authority") {
+        expect(draft).toBeUndefined();
+        expect(writeRefusal).toBeUndefined();
+        expect(message).toBe(arrival === "unknown" ? text : "");
+        if (arrival === "unknown") {
+          const continuation = openSessionContinuation(host.client, current, access, {
+            text: message,
+            files: [file],
+            references: historyReferences,
+          });
+          expect(continuation?.read().draft.text).toBe("");
+          await act(async () => host.result.current.control("send"));
+        }
+      } else {
+        const expectedText = arrival === "after editing again" ? nextText : text;
+        expect(message).toBe(expectedText);
+        expect(historyReferences[0]).toBe(quoted);
+        expect(draft?.text).toBe(text);
+        expect(draft?.files[0]).toBe(file);
+        expect(draft?.historyReferences?.[0]).toBe(quoted);
+        expect(writeRefusal).toMatchObject({ reason: "control_preflight_rejected", revision: 1 });
+        await act(async () => host.result.current.control("send"));
+      }
+      expect(
+        openSessionContinuation(
+          host.client,
+          current,
+          access,
+          { ...empty, text: "Never fall back to a different draft" },
+          "not-the-refused-request",
+        ),
+      ).toBeUndefined();
+      if (writeRefusal?.requestId)
+        expect(
+          openSessionContinuation(
+            host.client,
+            { ...current!, workspace_id: "another" },
+            access,
+            empty,
+            writeRefusal.requestId,
+          ),
+        ).toBeUndefined();
+      expect(send).toHaveBeenCalledOnce();
+      expect(create).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps a 20 ms history display independent from a 2 s ownership check", async () => {
     const host = await fixture();

@@ -14,6 +14,7 @@ import { composerTerm } from "./composer-layout-copy";
 import { sessionAgentCopy } from "./session-agent-copy";
 import type { sessionDisplayState } from "./session-display-state";
 import { webLayoutCopy } from "./web-layout-copy";
+import "../../agents/antigravity/session-degradation.css";
 
 export function SessionWriterRestartBadge({ label }: { label: string }) {
   return (
@@ -169,6 +170,16 @@ export function SessionHeaderStatus({
 function SessionHeaderConnectionStatus({ locale, status, reconnecting }: ConnectionStatusProps) {
   const showReconnect = useDelayedBusy(reconnecting, 2000);
   const copy = webLayoutCopy[locale];
+  if (status.degradation === "usage")
+    return (
+      <span
+        role="status"
+        className="agy-degradation rounded-full border px-2 py-0.5 text-xs"
+        data-tone="amber"
+      >
+        {status.label}
+      </span>
+    );
   if (reconnecting && status.label !== copy.uncertain)
     return showReconnect ? (
       <span
@@ -182,7 +193,7 @@ function SessionHeaderConnectionStatus({ locale, status, reconnecting }: Connect
     ) : null;
   if (status.writerRestart) return <SessionWriterRestartBadge label={status.writerRestart} />;
   if (!status.label || status.label === copy.ready) return null;
-  // 结果未确认 is said once, in Slot B; the title keeps only its dot.
+  // The title keeps the status dot while the transcript owns the receipt.
   if (status.continuation === "status-unknown" || status.label === copy.uncertain)
     return (
       <span role="status" aria-label={status.reason || status.label} title={status.label}>

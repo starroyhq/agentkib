@@ -21,6 +21,7 @@ import {
 import { isReparseOrSymlink } from "./native-files";
 import {
   HISTORY_SEARCH_SANITIZER_VERSION,
+  sanitizeHistoryTitle,
   type OpenClawHistorySourceBinding,
 } from "./history-search-source-types";
 
@@ -935,7 +936,10 @@ export class HistorySearchStore {
             location: this.location(row),
             workspaceId: String(row.workspace_id),
             agent: String(row.agent),
-            title: nullableSqliteText(row.title_bytes),
+            title: (() => {
+              const title = nullableSqliteText(row.title_bytes);
+              return title === null ? null : sanitizeHistoryTitle(title);
+            })(),
             timestamp: row.timestamp as string | null,
             kind: row.kind as HistoryRecordKind,
             toolName: nullableSqliteText(row.tool_name_bytes),
@@ -1006,7 +1010,10 @@ export class HistorySearchStore {
       location,
       workspaceId: String(row.workspace_id),
       agent: String(row.agent),
-      title: nullableSqliteText(row.title_bytes),
+      title: (() => {
+        const title = nullableSqliteText(row.title_bytes);
+        return title === null ? null : sanitizeHistoryTitle(title);
+      })(),
       timestamp: row.timestamp as string | null,
       kind: row.kind as HistoryRecordKind,
       toolName: nullableSqliteText(row.tool_name_bytes),

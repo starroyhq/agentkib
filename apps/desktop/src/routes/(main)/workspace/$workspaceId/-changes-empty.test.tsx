@@ -73,6 +73,32 @@ function props() {
     onApplyingChange: vi.fn(),
   };
 }
+it("keeps machine handoff bytes out of review while leaving the public export inspectable", () => {
+  const native = {
+    ...change("private.jsonl", '{"reason":"control-outcome-unconfirmed"}'),
+    scope: "agent-home" as const,
+    validator: "jsonl",
+  };
+  const archive = {
+    ...change("chunks.jsonl", '{"reason":"session-unavailable"}'),
+    scope: "application-data" as const,
+    validator: "jsonl",
+  };
+  const saved = change("handoff.md", "Outcome unconfirmed");
+  const { container } = render(
+    <Changes
+      {...props()}
+      origin="handoff"
+      changeSet={{ ...empty, changes: [native, archive, saved] }}
+    />,
+  );
+  expect(container).not.toHaveTextContent("control-outcome-unconfirmed");
+  fireEvent.click(screen.getByRole("button", { name: /chunks.jsonl/ }));
+  expect(container).not.toHaveTextContent("session-unavailable");
+  fireEvent.click(screen.getByRole("button", { name: /handoff.md/ }));
+  expect(screen.getByText("Outcome unconfirmed")).toBeVisible();
+});
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((yes) => {

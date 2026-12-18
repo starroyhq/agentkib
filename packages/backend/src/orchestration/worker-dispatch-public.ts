@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 import {
   REMOTE_CONTROL_OUTCOMES as outcomes,
   REMOTE_ERROR_CODES as codes,
+  projectPublicToolOutput as projectReceiptOutput,
+  workerStatusOperations,
 } from "@agentkib/runtime-protocol";
 import { sanitizeToolResult } from "../sessions/session-redaction";
 import { workerDispatchOutputId } from "./worker-dispatch-proof";
@@ -12,13 +14,22 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 function workerSendMcp(server: unknown, tool: unknown): boolean {
-  return (server === "agentkib_workers" || server === "agentkib-bridge") && tool === "worker_send";
+  return (
+    (server === "agentkib_workers" || server === "agentkib-bridge") &&
+    (tool === "worker_send" || workerStatusOperations.includes(tool as never))
+  );
 }
 
-export type PublicSource = "worker-send" | "archive" | "unattributed" | "ordinary";
+export type PublicSource =
+  | "worker-send"
+  | (typeof workerStatusOperations)[number]
+  | "archive"
+  | "unattributed"
+  | "ordinary";
 
 export function publicDispatchMcpSource(server: unknown, tool: unknown): PublicSource {
-  if (workerSendMcp(server, tool)) return "worker-send";
+  if (workerSendMcp(server, tool))
+    return tool === "worker_send" ? "worker-send" : (tool as PublicSource);
   return server === "agentkib" && (tool === "session_search" || tool === "session_read_chunk")
     ? "archive"
     : "ordinary";
@@ -169,11 +180,13 @@ function publicArchiveRetirement(
     const part = receiptEvidence(chunk.content);
     const block = part.complete && part.records.length === 1 ? part.records[0] : undefined;
     const inner = typeof block?.output === "string" ? block.output : chunk.content;
-    if (!interpretWorkerRetirement(inner, "unattributed")) return chunk;
+    const worker = projectPublicToolResult(inner, "worker-send");
+    const retirement = interpretWorkerRetirement(inner, "unattributed");
+    if (!worker.transformed && !worker.omitted && !retirement) return chunk;
     changed = true;
     return {
       ...chunk,
-      content: omission,
+      content: worker.transformed || worker.omitted ? worker.text : omission,
       ...(typeof chunk.snippet === "string" && { snippet: omission }),
     };
   });
@@ -196,6 +209,53 @@ export function projectPublicToolResult(
   source: PublicSource,
   complete = true,
 ): PublicToolResult {
+  const workerSendNeedsProjection =
+    source === "worker-send" &&
+    !output.includes(codes.sessionRetiring) &&
+    /(?:"(?:accepted|controlOutcome|reason|deliveryRefusalReason)"\s*:|\\"(?:accepted|controlOutcome|reason|deliveryRefusalReason)\\"\s*:)/u.test(
+      output,
+    ) &&
+    !/"accepted"\s*:\s*true/u.test(output) &&
+    !output.includes(codes.codexWaitingForOwner);
+  if (workerSendNeedsProjection) {
+    const projected = projectReceiptOutput(
+      output,
+      { kind: "worker", operation: "worker_send" },
+      {
+        completeness: complete ? "complete" : "fragment",
+        requireResult: !complete,
+        describeReason: (reason) =>
+          reason === codes.sessionUnavailable ? "Disconnected" : undefined,
+      },
+    );
+    return {
+      text: projected.text,
+      ...(projected.kind === "omitted" && { omitted: true }),
+      ...(projected.changed && { transformed: true }),
+    };
+  }
+  if (
+    source !== "archive" &&
+    source !== "ordinary" &&
+    source !== "unattributed" &&
+    source !== "worker-send"
+  ) {
+    const projected = projectReceiptOutput(
+      output,
+      { kind: "worker", operation: source },
+      {
+        completeness: complete ? "complete" : "fragment",
+        requireResult: !complete,
+        describeReason: (reason) =>
+          reason === codes.sessionUnavailable ? "Disconnected" : undefined,
+      },
+    );
+    return {
+      text: projected.text,
+      ...(projected.kind === "omitted" && { omitted: true }),
+      ...(projected.changed && { transformed: true }),
+    };
+  }
   const interpretation = interpretWorkerRetirement(output, source, complete);
   try {
     const text = sanitizeToolResult(interpretation?.text ?? output);

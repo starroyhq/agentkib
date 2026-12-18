@@ -18,22 +18,28 @@ import {
 } from "@agentkib/web-client";
 import {
   DEFAULT_NEW_SESSION_AGENT,
+  isConfirmedNewSessionCreate,
+  isConfirmedNewSessionCreateRefusal,
   isNewSessionPermissionFailure,
   newSessionCopy,
   requiredNewSessionPolicyProof,
   sessionCreationDescription,
+  sessionDegradationAuthority,
+  type NewSessionDraftStore,
   type NewSessionCreateFields,
   forgetPending,
   pendingCreateMatches,
   pendingScope,
   readPending,
   rememberPending,
+  settleNewSessionCreateReceipt,
   startSessionOutcomeRetry,
   subscribePending,
   takeNewSessionDraftReceipt,
   trackNewSessionDraftReceipt,
   subscribeSessionForegroundRefresh,
   type PendingControl,
+  type SessionContinuationClaim,
 } from "@agentkib/session-ui";
 import type { useDesktopNewSessionAccess } from "./desktop-new-session-access";
 import type { SupportedLocale } from "@/core/types";
@@ -79,12 +85,14 @@ export function useNewSession({
   agent,
   workspaceId,
   locale,
+  continuedDraft,
   readOptions = true,
 }: {
   connection: ReturnType<typeof useDesktopNewSessionAccess>;
   agent: ManagedAgent;
   workspaceId?: string;
   locale: SupportedLocale;
+  continuedDraft?: NewSessionDraftStore;
   /**
    * Whether to read the Agent's options now. The menu bar waits until the person starts typing:
    * the first Codex read starts an app-server.
@@ -130,10 +138,21 @@ export function useNewSession({
     retry: false,
   });
 
-  // A reply can settle the saved request after the composer has changed targets.
+  // Settle an old request by identity without navigating away from a different draft.
+  const continuationAuthority = continuedDraft
+    ? sessionDegradationAuthority(access ?? undefined)
+    : undefined;
   const visit = useMemo(
-    () => ({ client, scope, agent, workspaceId, bootId: access?.bootId }),
-    [client, scope, agent, workspaceId, access?.bootId],
+    () => ({
+      client,
+      scope,
+      agent,
+      workspaceId,
+      bootId: access?.bootId,
+      continuedDraft,
+      continuationAuthority,
+    }),
+    [client, scope, agent, workspaceId, access?.bootId, continuedDraft, continuationAuthority],
   );
   const currentVisit = useRef<typeof visit>(undefined);
   useLayoutEffect(() => {
@@ -193,6 +212,7 @@ export function useNewSession({
           )
             continue;
           if (result.status !== "accepted" && result.status !== "not-dispatched") continue;
+          if (!settleNewSessionCreateReceipt(scope, pendingRequest, workspaceId, result)) continue;
           forgetPending(scope, pendingRequest);
           settled = true;
           const submission = takeNewSessionDraftReceipt(scope, pendingRequest);
@@ -239,6 +259,7 @@ export function useNewSession({
     async (
       fields: NewSessionCreateFields,
       onAccepted: (sessionId: string, active: boolean) => void | Promise<void>,
+      continuation?: SessionContinuationClaim,
     ) => {
       if (
         flight.current ||
@@ -276,12 +297,26 @@ export function useNewSession({
           policyId,
           () => currentVisit.current === visit,
           onAccepted,
+          continuation,
+          agent,
         );
+        if (
+          continuation &&
+          (currentVisit.current !== visit || !continuation.start(requestId, access))
+        )
+          throw new ApiError(409, "session-unavailable", "not-dispatched");
         const result = await client.managedAction("create", {
           ...fields,
           bootId: access.bootId,
           requestId,
         });
+        if (continuation) {
+          if (!isConfirmedNewSessionCreate(result, requestId, fields.workspaceId)) {
+            continuation.settle(requestId, "unknown");
+            return;
+          }
+          continuation.settle(requestId, "accepted");
+        }
         forgetPending(scope, requestId);
         const submission = takeSubmission();
         if (policyId && result.policyId !== policyId) {
@@ -300,7 +335,13 @@ export function useNewSession({
           accepted = () => submission.accept(sessionId);
         }
       } catch (error) {
-        if (error instanceof ApiError && error.controlOutcome === "not-dispatched") {
+        if (
+          error instanceof ApiError &&
+          error.controlOutcome === "not-dispatched" &&
+          (!continuation ||
+            isConfirmedNewSessionCreateRefusal(error, requestId, fields.workspaceId))
+        ) {
+          continuation?.settle(requestId, "not-dispatched");
           try {
             forgetPending(scope, requestId);
             takeNewSessionDraftReceipt(scope, requestId);
@@ -309,6 +350,8 @@ export function useNewSession({
           }
           if (currentVisit.current === visit)
             setFailure({ visit, value: failureOf(error, locale) });
+        } else {
+          continuation?.settle(requestId, "unknown");
         }
         return undefined;
       } finally {

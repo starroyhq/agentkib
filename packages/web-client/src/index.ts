@@ -1,3 +1,14 @@
+export {
+  continuationArchiveTool,
+  projectArchiveWorkerReceipts,
+  projectPublicHistoryText,
+  projectPublicToolOutput,
+  type PublicToolSource,
+  workerControlAgyName,
+  workerControlMcpName,
+  workerDispatchReceiptText,
+  workerReceiptProjectionNotice,
+} from "@agentkib/runtime-protocol";
 import type { SessionPermissionOption } from "./session-permission-option";
 import type { SessionCapabilities } from "./session-capabilities";
 import type { SessionQueue, SessionQueueItem } from "./session-queue";

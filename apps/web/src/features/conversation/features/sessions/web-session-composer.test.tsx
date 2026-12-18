@@ -390,25 +390,47 @@ describe("composer sending shortcuts", () => {
     expect(localStorage.getItem(followUpStorageKey)).toBeNull();
   });
 
-  it.each(["devin", "antigravity"])("only queues while %s is running", async (agent) => {
+  it.each([
+    ["devin", false],
+    ["antigravity", true],
+  ] as const)("only queues while %s is running", async (agent, settledDraft) => {
     runningFixture(agent);
+    if (settledDraft) {
+      doubles.session.current = { ...doubles.session.current!, workspace_id: "workspace" };
+      doubles.session.access = {
+        ...doubles.session.access!,
+        bootId: "boot",
+        device: { ...doubles.session.access!.device!, id: "device" },
+      };
+    }
+    const ledgerArguments = settledDraft
+      ? [expect.objectContaining({ continuationInput: expect.any(Object) })]
+      : [];
     const { input } = renderComposer("First follow-up");
     expect(
       screen.queryByRole("button", { name: sessionCopy["en-US"].steer }),
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: sessionCopy["en-US"].queueAdd }));
     await waitFor(() => expect(input).toHaveValue(""));
-    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", {
-      text: "First follow-up",
-    });
+    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith(
+      "queue-add",
+      {
+        text: "First follow-up",
+      },
+      ...ledgerArguments,
+    );
 
     fireEvent.change(input, { target: { value: "Alternate follow-up" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
     await waitFor(() => expect(input).toHaveValue(""));
     expect(doubles.runSessionAction).toHaveBeenCalledTimes(2);
-    expect(doubles.runSessionAction).toHaveBeenLastCalledWith("queue-add", {
-      text: "Alternate follow-up",
-    });
+    expect(doubles.runSessionAction).toHaveBeenLastCalledWith(
+      "queue-add",
+      {
+        text: "Alternate follow-up",
+      },
+      ...ledgerArguments,
+    );
   });
 
   it.each(["queue", "steer"] as const)(

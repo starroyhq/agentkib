@@ -1171,3 +1171,9 @@ export function sessionReason(
 export function sessionCopyForSurface(locale: Locale, surface: SessionSurface = "desktop") {
   return surfaceCopy(sessionCopy[locale], surface, locale);
 }
+
+export function catalogTimeLabel(locale: Locale, unknown: string, value?: string | null) {
+  return value && Number.isFinite(Date.parse(value))
+    ? new Date(value).toLocaleString(locale)
+    : unknown;
+}

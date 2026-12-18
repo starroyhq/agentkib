@@ -1,7 +1,17 @@
+import { continuedCreateReceiptPlaceholder } from "./agents/session-creation";
 import { useSyncExternalStore } from "react";
-import type { SessionResource } from "@agentkib/web-client";
+import type {
+  ApiError,
+  ControlReceipt,
+  ManagedActionResult,
+  ManagedAgent,
+  ResolvedHistoryReference,
+  SessionResource,
+} from "@agentkib/web-client";
 import type { NewSessionTarget } from "./conversation/sessions/new-session-draft";
 import type { NewSessionDraft, NewSessionGoalDraft } from "./new-session-draft";
+import type { InteractionLocale } from "./interaction-model";
+import type { SessionContinuationClaim } from "./session-continuation-drafts";
 
 type Additions = NewSessionTarget & {
   items: { resource: SessionResource; authority: string }[];
@@ -10,11 +20,21 @@ type Additions = NewSessionTarget & {
 
 export type NewSessionComposerDraft = Pick<NewSessionDraft, "text" | "files"> & {
   target?: NewSessionTarget;
+  historyReferences?: readonly ResolvedHistoryReference[];
   additions?: Additions;
   planning?: boolean;
 };
 
-const fields = ["text", "files", "target", "additions", "planning"] as const;
+const fields = ["text", "files", "target", "historyReferences", "additions", "planning"] as const;
+const continuedFirstMessage = {
+  "zh-CN": "首条消息仅支持文字",
+  "zh-Hant": "第一則訊息僅支援文字",
+  "ja-JP": "最初のメッセージはテキストのみ送信できます",
+  "en-US": "The first message supports text only",
+} satisfies Record<InteractionLocale, string>;
+
+export const continuedFirstMessageCopy = (locale: InteractionLocale) =>
+  continuedFirstMessage[locale];
 type Field = (typeof fields)[number];
 type Stamp = { clock: number; author: string };
 type Snapshot = {
@@ -144,7 +164,12 @@ export function useNewSessionComposerDraft(store: NewSessionDraftStore) {
 type AcceptedDraft = (sessionId: string, active: boolean) => void | Promise<void>;
 const submissions = new Map<
   string,
-  { policyId?: string; accept: (sessionId: string) => Promise<void> }
+  {
+    policyId?: string;
+    continuation?: SessionContinuationClaim;
+    agent?: ManagedAgent;
+    accept: (sessionId: string) => Promise<void>;
+  }
 >();
 
 export function trackNewSessionDraftReceipt(
@@ -153,9 +178,16 @@ export function trackNewSessionDraftReceipt(
   policyId: string | undefined,
   isActive: () => boolean,
   accept: AcceptedDraft,
+  continuation?: SessionContinuationClaim,
+  agent?: ManagedAgent,
 ) {
   const key = JSON.stringify([scope, requestId]);
-  submissions.set(key, { policyId, accept: async (sessionId) => accept(sessionId, isActive()) });
+  submissions.set(key, {
+    policyId,
+    continuation,
+    agent,
+    accept: async (sessionId) => accept(sessionId, isActive()),
+  });
   return () => takeNewSessionDraftReceipt(scope, requestId);
 }
 
@@ -164,4 +196,121 @@ export function takeNewSessionDraftReceipt(scope: string, requestId: string) {
   const submission = submissions.get(key);
   submissions.delete(key);
   return submission;
+}
+
+export function isConfirmedNewSessionCreate(
+  result: ManagedActionResult | undefined,
+  requestId: string,
+  workspaceId: string,
+) {
+  return (
+    result?.accepted === true &&
+    result.controlOutcome === "accepted" &&
+    result.requestId === requestId &&
+    typeof result.sessionId === "string" &&
+    result.sessionId.trim().length > 0 &&
+    result.sessionId !== continuedCreateReceiptPlaceholder(requestId) &&
+    (!("workspaceId" in result) || result.workspaceId === workspaceId) &&
+    (result.live === undefined ||
+      (result.live.sessionId === result.sessionId &&
+        (!("workspaceId" in result.live) || result.live.workspaceId === workspaceId)))
+  );
+}
+
+/** A host refusal without any binding fields still belongs to this create transport. */
+export function isConfirmedNewSessionCreateRefusal(
+  error: ApiError,
+  requestId: string,
+  workspaceId: string,
+) {
+  const binding = error.controlBinding ?? {};
+  const expected = {
+    requestId,
+    workspaceId,
+    operation: "create",
+    sessionId: continuedCreateReceiptPlaceholder(requestId),
+  };
+  return Object.entries(expected).every(
+    ([key, value]) => !Object.hasOwn(binding, key) || binding[key] === value,
+  );
+}
+
+export function settleNewSessionCreateReceipt(
+  scope: string,
+  requestId: string,
+  workspaceId: string | undefined,
+  receipt: ControlReceipt,
+) {
+  const submission = submissions.get(JSON.stringify([scope, requestId]));
+  const continuation = submission?.continuation;
+  if (!continuation) return true;
+  const executionModes: Record<ManagedAgent, readonly string[]> = {
+    antigravity: ["acp-managed", "antigravity-acp-managed"],
+    "claude-code": ["claude-managed", "claude-follower"],
+    codex: ["codex-managed", "codex-follower"],
+    devin: ["devin-print"],
+    "deepseek-harness": ["managed-resume", "dsh-follower"],
+  };
+  const allowedModes = submission.agent ? executionModes[submission.agent] : undefined;
+  if (!(receipt.found && "ack" in receipt)) return false;
+  type ReceiptAck = {
+    accepted?: boolean;
+    completed?: boolean;
+    controlOutcome?: string;
+    executionMode?: string;
+    recovery?: string;
+    requestId?: string;
+    runtimeBootId?: string | null;
+    sessionId?: string;
+    queuedSubmission?: unknown;
+  };
+  const ack = receipt.ack as ReceiptAck | undefined;
+  // Only the original, workspace-bound evidence can release a carried draft.
+  if (
+    receipt.requestId !== requestId ||
+    receipt.recovery !== undefined ||
+    receipt.operation !== "create" ||
+    !workspaceId ||
+    receipt.workspaceId !== workspaceId ||
+    !ack ||
+    ack?.requestId !== requestId ||
+    ack.recovery !== undefined ||
+    ("runtimeBootId" in ack && ack.runtimeBootId !== receipt.runtimeBootId) ||
+    !("controlOutcome" in ack) ||
+    (allowedModes &&
+      (!receipt.executionMode ||
+        !allowedModes.includes(receipt.executionMode) ||
+        ("executionMode" in ack &&
+          !!ack.executionMode &&
+          !allowedModes.includes(ack.executionMode)))) ||
+    ("controlOutcome" in ack && ack.controlOutcome !== receipt.status) ||
+    (receipt.status === "not-dispatched" &&
+      (receipt.sessionId !== continuedCreateReceiptPlaceholder(requestId) ||
+        (ack.sessionId !== undefined &&
+          ack.sessionId !== continuedCreateReceiptPlaceholder(requestId)) ||
+        ack.accepted === true ||
+        ack.completed === true ||
+        ack.queuedSubmission !== undefined))
+  )
+    return false;
+  if (
+    receipt.status === "accepted" &&
+    ack.controlOutcome === "accepted" &&
+    ack.accepted === true &&
+    receipt.sessionId &&
+    receipt.sessionId !== continuedCreateReceiptPlaceholder(requestId) &&
+    ack.sessionId === receipt.sessionId
+  ) {
+    continuation.settle(requestId, "accepted");
+    return true;
+  }
+  if (
+    receipt.status === "not-dispatched" &&
+    ack.accepted === false &&
+    ack.controlOutcome === "not-dispatched"
+  ) {
+    continuation.settle(requestId, "not-dispatched");
+    return true;
+  }
+  return false;
 }

@@ -138,6 +138,37 @@ describe("capability read lifetime", () => {
     });
   });
 
+  it("requires a fresh answer when the live state returns to an earlier request key", async () => {
+    const host = fixture();
+    const initial = host.result.current.verifyCapabilities();
+    await act(async () => {
+      host.first.resolve(capabilities);
+      await initial;
+    });
+    expect(host.result.current.verifiedCapabilities).toEqual(capabilities);
+
+    const returning = deferred<SessionCapabilities>();
+    host.read.mockReturnValueOnce(returning.promise);
+    host.rerender({ status: "unsupported" });
+    const deniedRead = host.result.current.verifyCapabilities();
+    host.rerender({ status: "idle" });
+    const current = host.result.current.verifyCapabilities();
+    expect(host.read).toHaveBeenCalledTimes(3);
+    expect(host.result.current.capabilityView.capabilities).toEqual(capabilities);
+    expect(host.result.current.verifiedCapabilities).toBeUndefined();
+
+    await act(async () => {
+      host.second.resolve({ ...capabilities, status: "unsupported", features: {} });
+      expect(await deniedRead).toBeUndefined();
+    });
+    expect(host.result.current.verifiedCapabilities).toBeUndefined();
+    await act(async () => {
+      returning.resolve(capabilities);
+      await current;
+    });
+    expect(host.result.current.verifiedCapabilities).toEqual(capabilities);
+  });
+
   it("does not let a late aborted read clear a newer read with the same key", async () => {
     const host = fixture();
     const obsolete = host.result.current.verifyCapabilities();

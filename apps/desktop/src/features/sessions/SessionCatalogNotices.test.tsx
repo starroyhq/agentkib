@@ -15,7 +15,11 @@ import { SessionDirectoryNotices } from "./SessionSourceNotices";
 import { catalogReadError, isCatalogReadTimeout } from "./catalog-read-error";
 import { useSessionViewStore } from "./session-view-store";
 
-vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => vi.fn(),
+  useLocation: ({ select }: { select: (location: { state: object }) => unknown }) =>
+    select({ state: {} }),
+}));
 vi.mock("@/core/api", () => ({
   api: {
     sessionEvents: vi.fn(),

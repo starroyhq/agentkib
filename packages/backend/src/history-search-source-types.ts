@@ -1,4 +1,5 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { protectPublicContent, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { homedir } from "node:os";
 import type { BigIntStats } from "node:fs";
 import type { DshBridgeDocumentPage, HistoryRecordKind } from "@agentkib/runtime-protocol";
 import type { CursorBridgeContext } from "./cursor-bridge";
@@ -7,6 +8,10 @@ import type { SessionStore } from "./session-store";
 // Compatibility: Retire v3 search data before exposing projected dispatch refusals.
 // This version is shared by persisted caches and source fingerprints.
 export const HISTORY_SEARCH_SANITIZER_VERSION = "4";
+
+export function sanitizeHistoryTitle(value: string): string {
+  return protectPublicContent(value, { home: homedir() }).text;
+}
 
 /** A whole snapshot failed; it must not replace a previously committed generation. */
 export class HistorySourceSnapshotError extends Error {
@@ -69,6 +74,8 @@ export interface HistorySourceResult {
 export type HistorySourceCandidate = Omit<HistorySourceRecord, "ordinal"> & {
   toolNamespace?: string;
   toolResultTruncated?: true;
+  toolResult?: "failed" | "truncated";
+  workerTool?: { name: string; replayEnvelope?: boolean };
 };
 
 /** Internal readers emit complete, unredacted text; the common sink sanitizes before delivery. */

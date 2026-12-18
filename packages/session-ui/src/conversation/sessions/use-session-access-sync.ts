@@ -3,6 +3,7 @@ import type { Access, ResolvedHistoryReference, WebClient } from "@agentkib/web-
 import { pendingScope, readPending, type PendingControl } from "./pending-controls";
 import type { createSessionImageScope } from "./session-image-scope";
 import type { PreloadedProbeAccess, SessionAccessCoordination } from "./session-online-degradation";
+import { acceptSessionDegradationScope } from "./session-control-notice";
 
 export interface SessionAccessSyncOptions {
   client: WebClient;
@@ -107,6 +108,7 @@ export function useSessionAccessSync({
             next.status === "approved" ? retention?.revision : undefined;
           sessionImages.acceptSessionImageAccess(client, next);
           accessRef.current = next;
+          if (next.status === "approved") acceptSessionDegradationScope(client, next);
           coordination.noteAccessCommit();
           observeForkNavigation();
           if (isLan && next.status === "ended") client.reset();

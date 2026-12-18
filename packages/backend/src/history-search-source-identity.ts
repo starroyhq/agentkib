@@ -1,6 +1,6 @@
-import { sanitizeSessionText } from "./session-handoff";
 import {
   HISTORY_SEARCH_SANITIZER_VERSION,
+  sanitizeHistoryTitle,
   type HistorySourceInput,
 } from "./history-search-source-types";
 import type { NativeSession } from "./session-store";
@@ -22,8 +22,7 @@ export function historySourceIdentity(
     sessionId: input.sessionId,
     agent: input.summary.agent,
     // Labels are part of the reviewed send text, even when native message bytes are unchanged.
-    title:
-      input.summary.title === null ? null : sanitizeSessionText(input.summary.title, { value: 0 }),
+    title: input.summary.title === null ? null : sanitizeHistoryTitle(input.summary.title),
     // The directory summary may lag behind independent native metadata/WAL updates.
     nativeEvidence,
     workspaceId: input.summary.workspace_id,

@@ -7,7 +7,6 @@ import type { SessionSurface } from "../../session-surface-copy";
 export const ANTIGRAVITY_TURN_REASONS: readonly string[] = [
   "antigravity-cli-unavailable",
   "antigravity-login-required",
-  "antigravity-usage-limited",
   "antigravity-run-failed",
 ];
 

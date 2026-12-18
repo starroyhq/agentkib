@@ -12,10 +12,12 @@ import {
 import {
   clearNoticeOnHealthyRefresh,
   createSessionControl,
+  trackSessionInput,
   useSendDraftRegistration,
   useSendPreviews,
   useRefusedSends,
   type OutcomeDraftItems,
+  retryDraftItems,
   isQueuedSendAcknowledgement,
   sessionControlRefusalReason,
   sendAfterSteerTurn,
@@ -42,6 +44,8 @@ import {
   describeSettingsWrite,
   closeSettingsWriteFeedback,
   settleSettingsWriteAfterLeaving,
+  settleSessionInputReceipt,
+  sessionInputReceiptPresentation,
   isDismissibleOwnerWait,
   matchesPendingSettingsReceipt,
   matchesQueueAppendState,
@@ -58,6 +62,17 @@ import {
 } from "../../session-control-receipts";
 import { dshNativeStatusDisplay } from "../../session-continuation";
 import {
+  readUnconfirmedSessionDraft,
+  reconcileSessionContinuationCatalog,
+} from "../../session-continuation-drafts";
+import {
+  acceptSessionDegradationScope,
+  clearSessionDegradationScope,
+  sessionDegradationMemory,
+  useSessionDegradationEvidence,
+  prepareSessionActionInput,
+} from "./session-control-notice";
+import {
   useContinuationDraft,
   useForkNavigation,
   type ContinuationComposerDraft,
@@ -65,7 +80,15 @@ import {
 } from "./continuation-draft";
 import { createComposerAttachmentDrafts } from "../../use-composer-attachments";
 import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
-import { historyMessageText, historyReferenceDraft } from "../history/history-reference-model";
+import {
+  validHistoryMessage,
+  historyMessageText,
+  historyReferenceDraft,
+} from "../history/history-reference-model";
+import {
+  useHistoryReferenceRevalidation,
+  useHistoryReferenceValidity,
+} from "../history/history-reference-validity";
 import {
   abandonPending,
   forgetPending,
@@ -172,6 +195,7 @@ import {
   type UserQuestionRequest,
 } from "@agentkib/web-client";
 import { sessionContinuationRegistration } from "../../agents/session-continuation";
+import type { SessionDegradationDraft } from "../../agents/session-degradation";
 import * as turnControls from "../../agents/session-turn-controls";
 import type { InteractionLocale as Locale } from "../../interaction-model";
 import {
@@ -217,6 +241,7 @@ export function useSessionController<Words extends ControllerWords>(
     historyReferencesValue.current = references;
     publishHistoryReferences(references);
   }, []);
+  useHistoryReferenceValidity();
   const [capabilitiesEpoch, setCapabilitiesEpoch] = useState(0);
   const [client] = useState(
     () => providedClient ?? new WebClient(undefined, connection ?? legacyOrigin),
@@ -341,17 +366,42 @@ export function useSessionController<Words extends ControllerWords>(
     () => (retention ? undefined : () => warmStreams.clear()),
     [retention, warmStreams, warmScope],
   );
-  const selectedAgent = sessions.find((item) => item.id === selected)?.agent;
-  const { capabilityView, capabilityScope, verifyCapabilities, clearCapabilities } =
-    useSessionCapabilities({
-      client,
-      selected,
-      agent: selectedAgent,
-      access,
-      live,
-      epoch: capabilitiesEpoch,
-    });
+  const current = sessions.find((s) => s.id === selected);
+  const selectedAgent = current?.agent;
+  const {
+    capabilityView,
+    capabilityScope,
+    verifyCapabilities,
+    clearCapabilities,
+    verifiedCapabilities,
+  } = useSessionCapabilities({
+    client,
+    selected,
+    agent: selectedAgent,
+    workspaceId: current?.workspace_id,
+    access,
+    live,
+    epoch: capabilitiesEpoch,
+    revisionBound: !!sessionDegradationMemory(client).parked(current)?.refusal,
+  });
   const { capabilities } = capabilityView;
+  const restoreDegradationDraft = useCallback(
+    (draft: SessionDegradationDraft, _scope: string) => {
+      if (!message && draft.text) setMessage(draft.text);
+      if (!historyReferencesValue.current.length && draft.references.length)
+        setHistoryReferences([...draft.references]);
+    },
+    [message, setHistoryReferences, setMessage],
+  );
+  const degradationEvidence = useSessionDegradationEvidence(
+    client,
+    current,
+    access,
+    live,
+    verifiedCapabilities,
+    setConnectionNotice,
+    restoreDegradationDraft,
+  );
   const [settingsIntentBinding, setSettingsIntentBinding] = useState("");
   const settingsChangedHere = !!capabilityScope && settingsIntentBinding === capabilityScope;
   const [settingsFeedback, setSettingsFeedback] = useState<SettingsFeedback>();
@@ -376,8 +426,7 @@ export function useSessionController<Words extends ControllerWords>(
               ? { ignoredId: next.continuationNoticeId ?? "legacy" }
               : {}),
           };
-        // Another client may still observe this session. Its earlier retirement notice is
-        // not an event in this visit; a later retirement has a different identity and shows.
+        // Another client’s earlier retirement is not an event in this visit; a later identity is.
         if (
           next.continuationNotice === "background-ended" &&
           entryNotice.current.ignoredId === (next.continuationNoticeId ?? "legacy")
@@ -465,8 +514,7 @@ export function useSessionController<Words extends ControllerWords>(
   const showExecution = controlledShowExecution ?? ownShowExecution;
   const showExecutionValue = useRef(showExecution);
   const excludedIds = useRef<ReadonlySet<string>>(new Set());
-  // Manual refresh and catalog notifications share this order. An older
-  // response cannot undo a newer directory classification or dispatch guard.
+  // Manual refresh and catalog notifications share an order older responses cannot undo.
   const catalogReadOrder = useRef(0);
   const catalogReadUpdates = useRef<
     Map<string, ConversationCatalogPatch["updates"][number]> | undefined
@@ -480,8 +528,7 @@ export function useSessionController<Words extends ControllerWords>(
     const readable = sessions.filter((session) => session.availability === "readable");
     readableSessionIds.current = new Set(readable.map((session) => session.id));
     setPendingSessions((previous) => {
-      // These are derived interaction badges, separate from durable unknown
-      // command receipts. Missing summaries retain only still-readable entries.
+      // Derived badges stay separate from durable unknown receipts and readable summaries.
       const next: Record<string, boolean> = {};
       for (const session of readable) {
         const pending = session.pendingInteraction ?? previous[session.id];
@@ -555,7 +602,6 @@ export function useSessionController<Words extends ControllerWords>(
   const { pendingSend, setPendingSend } = sendPreviews;
   const messageValue = useRef(message);
   messageValue.current = message;
-  const current = sessions.find((s) => s.id === selected);
   const resourceDraft = useSessionResourceDraft(client, access, selected, current?.workspace_id);
   const { settleResources } = resourceDraft;
   const {
@@ -675,6 +721,7 @@ export function useSessionController<Words extends ControllerWords>(
   useAppearance(locale, theme, accent, !embedded);
   const clear = useCallback(() => {
     warmStreams.clear();
+    clearSessionDegradationScope(client);
     retention?.clearPresentation();
     localAttachmentDrafts.clear();
     movedText.current.clear();
@@ -726,6 +773,7 @@ export function useSessionController<Words extends ControllerWords>(
     resetRefusedSends();
     resetInteractionOutcomes();
   }, [
+    client,
     setLive,
     setPage,
     setHistoryReferences,
@@ -831,6 +879,7 @@ export function useSessionController<Words extends ControllerWords>(
       // the previous render must not reopen a record the new catalog excludes.
       excludedIds.current = excluded;
       catalogSessions.current = visible;
+      reconcileSessionContinuationCatalog(client, visible);
       observeForkNavigation();
       setExcludedSessionIds(excluded);
       setSessions(visible);
@@ -996,11 +1045,21 @@ export function useSessionController<Words extends ControllerWords>(
               () => scope === durableScope.current && accessRef.current?.bootId === bootId,
               recordInteractionOutcome,
             );
-            if (!result) return;
-            const orphaned = result.status === "unknown";
+            if (
+              !result ||
+              !settleSessionInputReceipt(
+                client,
+                accessRef.current,
+                catalogSessions.current,
+                entry,
+                result,
+              )
+            )
+              return;
             const settings = isSessionSettingsAction(entry.kind);
             if (settings && !matchesPendingSettingsReceipt(result, entry)) return;
             if (settings) settleModelDraftReceipt(client, entry.requestId, result);
+            const orphaned = result.status === "unknown";
             const intent = forkNavigation.current;
             if (entry.kind === "fork" && result.status === "accepted") {
               const childId = completedForkReceipt(
@@ -1049,36 +1108,19 @@ export function useSessionController<Words extends ControllerWords>(
                 return;
               }
               if (isSessionInputControl(entry.kind) && currentInput !== entry.requestId) return;
-              const source = entry.kind !== "create" ? entry.kind : undefined;
-              setNotice(
-                orphaned ? undefined : result.status === "accepted" ? "accepted" : "notDispatched",
-                reason,
-                source,
+              const presentation = sessionInputReceiptPresentation(
+                entry,
+                result,
+                draft,
+                messageValue.current,
               );
-              if (
-                result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
-                draft &&
-                !draft.onRefused &&
-                draft.text &&
-                !messageValue.current
-              )
-                setMessage(draft.text);
-              // A receipt confirms admission, never resolves or removes native approvals.
-              if (result.status === "accepted")
-                receipt.current =
-                  entry.kind === "send" && isQueuedSendAcknowledgement(result.ack)
-                    ? undefined
-                    : {
-                        sessionId: result.sessionId,
-                        requestId: entry.requestId,
-                        turnId: result.turnId ?? undefined,
-                        observedActive: entry.kind !== "send",
-                      };
+              setNotice(presentation.notice, reason, presentation.source);
+              if (presentation.restored) setMessage(presentation.restored);
+              if (result.status === "accepted") receipt.current = presentation.receipt;
             }
           } catch (error) {
             if (error instanceof ApiError && error.code === REMOTE_ERROR_CODES.accessEnded)
               throw error;
-            // A missing receipt or transient read error never grants permission to replay.
           } finally {
             outcomeReads.current.delete(entry.requestId);
           }
@@ -1649,6 +1691,7 @@ export function useSessionController<Words extends ControllerWords>(
         wakeDeferredRefresh();
         if (!selection.current || id !== selection.current)
           publishSessionInvalidation(client, "", ["receipts"]);
+        else publishSessionInvalidation(client, id, ["receipts"]);
       },
       onAdvanced: (bootId) => {
         sessionImages.noteSessionImageBoot(client, bootId, "catalog");
@@ -1768,7 +1811,6 @@ export function useSessionController<Words extends ControllerWords>(
         setMessage(messageValue.current ? `${messageValue.current}\n\n${draft.text}` : draft.text);
       setSettingsFeedback((previous) => (previous?.requestId === requestId ? undefined : previous));
       setNotice(undefined);
-      // Continuing a draft never sends the saved command or reuses its request identity.
       void refresh(false, true);
     } catch (error) {
       if (error instanceof ApiError && error.code === REMOTE_ERROR_CODES.accessEnded)
@@ -1783,12 +1825,15 @@ export function useSessionController<Words extends ControllerWords>(
         // A native update can name an unselected row. Refresh its catalog
         // metadata without reloading history, rescanning or replaying a control.
         if (id && domains.includes("catalog")) void catalogInvalidationRead.current?.();
-        if (domains.includes("receipts")) void checkPendingOutcomes();
+        if (domains.includes("receipts")) {
+          void reconcilePending().catch(fail);
+          void checkPendingOutcomes();
+        }
         if (id && id !== selection.current) return;
         if (domains.some((domain) => ["capabilities", "settings", "ownership"].includes(domain)))
           setCapabilitiesEpoch((value) => value + 1);
       }),
-    [client, checkPendingOutcomes],
+    [client, checkPendingOutcomes, fail, reconcilePending],
   );
   const streamReconnecting = useSessionLive({
     surface,
@@ -1828,6 +1873,9 @@ export function useSessionController<Words extends ControllerWords>(
     setAccess,
     setPage,
     readSettingsControls,
+    onControlChanged: (sessionId) => {
+      void reconcilePending(sessionId).catch((error) => fail(error));
+    },
   });
   const choose = useCallback(
     async (id: string, initialDraft?: string | ((workspaceId: string) => string | undefined)) => {
@@ -1847,15 +1895,13 @@ export function useSessionController<Words extends ControllerWords>(
       generation.current++;
       continuationDraft.current = undefined;
       readinessEpoch.current++;
-      // The new selection owns its baseline read. An obsolete refresh cannot
-      // keep it fenced, while unknown outcomes remain attached to their session.
+      // The new selection owns its baseline read; unknown outcomes stay session-scoped.
       refreshRequired.current = false;
       approvalRetry.current = undefined;
       selection.current = id;
       setSelectionVisit(generation.current);
       setSelected(id);
-      // Stamp the selection's authority. A later access check cannot give old
-      // history permission to repopulate the cache after a boundary change.
+      // Stamp selection authority so later access checks cannot repopulate stale history.
       selectedWindowRevision.current = verifiedWindowRevision.current;
       nativeCoverage.current = { items: [], authoritativeTurnIds: [], removedTurnIds: [] };
       const cachedPage = canRetainPage() ? pageCache.get(id) : undefined;
@@ -1869,15 +1915,17 @@ export function useSessionController<Words extends ControllerWords>(
       setModal(undefined);
       const restored = restoredDrafts.current.get(id);
       restoredDrafts.current.delete(id);
+      const unconfirmed = readUnconfirmedSessionDraft(client, record, accessRef.current);
       setMessage(
         draft ??
           restored ??
           (canRetainPage() ? retention?.getDraft(id) : undefined) ??
           movedText.current.get(id) ??
+          unconfirmed?.text ??
           "",
       );
       setPendingSend(undefined);
-      setHistoryReferences([]);
+      setHistoryReferences([...(unconfirmed?.references ?? [])]);
       setHistorySearchOpen(false);
       setNotice(undefined);
       setSettingsFeedback(undefined);
@@ -1940,7 +1988,6 @@ export function useSessionController<Words extends ControllerWords>(
             }
             return historyRead;
           });
-          // Receipt reads continue independently of the selected conversation baseline.
           void reconcilePending(id).catch((error) => fail(error, g));
           const [historyRead, state] = await Promise.all([historyPromise, client.live(id)]);
           if (busyHandled || historyRead?.type === "busy") return;
@@ -2068,7 +2115,6 @@ export function useSessionController<Words extends ControllerWords>(
   });
   useEffect(() => {
     if (!live || live.sessionId !== selected) return;
-    // Late events from retained streams must not restore badges for unreadable sessions.
     if (readableSessionIds.current.has(selected))
       setPendingSessions((previous) => ({
         ...previous,
@@ -2119,52 +2165,14 @@ export function useSessionController<Words extends ControllerWords>(
     setModal(undefined);
     setHistorySearchOpen(false);
   }, [selected, terminalPresent, terminalMode, terminalGeneration, online]);
-  useEffect(() => {
-    if (!historyReferences.length) return;
-    const abort = new AbortController();
-    const expectedScope = access?.historySearchScope;
-    let checking = false;
-    const verify = async () => {
-      if (checking) return;
-      checking = true;
-      try {
-        const next = await client.access(abort.signal);
-        if (abort.signal.aborted) return;
-        if (
-          next.status !== "approved" ||
-          !next.historySearch ||
-          !next.device?.send ||
-          next.historySearchScope !== expectedScope
-        ) {
-          setHistoryReferences([]);
-          setHistorySearchOpen(false);
-          return;
-        }
-        await client.historyReferences(
-          historyReferences.map((item) => item.reference),
-          abort.signal,
-        );
-      } catch (error) {
-        // A connection failure does not authorize another send, but it also does
-        // not erase a user's draft. Definitive revocation/staleness removes quotes.
-        if (
-          !abort.signal.aborted &&
-          error instanceof ApiError &&
-          [400, 401, 403, 404, 409, 410].includes(error.status)
-        ) {
-          setHistoryReferences([]);
-          setHistorySearchOpen(false);
-        }
-      } finally {
-        checking = false;
-      }
-    };
-    const timer = setInterval(() => void verify(), 5000);
-    return () => {
-      abort.abort();
-      clearInterval(timer);
-    };
-  }, [historyReferences, access?.historySearchScope, client, selected, setHistoryReferences]);
+  useHistoryReferenceRevalidation(
+    client,
+    access?.historySearchScope,
+    selected,
+    historyReferences,
+    setHistorySearchOpen,
+    setHistoryReferences,
+  );
   /**
    * Nothing of a deleted conversation can be read again. Fence it and drop its row until the
    * catalog, which the host invalidates, arrives without it. An open view leaves it.
@@ -2179,6 +2187,9 @@ export function useSessionController<Words extends ControllerWords>(
     setExcludedSessionIds(excludedIds.current);
     setSessions(catalogSessions.current);
   }
+  const hasWriteRefusal = (kind: PendingControl["kind"]) =>
+    isSessionInputControl(kind) && !!sessionDegradationMemory(client).parked(current)?.refusal;
+
   async function runSessionAction(
     action: SessionAction,
     fields: Omit<
@@ -2212,11 +2223,20 @@ export function useSessionController<Words extends ControllerWords>(
       capabilities?.sessionId !== selected ||
       !capabilities?.features[action]?.available ||
       (live.activity === "compacting" && blockedWhileCompacting(action)) ||
-      blocksOutcome(selected, action)
+      blocksOutcome(selected, action) ||
+      hasWriteRefusal(action)
     ) {
       if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       return;
     }
+    const input = prepareSessionActionInput(
+      { client, current, access, action },
+      { messageValue, historyReferencesValue },
+      draftAtClick,
+      draftItems,
+    );
+    if (input?.blocked) return;
+    const inputClaim = input?.claim;
     mutating.current = true;
     let requestId = crypto.randomUUID();
     const id = selected;
@@ -2255,6 +2275,7 @@ export function useSessionController<Words extends ControllerWords>(
       setSettingsFeedback((previous) => closeSettingsWriteFeedback(previous, scope, id, requestId));
     };
     const releaseAction = () => {
+      inputClaim?.finish();
       mutating.current = false;
       if (settingsContext) closeSettingsWrite();
       else setBusy(false);
@@ -2294,10 +2315,12 @@ export function useSessionController<Words extends ControllerWords>(
       mutating.current = false;
       try {
         return await sendAfterSteerTurn(control, fields, draftItems, message, {
+          continuationInput: inputClaim,
           take: draftAtClick?.take,
           afterEventId: pageValue.current?.events.at(-1)?.id,
         });
       } finally {
+        inputClaim?.finish();
         if (!mutating.current) setBusy(false);
       }
     }
@@ -2336,7 +2359,7 @@ export function useSessionController<Words extends ControllerWords>(
             generation: g,
             action,
             fields,
-            draftItems,
+            draftItems: retryDraftItems(draftItems),
           });
           setNotice(outcomeUnknown ? "uncertain" : "notDispatched", undefined, action);
         }
@@ -2465,6 +2488,8 @@ export function useSessionController<Words extends ControllerWords>(
       }
     }
     const attempt = async (refreshedRevision?: number) => {
+      if (hasWriteRefusal(action))
+        throw new ApiError(409, "session-state-unavailable", "not-dispatched");
       if (refreshedRevision !== undefined) requestId = crypto.randomUUID();
       try {
         activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
@@ -2475,14 +2500,24 @@ export function useSessionController<Words extends ControllerWords>(
       } catch {
         throw new ApiError(409, "pending_storage_unavailable", "not-dispatched");
       }
-      return perform({
+      const revision = refreshedRevision ?? live.revision ?? 0;
+      const body = {
         ...fields,
         sessionId: id,
         bootId: access.bootId,
-        expectedRevision: refreshedRevision ?? live.revision ?? 0,
+        expectedRevision: revision,
         ...(queueAppend && queueAppendEvidence(live, desktop)),
         requestId,
-      });
+      };
+      return trackSessionInput(
+        client,
+        input?.attempt(requestId, { revision, runtimeBootId }),
+        accessRef,
+        catalogSessions,
+        sessionControlRefusalReason,
+        () => perform(body),
+        inputClaim,
+      );
     };
     try {
       const result = await retryStaleQueueAppend(
@@ -2507,9 +2542,12 @@ export function useSessionController<Words extends ControllerWords>(
       setNotice("accepted", undefined, action);
       if (["steer", "queue-add"].includes(action)) {
         settleResources(draftItems?.resourceSelections);
-        setHistoryReferences([]);
-        if (typeof fields.text === "string" && messageValue.current.trim() === fields.text.trim())
-          setMessage("");
+        if (!inputClaim || inputClaim.ownsEditor()) {
+          if (inputClaim) draftAtClick?.take();
+          setHistoryReferences([]);
+          if (typeof fields.text === "string" && messageValue.current.trim() === fields.text.trim())
+            setMessage("");
+        }
       }
       if (action === "delete") dropDeletedSession(id);
       else if (action === "fork") void refresh(true);
@@ -2522,7 +2560,13 @@ export function useSessionController<Words extends ControllerWords>(
       if (refusal) finishPending();
       if (queueAppend ? stillCurrent() : generation.current === g) {
         const reason = refusal && sessionControlRefusalReason(sessionAgent, refusal.code);
-        retryAction.sync(!!refusal, { sessionId: id, generation: g, action, fields, draftItems });
+        retryAction.sync(!!refusal, {
+          sessionId: id,
+          generation: g,
+          action,
+          fields,
+          draftItems: retryDraftItems(draftItems),
+        });
         setNotice(refusal ? "notDispatched" : "uncertain", reason, action);
         setControlReady(false);
         refreshRequired.current = true;
@@ -2595,7 +2639,8 @@ export function useSessionController<Words extends ControllerWords>(
     setModal,
     refresh,
     fail,
-    historyMessageText,
+    hasWriteRefusal,
+    validHistoryMessage,
     forgetPending,
     rememberPending,
     readPending,
@@ -2759,7 +2804,10 @@ export function useSessionController<Words extends ControllerWords>(
     capabilities,
     selected,
     provider: turnProvider,
-    canWriteSend: (!settingsWriteActive || modelWriting) && !blocksOutcome(selected, "send"),
+    canWriteSend:
+      (!settingsWriteActive || modelWriting) &&
+      !degradationEvidence.writeRefusal &&
+      !blocksOutcome(selected, "send"),
     canWriteStop: !settingsWriteActive && !blocksOutcome(selected, "stop"),
   });
   const liveText = sessionLiveText(live, dshStatus?.label, t, locale, surface);
@@ -2809,6 +2857,7 @@ export function useSessionController<Words extends ControllerWords>(
     selectedOutcomes,
     interactionOutcome,
     ...detachedOutcomeProjection,
+    ...degradationEvidence,
     canContinueOutcome,
     continueOutcome,
     blocksOutcome: (action: PendingControl["kind"]) => blocksOutcome(selected, action),

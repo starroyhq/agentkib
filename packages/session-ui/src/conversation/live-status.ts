@@ -22,9 +22,6 @@ export function unavailableReasonText(reason: string, words: UnavailableReasonCo
     // Antigravity is controlled through its CLI's `agy acp`, which the Antigravity App lacks.
     case "antigravity-cli-unavailable":
       return words.antigravityCliUnavailable;
-    // Antigravity App and IDE conversations are browsed from their own stores.
-    case "session-read-only":
-      return words.antigravityAppSession;
     case "platform-unsupported":
     case "provider-unsupported":
       return words.unsupportedControl;

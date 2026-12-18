@@ -19,6 +19,7 @@ import {
   publicDispatchToolSource,
   type PublicToolResult,
 } from "./orchestration/worker-dispatch-public";
+import { rememberWorkerDispatchOutput } from "./orchestration/worker-dispatch-proof";
 import { toolStatus, truncateUtf8 } from "./session-event-values";
 
 /**
@@ -621,11 +622,28 @@ function textContent(
   };
   return [preview.protected ? markProtectedToolPreview(value) : value];
 }
-function projectedOutput(text: string, tail = false): Bounded & { protected: true } {
+function projectedOutput(
+  text: string,
+  tail = false,
+  forceTruncated = false,
+): Bounded & { protected: true } {
   const bound = tail
     ? outputTail(text)
     : headBytes(redactToolText(text), TOOL_DETAIL_LIMITS.textBytes);
-  return { ...(bound ?? { text: "", truncated: false }), protected: true };
+  return {
+    ...(bound ?? { text: "", truncated: forceTruncated }),
+    ...(forceTruncated && { truncated: true }),
+    protected: true,
+  };
+}
+function workerStatusProjectionNeedsTruncation(raw: string, operation: string): boolean {
+  if (operation !== "worker_list") return false;
+  try {
+    const value: unknown = JSON.parse(raw);
+    return isRecord(value) && Array.isArray(value.workers) && value.workers.length >= 12;
+  } catch {
+    return false;
+  }
 }
 
 function joinedTexts(values: string[]): { text: string; truncated: boolean } | undefined {
@@ -672,24 +690,35 @@ function mcpToolCall(item: JsonRecord): NormalizedToolCall {
       ? body
       : JSON.stringify(body ? { rawOutput: structured, contentText: body } : structured);
   const projected = source === "ordinary" ? undefined : projectPublicToolResult(payload, source);
+  const projectedText =
+    projected && source === "archive" && projected.transformed
+      ? `Internal dispatch details omitted.\n${projected.text}`
+      : projected?.text;
   const output =
     projected?.transformed || (projected && projected.text !== payload && structured == null)
-      ? projectedOutput(projected.text)
+      ? projectedOutput(
+          projectedText!,
+          false,
+          byteLength(payload) > TOOL_DETAIL_LIMITS.textBytes ||
+            workerStatusProjectionNeedsTruncation(payload, tool),
+        )
       : (joinedTexts(texts) ?? (structured != null ? jsonPreview(structured) : undefined));
   const failed = isRecord(result) && result.isError === true;
+  const detail = finalizeDetail({
+    kind: "other",
+    title: [server, tool].filter(Boolean).join(" · "),
+    mcp: { server, tool },
+    content: [
+      ...textContent("input", jsonPreview(argumentsValue)),
+      ...textContent("output", output),
+    ],
+  });
+  if (output?.text && source === "worker-send") rememberWorkerDispatchOutput(detail, body);
   return {
     name: tool || "mcp",
     status: failed && statusOf(item) === "completed" ? "failed" : statusOf(item),
     durationMs: durationOf(item),
-    detail: finalizeDetail({
-      kind: "other",
-      title: [server, tool].filter(Boolean).join(" · "),
-      mcp: { server, tool },
-      content: [
-        ...textContent("input", jsonPreview(argumentsValue)),
-        ...textContent("output", output),
-      ],
-    }),
+    detail,
   };
 }
 function dynamicToolCall(item: JsonRecord): NormalizedToolCall {
@@ -904,10 +933,11 @@ export function acpToolCall(
   const blocks = [...arrayOf(record.content), ...arrayOf(last.content)].filter(isRecord);
   const texts = acpTexts(blocks);
   const output = texts.join("\n");
+  const source = publicDispatchToolSource(name);
   const protectedResult = projectPublicToolResult(
     output,
-    publicDispatchToolSource(name),
-    status === "completed" || status === "failed",
+    source,
+    status === "completed" || status === "failed" || (status == null && source === "archive"),
   );
   const detail: ConversationToolDetail = {
     kind,
@@ -938,9 +968,21 @@ export function acpToolCall(
   }
   // ACP titles are often generic ("Ran rg", "Read file"); a command or path says more.
   if (protectedResult.transformed || protectedResult.text !== output) {
+    const displayed =
+      source === "archive"
+        ? `Internal dispatch details omitted.\n${protectedResult.text}`
+        : protectedResult.text;
     detail.content = [
       ...textContent("input", jsonPreview(record.rawInput)),
-      ...textContent("output", projectedOutput(protectedResult.text)),
+      ...textContent(
+        "output",
+        projectedOutput(
+          displayed,
+          false,
+          byteLength(output) > TOOL_DETAIL_LIMITS.textBytes ||
+            workerStatusProjectionNeedsTruncation(output, mcp?.tool ?? ""),
+        ),
+      ),
     ];
   } else if (kind === "execute") {
     const command = boundedCommand(text(input.command) ?? "");
@@ -980,6 +1022,8 @@ export function acpToolCall(
       ...textContent("input", jsonPreview(record.rawInput)),
       ...textContent("output", joinedTexts(texts)),
     ];
+  if (mcp && mcp.server && mcp.tool === "worker_send" && output)
+    rememberWorkerDispatchOutput(detail, output);
   return { name: nameOf(name, "tool"), status, durationMs: null, detail: finalizeDetail(detail) };
 }
 
@@ -993,12 +1037,32 @@ export interface ClaudeToolResult {
   /** Public candidate kept separately until an MCP call proves output provenance. */
   workerRetirement?: PublicToolResult;
   archiveOutput?: Bounded & { protected: true };
+  /** Complete result kept only long enough for the provider-specific public projection/proof. */
+  rawResult?: string;
   /** Redacted unified diff lines from `structuredPatch`. */
   patch?: string[];
   patchAdded?: number;
   patchRemoved?: number;
   patchTruncated?: boolean;
   created?: boolean;
+}
+function workerResultOperation(
+  value: string,
+): "worker_send" | "worker_list" | "worker_read" | "worker_review" | "worker_settings" {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    const record = isRecord(parsed) ? parsed : undefined;
+    if (record && (Array.isArray(record.workers) || typeof record.paused === "boolean"))
+      return "worker_list";
+    if (record && typeof record.exchange === "string" && typeof record.subject === "string")
+      return "worker_review";
+    if (record && record.settings && record.writable && record.options) return "worker_settings";
+    if (record && Array.isArray(record.replies) && Array.isArray(record.waitingForUser))
+      return "worker_read";
+  } catch {
+    // Keep the default send projection for an unparseable receipt.
+  }
+  return "worker_send";
 }
 function resultText(content: unknown): string | null {
   if (typeof content === "string") return content;
@@ -1029,11 +1093,20 @@ export function claudeToolResult(
   const tail = claudeOutputTail(primary) ?? claudeOutputTail(secondary);
   const relevant = primary ?? secondary;
   if (relevant) {
-    const retirement = projectPublicToolResult(relevant, "worker-send");
+    const retirement = projectPublicToolResult(relevant, workerResultOperation(relevant));
     if (retirement.transformed || retirement.text !== relevant)
       result.workerRetirement = retirement;
+    result.rawResult = relevant;
     const archive = projectPublicToolResult(relevant, "archive");
-    result.archiveOutput = projectedOutput(archive.text, !archive.transformed);
+    const archiveText =
+      archive.transformed && archive.omitted
+        ? `Internal dispatch details omitted.\n${archive.text}`
+        : archive.text;
+    result.archiveOutput = projectedOutput(
+      archiveText,
+      !archive.transformed,
+      byteLength(relevant) > TOOL_DETAIL_LIMITS.textBytes,
+    );
   }
   if (tail) {
     result.text = tail.text;
@@ -1249,10 +1322,17 @@ export function claudeToolDetail(
       const projected =
         source === "archive"
           ? result?.archiveOutput
-          : source === "worker-send" && result?.workerRetirement
-            ? projectedOutput(result.workerRetirement.text)
+          : source !== "ordinary" && result?.workerRetirement
+            ? projectedOutput(
+                result.workerRetirement.text,
+                false,
+                (!!result.rawResult &&
+                  byteLength(result.rawResult) > TOOL_DETAIL_LIMITS.textBytes) ||
+                  (!!result.rawResult &&
+                    workerStatusProjectionNeedsTruncation(result.rawResult, tool)),
+              )
             : undefined;
-      return finalizeDetail({
+      const detail = finalizeDetail({
         kind: "other",
         title: [server, tool].filter(Boolean).join(" · "),
         mcp: { server, tool },
@@ -1267,6 +1347,10 @@ export function claudeToolDetail(
           ),
         ],
       });
+      if (source === "worker-send" && result?.rawResult) {
+        rememberWorkerDispatchOutput(detail, result.rawResult);
+      }
+      return detail;
     }
   }
 }

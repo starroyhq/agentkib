@@ -6,12 +6,9 @@ export const handoffFormat = z.enum(["markdown", "json"]);
 export const DEFAULT_HISTORY_BUDGET_TOKENS = 120_000;
 export const HISTORY_BUDGET_OPTIONS = [64_000, 120_000, 180_000] as const;
 const maximumActiveBlockTokens = 16_000;
-import {
-  projectPublicToolResult,
-  publicDispatchToolSource,
-} from "./orchestration/worker-dispatch-public";
+import { projectHandoffWorkerResults } from "./orchestration/worker-dispatch-handoff";
 
-import { sanitizeSessionText } from "./sessions/session-redaction";
+import { sanitizeHandoffExport, sanitizeToolResult } from "./sessions/session-redaction";
 export {
   isSensitiveSessionKey,
   sanitizeHandoffExport,
@@ -199,40 +196,6 @@ export function fingerprintSessionDocument(document: SessionDocument): string {
   return createHash("sha256").update(JSON.stringify(document), "utf8").digest("hex");
 }
 
-function publicHandoffDocument(document: SessionDocument): SessionDocument {
-  const calls = new Map<string, ReturnType<typeof publicDispatchToolSource>>();
-  for (const turn of document.turns) {
-    for (const block of turn.blocks) {
-      if (block.type !== "tool-call" || block.call_id === "missing-call-id") continue;
-      calls.set(
-        block.call_id,
-        calls.has(block.call_id)
-          ? "unattributed"
-          : publicDispatchToolSource(block.name, document.source.agent),
-      );
-    }
-  }
-  let omissions = 0;
-  const turns = document.turns.map((turn) => ({
-    ...turn,
-    blocks: turn.blocks.map((block) => {
-      if (block.type !== "tool-result") return block;
-      const projected = projectPublicToolResult(
-        block.output,
-        calls.get(block.call_id) ?? "unattributed",
-      );
-      if (projected.text === block.output && !projected.omitted) return block;
-      if (projected.omitted) omissions++;
-      return { ...block, output: projected.text };
-    }),
-  }));
-  if (!omissions) return { ...document, turns };
-  const prior = document.losses.find(({ code }) => code === "source-content-truncated");
-  const losses = document.losses.filter(({ code }) => code !== "source-content-truncated");
-  losses.push({ code: "source-content-truncated", count: (prior?.count ?? 0) + omissions });
-  return { ...document, turns, losses };
-}
-
 export function renderHandoff(
   source: SessionDocument,
   targetAgent: string,
@@ -250,9 +213,10 @@ export function renderHandoffPreview(
   generatedAt: string,
   notice: string,
 ) {
-  const document = publicHandoffDocument(source);
+  const document = projectHandoffWorkerResults(source).document;
+  const rendered = renderProjectedHandoff(document, targetAgent, format, generatedAt, notice);
   return {
-    content: renderProjectedHandoff(document, targetAgent, format, generatedAt, notice),
+    content: sanitizeHandoffExport(rendered, format),
     losses: document.losses,
   };
 }
@@ -264,6 +228,15 @@ function renderProjectedHandoff(
   generatedAt: string,
   notice: string,
 ): string {
+  document = {
+    ...document,
+    turns: document.turns.map((turn) => ({
+      ...turn,
+      blocks: turn.blocks.map((block) =>
+        block.type === "tool-call" ? { ...block, input: sanitizeToolResult(block.input) } : block,
+      ),
+    })),
+  };
   if (format === "json")
     return `${JSON.stringify({ generated_at: generatedAt, instruction: notice, schema_version: 1, session: document, target_agent: targetAgent }, null, 2)}\n`;
   let output = `# AgentKib session continuation\n\n> ${notice}\n\n- Source Agent: ${document.source.agent}\n- Target Agent: ${targetAgent}\n- Generated: ${generatedAt}\n\n## Timeline\n`;
@@ -279,7 +252,7 @@ function renderProjectedHandoff(
     for (const block of turn.blocks) {
       if (block.type === "text") output += `${block.text}\n`;
       else if (block.type === "tool-call")
-        output += `\`\`\`tool-call\n${JSON.stringify({ id: block.call_id, input: block.input, name: block.name })}\n\`\`\`\n`;
+        output += `\`\`\`tool-call\n${JSON.stringify({ id: block.call_id, input: sanitizeToolResult(block.input), name: block.name })}\n\`\`\`\n`;
       else if (block.type === "tool-result")
         output += `\`\`\`tool-result\n${JSON.stringify({ id: block.call_id, is_error: block.is_error, output: block.output })}\n\`\`\`\n`;
       else

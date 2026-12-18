@@ -1,3 +1,4 @@
+import { sessionDegradationMemory } from "./conversation/sessions/session-control-notice";
 import {
   ApiError,
   isLegacyPreparedReceipt,
@@ -17,15 +18,52 @@ import {
   type SessionCapabilities,
   type WebClient,
 } from "@agentkib/web-client";
-import { sessionControlRefusalReason, type SessionControlPending } from "./session-control";
+import {
+  isQueuedSendAcknowledgement,
+  sessionControlRefusalReason,
+  type ControlNotice,
+  type SessionControlPending,
+} from "./session-control";
+import {
+  findSourceSessionInput,
+  matchesSourceSessionInputReceipt,
+} from "./session-continuation-drafts";
 import { canDeleteLockedQueue, sessionQueuePanel } from "./agents/session-queue";
 import {
   forgetPending,
+  isSessionInputControl,
   readPending,
   type PendingControl,
 } from "./conversation/sessions/pending-controls";
 import type { useInteractionOutcomes } from "./interaction-outcomes";
 import { retryBusyRead } from "./session-read-retry";
+
+export async function abandonControlObservation(
+  client: WebClient,
+  requestId: string,
+  sessionId: string,
+  scope: string,
+  durableScope: { current: string | undefined },
+  reconcile: (sessionId: string, requestId: string) => Promise<unknown>,
+) {
+  await reconcile(sessionId, requestId);
+  if (
+    scope !== durableScope.current ||
+    !readPending(scope).some((item) => item.requestId === requestId)
+  )
+    return false;
+  try {
+    const outcome = await client.abandonOutcome(requestId, sessionId);
+    if (!outcome.abandoned) {
+      await reconcile(sessionId, requestId);
+      return false;
+    }
+  } catch (error) {
+    // Older hosts have no transport-fence abandonment endpoint.
+    if (!(error instanceof ApiError && error.status === 404)) throw error;
+  }
+  return scope === durableScope.current;
+}
 
 export function sessionActionOutcomeUnknown(live?: Live, capabilities?: SessionCapabilities) {
   const reason = REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
@@ -245,6 +283,124 @@ export function closeSettingsWriteFeedback(
     previous.status === "writing"
     ? undefined
     : previous;
+}
+
+export function settleSessionInputReceipt(
+  client: WebClient,
+  access: Access | undefined,
+  catalog: readonly ConversationSessionSummary[],
+  entry: PendingControl,
+  result: Extract<ControlReceipt, { found: true }>,
+) {
+  if (!isSessionInputControl(entry.kind)) return true;
+  if (isLegacyPreparedReceipt(result, entry.requestId))
+    return !findSourceSessionInput(client, entry.requestId);
+  const retiredUnknown =
+    result.status === "unknown" && result.ack?.recovery === "orphaned-claude-command";
+  if (
+    result.status !== REMOTE_CONTROL_OUTCOMES.notDispatched &&
+    result.status !== "accepted" &&
+    !retiredUnknown
+  )
+    return false;
+  if (
+    !entry.sessionId ||
+    result.requestId !== entry.requestId ||
+    result.sessionId !== entry.sessionId ||
+    result.operation !== entry.kind ||
+    (result.ack?.requestId !== undefined && result.ack.requestId !== entry.requestId) ||
+    (result.ack?.sessionId !== undefined && result.ack.sessionId !== entry.sessionId)
+  )
+    return false;
+  const current = catalog.find(({ id }) => id === entry.sessionId);
+  const ack = result.ack as
+    | (NonNullable<typeof result.ack> & {
+        controlOutcome?: string;
+        executionMode?: string;
+        runtimeBootId?: string | null;
+        completed?: boolean;
+      })
+    | undefined;
+  const expectedExecutionModes: Record<string, readonly string[]> = {
+    antigravity: ["acp-managed", "antigravity-acp-managed"],
+    "claude-code": ["claude-managed", "claude-follower"],
+    codex: ["codex-managed", "codex-follower"],
+    devin: ["devin-print"],
+    "deepseek-harness": ["managed-resume", "dsh-follower"],
+  };
+  const executionModes = current ? expectedExecutionModes[current.agent] : undefined;
+  if (
+    !current ||
+    (current.workspace_id !== undefined &&
+      result.workspaceId !== undefined &&
+      result.workspaceId !== current.workspace_id) ||
+    (entry.workspaceId !== undefined &&
+      result.workspaceId !== undefined &&
+      result.workspaceId !== entry.workspaceId) ||
+    (executionModes &&
+      typeof result.executionMode === "string" &&
+      !executionModes.includes(result.executionMode)) ||
+    (ack?.executionMode && (!executionModes || !executionModes.includes(ack.executionMode))) ||
+    (ack?.runtimeBootId !== undefined && ack.runtimeBootId !== result.runtimeBootId) ||
+    (ack?.controlOutcome !== undefined && ack.controlOutcome !== result.status) ||
+    (result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
+      (ack?.accepted === true || ack?.completed === true || ack?.queuedSubmission !== undefined))
+  )
+    return false;
+  const evidence = {
+    action: result.operation ?? undefined,
+    runtime: result.runtimeBootId ?? undefined,
+    revision: result.expectedRevision ?? undefined,
+  };
+  if (!matchesSourceSessionInputReceipt(client, current, access, entry.requestId, evidence))
+    return false;
+  sessionDegradationMemory(client).settleInput(
+    client,
+    current,
+    access,
+    entry.requestId,
+    result.status === "accepted"
+      ? { kind: "accepted" }
+      : result.status === REMOTE_CONTROL_OUTCOMES.notDispatched &&
+          !isLegacyPreparedReceipt(result, entry.requestId)
+        ? { kind: "refused", reason: receiptRefusalReason(result, current?.agent) }
+        : undefined,
+    evidence,
+  );
+  return true;
+}
+
+export function sessionInputReceiptPresentation(
+  entry: PendingControl,
+  result: Extract<ControlReceipt, { found: true }>,
+  draft: { onRefused?: () => void; text: string } | undefined,
+  currentText: string,
+) {
+  const notice: ControlNotice | undefined =
+    result.status === "unknown"
+      ? undefined
+      : result.status === "accepted"
+        ? "accepted"
+        : "notDispatched";
+  return {
+    notice,
+    source: entry.kind !== "create" ? entry.kind : undefined,
+    restored:
+      result.status === REMOTE_CONTROL_OUTCOMES.notDispatched && !currentText && !draft?.onRefused
+        ? draft?.text
+        : undefined,
+    // A receipt confirms admission, never resolves native approvals.
+    receipt:
+      result.status === "accepted" &&
+      !(entry.kind === "send" && isQueuedSendAcknowledgement(result.ack))
+        ? {
+            sessionId: result.sessionId,
+            requestId: entry.requestId,
+            turnId: result.turnId ?? undefined,
+            observedActive: entry.kind !== "send",
+          }
+        : undefined,
+  };
 }
 
 export function receiptRefusalReason(

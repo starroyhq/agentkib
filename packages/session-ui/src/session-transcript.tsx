@@ -39,6 +39,7 @@ import {
 } from "./transcript-process-copy";
 import { CompactionBoundaryRow } from "./compaction-boundary";
 import { toolStatusLabel } from "./tool-status";
+import { projectWorkerDispatchTool } from "./agents/worker-dispatch-presentation";
 import { SessionImagePreview } from "./session-image-preview";
 import { SentAttachmentStrip } from "./sent-attachments";
 import { HistoryQuestionCard } from "./interaction-card";
@@ -925,7 +926,7 @@ export function SessionTranscript({
         event.turn_id !== activeTurnId ||
         event.turn_meta?.outcome !== "aborted"
       ) {
-        projected.push(event);
+        projected.push(projectWorkerDispatchTool(event, locale));
         continue;
       }
       // Persisted history can lag a verified active turn. Keep its content and wait for an
@@ -938,7 +939,7 @@ export function SessionTranscript({
         (event.id === `turn-end:${activeTurnId}` || event.id === `codex-turn-end:${activeTurnId}`)
       )
         continue;
-      projected.push({ ...event, turn_meta: undefined });
+      projected.push(projectWorkerDispatchTool({ ...event, turn_meta: undefined }, locale));
     }
     const previews: PendingSend[] = [...(pendingMessagePreviews ?? [])];
     if (
@@ -1015,6 +1016,7 @@ export function SessionTranscript({
     events,
     liveQuestions,
     liveTurnId,
+    locale,
     observesTerminalQuestions,
     pendingMessage,
     pendingMessagePreviews,

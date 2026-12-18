@@ -1,6 +1,8 @@
 import { cn } from "cn";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useI18n } from "@/core/useI18n";
+import type { FileChange } from "@/core/types";
+import type { ChangeSetOrigin } from "./workspace-store";
 import { generatedChecksumLines, planText } from "./change-plan-presentation";
 import { diffLines, type DiffLine } from "./diff";
 
@@ -67,4 +69,17 @@ export function WorkspaceChangeDiff({
       )}
     </div>
   );
+}
+
+export function WorkspaceFileChangeDiff({
+  change,
+  origin,
+}: {
+  change: FileChange;
+  origin?: ChangeSetOrigin;
+}) {
+  // Handoff import and private archive files are consumed by native readers and keep
+  // their original bytes. The review can list the target and risk without showing the payload.
+  if (origin === "handoff" && change.scope !== "project") return null;
+  return <WorkspaceChangeDiff before={change.before} after={change.after} />;
 }

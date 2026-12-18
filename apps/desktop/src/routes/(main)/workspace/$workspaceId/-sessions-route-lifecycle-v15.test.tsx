@@ -53,6 +53,7 @@ vi.mock("@/features/sessions/DesktopConversationPane", () => ({
 }));
 vi.mock("@/components/AppDialogProvider", () => ({
   useAppDialogs: () => ({ notify: doubles.notify, confirm: doubles.confirm }),
+  useOptionalAppDialogs: () => ({ notify: doubles.notify, confirm: doubles.confirm }),
 }));
 vi.mock("@/features/workspace/WorkspaceOpenWith", () => ({ WorkspaceOpenWith: () => null }));
 vi.mock("@/features/home/home-query", async (importOriginal) => ({

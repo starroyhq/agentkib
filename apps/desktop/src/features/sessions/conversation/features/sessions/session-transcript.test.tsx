@@ -567,6 +567,327 @@ describe("production transcript identity", () => {
     expect(worker).toHaveAttribute("aria-expanded", "true");
   });
 
+  it.each([
+    ["zh-CN", "未发送 · 已暂停继续", "结果未确认", "未发送 · 状态未确认", "原始参数"],
+    ["zh-Hant", "未傳送 · 已暫停繼續", "結果未確認", "未傳送 · 狀態未確認", "原始參數"],
+    [
+      "en-US",
+      "Not sent · Continuation paused",
+      "Outcome unconfirmed",
+      "Not sent · State unverified",
+      "Raw parameters",
+    ],
+    ["ja-JP", "未送信 · 続行を一時停止中", "結果未確認", "未送信 · 状態未確認", "元のパラメーター"],
+  ])(
+    "keeps worker dispatch rejection codes behind a second disclosure (%s)",
+    (locale, paused, unknown, unverified, rawParameters) => {
+      const dispatch = (
+        id: string,
+        reason: string,
+        controlOutcome: "not-dispatched" | "unknown",
+        status?: "not-dispatched" | "unknown",
+      ): ConversationEvent => ({
+        ...event(id),
+        tool_name: "worker_send",
+        tool_status: "failed",
+        tool: {
+          kind: "other",
+          mcp: { server: "agentkib_workers", tool: "worker_send" },
+          content: [
+            { type: "text", label: "input", text: '{"text":"fixture task","worker":"worker-1"}' },
+            {
+              type: "text",
+              label: "output",
+              text: JSON.stringify({ accepted: false, controlOutcome, reason }),
+            },
+          ],
+        },
+        ...(status && {
+          worker_dispatch: {
+            dispatchId: id,
+            direction: "sent",
+            source: "worker-send",
+            peer: { label: "fixture worker" },
+            status,
+            reason,
+          },
+        }),
+      });
+      const { container } = render(
+        <SessionTranscript
+          {...props}
+          locale={locale}
+          events={[
+            dispatch("guard", "control-outcome-unconfirmed", "not-dispatched", "not-dispatched"),
+            dispatch("receipt", "control-outcome-unconfirmed", "not-dispatched", "unknown"),
+            dispatch("preflight", "session-unavailable", "not-dispatched"),
+            dispatch("unregistered", "control-outcome-unconfirmed", "not-dispatched"),
+          ]}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+      const pausedReceipts = screen.getAllByText(paused);
+      expect(pausedReceipts).toHaveLength(2);
+      pausedReceipts.forEach((receipt) => expect(receipt).toBeVisible());
+      expect(screen.getByText(unknown)).toBeVisible();
+      expect(screen.getByText(unverified)).toBeVisible();
+      expect(container).not.toHaveTextContent(
+        /control-outcome-unconfirmed|session-unavailable|fixture task/,
+      );
+
+      const guard = container.querySelector('[data-event-id="guard"]')!;
+      fireEvent.click(within(guard as HTMLElement).getByRole("button", { name: rawParameters }));
+      expect(guard).toHaveTextContent("control-outcome-unconfirmed");
+      expect(guard).toHaveTextContent("fixture task");
+      expect(container).not.toHaveTextContent("session-unavailable");
+    },
+  );
+
+  it.each([
+    ["dsh-tool:call", "worker_send"],
+    ["antigravity-update-4-result", "Run mcp_agentkib_workers_worker_send"],
+  ])(
+    "sanitizes an untyped Worker result from %s before opening execution details",
+    (nativeId, toolName) => {
+      const dispatch = (
+        id: string,
+        reason: string,
+        controlOutcome: "not-dispatched" | "unknown",
+        status?: "not-dispatched" | "unknown",
+      ): ConversationEvent => ({
+        ...event(id),
+        tool_name: toolName,
+        tool_status: "failed",
+        content: JSON.stringify({ accepted: false, controlOutcome, reason }),
+        ...(status && {
+          worker_dispatch: {
+            dispatchId: id,
+            direction: "sent",
+            source: "worker-send",
+            peer: { label: "fixture worker" },
+            status,
+            reason,
+          },
+        }),
+      });
+      const recorded = dispatch(
+        nativeId,
+        "control-outcome-unconfirmed",
+        "not-dispatched",
+        "unknown",
+      );
+      const preflight = dispatch(
+        nativeId.replace(/call|4/, "6"),
+        "session-unavailable",
+        "not-dispatched",
+      );
+      const { container } = render(<SessionTranscript {...props} events={[recorded, preflight]} />);
+      fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+      expect(screen.getByText("Outcome unconfirmed")).toBeVisible();
+      expect(screen.getByText("Not sent · State unverified")).toBeVisible();
+      expect(container).not.toHaveTextContent(/control-outcome-unconfirmed|session-unavailable/);
+
+      const preflightRow = container.querySelector(`[data-event-id="${preflight.id}"]`)!;
+      fireEvent.click(
+        within(preflightRow as HTMLElement).getByRole("button", { name: "Raw parameters" }),
+      );
+      expect(preflightRow).toHaveTextContent("session-unavailable");
+      expect(container).not.toHaveTextContent("control-outcome-unconfirmed");
+    },
+  );
+
+  it("normalizes worker restart refusals and receipt reads before default expansion", () => {
+    const restart = {
+      ...event("restart"),
+      tool_name: "mcp__agentkib_workers__worker_restart",
+      tool_status: "failed",
+      content: JSON.stringify({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "worker-restart-user-only",
+      }),
+    };
+    const check = {
+      ...event("check"),
+      tool_name: "mcp__agentkib_workers__worker_read",
+      content: JSON.stringify({
+        worker: "Fixture",
+        receipt: { requestId: "opaque", controlOutcome: "unknown" },
+      }),
+    };
+    const { container } = render(<SessionTranscript {...props} events={[restart, check]} />);
+    fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+    expect(screen.getByText("Action did not complete · User restart required")).toBeVisible();
+    expect(screen.getByText("Outcome unconfirmed")).toBeVisible();
+    expect(container).not.toHaveTextContent(/worker-restart-user-only|controlOutcome|opaque/);
+  });
+
+  it.each(["worker_list", "worker_read"])(
+    "renders %s status reasons as text without changing matching Worker prose",
+    (operation) => {
+      const status = {
+        worker: "Fixture",
+        agent: "antigravity",
+        status: "unsupported",
+        reason: "control-outcome-unconfirmed",
+        offline: { durationMs: 10, reason: "session-unavailable" },
+        settings: { editable: false, reason: "worker-settings-unavailable" },
+        title: "Authored: control-outcome-unconfirmed",
+      };
+      const output =
+        operation === "worker_list"
+          ? { paused: false, workers: [{ ...status, session: "sample-worker", lastReport: null }] }
+          : {
+              ...status,
+              replies: [{ turn: null, text: "Authored: session-unavailable" }],
+              waitingForUser: [],
+            };
+      const result = {
+        ...event("query-worker-state"),
+        tool_name: `mcp__agentkib_workers__${operation}`,
+        content: JSON.stringify(output),
+      };
+      const { container } = render(<SessionTranscript {...props} events={[result]} />);
+      fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+      fireEvent.click(screen.getByRole("button", { name: new RegExp(operation) }));
+
+      expect(container).toHaveTextContent("Authored: control-outcome-unconfirmed");
+      expect(container).not.toHaveTextContent(
+        /"reason"\s*:\s*"(?:control-outcome-unconfirmed|session-unavailable|worker-settings-unavailable)"/,
+      );
+      expect(screen.queryByText(/^(?:Not sent|Action did not complete)/)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Raw parameters" })).toBeVisible();
+      if (operation === "worker_read")
+        expect(container).toHaveTextContent("Authored: session-unavailable");
+    },
+  );
+
+  it("keeps complete fields in an older clipped Worker list readable without exposing reason codes", () => {
+    const reason = "control-outcome-unconfirmed";
+    const authored = `Quoted worker reply: ${reason}`;
+    const text = JSON.stringify(
+      {
+        paused: false,
+        workers: [
+          {
+            worker: "Fixture",
+            agent: "antigravity",
+            session: "sample",
+            status: "unsupported",
+            reason,
+            title: authored,
+          },
+        ],
+      },
+      null,
+      2,
+    ).slice(25);
+    const tool = {
+      ...event("older-list"),
+      tool_name: "mcp__agentkib_workers__worker_list",
+      tool: {
+        kind: "other" as const,
+        content: [{ type: "text" as const, label: "output" as const, text, truncated: true }],
+      },
+    };
+    const { container } = render(<SessionTranscript {...props} events={[tool]} />);
+    fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+    fireEvent.click(screen.getByRole("button", { name: /worker_list/ }));
+    expect(container).toHaveTextContent(authored);
+    expect(container).toHaveTextContent("Outcome unconfirmed");
+    expect(container).not.toHaveTextContent(/"reason"\s*:\s*"control-outcome-unconfirmed"/);
+  });
+
+  it("keeps archived tool receipts behind raw disclosure without replacing archive message text", () => {
+    const reply = {
+      ...event("archive-search"),
+      tool_name: "mcp__agentkib__session_search",
+      content: JSON.stringify({
+        archive_id: "10000000-0000-4000-8000-000000000000",
+        chunk_count: 3,
+        hits: [
+          {
+            chunk_id: "chunk-000003",
+            block_id: "block-000003",
+            turn_id: "turn-1",
+            role: "assistant",
+            block_type: "tool-call",
+            part: 1,
+            parts: 1,
+            content: JSON.stringify({
+              call_id: "tool-call",
+              name: "mcp__agentkib_workers__worker_send",
+            }),
+          },
+          {
+            chunk_id: "chunk-000001",
+            block_id: "block-000001",
+            turn_id: "turn-2",
+            role: "tool",
+            timestamp: null,
+            block_type: "tool-result",
+            part: 1,
+            parts: 1,
+            content: JSON.stringify({
+              call_id: "tool-call",
+              output: JSON.stringify({
+                accepted: false,
+                requestId: "20000000-0000-4000-8000-000000000000",
+                controlOutcome: "unknown",
+                reason: "control-outcome-unconfirmed",
+                operation: "send",
+              }),
+              is_error: true,
+            }),
+            snippet: "control-outcome-unconfirmed",
+          },
+          {
+            chunk_id: "chunk-000002",
+            block_type: "text",
+            parts: 1,
+            content: "authored: control-outcome-unconfirmed",
+          },
+        ],
+      }),
+    };
+    const { container } = render(<SessionTranscript {...props} events={[reply]} />);
+    fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+    fireEvent.click(screen.getByRole("button", { name: /session_search/ }));
+    expect(container).toHaveTextContent("Outcome unconfirmed");
+    expect(container).toHaveTextContent("authored: control-outcome-unconfirmed");
+    expect(container).not.toHaveTextContent("controlOutcome");
+    expect(screen.getByRole("button", { name: "Raw parameters" })).toBeVisible();
+  });
+
+  it("shows no specific send outcome for contradictory native result representations", () => {
+    const refusal = {
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-unavailable",
+    };
+    const { container } = render(
+      <SessionTranscript
+        {...props}
+        events={[
+          {
+            ...event("antigravity-update-1-result"),
+            tool_name: "Run mcp_agentkib_workers_worker_send",
+            tool_status: "failed",
+            content: JSON.stringify({
+              rawOutput: refusal,
+              contentText: JSON.stringify({ ...refusal, controlOutcome: "unknown" }),
+            }),
+          },
+        ]}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Process/ }));
+    expect(screen.getByRole("button", { name: "Raw parameters" })).toBeVisible();
+    expect(container).not.toHaveTextContent(
+      /Outcome unconfirmed|Not sent|session-unavailable|controlOutcome/,
+    );
+  });
+
   it("associates each process toggle with its own body across transcript instances", () => {
     const sharedTool = event("shared-tool");
     render(

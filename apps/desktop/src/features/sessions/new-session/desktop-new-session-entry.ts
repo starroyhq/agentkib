@@ -22,7 +22,7 @@ export function useDesktopNewSessionEntry(hub: Hub) {
   const desktop = hasDesktopConversation();
   const checkInstallations = desktop && hub.localEnabled && hub.enabled;
   const installations = useHomeInstallations(checkInstallations);
-  const { access } = useDesktopNewSessionAccess(checkInstallations);
+  const { access, client } = useDesktopNewSessionAccess(checkInstallations);
   const disabled = access?.disabledSessionProviders;
   const notInstalled = new Set(
     installations.data?.filter(({ installed }) => !installed).map(({ agent }) => agent),
@@ -42,7 +42,10 @@ export function useDesktopNewSessionEntry(hub: Hub) {
               : checkInstallations && installations.isLoading
                 ? "loading"
                 : "ready";
-  return { state, notInstalled, disabled };
+  const installed = new Set(
+    installations.data?.filter((item) => item.installed).map(({ agent }) => agent),
+  );
+  return { state, notInstalled, disabled, access, client, installed };
 }
 
 export function startDesktopNewSession({

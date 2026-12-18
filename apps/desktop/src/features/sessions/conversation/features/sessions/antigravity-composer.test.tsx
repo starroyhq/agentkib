@@ -9,6 +9,7 @@ import { projectSettings } from "../../../../../../electron/main/web/session-pro
 import { SessionComposerControls } from "@agentkib/session-ui";
 import { SessionReader } from "./desktop-session-reader";
 import type { SessionController } from "../../desktop-session-controller";
+const capturedInput = expect.objectContaining({ continuationInput: expect.any(Object) });
 const state = vi.hoisted(() => ({ session: {} as SessionController, control: vi.fn() }));
 vi.mock("../../desktop-session-context", () => ({
   useSession: () => {
@@ -27,7 +28,8 @@ beforeEach(() => {
   state.control.mockReset().mockResolvedValue(true);
   state.session = {
     selected: "s",
-    current: { id: "s", agent: "antigravity" },
+    current: { id: "s", agent: "antigravity", workspace_id: "workspace" },
+    client: {},
     locale: "en-US",
     online: true,
     controlReady: true,
@@ -41,9 +43,11 @@ beforeEach(() => {
       status: "approved",
       protocolVersion: 2,
       experimentalEnabled: true,
-      device: { send: true },
+      bootId: "host",
+      device: { id: "desktop", send: true },
     },
     live: { sessionId: "s", status: "idle", approvals: [], questions: [] },
+    capabilities: { sessionId: "s", status: "idle", features: { send: { available: true } } },
   } as unknown as SessionController;
 });
 afterEach(() => {
@@ -51,6 +55,90 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 describe("Antigravity composer shortcuts", () => {
+  it("replaces the editor for a host-confirmed read-only session without guessing its source", () => {
+    state.session = {
+      ...state.session,
+      live: { ...state.session.live!, status: "unsupported", reason: "session-read-only" },
+    };
+    render(<SessionReader />);
+    expect(screen.getByText("View only")).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+    expect(screen.queryByText(/Antigravity app/)).toBeNull();
+  });
+
+  it("keeps a verified zero-write refusal in Slot B and disables another send", () => {
+    state.session = {
+      ...state.session,
+      notice: "notDispatched",
+      noticeSource: "send",
+      noticeReason: "session-open-elsewhere",
+    };
+    render(<SessionReader />);
+    const notice = screen.getByText("Can't verify session state · Not sent");
+    expect(notice.closest('[data-session-status-slot="B"]')).not.toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("first line");
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    fireEvent.submit(screen.getByRole("textbox", { name: "Message" }).closest("form")!);
+    expect(state.control).not.toHaveBeenCalled();
+  });
+
+  it("shows the short outcome notice without a resend offer or a Slot B entry", () => {
+    state.session = {
+      ...state.session,
+      notice: "uncertain",
+      noticeSource: "send",
+      live: {
+        ...state.session.live!,
+        status: "outcome-unknown",
+        reason: "control-outcome-unconfirmed",
+      },
+    };
+    render(<SessionReader onContinueInNewSession={vi.fn()} />);
+    const notice = screen.getByText("Send outcome unconfirmed · Won't retry");
+    expect(notice.closest('[data-session-status-slot="B"]')).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /new session/i })).toBeNull();
+  });
+
+  it("withholds the draft transfer while a send receipt is still being checked", () => {
+    state.session = {
+      ...state.session,
+      notice: "notDispatched",
+      noticeSource: "send",
+      noticeReason: "session-open-elsewhere",
+      selectedOutcomes: [{ sessionId: "s", kind: "send", requestId: "earlier" }],
+      canContinueOutcome: () => false,
+    };
+    render(<SessionReader onContinueInNewSession={vi.fn()} />);
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("first line");
+    expect(screen.queryByRole("button", { name: /new session/i })).toBeNull();
+    expect(screen.queryByText(/Not sent/)).toBeNull();
+  });
+
+  it("shows a single compact usage notice for a writable session", () => {
+    state.session.live = { ...state.session.live!, reason: "antigravity-usage-limited" };
+    render(<SessionReader />);
+    const notice = screen.getByText("Send a message once quota is available");
+    expect(notice.closest('[data-session-status-slot="B"]')).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("keeps an older usage failure out of a statically blocked composer", () => {
+    state.session.live = {
+      ...state.session.live!,
+      status: "unsupported",
+      reason: "control-outcome-unconfirmed",
+      feedback: [{ code: "antigravity-usage-limited" }],
+    } as SessionController["live"];
+    render(<SessionReader />);
+    expect(
+      screen.getByText("Can't confirm the last task stopped · Paused in this session"),
+    ).toBeVisible();
+    expect(screen.queryByText("Send a message once quota is available")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+  });
+
   it("disables the composer while keeping the draft and its send control visible", async () => {
     state.session = {
       ...state.session,
@@ -85,10 +173,17 @@ describe("Antigravity composer shortcuts", () => {
       canSend: false,
       canStop: true,
       live: { ...state.session.live!, status: "running" },
-      access: { ...state.session.access!, device: { send: true, advancedControl: true } },
+      access: {
+        ...state.session.access!,
+        device: { ...state.session.access!.device!, advancedControl: true },
+      },
       capabilities: {
         sessionId: "s",
-        features: { "queue-list": { available: true }, "queue-add": { available: true } },
+        features: {
+          send: { available: true },
+          "queue-list": { available: true },
+          "queue-add": { available: true },
+        },
       },
     } as unknown as SessionController;
     render(<SessionReader />);
@@ -99,7 +194,11 @@ describe("Antigravity composer shortcuts", () => {
       fireEvent.click(queue);
     });
     expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
-    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", { text: "first line" });
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith(
+      "queue-add",
+      { text: "first line" },
+      capturedInput,
+    );
     expect(state.control).not.toHaveBeenCalled();
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
     expect(sessionQueue).toHaveBeenCalledWith("s", "antigravity", expect.any(AbortSignal));
@@ -112,10 +211,17 @@ describe("Antigravity composer shortcuts", () => {
       ...state.session,
       runSessionAction,
       client: { sessionQueue },
-      access: { ...state.session.access!, device: { send: true, advancedControl: true } },
+      access: {
+        ...state.session.access!,
+        device: { ...state.session.access!.device!, advancedControl: true },
+      },
       capabilities: {
         sessionId: "s",
-        features: { "queue-list": { available: true }, "queue-add": { available: true } },
+        features: {
+          send: { available: true },
+          "queue-list": { available: true },
+          "queue-add": { available: true },
+        },
       },
     } as unknown as SessionController;
     render(<SessionReader />);
@@ -124,7 +230,11 @@ describe("Antigravity composer shortcuts", () => {
     await act(async () => {
       fireEvent.keyDown(input, { key: "Enter", metaKey: true });
     });
-    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-add", { text: "first line" });
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith(
+      "queue-add",
+      { text: "first line" },
+      capturedInput,
+    );
     expect(state.control).not.toHaveBeenCalled();
 
     fireEvent.change(input, { target: { value: "second line" } });
@@ -132,8 +242,8 @@ describe("Antigravity composer shortcuts", () => {
       fireEvent.keyDown(input, { key: "Enter" });
     });
     expect(runSessionAction.mock.calls).toEqual([
-      ["queue-add", { text: "first line" }],
-      ["queue-add", { text: "second line" }],
+      ["queue-add", { text: "first line" }, capturedInput],
+      ["queue-add", { text: "second line" }, capturedInput],
     ]);
     expect(state.control).not.toHaveBeenCalled();
     expect(input).toHaveValue("");
@@ -189,6 +299,7 @@ describe("Antigravity composer shortcuts", () => {
       selected: "second",
       current: { ...state.session.current!, id: "second" },
       live: { ...state.session.live!, sessionId: "second" },
+      capabilities: { ...state.session.capabilities!, sessionId: "second" },
     };
     view.rerender(<SessionReader />);
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Message" }), { key: "Enter" });
@@ -255,7 +366,10 @@ it.each(["success", "failure"])(
       current: { ...state.session.current, projectAgent: { lead: true, worker: true } },
       client: { sessionSettings },
       settingsObservation: 2,
-      capabilities: { sessionId: "s", features: { "settings-state": { available: true } } },
+      capabilities: {
+        sessionId: "s",
+        features: { send: { available: true }, "settings-state": { available: true } },
+      },
       access: {
         ...state.session.access,
         bootId: "boot",

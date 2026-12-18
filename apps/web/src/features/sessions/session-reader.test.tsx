@@ -1,9 +1,16 @@
-import { SessionHeaderStatus, SessionPanelsContext, SessionSendQueue } from "@agentkib/session-ui";
+import { claimSourceSessionInput } from "../../../../../packages/session-ui/src/session-continuation-drafts";
+import {
+  SessionHeaderStatus,
+  SessionPanelsContext,
+  SessionSendQueue,
+  sessionDegradationMemory,
+} from "@agentkib/session-ui";
 import { useState } from "react";
+import { NewSessionEntryContext } from "./new-session/new-session-pane";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConversationEvent } from "@agentkib/web-client";
+import { WebClient, type Access, type ConversationEvent } from "@agentkib/web-client";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { dictionaries } from "@/features/conversation/i18n";
 import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
@@ -42,6 +49,173 @@ beforeEach(() => {
   vi.mocked(useSession).mockImplementation(() => state);
 });
 afterEach(cleanup);
+
+it("marks a partially cached Antigravity history and keeps the known read-only composer closed", () => {
+  state = {
+    ...state,
+    current: { ...state.current!, agent: "antigravity" },
+    message: "",
+    page: { ...state.page!, warnings: ["history.warning.partial"] },
+    live: {
+      sessionId: state.selected,
+      status: "unsupported",
+      revision: 1,
+      sendEnabled: false,
+      reason: "session-read-only",
+      approvals: [],
+      questions: [],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.getByText("First answer")).toBeVisible();
+  expect(screen.getByText("仅显示本地已缓存记录")).toBeVisible();
+  expect(screen.getByText("仅可查看")).toBeVisible();
+  expect(screen.queryByRole("textbox")).toBeNull();
+});
+
+it("does not turn an empty Antigravity cache projection into an empty new session", () => {
+  state = {
+    ...state,
+    current: { ...state.current!, agent: "antigravity" },
+    message: "",
+    page: { events: [], warnings: ["history.warning.partial"] },
+    live: {
+      sessionId: state.selected,
+      status: "unsupported",
+      revision: 1,
+      sendEnabled: false,
+      reason: "control-outcome-unconfirmed",
+      approvals: [],
+      questions: [],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.getByText("为防唤醒未确认的旧任务，暂未加载此记录")).toBeVisible();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByText(/暂无消息/)).toBeNull();
+});
+
+it.each(["notDispatched", "uncertain"] as const)(
+  "keeps confirmed Antigravity read-only evidence above an earlier %s receipt",
+  (notice) => {
+    state = {
+      ...state,
+      online: true,
+      current: { ...state.current!, agent: "antigravity" },
+      notice,
+      message: "original draft",
+      noticeSource: "send",
+      noticeReason: notice === "notDispatched" ? "control_preflight_rejected" : undefined,
+      live: {
+        sessionId: state.selected,
+        status: "unsupported",
+        revision: 2,
+        sendEnabled: false,
+        reason: "session-read-only",
+        approvals: [],
+      },
+    };
+    render(<SessionReader />);
+    expect(screen.getByText("仅可查看")).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    if (notice === "uncertain") {
+      expect(screen.getByText("本次发送结果未确认 · 不会自动重发")).toBeVisible();
+      expect(screen.queryByRole("button", { name: /开新会话/ })).not.toBeInTheDocument();
+    }
+  },
+);
+
+it.each([false, true])(
+  "keeps a known Antigravity refusal actionable after a failed capability read (pending outcome: %s)",
+  (unknown) => {
+    const client = new WebClient(vi.fn());
+    const current = { ...state.current!, agent: "antigravity" as const, workspace_id: "project" };
+    const access: Access = {
+      status: "approved",
+      protocolVersion: 2,
+      experimentalEnabled: true,
+      csrfToken: "fixture",
+      bootId: "boot",
+      device: { id: "browser", name: "Browser", accessMode: "full", send: true, approve: false },
+    };
+    const observed = { runtimeBootId: "runtime", revision: 1 };
+    const draft = { text: "Keep the original draft", files: [], references: [] };
+    const requestId = "confirmed-refusal";
+    const memory = sessionDegradationMemory(client);
+    memory.accept(access);
+    const claim = claimSourceSessionInput(client, current, access, draft)!;
+    expect(claim.bind({ requestId, current, access, observed, draft })).toBe(true);
+    memory.settleInput(client, current, access, requestId, {
+      kind: "refused",
+      reason: "control_preflight_rejected",
+    });
+    claim.finish();
+    state = {
+      ...state,
+      online: true,
+      client,
+      access,
+      current,
+      message: "Other editor content",
+      historyReferences: [],
+      live: {
+        sessionId: state.selected,
+        status: "idle",
+        revision: 1,
+        sendEnabled: true,
+        approvals: [],
+      },
+      capabilities: undefined,
+      writeRefusal: memory.parked(current)?.refusal,
+      ...(unknown && { notice: "uncertain" as const, noticeSource: "send" as const }),
+    };
+    const start = vi.fn();
+    render(
+      <NewSessionEntryContext.Provider value={{ onContinueInNewSession: start }}>
+        <SessionReader />
+      </NewSessionEntryContext.Provider>,
+    );
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    if (unknown) {
+      expect(screen.getByText("本次发送结果未确认 · 不会自动重发")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "开新会话继续" })).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText("会话状态暂无法确认 · 本次未发送")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "开新会话继续" }));
+      expect(start).toHaveBeenCalledExactlyOnceWith(draft, requestId);
+    }
+  },
+);
+
+it("shows the current Antigravity attachment refusal ahead of earlier quota feedback", () => {
+  state = {
+    ...state,
+    online: true,
+    current: { ...state.current!, agent: "antigravity" },
+    notice: "notDispatched",
+    noticeSource: "send",
+    noticeReason: "invalid_attachment_image",
+    capabilities: {
+      sessionId: "first",
+      status: "idle",
+      executionMode: "acp-managed",
+      features: { send: { available: true } },
+    },
+    live: {
+      sessionId: state.selected,
+      status: "idle",
+      revision: 2,
+      sendEnabled: true,
+      reason: "antigravity-usage-limited",
+      approvals: [],
+    },
+  };
+  render(<SessionReader />);
+  expect(screen.queryByText("额度可用后发消息继续")).not.toBeInTheDocument();
+  expect(
+    screen.getByText(sessionReason("zh-CN", "invalid_attachment_image", "web").text),
+  ).toBeVisible();
+});
 
 it("clears a transcript line range when the file panel closes or changes scope", async () => {
   const artifact = {
@@ -424,7 +598,10 @@ it("shows legacy tool details inline and leaves empty rows static", () => {
   expect(emptyRow?.querySelector("svg, [aria-expanded]")).toBeNull();
   fireEvent.click(button);
   expect(button).toHaveAttribute("aria-expanded", "true");
-  expect(button.nextElementSibling?.querySelector("pre")?.textContent).toBe(first.content);
+  const details = button.nextElementSibling! as HTMLElement;
+  expect(details.querySelector("pre")).toBeNull();
+  fireEvent.click(within(details).getByRole("button", { name: "原始参数" }));
+  expect(details.querySelector("pre")?.textContent).toBe(first.content);
   expect(screen.getByText("预览已截断")).toBeVisible();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(screen.queryByText(/没有可显示的详情/)).not.toBeInTheDocument();
@@ -1174,6 +1351,12 @@ describe("conversation reading position", () => {
       // Antigravity has the managed composer, whose settings controls follow the session's client.
       client: {} as never,
       current: { ...state.current!, agent: "antigravity" },
+      capabilities: {
+        sessionId: "first",
+        status: "idle",
+        executionMode: "acp-managed",
+        features: { send: { available: true } },
+      },
       access: {
         ...state.access!,
         status: "approved",

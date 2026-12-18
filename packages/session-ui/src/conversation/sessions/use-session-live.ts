@@ -107,6 +107,7 @@ interface LiveSyncOptions {
   setLiveContentVersion?: Setter<number>;
   setUsageEpoch?: Setter<string>;
   setSettingsObservation?: Setter<number>;
+  onControlChanged?: (sessionId: string) => void;
 }
 export function useSessionLive({
   surface,
@@ -146,6 +147,7 @@ export function useSessionLive({
   settingsInFlight,
   readSettingsControls,
   isSettingsWriteActive,
+  onControlChanged,
 }: LiveSyncOptions) {
   const desktop = surface === "desktop";
   const [retryingSession, setRetryingSession] = useState<string>();
@@ -615,6 +617,7 @@ export function useSessionLive({
             try {
               const changed = JSON.parse(data) as { sessionId?: string };
               if (changed.sessionId !== id) return false;
+              onControlChanged?.(id);
               if (!desktop) wakeSettingsHistory();
               const write = selectedSettingsWrite();
               if (write) write.controlChanged = true;

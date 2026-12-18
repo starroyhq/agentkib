@@ -19,6 +19,10 @@ import {
   SessionDetail,
   SessionActivitiesProvider,
   SessionPlatformProvider,
+  SessionDegradationSlot,
+  sessionDegradationEntry,
+  sessionDegradationMemory,
+  type ComposerDegradation,
   WorkerDisplayNameProvider,
   type WorkerDisplaySession,
 } from "@agentkib/session-ui";
@@ -64,6 +68,7 @@ import {
   sessionProviderControlsDisabled,
   useSessionPlatform,
   webLayoutCopy,
+  type ContinueInNewSession,
 } from "@agentkib/session-ui";
 import { useSessionViewStore } from "../session-view-store";
 import { sessionCopy } from "./session-copy";
@@ -91,6 +96,7 @@ export interface EmbeddedConversationProps {
   showExecution?: boolean;
   onSessionChange: (sessionId?: string) => void;
   onCatalogChange?: () => void;
+  onContinueInNewSession?: ContinueInNewSession;
 }
 const EmbeddedContext = createContext<
   | (EmbeddedConversationProps & {
@@ -363,14 +369,23 @@ function ReturningConversationComposer({
   id,
   agent,
   showStop,
+  degradation,
 }: {
   id: string;
   agent?: string;
   showStop: boolean;
+  degradation?: ComposerDegradation;
 }) {
   const { locale, t } = useSession();
   const windowConversation = useDesktopConversationWindow();
   const draft = useConversationDraft(id);
+  if (degradation)
+    return (
+      <SessionDegradationSlot
+        degradation={degradation}
+        draft={{ text: draft, files: [], references: [] }}
+      />
+    );
   return (
     <div className="w-full max-w-3xl shrink-0 self-center">
       <SessionComposerInput
@@ -441,12 +456,29 @@ function EmbeddedReader() {
     return (
       <SessionReader
         onOpenSession={props.onSessionChange}
+        onContinueInNewSession={props.onContinueInNewSession}
         displaySessions={props.sidebarSessions}
       />
     );
   if (id && preview) {
     const initialSessions = props.readInitialCatalog?.(id)?.sessions;
     const summary = initialSessions?.find((record) => record.id === id);
+    const degradation = sessionDegradationEntry(summary?.agent);
+    const evidence = sessionDegradationMemory(session.client).parked(summary);
+    const state = degradation?.resolve({
+      selected: id,
+      current: summary,
+      live: displayLive,
+      preview: true,
+      retainedWriteState: evidence?.presentation,
+      writeRefusal: evidence?.refusal,
+    });
+    const card =
+      degradation && state?.kind === "replacement"
+        ? { state, copy: degradation.copy[session.locale] }
+        : undefined;
+    const partial = card && preview.warnings.includes("history.warning.partial");
+
     const previewSessions =
       props.sidebarSessions ??
       (session.sessions.length
@@ -469,12 +501,26 @@ function EmbeddedReader() {
           labels={t}
           jumpLabel={webLayoutCopy[session.locale].jumpToLatest}
           viewportRef={session.scroll}
-          history={{ page: preview, live: displayLive, externalTurn: summary?.externalTurn }}
+          history={{
+            page: preview,
+            live: displayLive,
+            externalTurn: summary?.externalTurn,
+            localCacheOnly: partial && preview.events.length ? card.copy.cached : undefined,
+            unavailable:
+              partial && !preview.events.length ? (
+                <SessionDegradationSlot
+                  degradation={card}
+                  label={card.copy.cold}
+                  draft={{ text: "", files: [], references: [] }}
+                />
+              ) : undefined,
+          }}
           composer={
             <ReturningConversationComposer
               id={id}
               agent={summary?.agent}
               showStop={!!(displayLive?.stopEnabled && displayLive.turnId)}
+              degradation={card}
             />
           }
         />

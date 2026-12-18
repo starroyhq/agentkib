@@ -227,6 +227,7 @@ export interface DshSearchRecord {
   timestamp: string | null;
   content: string;
   truncated: boolean;
+  failed?: true;
 }
 
 /**
@@ -281,6 +282,7 @@ export function dshSearchRecords(
             toolName: names.get(record.callId) || null,
             timestamp,
             content: record.text,
+            ...(record.isError && { failed: true }),
           },
           record.truncated,
         );

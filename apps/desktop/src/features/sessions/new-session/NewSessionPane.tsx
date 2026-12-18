@@ -10,11 +10,17 @@ import {
 } from "./desktop-new-session-entry";
 import { useAddWorkspace } from "./use-add-workspace";
 import { useOpenWhenListed } from "./use-open-when-listed";
+import type { NewSessionDraftStore } from "@agentkib/session-ui";
 
 export function NewSessionPane({
   notInstalled,
   disabled,
-}: Pick<ReturnType<typeof useDesktopNewSessionEntry>, "notInstalled" | "disabled">) {
+  continuedDraft,
+  onContinuedDraftConsumed,
+}: Pick<ReturnType<typeof useDesktopNewSessionEntry>, "notInstalled" | "disabled"> & {
+  continuedDraft?: NewSessionDraftStore;
+  onContinuedDraftConsumed?: () => void;
+}) {
   const hub = useSessionHub();
   const navigate = useNavigate();
   const addWorkspace = useAddWorkspace();
@@ -52,6 +58,8 @@ export function NewSessionPane({
           workspaces={workspaces}
           notInstalled={notInstalled}
           initial={initial}
+          continuedDraft={continuedDraft}
+          onContinuedDraftConsumed={onContinuedDraftConsumed}
           editorRef={editor}
           onCreated={openWhenListed}
           onAddWorkspace={addWorkspace}

@@ -40,6 +40,7 @@ import type {
   DesktopConversationBridge,
   DesktopConversationResponse,
 } from "@/core/conversation-bridge";
+import type { Live } from "@agentkib/web-client";
 import { EmbeddedConversation } from "./conversation/desktop-embedded-conversation";
 
 const harness = vi.hoisted(() => ({
@@ -47,6 +48,7 @@ const harness = vi.hoisted(() => ({
   notify: vi.fn(),
   bootId: "boot-1",
   sessions: [] as ConversationSessionSummary[],
+  realContinuation: false,
   workspaces: [] as WorkspaceSummary[],
   bridge: undefined as DesktopConversationBridge | undefined,
   appNav: undefined as ReturnType<typeof useAppNavigation> | undefined,
@@ -98,7 +100,10 @@ vi.mock("@/features/home/home-query", async (importOriginal) => ({
   useHomeMemories: () => ({ data: [], isPending: false }),
   useHomeRefreshJobs: () => ({ data: [], isPending: false }),
   useHomeInstallations: () => ({
-    data: [{ agent: "codex", installed: true }],
+    data: [
+      { agent: "codex", installed: true },
+      { agent: "antigravity", installed: true },
+    ],
     isLoading: false,
     isPending: false,
   }),
@@ -133,9 +138,17 @@ vi.mock("./conversation-catalog", () => ({
   observeConversationCatalog: () => () => {},
 }));
 
-vi.mock("./new-session/NewSessionPane", () => ({
-  NewSessionPane: () => <div data-testid="new-session-pane">New session</div>,
-}));
+vi.mock("./new-session/NewSessionPane", async (importOriginal) => {
+  const { NewSessionPane } = await importOriginal<typeof import("./new-session/NewSessionPane")>();
+  return {
+    NewSessionPane: (props: React.ComponentProps<typeof NewSessionPane>) =>
+      harness.realContinuation ? (
+        <NewSessionPane {...props} />
+      ) : (
+        <div data-testid="new-session-pane">New session</div>
+      ),
+  };
+});
 
 vi.mock("@/features/home/WorkbenchOverview", () => ({
   WorkbenchOverview: () => <div data-testid="workbench-overview">Overview</div>,
@@ -148,7 +161,12 @@ vi.mock("@/features/remote/remote-catalog-store", async (importOriginal) => ({
 }));
 
 vi.mock("./DesktopConversationPane", () => ({
-  DesktopConversationPane: ({ sessionId }: { sessionId?: string }) => {
+  DesktopConversationPane: ({
+    sessionId,
+    onContinueInNewSession,
+  }: React.ComponentProps<
+    (typeof import("./DesktopConversationPane"))["DesktopConversationPane"]
+  >) => {
     const windowConversation = useDesktopConversationWindow();
     if (!windowConversation || !sessionId) return null;
     return (
@@ -160,6 +178,7 @@ vi.mock("./DesktopConversationPane", () => ({
         observeCatalog={() => () => {}}
         sidebarSessions={harness.sessions}
         onSessionChange={() => {}}
+        onContinueInNewSession={onContinueInNewSession}
       />
     );
   },
@@ -364,6 +383,14 @@ function WorkbenchShell() {
   );
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 function buildRouter(initialEntry: string) {
   const rootRoute = createRootRoute({ component: WorkbenchShell });
   const homeRoute = createRoute({
@@ -422,6 +449,157 @@ async function waitForRoute(
   });
 }
 
+function workbenchWrites() {
+  harness.sessions = [{ ...leadSession, agent: "antigravity", orchestration: undefined }];
+  harness.realContinuation = true;
+  const request = vi.mocked(harness.bridge!.request);
+  const respond = request.getMockImplementation()!;
+  const firstWrite = deferred<void>();
+  const secondWrite = deferred<void>();
+  const firstResponse = deferred<DesktopConversationResponse>();
+  const secondResponse = deferred<DesktopConversationResponse>();
+  let state: { status: Live["status"]; revision: number } = { status: "idle", revision: 1 };
+  const sends: { requestId: string; expectedRevision: number; text: string }[] = [];
+  request.mockImplementation(async (path, body) => {
+    const url = new URL(path, "https://desktop.invalid/");
+    if (url.pathname === "/send") {
+      sends.push(body as (typeof sends)[number]);
+      if (sends.length === 1) {
+        firstWrite.resolve();
+        return firstResponse.promise;
+      }
+      secondWrite.resolve();
+      return secondResponse.promise;
+    }
+    if (url.pathname.startsWith("/requests/")) return { status: 200, body: { found: false } };
+    const original = await respond(path, body);
+    if (url.pathname === "/access") {
+      const body = original.body as { device: object };
+      return {
+        ...original,
+        body: {
+          ...body,
+          sendAdmissionVersion: 1,
+          device: { ...body.device, accessMode: "full", attachments: true },
+        },
+      };
+    }
+    if (url.pathname === "/catalog")
+      return {
+        ...original,
+        body: { ...(original.body as object), workspaces: harness.workspaces },
+      };
+    if (url.pathname === "/managed/options")
+      return {
+        status: 200,
+        body: { available: true, models: [], permissionModes: [], workspaces: [] },
+      };
+    if (url.pathname === "/live" || url.pathname === "/managed/capabilities")
+      return {
+        status: 200,
+        body: {
+          sessionId: url.searchParams.get("sessionId"),
+          workspaceId: "w1",
+          ...state,
+          executionMode: "acp-managed",
+          runtimeBootId: "runtime",
+          sendAdmissionVersion: 1,
+          sendEnabled: state.status === "idle",
+          features: {
+            send:
+              state.status === "idle"
+                ? { available: true }
+                : { available: false, reason: "session-read-only" },
+          },
+          ...(state.status === "unsupported" && { reason: "session-read-only" }),
+          ...(state.status === "running" && { stopEnabled: true, turnId: "host-turn" }),
+          approvals: [],
+          questions: [],
+        },
+      };
+    return original;
+  });
+  vi.mocked(harness.bridge!.subscribe).mockImplementation(async (id) => {
+    const subscriptionId = `test-${id}`;
+    if (!id) return { subscriptionId, events: [] };
+    const state = await request(`/live?sessionId=${id}`);
+    return {
+      subscriptionId,
+      events: [
+        {
+          protocolVersion: 2,
+          sessionId: id,
+          subscriptionId,
+          runtimeBootId: "runtime",
+          epoch: "epoch",
+          seq: 0,
+          cursor: "initial",
+          type: "snapshot",
+          payload: { live: state.body as Live },
+        },
+      ],
+      cursor: "initial",
+    };
+  });
+  const listeners = new Set<Parameters<DesktopConversationBridge["onEvent"]>[0]>();
+  harness.bridge!.onEvent = (listener) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+  let sequence = 0;
+  async function publishLive(next: typeof state) {
+    state = next;
+    const { body } = await request("/live?sessionId=lead-1");
+    const seq = ++sequence;
+    await act(async () => {
+      for (const listener of listeners)
+        listener({
+          protocolVersion: 2,
+          sessionId: "lead-1",
+          subscriptionId: "test-lead-1",
+          runtimeBootId: "runtime",
+          epoch: "epoch",
+          seq,
+          cursor: `update-${seq}`,
+          type: "snapshot",
+          payload: { live: body as Live },
+        });
+    });
+  }
+  const router = buildRouter("/sessions?sessionId=lead-1");
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const { getByTestId } = render(
+    <QueryClientProvider client={queryClient}>
+      <DesktopConversationWindowProvider>
+        <RouterProvider router={router} />
+      </DesktopConversationWindowProvider>
+    </QueryClientProvider>,
+  );
+  const editor = () => within(getByTestId("workbench-main")).getByRole("textbox");
+  const submit = () =>
+    getByTestId("workbench-main").querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  async function returnFromOverview() {
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+    await waitForRoute(router, (path) => path === "/");
+    await act(async () => router.history.back());
+    await waitForRoute(router, (_, params) => params.sessionId === "lead-1");
+    await screen.findByText("Message 12");
+  }
+  return {
+    router,
+    main: () => getByTestId("workbench-main"),
+    editor,
+    submit,
+    returnFromOverview,
+    publishLive,
+    writes: [firstWrite, secondWrite] as const,
+    responses: [firstResponse, secondResponse] as const,
+    sends,
+  };
+}
+
 let frames: Map<number, FrameRequestCallback>;
 let frameId: number;
 let positions: WeakMap<Element, number>;
@@ -447,6 +625,7 @@ describe("desktop workbench navigation regressions", () => {
     frameId = 0;
     positions = new WeakMap();
     harness.workspaces = [projectWorkspace];
+    harness.realContinuation = false;
     harness.sessions = [leadSession, workerSession];
     harness.bootId = "boot-1";
     harness.bridge = createBridge();
@@ -485,6 +664,222 @@ describe("desktop workbench navigation regressions", () => {
     vi.unstubAllGlobals();
     delete (window as { desktopConversation?: unknown }).desktopConversation;
   });
+
+  it.each([
+    ["first refusal before second refusal", 0, false, false],
+    ["first refusal before second acceptance", 0, true, false],
+    ["second refusal before first acceptance", 1, true, false],
+    ["first refusal with continuation opened while the second is in flight", 0, true, true],
+  ] as const)(
+    "keeps the write fence across Overview when the %s arrives",
+    async (_, rejectedAt, acceptsLast, continueWhilePending) => {
+      const { router, main, editor, submit, returnFromOverview, writes, responses, sends } =
+        workbenchWrites();
+      const [firstWrite, secondWrite] = writes;
+      await screen.findByText("Message 12");
+      fireEvent.change(editor(), { target: { value: "first request" } });
+      await act(async () => {
+        fireEvent.click(submit());
+        await firstWrite.promise;
+      });
+
+      await returnFromOverview();
+      fireEvent.change(editor(), { target: { value: "newer draft" } });
+      await act(async () => {
+        fireEvent.click(submit());
+        await secondWrite.promise;
+      });
+      const refusal = {
+        status: 409,
+        body: { error: "control_preflight_rejected", controlOutcome: "not-dispatched" },
+      };
+      await act(async () => responses[rejectedAt].resolve(refusal));
+
+      if (!continueWhilePending) await returnFromOverview();
+      expect(editor()).toHaveValue("newer draft");
+      expect(submit()).toBeDisabled();
+      fireEvent.click(submit());
+      expect(sends).toMatchObject([
+        { expectedRevision: 1, text: "first request" },
+        { expectedRevision: 1, text: "newer draft" },
+      ]);
+      expect(sends[0].requestId).not.toBe(sends[1].requestId);
+      const continueFromRefusal = async () => {
+        fireEvent.click(await screen.findByRole("button", { name: "Continue in new session" }));
+        await waitForRoute(router, (path, search) => path === "/sessions" && !search.sessionId);
+        await within(main()).findByRole("textbox");
+        expect(editor()).toHaveValue(rejectedAt === 0 ? "first request" : "newer draft");
+      };
+      if (continueWhilePending) await continueFromRefusal();
+      await act(async () =>
+        responses[1 - rejectedAt].resolve(
+          acceptsLast
+            ? {
+                status: 200,
+                body: {
+                  accepted: true,
+                  requestId: sends[1 - rejectedAt].requestId,
+                  sessionId: "lead-1",
+                  controlOutcome: "accepted",
+                },
+              }
+            : refusal,
+        ),
+      );
+      if (continueWhilePending) {
+        expect(editor()).toHaveValue("first request");
+      } else {
+        expect(editor()).toHaveValue("newer draft");
+        expect(submit()).toBeDisabled();
+        if (acceptsLast) await continueFromRefusal();
+      }
+      expect(sends).toHaveLength(2);
+    },
+  );
+
+  it("does not carry a request still in flight when the source becomes read-only", async () => {
+    const { router, main, editor, submit, writes, responses, sends, publishLive } =
+      workbenchWrites();
+    await screen.findByText("Message 12");
+    fireEvent.change(editor(), { target: { value: "still in flight" } });
+    await act(async () => {
+      fireEvent.click(submit());
+      await writes[0].promise;
+    });
+
+    await publishLive({ status: "unsupported", revision: 0 });
+    fireEvent.click(within(main()).getByRole("button", { name: /new session/i }));
+    await waitForRoute(router, (path, search) => path === "/sessions" && !search.sessionId);
+    expect(await within(main()).findByRole("textbox")).toHaveValue("");
+    expect(submit()).toBeDisabled();
+    await act(async () =>
+      responses[0].resolve({
+        status: 409,
+        body: { error: "control_preflight_rejected", controlOutcome: "not-dispatched" },
+      }),
+    );
+    expect(editor()).toHaveValue("");
+    expect(sends).toHaveLength(1);
+  });
+
+  it.each([
+    { draft: "", interimTurn: false },
+    { draft: "user composed now", interimTurn: false },
+    { draft: "user composed now", interimTurn: true },
+  ])(
+    "does not carry an accepted retry into a new session after the source becomes read-only ($draft; interim: $interimTurn)",
+    async ({ draft, interimTurn }) => {
+      const { router, main, editor, submit, writes, responses, sends, publishLive } =
+        workbenchWrites();
+      const original = "first request";
+      await screen.findByText("Message 12");
+      fireEvent.change(editor(), { target: { value: original } });
+      await act(async () => {
+        fireEvent.click(submit());
+        await writes[0].promise;
+        responses[0].resolve({
+          status: 409,
+          body: { error: "control_preflight_rejected", controlOutcome: "not-dispatched" },
+        });
+      });
+      expect(editor()).toHaveValue(original);
+      expect(submit()).toBeDisabled();
+
+      await publishLive({ status: "idle", revision: 2 });
+      expect(submit()).toBeEnabled();
+      await act(async () => {
+        fireEvent.click(submit());
+        await writes[1].promise;
+        responses[1].resolve({
+          status: 200,
+          body: {
+            accepted: true,
+            completed: false,
+            requestId: sends[1].requestId,
+            sessionId: "lead-1",
+            runtimeBootId: "runtime",
+            controlOutcome: "accepted",
+          },
+        });
+      });
+      expect(sends).toMatchObject([
+        { expectedRevision: 1, text: original },
+        { expectedRevision: 2, text: original },
+      ]);
+      expect(sends[0].requestId).not.toBe(sends[1].requestId);
+      expect(editor()).toHaveValue("");
+      if (interimTurn) {
+        await publishLive({ status: "running", revision: 3 });
+        await publishLive({ status: "idle", revision: 4 });
+      }
+      if (draft) fireEvent.change(editor(), { target: { value: draft } });
+      await publishLive({ status: "unsupported", revision: 0 });
+      expect(within(main()).queryByRole("textbox")).toBeNull();
+      fireEvent.click(
+        within(main()).getByRole("button", {
+          name: draft ? "Continue in new session" : "New session",
+        }),
+      );
+      await waitForRoute(router, (path, search) => path === "/sessions" && !search.sessionId);
+      expect(await within(main()).findByRole("textbox")).toHaveValue(draft);
+      if (!draft) expect(submit()).toBeDisabled();
+      expect(sends).toHaveLength(2);
+    },
+  );
+
+  it.each(["", "C is independent"])(
+    "retires an untouched continuation after the source is edited and reverted (%j)",
+    async (nextDraft) => {
+      const { router, main, editor, submit, writes, responses, sends, publishLive } =
+        workbenchWrites();
+      const original = "refused source draft";
+      await screen.findByText("Message 12");
+      fireEvent.change(editor(), { target: { value: original } });
+      await act(async () => {
+        fireEvent.click(submit());
+        await writes[0].promise;
+        responses[0].resolve({
+          status: 409,
+          body: { error: "control_preflight_rejected", controlOutcome: "not-dispatched" },
+        });
+      });
+
+      async function continueWith(text: string) {
+        fireEvent.click(within(main()).getByRole("button", { name: /new session/i }));
+        await waitForRoute(router, (path, search) => path === "/sessions" && !search.sessionId);
+        expect(await within(main()).findByRole("textbox")).toHaveValue(text);
+      }
+
+      await publishLive({ status: "idle", revision: 2 });
+      await publishLive({ status: "unsupported", revision: 0 });
+      await continueWith(original);
+      await publishLive({ status: "idle", revision: 3 });
+      fireEvent.click(screen.getByRole("button", { name: /Lead session/ }));
+      await waitForRoute(router, (_, params) => params.sessionId === "lead-1");
+      await screen.findByText("Message 12");
+      fireEvent.change(editor(), { target: { value: original + " edited" } });
+      fireEvent.change(editor(), { target: { value: original } });
+      await act(async () => {
+        fireEvent.click(submit());
+        await writes[1].promise;
+        responses[1].resolve({
+          status: 200,
+          body: {
+            accepted: true,
+            requestId: sends[1].requestId,
+            sessionId: "lead-1",
+            runtimeBootId: "runtime",
+            controlOutcome: "accepted",
+          },
+        });
+      });
+      expect(editor()).toHaveValue("");
+      if (nextDraft) fireEvent.change(editor(), { target: { value: nextDraft } });
+      await publishLive({ status: "unsupported", revision: 0 });
+      await continueWith(nextDraft);
+      expect(sends.map(({ text }) => text)).toEqual([original, original]);
+    },
+  );
 
   it("preserves transcript scroll position, unsent draft, directory tree node, and Worker drawer across Overview Back and Library ⌘1 returns, and clears on read-scope change", async () => {
     vi.stubGlobal(
@@ -732,6 +1127,258 @@ describe("desktop workbench navigation regressions", () => {
       creatingFrom: { workspaceId: "w1" },
     });
     expect(useWorkspaceStore.getState().selectedWorkspace).toBeUndefined();
+  });
+
+  it("keeps the Antigravity editor closed until first verification and on a read-only return", async () => {
+    harness.sessions = [{ ...leadSession, agent: "antigravity", title: "Archived Antigravity" }];
+    const firstLive = deferred<DesktopConversationResponse>();
+    const returning = deferred<DesktopConversationResponse>();
+    const request = vi.mocked(harness.bridge!.request);
+    const respond = request.getMockImplementation()!;
+    let pauseAccess = false;
+    const startReturn = deferred<void>();
+    request.mockImplementation((path, ...args) => {
+      const { pathname } = new URL(path, "https://desktop.invalid/");
+      if (pathname === "/live") return firstLive.promise;
+      if (pathname === "/access" && pauseAccess) {
+        startReturn.resolve();
+        return returning.promise;
+      }
+      return respond(path, ...args);
+    });
+    vi.mocked(harness.bridge!.subscribe).mockImplementation(async (id) => {
+      const subscriptionId = "protected-" + id;
+      if (!id) return { subscriptionId, events: [] };
+      const response = await firstLive.promise;
+      const snapshot = {
+        protocolVersion: 2 as const,
+        sessionId: id,
+        subscriptionId,
+        runtimeBootId: "runtime",
+        epoch: "epoch",
+        seq: 0,
+        cursor: "cursor-0",
+        type: "snapshot" as const,
+        payload: { live: response.body as Live },
+      };
+      return { subscriptionId, events: [snapshot], cursor: snapshot.cursor };
+    });
+    const router = buildRouter("/sessions?sessionId=lead-1");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      );
+      await router.load();
+    });
+    expect(await screen.findByText("Message 12")).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    await act(async () => {
+      firstLive.resolve({
+        status: 200,
+        body: {
+          sessionId: "lead-1",
+          status: "unsupported",
+          reason: "session-read-only",
+          revision: 1,
+          sendEnabled: false,
+          approvals: [],
+          questions: [],
+        },
+      });
+    });
+    expect(await screen.findByText("View only")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+    await waitForRoute(router, (path) => path === "/");
+    pauseAccess = true;
+    await act(async () => {
+      router.history.back();
+    });
+    await startReturn.promise;
+    expect(await screen.findByText("Message 12")).toBeVisible();
+    expect(screen.getByText("View only")).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    const authorization = await respond("/access");
+    pauseAccess = false;
+    await act(async () => returning.resolve(authorization));
+    expect(screen.getByText("View only")).toBeVisible();
+  });
+
+  it("waits for write capabilities after live reports idle and retains read-only evidence on return", async () => {
+    harness.sessions = [{ ...leadSession, agent: "antigravity" }];
+    const request = vi.mocked(harness.bridge!.request);
+    const respond = request.getMockImplementation()!;
+    const firstCapability = deferred<DesktopConversationResponse>();
+    const returnCapability = deferred<DesktopConversationResponse>();
+    const initialCheck = deferred<void>();
+    const returnCheck = deferred<void>();
+    let returning = false;
+    request.mockImplementation((path, ...args) => {
+      const pathname = new URL(path, "https://desktop.invalid/").pathname;
+      if (pathname !== "/managed/capabilities") return respond(path, ...args);
+      if (returning) {
+        returnCheck.resolve();
+        return returnCapability.promise;
+      }
+      initialCheck.resolve();
+      return firstCapability.promise;
+    });
+    const router = buildRouter("/sessions?sessionId=lead-1");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      );
+      await router.load();
+    });
+    await initialCheck.promise;
+    expect(await screen.findByText("Message 12")).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    const readOnly = {
+      status: 200,
+      body: {
+        sessionId: "lead-1",
+        status: "unsupported",
+        executionMode: "acp-managed",
+        reason: "session-read-only",
+        features: { send: { available: false, reason: "session-read-only" } },
+      },
+    };
+    await act(async () => firstCapability.resolve(readOnly));
+    expect(await screen.findByText("View only")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+    await waitForRoute(router, (path) => path === "/");
+    returning = true;
+    await act(async () => router.history.back());
+    await returnCheck.promise;
+    expect(await screen.findByText("Message 12")).toBeVisible();
+    expect(screen.getByText("View only")).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    await act(async () => returnCapability.resolve(readOnly));
+    expect(screen.getByText("View only")).toBeVisible();
+  });
+
+  it("preserves an Antigravity refusal across the workbench at the same runtime revision", async () => {
+    harness.sessions = [{ ...leadSession, agent: "antigravity" }];
+    const request = vi.mocked(harness.bridge!.request);
+    const respond = request.getMockImplementation()!;
+    const write = vi.fn(async () => ({
+      status: 409,
+      body: { error: "control_preflight_rejected", controlOutcome: "not-dispatched" },
+    }));
+    request.mockImplementation(async (path, ...args) => {
+      const url = new URL(path, "https://desktop.invalid/");
+      if (url.pathname === "/send") return write();
+      const response = await respond(path, ...args);
+      if (url.pathname === "/managed/capabilities")
+        return {
+          ...response,
+          body: {
+            sessionId: "lead-1",
+            status: "idle",
+            executionMode: "acp-managed",
+            features: { send: { available: true } },
+          },
+        };
+      return response;
+    });
+    vi.mocked(harness.bridge!.subscribe).mockImplementation(async (id) => {
+      const subscriptionId = `agy-${id}`;
+      if (!id) return { subscriptionId, events: [] };
+      const response = await respond(`/live?sessionId=${id}`);
+      return {
+        subscriptionId,
+        cursor: "cursor-0",
+        events: [
+          {
+            protocolVersion: 2 as const,
+            sessionId: id,
+            subscriptionId,
+            runtimeBootId: "runtime",
+            epoch: "epoch",
+            seq: 0,
+            cursor: "cursor-0",
+            type: "snapshot" as const,
+            payload: { live: response.body as Live },
+          },
+        ],
+      };
+    });
+    const router = buildRouter("/sessions?sessionId=lead-1");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      );
+      await router.load();
+    });
+    const input = await screen.findByRole("textbox");
+    await userEvent.type(input, "keep this draft");
+    const send = () => screen.getByRole("button", { name: "Send" });
+    expect(send()).toBeEnabled();
+    await userEvent.click(send());
+    expect(write).toHaveBeenCalledOnce();
+    await screen.findByText("Can't verify session state · Not sent");
+
+    fireEvent.click(screen.getByRole("button", { name: tr("workbench.inboxOverview") }));
+    await waitForRoute(router, (path) => path === "/");
+    await act(async () => router.history.back());
+    expect(await screen.findByText("Message 12")).toBeVisible();
+    expect(await screen.findByText("Can't verify session state · Not sent")).toBeVisible();
+    expect(send()).toBeDisabled();
+    await userEvent.click(send());
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("shows a metadata-only Antigravity record without loading history or resuming it", async () => {
+    harness.sessions = [
+      {
+        ...leadSession,
+        id: "legacy",
+        title: "Legacy Antigravity",
+        agent: "antigravity",
+        availability: "metadata-only",
+      },
+    ];
+    const router = buildRouter("/sessions?sessionId=legacy");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DesktopConversationWindowProvider>
+            <RouterProvider router={router} />
+          </DesktopConversationWindowProvider>
+        </QueryClientProvider>,
+      );
+      await router.load();
+    });
+    expect(
+      await screen.findByText("History not loaded to avoid waking unconfirmed prior work"),
+    ).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    const open = await within(screen.getByTestId("workbench-main")).findByRole("button", {
+      name: "New session",
+    });
+    fireEvent.click(open);
+    await waitForRoute(router, (path, search) => path === "/sessions" && !search.sessionId);
+    expect(await screen.findByTestId("new-session-pane")).toBeVisible();
+    const requested = vi.mocked(harness.bridge!.request).mock.calls.map(([url]) => url);
+    expect(
+      requested.every((url) => !/^\/(?:events|managed(?:\/|$)|live|capabilities)\b/.test(url)),
+    ).toBe(true);
   });
 
   it("opens new session with Ctrl+N directly from the Overview route", async () => {

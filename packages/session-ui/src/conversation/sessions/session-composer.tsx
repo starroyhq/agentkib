@@ -42,6 +42,11 @@ import {
   sessionStopCapabilityAllows,
 } from "../../agents/session-turn-controls";
 import { sessionTurnNotice } from "../../agents/session-turn-notice";
+import { sessionDegradationEntry } from "../../agents/session-degradation";
+import {
+  SessionDegradationSlot,
+  type ComposerDegradation,
+} from "../../agents/session-degradation-slot";
 import {
   isWorkspaceResumeSend,
   type WorkspaceResumeIntent,
@@ -76,7 +81,13 @@ import type {
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
-import { useComposerAttachments } from "../../use-composer-attachments";
+import { composerAttachmentDraftKey, useComposerAttachments } from "../../use-composer-attachments";
+import {
+  claimSourceSessionInput,
+  readRejectedSessionDraft,
+  updateRejectedSessionDraft,
+  useSourceSessionInputBlocked,
+} from "../../session-continuation-drafts";
 import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
 import type { DetachedOutcomeDraft } from "./outcome-drafts";
@@ -124,6 +135,7 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     consumeDetachedOutcomeDraft?: (draft: DetachedOutcomeDraft) => void;
     resourceDraft?: ReturnType<typeof useSessionResourceDraft>;
     attachmentDrafts?: Parameters<typeof useComposerAttachments>[0]["retainedDrafts"];
+    recoveredInput?: string;
     registerSendDraft?: ReturnType<typeof useSendDraftRegistration>["registerSendDraft"];
     keepRefusedSend?: ReturnType<typeof useRefusedSends>["keep"];
     checkContinuation?: () => unknown;
@@ -171,6 +183,7 @@ export type SessionComposerProps = {
     fork?: () => Promise<string | undefined>,
   ) => ReactNode;
   retryRef?: { current: (() => Promise<unknown> | void) | null };
+  degradation?: ComposerDegradation;
   Controls: ComponentType<SessionComposerControlsProps>;
   TurnNotice: ComponentType<{
     live?: Live;
@@ -193,6 +206,7 @@ export function SessionComposer({
   writeLockLabel,
   renderWriteLock,
   retryRef,
+  degradation,
   Controls,
   TurnNotice,
   ContextUsage = SessionContextUsageGauge,
@@ -255,8 +269,10 @@ export function SessionComposer({
       canWriteSend: !settingsOnlyBlocked && !session.blocksOutcome?.("send"),
       canWriteStop: false,
     }).canSend;
-  const canSend = (sessionCanSend || workspaceResume) && !providerDisabled;
-  const canStop = sessionCanStop && !providerDisabled;
+  const degradedReadOnly = degradation?.state.kind === "replacement";
+  const degradedWriteBlocked = degradedReadOnly || degradation?.state.kind === "refused";
+  const canSend = (sessionCanSend || workspaceResume) && !providerDisabled && !degradedWriteBlocked;
+  const canStop = sessionCanStop && !providerDisabled && !degradedWriteBlocked;
   const directSendReady = controlReady || hostAdmitsManagedSend(access, live);
   // U118: Unknown outcomes never lock the composer input, send button, or attachments.
   const sendOutcomePending = false;
@@ -398,7 +414,7 @@ export function SessionComposer({
   });
   const canUploadDraft = uploadPermission && !busy && !submitted && !sendOutcomePending;
   const draftKey = (id: string, workspace: string | undefined) =>
-    JSON.stringify([id, workspace, access?.bootId, access?.device?.id]);
+    composerAttachmentDraftKey(id, workspace, access);
   const attachmentDraftKey =
     session.attachmentDrafts && current?.id === selected
       ? draftKey(selected, workspaceId)
@@ -426,12 +442,22 @@ export function SessionComposer({
     onError: setError,
     retainedDrafts: session.attachmentDrafts,
     retainedKey: attachmentDraftKey,
+    readRetainedFiles: () =>
+      current?.id === selected
+        ? readRejectedSessionDraft(client, current, access)?.files
+        : undefined,
+    recoveredInput: session.recoveredInput,
+    onRetainedFilesChanged: (files) => {
+      if (current?.id !== selected) return;
+      updateRejectedSessionDraft(client, current, access, { files });
+    },
   });
   const draftUnknown = false;
   const draftReady =
     online &&
     !busy &&
     !submitted &&
+    !degradedWriteBlocked &&
     !draftUnknown &&
     current?.id === selected &&
     capabilities?.sessionId === selected;
@@ -686,6 +712,7 @@ export function SessionComposer({
     () =>
       registerSendDraft?.({
         hasContext: !!(uploads.length || resources.length || startupGoal),
+        peekFiles: () => snapshotSendDraft().attachmentFiles,
         take: takeSendDraft,
         restore: (context) => {
           if (!context.restore() && context.attachmentFiles.length) {
@@ -702,8 +729,15 @@ export function SessionComposer({
   latestMessage.current = message;
   const draft = composerValue;
   const limit = sessionMessageLimit(access?.messageTextLimitBytes, live?.messageTextLimitBytes);
+  const occupiedDraft = useSourceSessionInputBlocked(client, current, access, {
+    text: message,
+    files: snapshotSendDraft().attachmentFiles,
+    references: historyReferences,
+  });
   const valid =
-    ready && validHistoryMessage(draft, historyReferences, attachmentIds.length > 0, limit);
+    ready &&
+    !occupiedDraft &&
+    validHistoryMessage(draft, historyReferences, attachmentIds.length > 0, limit);
   const queuePanel =
     current?.id === selected
       ? registeredSessionQueue(
@@ -761,13 +795,14 @@ export function SessionComposer({
               (composerCapabilities.goalDraftOffered &&
                 composerCapabilities.feature("goal-set")?.available !== true))))));
   async function send(action: "send" | "steer" | "queue-add") {
+    if (degradedWriteBlocked) return;
     if (
       providerDisabled ||
       !valid ||
       readOnlyTerminalWait ||
       (action === "queue-add" && !queueAddReady) ||
       (action === "steer" && !steerReady) ||
-      (action !== "send" && steerOffered && followUpRequired && !hasCurrentFollowUpPreference()) ||
+      (action !== "send" && followUpRequired && !hasCurrentFollowUpPreference()) ||
       session.blocksOutcome?.(action) ||
       (startupGoal && action !== "send") ||
       !online ||
@@ -833,9 +868,25 @@ export function SessionComposer({
     setCommandNotice(undefined);
     lastSendAction.current = action;
     const requestGeneration = generation.current;
+    const continuationInput =
+      (action === "send" || action === "queue-add") && current?.id === selected && access && !mapped
+        ? claimSourceSessionInput(client, current, access, {
+            text: message,
+            files: snapshotSendDraft().attachmentFiles,
+            references: historyReferences,
+          })
+        : undefined;
+    if (
+      action === "send" &&
+      current?.id === selected &&
+      sessionDegradationEntry(current.agent) &&
+      !mapped &&
+      !continuationInput
+    )
+      return;
     const draftArgs: [] | [OutcomeDraftItems] =
-      resourceIds.length || historyReferences.length
-        ? [{ resourceSelections, historyReferences }]
+      continuationInput || resourceIds.length || historyReferences.length
+        ? [{ resourceSelections, historyReferences, continuationInput }]
         : [];
     const detached = detachDirect && action === "send" && (!mapped || mapped.action === "send");
     submitPending.current = true;
@@ -908,6 +959,7 @@ export function SessionComposer({
             : action === "send"
               ? await control("send", undefined, undefined, undefined, undefined, {
                   attachmentIds,
+                  continuationInput,
                   ...resumeConsent,
                   ...sendDraft,
                   ...(startupGoal ? { requiresGoal: true } : {}),
@@ -929,7 +981,11 @@ export function SessionComposer({
       if (result && requestGeneration === generation.current) {
         pendingAcceptedCleanup.current = false;
         if (action === "send" && !mapped) confirmFirstMessage(live?.revision);
-        if (!detached && !(typeof result === "object" && "sentAfterSteer" in result)) {
+        if (
+          !detached &&
+          !(typeof result === "object" && "sentAfterSteer" in result) &&
+          (!continuationInput || continuationInput.ownsEditor())
+        ) {
           if (settings) removeUploadsByIds(attachmentIds);
           else {
             clearUploads();
@@ -941,6 +997,7 @@ export function SessionComposer({
         setSubmitted(false);
       } else if (
         !result &&
+        !continuationInput &&
         !settings &&
         !detached &&
         !resumeConsent &&
@@ -949,6 +1006,7 @@ export function SessionComposer({
         pendingAcceptedCleanup.current = true;
       }
     } finally {
+      continuationInput?.finish();
       if (requestGeneration === generation.current) {
         submitPending.current = false;
         setWaitingForSettings(false);
@@ -974,6 +1032,7 @@ export function SessionComposer({
     online && directSendReady && canSend && !settingsOnlyBlocked && !readOnlyTerminalWait;
   const canAdvanced = !!(
     !providerDisabled &&
+    !degradedWriteBlocked &&
     access?.device?.advancedControl &&
     controlReady &&
     online &&
@@ -1101,6 +1160,7 @@ export function SessionComposer({
   );
   if (
     !renderWriteLock &&
+    !degradation &&
     loadResumeCommand &&
     display.continuation === "view-only" &&
     !workspaceResume &&
@@ -1256,7 +1316,7 @@ export function SessionComposer({
                 resources={resources}
                 setResources={setResources}
                 openPhoneFiles={() => fileInput.current?.click()}
-                disabled={providerDisabled || busy || submitted || !online}
+                disabled={providerDisabled || degradedWriteBlocked || busy || submitted || !online}
                 action={primaryAction}
                 startupGoal={startupGoal}
                 onStageGoal={stageGoal}
@@ -1363,7 +1423,7 @@ export function SessionComposer({
       {!renderWriteLock && provider && !("controls" in provider) && (
         <TurnNotice live={live} locale={locale} surface={surface} />
       )}
-      {!renderWriteLock && turnNotice && RegisteredTurnNotice && (
+      {!renderWriteLock && !degradation && turnNotice && RegisteredTurnNotice && (
         <RegisteredTurnNotice
           key={selected}
           reason={turnNotice.reason}
@@ -1374,12 +1434,14 @@ export function SessionComposer({
           sessionId={surface === "desktop" ? selected : undefined}
         />
       )}
-      {queuePanel?.surface === "managed" && (
+      {!degradedReadOnly && queuePanel?.surface === "managed" && (
         <SessionSendQueue
           session={session}
           key={JSON.stringify([selected, access?.bootId, access?.device?.id])}
           agent={queuePanel.agent}
-          composerLocked={!!renderWriteLock}
+          composerLocked={
+            !!renderWriteLock || degradedWriteBlocked || degradation?.state.kind === "outcome"
+          }
           onQueueHeld={setHeldQueueSession}
         />
       )}
@@ -1398,7 +1460,23 @@ export function SessionComposer({
               moveToFork(draftKey(id, workspace)),
             )),
       )}
-      {composer}
+      {degradation && degradation.state.kind !== "outcome" && (
+        <div className={degradedReadOnly ? undefined : "absolute inset-x-0 bottom-full z-10 mb-2"}>
+          <SessionDegradationSlot
+            degradation={
+              !degradation.rejectedDrafts?.length && uploads.some(({ file }) => !file)
+                ? { ...degradation, openNewSession: undefined }
+                : degradation
+            }
+            draft={{
+              text: composerValue,
+              files: uploads.flatMap(({ file }) => (file ? [file] : [])),
+              references: historyReferences,
+            }}
+          />
+        </div>
+      )}
+      {!degradedReadOnly && composer}
     </div>
   );
 }

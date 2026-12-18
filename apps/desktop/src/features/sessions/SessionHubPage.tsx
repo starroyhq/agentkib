@@ -2,9 +2,22 @@ import { useI18n } from "@/core/useI18n";
 import { isLiveSessionAgent } from "@agentkib/web-client";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, CircleAlert, Database, Monitor } from "lucide-react";
-import { DelayedSpinner, EmbeddedSessionLoading } from "@agentkib/session-ui";
+import {
+  MetadataOnlySessionHistory,
+  consumeSessionContinuation,
+  openSessionContinuation,
+  readSessionContinuation,
+  sessionContinuationToken,
+  DelayedSpinner,
+  EmbeddedSessionLoading,
+  hasMetadataOnlySessionHistory,
+  sessionDegradationAuthority,
+  sessionDegradationEntry,
+  SessionPlatformProvider,
+  type SessionDegradationDraft,
+} from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
-import { useNavigate } from "@tanstack/react-router";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 import { getShortcutDefinition, matchesShortcut } from "@/core/keyboard-shortcuts";
 import { api } from "@/core/api";
 import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
@@ -15,26 +28,96 @@ import { useSessionHistory } from "./useSessionHistory";
 import { withAsyncCleanup } from "@/lib/utils";
 import { hasDesktopConversation } from "@/core/conversation-bridge";
 import { DesktopConversationPane } from "./DesktopConversationPane";
+import { useDesktopConversationWindow } from "./DesktopConversationWindow";
 import { NewSessionPane } from "./new-session/NewSessionPane";
 import { WorkbenchOverview } from "@/features/home/WorkbenchOverview";
 import { SessionNotice as Notice } from "./SessionNotice";
 import {
+  isNewSessionWorkspace,
   startDesktopNewSession,
   useDesktopNewSessionEntry,
 } from "./new-session/desktop-new-session-entry";
 import { SessionHistoryContent } from "./SessionHistoryContent";
 import { SessionHistoryContinuationDialog } from "./SessionHistoryContinuationDialog";
 import { useSessionHistoryScroll } from "./useSessionHistoryScroll";
+import { useDesktopSessionPlatform } from "./conversation/session-platform";
 
 export function SessionHubPage() {
-  const { localizeMessage, tr } = useI18n();
+  const { locale, localizeMessage, tr } = useI18n();
   const hub = useSessionHub();
   const appNav = useOptionalAppNavigationContext();
   const navigate = useNavigate();
   const entry = useDesktopNewSessionEntry(hub);
+  const platform = useDesktopSessionPlatform(entry.client);
+  const windowConversation = useDesktopConversationWindow();
+  const client = windowConversation?.client ?? entry.client;
   const creating = useSessionViewStore((state) => state.creatingConversation);
   const selected = hub.selected;
-  const showNewSession = entry.state === "ready" && creating;
+  const continuedEntry = useLocation({ select: (location) => location.state.continuation });
+  const source = continuedEntry && hub.sessions.find(({ id }) => id === continuedEntry.sourceId);
+  const access = entry.access ?? undefined;
+  const continuingAgent = sessionDegradationEntry(selected?.agent)?.agent;
+  const sourceAgent = sessionDegradationEntry(source?.agent)?.agent;
+  const mayContinue = access?.experimentalEnabled && access.device?.manage && access.device.send;
+  const continuationScope = mayContinue ? sessionDegradationAuthority(access) : undefined;
+  const continuedDraft =
+    continuationScope &&
+    continuedEntry &&
+    sourceAgent &&
+    entry.installed.has(sourceAgent) &&
+    !entry.disabled?.[sourceAgent] &&
+    hub.workspaces.some(
+      (workspace) => workspace.id === source?.workspace_id && isNewSessionWorkspace(workspace),
+    )
+      ? readSessionContinuation(client, source, access, continuedEntry.token)
+      : undefined;
+  const showNewSession = entry.state === "ready" && (creating || !!continuedDraft);
+  const continuationKey =
+    entry.state === "ready" &&
+    continuationScope &&
+    selected &&
+    continuingAgent &&
+    entry.installed.has(continuingAgent) &&
+    !entry.disabled?.[continuingAgent] &&
+    !selected.remote &&
+    hub.workspaces.some(
+      (workspace) => workspace.id === selected.workspace_id && isNewSessionWorkspace(workspace),
+    )
+      ? JSON.stringify([continuationScope, selected.id, selected.workspace_id, continuingAgent])
+      : undefined;
+  const continuationKeyRef = useRef(continuationKey);
+  continuationKeyRef.current = continuationKey;
+  const continueInNewSession =
+    selected && continuationKey
+      ? (draft: SessionDegradationDraft, rejectedRequestId?: string) => {
+          const selection = hub.selectionVersion();
+          let store: ReturnType<typeof openSessionContinuation>;
+          startDesktopNewSession({
+            selected,
+            guard: (next) => {
+              const apply = () => {
+                if (
+                  hub.selectionVersion() !== selection ||
+                  continuationKeyRef.current !== continuationKey
+                )
+                  return;
+                store = openSessionContinuation(client, selected, access, draft, rejectedRequestId);
+                if (store) next();
+              };
+              return appNav?.app.leaveWorkspaceIfActive
+                ? appNav.app.leaveWorkspaceIfActive(apply)
+                : apply();
+            },
+            select: () => {
+              if (!store) return;
+              hub.select(undefined, false, {
+                sourceId: selected.id,
+                token: sessionContinuationToken(store),
+              });
+            },
+          });
+        }
+      : undefined;
   useEffect(() => {
     const key = getShortcutDefinition("new-session");
     const onKeyDown = (event: KeyboardEvent) => {
@@ -66,9 +149,10 @@ export function SessionHubPage() {
     !hub.selected?.remote &&
     hub.selected?.availability === "readable" &&
     isLiveSessionAgent(hub.selected.agent);
+  const metadataOnly = selected && !selected.remote && hasMetadataOnlySessionHistory(selected);
   const history = useSessionHistory(
     hub.selected,
-    hub.enabled && !interactive && !showNewSession,
+    hub.enabled && !interactive && !metadataOnly && !showNewSession,
     hub.historyRevision,
   );
   const [enabling, setEnabling] = useState(false);
@@ -85,7 +169,12 @@ export function SessionHubPage() {
     hub.selected?.remote ? undefined : hub.selected?.id,
   );
   const viewingSession =
-    hub.runtimeReady && !hub.workspacesLoading && hub.enabled && !creating && !hub.selected?.remote
+    hub.runtimeReady &&
+    !hub.workspacesLoading &&
+    hub.enabled &&
+    !creating &&
+    !metadataOnly &&
+    !hub.selected?.remote
       ? hub.selected?.id
       : undefined;
   useLayoutEffect(() => {
@@ -142,9 +231,41 @@ export function SessionHubPage() {
       {continuationDialog}
       {hub.hiddenSessionNotice && !creating && <Notice>{tr("sessions.hiddenRecord")}</Notice>}
       {showNewSession ? (
-        <NewSessionPane notInstalled={entry.notInstalled} disabled={entry.disabled} />
+        <NewSessionPane
+          notInstalled={entry.notInstalled}
+          disabled={entry.disabled}
+          continuedDraft={continuedDraft}
+          onContinuedDraftConsumed={
+            continuedDraft &&
+            (() => {
+              consumeSessionContinuation(client, continuedDraft);
+            })
+          }
+        />
       ) : interactive ? (
-        <DesktopConversationPane sessionId={selected?.id} />
+        <DesktopConversationPane
+          sessionId={selected?.id}
+          onContinueInNewSession={continueInNewSession}
+        />
+      ) : metadataOnly ? (
+        <SessionPlatformProvider platform={platform}>
+          <MetadataOnlySessionHistory
+            agent={selected.agent}
+            locale={locale}
+            onNewSession={
+              continueInNewSession &&
+              (() => continueInNewSession({ text: "", files: [], references: [] }))
+            }
+            source={
+              continueInNewSession && {
+                client,
+                current: selected,
+                access,
+                continueDraft: continueInNewSession,
+              }
+            }
+          />
+        </SessionPlatformProvider>
       ) : selected ? (
         <div
           className="session-hub-body min-h-0 flex-1 overflow-auto overscroll-contain p-6 px-7 pb-8 [overflow-anchor:none] max-[600px]:p-4"

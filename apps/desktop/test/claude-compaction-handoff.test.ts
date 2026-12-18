@@ -8,10 +8,12 @@ import { canonicalize } from "../../../packages/backend/src/paths";
 import { prepareSessionHandoff } from "../../../packages/backend/src/session-continuation";
 import { readClaudeDocument } from "../../../packages/backend/src/session-document-providers";
 import { planSessionHandoff } from "../../../packages/backend/src/session-handoff-plan";
+import { sanitizeHandoffExport } from "../../../packages/backend/src/session-handoff";
 import type { DocumentOptions } from "../../../packages/backend/src/session-model";
 import { BackendStore } from "../../../packages/backend/src/store";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import {
+  assistant,
   duplicateUuidSession,
   futureLogicalParentSession,
   heavilyRetainedSession,
@@ -20,6 +22,7 @@ import {
   retainedToolRewriteSession,
   specificationSession,
   twiceRetainedRewriteSession,
+  user,
 } from "./fixtures/claude-compaction-session";
 
 const cleanups: Array<() => void> = [];
@@ -34,9 +37,10 @@ type Draft = {
   mode: string;
   target_fingerprint?: string;
   filename: string;
-  format: "markdown";
+  format: "markdown" | "json";
   content: string;
   source_fingerprint: string;
+  redaction_count: number;
   include_pre_compaction_history: boolean;
   losses: Loss[];
   native_capability: { supported: boolean; reason?: string };
@@ -186,6 +190,239 @@ function fixture(
     );
   return { project, claudeHome, transcript, requested, prepare, plan, commands };
 }
+
+function dispatchTranscript(
+  raw: string,
+  {
+    questionText,
+    rich = false,
+    task = "Take the sample task",
+    operation = "worker_send",
+    toolName = `mcp__agentkib_workers__${operation}`,
+  }: { questionText: string; rich?: boolean; task?: string; operation?: string; toolName?: string },
+) {
+  const question = user("question", null, questionText);
+  const dispatch = assistant("dispatch", question.uuid, "");
+  const result = user("result", dispatch.uuid, "");
+  return jsonlLines([
+    question,
+    {
+      ...dispatch,
+      message: {
+        ...dispatch.message,
+        content: [
+          {
+            type: "tool_use",
+            id: "worker-call",
+            name: toolName,
+            input: { worker: "synthetic", text: task },
+          },
+        ],
+      },
+    },
+    {
+      ...result,
+      message: {
+        ...result.message,
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "worker-call",
+            content: rich ? [{ type: "text", text: raw }] : raw,
+            is_error: !rich,
+          },
+        ],
+      },
+    },
+  ]);
+}
+
+describe("Project Agent dispatch handoff", () => {
+  it.each([
+    ["not-dispatched", "control-outcome-unconfirmed"],
+    ["not-dispatched", "session-unavailable"],
+    ["not-dispatched", "control_preflight_rejected"],
+    ["unknown", "control-outcome-unconfirmed"],
+  ])("projects %s (%s) for preview, copy and file export", async (controlOutcome, reason) => {
+    const f = fixture();
+    const raw = JSON.stringify({
+      accepted: false,
+      controlOutcome,
+      reason,
+      requestId: "00000000-0000-4000-8000-00000000affe",
+    });
+    const transcript = dispatchTranscript(raw, {
+      questionText: `I typed ${reason} myself.`,
+      rich: controlOutcome === "unknown",
+    });
+    writeFileSync(f.transcript, transcript);
+    for (const format of ["markdown", "json"] as const) {
+      const draft = await f.prepare({ format });
+      const clipboard = sanitizeHandoffExport(draft.content, format);
+      const plan = await f.plan(draft, { format });
+      const file = plan.change_set.changes.find(({ target }) => target.endsWith(draft.filename));
+      expect(draft.mode).toBe("handoff-file");
+      expect(file?.after).toBe(clipboard);
+      for (const visible of [draft.content, clipboard]) {
+        expect(visible).toContain(`I typed ${reason} myself.`);
+        expect(visible.split(reason)).toHaveLength(2);
+        expect(visible).not.toContain("00000000-0000-4000-8000-00000000affe");
+        expect(visible).toMatch(
+          controlOutcome === "unknown" ? /outcome unconfirmed/i : /not sent/i,
+        );
+      }
+    }
+    expect(readFileSync(f.transcript, "utf8")).toBe(transcript);
+  });
+
+  it.each(["worker_list", "worker_read"])(
+    "projects only structured %s status reasons in public handoff copy and file export",
+    async (operation) => {
+      const f = fixture();
+      const worker = {
+        worker: "Sample",
+        agent: "antigravity",
+        status: "unavailable",
+        reason: "control-outcome-unconfirmed",
+        offline: { durationMs: 0, reason: "session-unavailable" },
+        title: "Authored: control-outcome-unconfirmed",
+      };
+      const output =
+        operation === "worker_list"
+          ? { paused: false, workers: [{ ...worker, session: "sample-worker" }] }
+          : {
+              ...worker,
+              waitingForUser: [],
+              replies: [{ turn: null, text: "Authored: session-unavailable" }],
+            };
+      const transcript = dispatchTranscript(JSON.stringify(output), {
+        questionText: "An ordinary input",
+        rich: true,
+        operation,
+      });
+      writeFileSync(f.transcript, transcript);
+
+      for (const format of ["markdown", "json"] as const) {
+        const draft = await f.prepare({ format });
+        const clipboard = sanitizeHandoffExport(draft.content, format);
+        const plan = await f.plan(draft, { format });
+        expect(
+          plan.change_set.changes.find(({ target }) => target.endsWith(draft.filename))?.after,
+        ).toBe(clipboard);
+        for (const visible of [draft.content, clipboard]) {
+          expect(visible).toContain(worker.title);
+          expect(visible).not.toContain("Internal dispatch details omitted.");
+          expect(visible).toMatch(/Outcome unconfirmed|State unverified/);
+          expect(visible.split("control-outcome-unconfirmed")).toHaveLength(2);
+          expect(visible.split("session-unavailable")).toHaveLength(
+            operation === "worker_read" ? 2 : 1,
+          );
+          expect(visible).not.toMatch(/Not sent|Action did not complete/);
+        }
+      }
+      expect(readFileSync(f.transcript, "utf8")).toBe(transcript);
+    },
+  );
+
+  it.each([false, true])(
+    "preserves ordinary archive chunks and discloses only actual receipt projection (%s)",
+    async (containsReceipt) => {
+      const f = fixture();
+      const note = 'Fixture note about "reason":"control-outcome-unconfirmed" and accepted false.';
+      const envelope = (id: string, part: number, parts: number, content: string) => ({
+        chunk_id: `chunk-${id}`,
+        block_id: `block-${id}`,
+        turn_id: "fixture-turn",
+        role: "tool",
+        timestamp: null,
+        block_type: "tool-result",
+        part,
+        parts,
+        content,
+      });
+      const hits = [envelope("000001", 2, 2, note)];
+      if (containsReceipt) {
+        hits.push({
+          ...envelope(
+            "000003",
+            1,
+            1,
+            JSON.stringify({
+              call_id: "fixture-dispatch",
+              name: "mcp__agentkib_workers__worker_send",
+            }),
+          ),
+          block_type: "tool-call",
+        });
+        hits.push(
+          envelope(
+            "000002",
+            1,
+            1,
+            JSON.stringify({
+              call_id: "fixture-dispatch",
+              is_error: true,
+              output: JSON.stringify({
+                accepted: false,
+                controlOutcome: "not-dispatched",
+                operation: "send",
+                requestId: "20000000-0000-4000-8000-000000000000",
+                reason: "control-outcome-unconfirmed",
+              }),
+            }),
+          ),
+        );
+      }
+      writeFileSync(
+        f.transcript,
+        dispatchTranscript(
+          JSON.stringify({
+            archive_id: "10000000-0000-4000-8000-000000000000",
+            chunk_count: hits.length,
+            hits,
+          }),
+          {
+            questionText: "An ordinary input",
+            rich: true,
+            toolName: "mcp__agentkib__session_search",
+          },
+        ),
+      );
+      for (const format of ["markdown", "json"] as const) {
+        const draft = await f.prepare({ format });
+        const copy = sanitizeHandoffExport(draft.content, format);
+        const plan = await f.plan(draft, { format });
+        const file = plan.change_set.changes.find(({ target }) => target.endsWith(draft.filename));
+        expect(file?.after).toBe(copy);
+        expect(draft.losses).toEqual([]);
+        expect(draft.redaction_count).toBe(0);
+        expect(copy).toContain("Fixture note about");
+        expect(copy.split("control-outcome-unconfirmed")).toHaveLength(2);
+        expect(copy.includes("Continuation paused")).toBe(containsReceipt);
+        expect(copy).not.toContain("20000000-0000-4000-8000-000000000000");
+      }
+    },
+  );
+
+  it("projects a refusal when the matching call is too large for the active window", async () => {
+    const f = fixture();
+    const transcript = dispatchTranscript(
+      JSON.stringify({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "control-outcome-unconfirmed",
+      }),
+      { questionText: "Review the visible draft", task: "x".repeat(49_000) },
+    );
+    writeFileSync(f.transcript, transcript);
+    const draft = await f.prepare();
+    expect(draft.window_strategy).toBe("windowed");
+    expect(draft.content).toContain("archived an oversized block");
+    expect(draft.content).toContain("Internal dispatch details omitted.");
+    expect(draft.content).not.toContain("control-outcome-unconfirmed");
+    expect(readFileSync(f.transcript, "utf8")).toBe(transcript);
+  });
+});
 
 describe("compacted Claude session handoff", () => {
   it("prepares the context summary plus later messages and requires acknowledging what is left out", async () => {

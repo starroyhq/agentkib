@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { parseAntigravityReplay } from "../../../packages/backend/src/agents/antigravity/antigravity-replay";
 import { dshConversationEvents } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
-import { acpToolCall, codexItemTool } from "../../../packages/backend/src/conversation-tools";
+import {
+  acpToolCall,
+  claudeToolDetail,
+  claudeToolResult,
+  codexItemTool,
+} from "../../../packages/backend/src/conversation-tools";
 import { workerDispatchProof } from "../../../packages/backend/src/orchestration/worker-dispatch-proof";
 import { readDispatchProof as adapter } from "../../../packages/backend/src/sessions/providers";
 
@@ -119,7 +124,7 @@ describe("workerDispatchProof", () => {
     expect(workerDispatchProof({ ...agy })).toBeUndefined();
   });
 
-  it("reads the normalized Codex app-server and Devin ACP results", () => {
+  it("keeps proof from normalized Codex, Devin and Claude results out of public tool details", () => {
     const codexTool = codexItemTool({
       type: "mcpToolCall",
       server: "agentkib_workers",
@@ -135,19 +140,23 @@ describe("workerDispatchProof", () => {
       },
       "mcp__agentkib_workers__worker_send",
     );
-    for (const [id, tool] of [
-      ["codex-tool", codexTool],
-      ["devin-tool-example", devinTool],
+    const claude = claudeToolDetail(
+      "mcp__agentkib_workers__worker_send",
+      {},
+      claudeToolResult(undefined, [{ type: "text", text: output }]),
+    );
+    for (const [id, name, status, detail] of [
+      ["codex-tool", codexTool?.name, codexTool?.status, codexTool?.detail],
+      ["devin-tool-example", devinTool.name, devinTool.status, devinTool.detail],
+      ["claude-tool-example", "mcp__agentkib_workers__worker_send", "failed", claude],
     ] as const) {
-      expect(
-        workerDispatchProof({
-          ...terminal,
-          id,
-          tool_name: tool?.name,
-          tool_status: tool?.status,
-          tool: tool?.detail,
-        }),
-      ).toEqual(proof);
+      const event = { ...terminal, id, tool_name: name, tool_status: status, tool: detail };
+      expect(workerDispatchProof(event)).toEqual(proof);
+      const publicEvent = JSON.stringify(event);
+      expect(publicEvent).toContain("Not sent");
+      expect(publicEvent).not.toContain(requestId);
+      expect(workerDispatchProof(JSON.parse(publicEvent))).toBeUndefined();
+      expect(workerDispatchProof({ ...event, ephemeral: true })).toBeUndefined();
     }
   });
 

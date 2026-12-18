@@ -1,0 +1,46 @@
+.agy-degradation[data-tone="amber"] {
+  border-color: #fde68a;
+  background-color: #fffbeb;
+  color: #92400e;
+}
+
+:root:is(.dark, [data-theme="dark"]) .agy-degradation[data-tone="amber"] {
+  border-color: #5e431b;
+  background-color: #2b2112;
+  color: #fcd34d;
+}
+
+.agy-degradation[data-tone="muted"] {
+  border-color: var(--border);
+  background-color: var(--card);
+  color: var(--foreground);
+}
+
+.agy-degradation[data-session-composer-lock] {
+  flex-wrap: wrap;
+}
+
+.agy-degradation[data-session-composer-lock] [role="status"] {
+  white-space: normal;
+}
+
+@media (prefers-contrast: more) {
+  :root .agy-degradation[data-tone],
+  :root:is(.dark, [data-theme="dark"]) .agy-degradation[data-tone] {
+    border-width: 1.5px;
+    border-color: currentColor;
+  }
+
+  :root:not(.dark, [data-theme="dark"]) .agy-degradation[data-tone="amber"] {
+    color: #78350f;
+  }
+}
+
+@media (forced-colors: active) {
+  :root .agy-degradation[data-tone],
+  :root:is(.dark, [data-theme="dark"]) .agy-degradation[data-tone] {
+    border-color: CanvasText;
+    background-color: Canvas;
+    color: CanvasText;
+  }
+}

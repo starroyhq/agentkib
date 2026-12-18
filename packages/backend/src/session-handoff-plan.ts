@@ -1,4 +1,5 @@
 import { readHandoff, fingerprintHandoff, serializeHandoff } from "./handoff-work";
+import { handoffWorkerCalls } from "./orchestration/worker-dispatch-handoff";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import path from "node:path";

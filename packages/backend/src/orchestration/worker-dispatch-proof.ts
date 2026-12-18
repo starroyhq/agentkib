@@ -46,6 +46,24 @@ export function workerDispatchOutputProof(output: unknown): WorkerDispatchProof 
   return { requestId, operation };
 }
 
+// A host-only association keeps the evidence from the complete result before it is
+// rendered for people. It is never serialized as part of a conversation tool detail.
+const normalizedProofs = new WeakMap<object, WorkerDispatchProof>();
+/** Host-only proof carried on replay events through spread/normalization. Symbols are ignored by JSON. */
+export const workerDispatchProofSymbol = Symbol("worker dispatch proof");
+
+export function rememberWorkerDispatchOutput(detail: object, output: string) {
+  const proof = workerDispatchOutputProof(output);
+  if (!proof) return;
+  normalizedProofs.set(detail, proof);
+  Object.defineProperty(detail, workerDispatchProofSymbol, {
+    configurable: true,
+    enumerable: true,
+    value: proof,
+    writable: true,
+  });
+}
+
 export function workerDispatchProof(
   event: Record<string, unknown>,
   adapter?: WorkerDispatchAdapter,
@@ -61,7 +79,27 @@ export function workerDispatchProof(
   )
     return undefined;
 
-  if (!isObject(tool)) return adapter?.(event);
+  const eventProof = (event as Record<PropertyKey, unknown>)[workerDispatchProofSymbol];
+  const proofRecord =
+    eventProof && typeof eventProof === "object"
+      ? (eventProof as Record<string, unknown>)
+      : undefined;
+  const nativeWorkerSend =
+    name === "worker_send" ||
+    name === "mcp_agentkib_workers_worker_send" ||
+    name === "Run mcp_agentkib_workers_worker_send";
+  if (!isObject(tool)) {
+    if (
+      adapter &&
+      nativeWorkerSend &&
+      typeof proofRecord?.requestId === "string" &&
+      (proofRecord.operation === "send" ||
+        proofRecord.operation === "steer" ||
+        proofRecord.operation === "queue-add")
+    )
+      return eventProof as WorkerDispatchProof;
+    return adapter?.(event);
+  }
   const mcp = tool.mcp;
   if (
     !isObject(mcp) ||
@@ -78,5 +116,10 @@ export function workerDispatchProof(
   const [output] = outputs;
   if (outputs.length !== 1 || output?.truncated === true || typeof output?.text !== "string")
     return undefined;
-  return workerDispatchOutputProof(output.text);
+  return (
+    normalizedProofs.get(tool) ??
+    (typeof proofRecord?.requestId === "string"
+      ? (proofRecord as unknown as WorkerDispatchProof)
+      : workerDispatchOutputProof(output.text))
+  );
 }

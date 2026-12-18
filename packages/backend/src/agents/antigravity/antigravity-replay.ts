@@ -4,6 +4,7 @@ import {
   type PublicSource,
 } from "../../orchestration/worker-dispatch-public";
 import { antigravityWorkerSendName } from "./worker-dispatch-proof";
+import { rememberWorkerDispatchOutput } from "../../orchestration/worker-dispatch-proof";
 import { performance } from "node:perf_hooks";
 import { AcpCompactionState } from "./antigravity-acp";
 import { acpObject, acpTimestamp, stringifyAcpJson } from "../../acp-json";
@@ -273,10 +274,12 @@ function updateTool(
     parsed.turns[call.resultPosition[0]]!.blocks[0] = block;
     previous.content = visible;
     previous.tool_name = name;
+    if (call.source === "worker-send") rememberWorkerDispatchOutput(previous, content);
   } else {
     call.resultPosition = [parsed.turns.length, parsed.events.length];
     const resultId = `${id}-result`;
     parsed.events.push(event(resultId, "tool-summary", visible, name, call.status));
+    if (call.source === "worker-send") rememberWorkerDispatchOutput(parsed.events.at(-1)!, content);
     parsed.turns.push({ id: resultId, role: "tool", timestamp: null, blocks: [block] });
   }
 }

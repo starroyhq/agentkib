@@ -178,7 +178,13 @@ describe("late ACP approval after sending", () => {
     vi.spyOn(host.client, "request").mockImplementation(async (path, body, signal) => {
       if (!["send", "approve", "stop"].includes(path)) return request(path, body, signal);
       writes.push({ path, body });
-      return { status: "running" };
+      return {
+        status: "running",
+        ...(path === "send" && {
+          ...(body as { requestId: string; sessionId: string }),
+          accepted: true,
+        }),
+      };
     });
     const events = vi.spyOn(host.client, "events");
     const reads = vi

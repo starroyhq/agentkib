@@ -66,7 +66,10 @@ export class SessionSnapshotHistory {
   #bytes = 0;
   #revision = 0;
 
-  constructor(private readonly hasImageReferences?: (ids: readonly string[]) => boolean) {}
+  constructor(
+    private readonly hasImageReferences?: (ids: readonly string[]) => boolean,
+    private readonly projectionVersion?: (sessionId: string) => string | null,
+  ) {}
 
   invalidate(sessionId?: string): void {
     this.#revision++;
@@ -84,9 +87,15 @@ export class SessionSnapshotHistory {
   ): Promise<SnapshotHistory> {
     signal?.throwIfAborted();
     const revision = this.#revision;
+    const readVersion = async () => {
+      const native = await version();
+      return native === null
+        ? null
+        : JSON.stringify([native, this.projectionVersion?.(sessionId) ?? null]);
+    };
     let before: string | null;
     try {
-      before = await version();
+      before = await readVersion();
     } catch (error) {
       signal?.throwIfAborted();
       this.#remove(sessionId);
@@ -114,7 +123,7 @@ export class SessionSnapshotHistory {
     signal?.throwIfAborted();
     // An append, replacement, index change or invalidation during the read must
     // not seed a later poll with an older projection under a newer identity.
-    const after = await version();
+    const after = await readVersion();
     signal?.throwIfAborted();
     if (after !== before || revision !== this.#revision) return value;
     const bytes = Buffer.byteLength(JSON.stringify(value));

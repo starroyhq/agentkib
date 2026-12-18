@@ -42,6 +42,7 @@ import {
   transcriptProcessLabel,
 } from "./transcript-process-copy";
 import { CompactionBoundaryRow } from "./compaction-boundary";
+import { FoldRegion } from "./fold-region";
 import { toolStatusLabel } from "./tool-status";
 import { projectWorkerDispatchTool } from "./agents/worker-dispatch-presentation";
 import { SessionImagePreview } from "./session-image-preview";
@@ -776,12 +777,12 @@ function MessageBlock({
                         )}
                       <ChevronRight
                         aria-hidden="true"
-                        className={`size-3.5 shrink-0 transition-transform ${open ? "rotate-90" : ""}`}
+                        className={`session-fold-chevron size-3.5 shrink-0 ${open ? "rotate-90" : ""}`}
                       />
                     </Button>
                   </div>
-                  {open && (
-                    <div id={bodyId} className="my-2 space-y-2">
+                  <FoldRegion open={open} id={bodyId}>
+                    <div className="my-2 space-y-2">
                       {segment.key === earlierProcessKey && loadEarlierDetails && (
                         <Button
                           type="button"
@@ -812,7 +813,7 @@ function MessageBlock({
                         ),
                       )}
                     </div>
-                  )}
+                  </FoldRegion>
                 </div>
               );
             })}

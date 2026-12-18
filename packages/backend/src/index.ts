@@ -2855,7 +2855,6 @@ export class TypeScriptBackend {
         ),
     };
   }
-
   #routeSession(method: SessionMethod, params: Record<string, unknown>) {
     const host = readHostSessionRequest(method, params);
     const hostOperation = host?.request.operation;

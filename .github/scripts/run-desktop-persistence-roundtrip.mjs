@@ -1060,6 +1060,8 @@ async function drive(context, result) {
       assert(stableVersion, "Expected a stable downgrade version");
       const [major, minor, patch] = stableVersion.slice(1).map(Number);
       const respectsDeadline = major > 0 || minor > 37 || (minor === 37 && patch >= 9);
+      fixture.downgradeSupportsDirectoryActivity =
+        major > 0 || minor > 40 || (minor === 40 && patch >= 0);
       const planned = fixture.batchDeadline;
       const offeredAt = await receive(
         context,
@@ -1106,7 +1108,9 @@ async function drive(context, result) {
       assert(row, "The managed activity fixture disappeared from the catalog");
       assert.equal(
         Date.parse(row.updated_at),
-        stage === 2 ? expected.createdAt : expected.activity,
+        stage === 2 && fixture.downgradeSupportsDirectoryActivity !== true
+          ? expected.createdAt
+          : expected.activity,
       );
       const db = new DatabaseSync(ledger(context), { readOnly: true });
       try {

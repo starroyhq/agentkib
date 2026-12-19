@@ -711,7 +711,7 @@ describe("DSH queued messages above the composer", () => {
     await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(4));
   });
 
-  it("takes no room when nothing waits and disables viewing if the queue cannot be read", async () => {
+  it("explains a transient queue read failure and lets the host be retried", async () => {
     state = session({ "queue-list": available }, []);
     const { container, rerender } = render(
       <SessionSendQueue session={state} agent="deepseek-harness" />,
@@ -720,12 +720,32 @@ describe("DSH queued messages above the composer", () => {
     expect(container).toBeEmptyDOMElement();
     state = session({ "queue-list": { available: false, reason: "dsh-runtime-offline" } });
     rerender(<SessionSendQueue session={state} agent="deepseek-harness" />);
-    expect(screen.getByRole("button", { name: "Queued messages" })).toBeDisabled();
-    expect(state.client.sessionQueue).not.toHaveBeenCalled();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "The send queue is temporarily unavailable.",
+    );
+    const retry = screen.getByRole("button", { name: "Retry" });
+    const read = vi.mocked(state.client.sessionQueue);
+    read.mockResolvedValue({
+      sessionId: "session",
+      data: [{ id: "item-1", status: "pending", text: "retried queue" }],
+    });
+    await userEvent.click(retry);
+    expect(await screen.findByText("retried queue")).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses a quiet explanation when the host does not provide a queue", async () => {
+    state = session({});
+    const { container } = render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+    await vi.waitFor(() => expect(state.client.sessionQueue).not.toHaveBeenCalled());
+    expect(container).toHaveTextContent("This session's host does not provide a send queue.");
+    expect(screen.queryByRole("button", { name: /queue/i })).not.toBeInTheDocument();
   });
 
   it("hides an already loaded queue immediately when the device loses queue access", async () => {
-    const { rerender } = render(<SessionSendQueue session={state} agent="deepseek-harness" />);
+    const { container, rerender } = render(
+      <SessionSendQueue session={state} agent="deepseek-harness" />,
+    );
     expect(await screen.findByText("run the tests next")).toBeVisible();
     const read = vi.mocked(state.client.sessionQueue);
     state = {
@@ -734,7 +754,7 @@ describe("DSH queued messages above the composer", () => {
     };
     rerender(<SessionSendQueue session={state} agent="deepseek-harness" />);
     expect(screen.queryByText("run the tests next")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Queued messages" })).toBeDisabled();
+    expect(container).toBeEmptyDOMElement();
     expect(read).toHaveBeenCalledOnce();
   });
 });

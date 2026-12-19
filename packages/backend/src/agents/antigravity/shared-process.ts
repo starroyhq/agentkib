@@ -681,7 +681,7 @@ export class AntigravitySharedProcess {
     if (this.#uncertain === "cleanup") throw unavailable();
     if (this.#starting) return this.#starting;
     if (this.#current) {
-      if (this.#current.closing) throw new AntigravityDispatchRefusal("connection-closing");
+      if (this.#current.closing) throw new AcpUndispatchedError("operation-busy");
       if (!this.#current.client.transportOpen) throw unavailable();
       return this.#current;
     }

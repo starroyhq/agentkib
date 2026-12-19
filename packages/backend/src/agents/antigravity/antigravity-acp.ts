@@ -23,6 +23,7 @@ import {
 } from "./acp-shared-sessions";
 
 import { bindAcpPermission, type AcpPermission } from "../acp/permission-request";
+import { issueAntigravityWritePermit } from "./write-gate";
 export type { AcpPermission } from "../acp/permission-request";
 
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
@@ -1230,7 +1231,14 @@ export class AntigravityAcp {
         this.#poison(error);
         throw error;
       }
-      beforeDispatch?.();
+      const permit = beforeDispatch
+        ? issueAntigravityWritePermit(
+            beforeDispatch,
+            performance.now() + remaining,
+            (reason) => new AcpUndispatchedError(reason),
+          )
+        : undefined;
+      permit?.consume();
     } catch (error) {
       trace?.("not-written");
       throw error;

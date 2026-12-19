@@ -56,11 +56,16 @@ export type AntigravitySharedProcessHost = {
   lock(authBase: string, dataDir: string): { unlock: () => void; ownershipExisted: boolean };
   scanOwnership(authBase: string, executable: string): void;
   inspect(pid: number): SharedProcessObservation;
+  groupGone: (pgid: number) => boolean;
   terminate(process: ProcessIdentity, options: AntigravitySharedProcessOptions): Promise<boolean>;
   spawn(
     options: AntigravitySharedProcessOptions,
     slotDir: string,
-    onExit: () => boolean,
+    lifecycle: {
+      onExit: () => boolean;
+      signature: (outcome: "ready" | "failed" | "timeout", started: number) => void;
+      ownLoginRelease: (release: () => void) => void;
+    },
     beforeLoginRetirement: () => (() => void) | undefined,
   ): Promise<AntigravityAcp>;
   now(): number;
@@ -777,7 +782,7 @@ export class AntigravitySharedProcess {
       const client = await this.host.spawn(
         this.options,
         antigravitySharedSlotPath(dataDir, slotId),
-        settleExit,
+        { onExit: settleExit, signature: () => {}, ownLoginRelease: () => {} },
         this.beforeLoginRetirement,
       );
       childStarted = true;

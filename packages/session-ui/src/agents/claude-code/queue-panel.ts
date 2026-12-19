@@ -6,6 +6,7 @@ export const claudeCodeQueuePanel = {
   surface: "operations",
   inlineExecutionMode: "claude-managed",
   serial: false,
+  structuredInput: true,
   pendingWithoutStatus: false,
   strictItemActions: true,
   hideDispatchedInline: true,

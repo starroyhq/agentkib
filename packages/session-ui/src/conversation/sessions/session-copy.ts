@@ -504,6 +504,9 @@ const reasons: Record<Locale, Record<string, string>> = {
     "attachment-invalid": "图片的格式、尺寸或大小不符合 Agent 的要求",
     invalid_attachment_image: "图片的格式、尺寸或大小不符合 Agent 的要求",
     "attachment-changed": "附件在发送前有变动",
+    "send-workspace-unverified": "原稿已保留。确认工作区后再发送",
+    "queue-text-only": "队列仅支持纯文本。草稿已保留，可等本轮结束后再发送。",
+    "paused-queue-text-only": "队列仅支持纯文本。草稿已保留，请恢复队列后再发送。",
     "attachment-unavailable": "附件已无法读取",
     "dsh-handle-in-native-ui": "这项请求请在 DeepSeek Harness 中处理。",
     "interaction-answered-elsewhere": "这项请求已经在 DeepSeek Harness 中处理过了。",
@@ -658,6 +661,9 @@ const reasons: Record<Locale, Record<string, string>> = {
     "attachment-invalid": "圖片的格式、尺寸或大小不符合 Agent 的要求",
     invalid_attachment_image: "圖片的格式、尺寸或大小不符合 Agent 的要求",
     "attachment-changed": "附件在傳送前有變動",
+    "send-workspace-unverified": "原稿已保留。確認工作區後再傳送",
+    "queue-text-only": "佇列僅支援純文字。草稿已保留，可等本輪結束後再傳送。",
+    "paused-queue-text-only": "佇列僅支援純文字。草稿已保留，請恢復佇列後再傳送。",
     "attachment-unavailable": "附件已無法讀取",
     "dsh-handle-in-native-ui": "這項請求請在 DeepSeek Harness 中處理。",
     "interaction-answered-elsewhere": "這項請求已經在 DeepSeek Harness 中處理過了。",
@@ -833,6 +839,11 @@ const reasons: Record<Locale, Record<string, string>> = {
     "attachment-invalid": "The agent does not accept this image's format, dimensions or size",
     invalid_attachment_image: "The agent does not accept this image's format, dimensions or size",
     "attachment-changed": "An attachment changed before sending",
+    "send-workspace-unverified": "Draft kept. Confirm the workspace before sending again",
+    "queue-text-only":
+      "The queue only accepts plain text. Your draft is kept. Send it after this turn.",
+    "paused-queue-text-only":
+      "The queue only accepts plain text. Your draft is kept. Resume the queue before sending.",
     "attachment-unavailable": "An attachment can no longer be read",
     "dsh-handle-in-native-ui": "Handle this request in DeepSeek Harness.",
     "interaction-answered-elsewhere": "This request was already handled in DeepSeek Harness.",
@@ -1013,6 +1024,12 @@ const reasons: Record<Locale, Record<string, string>> = {
     "attachment-invalid": "画像の形式、サイズまたは容量が Agent の要件を満たしていません",
     invalid_attachment_image: "画像の形式、サイズまたは容量が Agent の要件を満たしていません",
     "attachment-changed": "送信前に添付ファイルが変更されました",
+    "send-workspace-unverified":
+      "下書きは保存されています。ワークスペースを確認してから送信してください",
+    "queue-text-only":
+      "キューに追加できるのはテキストのみです。下書きは保存されています。このターンの終了後に送信できます。",
+    "paused-queue-text-only":
+      "キューに追加できるのはテキストのみです。下書きは保存されています。キューを再開してから送信してください。",
     "attachment-unavailable": "添付ファイルを読み取れなくなりました",
     "dsh-handle-in-native-ui": "このリクエストは DeepSeek Harness で対応してください。",
     "interaction-answered-elsewhere": "このリクエストはすでに DeepSeek Harness で対応済みです。",

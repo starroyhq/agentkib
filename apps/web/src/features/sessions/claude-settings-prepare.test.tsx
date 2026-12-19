@@ -357,6 +357,7 @@ it.each(["unknown", "legacy", "revisioned", "retry", "retry refused", "switched"
         expect.objectContaining({ text: "Draft when Send was pressed" }),
         [],
         expect.any(Object),
+        undefined,
       );
       return;
     }

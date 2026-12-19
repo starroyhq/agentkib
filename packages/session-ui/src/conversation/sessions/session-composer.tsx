@@ -73,12 +73,8 @@ import {
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
 import { sessionContinuationCopy } from "../../session-continuation";
-import type {
-  createSessionControl,
-  OutcomeDraftItems,
-  useSendDraftRegistration,
-  useRefusedSends,
-} from "../../session-control";
+import type { createSessionControl, OutcomeDraftItems } from "../../session-control";
+import type { useRefusedSends, useSendDraftRegistration } from "../../session-send-drafts";
 import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { useSessionPlatform } from "../../session-platform";
 import { slashPlanQuery, stripSlashPlan, useSlashCommandMenu } from "../../slash-commands";
@@ -721,6 +717,7 @@ export function SessionComposer({
       registerSendDraft?.({
         hasContext: !!(uploads.length || resources.length || startupGoal),
         peekFiles: () => snapshotSendDraft().attachmentFiles,
+        snapshot: snapshotSendDraft,
         take: takeSendDraft,
         restore: (context) => {
           if (!context.restore() && context.attachmentFiles.length) {
@@ -935,6 +932,7 @@ export function SessionComposer({
             },
             historyReferences,
             context,
+            workspaceId ?? undefined,
           );
           return;
         }

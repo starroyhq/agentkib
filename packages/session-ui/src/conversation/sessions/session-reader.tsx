@@ -61,6 +61,7 @@ import {
   type ContinueInNewSession,
 } from "../../session-continuation-drafts";
 import { hostAdmitsManagedSend } from "../../agents/session-turn-controls";
+import { registeredSessionQueue, sessionQueueNeedsResume } from "../../agents/session-queue";
 import {
   claudeComposerWriteLock,
   writerCleanupRestartRequired,
@@ -83,6 +84,7 @@ import { isSessionInputControl } from "./pending-controls";
 import type { SessionWriteRefusal } from "./session-control-notice";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
 import { InlineQueueRecoveryContext } from "./dsh-queue";
+import { sessionAgentCopy } from "./session-agent-copy";
 import type { SessionComposerProps } from "./session-composer";
 import {
   isSessionCodexFollowUnavailable,
@@ -96,6 +98,13 @@ const codexTurnStartRejected = {
   "zh-CN": "Codex 无法开始本轮。",
   "zh-Hant": "Codex 無法開始這一輪。",
   "ja-JP": "Codex がターンを開始できませんでした。",
+};
+
+const queuedSendLabel = {
+  "en-US": "Queued",
+  "zh-CN": "已排队",
+  "zh-Hant": "已加入佇列",
+  "ja-JP": "キューに追加済み",
 };
 
 type ReadState = Parameters<typeof useSessionDetailReadState>[0];
@@ -355,21 +364,40 @@ export function SessionReader({
   const turnStartError =
     !pendingMessage &&
     (!notice ||
-      notice === "accepted" ||
+      (notice === "accepted" && session.noticeSource !== "queue-add") ||
       (notice === "notDispatched" && session.noticeSource === "send" && !noticeReason))
       ? selectedLive?.turnStartError
       : null;
   const queueAgent = managedAgentOf(current?.agent);
   const queueSchedule = latestSessionSchedule(selected, selectedLive, session.capabilities);
+  const acceptedQueueAppend = notice === "accepted" && session.noticeSource === "queue-add";
+  const probeAcceptedQueue =
+    acceptedQueueAppend && registeredSessionQueue(queueAgent ?? undefined)?.serial;
   const queueProbe =
     online &&
     access?.device?.advancedControl &&
     queueAgent &&
-    queueSchedule &&
-    showsPausedSessionQueue(queueSchedule, selectedLive)
-      ? JSON.stringify([access.bootId, access.device.id, selected, queueSchedule.revision])
+    (probeAcceptedQueue || showsPausedSessionQueue(queueSchedule, selectedLive))
+      ? JSON.stringify([
+          access.bootId,
+          access.device.id,
+          selected,
+          selectedLive?.runtimeBootId,
+          queueSchedule?.revision,
+          probeAcceptedQueue,
+        ])
       : undefined;
-  const [queueEvidence, setQueueEvidence] = useState<{ probe: string; present: boolean }>();
+  const [queueEvidence, setQueueEvidence] = useState<{
+    probe: string;
+    present: boolean;
+    paused: boolean;
+  }>();
+  const currentQueueEvidence = queueEvidence?.probe === queueProbe ? queueEvidence : undefined;
+  const queuedNotice = acceptedQueueAppend
+    ? (currentQueueEvidence?.paused ?? showsPausedSessionQueue(queueSchedule, selectedLive))
+      ? `${queuedSendLabel[locale]} · ${sessionAgentCopy[locale].queuePaused}`
+      : queuedSendLabel[locale]
+    : undefined;
   const [inlineQueueRecovery, setInlineQueueRecovery] = useState<string>();
   useEffect(() => {
     if (!queueProbe || !queueAgent) return;
@@ -380,6 +408,7 @@ export function SessionReader({
           setQueueEvidence({
             probe: queueProbe,
             present: queue.data.some((item) => item.status !== "dispatched"),
+            paused: sessionQueueNeedsResume(queue),
           });
       },
       () => undefined,
@@ -515,6 +544,10 @@ export function SessionReader({
     noticeReason,
     hasSeparateBanner: !!banner,
   });
+  const draftKept =
+    noticeReason === "queue-text-only" ||
+    noticeReason === "paused-queue-text-only" ||
+    noticeReason === "send-workspace-unverified";
   const slotNotDispatched =
     !degraded &&
     !pendingMessage?.recover &&
@@ -522,14 +555,16 @@ export function SessionReader({
     !codexFollowUnavailable &&
     notice === "notDispatched" &&
     noticeReason !== "antigravity-acp-disabled" &&
+    !draftKept &&
     !noticeExternallyHandled;
+  const refusalReason = draftKept ? noticeReason : session.actionUnavailableReason || noticeReason;
   const slotNotDispatchedIsSend =
     session.noticeSource === "send" ||
     session.noticeSource === "steer" ||
     session.noticeSource === "queue-add";
   const slotNotDispatchedText =
-    slotNotDispatched && (session.actionUnavailableReason || noticeReason)
-      ? explainReason((session.actionUnavailableReason || noticeReason)!)
+    slotNotDispatched && refusalReason
+      ? explainReason(refusalReason)
       : slotNotDispatched && slotNotDispatchedIsSend
         ? t.notDispatched
         : undefined;
@@ -584,7 +619,7 @@ export function SessionReader({
       client={client}
       online={online}
       controlReady={session.controlReady}
-      hasPendingQueue={queueEvidence?.probe === queueProbe ? queueEvidence?.present : undefined}
+      hasPendingQueue={currentQueueEvidence?.present}
       inlineQueueRecovery={inlineQueueRecovery === selected}
       busy={busy}
       locale={locale}
@@ -799,18 +834,18 @@ export function SessionReader({
                 noticeSource={session.noticeSource}
                 noticeReason={turnStartError?.reason ?? noticeReason}
                 noticeText={
-                  turnStartError
+                  queuedNotice ??
+                  (turnStartError
                     ? [codexTurnStartRejected[locale], turnStartError.message]
                         .filter(Boolean)
                         .join(" ")
-                    : notice === "notDispatched" &&
-                        (session.actionUnavailableReason || noticeReason)
-                      ? explainReason((session.actionUnavailableReason || noticeReason)!)
+                    : notice === "notDispatched" && refusalReason
+                      ? explainReason(refusalReason)
                       : notice === "notDispatched" ||
                           notice === "uncertain" ||
                           notice === "accepted"
                         ? t[notice]
-                        : undefined
+                        : undefined)
                 }
                 hasSeparateBanner={!!banner}
               />

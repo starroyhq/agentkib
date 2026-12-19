@@ -5,6 +5,7 @@ export const codexQueuePanel = {
   surface: "operations",
   inlineExecutionMode: "codex-managed",
   serial: false,
+  structuredInput: true,
   pendingWithoutStatus: true,
   legacyRead: "approved",
   runningSteer: true,

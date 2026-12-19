@@ -83,7 +83,7 @@ function oldCommandIsUnsettled(
 }
 
 /** Legacy ledger derived tasks remain isolated until terminal evidence exists. */
-function hasLegacyDerivedTask(
+function legacyCompatibilityDerivedTask(
   database: DatabaseSync,
   binding: ManagedBinding,
   runtimeBootId: string,

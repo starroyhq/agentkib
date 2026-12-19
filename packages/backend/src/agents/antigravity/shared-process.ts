@@ -780,7 +780,7 @@ export class AntigravitySharedProcess {
     const settleAfterGroupExit = () => {
       // `afterExit` is already gated by ACP's process-group probe. Keep this
       // callback separate from child `close` so no caller can bypass that proof.
-      settleExit();
+      return settleExit();
     };
 
     const watchGroup = () => {

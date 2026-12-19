@@ -2275,8 +2275,7 @@ export function useSessionController<Words extends ControllerWords>(
     const releaseAction = (): undefined => {
       inputClaim?.finish();
       mutating.current = false;
-      if (settingsContext) closeSettingsWrite();
-      else setBusy(false);
+      return (settingsContext ? closeSettingsWrite() : setBusy(false), undefined);
     };
     if (settingsContext) {
       if (desktop) setSavingSettingsFor(id);

@@ -85,7 +85,7 @@ import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-out
 import { isSessionInputControl } from "./pending-controls";
 import type { SessionWriteRefusal } from "./session-control-notice";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
-import { InlineQueueRecoveryContext } from "./dsh-queue";
+import { InlineQueueRecoveryContext } from "./inline-queue-context";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { isNonRetryableQueueReadError, sessionStopPausesQueue } from "./inline-queue-state";
 import type { SessionComposerProps } from "./session-composer";

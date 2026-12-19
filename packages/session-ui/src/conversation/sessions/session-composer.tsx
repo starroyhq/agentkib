@@ -8,7 +8,6 @@ import {
 } from "@agentkib/web-client";
 import { AlertTriangle } from "lucide-react";
 import {
-  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -53,11 +52,7 @@ import {
   type WorkspaceResumeIntent,
 } from "../../agents/codex/workspace-resume";
 import { commandPrompt } from "../../command-prompts";
-import {
-  ComposerAttachmentStrip,
-  composerAttachmentCopy,
-  type ComposerAttachmentCardItem,
-} from "../../composer-attachments";
+import { composerAttachmentCopy } from "../../composer-attachments";
 import { useDelayedBusy } from "../../delayed-busy";
 import { sessionTurnStatus } from "../../session-turn-status";
 import { settingsTurnLocked } from "../../session-settings-access";
@@ -66,11 +61,7 @@ import type { InteractionLocale } from "../../interaction-model";
 import { parseGoalDraft, useNewSessionGoalDraft } from "../../new-session-draft";
 import { composerDraftUnavailableReason } from "../../session-composer-access";
 import { existingSessionComposerCapabilities } from "../../session-composer-capabilities";
-import {
-  ComposerPrimaryAction,
-  ComposerPrimaryStatus,
-  SessionComposerInput,
-} from "../../session-composer-input";
+import { SessionComposerInput } from "../../session-composer-input";
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
 import { sessionContinuationCopy } from "../../session-continuation";
@@ -86,7 +77,6 @@ import {
   updateRejectedSessionDraft,
   useSourceSessionInputBlocked,
 } from "../../session-continuation-drafts";
-import { HistoryReferenceChips } from "../history/history-search-controls";
 import { validHistoryMessage } from "../history/history-reference-model";
 import type { DetachedOutcomeDraft } from "./outcome-drafts";
 import {
@@ -112,20 +102,27 @@ import {
   type ContinuationComposerDraft,
   type MoveForkAttachments,
 } from "./continuation-draft";
-import { useComposerQueueResume } from "./queue-pause-generation";
-import { InlineQueueRecoveryContext, SessionSendQueue } from "./dsh-queue";
+import { SessionSendQueue } from "./dsh-queue";
+import { queueResumeWriteBlocked, type InlineQueueSnapshot } from "./inline-queue-state";
 import {
-  resolveComposerQueueResume,
-  queueResumeWriteBlocked,
-  useStopToResumeGuard,
-  type InlineQueueSnapshot,
-} from "./inline-queue-state";
+  isComposerDraftEmpty,
+  isReadOnlyComposerReplacement,
+  useInlineComposerState,
+} from "./inline-composer-state";
+import {
+  ComposerAfterEditor,
+  ComposerFloatingNotices,
+  ComposerOutcomeActions,
+  ComposerToolbarContents,
+  ComposerUploadStrip,
+  handleComposerEditorKeyDown,
+  renderComposerPrimaryAction,
+} from "./inline-composer-parts";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { takeNewSessionDraft } from "./new-session-draft";
 import { SessionReadOnly } from "./session-read-only";
 import type { SessionPanels } from "./session-panels";
-import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-outcome-action";
-
+import type { SessionOutcomeControls } from "./session-outcome-action";
 type ComposerSession = SessionComposerControlsProps["session"] &
   SessionOutcomeControls & {
     page?: ConversationEventPage;
@@ -151,7 +148,6 @@ type ComposerSession = SessionComposerControlsProps["session"] &
     ) => Promise<string | undefined>;
     takeContinuationDraft?: (id: string) => ContinuationComposerDraft | undefined;
   };
-
 type ComposerDisplay = {
   label: string;
   reason: string;
@@ -198,10 +194,6 @@ export type SessionComposerProps = {
   }>;
   ContextUsage?: ComponentType<ComponentProps<typeof SessionContextUsageGauge>>;
 };
-
-/** A notice floating above the composer. Opaque: the conversation scrolls behind it. */
-const floatingNotice =
-  "pointer-events-auto rounded-lg border px-3 py-2 text-xs leading-5 shadow-sm";
 
 export function SessionComposer({
   session,
@@ -1140,29 +1132,32 @@ export function SessionComposer({
       retryRef.current = null;
     };
   }, [retryRef]);
-  const sendActions = ["send", "steer", "queue-add"] as const;
   const showSending = useDelayedBusy(submitted);
-  const isReadOnlyReplacement =
-    !renderWriteLock &&
-    !!resume?.loadResumeCommand &&
-    display.continuation === "view-only" &&
-    !workspaceResume &&
-    !composerCapabilities.settingsReadable &&
-    !composerCapabilities.resourcesReadable &&
-    !localGoal &&
-    !uploads.length &&
-    !resources.length &&
-    !startupGoal;
-  const draftEmpty =
-    !draft.trim() && !uploads.length && !resources.length && !historyReferences.length;
+  const isReadOnlyReplacement = isReadOnlyComposerReplacement({
+    renderWriteLock,
+    hasResumeCommand: !!resume?.loadResumeCommand,
+    viewOnly: display.continuation === "view-only",
+    hasWorkspaceResume: !!workspaceResume,
+    settingsReadable: composerCapabilities.settingsReadable,
+    resourcesReadable: composerCapabilities.resourcesReadable,
+    hasLocalGoal: !!localGoal,
+    hasUploads: !!uploads.length,
+    hasResources: !!resources.length,
+    hasStartupGoal: !!startupGoal,
+  });
+  const draftEmpty = isComposerDraftEmpty({ draft, uploads, resources, historyReferences });
   const {
     stopPausesQueue,
-    composerOwnsQueueRecovery,
     showResumePrimary,
-    snapshotFresh,
-    settledWithoutResume,
-    activeSnapshot,
-  } = resolveComposerQueueResume({
+    resumeCooling,
+    armStopGuard,
+    disarmStopGuard,
+    pauseGeneration,
+    resumeActionDisabled,
+    resumeQueue,
+    resumingQueue,
+    queueReload,
+  } = useInlineComposerState({
     sessionId: selected,
     access,
     live,
@@ -1180,94 +1175,54 @@ export function SessionComposer({
     stopping,
     draftEmpty,
     writeLockLabel,
+    online,
+    controlReady,
+    busy,
+    submitted,
+    experimentalEnabled: access?.experimentalEnabled === true,
+    blocksQueueResume: !!session.blocksOutcome?.("queue-resume"),
+    runSessionAction,
   });
-  const reportInlineRecovery = useContext(InlineQueueRecoveryContext);
-  useLayoutEffect(() => {
-    if (!composerOwnsQueueRecovery || !reportInlineRecovery) return;
-    reportInlineRecovery(selected);
-    return () => reportInlineRecovery(undefined);
-  }, [composerOwnsQueueRecovery, reportInlineRecovery, selected]);
-  const {
-    cooling: resumeCooling,
-    arm: armStopGuard,
-    disarm: disarmStopGuard,
-  } = useStopToResumeGuard({
-    sessionId: selected,
-    activeTurn: followUp || stopping,
-    showResume: showResumePrimary,
-    settledWithoutResume,
-    draftEmpty,
-    snapshotReadVersion: activeSnapshot?.readVersion,
-  });
-  const { pauseGeneration, resumeActionDisabled, resumeQueue, resumingQueue, queueReload } =
-    useComposerQueueResume({
-      sessionId: selected,
-      access,
-      live,
-      capabilities,
-      queue: activeSnapshot?.fresh && !activeSnapshot.error ? activeSnapshot.queue : undefined,
-      shown: showResumePrimary,
-      cooling: resumeCooling,
-      disabled:
-        !online ||
-        !controlReady ||
-        !snapshotFresh ||
-        busy ||
-        submitted ||
-        !access?.experimentalEnabled ||
-        !!session.blocksOutcome?.("queue-resume"),
-      runSessionAction,
-    });
   const showResuming = useDelayedBusy(resumingQueue);
-  const standardPrimaryAction = stopping ? (
-    <ComposerPrimaryAction
-      kind="stop"
-      label={t.stop}
-      disabled={!stopAllowed}
-      loading={serialTurn?.kind === "cancelling"}
-      onStop={() => {
-        if (stopPausesQueue && draftEmpty) armStopGuard();
-        void Promise.resolve(control("stop")).then(
-          (ok) => {
-            if (!ok) disarmStopGuard();
-          },
-          () => disarmStopGuard(),
-        );
-      }}
-    />
-  ) : writeLockLabel ? (
-    <ComposerPrimaryStatus label={writeLockLabel} />
-  ) : showResumePrimary ? (
-    <ComposerPrimaryAction
-      kind="resume"
-      resumeGeneration={pauseGeneration}
-      label={sessionAgentCopy[locale].resumeQueueAction}
-      cooling={resumeCooling}
-      loading={showResuming}
-      disabled={resumeActionDisabled}
-      onResume={() => void resumeQueue()}
-    />
-  ) : (
-    <ComposerPrimaryAction
-      label={
-        runningReady || (!checkingFollowUp && queueHeld && !localCommandReady && !!draft.trim())
-          ? runningLabel
-          : t.send
-      }
-      title={runningReady ? runningTitle : undefined}
-      loading={waitingForSettings || showSending}
-      disabled={
-        (!directReady && !runningReady) || !valid || busy || submitted || sendOutcomePending
-      }
-    />
-  );
+  const standardPrimaryAction = renderComposerPrimaryAction({
+    stopping,
+    writeLockLabel,
+    showResumePrimary,
+    stopAllowed,
+    cancelling: serialTurn?.kind === "cancelling",
+    stopLabel: t.stop,
+    resumeGeneration: pauseGeneration,
+    resumeLabel: sessionAgentCopy[locale].resumeQueueAction,
+    resumeCooling,
+    resumeLoading: showResuming,
+    resumeDisabled: resumeActionDisabled,
+    onStop: () => {
+      if (stopPausesQueue && draftEmpty) armStopGuard();
+      void Promise.resolve(control("stop")).then(
+        (ok) => {
+          if (!ok) disarmStopGuard();
+        },
+        () => disarmStopGuard(),
+      );
+    },
+    onResume: () => void resumeQueue(),
+    runningReady,
+    checkingFollowUp,
+    queueHeld,
+    localCommandReady,
+    draft,
+    runningLabel,
+    sendLabel: t.send,
+    runningTitle,
+    sending: waitingForSettings || showSending,
+    directReady,
+    valid,
+    busy,
+    submitted,
+    sendOutcomePending,
+  });
   const primaryAction = (
-    <>
-      <SessionOutcomeAction session={session} actions={["settings", "open-model-picker"]} />
-      <SessionOutcomeAction session={session} actions={["approve", "answer"]} />
-      <SessionOutcomeAction session={session} actions={["stop"]} />
-      {standardPrimaryAction}
-    </>
+    <ComposerOutcomeActions session={session} standard={standardPrimaryAction} />
   );
   if (isReadOnlyReplacement) {
     return (
@@ -1315,20 +1270,17 @@ export function SessionComposer({
             providerDisabled || (!detachDirect && busy && !settingsOnlyBlocked) || submitted,
           ...slash.inputProps,
         }}
-        onEditorKeyDown={(event, composing) => {
-          if (slash.onKeyDown(event, composing)) return true;
-          if (
-            (!followUp && !serialQueue) ||
-            composing ||
-            event.nativeEvent.isComposing ||
-            event.nativeEvent.keyCode === 229 ||
-            !matchesAlternateFollowUpShortcut(event)
-          )
-            return false;
-          event.preventDefault();
-          if (!event.repeat && canFollowUp(alternateAction)) void send(alternateAction);
-          return true;
-        }}
+        onEditorKeyDown={(event, composing) =>
+          handleComposerEditorKeyDown(event, composing, {
+            onSlashKeyDown: slash.onKeyDown,
+            followUp,
+            serialQueue,
+            canFollowUp,
+            alternateAction,
+            send: (action) => void send(action),
+            matchesShortcut: matchesAlternateFollowUpShortcut,
+          })
+        }
         canSubmitFromKeyboard={() =>
           (canPromptForMessage || ((directReady || runningReady) && valid)) &&
           !submitPending.current
@@ -1345,68 +1297,58 @@ export function SessionComposer({
         }}
         readClipboardFiles={desktop?.readClipboardFiles}
         beforeEditor={
-          uploads.length > 0 ? (
-            <ComposerAttachmentStrip
-              items={uploads.map((item): ComposerAttachmentCardItem => ({
-                key: item.key,
-                name: item.name,
-                file: item.file,
-                previewUrl: item.previewUrl,
-                uploading: !item.failed && !item.result,
-                percent: item.percent,
-                failed: item.failed,
-              }))}
-              copy={{
-                listLabel: composerAttachmentCopy(locale).listLabel,
-                preview: copy.previewAttachment,
-                uploading: copy.uploading,
-                uploadFailed: copy.uploadFailed,
-                retry: layout.retry,
-                remove: (name) => `${copy.remove}: ${name}`,
-              }}
-              removeDisabled={busy || submitted || sendOutcomePending}
-              retryDisabled={!canChooseAttachments}
-              onPreview={(item) => setPreviewKey(item.key)}
-              onPreviewError={(item) => unavailablePreview(item.key)}
-              onRetry={(item) => {
-                const target = uploads.find((entry) => entry.key === item.key);
-                if (target) retryAttachment(target);
-              }}
-              onRemove={(item) => {
-                const target = uploads.find((entry) => entry.key === item.key);
-                if (target) void remove(target);
-              }}
-            />
-          ) : undefined
+          <ComposerUploadStrip
+            uploads={uploads}
+            copy={{
+              listLabel: composerAttachmentCopy(locale).listLabel,
+              preview: copy.previewAttachment,
+              uploading: copy.uploading,
+              uploadFailed: copy.uploadFailed,
+              retry: layout.retry,
+              remove: (name) => `${copy.remove}: ${name}`,
+            }}
+            removeDisabled={busy || submitted || sendOutcomePending}
+            retryDisabled={!canChooseAttachments}
+            onPreview={(item) => setPreviewKey(item.key)}
+            onPreviewError={(item) => unavailablePreview(item.key)}
+            onRetry={(item) => {
+              const target = uploads.find((entry) => entry.key === item.key);
+              if (target) retryAttachment(target);
+            }}
+            onRemove={(item) => {
+              const target = uploads.find((entry) => entry.key === item.key);
+              if (target) void remove(target);
+            }}
+          />
         }
         afterEditor={
-          <>
-            {slash.menu}
-            <HistoryReferenceChips
-              access={access}
-              locale={locale}
-              references={historyReferences}
-              message={message}
-              disabled={busy}
-              onRemove={(item) =>
-                setHistoryReferences?.(historyReferences.filter((entry) => entry !== item))
-              }
-            />
-            {preview?.previewUrl && (
-              <SessionDialog
-                title={`${copy.previewAttachment}: ${preview.name}`}
-                closeLabel={copy.close}
-                onClose={() => setPreviewKey(undefined)}
-              >
-                <img
-                  src={preview.previewUrl}
-                  alt={preview.name}
-                  className="mx-auto max-h-[65dvh] max-w-full object-contain"
-                  onError={() => unavailablePreview(preview.key)}
-                />
-              </SessionDialog>
-            )}
-          </>
+          <ComposerAfterEditor
+            slashMenu={slash.menu}
+            access={access}
+            locale={locale}
+            references={historyReferences}
+            message={message}
+            disabled={busy}
+            onRemove={(item) =>
+              setHistoryReferences?.(historyReferences.filter((entry) => entry !== item))
+            }
+            preview={
+              preview?.previewUrl ? (
+                <SessionDialog
+                  title={`${copy.previewAttachment}: ${preview.name}`}
+                  closeLabel={copy.close}
+                  onClose={() => setPreviewKey(undefined)}
+                >
+                  <img
+                    src={preview.previewUrl}
+                    alt={preview.name}
+                    className="mx-auto max-h-[65dvh] max-w-full object-contain"
+                    onError={() => unavailablePreview(preview.key)}
+                  />
+                </SessionDialog>
+              ) : undefined
+            }
+          />
         }
         toolbar={
           <ComposerToolbarContents spaced={surface === "desktop"}>
@@ -1470,54 +1412,25 @@ export function SessionComposer({
           </ComposerToolbarContents>
         }
       />
-      {/* These come and go. Floating above the composer, they never move it. */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-col gap-2">
-        {terminalInteraction && (
-          <p role="status" className={`${floatingNotice} bg-background text-muted-foreground`}>
-            {terminalInteraction}
-          </p>
-        )}
-        {resources.some((item) => !item.available) && (
-          <p role="status" className={`${floatingNotice} bg-background text-muted-foreground`}>
-            {copy.resourceRemoved}
-          </p>
-        )}
-        {resourceNeedsMessage && promptForMessage && (
-          <p role="status" className={`${floatingNotice} bg-background text-muted-foreground`}>
-            {layout.resourceNeedsMessage}
-          </p>
-        )}
-        {planWriteStatus && !session.blocksOutcome?.("settings") && (
-          <div
-            role="alert"
-            className={`${floatingNotice} flex items-center justify-between gap-2 bg-background text-destructive-text`}
-          >
-            <span>{planWriteStatus}</span>
-            {settingsNotice?.status === "notDispatched" && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={!canChangeLimitedPlan}
-                onClick={changeLimitedPlan}
-              >
-                {layout.retry}
-              </Button>
-            )}
-          </div>
-        )}
-        {error && (
-          <p role="alert" className={`${floatingNotice} bg-background text-destructive-text`}>
-            {error}
-          </p>
-        )}
-        {commandNotice?.draft === draft && (
-          <p role="status" className={`${floatingNotice} bg-background text-muted-foreground`}>
-            {reason(commandNotice.reason)}
-          </p>
-        )}
-        {/* A reason with nothing to do is not shown: the disabled controls say enough (U16). */}
-      </div>
+      <ComposerFloatingNotices
+        terminalInteraction={terminalInteraction}
+        resourceRemoved={copy.resourceRemoved}
+        resourceNeedsMessage={layout.resourceNeedsMessage}
+        showRemovedResources={resources.some((item) => !item.available)}
+        showResourcePrompt={resourceNeedsMessage && promptForMessage}
+        planWriteStatus={planWriteStatus}
+        settingsBlocked={!!session.blocksOutcome?.("settings")}
+        settingsRetryVisible={settingsNotice?.status === "notDispatched"}
+        retryDisabled={!canChangeLimitedPlan}
+        onRetry={changeLimitedPlan}
+        retryLabel={layout.retry}
+        Button={Button}
+        error={error}
+        commandDraft={commandNotice?.draft}
+        draft={draft}
+        commandReason={reason}
+        commandReasonCode={commandNotice?.reason ?? ""}
+      />
     </div>
   );
   // Hide the same mounted editor so attachments and the caret survive the write lock.
@@ -1584,8 +1497,4 @@ export function SessionComposer({
       {!degradedReadOnly && composer}
     </div>
   );
-}
-
-function ComposerToolbarContents({ spaced, children }: { spaced: boolean; children: ReactNode }) {
-  return spaced ? <div className="space-y-2">{children}</div> : children;
 }

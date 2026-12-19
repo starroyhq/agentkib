@@ -166,7 +166,6 @@ export function queueResumeAccessGranted(
     (!panel.serial || access?.device?.send === true)
   );
 }
-}
 
 export function canReadSessionQueue(
   panel: SessionQueuePanel | undefined,

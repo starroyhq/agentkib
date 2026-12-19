@@ -85,6 +85,14 @@ export interface QueueResumableInput {
   requireExperimental?: boolean;
 }
 
+/** Queue read errors that will not clear on retry (`409 queue_too_large`, `401`, `403`). */
+export function isNonRetryableQueueReadError(reason: unknown): boolean {
+  return (
+    reason instanceof ApiError &&
+    (reason.code === "queue_too_large" || reason.status === 401 || reason.status === 403)
+  );
+}
+
 /**
  * Returns true only when the host explicitly advertises `features["stop-pauses-queue"].available === true`
  * for the target session. Omitted, false, or stale capabilities retain the existing standalone controls.

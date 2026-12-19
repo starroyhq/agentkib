@@ -1,12 +1,4 @@
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   CornerDownRight,
@@ -53,6 +45,8 @@ import { useSessionPlatform } from "../../session-platform";
 import { sessionCopy, sessionCopyForSurface } from "./session-copy";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { composerLayoutCopy } from "./composer-layout-copy";
+import { InlineQueueRecoveryContext } from "./inline-queue-context";
+export { InlineQueueRecoveryContext } from "./inline-queue-context";
 import { latestSessionSchedule } from "./session-unavailable-slot";
 import {
   isQueueResumable,
@@ -61,10 +55,6 @@ import {
   type InlineQueueSnapshot,
 } from "./inline-queue-state";
 import "./inline-send-queue.css";
-
-export const InlineQueueRecoveryContext = createContext<
-  ((sessionId: string | undefined) => void) | undefined
->(undefined);
 
 type QueueControl = "update" | "delete" | "reorder" | "steer" | "pause" | "resume";
 type QueueAction = `queue-${QueueControl}`;
@@ -209,7 +199,7 @@ export function SessionSendQueue({
         setSnapshot((prior) => ({
           authority,
           readKey,
-          readVersion: ++readVersionRef.current,
+          readVersion,
           queue: prior?.authority === authority ? prior.queue : undefined,
           retryable:
             !(reason instanceof ApiError) ||

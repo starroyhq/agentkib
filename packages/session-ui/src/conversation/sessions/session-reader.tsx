@@ -644,6 +644,19 @@ export function SessionReader({
           agentMark={agentMark}
           onOpenSession={onOpenSession ?? session.choose}
           Transcript={Transcript}
+          quote={
+            composerSurface !== "history" &&
+            !writerRestart &&
+            !writeLockLabel &&
+            degraded?.kind !== "replacement" &&
+            degraded?.kind !== "refused"
+              ? {
+                  agentLabel: agent,
+                  message,
+                  onChangeMessage: setMessage,
+                }
+              : undefined
+          }
           history={{
             page,
             live: selectedLive,

@@ -25,6 +25,7 @@ import {
   type SessionTurnLive,
 } from "./session-turn-status";
 import { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
+import { planQuoteDraftEdit } from "./transcript-quote";
 import { useTranscriptFollow, type TranscriptReadingPositionStore } from "./use-transcript-follow";
 import { SessionIndexRail } from "./session-index-rail";
 import { useTopHistoryPaging } from "./use-top-history-paging";
@@ -37,6 +38,9 @@ type SessionDetailLabels = SessionTranscriptProps["labels"] & {
   warnings: string;
   earlier: string;
 };
+
+const MAIN_COMPOSER_TEXTAREA_SELECTOR =
+  '[data-slot="session-composer"] > textarea[data-slot="textarea"]';
 
 export interface SessionDetailProps {
   layout: "desktop" | "web";
@@ -88,6 +92,11 @@ export interface SessionDetailProps {
   agentMark?: SessionTranscriptProps["agentMark"];
   onOpenSession?: SessionTranscriptProps["onOpenSession"];
   Transcript?: ComponentType<SessionTranscriptProps>;
+  quote?: {
+    agentLabel?: string;
+    message: string;
+    onChangeMessage: (value: string) => void;
+  };
 }
 
 function terminalStreamRemainder(
@@ -134,6 +143,7 @@ export function SessionDetail({
   agentMark,
   onOpenSession,
   Transcript = SessionTranscript,
+  quote,
 }: SessionDetailProps) {
   const desktop = layout === "desktop";
   const { page, pending, liveContentVersion, readObservation, loadEarlier } = history;
@@ -157,6 +167,86 @@ export function SessionDetail({
           : undefined;
   const composerRef = useRef<HTMLDivElement>(null);
   const [composerHeight, setComposerHeight] = useState(0);
+  const [quoteFocusTick, setQuoteFocusTick] = useState(0);
+  const quoteRef = useRef(quote);
+  const composerInteractedRef = useRef(false);
+  const pendingQuoteCaretRef = useRef<{ expected: string; caret: number } | null>(null);
+  const applyingQuoteEditRef = useRef(false);
+  const quoteInputObservedRef = useRef(false);
+  const activeComposerTextarea = useCallback((): HTMLTextAreaElement | null => {
+    const container = composerRef.current;
+    if (!container) return null;
+    const textarea = container.querySelector<HTMLTextAreaElement>(MAIN_COMPOSER_TEXTAREA_SELECTOR);
+    if (!textarea || textarea.disabled || textarea.readOnly) return null;
+    if (textarea.closest("[hidden], [inert]")) return null;
+    return textarea;
+  }, []);
+  useLayoutEffect(() => {
+    quoteRef.current = quote;
+  }, [quote]);
+  useEffect(() => {
+    composerInteractedRef.current = false;
+    pendingQuoteCaretRef.current = null;
+  }, [sessionId]);
+  useLayoutEffect(() => {
+    const pending = pendingQuoteCaretRef.current;
+    if (!pending || quote?.message !== pending.expected) return;
+    pendingQuoteCaretRef.current = null;
+    const textarea = activeComposerTextarea();
+    if (!textarea) return;
+    textarea.focus({ preventScroll: true });
+    textarea.setSelectionRange(pending.caret, pending.caret);
+  }, [activeComposerTextarea, quote?.message, quoteFocusTick]);
+  const handleTranscriptQuote = useCallback(
+    (markdown: string) => {
+      const currentQuote = quoteRef.current;
+      if (!currentQuote) return;
+      const textarea = activeComposerTextarea();
+      if (!textarea) return;
+      const baseText =
+        textarea.value === currentQuote.message ? textarea.value : currentQuote.message;
+      const selection = composerInteractedRef.current
+        ? {
+            start: textarea.selectionStart ?? baseText.length,
+            end: textarea.selectionEnd ?? baseText.length,
+          }
+        : null;
+      const plan = planQuoteDraftEdit(baseText, markdown, selection);
+      composerInteractedRef.current = true;
+
+      let appliedViaUndoTransaction = false;
+      if (
+        typeof document !== "undefined" &&
+        typeof document.execCommand === "function" &&
+        textarea.value === baseText
+      ) {
+        textarea.focus({ preventScroll: true });
+        textarea.setSelectionRange(plan.replaceStart, plan.replaceEnd);
+        applyingQuoteEditRef.current = true;
+        quoteInputObservedRef.current = false;
+        try {
+          const ok = document.execCommand("insertText", false, plan.inserted);
+          appliedViaUndoTransaction = ok && textarea.value === plan.text;
+        } catch {
+          appliedViaUndoTransaction = false;
+        } finally {
+          applyingQuoteEditRef.current = false;
+        }
+      }
+
+      pendingQuoteCaretRef.current = { expected: plan.text, caret: plan.caret };
+      if (appliedViaUndoTransaction) {
+        textarea.setSelectionRange(plan.caret, plan.caret);
+        if (!quoteInputObservedRef.current) {
+          currentQuote.onChangeMessage(plan.text);
+        }
+      } else {
+        currentQuote.onChangeMessage(plan.text);
+      }
+      setQuoteFocusTick((tick) => tick + 1);
+    },
+    [activeComposerTextarea],
+  );
   const [index, setIndex] = useState<{
     sessionId: string;
     entries: readonly SessionIndexEntry[];
@@ -265,6 +355,26 @@ export function SessionDetail({
     <div
       ref={composerRef}
       className="reader-composer relative z-10 shrink-0 px-3 pb-3 pt-2 md:px-6"
+      onFocusCapture={(event) => {
+        if ((event.target as HTMLElement | null)?.matches?.(MAIN_COMPOSER_TEXTAREA_SELECTOR)) {
+          composerInteractedRef.current = true;
+        }
+      }}
+      onSelectCapture={(event) => {
+        if ((event.target as HTMLElement | null)?.matches?.(MAIN_COMPOSER_TEXTAREA_SELECTOR)) {
+          composerInteractedRef.current = true;
+        }
+      }}
+      onInputCapture={(event) => {
+        if ((event.target as HTMLElement | null)?.matches?.(MAIN_COMPOSER_TEXTAREA_SELECTOR)) {
+          composerInteractedRef.current = true;
+          if (applyingQuoteEditRef.current) {
+            quoteInputObservedRef.current = true;
+          } else {
+            pendingQuoteCaretRef.current = null;
+          }
+        }
+      }}
     >
       {awayFromBottom && (
         <div
@@ -412,6 +522,17 @@ export function SessionDetail({
               agentMark={agentMark}
               onOpenSession={onOpenSession}
               onLoadEarlier={readEarlier}
+              quote={
+                quote
+                  ? {
+                      layout,
+                      agentLabel: quote.agentLabel,
+                      viewportRef,
+                      canQuote: () => Boolean(activeComposerTextarea()),
+                      onQuote: handleTranscriptQuote,
+                    }
+                  : undefined
+              }
             />
             {currentReadState &&
               !result &&

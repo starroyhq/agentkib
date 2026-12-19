@@ -374,6 +374,38 @@ export {
   type MessageImagePreview,
 } from "./conversation-images";
 export { displayUserMessageText } from "./message-image-text";
+export {
+  QUOTE_MAX_CHARS,
+  computeQuoteToolbarPosition,
+  detectQuotePlatform,
+  extractRangeText,
+  formatQuoteShortcut,
+  formatTranscriptQuote,
+  hasBoundBodyMutated,
+  insertQuoteIntoDraft,
+  matchesQuoteShortcut,
+  matchesTranscriptQuoteBinding,
+  planQuoteDraftEdit,
+  quoteContentVersion,
+  quoteShortcutSpec,
+  resolveTranscriptQuoteSelection,
+  transcriptQuoteCopy,
+  type QuoteBoundRangeSnapshot,
+  type QuoteBoundTextNode,
+  type QuoteContentSegment,
+  type QuoteDraftEditPlan,
+  type QuoteLayout,
+  type QuoteMessageRole,
+  type QuotePlatform,
+  type QuoteShortcutSpec,
+  type QuoteToolbarPosition,
+  type TranscriptQuoteBinding,
+  type TranscriptQuoteSelection,
+} from "./transcript-quote";
+export {
+  TranscriptQuoteToolbar,
+  type TranscriptQuoteToolbarProps,
+} from "./transcript-quote-toolbar";
 
 export {
   claudeTerminalDisplay,

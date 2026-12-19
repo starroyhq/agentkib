@@ -753,6 +753,7 @@ export class AntigravitySharedProcess {
         try {
           if (this.host.groupGone(process.pgid) && this.host.inspect(process.pid).kind === "gone") {
             this.#shutdown(current);
+            settleExit();
             return;
           }
         } catch {

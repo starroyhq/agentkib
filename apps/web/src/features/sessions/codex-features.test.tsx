@@ -315,10 +315,11 @@ describe("Codex composer", () => {
     const label = sessionCopyForSurface("zh-CN", "web").queue;
     expect(screen.queryByRole("list", { name: label })).toBeNull();
     const queue = screen.queryByRole("button", { name: label });
-    if (stateMissing === "no advanced control" || stateMissing === "queue capability denied") {
-      expect(queue).toBeDisabled();
-      expect(queue).not.toHaveAttribute("title");
-    } else expect(queue).toBeNull();
+    expect(queue).toBeNull();
+    if (stateMissing === "queue capability denied") {
+      expect(screen.getByRole("status")).toHaveTextContent("待发队列暂时无法读取");
+      expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+    } else expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("refreshes settings and goals from native invalidation without scanning resources", async () => {

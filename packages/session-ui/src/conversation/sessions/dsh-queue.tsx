@@ -121,6 +121,8 @@ export function SessionSendQueue({
     (panel?.automatic || serial) && live?.sessionId === selected ? live.turnId : undefined;
   const queueList =
     capabilities?.sessionId === selected ? capabilities.features["queue-list"] : undefined;
+  const queueReadUnavailable = queueList?.available === false;
+  const queueReadUnsupported = capabilities?.sessionId === selected && queueList === undefined;
   const readable =
     canReadSessionQueue(panel, selected, capabilities, access) &&
     (!panel?.automatic || queueList?.available === true);
@@ -143,6 +145,7 @@ export function SessionSendQueue({
   const text = edit?.authority === authority ? edit.text : "";
   const [operation, setOperation] = useState(false);
   const [reload, setReload] = useState(0);
+  const [forceQueueRead, setForceQueueRead] = useState(false);
   const readKey = JSON.stringify([reload, automaticTurn, schedule?.revision]);
   const current = snapshot?.authority === authority ? snapshot : undefined;
   const queue = current?.queue;
@@ -158,15 +161,15 @@ export function SessionSendQueue({
   // control that queued it, and the host turns reads away until then, so a settled control
   // ("receipts") is a reason to read again too.
   useEffect(() => {
-    if (!readable) return;
+    if (!readable && !forceQueueRead) return;
     return subscribeSessionInvalidation(client, (id, domains) => {
       if ((!id || id === selected) && (domains.includes("queue") || domains.includes("receipts")))
         setReload((n) => n + 1);
     });
-  }, [client, selected, readable]);
+  }, [client, selected, readable, forceQueueRead]);
   // The composer mounts one per session, so nothing carries over from another session.
   useEffect(() => {
-    if (!readable || !online) return;
+    if ((!readable && !forceQueueRead) || !online) return;
     const abort = new AbortController();
     retryBusyRead(() => client.sessionQueue(selected, agent, abort.signal), abort.signal).then(
       (value) => {
@@ -201,6 +204,7 @@ export function SessionSendQueue({
     authority,
     copy.queueTooLarge,
     copy.unavailableQueue,
+    forceQueueRead,
   ]);
   const queuePaused = queue?.paused === true || queue?.requiresResume === true;
   const queueHeld = serial && (queuePaused || !!queue?.data.length || schedule?.paused === true);
@@ -273,15 +277,20 @@ export function SessionSendQueue({
       setOperation(false);
     }
   }
-  if (!readable) {
-    if (locked || (panel.automatic && !queueList)) return null;
-    return (
-      <div className="mx-4">
-        <Button type="button" size="sm" variant="ghost" disabled>
-          {copy.queue}
-        </Button>
-      </div>
-    );
+  if (!readable && !forceQueueRead) {
+    if (locked) return null;
+    if (queueReadUnsupported)
+      return <p className="mx-4 text-xs text-muted-foreground">{copy.queueUnsupported}</p>;
+    if (queueReadUnavailable && !forceQueueRead)
+      return (
+        <div role="status" className="mx-4 flex items-center gap-2 text-xs text-muted-foreground">
+          <span>{copy.queueReadFailed}</span>
+          <Button type="button" size="sm" variant="ghost" onClick={() => setForceQueueRead(true)}>
+            {composerLayoutCopy[locale].retry}
+          </Button>
+        </div>
+      );
+    return null;
   }
   if (!hasRows && !retryRead) return null;
   const showResume = toggleQueue && resumeQueue;

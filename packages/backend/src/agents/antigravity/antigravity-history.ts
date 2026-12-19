@@ -245,11 +245,13 @@ export class AntigravityHistory {
       };
     } catch {
       traceAntigravityAdmission({ stage: "native-list", result: "unavailable" }, started);
-      const fallback = localListing();
+      const localResult = localListing();
       return {
-        ...fallback,
+        ...localResult,
         sourceState:
-          fallback.sourceState === "not-scanned" ? fallback.sourceState : ("list-failed" as const),
+          localResult.sourceState === "not-scanned"
+            ? localResult.sourceState
+            : ("list-failed" as const),
       };
     }
   }

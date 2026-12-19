@@ -31,6 +31,7 @@ import { Sql } from "../../../packages/backend/src/sql";
 import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 
 const cleanup: Array<() => void> = [];
+const antigravityAgent: SessionAgent = "antigravity";
 const nativeChange = vi.hoisted(() => vi.fn<(changes: readonly CatalogSourceChange[]) => void>());
 vi.mock("../../../packages/backend/src/session-catalog-watch", () => ({
   catalogWatchSources: () => [],
@@ -1043,7 +1044,7 @@ describe("cached directory refresh", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     let available = false;
     const list = vi.fn(async (agent: SessionAgent): Promise<NativeListing> => {
-      if (agent === "antigravity" && !available)
+      if (agent === antigravityAgent && !available)
         return {
           sessions: [],
           incomplete: true,
@@ -1077,7 +1078,7 @@ describe("cached directory refresh", () => {
   });
   it("keeps an optional Antigravity source unscanned instead of claiming complete coverage", async () => {
     const list = vi.fn(async (agent: SessionAgent): Promise<NativeListing> =>
-      agent === "antigravity"
+      agent === antigravityAgent
         ? { sessions: [], incomplete: false, sourceState: "not-scanned" }
         : { sessions: [], incomplete: false },
     );

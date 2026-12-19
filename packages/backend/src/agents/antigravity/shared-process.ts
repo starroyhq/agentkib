@@ -695,6 +695,7 @@ export class AntigravitySharedProcess {
     let exited = false;
     let reconciling = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let groupWatchTimer: ReturnType<typeof setTimeout> | undefined;
     let releaseLogin: (() => void) | undefined;
     let exitStarted: number | undefined;
     let cliVersion: string | undefined;
@@ -711,7 +712,10 @@ export class AntigravitySharedProcess {
       let retirementConfirmed = false;
       try {
         if (connection) this.#shutdown(connection);
-        if (lease && !retireSharedSlotLease(dataDir, { ...lease, state }, this.host.now()))
+        const current = lease && readSharedSlotLease(dataDir, authBase);
+        if (current?.state === "retired") {
+          // An earlier exit path may have committed the same lease. Settlement is idempotent.
+        } else if (lease && !retireSharedSlotLease(dataDir, { ...lease, state }, this.host.now()))
           throw unavailable();
         if (this.#current === connection) this.#current = undefined;
         // The lease is the authoritative retirement evidence. A later unlock or
@@ -738,6 +742,25 @@ export class AntigravitySharedProcess {
           retryTimer.unref?.();
         }
       }
+    };
+
+    const watchGroup = () => {
+      groupWatchTimer = undefined;
+      const current = this.#current;
+      if (!current) return;
+      const process = readSharedSlotLease(dataDir, authBase)?.process;
+      if (process) {
+        try {
+          if (this.host.groupGone(process.pgid) && this.host.inspect(process.pid).kind === "gone") {
+            this.#shutdown(current);
+            return;
+          }
+        } catch {
+          // Ambiguous process evidence keeps the connection fenced for a later probe.
+        }
+      }
+      groupWatchTimer = setTimeout(watchGroup, 5_000);
+      groupWatchTimer.unref?.();
     };
 
     try {
@@ -858,6 +881,8 @@ export class AntigravitySharedProcess {
       if (event?.type !== "response" || event.id !== ready || event.error) throw unavailable();
       cliVersion = verifyAcpControlIdentity(event.result);
       if (!client.supportsSharedLifecycle()) throw unavailable();
+      groupWatchTimer = setTimeout(watchGroup, 5_000);
+      groupWatchTimer.unref?.();
       void this.#readEvents(connection);
       return connection;
     } catch (error) {

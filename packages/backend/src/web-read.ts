@@ -603,7 +603,6 @@ export class WebReadRequests {
   }
 
   #sessionAgent(sessionId: string) {
-    // Newly created Codex sessions may only be present in the managed ledger until indexed.
     return this.store.sessions.get(sessionId)?.agent ?? "codex";
   }
 
@@ -651,7 +650,6 @@ export class WebReadRequests {
     return {
       agent: summary.agent,
       workspaceId: summary.workspace_id,
-      // The catalog ID is generated from the native reference without exposing it.
       nativeId: summary.id,
     } as const;
   }
@@ -680,15 +678,8 @@ export class WebReadRequests {
       const target =
         typeof value.sessionId === "string" ? this.#serialQueueTarget(value.sessionId) : null;
       if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
-      if (target.agent === "antigravity") {
-        const control = this.#antigravity.control as (
-          value: Record<string, unknown>,
-          before?: () => void,
-          restrict?: boolean,
-          queued?: QueuedAcpDispatch,
-        ) => Promise<unknown>;
-        return control.call(this.#antigravity, value, beforeDispatch, restrictNativePolicy, queued);
-      }
+      if (target.agent === "antigravity")
+        return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy, queued);
       if (target.agent === this.dshProvider.agent && this.#dshQueue)
         return this.#dshQueue.dispatch(value, beforeDispatch, item);
       return this.#devin.control(value, beforeDispatch, restrictNativePolicy, queued);
@@ -1285,7 +1276,6 @@ export class WebReadRequests {
       (summary && !this.store.sessions.get(request.sessionId))
     )
       throw new Error("session-unavailable");
-    // Even a live-only snapshot requires the generation check above.
     if (result instanceof ActiveTurnHistoryBusy) throw result;
     return result;
   }
@@ -1375,7 +1365,6 @@ export class WebReadRequests {
     captureNative = false,
     includeRefusal = false,
   ) {
-    // Detailed refusals belong only to the runtime's scoped authorization path.
     const denied = (refusal: "alias" | "binding-conflict") => ({
       handled: true,
       session: null,

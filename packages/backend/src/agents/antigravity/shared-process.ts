@@ -681,7 +681,7 @@ export class AntigravitySharedProcess {
     if (this.#uncertain === "cleanup") throw unavailable();
     if (this.#starting) return this.#starting;
     if (this.#current) {
-      if (this.#current.closing) throw new AcpUndispatchedError("operation-busy");
+      if (this.#current.closing) throw new AntigravityDispatchRefusal("connection-closing");
       if (!this.#current.client.transportOpen) throw unavailable();
       return this.#current;
     }
@@ -803,6 +803,15 @@ export class AntigravitySharedProcess {
             observed.executable !== executable)
         )
           throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+        if (previous.state === "retired" && observed.kind === "live" && !sameProcess) {
+          let groupGone = false;
+          try {
+            groupGone = this.host.groupGone(previous.process.pgid);
+          } catch {
+            throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+          }
+          if (!groupGone) throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+        }
         try {
           const mustTerminate = sameProcess || observed.kind === "gone";
           if (

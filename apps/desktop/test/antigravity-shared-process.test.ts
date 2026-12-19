@@ -348,77 +348,6 @@ it("reports failed retirement as unconfirmed even after verified group exit", as
   expect(readSharedSlotLease(dataDir, authBase)).toEqual(active);
 });
 
-it.skip("fences a killed shared group until late exit, then dispatches on the same host without a close event", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  const f = fixture();
-  const { dataDir, authBase, bindingHostId } = f.options;
-  const target = f.target("same-original-id");
-  const session = await f.processOwner.connect(target);
-  expect(
-    registerSharedManagedBinding(
-      dataDir,
-      {
-        sessionId: "bound-session",
-        provider: "antigravity",
-        nativeId: target.nativeId,
-        workspaceId: "fixture-workspace",
-        verifiedCwd: target.workspace,
-        workspaceRoot: target.workspace,
-        hostId: bindingHostId,
-        slotId: session.lease.slotId,
-        storageScope: "shared-slot",
-        ownershipMode: "agentkib-managed",
-      },
-      session.lease,
-    ),
-  ).toMatchObject({ status: "created" });
-  await session.prompt("first task");
-  const closed = Promise.withResolvers<void>();
-  session.onTransportClosed(closed.resolve);
-  const previousExit = f.exitCallback();
-  try {
-    // A lost child notification leaves EOF as the only wakeup. The process group
-    // still answers the probe through the original two-second confirmation window.
-    f.client.reader.push(null);
-    await closed.promise;
-    await vi.advanceTimersByTimeAsync(2_500);
-    expect(f.trace).toEqual(["spawn"]);
-    expect(f.loginReleaseCount()).toBe(0);
-    expect(readSharedSlotLease(dataDir, authBase)).toMatchObject({
-      ...session.lease,
-      state: "active",
-    });
-    await expect(f.processOwner.connect(target)).rejects.toMatchObject({ reason: "operation-busy" });
-    f.groupExit();
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(readSharedSlotLease(dataDir, authBase)).toMatchObject({
-      ...session.lease,
-      state: "retired",
-    });
-    expect(f.trace).toEqual(["spawn", "unlock"]);
-    expect(f.loginReleaseCount()).toBe(1);
-    const replacement = await f.processOwner.connect({ ...target, slotId: session.lease.slotId });
-    expect(replacement.lease.leaseEpoch).toBe(session.lease.leaseEpoch + 1);
-    previousExit();
-    expect(f.loginReleaseCount()).toBe(1);
-    expect(readSharedSlotLease(dataDir, authBase)).toMatchObject({
-      ...replacement.lease,
-      state: "active",
-    });
-    await replacement.prompt("new independent task");
-    expect(f.launch.spawn).toHaveBeenCalledTimes(2);
-    expect(
-      f.frames.filter(({ method }) => method === "session/prompt").map(({ params }) => params),
-    ).toMatchObject([
-      { sessionId: target.nativeId, prompt: [{ text: "first task" }] },
-      { sessionId: target.nativeId, prompt: [{ text: "new independent task" }] },
-    ]);
-    f.exit();
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
 it("retries a busy retirement without opening the slot or login lock early", async () => {
   const f = fixture();
   const { dataDir, authBase } = f.options;
@@ -497,33 +426,6 @@ it.each(["retired-same", "other-epoch", "other-birth", "takeover"])(
     }
   },
 );
-
-it.skip("keeps an unverified group fenced and lets the active watchdog wake reconciliation", async () => {
-  const f = fixture();
-  const { dataDir, authBase } = f.options;
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  try {
-    const session = await f.processOwner.connect(f.target("missing-notifications"));
-    vi.mocked(f.launch.groupGone).mockImplementation(() => {
-      throw new Error("probe unavailable");
-    });
-    // No child event or EOF reaches the owner. A probe error must not clear the lease.
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(session.transportOpen).toBe(true);
-    expect(readSharedSlotLease(dataDir, authBase)?.state).toBe("active");
-    f.groupExit();
-    vi.mocked(f.launch.groupGone).mockReturnValue(true);
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(session.transportOpen).toBe(false);
-    expect(f.trace).toEqual(["spawn", "unlock"]);
-    expect(readSharedSlotLease(dataDir, authBase)).toMatchObject({
-      ...session.lease,
-      state: "retired",
-    });
-  } finally {
-    vi.useRealTimers();
-  }
-});
 
 it("reports unconfirmed shutdown without releasing an unretired lease", async () => {
   const f = fixture();

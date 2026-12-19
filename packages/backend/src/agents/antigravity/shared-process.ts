@@ -730,12 +730,13 @@ export class AntigravitySharedProcess {
         // The lease is the authoritative retirement evidence. A later unlock or
         // close-handle failure must not make a settled lease look active.
         retirementConfirmed = true;
-        traceAntigravitySharedProcess(
-          { stage: "lease-retirement", outcome: "retired" },
-          lease!.leaseEpoch,
-          exitStarted,
-          cliVersion,
-        );
+        if (lease)
+          traceAntigravitySharedProcess(
+            { stage: "lease-retirement", outcome: "retired" },
+            lease.leaseEpoch,
+            exitStarted,
+            cliVersion,
+          );
         releaseLogin?.();
         releaseLogin = undefined;
         unlock?.();

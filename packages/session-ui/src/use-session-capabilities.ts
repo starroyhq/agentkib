@@ -2,25 +2,13 @@ import { retryBusyRead } from "./session-read-retry";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   isLiveSessionAgent,
-  managedAgentOf,
-  type ConversationSessionSummary,
   type Access,
   type SessionCapabilities,
   type Live,
   type WebClient,
 } from "@agentkib/web-client";
 
-export function projectedExecutionMode(projection?: { executionMode?: string }) {
-  return projection?.executionMode;
-}
-
-/** A settings read must use the Provider of the selected session, even across a route change. */
-export function settingsAgentForCurrentSession(
-  session: ConversationSessionSummary | undefined,
-  sessionId: string,
-) {
-  return session?.id === sessionId ? managedAgentOf(session.agent) : undefined;
-}
+import { projectedExecutionMode, settingsAgentForCurrentSession } from "./agents/session-settings";
 
 export function capabilityAccessBinding(access: Access | undefined) {
   return JSON.stringify([

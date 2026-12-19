@@ -19,7 +19,8 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 import { sameModelSendState } from "./agents/session-turn-controls";
-import { settingsEvidenceConflict, verifySettingsWrite } from "./session-control-receipts";
+import { verifySettingsWrite } from "./session-control-receipts";
+import { settingsEvidenceConflict } from "./agents/session-settings";
 import { settingsTurnLocked } from "./session-settings-access";
 import { sessionTurnStatus } from "./session-turn-status";
 import { forgetPending, rememberPending } from "./conversation/sessions/pending-controls";

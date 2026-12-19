@@ -65,14 +65,6 @@ export async function abandonControlObservation(
   return scope === durableScope.current;
 }
 
-export function settingsEvidenceConflict(reason: string | undefined) {
-  return (
-    reason === REMOTE_ERROR_CODES.staleState ||
-    reason === REMOTE_ERROR_CODES.staleClaudeRevision ||
-    reason === REMOTE_ERROR_CODES.settingsChanged
-  );
-}
-
 export function sessionActionOutcomeUnknown(live?: Live, capabilities?: SessionCapabilities) {
   const reason = REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
   return (

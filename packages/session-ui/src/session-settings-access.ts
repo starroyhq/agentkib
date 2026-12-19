@@ -11,7 +11,7 @@ import {
   type SessionSettings,
 } from "@agentkib/web-client";
 import { sessionTurnStatus } from "./session-turn-status";
-import { projectedExecutionMode, settingsAgentForCurrentSession } from "./use-session-capabilities";
+import { projectedExecutionMode, settingsAgentForCurrentSession } from "./agents/session-settings";
 
 export function activeSettingsGrant(
   live: Live | undefined,

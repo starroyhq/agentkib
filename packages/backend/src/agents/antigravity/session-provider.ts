@@ -515,7 +515,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           if (request.requireInteractivePermission) requireInteractiveMode(runner!);
           if (!this.acpEnabled || this.host.launchRevision?.() !== launchRevision)
             throw new AcpUndispatchedError("session-unavailable");
-          if (binding) this.#targets.verifyBinding(binding.sessionId, record!);
+          if (binding) {
+            this.#targets.verifyBinding(binding.sessionId, record!);
+            assertAntigravityUpgradeAdmission(this.host, binding);
+          }
           dispatchManagedCommand(this.host.dataDir, request.requestId);
           dispatched = true;
         },
@@ -581,7 +584,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       result: sessionResultProjectors[operation](this.agent, raw, this.host.projectAgentPlatform),
     } as SessionProviderResponse;
   }
-
   async #request(request: SessionProviderRequest): Promise<unknown> {
     switch (request.operation) {
       case "create":
@@ -612,7 +614,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
     }
   }
-
   async query(request: SessionQuery) {
     const experimental = request.experimentalEnabled === true;
     const live = await this.#live(
@@ -632,15 +633,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       features,
     );
   }
-
   snapshotHistoryVersion(id: string, live: Record<string, unknown>, generation: bigint) {
     return this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
   }
-
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
   }
-
   workerLive(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, true);
   }
@@ -702,14 +700,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       };
     }
   }
-
   #writerRefusal(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     const writer = this.host.sessions.antigravityWriter;
     return shared
       ? writer.sharedRefusal(this.#shared.recoverableProcess, check)
       : writer.refusal(fresh, check);
   }
-
   async #checkWritable(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     const refusal = await this.#writerRefusal(fresh, shared, check ?? "dispatch-check");
@@ -747,7 +743,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const resident = this.#runners.get(lease.sessionId)?.runner;
     return reconcileSharedAntigravityRestart(this.host.dataDir, lease, resident, this.#shared);
   }
-
   async restartWorker(request: WorkerRestartRequest, beforeDispatch: () => void) {
     const { sessionId, workspaceId } = request;
     const reject = (reason: string) => ({
@@ -762,7 +757,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     )
       return reject("stale-or-disabled-control");
     const record = this.#runners.get(sessionId);
-    if (record?.binding?.storageScope !== "shared-slot" || !record.runner.connected)
+    const binding = record?.binding;
+    if (!record || binding?.storageScope !== "shared-slot" || !record.runner.connected)
       return reject("worker-restart-user-only");
     if (record.workspaceId !== workspaceId) return reject("workspace-not-allowed");
     if (managedSessionHasUnknownCommands(this.host.dataDir, sessionId))
@@ -777,12 +773,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       )
         throw new AcpUndispatchedError("stale-or-disabled-control");
       this.#targets.verifyBinding(sessionId, record);
+      assertAntigravityUpgradeAdmission(this.host, binding);
       if (
-        this.#dispatchStore.version(record.nativeId, false, record.binding).cliDatabaseIdentity !==
+        this.#dispatchStore.version(record.nativeId, false, binding).cliDatabaseIdentity !==
         record.idleCliVersion.cliDatabaseIdentity
       )
         throw new AcpUndispatchedError("session-open-elsewhere");
       beforeDispatch();
+      assertAntigravityUpgradeAdmission(this.host, binding);
     });
   }
 
@@ -985,6 +983,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new AcpUndispatchedError("session-open-elsewhere");
     const verifyAttachment = () => {
       this.#targets.verifyBinding(sessionId, target);
+      if (binding) assertAntigravityUpgradeAdmission(this.host, binding);
       if (this.host.launchRevision?.() !== launchRevision)
         throw new AcpUndispatchedError("stale-or-disabled-control");
       const current = this.#dispatchStore.version(nativeId, false, binding, "dispatch-check");
@@ -1283,6 +1282,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           this.#settings.saved(record.nativeId);
         queued?.verify(request.input ?? []);
         beforeNativeDispatch?.();
+        if (record.binding) assertAntigravityUpgradeAdmission(this.host, record.binding);
       });
       record.controlStarted = true;
       if (!dispatched) dispatchManagedCommand(this.host.dataDir, request.requestId);

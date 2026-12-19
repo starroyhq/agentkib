@@ -706,6 +706,13 @@ export class AntigravitySharedProcess {
 
     const settleExit = () => {
       if (reconciling || (exited && !this.#uncertain)) return !this.#uncertain;
+      if (lease)
+        traceAntigravitySharedProcess(
+          { stage: "group-exit", outcome: "confirmed" },
+          lease.leaseEpoch,
+          exitStarted ?? performance.now(),
+          cliVersion,
+        );
       reconciling = true;
       exited = true;
       exitStarted ??= performance.now();
@@ -791,6 +798,14 @@ export class AntigravitySharedProcess {
         const observed = this.host.inspect(previous.process.pid);
         const sameProcess =
           observed.kind === "live" && observed.startTime === previous.process.startTime;
+        if (
+          previous.state === "retired" &&
+          observed.kind === "live" &&
+          observed.pid === previous.process.pid &&
+          !sameProcess &&
+          !this.host.groupGone(previous.process.pgid)
+        )
+          throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
         if (
           sameProcess &&
           (observed.pid !== previous.process.pid ||

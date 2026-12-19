@@ -76,6 +76,7 @@ import {
 import { AntigravitySharedBindings } from "./shared-binding";
 import { antigravityRecoveryEvidence, reconcileAntigravityReceipt } from "./recovery-ledger";
 import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
+import { settleAntigravityUpgradeRefusal } from "./upgrade-refusal";
 import { antigravityActivityWriter } from "./managed-activity";
 import {
   AntigravityTargets,
@@ -100,7 +101,6 @@ type ControlAttachment = {
   scopedSettings: boolean;
   opened?: AntigravityRunnerRecord;
 };
-
 export class AntigravitySessionProvider implements AntigravityExecutor, TypedSessionProvider {
   readonly agent = "antigravity" as const;
   readonly createOperation = "antigravity-create";
@@ -130,7 +130,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   #controlFlights = new Map<string, { fingerprint: string; result: Promise<unknown> }>();
   readonly #options: AntigravityOptions;
   #leadEndpoint: ((sessionId: string) => Promise<LeadToolRegistration | null>) | undefined;
-
   /** Where a Project Agent's worker tools are served (`OrchestrationService.leadTools`). */
   leadEndpoints(
     source: ((sessionId: string) => Promise<LeadToolRegistration | null>) | undefined,
@@ -642,7 +641,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   workerLive(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, true);
   }
-
   async #live(
     sessionId: string,
     supervision: boolean,
@@ -712,7 +710,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (refusal) throw new Error(refusal);
   }
-
   #rememberIdleVersion(record: AntigravityRunnerRecord) {
     try {
       const version = this.#dispatchStore.version(record.nativeId, false, record.binding);
@@ -724,7 +721,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       record.reloadBeforeNextTurn = true;
     }
   }
-
   async #observeDispatch(record: AntigravityRunnerRecord) {
     try {
       await this.#checkWritable(
@@ -738,7 +734,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       record.reloadBeforeNextTurn = true;
     }
   }
-
   reconcileWorkerRestart(lease: WorkerRestartLease) {
     const resident = this.#runners.get(lease.sessionId)?.runner;
     return reconcileSharedAntigravityRestart(this.host.dataDir, lease, resident, this.#shared);
@@ -783,18 +778,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       assertAntigravityUpgradeAdmission(this.host, binding);
     });
   }
-
   workerAssignment(id: string) {
     return this.#targets.workerAssignment(id, async (capture) =>
       this.workerRefusal(id, await this.#live(id, false, false, capture)),
     );
   }
-
   canStopUnboundTurn(id: string, live: Record<string, unknown>) {
     if (live.runtimeBootId !== this.host.runtimeBootId || this.#deletion.active(id)) return false;
     return this.#targets.canStopUnboundTurn(id, live);
   }
-
   async workerRefusal(id: string, snapshot?: Record<string, unknown>) {
     if (!this.acpEnabled) return ANTIGRAVITY_ACP_DISABLED;
     const live = snapshot ?? (await this.live(id));
@@ -802,7 +794,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.#writerRefusal(false, shared, "eligibility"),
     );
   }
-
   workerReadSnapshot(sessionId: string, workspaceId: string, limit: number) {
     if (!this.acpEnabled) return;
     const record = this.#runners.get(sessionId);
@@ -830,7 +821,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       },
     });
   }
-
   /** Read visible replies not yet persisted by ACP without starting a second transport. */
   async workerEvents(sessionId: string, limit: number): Promise<Record<string, unknown>[] | null> {
     try {
@@ -1186,10 +1176,20 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   ) {
     const runtimeBootId = this.host.runtimeBootId;
     const started = performance.now();
+    const replay = replayManagedCommand(this.host.dataDir, request.requestId, fingerprint);
+    if (replay) return replay;
     let prepared;
     try {
       prepared = await this.#prepareControl(request);
     } catch (error) {
+      const settled = settleAntigravityUpgradeRefusal(
+        this.host,
+        request,
+        fingerprint,
+        runtimeBootId,
+        error,
+      );
+      if (settled) return settled;
       return {
         accepted: false,
         completed: false,

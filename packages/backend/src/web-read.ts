@@ -37,6 +37,7 @@ import {
 import { CodexSessionProvider } from "./agents/codex/session-provider";
 import { DevinSessionProvider } from "./agents/devin/session-provider";
 import { DshHostQueue } from "./agents/dsh/dsh-host-queue";
+import type { ClaudeHostWork } from "./agents/claude/claude-host-state";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
 import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
@@ -396,23 +397,7 @@ export class WebReadRequests {
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
       (value, beforeDispatch, restrictNativePolicy, item, _, queued) =>
-        this.#runOperation(() => {
-          const target =
-            typeof value.sessionId === "string" ? this.#serialQueueTarget(value.sessionId) : null;
-          if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
-          if (target.agent === "antigravity") {
-            const control = this.#antigravity.control as (
-              value: Record<string, unknown>,
-              before?: () => void,
-              restrict?: boolean,
-              queued?: QueuedAcpDispatch,
-            ) => Promise<unknown>;
-            return control(value, beforeDispatch, restrictNativePolicy, queued);
-          }
-          if (target.agent === this.dshProvider.agent && this.#dshQueue)
-            return this.#dshQueue.dispatch(value, beforeDispatch, item);
-          return this.#devin.control(value, beforeDispatch, restrictNativePolicy, queued);
-        }),
+        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item, queued),
       (id) =>
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
@@ -682,6 +667,32 @@ export class WebReadRequests {
       default:
         throw new Error("session-unavailable");
     }
+  }
+
+  #dispatchSerialQueue(
+    value: Record<string, unknown>,
+    beforeDispatch: () => void,
+    restrictNativePolicy: boolean,
+    item: ClaudeHostWork,
+    queued?: QueuedAcpDispatch,
+  ) {
+    return this.#runOperation(() => {
+      const target =
+        typeof value.sessionId === "string" ? this.#serialQueueTarget(value.sessionId) : null;
+      if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
+      if (target.agent === "antigravity") {
+        const control = this.#antigravity.control as (
+          value: Record<string, unknown>,
+          before?: () => void,
+          restrict?: boolean,
+          queued?: QueuedAcpDispatch,
+        ) => Promise<unknown>;
+        return control.call(this.#antigravity, value, beforeDispatch, restrictNativePolicy, queued);
+      }
+      if (target.agent === this.dshProvider.agent && this.#dshQueue)
+        return this.#dshQueue.dispatch(value, beforeDispatch, item);
+      return this.#devin.control(value, beforeDispatch, restrictNativePolicy, queued);
+    });
   }
 
   dshQueueRequest(value: Record<string, unknown> & { sessionId: string }, delegated: boolean) {

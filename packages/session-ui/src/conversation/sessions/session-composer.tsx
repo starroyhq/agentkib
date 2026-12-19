@@ -103,6 +103,7 @@ import {
   type MoveForkAttachments,
 } from "./continuation-draft";
 import { SessionSendQueue } from "./dsh-queue";
+import { useInlineQueueSnapshotReporter } from "./inline-queue-context";
 import { queueDraftIsAllowed } from "./session-queue-attachments";
 import { queueResumeWriteBlocked, type InlineQueueSnapshot } from "./inline-queue-state";
 import {
@@ -308,6 +309,7 @@ export function SessionComposer({
   const submitPending = useRef(false);
   const [waitingForSettings, setWaitingForSettings] = useState(false);
   const [queueSnapshot, setQueueSnapshot] = useState<InlineQueueSnapshot>();
+  const onQueueSnapshotChange = useInlineQueueSnapshotReporter(setQueueSnapshot);
   const draftEdits = useRef(0);
   const pendingAcceptedCleanup = useRef(false);
   const lastSendAction = useRef<"send" | "steer" | "queue-add">("send");
@@ -1458,7 +1460,7 @@ export function SessionComposer({
           }
           onQueueHeld={setHeldQueueSession}
           reloadSignal={queueReload}
-          onSnapshotChange={setQueueSnapshot}
+          onSnapshotChange={onQueueSnapshotChange}
         />
       )}
       {renderWriteLock?.(

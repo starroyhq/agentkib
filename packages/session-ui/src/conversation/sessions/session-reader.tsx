@@ -85,9 +85,13 @@ import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-out
 import { isSessionInputControl } from "./pending-controls";
 import type { SessionWriteRefusal } from "./session-control-notice";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
-import { InlineQueueRecoveryContext } from "./inline-queue-context";
+import { InlineQueueRecoveryContext, InlineQueueSnapshotContext } from "./inline-queue-context";
 import { sessionAgentCopy } from "./session-agent-copy";
-import { isNonRetryableQueueReadError, sessionStopPausesQueue } from "./inline-queue-state";
+import {
+  isNonRetryableQueueReadError,
+  sessionStopPausesQueue,
+  type InlineQueueSnapshot,
+} from "./inline-queue-state";
 import type { SessionComposerProps } from "./session-composer";
 import {
   isSessionCodexFollowUnavailable,
@@ -405,6 +409,7 @@ export function SessionReader({
     error?: boolean;
   }>();
   const [inlineQueueRecovery, setInlineQueueRecovery] = useState<string>();
+  const [inlineQueueSnapshot, setInlineQueueSnapshot] = useState<InlineQueueSnapshot>();
   const probingQueue = !!queueProbe;
   useEffect(() => {
     if (!client || !probingQueue) return;
@@ -651,6 +656,7 @@ export function SessionReader({
       client={client}
       online={online}
       controlReady={session.controlReady}
+      queueSnapshot={inlineQueueSnapshot}
       queue={currentQueueEvidence?.queue}
       hasPendingQueue={currentQueueEvidence?.present ?? (p31 ? false : undefined)}
       queueReadError={currentQueueEvidence?.error}
@@ -900,19 +906,21 @@ export function SessionReader({
               )}
               {composerSurface === "managed" ? (
                 <InlineQueueRecoveryContext value={setInlineQueueRecovery}>
-                  <Composer
-                    connectionStatusInBanner={!!banner && !composerBanner}
-                    connectionNoticeInToolbar={connectionNoticeInToolbar}
-                    writeLockLabel={writeLockLabel}
-                    degradation={degradedComposer}
-                    renderWriteLock={
-                      writerRestart
-                        ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
-                        : undefined
-                    }
-                    retryRef={retrySendRef}
-                    key={selected}
-                  />
+                  <InlineQueueSnapshotContext value={setInlineQueueSnapshot}>
+                    <Composer
+                      connectionStatusInBanner={!!banner && !composerBanner}
+                      connectionNoticeInToolbar={connectionNoticeInToolbar}
+                      writeLockLabel={writeLockLabel}
+                      degradation={degradedComposer}
+                      renderWriteLock={
+                        writerRestart
+                          ? (draft, fork) => readOnlyDuringRestart ?? unavailableSlot(draft, fork)
+                          : undefined
+                      }
+                      retryRef={retrySendRef}
+                      key={selected}
+                    />
+                  </InlineQueueSnapshotContext>
                 </InlineQueueRecoveryContext>
               ) : degradedComposer?.state.kind === "replacement" ? (
                 <SessionDegradationSlot

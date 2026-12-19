@@ -257,6 +257,27 @@ describe("explicit desktop quit work", () => {
     expect(deps.report).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps an upgrade interruption as an unresolved manual record when the provider cannot verify it", async () => {
+    const { boot, deps, file } = fixture();
+    deps.interrupt.mockResolvedValue(undefined);
+    const before = boot();
+    const preview = await before.prepare();
+    await before.stop({ ticket: preview.ticket, resume: true }, true);
+
+    expect(JSON.parse(readFileSync(file, "utf8")).entries).toMatchObject([
+      {
+        sessionId: session.sessionId,
+        turnId: "interrupted-turn",
+        phase: "manual",
+        reason: codes.quitWorkCandidateUnavailable,
+        reported: false,
+        upgrade: true,
+        evidence: { manualOnly: true },
+      },
+    ]);
+    expect(deps.dispatch).not.toHaveBeenCalled();
+  });
+
   it("enrolls only actual stops tied to the explicit current runtime ticket", async () => {
     const { boot, deps, file } = fixture();
     const before = boot();

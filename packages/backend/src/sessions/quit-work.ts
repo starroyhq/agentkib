@@ -401,7 +401,26 @@ export class QuitWork {
         try {
           const assignment = this.dependencies.assignment(candidate.sessionId);
           const evidence = await this.dependencies.interrupt(candidate, turnId);
-          if (!evidence) return;
+          if (!evidence) {
+            if (upgrade)
+              this.#write([
+                ...this.#entries.slice(-(MAX_ENTRIES - 1)),
+                {
+                  id: candidate.id,
+                  sessionId: candidate.sessionId,
+                  title: candidate.title,
+                  agent: candidate.agent,
+                  turnId,
+                  assignment,
+                  evidence: { manualOnly: true },
+                  phase: "manual",
+                  reason: candidate.reason ?? codes.quitWorkCandidateUnavailable,
+                  reported: false,
+                  upgrade: true,
+                },
+              ]);
+            return;
+          }
           const manualOnly = candidate.manualOnly === true || evidence.manualOnly === true;
           const reason = quitWorkReason(evidence.reason) ?? candidate.reason;
           this.#write([

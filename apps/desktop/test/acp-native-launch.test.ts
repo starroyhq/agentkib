@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { once } from "node:events";
 import { ChildProcess, execFile, type ExecFileException } from "node:child_process";
 import {
   copyFileSync,
@@ -39,6 +40,8 @@ import {
 import { antigravityLoginGate } from "../../../packages/backend/src/sessions/native-login-handoff";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
+import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
+import { readSharedSlotLease } from "../../../packages/backend/src/sessions/shared-slot-leases";
 
 vi.mock("node:child_process", async (original) => {
   const childProcess = await original<typeof import("node:child_process")>();

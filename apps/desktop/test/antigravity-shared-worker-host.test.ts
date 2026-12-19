@@ -201,9 +201,9 @@ function fixture(
         terminate: async () => true,
         now: () => 1_797_000_000_000,
         wait: async () => {},
-        async spawn(_options, slot, onExit) {
+        async spawn(_options, slot, lifecycle) {
           launches++;
-          closeOwner = onExit;
+          closeOwner = lifecycle.onExit;
           slotDir = slot;
           mkdirSync(path.join(slot, "conversations"), { recursive: true });
           const summary = new DatabaseSync(path.join(slot, "conversation_summaries.db"));

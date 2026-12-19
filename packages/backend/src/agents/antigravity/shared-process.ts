@@ -10,6 +10,7 @@ import {
   beginSharedSlotLease,
   readSharedSlotLease,
   retireSharedSlotLease,
+  sameSharedProcessIdentity,
   sharedSlotLeaseMatches,
   withSharedSlotReader,
   reusableSharedSlot,
@@ -24,6 +25,7 @@ import {
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
 import { AntigravityActivityHistory } from "./activity-evidence";
+import { traceAntigravitySharedProcess } from "./admission-trace";
 import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
@@ -53,14 +55,26 @@ export type AntigravitySharedProcessOptions = {
   launchRevision?: () => number | undefined;
 };
 export type AntigravitySharedProcessHost = {
-  lock(authBase: string, dataDir: string): { unlock: () => void; ownershipExisted: boolean };
+  lock(
+    authBase: string,
+    dataDir: string,
+  ): {
+    unlock: () => void;
+    ownershipExisted: boolean;
+    assertCurrent?(): void;
+  };
   scanOwnership(authBase: string, executable: string): void;
   inspect(pid: number): SharedProcessObservation;
+  groupGone: (pgid: number) => boolean;
   terminate(process: ProcessIdentity, options: AntigravitySharedProcessOptions): Promise<boolean>;
   spawn(
     options: AntigravitySharedProcessOptions,
     slotDir: string,
-    onExit: () => boolean,
+    lifecycle: {
+      onExit: () => boolean;
+      signature: (outcome: "ready" | "failed" | "timeout", started: number) => void;
+      ownLoginRelease: (release: () => void) => void;
+    },
     beforeLoginRetirement: () => (() => void) | undefined,
   ): Promise<AntigravityAcp>;
   now(): number;
@@ -690,36 +704,85 @@ export class AntigravitySharedProcess {
     let state: "intent" | "active" = "intent";
     let childStarted = false;
     let exited = false;
+    let reconciling = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let releaseLogin: (() => void) | undefined;
+    let exitStarted: number | undefined;
+    let cliVersion: string | undefined;
+    let leaseProcess: ProcessIdentity | undefined;
+    let assertCurrent: (() => void) | undefined;
     let confirmSettlement!: (retired: boolean) => void;
     this.#settledExit = new Promise<boolean>((resolve) => {
       confirmSettlement = resolve;
     });
 
     const settleExit = () => {
-      if (exited) return !this.#uncertain;
+      if (reconciling || (exited && !this.#uncertain)) return !this.#uncertain;
+      if (lease)
+        traceAntigravitySharedProcess(
+          { stage: "group-exit", outcome: "confirmed" },
+          lease.leaseEpoch,
+          exitStarted ?? performance.now(),
+          cliVersion,
+        );
+      reconciling = true;
       exited = true;
+      exitStarted ??= performance.now();
       let retirementConfirmed = false;
       try {
+        assertCurrent?.();
         if (connection) this.#shutdown(connection);
-        if (lease && !retireSharedSlotLease(dataDir, { ...lease, state }, this.host.now()))
+        const current = lease && readSharedSlotLease(dataDir, authBase);
+        if (
+          lease &&
+          current?.state === "active" &&
+          !sameSharedProcessIdentity(current.process, leaseProcess ?? null)
+        )
           throw unavailable();
+        if (current?.state === "retired") {
+          // An earlier exit path may have committed the same lease. Settlement is idempotent.
+        } else if (lease) {
+          if (!retireSharedSlotLease(dataDir, { ...lease, state }, this.host.now()))
+            throw unavailable();
+        }
         if (this.#current === connection) this.#current = undefined;
         // The lease is the authoritative retirement evidence. A later unlock or
         // close-handle failure must not make a settled lease look active.
         retirementConfirmed = true;
+        if (lease)
+          traceAntigravitySharedProcess(
+            { stage: "lease-retirement", outcome: "retired" },
+            lease.leaseEpoch,
+            exitStarted,
+            cliVersion,
+          );
+        releaseLogin?.();
+        releaseLogin = undefined;
         unlock?.();
+        unlock = undefined;
+        this.#uncertain = undefined;
         confirmSettlement(true);
         return true;
       } catch {
         this.#uncertain = retirementConfirmed ? "cleanup" : "retirement";
         confirmSettlement(false);
         return false;
+      } finally {
+        reconciling = false;
+        if (this.#uncertain && !retryTimer) {
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined;
+            settleExit();
+          }, 1_000);
+          retryTimer.unref?.();
+        }
       }
     };
 
     try {
       const ownership = this.host.lock(authBase, dataDir);
       unlock = ownership.unlock;
+      assertCurrent = ownership.assertCurrent;
       let previous: ReturnType<typeof readSharedSlotLease>;
       try {
         previous = readSharedSlotLease(dataDir, authBase);
@@ -743,6 +806,15 @@ export class AntigravitySharedProcess {
             observed.executable !== executable)
         )
           throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+        if (previous.state === "retired" && observed.kind === "live" && !sameProcess) {
+          let groupGone = false;
+          try {
+            groupGone = this.host.groupGone(previous.process.pgid);
+          } catch {
+            throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+          }
+          if (!groupGone) throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
+        }
         try {
           const mustTerminate = sameProcess || observed.kind === "gone";
           if (
@@ -780,10 +852,28 @@ export class AntigravitySharedProcess {
       const client = await this.host.spawn(
         this.options,
         antigravitySharedSlotPath(dataDir, slotId),
-        settleExit,
+        {
+          onExit: settleExit,
+          signature: (outcome, started) =>
+            traceAntigravitySharedProcess(
+              { stage: "signature", outcome },
+              lease!.leaseEpoch,
+              started,
+              cliVersion,
+            ),
+          ownLoginRelease: (release) => {
+            releaseLogin = release;
+          },
+        },
         this.beforeLoginRetirement,
       );
       childStarted = true;
+      traceAntigravitySharedProcess(
+        { stage: "spawn", outcome: "ready" },
+        lease.leaseEpoch,
+        this.#lastStart,
+        cliVersion,
+      );
       if (exited) throw unavailable();
       connection = {
         lease,
@@ -816,12 +906,19 @@ export class AntigravitySharedProcess {
         )
       )
         throw unavailable();
+      leaseProcess = { pid, pgid: observed.pgid, startTime: observed.startTime };
       state = "active";
       this.#stopping.signal.throwIfAborted();
       const ready = await client.initialize();
       const event = await client.nextEvent();
       if (event?.type !== "response" || event.id !== ready || event.error) throw unavailable();
-      verifyAcpControlIdentity(event.result);
+      cliVersion = verifyAcpControlIdentity(event.result);
+      traceAntigravitySharedProcess(
+        { stage: "handshake", outcome: "ready" },
+        lease.leaseEpoch,
+        this.#lastStart,
+        cliVersion,
+      );
       if (!client.supportsSharedLifecycle()) throw unavailable();
       void this.#readEvents(connection);
       return connection;

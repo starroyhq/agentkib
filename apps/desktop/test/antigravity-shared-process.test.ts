@@ -13,8 +13,8 @@ import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { streamHistoryForLive } from "../../../packages/backend/src/session-stream-reconciliation";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
+import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import {
   AntigravityAcp,
@@ -73,22 +73,31 @@ function fixture(promptTimeout?: number) {
       },
     });
   let time = 0;
+  let groupPresent = true;
+  let loginReleaseCount = 0;
   const launch: AntigravitySharedProcessHost = {
     lock: vi.fn(() => ({
       ownershipExisted: false,
+      assertCurrent: () => {},
       unlock: () => {
         trace.push("unlock");
       },
     })),
     scanOwnership: vi.fn(),
-    inspect: vi.fn(() => ({ kind: "live", ...identity, executable: options.executable })),
+    groupGone: vi.fn(() => !groupPresent),
+    inspect: vi.fn(() =>
+      groupPresent
+        ? { kind: "live", ...identity, executable: options.executable }
+        : { kind: "gone" },
+    ),
     terminate: vi.fn(async () => true),
     now: () => time,
     wait: vi.fn(async (ms) => {
       time += ms;
     }),
-    spawn: vi.fn(async (_options, _slotDir, onExit) => {
+    spawn: vi.fn(async (_options, _slotDir, lifecycle) => {
       trace.push("spawn");
+      groupPresent = true;
       expect(readSharedSlotLease(dataDir, authBase)?.state).toBe("intent");
       const input = new PassThrough();
       reply = (frame) => input.write(`${stringifyAcpJson({ jsonrpc: "2.0", ...frame })}\n`);
@@ -152,7 +161,10 @@ function fixture(promptTimeout?: number) {
       });
       client = new AntigravityAcp(input, sink, { sharedSessions: { promptTimeout }, timeout: 200 });
       vi.spyOn(client, "childPid", "get").mockReturnValue(identity.pid);
-      observedExit = onExit;
+      lifecycle.ownLoginRelease(() => {
+        loginReleaseCount++;
+      });
+      observedExit = lifecycle.onExit;
       return client;
     }),
   };
@@ -211,7 +223,15 @@ function fixture(promptTimeout?: number) {
         },
       });
     },
-    exit: () => observedExit?.(),
+    exit: () => {
+      groupPresent = false;
+      return observedExit?.();
+    },
+    exitCallback: () => observedExit!,
+    groupExit: () => {
+      groupPresent = false;
+    },
+    loginReleaseCount: () => loginReleaseCount,
     get client() {
       return client;
     },
@@ -327,6 +347,85 @@ it("reports failed retirement as unconfirmed even after verified group exit", as
   expect(f.trace).toEqual(["spawn"]);
   expect(readSharedSlotLease(dataDir, authBase)).toEqual(active);
 });
+
+it("retries a busy retirement without opening the slot or login lock early", async () => {
+  const f = fixture();
+  const { dataDir, authBase } = f.options;
+  const target = f.target("busy-ledger");
+  const session = await f.processOwner.connect(target);
+  const db = openManagedLedger(dataDir);
+  if (!db) throw new Error("fixture ledger missing");
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    expect(f.exit()).toBe(false);
+    expect(f.loginReleaseCount()).toBe(0);
+    expect(f.trace).toEqual(["spawn"]);
+    await expect(f.processOwner.connect(target)).rejects.toThrow();
+    expect(f.launch.spawn).toHaveBeenCalledOnce();
+    expect(readSharedSlotLease(dataDir, authBase)?.state).toBe("active");
+    db.exec("ROLLBACK");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(readSharedSlotLease(dataDir, authBase)).toMatchObject({
+      ...session.lease,
+      state: "retired",
+    });
+    expect(f.loginReleaseCount()).toBe(1);
+    expect(f.trace).toEqual(["spawn", "unlock"]);
+  } finally {
+    db.close();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["retired-same", "other-epoch", "other-birth", "takeover"])(
+  "only settles when the original custody and committed identity still match (%s)",
+  async (state) => {
+    const f = fixture();
+    const { dataDir, authBase } = f.options;
+    let pending = false;
+    vi.mocked(f.launch.lock).mockReturnValue({
+      ownershipExisted: false,
+      assertCurrent: () => {
+        if (pending) throw new Error("custody changed");
+      },
+      unlock: () => {
+        f.trace.push("unlock");
+      },
+    });
+    const session = await f.processOwner.connect(f.target("original"));
+    const db = openManagedLedger(dataDir);
+    if (!db) throw new Error("fixture ledger missing");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      if (state === "retired-same") {
+        expect(retireSharedSlotLease(dataDir, { ...session.lease, state: "active" })).toBe(true);
+      } else if (state === "other-epoch") {
+        db.exec("UPDATE managed_shared_slot_leases SET lease_epoch = lease_epoch + 1");
+      } else if (state === "other-birth") {
+        db.exec("UPDATE managed_shared_slot_leases SET start_time = 'other-birth'");
+      } else pending = true;
+      const expected = readSharedSlotLease(dataDir, authBase);
+      expect(f.exit()).toBe(state === "retired-same");
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(readSharedSlotLease(dataDir, authBase)).toMatchObject(
+        state === "takeover" ? { ...expected, state: "active" } : expected,
+      );
+      expect(f.launch.spawn).toHaveBeenCalledOnce();
+      if (state === "retired-same") {
+        expect(f.trace).toEqual(["spawn", "unlock"]);
+        expect(f.loginReleaseCount()).toBe(1);
+      } else {
+        expect(f.trace).toEqual(["spawn"]);
+        expect(f.loginReleaseCount()).toBe(0);
+        await expect(f.processOwner.connect(f.target("later"))).rejects.toThrow();
+      }
+    } finally {
+      db.close();
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("reports unconfirmed shutdown without releasing an unretired lease", async () => {
   const f = fixture();
@@ -637,12 +736,18 @@ it("does not kill a reused PID on a retired lease, and rejects an unreadable ide
   });
   await expect(f.processOwner.connect(f.target("A"))).rejects.toThrow("session-unavailable");
   expect(f.launch.spawn).not.toHaveBeenCalled();
-  vi.mocked(f.launch.inspect).mockReturnValueOnce({
-    kind: "live",
+  const reused = {
+    kind: "live" as const,
     ...f.identity,
     startTime: "reused",
     executable: f.options.executable,
-  });
+  };
+  vi.mocked(f.launch.inspect).mockReturnValueOnce(reused);
+  await expect(f.processOwner.connect(f.target("A"))).rejects.toThrow("session-unavailable");
+  expect(f.launch.terminate).not.toHaveBeenCalled();
+  expect(f.launch.spawn).not.toHaveBeenCalled();
+  f.groupExit();
+  vi.mocked(f.launch.inspect).mockReturnValueOnce(reused);
 
   const connection = await f.processOwner.connect(f.target("A"));
   expect(f.launch.inspect).toHaveBeenCalledWith(f.identity.pid);
@@ -873,7 +978,7 @@ it.skipIf(process.platform !== "darwin").each([
   vi.mocked(f.launch.lock).mockImplementation((auth, data) => {
     const ownership = acquireAntigravityAuthOwnershipLease(auth, data);
     return {
-      ownershipExisted: ownership.ownershipExisted,
+      ...ownership,
       unlock: () => {
         f.trace.push("unlock");
         ownership.unlock();
@@ -914,6 +1019,7 @@ it("scans a ledger without trustworthy identity and still preserves corrupt evid
   const f = fixture();
   vi.mocked(f.launch.lock).mockReturnValue({
     ownershipExisted: true,
+    assertCurrent: () => {},
     unlock: () => {
       f.trace.push("unlock");
     },
@@ -936,6 +1042,7 @@ it("scans an abandoned intent without process identity after the spawn spacing w
   expect(retireSharedSlotLease(f.options.dataDir, { ...intent, state: "intent" }, 500)).toBe(true);
   vi.mocked(f.launch.lock).mockReturnValue({
     ownershipExisted: true,
+    assertCurrent: () => {},
     unlock: () => {
       f.trace.push("unlock");
     },
@@ -961,6 +1068,7 @@ it("keeps the existing process-identity recovery route without scanning", async 
   const f = fixture();
   vi.mocked(f.launch.lock).mockReturnValue({
     ownershipExisted: true,
+    assertCurrent: () => {},
     unlock: () => {
       f.trace.push("unlock");
     },

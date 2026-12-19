@@ -119,7 +119,7 @@ export const ANTIGRAVITY_CLI_CONTROL_VERSION = "1.5.14";
  * `agy_acp_server_X.Y.Z` from 1.1.1), or the CLI's own `agy acp` (`Antigravity ACP Server`,
  * `X.Y.Z` from 1.5.14, which shares its sessions with the Antigravity App).
  */
-export function verifyAcpControlIdentity(value: unknown): void {
+export function verifyAcpControlIdentity(value: unknown): string {
   const agent = acpObject(acpObject(value).agentInfo);
   const raw = typeof agent.version === "string" ? agent.version : "";
   const cli = /^(\d+\.\d+\.\d+)$/.exec(raw)?.[1];
@@ -128,7 +128,7 @@ export function verifyAcpControlIdentity(value: unknown): void {
     cli &&
     versionAtLeast(cli, ANTIGRAVITY_CLI_CONTROL_VERSION)
   )
-    return;
+    return cli;
   throw new Error("Unverified Antigravity ACP server identity or version");
 }
 
@@ -382,7 +382,7 @@ export class AntigravityAcp {
     options: AcpTransportOptions & {
       onSpawn?(client: AntigravityAcp, child: ChildProcess): void;
       beforeLoginRetirement?(): (() => void) | undefined;
-      exitConfirmed?: Promise<void>;
+      ownLoginRelease?(release: () => void): void;
       loginEnvironment?: NodeJS.ProcessEnv;
     } = {},
   ): AntigravityAcp {
@@ -400,7 +400,7 @@ export class AntigravityAcp {
       cwd,
       env,
       options.beforeLoginRetirement,
-      options.exitConfirmed,
+      options.ownLoginRelease,
       options.loginEnvironment,
     );
     const client = new AntigravityAcp(child.stdout!, child.stdin!, options);

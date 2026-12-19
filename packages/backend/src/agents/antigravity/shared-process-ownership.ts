@@ -96,7 +96,31 @@ export function acquireAntigravityAuthOwnershipLease(authBase: string, dataDir: 
     const { owners, pending } = entries(root);
     if (pending.length || owners.some((name) => name !== owner)) throw unavailable();
     putOwner(root, owner);
-    return { unlock, ownershipExisted: owners.length !== 0 };
+    const identity = (file: string) => {
+      const { dev, ino } = lstatSync(file, { bigint: true });
+      return `${dev}:${ino}`;
+    };
+    const files = [
+      authBase,
+      dataDir,
+      root,
+      path.join(root, "shared-acp.lock"),
+      path.join(root, owner),
+    ];
+    const original = files.map(identity);
+    return {
+      unlock,
+      ownershipExisted: owners.length !== 0,
+      assertCurrent: () => {
+        requirePrivateDirectory(authBase);
+        requirePrivateDirectory(root);
+        const current = entries(root);
+        if (current.pending.length || current.owners.length !== 1 || current.owners[0] !== owner)
+          throw unavailable();
+        checkedMarker(root, owner);
+        if (files.some((file, index) => identity(file) !== original[index])) throw unavailable();
+      },
+    };
   } catch (error) {
     unlock();
     throw error;

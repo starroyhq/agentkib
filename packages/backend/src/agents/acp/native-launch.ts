@@ -100,7 +100,13 @@ function antigravitySignatureCheck(file: string) {
   };
 }
 
-function verifyAntigravitySignature(file: string, traceList: boolean): Promise<void> {
+type SignatureObservation = (result: "ready" | "failed" | "timeout", started: number) => void;
+
+function verifyAntigravitySignature(
+  file: string,
+  traceList: boolean,
+  observeSignature?: SignatureObservation,
+): Promise<void> {
   const check = antigravitySignatureCheck(file);
   const started = performance.now();
   return new Promise((resolve, reject) => {
@@ -109,19 +115,13 @@ function verifyAntigravitySignature(file: string, traceList: boolean): Promise<v
       check.arguments,
       { timeout: 2_000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 },
       (error) => {
-        if (traceList) {
-          const timedOut =
-            error?.killed &&
-            error.signal === "SIGKILL" &&
-            error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
-          traceAntigravityAdmission(
-            {
-              stage: "codesign",
-              result: timedOut ? "timeout" : error ? "failed" : "ready",
-            },
-            started,
-          );
-        }
+        const timedOut =
+          error?.killed &&
+          error.signal === "SIGKILL" &&
+          error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+        const result = timedOut ? "timeout" : error ? "failed" : "ready";
+        if (traceList) traceAntigravityAdmission({ stage: "codesign", result }, started);
+        observeSignature?.(result, started);
         if (error) reject(new Error("antigravity-cli-unavailable"));
         else resolve();
       },
@@ -146,9 +146,10 @@ async function verifyAntigravityClaim(
   candidate: string,
   permit: ReadPermit,
   traceList: boolean,
+  observeSignature?: SignatureObservation,
 ): Promise<NativeLaunchClaim> {
   const claim = identify(candidate, permit, traceList);
-  await verifyAntigravitySignature(claim.executable.path, traceList);
+  await verifyAntigravitySignature(claim.executable.path, traceList, observeSignature);
   return { ...claim, antigravity: true };
 }
 
@@ -157,12 +158,13 @@ export async function prepareAntigravityLaunch(
   permit: ReadPermit = initialPermit,
   traceList = false,
   environment: NodeJS.ProcessEnv = process.env,
+  observeSignature?: SignatureObservation,
 ): Promise<AcpLaunchTicket> {
   if (process.platform !== "darwin") throw new Error("platform-unsupported");
   const login = antigravityLoginGate(environment);
   login.gate.assertCanStart();
   if (login.busy()) throw new Error("session-managed-by-another-runtime");
-  return issue(await verifyAntigravityClaim(candidate, permit, traceList));
+  return issue(await verifyAntigravityClaim(candidate, permit, traceList, observeSignature));
 }
 
 /** The system terminal must verify the signature again before executing the command. */
@@ -176,9 +178,10 @@ export async function prepareAntigravityControlLaunch(
   candidate: string,
   permit?: ReadPermit,
   environment?: NodeJS.ProcessEnv,
+  observeSignature?: SignatureObservation,
 ): Promise<AcpLaunchTicket> {
   if (!antigravityWriteEvidenceReady) throw new Error(ANTIGRAVITY_ACP_DISABLED);
-  return prepareAntigravityLaunch(candidate, permit, false, environment);
+  return prepareAntigravityLaunch(candidate, permit, false, environment, observeSignature);
 }
 
 /** Devin retains its existing executable-selection, authentication and session ownership checks. */
@@ -245,7 +248,7 @@ export function spawnVerifiedAcp(
   cwd: string,
   env: NodeJS.ProcessEnv,
   retire?: () => (() => void) | undefined,
-  exitConfirmed?: Promise<void>,
+  ownLoginRelease?: (release: () => void) => void,
   loginEnvironment = env,
 ) {
   const claim = consumeClaim(ticket);
@@ -265,7 +268,7 @@ export function spawnVerifiedAcp(
     release?.();
     throw error;
   }
-  if (release && login) trackLoginChild(child, release, login.gate, retire, exitConfirmed);
+  if (release && login) trackLoginChild(child, release, login.gate, retire, ownLoginRelease);
   const pid = child.pid;
   if (pid !== undefined) {
     ownedAcpProcesses.set(pid, child);
@@ -281,10 +284,16 @@ function trackLoginChild(
   release: () => void,
   gate: ReturnType<typeof antigravityLoginGate>["gate"],
   retire?: () => (() => void) | undefined,
-  exitConfirmed?: Promise<void>,
+  ownLoginRelease?: (release: () => void) => void,
 ) {
-  const exited = exitConfirmed ?? new Promise<void>((resolve) => child.once("close", resolve));
-  const closed = exited.then(release);
+  const closed = ownLoginRelease
+    ? new Promise<void>((resolve) => {
+        ownLoginRelease(() => {
+          release();
+          resolve();
+        });
+      })
+    : new Promise<void>((resolve) => child.once("close", resolve)).then(release);
   gate.track({ closed, retire });
 }
 

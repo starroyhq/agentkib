@@ -24,6 +24,7 @@ import {
   isQueueResumable,
   latestSessionSchedule,
   queueResumeWriteBlocked,
+  type InlineQueueSnapshot,
 } from "./inline-queue-state";
 import { useQueuePauseGeneration, useQueueResumeGrant } from "./queue-pause-generation";
 
@@ -125,6 +126,7 @@ export function SessionUnavailableSlot({
   controlReady,
   hasPendingQueue,
   queue,
+  queueSnapshot,
   queueWriteAllowed = true,
   queueReadError = false,
   inlineQueueRecovery = false,
@@ -153,6 +155,8 @@ export function SessionUnavailableSlot({
   controlReady: boolean;
   hasPendingQueue?: boolean;
   queue?: SessionQueue;
+  /** Snapshot owned by the mounted composer, when Slot B is rendered beside it. */
+  queueSnapshot?: InlineQueueSnapshot;
   queueWriteAllowed?: boolean;
   queueReadError?: boolean;
   inlineQueueRecovery?: boolean;
@@ -198,7 +202,35 @@ export function SessionUnavailableSlot({
   const mounted = useRef(true);
   const pendingResume = useRef(false);
   const pendingRefresh = useRef(false);
-  const pauseGeneration = useQueuePauseGeneration({ sessionId, access, live, schedule, queue });
+  const queueSnapshotMatches =
+    queueSnapshot?.sessionId === sessionId &&
+    queueSnapshot.bootId === access.bootId &&
+    queueSnapshot.deviceId === access.device?.id &&
+    queueSnapshot.runtimeBootId === selectedLive?.runtimeBootId;
+  // Slot B consumes the mounted composer read while it is in scope.
+  const slotQueueSnapshot = queueSnapshotMatches ? queueSnapshot : undefined;
+  const slotQueue =
+    slotQueueSnapshot && slotQueueSnapshot.fresh && !slotQueueSnapshot.error
+      ? slotQueueSnapshot.queue
+      : queueSnapshotMatches
+        ? undefined
+        : queue;
+  const slotHasPendingQueue =
+    slotQueueSnapshot && slotQueueSnapshot.fresh && !slotQueueSnapshot.error
+      ? slotQueueSnapshot.hasPendingItems
+      : queueSnapshotMatches
+        ? undefined
+        : hasPendingQueue;
+  const slotQueueReadError = queueSnapshotMatches
+    ? Boolean(slotQueueSnapshot?.error || !slotQueueSnapshot?.fresh)
+    : queueReadError;
+  const pauseGeneration = useQueuePauseGeneration({
+    sessionId,
+    access,
+    live,
+    schedule,
+    queue: slotQueue,
+  });
   const scheduleScope = String(pauseGeneration);
   const resuming = resumingScope === scheduleScope;
   const queueResumable = isQueueResumable({
@@ -206,11 +238,11 @@ export function SessionUnavailableSlot({
     access,
     live: selectedLive,
     capabilities,
-    hasPendingQueue,
-    queue,
+    hasPendingQueue: slotHasPendingQueue,
+    queue: slotQueue,
     queueActionAllowed:
       queueWriteAllowed && !queueResumeWriteBlocked(noticeReason, actionUnavailableReason),
-    readError: queueReadError,
+    readError: slotQueueReadError,
   });
   const queuePaused = !inlineQueueRecovery && queueResumable;
   const canResume = !!(

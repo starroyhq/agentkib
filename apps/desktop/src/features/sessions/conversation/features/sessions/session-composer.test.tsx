@@ -30,7 +30,11 @@ import {
   offerNewSessionDraft,
   takeNewSessionDraft,
 } from "@agentkib/session-ui";
-import { InlineQueueRecoveryContext } from "../../../../../../../../packages/session-ui/src/conversation/sessions/dsh-queue";
+import {
+  InlineQueueRecoveryContext,
+  InlineQueueSnapshotContext,
+} from "../../../../../../../../packages/session-ui/src/conversation/sessions/inline-queue-context";
+import type { InlineQueueSnapshot } from "../../../../../../../../packages/session-ui/src/conversation/sessions/inline-queue-state";
 import { SessionComposer } from "@/features/sessions/conversation/desktop-session-composer";
 import { composerLayoutCopy } from "@agentkib/session-ui";
 import { sessionCopy } from "../../session-copy";
@@ -2715,6 +2719,46 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     expect(screen.getByRole("button", { name: "恢复队列" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(screen.getByText("未登录")).toBeVisible();
+  });
+
+  it("lets Slot B consume the composer queue snapshot instead of stale fallback evidence", async () => {
+    const { resolveQueue } = setupManagedQueueSession({ queueData: [] });
+    function Harness() {
+      const [inlineRecovery, setInlineRecovery] = useState<string>();
+      const [queueSnapshot, setQueueSnapshot] = useState<InlineQueueSnapshot>();
+      const s = doubles.session as SessionController;
+      return (
+        <InlineQueueRecoveryContext value={setInlineRecovery}>
+          <InlineQueueSnapshotContext value={setQueueSnapshot}>
+            <SessionUnavailableSlot
+              sessionId={s.selected}
+              access={s.access!}
+              live={s.live}
+              capabilities={s.capabilities}
+              client={s.client}
+              online={s.online}
+              controlReady={s.controlReady}
+              hasPendingQueue
+              queueSnapshot={queueSnapshot}
+              inlineQueueRecovery={inlineRecovery === s.selected}
+              busy={s.busy}
+              locale={s.locale}
+              refresh={async () => undefined}
+              runSessionAction={s.runSessionAction}
+            />
+            <SessionComposer renderWriteLock={() => <div data-testid="lock-card">写入锁定</div>} />
+          </InlineQueueSnapshotContext>
+        </InlineQueueRecoveryContext>
+      );
+    }
+
+    render(<Harness />);
+    expect(screen.queryByRole("button", { name: "Resume" })).not.toBeInTheDocument();
+    await resolveQueue();
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Resume" })).not.toBeInTheDocument();
+    });
   });
 
   it("shows the delayed busy spinner on ▶ only when queue-resume stays in flight for 300ms (U44)", async () => {

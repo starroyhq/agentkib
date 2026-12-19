@@ -456,6 +456,116 @@ describe.runIf(posix)("Devin managed runner", () => {
     }
   });
 
+  const variantModels = {
+    families: [
+      { slug: "swe-2", variants: [{ model_uid: "swe-2-high" }, { model_uid: "swe-2-low" }] },
+    ],
+  };
+  const configurationCases = [
+    {
+      field: "mode",
+      settings: { permissionMode: "auto" },
+      applied: { permissionMode: "auto" },
+      value: "ask",
+      old: "accept-edits",
+      refusal: "unsupported_permission_mode",
+    },
+    {
+      field: "model",
+      settings: { model: "swe-2", effort: "low" },
+      applied: { model: "swe-2-low" },
+      value: "swe-2-low",
+      old: "swe-2-high",
+      refusal: "unsupported-model",
+    },
+  ] as const;
+
+  describe.each(configurationCases)(
+    "native $field readback",
+    ({ field, settings, applied, value, old, refusal }) => {
+      it.each(["contradicted", "rejected", "omitted", "confirmed"] as const)(
+        "uses the native evidence before writing a new turn (%s)",
+        async (response) => {
+          const root = temp();
+          const devin = fakeDevinAcp(root, {
+            independentEffort: field !== "model",
+            models: variantModels,
+            configReplies:
+              response === "confirmed"
+                ? {}
+                : { [field]: response === "contradicted" ? { [field]: old } : response },
+          });
+          const finished = Promise.withResolvers<void>();
+          const beforeDispatch = vi.fn();
+          const runnerHost = host(devin.file, () => [], []);
+          const runner = new DevinManagedRunner(root, "known-session", {
+            ...runnerHost,
+            modelCatalog: () => devinModelCatalog(devin.file, runnerHost.environment),
+            turnEnded: () => finished.resolve(),
+          });
+          try {
+            const send = runner.send("Use the selected setting", 0, beforeDispatch, settings);
+            if (response === "contradicted" || response === "rejected") {
+              await expect(send).rejects.toThrow(
+                response === "contradicted" ? refusal : "devin-run-failed",
+              );
+              expect(beforeDispatch).not.toHaveBeenCalled();
+              expect(runner.snapshot()).toMatchObject({ status: "idle", revision: 0 });
+              expect(readFileSync(devin.log, "utf8").trim().split("\n")).toEqual([
+                "load known-session",
+                `config ${response === "rejected" ? "rejected " : ""}${field}=${value}`,
+              ]);
+            } else {
+              await send;
+              await finished.promise;
+              expect(beforeDispatch).toHaveBeenCalledOnce();
+              expect(runner.lastSettings).toMatchObject(applied);
+              expect(readFileSync(devin.log, "utf8").trim().split("\n")).toEqual([
+                "load known-session",
+                `config ${field}=${value}`,
+                "prompt Use the selected setting",
+              ]);
+            }
+          } finally {
+            runner.close();
+          }
+        },
+      );
+    },
+  );
+
+  it("blocks a prompt when the permission reply reports the previous model", async () => {
+    const root = temp();
+    const devin = fakeDevinAcp(root, {
+      independentEffort: false,
+      models: variantModels,
+      configReplies: { mode: { model: "swe-2-high" } },
+    });
+    const runnerHost = host(devin.file, () => [], []);
+    const runner = new DevinManagedRunner(root, "known-session", {
+      ...runnerHost,
+      modelCatalog: () => devinModelCatalog(devin.file, runnerHost.environment),
+    });
+    const beforeDispatch = vi.fn();
+    try {
+      await expect(
+        runner.send("Keep both chosen settings", 0, beforeDispatch, {
+          model: "swe-2",
+          effort: "low",
+          permissionMode: "auto",
+        }),
+      ).rejects.toThrow("unsupported-model");
+      expect(beforeDispatch).not.toHaveBeenCalled();
+      expect(readFileSync(devin.log, "utf8").trim().split("\n")).toEqual([
+        "load known-session",
+        "config model=swe-2-low",
+        "config mode=ask",
+      ]);
+    } finally {
+      runner.close();
+    }
+  });
+
   it("starts a session with its first message and reports the session Devin stored", async () => {
     const root = temp();
     const devin = fakeDevin(root, { sleep: 1 });

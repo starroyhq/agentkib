@@ -1067,8 +1067,8 @@ describe("Claude Remote parity", () => {
     await published();
     expect(
       await screen.findByRole("button", { name: "选择推理强度: Second Claude · 最高" }),
-    ).toBeDisabled();
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    ).toBeEnabled();
+    expect(panel.getByRole("slider")).toBeDisabled();
     expect(state.mutations).toHaveLength(2);
     expect(
       fetcher.mock.calls.some(([url]) => String(url).endsWith("/managed/settings-prepare")),

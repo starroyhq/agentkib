@@ -458,7 +458,7 @@ describe("Codex settings recovery on desktop", () => {
     expect(trigger).toBeEnabled();
     fireEvent.click(trigger);
     const overview = await screen.findByRole("dialog", { name: /^Select reasoning effort/ });
-    expect(within(overview).getByRole("button", { name: "Reset default model" })).toBeEnabled();
+    expect(within(overview).getByRole("button", { name: "Reset default model" })).toBeDisabled();
     expect(screen.queryByText(message)).not.toBeInTheDocument();
     expect(screen.queryByText("unconfirmed-model")).not.toBeInTheDocument();
     expect(state.runSessionAction).not.toHaveBeenCalled();

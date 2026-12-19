@@ -67,6 +67,7 @@ async function fixture({
   claudeLive,
   antigravitySettings,
   codexSettings,
+  devinSettings,
   onSettingsRead,
   onAcpCapabilityRead,
   onSendWait,
@@ -95,6 +96,7 @@ async function fixture({
   };
   antigravitySettings?: Record<string, unknown>;
   codexSettings?: Record<string, unknown>;
+  devinSettings?: Record<string, unknown>;
   onSettingsRead?: () => Promise<void>;
   onAcpCapabilityRead?: () => Promise<void>;
   onSendWait?: (input: HostSessionRequest["host"]["request"]) => Promise<void>;
@@ -196,6 +198,7 @@ async function fixture({
           return antigravitySettings;
         }
         if (session.executionMode === "codex-managed" && codexSettings) return codexSettings;
+        if (session.executionMode === "devin-print" && devinSettings) return devinSettings;
         return { current: { model: "fixture-model" } };
       }
       if (input.operation === "usage") return {};
@@ -213,6 +216,8 @@ async function fixture({
             compact: { available: true },
             ...(codexSettings &&
               session.executionMode === "codex-managed" && { settings: { available: true } }),
+            ...(devinSettings &&
+              session.executionMode === "devin-print" && { settings: { available: true } }),
             ...(antigravitySettings &&
               session.executionMode === "acp-managed" && {
                 settings: { available: true },
@@ -239,6 +244,8 @@ async function fixture({
           revision: session.executionMode === "codex-managed" ? (codexSettings?.revision ?? 4) : 4,
           status: "idle",
           sendEnabled: true,
+          ...(session.executionMode === "devin-print" &&
+            devinSettings && { status: "running", sendEnabled: false, turnId: "devin-turn" }),
           ...(session.executionMode === "claude-managed" && {
             executionLocation: "agentkib",
             ownershipReason: null,
@@ -336,7 +343,10 @@ async function fixture({
     ...(lan ? { lanAddress, allowPlaintext: true } : {}),
   });
 
-  async function device(kind: "full" | "restricted" | "send-only" | "queue-only") {
+  async function device(
+    kind: "full" | "restricted" | "send-only" | "queue-only",
+    settings = antigravitySettings !== undefined,
+  ) {
     let cookie: string | undefined;
     let csrf: string | undefined;
     let bearer: string | undefined;
@@ -403,7 +413,7 @@ async function fixture({
       await approveLegacyBrowser(service, cookie!, {
         send: kind !== "queue-only",
         advancedControl: kind !== "send-only",
-        settings: antigravitySettings !== undefined,
+        settings,
       });
     }
     const paired = await http("/access");
@@ -911,6 +921,50 @@ describe("host session-control admission by provider and device", () => {
       finish.resolve();
       await pending;
     }
+  });
+
+  it("saves Devin next-turn settings while busy with a settings grant and no send grant", async () => {
+    const host = await fixture({
+      devinSettings: {
+        available: true,
+        executionMode: "devin-print",
+        revision: 4,
+        writable: { permissionMode: { available: true } },
+      },
+      async onDispatch(input) {
+        if (input.operation !== "settings") return;
+        return {
+          accepted: true,
+          completed: true,
+          appliesTo: "next-turn",
+          requestId: input.requestId,
+          sessionId: input.sessionId,
+          runtimeBootId: input.runtimeBootId,
+        };
+      },
+    });
+    const noSettings = await host.device("queue-only");
+    const settingsOnly = await host.device("queue-only", true);
+    const selected = { text: undefined, permissionMode: "accept-edits" };
+    const denied = {
+      status: 403,
+      body: { error: "permission_denied", controlOutcome: "not-dispatched" },
+    };
+    expect(
+      await noSettings.control(providers[3], "allowed", "settings", undefined, selected),
+    ).toMatchObject(denied);
+    expect(await settingsOnly.control(providers[3], "allowed", "send")).toMatchObject(denied);
+    expect(host.dispatched).toHaveLength(0);
+
+    expect(
+      await settingsOnly.control(providers[3], "allowed", "settings", undefined, selected),
+    ).toMatchObject({
+      status: 200,
+      body: { accepted: true, completed: true, appliesTo: "next-turn" },
+    });
+    expect(host.dispatched).toMatchObject([
+      { operation: "settings", permissionMode: "accept-edits" },
+    ]);
   });
 
   it.each(["desktop", "paired", "deadline"] as const)(

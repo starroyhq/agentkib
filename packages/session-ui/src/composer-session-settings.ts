@@ -139,7 +139,7 @@ export function composerSettingsWriteLocked({
   online,
   busy,
   stale,
-  live,
+  uncertain,
   feature,
 }: {
   settings?: SessionSettings;
@@ -147,17 +147,10 @@ export function composerSettingsWriteLocked({
   busy: boolean;
   stale: boolean;
   uncertain: boolean;
-  live?: Live;
-  capabilities?: SessionCapabilities;
   feature?: { available: boolean };
 }) {
   return (
-    !online ||
-    busy ||
-    stale ||
-    !settings?.available ||
-    feature?.available !== true ||
-    live?.activity === "compacting"
+    !online || busy || stale || uncertain || !settings?.available || feature?.available !== true
   );
 }
 

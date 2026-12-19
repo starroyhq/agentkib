@@ -1,11 +1,11 @@
-import { isSessionSettingsAction, type SessionAction } from "@agentkib/web-client";
+import type { SessionAction } from "@agentkib/web-client";
 
 export function blockedWhileCompacting(action: SessionAction) {
   return (
     action === "steer" ||
     action === "compact" ||
     action === "delete" ||
-    isSessionSettingsAction(action) ||
+    action === "open-model-picker" ||
     action === "resume" ||
     action === "queue-start" ||
     action === "queue-resume" ||

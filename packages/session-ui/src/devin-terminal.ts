@@ -11,6 +11,8 @@ export const DEVIN_TURN_REASONS: readonly string[] = [
   // A CLI too old to run over ACP with its own login.
   "devin-cli-update-required",
   "devin-run-failed",
+  "unsupported_permission_mode",
+  "unsupported-service-tier",
   // Devin's process ended without anyone stopping the turn.
   "devin-run-stopped",
   "devin-session-not-found",

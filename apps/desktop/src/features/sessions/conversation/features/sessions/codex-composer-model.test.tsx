@@ -256,7 +256,7 @@ describe("Codex composer quick model settings", () => {
     expect(state.client.sessionSettings).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps the native follower model label visible and disabled while running", async () => {
+  it("keeps the native follower model readable and its writes disabled while running", async () => {
     state = {
       ...state,
       live: { ...state.live!, status: "running" },
@@ -271,13 +271,12 @@ describe("Codex composer quick model settings", () => {
     render(<SessionComposerControls session={state} {...props} />);
     const trigger = await screen.findByRole("button", { name: /Select reasoning effort: Sol/ });
     expect(trigger).toHaveTextContent(/^Sol High$/);
-    expect(trigger).toBeDisabled();
-    fireEvent.click(trigger);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await act(async () => fireEvent.click(trigger));
+    expect(screen.getByRole("slider")).toBeDisabled();
     expect(state.runSessionAction).not.toHaveBeenCalled();
   });
 
-  it("keeps controls disabled during a turn and uses the field grants once idle", async () => {
+  it("keeps unverified writes disabled during a turn and uses the field grants once idle", async () => {
     state.live = { ...state.live!, executionMode: "codex-managed", status: "running" };
     settings.current = { ...settings.current, mode: "default", policyId: "first-policy" };
     settings.writable.serviceTier = { available: false };
@@ -301,10 +300,17 @@ describe("Codex composer quick model settings", () => {
     const view = render(<SessionComposerControls session={state} {...props} />);
 
     const model = await screen.findByRole("button", { name: /Select reasoning effort: Sol/ });
-    expect(model).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Execution policy: First policy/ })).toBeDisabled();
-    fireEvent.click(model);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await act(async () => fireEvent.click(model));
+    expect(screen.getByRole("slider")).toBeDisabled();
+    await act(async () => fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" }));
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: /Execution policy: First policy/ })),
+    );
+    expect(screen.getByRole("menuitem", { name: "Second policy" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    await act(async () => fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" }));
     expect(state.runSessionAction).not.toHaveBeenCalled();
     state = { ...state, live: { ...state.live!, status: "idle" } };
     view.rerender(<SessionComposerControls session={state} {...props} />);

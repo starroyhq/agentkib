@@ -8,6 +8,8 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 
+import { projectedExecutionMode, settingsAgentForCurrentSession } from "./agents/session-settings";
+
 export function capabilityAccessBinding(access: Access | undefined) {
   return JSON.stringify([
     access?.status,

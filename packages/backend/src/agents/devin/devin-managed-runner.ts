@@ -380,6 +380,7 @@ const OWN_REASONS = new Set([
   "unsupported-model",
   "unsupported-effort",
   "unsupported-service-tier",
+  "unsupported_permission_mode",
 ]);
 
 /** Why a turn could not run or failed, in the reason codes clients explain. */
@@ -393,6 +394,12 @@ export function devinAcpFailure(error: unknown): string {
 }
 
 type DevinOptionId = "model" | "thought_level" | "speed" | "mode";
+const devinSettingRefusal: Record<DevinOptionId, string> = {
+  model: "unsupported-model",
+  thought_level: "unsupported-effort",
+  speed: "unsupported-service-tier",
+  mode: "unsupported_permission_mode",
+};
 type DevinOption = { current?: string; preferred?: string; choices: ReadonlySet<string> };
 type DevinConfig = Partial<Record<DevinOptionId, DevinOption>>;
 type DevinModelControls = {
@@ -951,8 +958,12 @@ export class DevinManagedRunner {
     // An option change can reset other settings. Only the latest native readback confirms mode.
     let confirmedMode = config.mode?.current;
     let catalog = emptyDevinModelCatalog();
+    const selected = new Map<DevinOptionId, string>();
+    const contradicted = new Set<DevinOptionId>();
     const set = async (id: DevinOptionId, value: string) => {
       const verify = id === "mode" && confirmPermission;
+      selected.set(id, value);
+      contradicted.delete(id);
       if ((verify ? confirmedMode : config[id]?.current) === value) return;
       let result: Record<string, unknown>;
       try {
@@ -966,15 +977,15 @@ export class DevinManagedRunner {
       if (verify && confirmedMode !== value) throw new Error("create-permission-unconfirmed");
       config = updated ?? config;
       const confirmed = updated?.[id];
-      if (confirmed?.current && confirmed.current !== value && confirmed.choices.size) {
-        const reason = {
-          model: "unsupported-model",
-          thought_level: "unsupported-effort",
-          speed: "unsupported-service-tier",
-          mode: "devin-run-failed",
-        }[id];
-        throw new Error(reason);
+      // A reply can report a previous selection as well. A later omission does not resolve
+      // a known conflict, and available choices do not certify which setting was applied.
+      for (const [field, desired] of selected) {
+        const actual = updated?.[field]?.current;
+        if (actual === undefined) continue;
+        if (actual === desired) contradicted.delete(field);
+        else contradicted.add(field);
       }
+      if (contradicted.has(id)) throw new Error(devinSettingRefusal[id]);
       // Some acknowledgements do not repeat options. Keep the acknowledged value in that case.
       if (!confirmed?.current)
         config[id] = { choices: config[id]?.choices ?? new Set(), current: value };
@@ -1034,6 +1045,8 @@ export class DevinManagedRunner {
       }
     }
     if (settings.permissionMode) await set("mode", DEVIN_ACP_MODES[settings.permissionMode]);
+    const [conflict] = contradicted;
+    if (conflict) throw new Error(devinSettingRefusal[conflict]);
     return { settings: confirmedSettings(config), controls: modelControls(config, catalog) };
   }
 

@@ -2,7 +2,12 @@ export type ComposerModelLocale = "zh-CN" | "zh-Hant" | "en-US" | "ja-JP";
 
 export const composerModelCopy = {
   "zh-CN": {
-    writeRefused: { model: "模型不可用", effort: "强度不可用", settings: "设置未保存" },
+    writeRefused: {
+      model: "模型不可用",
+      effort: "强度不可用",
+      settings: "设置未保存",
+      conflict: "设置已更新，请重新选择",
+    },
     retryWrite: "重试",
     speed: "速度",
     efforts: {
@@ -32,7 +37,12 @@ export const composerModelCopy = {
     effortLabel: "推理强度",
   },
   "zh-Hant": {
-    writeRefused: { model: "模型無法使用", effort: "強度無法使用", settings: "設定未儲存" },
+    writeRefused: {
+      model: "模型無法使用",
+      effort: "強度無法使用",
+      settings: "設定未儲存",
+      conflict: "設定已更新，請重新選擇",
+    },
     retryWrite: "重試",
     speed: "速度",
     efforts: {
@@ -66,6 +76,7 @@ export const composerModelCopy = {
       model: "Model unavailable",
       effort: "Effort unavailable",
       settings: "Settings not saved",
+      conflict: "Settings changed. Choose again.",
     },
     retryWrite: "Retry",
     speed: "Speed",
@@ -100,6 +111,7 @@ export const composerModelCopy = {
       model: "モデルを使用できません",
       effort: "強度を使用できません",
       settings: "設定未保存",
+      conflict: "設定が更新されました。もう一度選択してください",
     },
     retryWrite: "再試行",
     speed: "速度",

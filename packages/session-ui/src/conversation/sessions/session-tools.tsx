@@ -30,6 +30,7 @@ import {
 } from "../../agents/session-queue";
 import { ComposerModelPicker } from "../../composer-model-picker";
 import { sessionTurnStatus } from "../../session-turn-status";
+import { activeSettingsEvidence, settingsTurnLocked } from "../../session-settings-access";
 import type { InteractionLocale } from "../../interaction-model";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
@@ -272,14 +273,23 @@ export function SessionTools({
   ]);
   if (!current || !provider?.operations.execution) return null;
   const turnActive = !!sessionTurnStatus(selected, live, current.externalTurn);
-  function enabled(action: SessionAction) {
+  const observedSettings =
+    live?.sessionId === selected && live.settings?.sessionId === selected
+      ? live.settings
+      : undefined;
+  const activeModelSettings = activeSettingsEvidence(live, capabilities, observedSettings);
+  function enabled(action: SessionAction, fields?: ActionFields) {
     return !!(
       access?.experimentalEnabled &&
       !busy &&
       !operation &&
       !session.blocksOutcome?.(action) &&
-      !(action === "settings" && turnActive) &&
-      !(live?.activity === "compacting" && blockedWhileCompacting(action)) &&
+      (action === "settings"
+        ? !turnActive ||
+          (fields
+            ? !settingsTurnLocked(action, fields, live, capabilities, observedSettings, turnActive)
+            : activeModelSettings)
+        : !(live?.activity === "compacting" && blockedWhileCompacting(action))) &&
       (action === "inspect" || action === "resume" || (online && controlReady)) &&
       capabilities?.sessionId === selected &&
       capabilities.features[action]?.available
@@ -308,7 +318,7 @@ export function SessionTools({
     attachments: copy.attachment,
   };
   async function run(action: SessionAction, fields: ActionFields = {}): Promise<boolean> {
-    if (!enabled(action)) return false;
+    if (!enabled(action, fields)) return false;
     setOperation(true);
     try {
       const result = await runSessionAction(action, fields);
@@ -377,10 +387,6 @@ export function SessionTools({
   // A follower write requires a fresh privileged settings read from the current owner.
   const followerModelReadOnly = nativeAppControlsSession(live, selected);
   const limitedModelWritable = enabled("settings") && !followerModelReadOnly;
-  const observedSettings =
-    live?.sessionId === selected && live.settings?.sessionId === selected
-      ? live.settings
-      : undefined;
   const limitedModel: SessionSettings | undefined =
     limitedSettings && options?.available
       ? {
@@ -393,8 +399,16 @@ export function SessionTools({
           selected: observedSettings?.selected,
           defaults: {},
           writable: {
-            model: { available: limitedModelWritable },
-            effort: { available: limitedModelWritable },
+            model: {
+              available:
+                limitedModelWritable &&
+                (!turnActive || observedSettings?.writable.model?.available === true),
+            },
+            effort: {
+              available:
+                limitedModelWritable &&
+                (!turnActive || observedSettings?.writable.effort?.available === true),
+            },
             mode: { available: false },
             serviceTier: { available: false },
             policy: { available: false },
@@ -541,7 +555,7 @@ export function SessionTools({
                   settings={limitedModel}
                   selection={limitedModel?.selected ?? limitedModel?.current}
                   disabled={!limitedModelWritable}
-                  triggerDisabled={turnActive || (!limitedModel && !limitedModelWritable)}
+                  triggerDisabled={!limitedModel && !limitedModelWritable}
                   readOnly={followerModelReadOnly}
                   saving={operation}
                   side="bottom"

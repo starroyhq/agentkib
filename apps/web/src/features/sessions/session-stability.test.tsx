@@ -1144,15 +1144,21 @@ it("uses an accepted DSH state frame to recover settings and dispatches a grante
   server.state.settings = { ...server.state.settings, revision: 2 };
   await act(async () => stream.emit("state", { revision: 2 }));
   expect(settingsReads()).toHaveLength(3);
-  expect(screen.getByRole("button", { name: /DSH Model/ })).toBeDisabled();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: /DSH Model/ }));
+  const dialog = screen.getByRole("dialog");
+  const model = within(dialog);
+  await user.click(model.getByRole("button", { name: "选择模型: DSH Model" }));
+  expect(model.getByRole("button", { name: "DSH Model" })).toBeDisabled();
+  await user.keyboard("{Escape}");
+  expect(dialog).not.toBeInTheDocument();
 
   const mutate = vi.fn(async (_path: string, init?: RequestInit) => {
     const { requestId } = JSON.parse(String(init?.body)) as { requestId: string };
     return json({ accepted: true, requestId, sessionId: "session" });
   });
   server.state.mutation = mutate;
-  const user = userEvent.setup();
-  await user.click(screen.getByRole("button", { name: /执行策略:/ }));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: /执行策略:/ })));
   await user.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "仅可查看" }));
   expect(mutate).toHaveBeenCalledOnce();
   expect(JSON.parse(String(mutate.mock.calls[0]?.[1]?.body))).toMatchObject({

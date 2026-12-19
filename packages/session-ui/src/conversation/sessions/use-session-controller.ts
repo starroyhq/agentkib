@@ -110,7 +110,7 @@ import {
 } from "./session-online-degradation";
 import { useSessionAccessSync } from "./use-session-access-sync";
 import { blockedWhileCompacting } from "./session-activity";
-import { settingsTurnLocked } from "../../session-settings-access";
+import { prepareSettingsAdmission, settingsRejection } from "../../session-settings-access";
 import {
   checkLiveSession,
   matchesPendingApproval,
@@ -211,7 +211,6 @@ import type {
   SettingsNotice,
 } from "./session-controller-types";
 export type { SessionOptions, SettingsNotice } from "./session-controller-types";
-
 export function useSessionController<Words extends ControllerWords>(
   {
     origin: legacyOrigin = "",
@@ -2197,13 +2196,10 @@ export function useSessionController<Words extends ControllerWords>(
       "requestId" | "bootId" | "sessionId" | "expectedRevision"
     > = {},
     draftItems?: OutcomeDraftItems,
-    modelDraftMode?: DraftWrite,
+    draft?: DraftWrite,
   ) {
     const draftAtClick = sendDraftVersion.current?.draft;
-    const modelDraftWrite = !!modelDraftMode;
-    const settingsAction = isSessionSettingsAction(action);
-    const settingsLocked = (state: Live | undefined, grants = capabilities) =>
-      settingsAction && settingsTurnLocked(action, fields, state, grants, selectedAgent);
+    const modelDraftWrite = !!draft;
     const canDismissOwnerWait = (state: Live | undefined) =>
       action === "queue-delete" &&
       !isLan &&
@@ -2218,7 +2214,6 @@ export function useSessionController<Words extends ControllerWords>(
       selection.current !== selected ||
       !access ||
       !live ||
-      settingsLocked(live) ||
       !sessionActionConnectionReady(action, { online, controlReady, capabilities, live, access }) ||
       capabilities?.sessionId !== selected ||
       !capabilities?.features[action]?.available ||
@@ -2226,7 +2221,7 @@ export function useSessionController<Words extends ControllerWords>(
       blocksOutcome(selected, action) ||
       hasWriteRefusal(action)
     ) {
-      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+      if (modelDraftWrite) throw settingsRejection();
       return;
     }
     const input = prepareSessionActionInput(
@@ -2264,7 +2259,7 @@ export function useSessionController<Words extends ControllerWords>(
       forgetPending(scope, requestId);
       if (durableScope.current === scope) durablePending.current = readPending(scope);
     };
-    const settingsContext = settingsAction
+    const settingsContext = isSessionSettingsAction(action)
       ? describeSettingsWrite(action, fields, scope, id, requestId, modelDraftWrite)
       : undefined;
     const reportSettings = (status: SettingsNotice["status"], reason?: string) => {
@@ -2281,7 +2276,6 @@ export function useSessionController<Words extends ControllerWords>(
       else setBusy(false);
     };
     if (settingsContext) {
-      // A desktop window can revisit this session before its settings readback settles.
       if (desktop) setSavingSettingsFor(id);
       reportSettings("writing");
     } else {
@@ -2301,6 +2295,16 @@ export function useSessionController<Words extends ControllerWords>(
         : refresh(false, true));
     }
     const checked = queueAppend ? capabilities : await verifyCapabilities();
+    const { expectedRevision, admission } = await prepareSettingsAdmission(client, [
+      action,
+      fields,
+      draft,
+      modelRevision,
+      live,
+      checked,
+      session,
+      liveValue,
+    ]);
     const next = liveValue.current;
     const ended = action === "steer" && turnControls.steerTurnEnded(live, next, fields.turnId);
     if (
@@ -2329,7 +2333,7 @@ export function useSessionController<Words extends ControllerWords>(
       capabilityAccessBinding(accessRef.current) !== accessBinding ||
       next?.sessionId !== id ||
       (queueAppend ? !currentQueueScope() : next.status !== live.status) ||
-      settingsLocked(next, checked) ||
+      (isSessionSettingsAction(action) && admission !== true) ||
       (dismissingOwnerWait && !canDismissOwnerWait(next)) ||
       (next.activity === "compacting" && blockedWhileCompacting(action)) ||
       !checked?.features[action]?.available ||
@@ -2344,13 +2348,11 @@ export function useSessionController<Words extends ControllerWords>(
           blocksOutcome(id, action) ||
           checked?.features[action]?.reason === "control-outcome-unconfirmed" ||
           checked?.reason === "control-outcome-unconfirmed";
-        // This fork never dispatched, but a concurrent receipt can still fence
-        // the conversation. Do not replace that outcome with this local refusal.
         const reason = ended
           ? "steer-turn-ended"
           : (checked?.features[action]?.reason ?? checked?.reason ?? "session-state-unavailable");
         if (settingsContext && (!desktop || !outcomeUnknown))
-          reportSettings("notDispatched", reason);
+          reportSettings("notDispatched", typeof admission === "string" ? admission : reason);
         else if (!settingsContext)
           setActionUnavailable(outcomeUnknown ? undefined : { binding: capabilityScope, reason });
         if (!settingsContext || outcomeUnknown) {
@@ -2365,7 +2367,7 @@ export function useSessionController<Words extends ControllerWords>(
         }
       }
       releaseAction();
-      if (modelDraftWrite) throw new ApiError(409, "session-state-unavailable", "not-dispatched");
+      if (modelDraftWrite) throw settingsRejection(stillCurrent() ? admission : false);
       return;
     }
     if (action === "settings" && Object.keys(fields).length)
@@ -2374,8 +2376,6 @@ export function useSessionController<Words extends ControllerWords>(
     const perform = (body: SessionActionBody) =>
       dispatchSessionAction(client, sessionAgent, action, body);
     if (settingsContext) {
-      const expectedRevision =
-        (modelDraftWrite ? modelRevision() : undefined) ?? live.revision ?? 0;
       const entry = { requestId, sessionId: id, kind: action, expectedRevision, runtimeBootId };
       const matches = verifySettingsReadback(desktop, runtimeBootId, expectedRevision, liveValue);
       const readBack = () =>
@@ -2390,7 +2390,7 @@ export function useSessionController<Words extends ControllerWords>(
       try {
         try {
           rememberPending(scope, entry);
-          trackModelDraftReceipt(client, requestId, modelDraftMode);
+          trackModelDraftReceipt(client, requestId, draft);
           durablePending.current = readPending(scope);
         } catch {
           if (desktop || modelDraftWrite)

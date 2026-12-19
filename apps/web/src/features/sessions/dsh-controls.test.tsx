@@ -2,6 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { composerGoalCopy, SessionComposerControls, SessionOperations } from "@agentkib/session-ui";
 import {
@@ -136,7 +137,7 @@ describe("DeepSeek Harness controls", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("keeps model and permission controls gray until the executor becomes idle", async () => {
+  it("allows browsing while the native model and permission writes require idle", async () => {
     const provider = sessionProviderCapabilities("deepseek-harness");
     vi.mocked(state.client.sessionSettings).mockResolvedValue({ ...settings(true), provider });
     state.access = { ...state.access!, status: "approved" };
@@ -153,12 +154,15 @@ describe("DeepSeek Harness controls", () => {
     const permissions = screen.getByRole("button", {
       name: new RegExp(`^${copy.executionPolicy}`),
     });
-    expect(model).toBeDisabled();
-    expect(permissions).toBeDisabled();
-    fireEvent.click(model);
-    fireEvent.click(permissions);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(model);
+    expect(screen.getByRole("dialog")).toBeVisible();
+    await user.keyboard("{Escape}");
+    await act(async () => fireEvent.click(permissions));
+    const readOnly = screen.getByRole("menuitem", { name: /^Read only/i });
+    expect(readOnly).toHaveAttribute("aria-disabled", "true");
+    await user.click(readOnly);
+    await user.keyboard("{Escape}");
     // DSH has no collaboration mode or service tier to offer.
     expect(screen.queryByLabelText(copy.mode)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Fast mode" })).not.toBeInTheDocument();

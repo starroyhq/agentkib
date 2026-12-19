@@ -2230,6 +2230,119 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     },
   );
 
+  it.each(["devin", "antigravity"] as const)(
+    "checks the scope guard before %s upload custody admission on both busy send and queue-add",
+    async (agent) => {
+      const f = await fixture(agent);
+      f.live({ status: "running" });
+
+      const sendUpload = await pinnedUpload(f, "Busy upload", true);
+      const sendRequest = {
+        operation: "send",
+        sessionId: f.sessionId,
+        requestId: sendUpload.requestId,
+        deviceId: "device-a",
+        runtimeBootId: f.queue.bootId,
+        expectedRevision: 4,
+        experimentalEnabled: true,
+        input: sendUpload.input,
+      } as const;
+      const sendGuard = vi.fn(() => {
+        throw new Error("binding-changed");
+      });
+      await expect(
+        f.queue.tryQueueAcpSend(sendRequest, "pinned-acp-upload-send", undefined, sendGuard),
+      ).rejects.toThrow("binding-changed");
+      expect(sendGuard).toHaveBeenCalledOnce();
+      expect(f.queue.list(f.sessionId).data).toEqual([]);
+      expect(
+        readControlReceipt(f.directory, {
+          requestId: sendUpload.requestId,
+          deviceId: "device-a",
+        }),
+      ).toMatchObject({ found: false });
+
+      // Even a tampered upload must not bypass or preempt the scope guard.
+      const tamperedVersion =
+        sendUpload.file.version === "0".repeat(64) ? "1".repeat(64) : "0".repeat(64);
+      const tamperedInput = [sendUpload.input[0], { ...sendUpload.file, version: tamperedVersion }];
+      const tamperedGuard = vi.fn(() => {
+        throw new Error("binding-changed");
+      });
+      await expect(
+        f.queue.tryQueueAcpSend(
+          { ...sendRequest, input: tamperedInput },
+          "tampered-acp-upload-send",
+          undefined,
+          tamperedGuard,
+        ),
+      ).rejects.toThrow("binding-changed");
+      expect(tamperedGuard).toHaveBeenCalledOnce();
+      await expect(
+        f.queue.tryQueueAcpSend(
+          { ...sendRequest, input: tamperedInput },
+          "tampered-acp-upload-send",
+        ),
+      ).rejects.toThrow("attachment_changed");
+
+      const addUpload = await pinnedUpload(f, "Queued upload", false);
+      const tamperedAddVersion =
+        addUpload.file.version === "0".repeat(64) ? "1".repeat(64) : "0".repeat(64);
+      const tamperedAddInput = [
+        addUpload.input[0],
+        { ...addUpload.file, version: tamperedAddVersion },
+      ];
+      const addGuard = vi.fn(() => {
+        throw new Error("binding-changed");
+      });
+      await expect(
+        f.queue.control(
+          {
+            operation: "queue-add",
+            sessionId: f.sessionId,
+            requestId: addUpload.requestId,
+            deviceId: "device-a",
+            expectedRevision: 4,
+            runtimeBootId: f.queue.bootId,
+            experimentalEnabled: true,
+            input: tamperedAddInput,
+          },
+          false,
+          undefined,
+          undefined,
+          addGuard,
+        ),
+      ).rejects.toThrow("binding-changed");
+      expect(addGuard).toHaveBeenCalledOnce();
+      expect(f.queue.list(f.sessionId).data).toEqual([]);
+      expect(
+        readControlReceipt(f.directory, {
+          requestId: addUpload.requestId,
+          deviceId: "device-a",
+        }),
+      ).toMatchObject({ found: false });
+      await expect(
+        f.queue.control({
+          operation: "queue-add",
+          sessionId: f.sessionId,
+          requestId: addUpload.requestId,
+          deviceId: "device-a",
+          expectedRevision: 4,
+          runtimeBootId: f.queue.bootId,
+          experimentalEnabled: true,
+          input: tamperedAddInput,
+        }),
+      ).rejects.toThrow("attachment_changed");
+
+      await expect(
+        f.queue.tryQueueAcpSend(sendRequest, "pinned-acp-upload-send"),
+      ).resolves.toMatchObject({ status: "queued" });
+      expect(f.queue.list(f.sessionId).data).toMatchObject([
+        { text: "Busy upload", hasAttachments: true },
+      ]);
+    },
+  );
+
   it.each([
     null,
     "scheduled-dispatch-refused",

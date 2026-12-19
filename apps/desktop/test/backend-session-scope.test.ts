@@ -193,6 +193,42 @@ describe("pinned send on a runtime without send-scope admission", () => {
     },
   );
 
+  it.each(["send", "queue-add"])(
+    "refuses pinned %s carrying ACP queued attachments before custody or adapter dispatch",
+    async (operation) => {
+      const f = await fixture();
+      const handler = vi.spyOn(WebReadRequests.prototype, "managedControl").mockResolvedValue({
+        accepted: true,
+      });
+      const reply = await f.request(
+        {
+          operation,
+          sessionId: f.sessionId,
+          expectedSendScope,
+          input: [
+            { type: "text", text: "with upload" },
+            {
+              type: "acpAttachment",
+              id: "upload-1",
+              name: "note.txt",
+              mime: "text/plain",
+              size: 3,
+              version: "v1",
+            },
+          ],
+        },
+        scope,
+      );
+
+      expect(reply.result).toBeUndefined();
+      expect(reply.error?.data).toMatchObject({
+        detail: "runtime_unavailable",
+        stage: "not-dispatched",
+      });
+      expect(handler).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     { scope: undefined, value: expectedSendScope, detail: "workspace_not_authorized" },
     {

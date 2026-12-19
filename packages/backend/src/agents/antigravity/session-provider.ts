@@ -75,6 +75,7 @@ import {
 } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
 import { antigravityRecoveryEvidence, reconcileAntigravityReceipt } from "./recovery-ledger";
+import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
 import { antigravityActivityWriter } from "./managed-activity";
 import {
   AntigravityTargets,
@@ -85,17 +86,14 @@ import {
   type AntigravityTarget,
   type LookupTarget,
 } from "./session-target";
-
 type AntigravityExecutor = SessionProviders["antigravity"];
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-
 function requireInteractiveMode(runner: AntigravityManagedRunner): void {
   if (antigravityPermissionRequiresFullAccess(runner.option("mode")))
     throw new AcpUndispatchedError(REMOTE_ERROR_CODES.permissionDenied);
 }
-
 type ControlAttachment = {
   target: LookupTarget;
   expectedRevision: number;
@@ -1141,6 +1139,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     )
       throw new Error("stale-or-disabled-control");
     const writesIdleSession = request.operation === "send" || request.operation === "settings";
+    if (writesIdleSession && target.binding)
+      assertAntigravityUpgradeAdmission(this.host, target.binding);
     if (!before) {
       if (!writesIdleSession) throw new Error("session-not-running");
       if (

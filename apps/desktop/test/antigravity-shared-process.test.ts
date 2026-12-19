@@ -388,7 +388,7 @@ it("fences a killed shared group until late exit, then dispatches on the same ho
       ...session.lease,
       state: "active",
     });
-    await expect(f.processOwner.connect(target)).rejects.toMatchObject({ reason: "operation_busy" });
+    await expect(f.processOwner.connect(target)).rejects.toMatchObject({ reason: "operation-busy" });
     f.groupExit();
     await vi.advanceTimersByTimeAsync(15_000);
     expect(readSharedSlotLease(dataDir, authBase)).toMatchObject({

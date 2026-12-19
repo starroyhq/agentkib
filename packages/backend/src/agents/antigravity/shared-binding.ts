@@ -1,10 +1,12 @@
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { macProcessExecutableIdentity } from "../../mac-owned-process-tree";
+import { managedSessionHasUnknownCommands } from "../../managed-ledger";
 import { readSharedSlotLease } from "../../sessions/shared-slot-leases";
 import { canonicalize } from "../../paths";
 import { userHome } from "../../mcp-config-read";
 import {
+  listActiveManagedBindings,
   managedBindingHostId,
   registerSharedManagedBinding,
   readManagedBinding,
@@ -52,6 +54,28 @@ export class AntigravitySharedBindings {
   source(binding: Pick<ManagedBinding, "storageScope" | "slotId"> | undefined) {
     if (binding?.storageScope === "shared-slot" && binding.slotId)
       return sharedAntigravityStore(this.host.environment, this.host.dataDir, binding.slotId);
+  }
+
+  /** A new shared session cannot start while an existing binding has an unconfirmed write. */
+  hasUnconfirmedWorkspaceWork(workspaceId: string): boolean {
+    let afterSessionId: string | undefined;
+    for (;;) {
+      const page = listActiveManagedBindings(this.host.dataDir, {
+        hostId: managedBindingHostId(this.host.store.sessions.identitySalt()),
+        provider: "antigravity",
+        workspaceId,
+        ...(afterSessionId ? { afterSessionId } : {}),
+        limit: 200,
+      });
+      if (
+        page.bindings.some(({ sessionId }) =>
+          managedSessionHasUnknownCommands(this.host.dataDir, sessionId),
+        )
+      )
+        return true;
+      if (!page.nextSessionId || page.nextSessionId === afterSessionId) return false;
+      afterSessionId = page.nextSessionId;
+    }
   }
 
   recoverableProcess = (pid: number, executable: string): boolean => {

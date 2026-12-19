@@ -18,7 +18,12 @@ import { BACKEND_INITIALIZE } from "../../../packages/backend/src/migration";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
-import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
+import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
+import {
+  claimManagedCommand,
+  dispatchManagedCommand,
+  openManagedLedger,
+} from "../../../packages/backend/src/managed-ledger";
 import {
   listActiveManagedBindings,
   managedBindingHostId,
@@ -354,4 +359,28 @@ it("filters a retired CLI session even if native discovery returns its App alias
   ).toEqual([]);
   expect(list).toHaveBeenCalled();
   expect(existsSync(f.nativeFile)).toBe(true);
+});
+
+it("detects an unconfirmed active binding before a new shared session starts", () => {
+  const f = antigravityBindingReconciliationFixture();
+  expect(registerManagedBinding(f.dataDir, f.binding).status).toBe("created");
+  f.withStore((store) => {
+    const shared = new AntigravitySharedBindings({
+      dataDir: f.dataDir,
+      environment: { HOME: f.home },
+      store,
+      sessions: { antigravityControlExecutable: () => "/synthetic/agy" },
+    });
+    expect(shared.hasUnconfirmedWorkspaceWork(f.binding.workspaceId)).toBe(false);
+    claimManagedCommand(
+      f.dataDir,
+      "unknown-request",
+      f.binding.sessionId,
+      "synthetic-fingerprint",
+      "device",
+      { operation: "send" },
+    );
+    dispatchManagedCommand(f.dataDir, "unknown-request");
+    expect(shared.hasUnconfirmedWorkspaceWork(f.binding.workspaceId)).toBe(true);
+  });
 });

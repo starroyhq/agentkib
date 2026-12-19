@@ -364,7 +364,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       antigravityPermissionRequiresFullAccess(request.permissionMode)
     )
       return result("not-dispatched", { reason: REMOTE_ERROR_CODES.permissionDenied });
-
     const useShared = this.#shared.supportsCreate;
     const refusal = await this.#writerRefusal(true, useShared);
     if (refusal) return result("not-dispatched", { reason: refusal });
@@ -379,6 +378,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         reason: reason === "antigravity-cli-unavailable" ? reason : "workspace-unavailable",
       });
     }
+    if (useShared && this.#shared.hasUnconfirmedWorkspaceWork(request.workspaceId))
+      return result("not-dispatched", { reason: "control-outcome-unconfirmed" });
     const prior = claimManagedCommand(
       this.host.dataDir,
       request.requestId,
@@ -566,7 +567,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
     }
   }
-
   request<Request extends SessionProviderRequest>(
     request: Request,
   ): Promise<SessionProviderResponse<Request["operation"]>>;

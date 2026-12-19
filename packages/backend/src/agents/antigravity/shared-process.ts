@@ -55,7 +55,10 @@ export type AntigravitySharedProcessOptions = {
   launchRevision?: () => number | undefined;
 };
 export type AntigravitySharedProcessHost = {
-  lock(authBase: string, dataDir: string): {
+  lock(
+    authBase: string,
+    dataDir: string,
+  ): {
     unlock: () => void;
     ownershipExisted: boolean;
     assertCurrent?(): void;
@@ -774,6 +777,12 @@ export class AntigravitySharedProcess {
       }
     };
 
+    const settleAfterGroupExit = () => {
+      // `afterExit` is already gated by ACP's process-group probe. Keep this
+      // callback separate from child `close` so no caller can bypass that proof.
+      settleExit();
+    };
+
     const watchGroup = () => {
       groupWatchTimer = undefined;
       const current = this.#current;
@@ -830,7 +839,10 @@ export class AntigravitySharedProcess {
         )
           throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
         try {
-          const mustTerminate = sameProcess || observed.kind === "gone";
+          // A retired lease whose recorded process is already gone needs no
+          // second signed launch probe. Only terminate a positively matching
+          // live process before starting its successor.
+          const mustTerminate = sameProcess;
           if (
             (mustTerminate && !(await this.host.terminate(previous.process, this.options))) ||
             (previous.state === "active" &&
@@ -867,7 +879,7 @@ export class AntigravitySharedProcess {
         this.options,
         antigravitySharedSlotPath(dataDir, slotId),
         {
-          onExit: settleExit,
+          onExit: settleAfterGroupExit,
           signature: (outcome, started) =>
             traceAntigravitySharedProcess(
               { stage: "signature", outcome },

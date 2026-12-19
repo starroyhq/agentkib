@@ -359,6 +359,34 @@ abstract final class AgentKibRemoteContract {
           "description": "The send scope captured when the user chose to send or queue the message.",
         },
       },
+      "\$defs": {
+        "SendScope": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "workspaceId",
+            "runtimeBootId",
+            "bindingId",
+          ],
+          "properties": {
+            "workspaceId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+            },
+            "runtimeBootId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+            },
+            "bindingId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+            },
+          },
+        },
+      },
     },
     "schema": {
       "type": "object",

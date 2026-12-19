@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { checkContractSchemaRefs } from "./check-contract-schema-refs.mjs";
 import { checkRemoteErrorRetry } from "./check-remote-error-retry.mjs";
 import { sendScopeDart, sendScopeTypeScript } from "./generate-send-scope.mjs";
 import { sessionStateDart } from "./generate-session-state-dart.mjs";
@@ -50,6 +51,7 @@ if (values.base !== undefined) {
   if (!previousErrors) throw new Error("The base commit has no remote error contract.");
 }
 checkRemoteErrorRetry(errorRetryPolicies, errors, previousErrors);
+checkContractSchemaRefs(contract);
 const paths = Object.fromEntries(
   Object.entries(routes.entries).map(([key, { path }]) => [key, path]),
 );

@@ -16,6 +16,18 @@ void main() {
   final accessField =
       AgentKibRemoteContract.remoteSendScopeContract['accessField'];
   final liveField = AgentKibRemoteContract.remoteSendScopeContract['liveField'];
+  final requestFields = fields(
+    AgentKibRemoteContract.remoteSendScopeContract['requestFields'],
+  );
+  final expectedRef =
+      fields(fields(requestFields['properties'])['expectedSendScope'])['\$ref']
+          as String?;
+  final defs = fields(requestFields['\$defs']);
+  if (expectedRef != '#/\$defs/SendScope' ||
+      jsonEncode(defs['SendScope']) !=
+          jsonEncode(AgentKibRemoteContract.remoteSendScopeContract['schema'])) {
+    throw StateError('Send scope requestFields \$ref did not resolve locally');
+  }
 
   final legacy = fields(samples['legacy']);
   if (fields(legacy['access']).containsKey(accessField) ||

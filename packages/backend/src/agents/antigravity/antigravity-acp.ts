@@ -1220,11 +1220,13 @@ export class AntigravityAcp {
         if (beforeDispatch) throw new AcpUndispatchedError("attachments_too_large");
         throw new Error("Outgoing ACP frame exceeds limit");
       }
-      remaining = Math.min(
-        this.options.timeout ?? 10_000,
-        (this.options.deadline ?? Infinity) - performance.now(),
-        this.#operationDeadline - performance.now(),
+      const now = performance.now();
+      const deadline = Math.min(
+        now + (this.options.timeout ?? 10_000),
+        this.options.deadline ?? Infinity,
+        this.#operationDeadline,
       );
+      remaining = deadline - now;
       if (remaining <= 0) {
         if (this.#shared) throw new AcpUndispatchedError("operation-busy");
         const error = timeoutError();
@@ -1234,7 +1236,7 @@ export class AntigravityAcp {
       const permit = beforeDispatch
         ? issueAntigravityWritePermit(
             beforeDispatch,
-            performance.now() + remaining,
+            deadline,
             (reason) => new AcpUndispatchedError(reason),
           )
         : undefined;

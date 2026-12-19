@@ -20,7 +20,6 @@ import {
   type AcpPromptAttachmentSupport,
   type QueuedAcpDispatch,
 } from "../../acp-prompt-attachments";
-import type { ContextUsage } from "../../context-usage";
 import type { WorkerRestartRequest } from "../../orchestration-service";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
 import {
@@ -667,7 +666,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         let promptAttachments: AcpPromptAttachmentSupport | undefined;
         if (attachments && canAttach) {
           if (current) promptAttachments = current.client.compatibility?.promptAttachments;
-          // Losing the active transport must not turn a running draft into an idle probe.
           else if (!cached?.runner.policyActiveTurn)
             promptAttachments = await this.#options.probeAttachments(
               executable,

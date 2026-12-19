@@ -4,7 +4,7 @@ import { REMOTE_ERROR_CODES, type ConversationReadResult } from "@agentkib/runti
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
-  acpAttachmentFeature,
+  acpAttachmentFeatureFor,
   prepareAcpPrompt,
   type QueuedAcpDispatch,
 } from "../../acp-prompt-attachments";
@@ -977,28 +977,24 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     const unsupported = { available: false, reason: "unsupported-operation" };
     const canControl = experimental && !this.management.isManaging(request.sessionId);
     const canSend = canControl && live.sendEnabled === true;
-    const canDraft =
-      canControl && (live.status === "running" || live.status === "waiting-approval");
+    const canDraft = canControl && ["running", "waiting-approval"].includes(String(live.status));
+    const attachmentFeature = acpAttachmentFeatureFor(
+      canSend || canDraft,
+      reason ?? "session-busy",
+      await this.#runners.get(request.sessionId)?.runner.promptAttachmentSupport(live.turnId),
+    );
     const features = {
       send: canSend ? { available: true } : { available: false, reason: reason ?? "session-busy" },
       ...(request.operation === "capabilities" &&
         (await this.management.features(request.sessionId, experimental))),
       ...(request.operation === "capabilities" && {
-        attachments:
-          canSend || canDraft
-            ? acpAttachmentFeature(
-                await this.#runners
-                  .get(request.sessionId)
-                  ?.runner.promptAttachmentSupport(live.turnId),
-              )
-            : { available: false, reason: reason ?? "session-busy" },
+        attachments: attachmentFeature,
       }),
       stop:
         experimental && live.stopEnabled === true
           ? { available: true }
           : { available: false, reason: reason ?? "session-not-running" },
       "settings-state": { available: live.status !== "unsupported" },
-      // Host workspace browsing has no native resource-attachment support.
       resources: { available: live.status !== "unsupported" },
       files: { available: live.status !== "unsupported" },
       context: unsupported,
@@ -1116,7 +1112,6 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
       queued?.verify(request.input ?? []);
       beforeNativeDispatch?.();
-      // A command can become unconfirmed while we look up the requested settings.
       if (
         request.operation === "settings" &&
         managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId)
@@ -1207,7 +1202,6 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       }
       const result = {
         accepted: true,
-        // A settings change is applied when it is saved; the next turn runs with it.
         completed: request.operation === "settings",
         ...(request.operation === "settings" ? { appliesTo: "next-turn" } : {}),
         sessionId: request.sessionId,

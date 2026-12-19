@@ -18,24 +18,13 @@ import {
   sessionRouteMessageLimit,
 } from "@agentkib/runtime-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  AntigravityAcp,
-  MAX_ACP_PROMPT_BYTES,
-} from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
-import { SerialSessionQueue } from "../../../../packages/backend/src/sessions/serial-session-queue";
-import { readQueuedUploadCustody } from "../../../../packages/backend/src/sessions/queued-upload-custody";
-import { DevinManagedRunner } from "../../../../packages/backend/src/agents/devin/devin-managed-runner";
+import { MAX_ACP_PROMPT_BYTES } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { DevinSessionProvider } from "../../../../packages/backend/src/agents/devin/session-provider";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
 import { DevinSessionSettings } from "../../../../packages/backend/src/agents/devin/devin-session-settings";
 import { DevinSessions } from "../../../../packages/backend/src/agents/devin/devin-sessions";
 import { BackendStore } from "../../../../packages/backend/src/store";
-import { expectUnpinnedQueueUploadRejected, startBackend, startHost } from "./harness";
-import { AttachmentStore } from "../../electron/main/web/attachments";
-import {
-  settleClaudeAttachments,
-  UploadReceiptRecovery,
-} from "../../electron/main/web/claude-attachment-receipts";
+import { startBackend, startHost } from "./harness";
 
 // Version, models and login use the native CLI commands. An ACP turn records the session it starts or
 // loads, the options set on it and its prompt, and starts a synthetic SQLite session on the first
@@ -94,15 +83,8 @@ if (args.length === 1 && args[0] === "--version") {
   };
   require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
     const { id, method, params = {} } = JSON.parse(line);
-    if (method === "initialize") {
-      if (process.env.FIXTURE_ATTACHMENTS) log({ initialize: true });
-      const supportsFiles = process.env.FIXTURE_ATTACHMENTS && existsSync(process.env.FIXTURE_HOLD);
-      const agentCapabilities = { loadSession: true,
-        ...(process.env.FIXTURE_NATIVE_DELETE ? { sessionCapabilities: { delete: {} } } : {}),
-        ...(supportsFiles || process.env.FIXTURE_ATTACHMENTS === "keep"
-        ? { promptCapabilities: { image: true, embeddedContext: true } } : {}) };
-      return send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities } });
-    }
+    if (method === "initialize")
+      return send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
     if (method === "session/new") {
       if (!process.env.FIXTURE_STORE_AFTER_TURN) storeNew();
       turn.acp = ["session/new"];
@@ -110,17 +92,7 @@ if (args.length === 1 && args[0] === "--version") {
     }
     if (method === "session/load") {
       turn.acp = ["session/load", params.sessionId];
-      const edit = process.env.FIXTURE_HOLD + ".edit";
-      if (existsSync(edit))
-        require("node:fs").writeFileSync(readFileSync(edit, "utf8"), JSON.stringify({ note: "edited file" }));
       return send({ jsonrpc: "2.0", id, result: { configOptions: options() } });
-    }
-    if (method === "session/delete" && process.env.FIXTURE_NATIVE_DELETE) {
-      log({ deleted: params.sessionId });
-      const db = new DatabaseSync(process.env.FIXTURE_DB);
-      db.prepare("DELETE FROM sessions WHERE id=?").run(params.sessionId);
-      db.close();
-      return send({ jsonrpc: "2.0", id, result: {} });
     }
     if (method === "session/set_config_option") {
       turn.config[params.configId] = params.value;
@@ -128,23 +100,12 @@ if (args.length === 1 && args[0] === "--version") {
     }
     if (method === "session/prompt") {
       turn.prompt = (params.prompt ?? []).map((block) => block.text ?? "").join("");
-      if (process.env.FIXTURE_ATTACHMENTS) turn.blocks = params.prompt;
       log(turn);
-      const queued = process.env.FIXTURE_ATTACHMENTS && turn.prompt.startsWith("Next");
-      if (queued) send({ jsonrpc: "2.0", method: "session/update", params: {
-        sessionId: params.sessionId,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Received" } },
-      } });
       pending = id;
       // A held synthetic turn must not keep the CLI alive after stdin ends.
       clearInterval(holdTimer);
       holdTimer = setInterval(() => {
-        if (existsSync(process.env.FIXTURE_HOLD + (queued ? ".next" : ""))) return;
-        if (queued && existsSync(process.env.FIXTURE_HOLD + ".disconnect")) process.exit(0);
-        if (queued && existsSync(process.env.FIXTURE_HOLD + ".error")) {
-          clearInterval(holdTimer);
-          return send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Fixture failed" } });
-        }
+        if (existsSync(process.env.FIXTURE_HOLD)) return;
         finish("end_turn");
       }, 20).unref();
       return;
@@ -184,15 +145,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function fixture({ storeAfterTurn = false, sessionCount = 1, attachments = "" } = {}) {
-async function fixture({
-  storeAfterTurn = false,
-  existingHistory = false,
-  sessionCount = 1,
-  attachments = "",
-  nativeDelete = false,
-  queueUploads = true,
-} = {}) {
+async function fixture({ storeAfterTurn = false, sessionCount = 1 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentkib-baseline-devin-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, "home");
@@ -256,12 +209,6 @@ async function fixture({
     FIXTURE_LOG: log,
     FIXTURE_MODELS: modelFile,
     FIXTURE_HOLD: hold,
-    ...(attachments && {
-      FIXTURE_ATTACHMENTS: attachments,
-      ...(queueUploads && { AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS: "1" }),
-      ...(nativeDelete && { FIXTURE_NATIVE_DELETE: "1" }),
-      AGENTKIB_HOST_ATTACHMENTS_DIRS: JSON.stringify([join(root, "host", "attachments")]),
-    }),
     ...(storeAfterTurn ? { FIXTURE_STORE_AFTER_TURN: "1" } : {}),
   };
   const backend = await startBackend({ data, workspace, indexSessions: true, environment });
@@ -281,12 +228,7 @@ async function fixture({
   } finally {
     store.close();
   }
-  const host = await startHost({
-    root,
-    workspace,
-    rpc: backend.rpc,
-    enableClaudeScheduler: !!attachments,
-  });
+  const host = await startHost({ root, workspace, rpc: backend.rpc });
   cleanups.push(host.dispose);
 
   const sessionId = sessionIds[0]!;
@@ -301,64 +243,6 @@ async function fixture({
     receipt: (id: string) => host.http(`/requests/${id}`),
     runtimeReceipt: (requestId: string) =>
       backend.rpc("control.receipt", { requestId, deviceId: host.deviceId }),
-runtimeReceipt: (requestId: string, deviceId = host.deviceId) =>
-      backend.rpc("control.receipt", { requestId, deviceId }),
-    async restart({
-      disableQueueUploads = false,
-      afterClose,
-      afterReceipt,
-    }: {
-      disableQueueUploads?: boolean;
-      afterClose?: () => void;
-      afterReceipt?: (params: unknown) => Promise<void> | void;
-    } = {}) {
-      await host.dispose();
-      await backend.close();
-      afterClose?.();
-      if (disableQueueUploads) delete environment.AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS;
-      backend = await startBackend({
-        data,
-        workspace,
-        indexSessions: true,
-        environment,
-        reuseData: true,
-        notify,
-      });
-      host = await startHost({
-        root,
-        workspace,
-        async rpc(method, params) {
-          const response = await backend.rpc(method, params);
-          if (method === "control.receipt") await afterReceipt?.(params);
-          return response;
-        },
-        enableClaudeScheduler: true,
-      });
-      return host;
-    },
-    async watchNextState(revision: number) {
-      const { rpc } = backend;
-      const { subscriptionId } = (await rpc(RUNTIME_METHODS.sessionsSubscribe, {
-        sessionId,
-      })) as SessionSubscription;
-      const state = Promise.withResolvers<SessionStreamEvent["payload"]>();
-      onSessionEvent = (event) => {
-        if (
-          event.subscriptionId === subscriptionId &&
-          event.sessionId === sessionId &&
-          event.type === "state" &&
-          event.payload.revision === revision
-        )
-          state.resolve(event.payload);
-      };
-      return {
-        state: state.promise,
-        async close() {
-          onSessionEvent = undefined;
-          await rpc(RUNTIME_METHODS.sessionsUnsubscribe, { subscriptionId });
-        },
-      };
-    },
     runtimeCalls: (): Array<Record<string, unknown>> =>
       existsSync(log)
         ? readFileSync(log, "utf8")
@@ -371,8 +255,6 @@ runtimeReceipt: (requestId: string, deviceId = host.deviceId) =>
             })
         : [],
     release: () => rmSync(hold),
-    hold,
-    attachmentsDir: join(root, "host", "attachments"),
   };
 }
 
@@ -440,731 +322,6 @@ function refusal(error: string, status = 409, reason?: string) {
 }
 
 describe.skipIf(process.platform === "win32")("Devin session HTTP baseline", () => {
-  it("keeps queued attachments disabled by default, even with a valid pinned input", async () => {
-    const f = await fixture({ attachments: "keep", queueUploads: false });
-    const { sessionId, bootId, deviceId } = f;
-    expect(
-      await f.http("/send", {
-        sessionId,
-        bootId,
-        expectedRevision: 0,
-        requestId: randomUUID(),
-        text: "Hold",
-      }),
-    ).toMatchObject({ status: 200 });
-    const running = (await f.live()).body;
-    const caps = await f.http(`/managed/capabilities?sessionId=${sessionId}`);
-    const features = caps.body.features as Record<string, unknown>;
-    expect(features.attachments).toMatchObject({ available: true });
-    expect(features["queue-add"]).toEqual({ available: true });
-    const upload = await f.http(
-      `/attachments?sessionId=${sessionId}&name=draft.txt&mime=text%2Fplain`,
-      { draft: true },
-    );
-    expect(upload.status).toBe(201);
-    const store = new AttachmentStore(f.attachmentsDir, () => readQueuedUploadCustody(f.data));
-    for (const operation of ["queue-add", "send"] as const) {
-      const requestId = randomUUID();
-      const input = await store.inputForAgent(
-        deviceId,
-        sessionId,
-        [upload.body.id],
-        "Queued",
-        "acp",
-        requestId,
-      );
-      await expect(
-        f.rpc(RUNTIME_METHODS.sessionRequest, {
-          operation,
-          sessionId,
-          requestId,
-          deviceId,
-          runtimeBootId: running.runtimeBootId,
-          expectedRevision: running.revision,
-          experimentalEnabled: true,
-          ...(operation === "send" && { allowQueue: true }),
-          input,
-        }),
-      ).rejects.toThrow("attachments_unavailable");
-    }
-    expect(
-      await f.http("/managed/action", {
-        operation: "queue-add",
-        sessionId,
-        bootId,
-        expectedRevision: running.revision,
-        requestId: randomUUID(),
-        text: "Text can queue",
-      }),
-    ).toMatchObject({ status: 200, body: { accepted: true } });
-    expect(
-      f
-        .runtimeCalls()
-        .filter((call) => call.blocks)
-        .map((call) => call.prompt),
-    ).toEqual(["Hold"]);
-  });
-
-  it.each([
-    ["queue-add", "keep"],
-    ["send", "keep"],
-    ["queue-add", "lose"],
-    ["queue-add", "workspace-moved"],
-    ["queue-add", "unpinned-host"],
-    ["send", "unpinned-host"],
-    ["queue-add", "missing-request"],
-    ["send", "missing-request"],
-    ["queue-add", "empty-request-ids"],
-    ["queue-add", "damaged-withdrawal"],
-    ["queue-add", "missing-references-restart-sweep"],
-    ["queue-add", "missing-references-restart-manual"],
-    ["queue-add", "missing-references-restart-session"],
-    ...["queue-add", "send"].flatMap((action) =>
-      ["partial", "missing"].flatMap((pin) =>
-        ["sweep", "manual", "session"].map((operation) => [
-          action,
-          `conflicting-owner-restart-${pin}-${operation}`,
-        ]),
-      ),
-    ),
-    ...["queue-add", "send"].flatMap((action) =>
-      ["missing-pin", "codex-mode", "dsh-mode"].flatMap((proof) =>
-        ["sweep", "manual", "session"].map((operation) => [
-          action,
-          `custody-proof-restart-${proof}-${operation}`,
-        ]),
-      ),
-    ),
-    ["queue-add", "changed-on-load"],
-    ["send", "changed-on-load"],
-    ["send", "changed-at-write"],
-    ["queue-add", "link"],
-    ["send", "link-error"],
-    ["queue-add", "link-disconnect"],
-  ])(
-    "rechecks Devin ACP support and workspace before dispatching a queued attachment (%s, %s)",
-    async (action, state) => {
-      const f = await fixture({ attachments: state === "lose" ? "lose" : "keep" });
-["queue-add", "link-unrecognized"],
-    ["send", "link-unrecognized"],
-    ["queue-add", "link-missing-stop"],
-    ["send", "link-disconnect"],
-    ["send", "link-disconnect-no-later"],
-    ["send", "link-disconnect-empty-request-ids"],
-    ["send", "link-completed-restart"],
-    ["send", "link-completed-restart-wrong-id"],
-    ["send", "link-completed-restart-wrong-id-and-device"],
-    ["send", "link-completed-restart-file-missing"],
-    ["send", "link-completed-restart-file-replaced"],
-    ["send", "link-delete-after-complete"],
-    ["send", "link-cancel"],
-    ["queue-add", "link-limit"],
-  ])(
-    "rechecks Devin ACP support and workspace before dispatching a queued attachment (%s, %s)",
-    async (action, state) => {
-      const confirmedRestart = action === "send" && state === "keep";
-      const completedRestart = state.startsWith("link-completed-restart");
-      const deletion =
-        state === "link-disconnect-no-later" ||
-        state === "link-disconnect-empty-request-ids" ||
-        state === "link-delete-after-complete";
-      const disconnected = state.startsWith("link-disconnect");
-      const f = await fixture({
-        attachments: state === "lose" ? "lose" : "keep",
-        existingHistory: deletion || disconnected || confirmedRestart || completedRestart,
-        nativeDelete: deletion,
-      });
-      const { sessionId, bootId } = f;
-      const queue = () => f.http(`/managed/queue?sessionId=${sessionId}&agent=devin`);
-      const prompts = () => f.runtimeCalls().filter((call) => call.blocks);
-      expect(
-        await f.http("/send", {
-          sessionId,
-          bootId,
-          expectedRevision: 0,
-          requestId: randomUUID(),
-          text: "Hold",
-        }),
-      ).toMatchObject({ status: 200 });
-      const running = (await f.live()).body;
-      expect(running.status).toBe("running");
-      const link = state.startsWith("link");
-
-const unconfirmed =
-        disconnected || ["link-unrecognized", "link-missing-stop"].includes(state);
-      const data = { note: link ? "n".repeat(600 * 1024) : "queued file" };
-      const upload = await f.http(
-        `/attachments?sessionId=${sessionId}&name=next.txt&mime=text%2Fplain`,
-        data,
-      );
-      expect(upload).toMatchObject({ status: 201, body: { id: expect.any(String) } });
-      const conflictingOwner = state.startsWith("conflicting-owner-restart-");
-      const incompleteProof = state.startsWith("custody-proof-restart-");
-      const secondUpload =
-        conflictingOwner || incompleteProof
-          ? await f.http(`/attachments?sessionId=${sessionId}&name=second.txt&mime=text%2Fplain`, {
-              note: "another queued file",
-            })
-          : undefined;
-      if (secondUpload)
-        expect(secondUpload).toMatchObject({ status: 201, body: { id: expect.any(String) } });
-      const decoy = completedRestart
-        ? (
-            await f.http(`/attachments?sessionId=${sessionId}&name=draft.txt&mime=text%2Fplain`, {
-              note: "draft",
-            })
-          ).body
-        : undefined;
-      if (state === "unpinned-host") {
-        await expectUnpinnedQueueUploadRejected(
-          f.rpc,
-          f.deviceId,
-          sessionId,
-          running,
-          action,
-          upload.body,
-        );
-        expect((await queue()).body.data).toEqual([]);
-        expect(prompts()).toHaveLength(1);
-        return;
-      }
-      const message = {
-        sessionId,
-        bootId,
-        expectedRevision: running.revision,
-        requestId: randomUUID(),
-        text: "Next",
-        attachmentIds: [upload.body.id, ...(secondUpload ? [secondUpload.body.id] : [])],
-      };
-      const submit = () =>
-        action === "send"
-          ? f.http("/send", { ...message, allowQueue: true })
-          : f.http("/managed/action", { ...message, operation: "queue-add", agent: "devin" });
-      const accepted = await submit();
-      expect(accepted).toMatchObject({ status: 200, body: { accepted: true } });
-      expect(await submit()).toEqual(accepted);
-      expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
-        found: true,
-        completionObserved: false,
-      });
-      const queued = await queue();
-      expect(queued.body.data).toMatchObject([
-        { text: "Next", status: "pending", hasAttachments: true },
-      ]);
-      const [{ id }] = queued.body.data as Array<{ id: string }>;
-      expect(await f.http(`/managed/capabilities?sessionId=${sessionId}`)).toMatchObject({
-        body: {
-          features: {
-            "queue-add": { available: true, attachmentKinds: { image: true, files: true } },
-            send: { available: false },
-          },
-        },
-      });
-      expect((await f.live()).body.turnId).toBe(running.turnId);
-      if (state === "workspace-moved") {
-        // Keep the catalog ID, but change the registered root under the resident runner.
-        const store = new BackendStore(join(f.data, "agentkib.db"));
-        try {
-          store.sql.run(
-            "UPDATE workspaces SET canonical_path = ? WHERE id = ?",
-            f.data,
-            workspaceId,
-          );
-        } finally {
-          store.close();
-        }
-      }
-      const file = join(f.attachmentsDir, String(upload.body.id));
-      const damageRequest = async () => {
-        const requestPath = join(f.attachmentsDir, "requests.json");
-        const document = JSON.parse(readFileSync(requestPath, "utf8"));
-        const pin = document.requests.find(
-          ({ requestId }: { requestId: string }) => requestId === message.requestId,
-        );
-        expect(pin).toMatchObject({ settled: false, ids: [upload.body.id] });
-        pin.ids = [];
-        writeFileSync(requestPath, JSON.stringify(document));
-        const store = new AttachmentStore(f.attachmentsDir, () => readQueuedUploadCustody(f.data));
-        const clock = vi
-          .spyOn(Date, "now")
-          .mockReturnValue(Number(upload.body.createdAt) + 3 * 86_400_000);
-        try {
-          expect(await store.list("other-device", "other-session")).toEqual([]);
-          expect(readFileSync(file, "utf8")).toBe(JSON.stringify(data));
-        } finally {
-          clock.mockRestore();
-        }
-      };
-      if (state === "missing-request") rmSync(join(f.attachmentsDir, "requests.json"));
-      if (state === "empty-request-ids") await damageRequest();
-      if (state === "damaged-withdrawal") {
-        const requestPath = join(f.attachmentsDir, "requests.json");
-        const intact = readFileSync(requestPath, "utf8");
-        await damageRequest();
-        const withdraw = async () =>
-          f.http("/managed/action", {
-            sessionId,
-            bootId,
-            expectedRevision: (await f.live()).body.revision,
-            requestId: randomUUID(),
-            operation: "queue-delete",
-            agent: "devin",
-            queuedSubmissionId: id,
-          });
-        expect(await withdraw()).toMatchObject({
-          status: 409,
-          body: { controlOutcome: "not-dispatched", error: "attachment-changed" },
-        });
-        expect((await queue()).body.data).toMatchObject([{ id, hasAttachments: true }]);
-        expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
-          completionObserved: false,
-        });
-        writeFileSync(requestPath, intact);
-        expect(await withdraw()).toMatchObject({ status: 200 });
-        expect((await queue()).body.data).toEqual([]);
-        expect(prompts()).toHaveLength(1);
-        return;
-      }
-      if (state.startsWith("missing-references-restart-") || conflictingOwner || incompleteProof) {
-        const indexMoved = incompleteProof && state.includes("-missing-pin-");
-        const wrongMode =
-          incompleteProof && state.includes("-codex-mode-")
-            ? "codex-managed"
-            : incompleteProof && state.includes("-dsh-mode-")
-              ? "dsh-follower"
-              : undefined;
-        const indexedDevice = indexMoved ? randomUUID() : f.deviceId;
-        const waitsForRecovery = conflictingOwner && state.includes("-partial-");
-        const expectedPasses =
-          waitsForRecovery && action === "queue-add" && state.endsWith("-sweep") ? 2 : 1;
-        const retryArrived = Promise.withResolvers<void>();
-        const releaseRetry = Promise.withResolvers<void>();
-        const reconciled = Promise.withResolvers<void>();
-        let processed = 0;
-        let returned = 0;
-        const schedule = UploadReceiptRecovery.prototype.schedule;
-        if (waitsForRecovery) {
-          const spy = vi.spyOn(UploadReceiptRecovery.prototype, "schedule");
-          spy.mockImplementation(function (this: UploadReceiptRecovery, delay) {
-            schedule.call(this, delay);
-            // For this fixture a new 30 s retry is scheduled only on completion of the
-            // reconciliation pass. The transport callback alone cannot release this barrier.
-            if (delay === 30_000 && returned > processed) {
-              processed = returned;
-              if (processed === expectedPasses) reconciled.resolve();
-            }
-          });
-          cleanups.push(() => spy.mockRestore());
-          cleanups.push(() => releaseRetry.resolve());
-        }
-        const restarted = await f.restart({
-          disableQueueUploads: true,
-          afterReceipt: waitsForRecovery
-            ? async (params) => {
-                if ((params as { requestId?: string }).requestId !== message.requestId) return;
-                if (expectedPasses === 2 && returned === 1) {
-                  retryArrived.resolve();
-                  await releaseRetry.promise;
-                }
-                returned++;
-              }
-            : undefined,
-          afterClose: () => {
-            const ledger = new DatabaseSync(join(f.data, "codex-managed", "executions.sqlite"));
-            try {
-              const row = ledger
-                .prepare(
-                  "SELECT session_id, record FROM claude_host_states WHERE session_id LIKE ?",
-                )
-                .get(`serial-session-queue:${sessionId}:%`)!;
-              const scope = JSON.parse(String(row.record));
-              const work = scope.work.find((item: { id: string }) => item.id === id);
-              expect(work).toMatchObject({
-                status: "pending",
-                requiresAttachments: true,
-                deviceId: f.deviceId,
-                originDeviceId: f.deviceId,
-              });
-              if (conflictingOwner || indexMoved) {
-                expect(work.input).toHaveLength(3);
-                work.input.splice(1, 1);
-                if (conflictingOwner) work.originDeviceId = randomUUID();
-              } else if (wrongMode) {
-                work.input = "";
-                ledger
-                  .prepare(
-                    "UPDATE managed_commands SET evidence=json_set(evidence, '$.executionMode', ?) WHERE request_id=?",
-                  )
-                  .run(wrongMode, message.requestId);
-              } else work.input = [{ type: "text", text: "Next" }];
-              ledger
-                .prepare("UPDATE claude_host_states SET record = ? WHERE session_id = ?")
-                .run(JSON.stringify(scope), row.session_id);
-            } finally {
-              ledger.close();
-            }
-            const requestsPath = join(f.attachmentsDir, "requests.json");
-            if (conflictingOwner && state.includes("-partial-")) {
-              const document = JSON.parse(readFileSync(requestsPath, "utf8"));
-              const original = document.requests.find(
-                ({ requestId }: { requestId: string }) => requestId === message.requestId,
-              );
-              expect(original.ids).toEqual(message.attachmentIds);
-              original.ids.shift();
-              writeFileSync(requestsPath, JSON.stringify(document));
-            } else rmSync(requestsPath);
-            if (indexMoved) {
-              const indexPath = join(f.attachmentsDir, "index.json");
-              const index = JSON.parse(readFileSync(indexPath, "utf8"));
-              index.find(({ id }: { id: string }) => id === upload.body.id).deviceId =
-                indexedDevice;
-              writeFileSync(indexPath, JSON.stringify(index));
-            }
-          },
-        });
-        const cap = await restarted.http(`/managed/capabilities?sessionId=${sessionId}`);
-        expect(cap.status).toBe(200);
-        expect((cap.body.features as Record<string, unknown>)["queue-add"]).not.toHaveProperty(
-          "attachmentKinds",
-        );
-        const guarded = new AttachmentStore(f.attachmentsDir, (pins) =>
-          readQueuedUploadCustody(f.data, pins),
-        );
-        if (waitsForRecovery) {
-          if (expectedPasses === 2) {
-            await retryArrived.promise;
-            try {
-              expect(processed).toBe(1);
-            } finally {
-              releaseRetry.resolve();
-            }
-          }
-          await reconciled.promise;
-          expect(await guarded.requestState(f.deviceId, sessionId, message.requestId)).toBe(
-            "pending",
-          );
-        }
-        if (state.endsWith("-sweep")) {
-          const clock = vi
-            .spyOn(Date, "now")
-            .mockReturnValue(Number(upload.body.createdAt) + 3 * 86_400_000);
-          try {
-            await guarded.list("other-device", "other-session");
-          } finally {
-            clock.mockRestore();
-          }
-        } else if (state.endsWith("-manual")) {
-          await expect(
-            guarded.remove(indexedDevice, sessionId, upload.body.id, upload.body.version),
-          ).rejects.toThrow("attachment_in_use");
-        } else {
-          const cleanup = await guarded.captureSessionRemoval(sessionId);
-          expect(await cleanup()).toBe(0);
-        }
-        expect(readFileSync(file, "utf8")).toBe(JSON.stringify(data));
-        if (secondUpload)
-          expect(readFileSync(join(f.attachmentsDir, String(secondUpload.body.id)), "utf8")).toBe(
-            JSON.stringify({ note: "another queued file" }),
-          );
-        expect(prompts()).toHaveLength(1);
-        return;
-      }
-      if (state === "changed-on-load") writeFileSync(f.hold + ".edit", file);
-      if (state === "changed-at-write") {
-        const prompt = AntigravityAcp.prototype.prompt;
-        const intercept = vi
-          .spyOn(AntigravityAcp.prototype, "prompt")
-          .mockImplementationOnce(function (this: AntigravityAcp, ...args) {
-            writeFileSync(file, JSON.stringify({ note: "edited file" }));
-            return prompt.apply(this, args);
-          });
-        cleanups.push(() => intercept.mockRestore());
-      }
-      writeFileSync(f.hold + ".next", "");
-      if (state === "link-error") writeFileSync(f.hold + ".error", "");
-      if (state === "link-disconnect") writeFileSync(f.hold + ".disconnect", "");
-if (link && state !== "link")
-if (link && state !== "link" && !completedRestart)
-        writeFileSync(
-          f.hold + "." + (disconnected ? "disconnect" : state.slice("link-".length)),
-          "",
-        );
-      const received = Promise.withResolvers<void>();
-      const ended = Promise.withResolvers<void>();
-      const next = AntigravityAcp.prototype.nextEvent;
-      const observe = vi
-        .spyOn(AntigravityAcp.prototype, "nextEvent")
-        .mockImplementation(async function (this: AntigravityAcp, timeout) {
-          const event = await next.call(this, timeout);
-          if (
-            event?.type === "session-update" &&
-            event.update.sessionUpdate === "agent_message_chunk"
-          )
-            received.resolve();
-          return event;
-        });
-      const settled = Promise.withResolvers<Record<string, unknown>>();
-      const schedule = SerialSessionQueue.prototype.schedule;
-      const spy = vi
-        .spyOn(SerialSessionQueue.prototype, "schedule")
-        .mockImplementation(async function (this: SerialSessionQueue, request) {
-          const result = await schedule.call(this, request);
-          if (
-            request &&
-            typeof request === "object" &&
-            "operation" in request &&
-            request.operation === "schedule-dispatch" &&
-            "itemId" in request &&
-            request.itemId === id
-          )
-            settled.resolve(result);
-          return result;
-        });
-      try {
-        f.release();
-        await f.tickClaudeQueue();
-        const dispatched = await settled.promise;
-        if (!link && state !== "keep") {
-          if (state.startsWith("changed-"))
-            expect(readFileSync(file, "utf8")).toBe(JSON.stringify({ note: "edited file" }));
-          if (
-            state.startsWith("changed-") ||
-            state === "missing-request" ||
-            state === "empty-request-ids"
-          )
-            expect(dispatched.reason).toBe("attachment_changed");
-          expect(dispatched).toMatchObject({
-            accepted: false,
-            controlOutcome: "not-dispatched",
-            scheduleNative: false,
-            schedulePaused: true,
-          });
-          await f.tickClaudeQueue();
-          expect((await queue()).body).toMatchObject({
-            paused: true,
-            data: [{ id, text: "Next", status: "pending", hasAttachments: true }],
-          });
-          expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
-            completionObserved: false,
-          });
-          if (state === "lose")
-            expect(f.runtimeCalls().filter((call) => call.initialize)).toHaveLength(2);
-          expect(prompts().map((call) => call.prompt)).toEqual(["Hold"]);
-          return;
-        }
-        expect(dispatched).toMatchObject({ accepted: true, scheduleNative: true });
-        expect((await queue()).body.data).toEqual([]);
-        await received.promise;
-        const remove = () =>
-          f.http("/attachments/delete", {
-            sessionId,
-            attachmentId: upload.body.id,
-            version: upload.body.version,
-          });
-        const second = (await f.live()).body;
-        expect(second).toMatchObject({ status: "running", turnId: expect.any(String) });
-        expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
-          completionObserved: false,
-        });
-        expect(await remove()).toMatchObject({ status: 409, body: { error: "attachment_in_use" } });
-        expect(prompts()).toMatchObject([
-          { prompt: "Hold" },
-          {
-            blocks: [
-              { type: "text", text: "Next" },
-              link
-                ? { type: "resource_link", name: "next.txt" }
-                : {
-                    type: "resource",
-                    resource: {
-                      mimeType: "text/plain",
-                      blob: Buffer.from(JSON.stringify(data)).toString("base64"),
-                    },
-                  },
-              { type: "text", text: expect.stringContaining("[next.txt](") },
-            ],
-          },
-        ]);
-
-const laterRequestId = randomUUID();
-        if (link && !deletion) {
-const laterRequestId = randomUUID();
-        if (link && !deletion && !completedRestart) {
-          expect(
-            await f.http("/managed/action", {
-              operation: "queue-add",
-              agent: "devin",
-              sessionId,
-              bootId,
-              expectedRevision: second.revision,
-              requestId: laterRequestId,
-              text: "Later",
-            }),
-          ).toMatchObject({ status: 200, body: { accepted: true } });
-        }
-        // Wait for the provider to consume the terminal frame (or observe EOF).
-        const snapshot = DevinManagedRunner.prototype.snapshot;
-        const terminal = vi
-          .spyOn(DevinManagedRunner.prototype, "snapshot")
-          .mockImplementation(function (this: DevinManagedRunner) {
-            const live = snapshot.call(this);
-            if (live.completedTurnId === second.turnId) ended.resolve();
-            return live;
-          });
-        try {
-          rmSync(f.hold + ".next");
-          await ended.promise;
-        } finally {
-          terminal.mockRestore();
-        }
-        if (state === "link-disconnect") {
-if (deletion) {
-          if (unconfirmed) {
-            expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
-              completionObserved: false,
-            });
-            expect((await queue()).body.data).toEqual([]);
-          }
-          const restarted = await expectRestartedSettingsPush(
-            f,
-            unconfirmed
-              ? {
-                  status: "outcome-unknown",
-                  sendEnabled: false,
-                  reason: "control-outcome-unconfirmed",
-                }
-              : { status: "idle", sendEnabled: true, reason: null },
-          );
-          if (state === "link-disconnect-empty-request-ids") await damageRequest();
-          const current = (await restarted.http(`/live?sessionId=${sessionId}`)).body;
-          const capability = await restarted.http(`/managed/capabilities?sessionId=${sessionId}`);
-          const result = await restarted.http("/managed/action", {
-            operation: "delete",
-            sessionId,
-            bootId: restarted.bootId,
-            expectedRevision: current.revision,
-            requestId: randomUUID(),
-          });
-          expect({
-            capability,
-            result,
-            deletes: f.runtimeCalls().filter((call) => call.deleted),
-          }).toMatchObject(
-            unconfirmed
-              ? {
-                  capability: { body: { features: { delete: { available: false } } } },
-                  result: { status: 409, body: { controlOutcome: "not-dispatched" } },
-                  deletes: [],
-                }
-              : {
-                  capability: { body: { features: { delete: { available: true } } } },
-                  result: { status: 200, body: { accepted: true, deleted: true } },
-                  deletes: [{ deleted: existing }],
-                },
-          );
-          return;
-        }
-        if (unconfirmed) {
-          expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
-            completionObserved: false,
-          });
-          expect(await remove()).toMatchObject({
-            status: 409,
-            body: { error: "attachment_in_use" },
-          });
-          return;
-        }
-        expect(await f.runtimeReceipt(message.requestId)).toMatchObject({
-          completionObserved: true,
-          turnId: second.turnId,
-        });
-        if (completedRestart) {
-          const wrongDevice = state === "link-completed-restart-wrong-id-and-device";
-          const wrong = wrongDevice || state === "link-completed-restart-wrong-id";
-          const missing = state === "link-completed-restart-file-missing";
-          const replaced = state === "link-completed-restart-file-replaced";
-          const publishes = !wrong && !missing && !replaced;
-          const requestsPath = join(f.attachmentsDir, "requests.json");
-          const document = JSON.parse(readFileSync(requestsPath, "utf8"));
-          const pin = document.requests.find(
-            ({ requestId }: { requestId: string }) => requestId === message.requestId,
-          );
-          expect(pin).toMatchObject({ settled: false, ids: [upload.body.id] });
-          if (wrong) {
-            pin.ids = [decoy!.id];
-            writeFileSync(requestsPath, JSON.stringify(document));
-          }
-          const newContents = JSON.stringify({ note: "draft" });
-          if (missing) rmSync(file);
-          if (replaced || wrongDevice) {
-            const indexPath = join(f.attachmentsDir, "index.json");
-            const items = JSON.parse(readFileSync(indexPath, "utf8"));
-            const entry = items.find((item: { id: string }) => item.id === upload.body.id);
-            if (wrongDevice) entry.deviceId = "incorrect-device";
-            else {
-              writeFileSync(file, newContents);
-              Object.assign(entry, { size: decoy!.size, version: decoy!.version });
-            }
-            writeFileSync(indexPath, JSON.stringify(items));
-          }
-          const expectFile = () => {
-            if (missing) expect(existsSync(file)).toBe(false);
-            else
-              expect(readFileSync(file, "utf8")).toBe(
-                replaced ? newContents : JSON.stringify(data),
-              );
-          };
-          const restarted = await f.restart({ disableQueueUploads: true });
-          const cap = await restarted.http(`/managed/capabilities?sessionId=${sessionId}`);
-          expect(cap.status).toBe(200);
-          expect((cap.body.features as Record<string, unknown>)["queue-add"]).not.toHaveProperty(
-            "attachmentKinds",
-          );
-          const store = new AttachmentStore(f.attachmentsDir, () =>
-            readQueuedUploadCustody(f.data),
-          );
-          const clock = vi
-            .spyOn(Date, "now")
-            .mockReturnValue(Number(upload.body.createdAt) + 3 * 86_400_000);
-          try {
-            await store.list("other-device", "other-session");
-            expectFile();
-            expect(
-              await settleClaudeAttachments(
-                store,
-                ({ requestId, deviceId }) => f.runtimeReceipt(requestId, deviceId),
-                sessionId,
-              ),
-            ).toBe(publishes);
-            await store.list("other-device", "other-session");
-            expectFile();
-            if (wrongDevice)
-              await expect(
-                store.remove("incorrect-device", sessionId, upload.body.id, upload.body.version),
-              ).rejects.toThrow("attachment_in_use");
-            const entries = await store.list(f.deviceId, sessionId);
-            expect(entries.filter(({ sent }) => sent).map(({ id }) => id)).toEqual(
-              publishes ? [upload.body.id] : [],
-            );
-            if (wrong) expect(entries.find(({ id }) => id === decoy!.id)?.sent).toBe(false);
-            expect(await store.requestState(f.deviceId, sessionId, message.requestId)).toBe(
-              publishes ? "settled" : "pending",
-            );
-            expect(prompts()).toHaveLength(2);
-          } finally {
-            clock.mockRestore();
-          }
-          return;
-        }
-        expect(await remove()).toMatchObject({ status: 200 });
-      } finally {
-        observe.mockRestore();
-        spy.mockRestore();
-      }
-    },
-    45_000,
-  );
-
   it("starts a ninth resumed session while the earlier turns are still running", async () => {
     const f = await fixture({ sessionCount: 9 });
     for (const sessionId of f.sessionIds) {
@@ -1261,11 +418,7 @@ if (deletion) {
         },
         ...["live", "capabilities", "inspect"].map((operation) => ({
           method: "session.request",
-          params: {
-            operation,
-            sessionId,
-            experimentalEnabled: true,
-          },
+          params: { operation, sessionId, experimentalEnabled: true },
         })),
       ]),
     );

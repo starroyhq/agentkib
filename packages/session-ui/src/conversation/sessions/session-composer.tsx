@@ -1,6 +1,5 @@
 import { pendingScope } from "./pending-controls";
 import {
-  SESSION_ATTACHMENT_RASTER_TYPES,
   sessionMessageLimit,
   sessionProviderDeclaration,
   type Live,
@@ -104,6 +103,7 @@ import {
   type MoveForkAttachments,
 } from "./continuation-draft";
 import { SessionSendQueue } from "./dsh-queue";
+import { queueDraftIsAllowed } from "./session-queue-attachments";
 import { queueResumeWriteBlocked, type InlineQueueSnapshot } from "./inline-queue-state";
 import {
   isComposerDraftEmpty,
@@ -168,12 +168,10 @@ type ComposerDisplay = {
     | "status-unknown"
     | "view-only";
 };
-
 type ComposerPanels = Pick<
   SessionPanels,
   "statusOutsideComposer" | "setFilesOpen" | "setActionsOpen"
 >;
-
 export type SessionComposerProps = {
   session: ComposerSession;
   panels?: ComposerPanels | null;
@@ -195,7 +193,6 @@ export type SessionComposerProps = {
   }>;
   ContextUsage?: ComponentType<ComponentProps<typeof SessionContextUsageGauge>>;
 };
-
 export function SessionComposer({
   session,
   panels,
@@ -767,21 +764,15 @@ export function SessionComposer({
   const queueCapabilities = capabilities?.sessionId === selected ? capabilities : undefined;
   const queueAdd = queueCapabilities?.features["queue-add"];
   const queueKinds = queueAdd?.attachmentKinds;
-  // Compatibility: Older ACP hosts only queue text.
-  const queueDraftAllowed =
-    !serialQueue ||
-    (!historyReferences.length &&
-      !resourceIds.length &&
-      (uploads.length
-        ? uploadPermission &&
-          uploads.every(
-            ({ result }) =>
-              result &&
-              (queueKinds?.files === true ||
-                (queueKinds?.image === true &&
-                  SESSION_ATTACHMENT_RASTER_TYPES.includes(result.mime))),
-          )
-        : !!draft.trim()));
+  const queueDraftAllowed = queueDraftIsAllowed([
+    !!serialQueue,
+    historyReferences.length,
+    resourceIds.length,
+    uploads,
+    uploadPermission,
+    queueKinds,
+    draft,
+  ]);
   const steer = queueCapabilities?.features.steer;
   const steerOffered = current?.id === selected && registeredRunningSteer(provider);
   const steerReady = steerOffered && queueAccessGranted(access) && steer?.available === true;
@@ -834,7 +825,6 @@ export function SessionComposer({
       (live?.activity === "compacting" && action !== "queue-add")
     )
       return;
-    // Client command actions use a standalone send. Refusals keep the user's draft.
     const plain =
       action === "send" &&
       !attachmentIds.length &&
@@ -883,7 +873,6 @@ export function SessionComposer({
       });
       return;
     }
-    // `/plan <message>` keeps the message for the turn that runs in Plan mode.
     const keptDraft = mapped && "draft" in mapped ? mapped.draft : undefined;
     setCommandNotice(undefined);
     lastSendAction.current = action;
@@ -967,7 +956,6 @@ export function SessionComposer({
           }
         : undefined;
       setSubmitted(!settingsRefused && !detached);
-      // `/review` and `/init` go out as a message AgentKib writes, in the reader's language.
       const result =
         mapped?.action === "send"
           ? await control("send", undefined, undefined, undefined, undefined, {
@@ -1060,15 +1048,11 @@ export function SessionComposer({
     !busy &&
     !settingsOnlyBlocked
   );
-  // A provider without steering has just one follow-up action. A temporarily
-  // unavailable action keeps its meaning. A steer can hand off to send if its turn ends
-  // during preflight and the host supports semantic send admission.
   const serialTurn = serialQueue && online ? sessionTurnStatus(selected, live) : undefined;
   const followUp = running || compacting || !!serialTurn;
   const hasCurrentFollowUpPreference = () =>
     followUpPreference !== undefined && getFollowUpPreference() === followUpPreference;
   const runningAction = runningSendAction((steerOffered && followUpPreference) || "queue");
-  // The shortcut also replaces the old menu for explicitly adding to an idle serial queue.
   const alternateAction =
     followUp && steerOffered
       ? runningSendAction(followUpPreference === "steer" ? "queue" : "steer")
@@ -1103,28 +1087,12 @@ export function SessionComposer({
       selected,
       sessionProviderDeclaration(current?.agent),
     );
-  // Manual compaction may have no turn to stop.
   const serialStopTarget = serialTurn?.kind === "compacting" ? !!serialTurn.turnId : !!serialTurn;
   const stopping = !localCommandReady && !runningReady && (stopAllowed || serialStopTarget);
   const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
-  const queueHintId = useId();
-  const textOnlyDescription =
-    serialQueue &&
-    sendTarget === "queue-add" &&
-    canSendFollowUp &&
-    queueAddGranted &&
-    uploadPermission &&
-    attachmentIds.length > 0 &&
-    !queueKinds?.files &&
-    !queueKinds?.image &&
-    !resourceIds.length &&
-    !historyReferences.length
-      ? queueHintId
-      : undefined;
   useEffect(() => {
     const first = firstMessage.current;
     if (!first) return;
-    // The draft reaches the composer a render after it is taken; only a change after that is an edit.
     if (composerValue === first.text) first.shown = true;
     if (first.sessionId !== selected || (first.shown && composerValue !== first.text) || error) {
       firstMessage.current = undefined;
@@ -1247,7 +1215,6 @@ export function SessionComposer({
     busy,
     submitted,
     sendOutcomePending,
-    descriptionId: textOnlyDescription,
   });
   const primaryAction = (
     <ComposerOutcomeActions session={session} standard={standardPrimaryAction} />
@@ -1277,7 +1244,6 @@ export function SessionComposer({
         editor={{
           id: "message",
           "aria-label": t.message,
-          "aria-describedby": textOnlyDescription,
           value: composerValue,
           onChange: (event) => {
             draftEdits.current++;
@@ -1322,7 +1288,6 @@ export function SessionComposer({
           onFiles: (files) => {
             if (files.length) {
               disarmStopGuard();
-              // Adding a file edits an offered first message even if the text stayed unchanged.
               if (serialQueue) firstMessage.current = undefined;
             }
             void add(files);
@@ -1446,8 +1411,6 @@ export function SessionComposer({
         }
       />
       <ComposerFloatingNotices
-        textOnlyDescription={textOnlyDescription}
-        queueTextOnly={copy.queueTextOnly}
         terminalInteraction={terminalInteraction}
         resourceRemoved={copy.resourceRemoved}
         resourceNeedsMessage={layout.resourceNeedsMessage}

@@ -88,6 +88,14 @@ export function acpAttachmentFeature(support?: AcpPromptAttachmentSupport) {
   };
 }
 
+export function acpAttachmentFeatureFor(
+  allowed: boolean,
+  reason: string,
+  support?: AcpPromptAttachmentSupport,
+) {
+  return allowed ? acpAttachmentFeature(support) : { available: false, reason };
+}
+
 export function hostAttachmentRoots(dataDir: string, environment: NodeJS.ProcessEnv): string[] {
   const roots = new Set([path.join(dataDir, "attachments")]);
   try {

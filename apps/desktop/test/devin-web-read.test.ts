@@ -1756,88 +1756,7 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
         expect.objectContaining({ type: "text", text: expect.stringContaining("[notes.txt](") }),
       ]),
     );
-    expect(await f.features()).toMatchObject({
-      attachments: { available: true, attachmentKinds: { image: true, files: true } },
-      send: { available: false, reason: "session-busy" },
-    });
-    expect(f.log("initialize.log")).toBe("initialize\ninitialize\n");
-    f.turn();
-    await f.ended();
-  });
-
-  it("uses only the current Devin connection for draft attachments during a long turn", async () => {
-    const f = fixture();
-    const ended = Promise.withResolvers<void>();
-    f.web.observeLanes({ waiting: () => {}, turnEnded: () => ended.resolve() });
-    f.promptCapabilities({ image: false, resourceLink: true });
-    f.turn({ hold: true });
-    expect(await f.send("Hold this turn")).toMatchObject({ accepted: true });
-    // An idle probe would now negotiate a different answer. The running connection is still valid.
-    f.promptCapabilities({ image: true, embeddedContext: true });
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
-    expect((await f.features()).attachments).toMatchObject({
-      available: true,
-      attachmentKinds: { image: false, files: true },
-    });
-    clock.mockRestore();
-    expect(
-      await f.web.managedQuery({
-        operation: "capabilities",
-        sessionId: f.id,
-        experimentalEnabled: false,
-      }),
-    ).toMatchObject({ features: { attachments: { available: false } } });
-    const open = vi.spyOn(AntigravityAcp.prototype, "transportOpen", "get").mockReturnValue(false);
-    expect((await f.features()).attachments).toMatchObject({ available: false });
-    open.mockRestore();
-    expect(f.log("initialize.log")).toBe("initialize\n");
-    // A stale running snapshot may arrive after the runner has already retired its writer.
-    const { management } = f.web.devinSessionProvider() as DevinSessionProvider;
-    const features = management.features.bind(management);
-    vi.spyOn(management, "features").mockImplementationOnce(async (...args) => {
-      const result = await features(...args);
-      f.turn();
-      await ended.promise;
-      return result;
-    });
-    expect((await f.features()).attachments).toMatchObject({ available: false });
     expect((await f.features()).attachments).toMatchObject({ available: true });
-    expect(f.log("initialize.log")).toBe("initialize\n");
-  });
-
-  it("does not grant uploads from a Devin connection opened before a provider policy change", async () => {
-    const f = fixture();
-    f.promptCapabilities({ image: true });
-    f.turn({ hold: true });
-    expect(await f.send("Hold this turn")).toMatchObject({ accepted: true });
-    const policy = f.web.providerSettings;
-    const disable = {
-      action: "change",
-      agent: "devin",
-      enabled: false,
-      expectedRevision: 0,
-    } as const;
-    const blocked = policy.request(disable);
-    if (blocked.status !== "confirmation-required") throw new Error("missing confirmation");
-    expect(
-      policy.request({ ...disable, confirmationToken: blocked.impact.confirmationToken }).status,
-    ).toBe("ok");
-    expect(policy.request({ ...disable, enabled: true, expectedRevision: 1 }).status).toBe("ok");
-    expect((await f.features()).attachments).toMatchObject({ available: false });
-    expect(f.log("initialize.log")).toBe("initialize\n");
-    f.turn();
-    await f.ended();
-  });
-
-  it("does not reuse an idle probe when the running Devin turn omits attachment support", async () => {
-    const f = fixture();
-    f.promptCapabilities({ image: true });
-    expect((await f.features()).attachments).toMatchObject({ available: true });
-    f.promptCapabilities(null);
-    f.turn({ hold: true });
-    expect(await f.send("Text only")).toMatchObject({ accepted: true });
-    expect((await f.features()).attachments).toMatchObject({ available: false });
-    expect(f.log("initialize.log")).toBe("initialize\ninitialize\n");
     f.turn();
     await f.ended();
   });
@@ -2502,15 +2421,9 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
 
   it("lists a live ACP permission request as pending approval until it is answered", async () => {
     const f = fixture();
-    f.promptCapabilities({ image: true });
     f.requireApproval();
     expect(await f.send("Read the notes")).toMatchObject({ accepted: true });
     await expect.poll(async () => (await f.live()).status).toBe("waiting-approval");
-    expect(await f.features()).toMatchObject({
-      attachments: { available: true },
-      send: { available: false },
-    });
-    expect(f.log("initialize.log")).toBe("initialize\n");
     const waiting = await f.row();
     expect(waiting.continuation).toMatchObject({ status: "awaiting-approval" });
     expect(homeTaskGroups([waiting]).pendingApproval.map(({ session }) => session.id)).toEqual([

@@ -201,7 +201,7 @@ describe("serial send route", () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
-it("projects only queue kinds permitted for both upload and this device", () => {
+  it("projects only queue kinds permitted for both upload and this device", () => {
     const f = fixture();
     const device = f.web.grant("desktop-local");
     const project = (attachments: boolean, upload?: SessionAttachmentKinds) =>

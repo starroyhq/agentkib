@@ -635,7 +635,6 @@ export class SerialSessionQueue {
   observeAcpWorkerQueuePause(sessionId: string) {
     const scope = this.scope(sessionId);
     if (!scope) return null;
-    // Cross-boot recovery belongs to the scheduler. Do not call the recovering state reader here.
     const state = this.#store.peek(scope.key, "no-wait");
     if (state && state.bootId !== this.bootId && !state.paused && state.work.some(isPendingWork))
       return null;

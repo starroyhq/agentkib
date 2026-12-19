@@ -110,7 +110,11 @@ import {
 } from "./session-online-degradation";
 import { useSessionAccessSync } from "./use-session-access-sync";
 import { blockedWhileCompacting } from "./session-activity";
-import { admitSettingsTurn, settingsRejection, settingsTurnLocked } from "../../session-settings-access";
+import {
+  admitSettingsTurn,
+  settingsRejection,
+  settingsTurnLocked,
+} from "../../session-settings-access";
 import {
   checkLiveSession,
   matchesPendingApproval,
@@ -2203,7 +2207,9 @@ export function useSessionController<Words extends ControllerWords>(
     const modelDraftWrite = !!draft;
     const settingsAction = isSessionSettingsAction(action);
     const settingsLocked = (state: Live | undefined, grants = capabilities) =>
-      settingsAction && settingsTurnLocked(action, fields, state, grants, selectedAgent);
+      settingsAction &&
+      state?.settings !== undefined &&
+      settingsTurnLocked(action, fields, state, grants, state.settings);
     const canDismissOwnerWait = (state: Live | undefined) =>
       action === "queue-delete" &&
       !isLan &&

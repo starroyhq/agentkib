@@ -72,7 +72,6 @@ export function settingsEvidenceConflict(reason: string | undefined) {
     reason === REMOTE_ERROR_CODES.settingsChanged
   );
 }
-}
 
 export function sessionActionOutcomeUnknown(live?: Live, capabilities?: SessionCapabilities) {
   const reason = REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;

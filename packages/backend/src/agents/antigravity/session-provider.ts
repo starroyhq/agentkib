@@ -74,6 +74,7 @@ import {
   type AntigravityAdmissionCheck,
 } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
+import { antigravityRecoveryEvidence, reconcileAntigravityReceipt } from "./recovery-ledger";
 import { antigravityActivityWriter } from "./managed-activity";
 import {
   AntigravityTargets,
@@ -292,6 +293,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
 
   updateSettings(value: Record<string, unknown>) {
     return this.control(value);
+  }
+
+  receipt(value: unknown, deviceId: string) {
+    return reconcileAntigravityReceipt(this.host.dataDir, value, deviceId);
   }
 
   /** A session's effective ACP options, including the confirmed choices for the next load. */
@@ -843,7 +848,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       return null;
     }
   }
-
   async #runner(
     sessionId: string,
     operation: AntigravityControl["operation"],
@@ -951,7 +955,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       // Without the resident's file evidence, resolve the target through the native list again.
     }
   }
-
   #inactiveRevision(sessionId: string, cached?: AntigravityRunnerRecord): number {
     const last = cached?.runner.snapshot().revision ?? this.#retiredRevisions.get(sessionId);
     return Number.isSafeInteger(last) ? Number(last) + 1 : this.#initialRevision;
@@ -1097,7 +1100,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw error;
     }
   }
-
   #observeActivity(record: AntigravityRunnerRecord) {
     const { binding, runner } = record;
     const lease = runner.sharedLease;
@@ -1109,7 +1111,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.host.launchRevision?.() === record.launchRevision;
     runner.observeActivity(antigravityActivityWriter(this.host, binding, lease, current));
   }
-
   async #prepareControl(request: AntigravityControl) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (request.effort === null || request.serviceTier === null)
@@ -1175,7 +1176,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new Error("stale-or-disabled-control");
     return { record, live, opened, revision: live.revision };
   }
-
   // Keep user controls on this path so a new attachment can distinguish another control's
   // revision from the revisions produced by startup alone.
   async #executeControl(
@@ -1219,6 +1219,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           turnId: request.turnId ?? null,
           nativeRequestId: request.approvalId ?? null,
           executionMode: "antigravity-acp-managed",
+          ...antigravityRecoveryEvidence(record),
           ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
         },
       ),
@@ -1465,7 +1466,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       return result;
     }
   }
-
   /**
    * An Antigravity row of the catalog while AgentKib holds the session's ACP runner, as for
    * Devin: its turns run in the `antigravity` process AgentKib started, which quitting ends. A

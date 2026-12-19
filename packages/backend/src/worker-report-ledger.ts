@@ -277,6 +277,34 @@ export function readWorkerReportMessageIds(
   }
 }
 
+/** Return native message anchors associated with one exact managed request. */
+export function readWorkerReportNativeMessageIds(
+  dataDir: string,
+  sessionId: string,
+  requestId: string,
+): string[] {
+  try {
+    return (
+      withManagedLedgerReader(dataDir, (database) => {
+        const row = database
+          .prepare(
+            "SELECT report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=?",
+          )
+          .get(sessionId, requestId) as { report_ids?: string } | undefined;
+        if (typeof row?.report_ids !== "string") return [];
+        const native = database
+          .prepare(
+            "SELECT proof_id FROM worker_report_messages WHERE session_id=? AND proof_type='native-message' AND report_ids=?",
+          )
+          .all(sessionId, row.report_ids) as Array<{ proof_id: string }>;
+        return native.map(({ proof_id }) => proof_id);
+      }) ?? []
+    );
+  } catch {
+    return [];
+  }
+}
+
 export function transferWorkerReportViews(
   database: DatabaseSync,
   source: string,

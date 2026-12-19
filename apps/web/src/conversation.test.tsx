@@ -1479,102 +1479,68 @@ describe("direct send draft", () => {
     },
   );
 
-  it.each([
-    "accepted",
-    "refused",
-    "unknown",
-    "another turn",
-    "changed settings",
-    "changed device",
-  ] as const)("only repeats a safely refused managed send once (%s)", async (mode) => {
-    const { client, host, view, send, writes, perform } = await openIdleSession();
-    const original = view.result.current.live!;
-    const reread = deferred<Live>();
-    const readStarted = deferred<void>();
-    vi.spyOn(client, "live")
-      .mockResolvedValueOnce(original)
-      .mockImplementationOnce(() => {
-        readStarted.resolve();
-        return reread.promise;
+  it.each(["unchanged", "unknown", "another turn", "changed settings", "changed device"] as const)(
+    "keeps the original managed send outcome without a second write (%s)",
+    async (mode) => {
+      const { client, host, view, send, writes, perform } = await openIdleSession();
+      const original = view.result.current.live!;
+      const reread = deferred<Live>();
+      const readStarted = deferred<void>();
+      vi.spyOn(client, "live")
+        .mockResolvedValueOnce(original)
+        .mockImplementationOnce(() => {
+          readStarted.resolve();
+          return reread.promise;
+        });
+      const first = deferred<{ accepted: boolean }>();
+      send.mockReturnValueOnce(first.promise);
+      const scope = pendingScope("", "local");
+      let sending: ReturnType<typeof perform>;
+      act(() => {
+        sending = perform();
       });
-    const first = deferred<{ accepted: boolean }>();
-    const second = deferred<{ accepted: boolean }>();
-    send.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-    const scope = pendingScope("", "local");
-    const nativeWrites: string[] = [];
-    let sending: ReturnType<typeof perform>;
-    act(() => {
-      sending = perform();
-    });
-    await waitFor(() => expect(writes).toHaveLength(1));
-    const firstId = writes[0]!.requestId;
-    if (mode === "unknown") {
-      // The unknown path can refresh the UI, but must not dispatch again.
+      await waitFor(() => expect(writes).toHaveLength(1));
+      const firstId = writes[0]!.requestId;
+      if (mode === "unknown") {
+        // The unknown path can refresh the UI, but must not dispatch again.
+        await act(async () => {
+          reread.resolve(original);
+          first.reject(new ApiError(409, "stale_state", "unknown"));
+          await sending;
+        });
+        expect(writes).toHaveLength(1);
+        expect(readPending(scope)).toMatchObject([{ requestId: firstId }]);
+        return;
+      }
+      if (mode === "changed device") host.deviceId = "different-device";
       await act(async () => {
-        reread.resolve(original);
-        first.reject(new ApiError(409, "stale_state", "unknown"));
-        await sending;
+        first.reject(new ApiError(409, "stale_state", "not-dispatched"));
+        await readStarted.promise;
       });
-      expect(writes).toHaveLength(1);
-      expect(readPending(scope)).toMatchObject([{ requestId: firstId }]);
-      return;
-    }
-    if (mode === "changed device") host.deviceId = "different-device";
-    await act(async () => {
-      first.reject(new ApiError(409, "stale_state", "not-dispatched"));
-      await readStarted.promise;
-    });
-    expect(view.result.current.pendingMessagePreviews).toEqual([
-      expect.objectContaining({ requestId: firstId, sending: true }),
-    ]);
-    await act(async () =>
-      reread.resolve({
-        ...original,
-        revision: original.revision + 1,
-        ...(mode === "another turn" && { turnId: "from-another-device" }),
-        ...(mode === "changed settings" && { model: "fable" }),
-      }),
-    );
-    if (mode !== "accepted" && mode !== "refused") {
+      expect(view.result.current.pendingMessagePreviews).toEqual([
+        expect.objectContaining({ requestId: firstId, sending: true }),
+      ]);
+      await act(async () =>
+        reread.resolve({
+          ...original,
+          revision: original.revision + 1,
+          ...(mode === "another turn" && { turnId: "from-another-device" }),
+          ...(mode === "changed settings" && { model: "fable" }),
+        }),
+      );
       await act(async () => sending);
       expect(writes).toHaveLength(1);
+      expect(readPending(scope)).toEqual([]);
       if (mode === "changed device") {
         expect(view.result.current.pendingMessagePreviews).toBeUndefined();
         expect(view.result.current.message).toBe("");
-      } else expect(view.result.current.notice).toBe("notDispatched");
-      return;
-    }
-    await waitFor(() => expect(writes).toHaveLength(2));
-    const secondId = writes[1]!.requestId;
-    expect(secondId).not.toBe(firstId);
-    expect(writes[1]).toEqual({
-      ...writes[0],
-      requestId: secondId,
-      expectedRevision: original.revision + 1,
-      attachmentIds: ["staged-screenshot"],
-    });
-    expect(readPending(scope)).toMatchObject([{ requestId: secondId }]);
-    expect(view.result.current.pendingMessagePreviews).toEqual([
-      expect.objectContaining({ requestId: secondId, presentationId: firstId, sending: true }),
-    ]);
-    await act(async () => {
-      if (mode === "accepted") {
-        nativeWrites.push(secondId);
-        second.resolve({ accepted: true });
-      } else second.reject(new ApiError(409, "stale_state", "not-dispatched"));
-      await sending;
-    });
-    expect(writes).toHaveLength(2);
-    expect(readPending(scope)).toEqual([]);
-    if (mode === "accepted") {
-      expect(nativeWrites).toEqual([secondId]);
-      expect(view.result.current.message).toBe("");
-    } else {
-      expect(nativeWrites).toEqual([]);
-      expect(view.result.current.notice).toBe("notDispatched");
-      expect(view.result.current.message).toBe("First message after takeover");
-    }
-  });
+      } else {
+        expect(view.result.current.notice).toBe("notDispatched");
+        expect(view.result.current.noticeReason).toBe("send-workspace-unverified");
+        expect(view.result.current.message).toBe("First message after takeover");
+      }
+    },
+  );
 
   it("restores an empty draft after a different refusal and waits for an explicit retry", async () => {
     const { send, perform, view, writes } = await openIdleSession();
@@ -4030,6 +3996,324 @@ describe("session refresh ownership", () => {
 });
 
 describe("shared embedded conversation", () => {
+  it.each([
+    {
+      agent: "devin",
+      executionMode: "devin-print",
+      paused: false,
+      status: "running",
+      draft: "text",
+    },
+    {
+      agent: "devin",
+      executionMode: "devin-print",
+      paused: true,
+      status: "running",
+      draft: "text",
+    },
+    { agent: "devin", executionMode: "devin-print", paused: true, status: "idle", draft: "text" },
+    { agent: "devin", executionMode: "devin-print", paused: true, status: "idle", draft: "image" },
+    {
+      agent: "antigravity",
+      executionMode: "acp-managed",
+      paused: true,
+      status: "idle",
+      draft: "image and text",
+    },
+    {
+      agent: "devin",
+      executionMode: "devin-print",
+      paused: false,
+      status: "running",
+      draft: "image",
+    },
+    {
+      agent: "antigravity",
+      executionMode: "acp-managed",
+      paused: false,
+      status: "running",
+      draft: "image and text",
+    },
+    {
+      agent: "antigravity",
+      executionMode: "acp-managed",
+      paused: false,
+      status: "running",
+      draft: "reference",
+    },
+  ] as const)(
+    "labels a refused $agent send ($status, paused=$paused, draft=$draft)",
+    async ({ agent, executionMode, paused, status, draft: content }) => {
+      const live: Partial<Live> = {
+        executionMode,
+        runtimeBootId: "runtime",
+        executionLocation: "agentkib",
+      };
+      const reference = content === "reference";
+      const image = content === "image" || content === "image and text";
+      const message =
+        content === "text" || content === "image and text" ? "Follow up on the report" : "";
+      const { client, sessions, bridge } = reference
+        ? historyFixture({ initialLive: live })
+        : fixture(false, live);
+      sessions[0].agent = agent;
+      vi.mocked(bridge.uploadAttachment).mockImplementation(async (_sessionId, file) => ({
+        id: "fixture-image",
+        name: file.name,
+        mime: file.type,
+        size: file.size,
+        version: "v1",
+      }));
+      const access = client.access.bind(client);
+      vi.spyOn(client, "access").mockImplementation(async (...args) => {
+        const current = await access(...args);
+        return {
+          ...current,
+          device: {
+            ...current.device!,
+            accessMode: "full",
+            attachments: true,
+            advancedControl: true,
+          },
+        };
+      });
+      let changed = false;
+      const readLive = client.live.bind(client);
+      vi.spyOn(client, "live").mockImplementation(async (...args) => {
+        const shown = await readLive(...args);
+        return changed
+          ? {
+              ...shown,
+              status,
+              revision: 2,
+              turnId: status === "running" ? "report" : undefined,
+              sendEnabled: status === "idle",
+            }
+          : shown;
+      });
+      vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
+        sessionId,
+        runtimeBootId: "runtime",
+        executionMode,
+        status: changed ? status : "idle",
+        features: {
+          context: { available: reference },
+          attachments: { available: !changed },
+          send: { available: !changed || status === "idle" },
+          "queue-add": { available: true },
+          "queue-list": { available: true },
+        },
+      }));
+      vi.spyOn(client, "sessionQueue").mockImplementation(async (sessionId) => ({
+        sessionId,
+        data: [],
+        paused: changed && paused,
+        requiresResume: changed && paused,
+      }));
+      const first = deferred<never>();
+      const entered = deferred<void>();
+      const historyRead = deferred<void>();
+      const writes: Array<{ path: string; body: unknown }> = [];
+      const perform = client.request.bind(client);
+      vi.spyOn(client, "request").mockImplementation(
+        async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
+          if (path === "send") {
+            writes.push({ path, body });
+            if (writes.length > 1) return { accepted: true } as T;
+            entered.resolve();
+            return first.promise;
+          }
+          if (
+            path === "managed/action" &&
+            (body as { operation?: string })?.operation === "queue-add"
+          ) {
+            writes.push({ path, body });
+            return { accepted: true } as T;
+          }
+          const result = await perform<T>(path, body, signal);
+          if (path.startsWith("events?")) historyRead.resolve();
+          return result;
+        },
+      );
+      await act(async () => {
+        render(
+          <EmbeddedConversation
+            client={client}
+            sessionId="first"
+            locale="en-US"
+            onSessionChange={vi.fn()}
+          />,
+        );
+      });
+      await act(async () => historyRead.promise);
+      expect(screen.getByText("first history")).toBeVisible();
+      const draft = screen.getByRole("textbox", { name: dictionaries["en-US"].message });
+      fireEvent.change(draft, { target: { value: message } });
+      if (reference) {
+        await act(async () => {
+          fireEvent.click(
+            screen.getAllByRole("button", { name: "Search conversation content" })[0],
+          );
+        });
+        const query = screen.getByRole<HTMLInputElement>("textbox", {
+          name: "Search messages and tool records",
+        });
+        await act(async () => {
+          fireEvent.change(query, { target: { value: "private" } });
+        });
+        await act(async () => {
+          fireEvent.submit(query.form!);
+        });
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: /Read-only history/ }));
+        });
+        await act(async () => {
+          fireEvent.click(
+            screen.getByRole("button", { name: "Reference in current conversation" }),
+          );
+        });
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        });
+      }
+      if (image)
+        await act(async () => {
+          fireEvent.paste(draft, {
+            clipboardData: {
+              files: [new File(["preview"], "collision.png", { type: "image/png" })],
+            },
+          });
+        });
+      const send = screen.getByRole("button", { name: "Send" });
+      expect(send).toBeEnabled();
+      fireEvent.click(send);
+      await entered.promise;
+      await act(async () => {
+        changed = true;
+        first.reject(new ApiError(409, "stale_state", "not-dispatched"));
+        await first.promise.catch(() => undefined);
+      });
+      if (image || reference) {
+        expect(writes).toMatchObject([
+          {
+            path: "send",
+            body: {
+              expectedRevision: 1,
+              text: message,
+              ...(image && { attachmentIds: ["fixture-image"] }),
+              ...(reference && { historyReferences: [historyReference.reference] }),
+            },
+          },
+        ]);
+        expect(draft).toHaveValue(message);
+        if (image)
+          expect(
+            screen.getByRole("button", { name: "Preview attachment: collision.png" }),
+          ).toBeVisible();
+        if (reference)
+          expect(screen.getByRole("region", { name: "History references" })).toHaveTextContent(
+            "Read-only history",
+          );
+        expect(
+          screen.getByText(
+            paused
+              ? "The queue only accepts plain text. Your draft is kept. Resume the queue before sending."
+              : "The queue only accepts plain text. Your draft is kept. Send it after this turn.",
+            { selector: "p" },
+          ),
+        ).toBeVisible();
+        expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+        return;
+      }
+      expect(
+        screen.getByText("Draft kept. Confirm the workspace before sending again", {
+          selector: "p",
+        }),
+      ).toBeVisible();
+      expect(draft).toHaveValue(message);
+      expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+      expect(writes).toMatchObject([{ path: "send", body: { expectedRevision: 1 } }]);
+    },
+  );
+
+  it("prioritizes Antigravity degradation refusal over send-workspace-unverified", async () => {
+    const live: Partial<Live> = {
+      executionMode: "acp-managed",
+      runtimeBootId: "runtime",
+      executionLocation: "agentkib",
+    };
+    const { client, sessions } = fixture(false, live);
+    sessions[0].agent = "antigravity";
+    const access = client.access.bind(client);
+    vi.spyOn(client, "access").mockImplementation(async (...args) => {
+      const current = await access(...args);
+      return {
+        ...current,
+        device: {
+          ...current.device!,
+          accessMode: "full",
+          attachments: true,
+          advancedControl: true,
+        },
+      };
+    });
+    vi.spyOn(client, "sessionCapabilities").mockImplementation(async (sessionId) => ({
+      sessionId,
+      runtimeBootId: "runtime",
+      executionMode: "acp-managed",
+      status: "idle",
+      features: {
+        send: { available: true },
+        "queue-add": { available: true },
+        "queue-list": { available: true },
+      },
+    }));
+    vi.spyOn(client, "sessionQueue").mockImplementation(async (sessionId) => ({
+      sessionId,
+      data: [],
+      paused: false,
+      requiresResume: false,
+    }));
+    const first = deferred<never>();
+    const entered = deferred<void>();
+    const historyRead = deferred<void>();
+    const perform = client.request.bind(client);
+    vi.spyOn(client, "request").mockImplementation(
+      async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
+        if (path === "send") {
+          entered.resolve();
+          return first.promise;
+        }
+        const result = await perform<T>(path, body, signal);
+        if (path.startsWith("events?")) historyRead.resolve();
+        return result;
+      },
+    );
+    await act(async () => {
+      render(
+        <EmbeddedConversation
+          client={client}
+          sessionId="first"
+          locale="en-US"
+          onSessionChange={vi.fn()}
+        />,
+      );
+    });
+    await act(async () => historyRead.promise);
+    const draft = screen.getByRole("textbox", { name: dictionaries["en-US"].message });
+    fireEvent.change(draft, { target: { value: "Keep this draft for new session" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await entered.promise;
+    await act(async () => {
+      first.reject(new ApiError(409, "control_preflight_rejected", "not-dispatched"));
+      await first.promise.catch(() => undefined);
+    });
+    expect(screen.getByText("Can't verify session state · Not sent")).toBeVisible();
+    expect(
+      screen.queryByText("Draft kept. Confirm the workspace before sending again"),
+    ).not.toBeInTheDocument();
+  });
+
   it("clears the host selection after archive and can reopen that same record", async () => {
     const { client, sessions } = fixture();
     sessions[0].agent = "codex";
@@ -5248,9 +5532,10 @@ function historyFixture(
   options: {
     references?: Array<ResolvedHistoryReference & { workspaceId?: string }>;
     workspaces?: Array<{ id: string; name: string }>;
+    initialLive?: Partial<Live>;
   } = {},
 ) {
-  const f = fixture();
+  const f = fixture(false, options.initialLive);
   const references: Array<ResolvedHistoryReference & { workspaceId?: string }> =
     options.references ?? [historyReference];
   const grant = { scope: "allowed", send: true, search: true };

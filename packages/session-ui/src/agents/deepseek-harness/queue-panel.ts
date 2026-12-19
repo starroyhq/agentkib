@@ -6,6 +6,7 @@ export const deepSeekHarnessQueuePanel = {
   match: "steer",
   surface: "managed",
   serial: false,
+  structuredInput: true,
   pendingWithoutStatus: true,
   runningSteer: true,
 } as const satisfies QueuePanelDescriptor;

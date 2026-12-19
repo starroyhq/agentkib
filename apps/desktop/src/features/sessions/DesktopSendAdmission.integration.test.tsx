@@ -66,6 +66,11 @@ async function open(
   respondToSend: (attempt: number, expectedRevision: number) => Promise<Accepted>,
   respondToStop = async (): Promise<Accepted> => ({ status: "accepted" }),
   respondToSteer = async (): Promise<Accepted> => ({ status: "accepted" }),
+  recovery?: {
+    attachments?: boolean;
+    queueReply?: () => Promise<unknown>;
+    queueKinds?: { image: boolean; files: boolean };
+  },
 ) {
   const {
     shown,
@@ -87,6 +92,7 @@ async function open(
       send: true,
       approve: true,
       attachments: true,
+      ...(recovery && { advancedControl: true }),
       accessMode: "full",
     },
   };
@@ -99,7 +105,7 @@ async function open(
     sendAdmissionVersion: liveSendAdmissionVersion ?? undefined,
     sendEnabled: true,
     transcriptTurnId: shown.transcriptTurn,
-    ...(hostSendAdmissionVersion && { runtimeBootId: "runtime" }),
+    ...((hostSendAdmissionVersion || recovery) && { runtimeBootId: "runtime" }),
   };
   let observedLive = shownLive;
   let now = 0;
@@ -148,6 +154,7 @@ async function open(
         (body as { operation?: string })?.operation === "queue-add"
       ) {
         queueAppends.push(body);
+        if (recovery?.queueReply) return respond(await recovery.queueReply());
         return respond({ accepted: true });
       }
       if (operation === "access") return respond(access);
@@ -182,6 +189,13 @@ async function open(
           ],
         });
       if (operation === "events") return respond({ events: [...events], warnings: [] });
+      if (operation === "managed/queue")
+        return respond({
+          sessionId: shownLive.sessionId,
+          paused: false,
+          requiresResume: false,
+          data: [],
+        });
       if (operation === "managed/capabilities") {
         const hold = holdCapabilities;
         holdCapabilities = undefined;
@@ -196,7 +210,7 @@ async function open(
             attachments: { available: true },
             context: { available: true },
             steer: { available: observedLive.status === "running" },
-            "queue-add": { available: true },
+            "queue-add": { available: true, attachmentKinds: recovery?.queueKinds },
           },
         });
       }
@@ -277,6 +291,9 @@ async function open(
     setHostLive(patch: Partial<Live>) {
       observedLive = { ...observedLive, ...patch };
     },
+    revokeSend: () => {
+      access.device!.send = false;
+    },
     publishItem: (item: ConversationEvent) => emitItem!(item),
     calls,
     writes,
@@ -285,6 +302,12 @@ async function open(
     queueAppends,
     view,
     send,
+    sendRecovery() {
+      sending = true;
+      return view.result.current.control("send", undefined, undefined, undefined, undefined, {
+        ...(recovery?.attachments && { attachmentIds: [attachment] }),
+      });
+    },
     holdSteerCheck() {
       const entered = deferred<void>();
       const leave = deferred<void>();
@@ -372,6 +395,181 @@ it.each(desktopScenarios)("uses the expected client path for $id", async (scenar
 });
 
 const nextRevision = desktopScenarios.find(({ id }) => id === "W2-own-settings-v1-desktop")!;
+
+const recoveryProviders = [
+  { agent: "claude-code", executionMode: "claude-managed" },
+  { agent: "codex", executionMode: "codex-managed" },
+  { agent: "deepseek-harness", executionMode: "dsh-follower" },
+  { agent: "devin", executionMode: "devin-print" },
+  { agent: "antigravity", executionMode: "acp-managed" },
+] as const;
+
+it.each(
+  recoveryProviders.flatMap((provider) =>
+    (["report started", "other device sent", "idle again", "revoked", "unknown"] as const).map(
+      (state) => ({ ...provider, state }),
+    ),
+  ),
+)("keeps a $agent send at one submission when $state", async ({ agent, executionMode, state }) => {
+  const first = deferred<Accepted>();
+  const entered = deferred<void>();
+  const revision = nextRevision.shown.revision;
+  const host = await open(
+    { ...nextRevision, agent, executionMode, hostSendAdmissionVersion: null },
+    (attempt) => {
+      if (attempt === 1) {
+        entered.resolve();
+        return first.promise;
+      }
+      return Promise.resolve({ status: "accepted" });
+    },
+    undefined,
+    undefined,
+    {},
+  );
+  let send!: ReturnType<typeof host.sendRecovery>;
+  await act(async () => {
+    send = host.sendRecovery();
+    await entered.promise;
+  });
+  const running = state !== "idle again";
+  host.setHostLive({
+    revision: revision + 2,
+    status: running ? "running" : "idle",
+    turnId: running ? (state === "report started" ? "report-turn" : "other-turn") : undefined,
+    sendEnabled: !running,
+  });
+  if (state === "revoked") host.revokeSend();
+  await act(async () => {
+    first.reject(
+      new ApiError(409, "stale_state", state === "unknown" ? "unknown" : "not-dispatched"),
+    );
+    await send;
+  });
+  expect(host.writes).toHaveLength(1);
+  expect(host.queueAppends).toHaveLength(0);
+  if (state === "unknown") {
+    expect(readPending(pendingScope("", device))).toMatchObject([
+      { requestId: host.writes[0]!.requestId, kind: "send" },
+    ]);
+  } else {
+    expect(readPending(pendingScope("", device))).toEqual([]);
+    expect(host.view.result.current.message).toBe(draft);
+    expect(host.view.result.current.notice).toBe("notDispatched");
+  }
+});
+
+it.each([
+  { provider: recoveryProviders[0], state: "not-dispatched", input: "full" },
+  { provider: recoveryProviders[1], state: "unknown", input: "full" },
+  { provider: recoveryProviders[2], state: "not-dispatched", input: "full" },
+  { provider: recoveryProviders[3], state: "not-dispatched", input: "legacy ACP" },
+  { provider: recoveryProviders[4], state: "not-dispatched", input: "legacy ACP" },
+  { provider: recoveryProviders[3], state: "not-dispatched", input: "ACP image capability" },
+])(
+  "keeps the complete $input input for $provider.agent ($state)",
+  async ({ provider, state, input }) => {
+    const first = deferred<Accepted>();
+    const entered = deferred<void>();
+    const revision = nextRevision.shown.revision;
+    const scope = pendingScope("", device);
+    const host = await open(
+      { ...nextRevision, ...provider, hostSendAdmissionVersion: null },
+      () => {
+        entered.resolve();
+        return first.promise;
+      },
+      undefined,
+      undefined,
+      {
+        attachments: true,
+        ...(input === "ACP image capability" && { queueKinds: { image: true, files: false } }),
+      },
+    );
+    if (input === "full") act(() => host.view.result.current.setHistoryReferences([quote]));
+    let send!: ReturnType<typeof host.sendRecovery>;
+    await act(async () => {
+      send = host.sendRecovery();
+      await entered.promise;
+    });
+    host.setHostLive({
+      revision: revision + 1,
+      status: "running",
+      turnId: "report-turn",
+      sendEnabled: false,
+    });
+    await act(async () => {
+      first.reject(
+        new ApiError(409, "stale_state", state === "unknown" ? "unknown" : "not-dispatched"),
+      );
+      await send;
+    });
+    expect(host.writes).toHaveLength(1);
+    expect(host.queueAppends).toHaveLength(0);
+    expect(host.writes[0]).toMatchObject({
+      text: draft,
+      attachmentIds: [attachment],
+      ...(input === "full" && { historyReferences: [quote.reference] }),
+    });
+    if (state === "unknown") {
+      expect(readPending(scope)).toEqual([
+        expect.objectContaining({
+          kind: "send",
+          requestId: host.writes[0]!.requestId,
+        }),
+      ]);
+    } else {
+      expect(readPending(scope)).toEqual([]);
+      expect(host.view.result.current.message).toBe(draft);
+      expect(host.view.result.current.notice).toBe("notDispatched");
+    }
+  },
+);
+
+it("rules a binding-mismatched Antigravity stale_state as unknown outcome before structured send recovery", async () => {
+  const first = deferred<Accepted>();
+  const entered = deferred<void>();
+  const revision = nextRevision.shown.revision;
+  const scope = pendingScope("", device);
+  const host = await open(
+    { ...nextRevision, ...recoveryProviders[4], hostSendAdmissionVersion: null },
+    () => {
+      entered.resolve();
+      return first.promise;
+    },
+    undefined,
+    undefined,
+    { attachments: true },
+  );
+  let send!: ReturnType<typeof host.sendRecovery>;
+  await act(async () => {
+    send = host.sendRecovery();
+    await entered.promise;
+  });
+  host.setHostLive({
+    revision: revision + 1,
+    status: "running",
+    turnId: "report-turn",
+    sendEnabled: false,
+  });
+  const mismatched = new ApiError(409, "stale_state", "not-dispatched");
+  mismatched.controlBinding = { workspaceId: "different-workspace" };
+  await act(async () => {
+    first.reject(mismatched);
+    await send;
+  });
+  expect(host.writes).toHaveLength(1);
+  expect(host.queueAppends).toHaveLength(0);
+  expect(host.calls).not.toContain("managed/queue");
+  expect(host.view.result.current.notice).toBe("uncertain");
+  expect(host.view.result.current.noticeReason).toBeUndefined();
+  expect(readPending(scope)).toEqual([
+    expect.objectContaining({
+      kind: "send",
+      requestId: host.writes[0]!.requestId,
+    }),
+  ]);
+});
 
 it.each([
   { state: "ended", supported: true, refusal: false, sends: 1, steers: 0 },

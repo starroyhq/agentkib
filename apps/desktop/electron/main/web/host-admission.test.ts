@@ -1,4 +1,11 @@
-// @vitest-environment node
+// @vitest-environment jsdom
+import { act, cleanup, renderHook } from "@testing-library/react";
+import {
+  decodeApiError,
+  WebClient,
+  type ConversationClientBridge,
+  type Live,
+} from "@agentkib/web-client";
 import {
   validateEmbeddedControl,
   type HostControlValidationCall,
@@ -13,10 +20,15 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import { CLAUDE_SEND_ADMISSION_PHASES, WEB_ADMISSION_RELEASED } from "./claude-dispatch";
-import { REMOTE_CAPABILITIES, REMOTE_FEATURE_VERSIONS } from "@agentkib/runtime-protocol";
+import {
+  ACP_SEND_QUEUE_CAPABILITY,
+  REMOTE_CAPABILITIES,
+  REMOTE_FEATURE_VERSIONS,
+} from "@agentkib/runtime-protocol";
 import { ClaudeHostScheduler, type ClaudeScheduledSession } from "./claude-scheduler";
 import { CLAUDE_LOCAL_OWNER } from "./local-claude";
 import { ownsScheduledDevice } from "./local-desktop";
+import { useSessionController } from "../../../src/features/sessions/conversation/desktop-session-controller";
 import {
   createWebControlState,
   HOSTED_ORIGIN,
@@ -51,6 +63,9 @@ function deferred() {
   return { promise, resolve };
 }
 afterEach(async () => {
+  cleanup();
+  sessionStorage.clear();
+  localStorage.clear();
   try {
     for (const cleanup of fixtures.splice(0).reverse()) await cleanup();
   } finally {
@@ -72,9 +87,11 @@ async function fixture({
   onAcpCapabilityRead,
   onSendWait,
   onDispatch,
+  liveObservation,
   claudeQueueRefusal,
   traceRequest,
   scheduler,
+  acpSendQueue = false,
 }: {
   lan?: boolean;
   elevatedCodexPolicy?: boolean;
@@ -103,9 +120,11 @@ async function fixture({
   onDispatch?: (
     input: HostSessionRequest["host"]["request"],
   ) => Promise<Record<string, unknown> | void> | undefined;
+  liveObservation?: () => Partial<Live>;
   claudeQueueRefusal?: "correlated" | "wrong-runtime";
   traceRequest?: (event: LocalRuntimeTraceEvent) => void;
   scheduler?: ClaudeHostScheduler;
+  acpSendQueue?: boolean;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "agentkib-admission-"));
   fixtures.push(() => rm(root, { recursive: true, force: true }));
@@ -133,6 +152,7 @@ async function fixture({
   let settingsReads = 0;
   let acpCapabilityReads = 0;
   const queues = new Map<string, Record<string, unknown>[]>();
+  const pausedQueues = new Set<string>();
   const queueReads: Record<string, unknown>[] = [];
   const queueReceipts = new Map<
     string,
@@ -147,10 +167,15 @@ async function fixture({
     sharedControl,
     enableSerialSessionScheduler: !!scheduler,
     traceRequest,
-    ...(onSendWait && {
+    ...((onSendWait || acpSendQueue) && {
       scopeRuntime: () => ({
         boot: "fixture-runtime",
-        capabilities: [CLAUDE_SEND_ADMISSION_PHASES],
+        capabilities: [
+          ...(onSendWait ? [CLAUDE_SEND_ADMISSION_PHASES] : []),
+          ...(acpSendQueue
+            ? [REMOTE_CAPABILITIES.access.sendQueueVersion, ACP_SEND_QUEUE_CAPABILITY]
+            : []),
+        ],
       }),
     }),
     supportsCatalogScope: true,
@@ -209,9 +234,17 @@ async function fixture({
           acpCapabilityReads++;
           await onAcpCapabilityRead?.();
         }
+        const live = liveObservation?.();
         return {
+          ...(live && {
+            sessionId: session.id,
+            status: live.status ?? "idle",
+            runtimeBootId: live.runtimeBootId ?? "fixture-runtime",
+          }),
           executionMode: session.executionMode,
           features: {
+            ...(live && { send: { available: live.sendEnabled ?? true } }),
+            ...(acpSendQueue && { attachments: { available: true } }),
             "queue-add": { available: true },
             compact: { available: true },
             ...(codexSettings &&
@@ -233,7 +266,12 @@ async function fixture({
       }
       if (input.operation === "queue-list") {
         queueReads.push(input);
-        return { data: queues.get(session.id) ?? [] };
+        return {
+          sessionId: session.id,
+          data: queues.get(session.id) ?? [],
+          paused: pausedQueues.has(session.id),
+          requiresResume: pausedQueues.has(session.id),
+        };
       }
       if (input.operation === "live")
         return {
@@ -243,9 +281,12 @@ async function fixture({
           runtimeBootId: "fixture-runtime",
           revision: session.executionMode === "codex-managed" ? (codexSettings?.revision ?? 4) : 4,
           status: "idle",
+          approvals: [],
+          questions: [],
           sendEnabled: true,
           ...(session.executionMode === "devin-print" &&
             devinSettings && { status: "running", sendEnabled: false, turnId: "devin-turn" }),
+          ...liveObservation?.(),
           ...(session.executionMode === "claude-managed" && {
             executionLocation: "agentkib",
             ownershipReason: null,
@@ -454,6 +495,7 @@ async function fixture({
     sharedControl,
     hostDispatches,
     queues,
+    pausedQueues,
     queueReads,
     queueReceipts,
     moveSession(sessionId: string, workspaceId: string) {
@@ -489,6 +531,298 @@ function acpSettingsFixture() {
     writable: { model: { available: true }, permissionMode: { available: true } },
   };
 }
+
+describe("send recovery through the host admission routes", () => {
+  const channels = ["desktop", "paired Web"] as const;
+  const normalInterleavings = ["report", "another input", "idle", "revoke", "unknown"] as const;
+  const liveChanges = [
+    "moved while busy",
+    "moved while idle",
+    "moved after busy live read",
+    "moved after idle live read",
+    "revoked workspace",
+    "new boot",
+  ] as const;
+  const pausedCases = ["paused while idle", "image with paused idle queue"] as const;
+  const refusalReplies = [
+    "same session",
+    "same session moved",
+    "different session",
+    "different request",
+    "different boot",
+    "missing receipt",
+  ] as const;
+  const cases = channels.flatMap((channel) =>
+    providers.flatMap((provider) => [
+      ...normalInterleavings.map((scenario) => ({ channel, provider, scenario })),
+      ...(provider.needsSend
+        ? [...liveChanges, ...pausedCases]
+            .filter((scenario) => scenario !== "revoked workspace" || channel === "paired Web")
+            .map((scenario) => ({ channel, provider, scenario }))
+        : []),
+      ...(provider.executionMode === "claude-managed"
+        ? refusalReplies.map((scenario) => ({ channel, provider, scenario }))
+        : []),
+    ]),
+  );
+
+  it.each(cases)("$channel $provider.agent: $scenario", async ({ channel, provider, scenario }) => {
+    const sessionId = `${provider.agent}:allowed`;
+    const text = "Follow up on the fixture";
+    const paused = pausedCases.some((value) => value === scenario);
+    const image = scenario === "image with paused idle queue";
+    const observedMove =
+      scenario === "moved while busy" ||
+      scenario === "moved while idle" ||
+      scenario === "same session moved";
+    let catalogWorkspace = "allowed";
+    const livePath = `/live?sessionId=${encodeURIComponent(sessionId)}`;
+    let live: Partial<Live> = {};
+    const startTurn = () => {
+      live = {
+        revision: 5,
+        status: "running",
+        turnId: scenario === "another input" ? "other-input-turn" : "report-turn",
+        sendEnabled: false,
+      };
+    };
+    const runtimeRefuses =
+      refusalReplies.some((entry) => entry === scenario) || scenario === "unknown";
+    const host = await fixture({
+      acpSendQueue: paused,
+      liveObservation: () => live,
+      onDispatch: async (body) => {
+        if (paused && body.operation === "queue-add") {
+          host.queues
+            .get(sessionId)!
+            .push({ id: String(body.requestId), text: body.text, status: "pending" });
+        }
+        if (!runtimeRefuses || body.operation !== "send") return;
+        startTurn();
+        if (scenario === "same session moved") {
+          host.moveSession(sessionId, "other");
+          catalogWorkspace = "other";
+        }
+        if (scenario === "missing receipt") return {};
+        return {
+          accepted: false,
+          completed: false,
+          requestId: scenario === "different request" ? randomUUID() : body.requestId,
+          sessionId: scenario === "different session" ? "claude-code:other" : body.sessionId,
+          runtimeBootId: scenario === "different boot" ? "other-runtime" : body.runtimeBootId,
+          controlOutcome: scenario === "unknown" ? "unknown" : "not-dispatched",
+          reason: "stale-Claude-revision",
+        };
+      },
+    });
+    const device =
+      channel === "paired Web"
+        ? await host.device(scenario === "revoked workspace" ? "restricted" : "full")
+        : undefined;
+    const http = (path: string, body?: Record<string, unknown>) =>
+      device ? device.http(path, body) : host.service.localRequest(path, body);
+    const initial = await http(livePath);
+    expect(initial.status).toBe(200);
+    const writes: Array<{
+      operation: string;
+      body: Record<string, unknown>;
+      status: number;
+      response: ResponseBody;
+    }> = [];
+    const reads: Array<{ route: string; body: ResponseBody }> = [];
+    const catalogRead = deferred();
+    const selectedLiveRead = deferred();
+    const selectedCapabilitiesRead = deferred();
+    const releaseCapabilities = deferred();
+    const bridge: ConversationClientBridge = {
+      async request<T>(path: string, body?: unknown) {
+        const route = path.split("?")[0]!;
+        if (route === "catalog") {
+          catalogRead.resolve();
+          return {
+            indexEnabled: true,
+            sessions: [
+              {
+                id: sessionId,
+                agent: provider.agent,
+                workspace_id: catalogWorkspace,
+                availability: "readable",
+                archived: false,
+                sidechain: false,
+              },
+            ],
+          } as T;
+        }
+        if (route === "events") return { events: [], warnings: [] } as T;
+        if (
+          ![
+            "send",
+            "access",
+            "live",
+            "managed/capabilities",
+            "managed/action",
+            "managed/queue",
+          ].includes(route)
+        )
+          return { available: false } as T;
+
+        const first = route === "send" && writes.length === 0;
+        if (first && !runtimeRefuses) startTurn();
+        const input = body as Record<string, unknown> | undefined;
+        const result = await http(`/${path}`, input);
+        const response = result.body as ResponseBody;
+        if (input && (route === "send" || input.operation === "queue-add"))
+          writes.push({
+            operation: route === "send" ? "send" : "queue-add",
+            body: input,
+            status: result.status!,
+            response,
+          });
+        else if (writes.length) reads.push({ route, body: response });
+        if (
+          route === "live" &&
+          writes.length === 1 &&
+          (scenario === "moved after busy live read" || scenario === "moved after idle live read")
+        )
+          host.moveSession(sessionId, "other");
+        if (route === "live") selectedLiveRead.resolve();
+        if (image && route === "managed/capabilities" && writes.length === 0) {
+          selectedCapabilitiesRead.resolve();
+          await releaseCapabilities.promise;
+        }
+
+        if (first && !runtimeRefuses) {
+          if (scenario === "revoke" && device)
+            await host.service.request({ operation: "set-access", id: device.id, access: "read" });
+          if (observedMove || scenario === "revoked workspace")
+            host.moveSession(sessionId, "other");
+          if (observedMove) catalogWorkspace = "other";
+          if (scenario === "new boot") live = { ...live, runtimeBootId: "next-runtime" };
+          if (
+            scenario === "idle" ||
+            scenario === "moved while idle" ||
+            scenario === "moved after idle live read" ||
+            paused
+          )
+            live = { revision: 6, status: "idle", sendEnabled: true };
+          if (paused) {
+            host.queues.set(sessionId, [{ id: "earlier", text: "Earlier", status: "pending" }]);
+            host.pausedQueues.add(sessionId);
+          }
+        }
+        if (typeof result.status !== "number" || result.status !== 200)
+          throw decodeApiError(result.status ?? 500, response, { path: route });
+        if (route === "access" && writes.length && scenario === "revoke" && !device)
+          return { ...response, device: { ...(response.device as object), send: false } } as T;
+        return response as T;
+      },
+      stream(id, handlers) {
+        let closed = false;
+        queueMicrotask(() => {
+          if (closed) return;
+          handlers.open();
+          if (id)
+            handlers.event(
+              "session-event",
+              JSON.stringify({
+                protocolVersion: 2,
+                subscriptionId: "fixture-stream",
+                sessionId: id,
+                runtimeBootId: "fixture-runtime",
+                epoch: "fixture",
+                seq: 0,
+                cursor: "fixture-cursor",
+                type: "snapshot",
+                payload: { live: initial.body },
+              }),
+            );
+        });
+        return () => {
+          closed = true;
+        };
+      },
+      uploadAttachment: vi.fn(),
+    };
+    const client = new WebClient(undefined, { type: "same-origin" }, bridge);
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await act(async () => catalogRead.promise);
+    act(() => {
+      view.result.current.choose(sessionId);
+    });
+    await act(async () => selectedLiveRead.promise);
+    if (image)
+      await act(async () => {
+        await selectedCapabilitiesRead.promise;
+        releaseCapabilities.resolve();
+      });
+    expect(view.result.current.controlReady).toBe(true);
+    act(() => view.result.current.setMessage(text));
+    await act(async () => {
+      await view.result.current.control("send", undefined, undefined, undefined, undefined, {
+        draft: { message: text, references: [], preserveText: false },
+        ...(image && { attachmentIds: [randomUUID()] }),
+      });
+    });
+
+    const [first] = writes;
+    expect(first).toMatchObject({
+      operation: "send",
+      body: { sessionId, text, expectedRevision: 4 },
+    });
+    if (runtimeRefuses && scenario !== "same session" && scenario !== "same session moved") {
+      expect(first).toMatchObject({ status: 502, response: { error: "outcome_unknown" } });
+      expect(writes).toHaveLength(1);
+      expect(host.dispatched).toMatchObject([
+        { operation: "send", requestId: first!.body.requestId },
+      ]);
+      expect(view.result.current.notice).toBe("uncertain");
+      return;
+    }
+    expect(first).toMatchObject({
+      status: 409,
+      response: {
+        error: "stale_state",
+        controlOutcome: "not-dispatched",
+      },
+    });
+    if (scenario === "new boot")
+      expect(reads).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            route: "live",
+            body: expect.objectContaining({ runtimeBootId: "next-runtime", revision: 5 }),
+          }),
+        ]),
+      );
+    expect(writes).toHaveLength(1);
+    expect(host.dispatched).toMatchObject(
+      runtimeRefuses ? [{ operation: "send", requestId: first!.body.requestId }] : [],
+    );
+    if (paused) {
+      expect(host.pausedQueues.has(sessionId)).toBe(true);
+      expect(host.queues.get(sessionId)?.map(({ text }) => text)).toEqual(["Earlier"]);
+    } else {
+      expect(host.queues.get(sessionId) ?? []).toEqual([]);
+    }
+    if (observedMove) {
+      expect(reads.find(({ route }) => route === "live")?.body.workspaceId).toBe("other");
+      expect(view.result.current.message).toBe("");
+      expect(view.result.current.pendingMessagePreviews ?? []).toEqual([]);
+      host.moveSession(sessionId, "allowed");
+      catalogWorkspace = "allowed";
+      await act(async () => view.result.current.refresh());
+      expect(view.result.current.pendingMessagePreviews).toMatchObject([
+        { text, recover: expect.any(Function) },
+      ]);
+      act(() => view.result.current.pendingMessagePreviews?.[0]?.recover?.());
+    }
+    expect(view.result.current.message).toBe(text);
+    if (image) {
+      expect(first?.body.attachmentIds).toEqual([expect.any(String)]);
+      expect(view.result.current.noticeReason).toBe("paused-queue-text-only");
+    }
+  });
+});
 
 function codexHostSchedule(onPrepare?: () => void | Promise<unknown>) {
   const session: ClaudeScheduledSession = {

@@ -74,6 +74,7 @@ export {
 import { accessRequestPath, readAccessWithStartupRetry, type AccessOptions } from "./access";
 export type { AccessOptions } from "./access";
 export { sessionMessageFits, sessionMessageLimit };
+export { sessionTurnInProgress } from "@agentkib/runtime-protocol";
 export { mergeCatalogSessions, isStaleCatalogRead, retryStaleCatalogRead } from "./catalog";
 export { hasOnlyCatalogScanProgress, type IncompleteSessionSource } from "./catalog";
 export * from "./catalog-patch";
@@ -544,6 +545,8 @@ export interface Live extends SessionStateLiveFields {
   workspaceResumeRestriction?: "temporary-directory";
   /** Why an otherwise idle session cannot accept a send. */
   sendDisabledReason?: string;
+  /** Workspace currently owning the session when supplied by the host. */
+  workspaceId?: string | null;
   /** A narrower transport ceiling for this session. */
   messageTextLimitBytes?: number;
   sessionId: string;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useState, type RefObject } from "react";
 import {
   ApiError,
   isClaudeCommandRefusal,
@@ -23,7 +23,6 @@ import {
   type SessionCapabilities,
   type SessionActionBody,
   type SessionActionResult,
-  type SessionResource,
   type UserQuestionRequest,
   type WebClient,
 } from "@agentkib/web-client";
@@ -50,6 +49,7 @@ import {
 } from "./session-read-retry";
 import {
   hostAdmitsManagedSend,
+  isUnexecutedStaleControl,
   sameModelSendState,
   sessionControlAvailability,
   sessionStopCapabilityAllows,
@@ -61,6 +61,17 @@ import {
   type CommittedSettings,
 } from "./composer-model-draft";
 import { correlateSendPreviews } from "./send-preview-correlation";
+import type {
+  SendDraftContext,
+  useRefusedSends,
+  useSendDraftRegistration,
+} from "./session-send-drafts";
+import {
+  explainRefusedStructuredSend,
+  isHostQueuedSend,
+  type SendAcknowledgement,
+  type SendDraftRefusal,
+} from "./session-send-recovery";
 import {
   claimSourceSessionInput,
   type SourceSessionInputClaim,
@@ -157,6 +168,7 @@ export type NotDispatchedReason =
   | ClaudeCommandRefusal
   | ClaudeSettingsReason
   | AttachmentRefusal
+  | SendDraftRefusal
   | DshCommandReason
   | DevinRefusal;
 
@@ -205,21 +217,6 @@ export function sessionControlRefusalReason(
       reason === "native-model-unconfirmed" ||
       reason === "native-effort-unconfirmed" ||
       reason === "codex-desktop-ipc-unavailable",
-  );
-}
-
-type SendAcknowledgement = NonNullable<
-  Extract<ControlReceipt, { found: true; sessionId: string }>["ack"]
->;
-
-function isHostQueuedSend(value: SendAcknowledgement | null | undefined): boolean {
-  return (
-    value?.accepted === true &&
-    value.completed === false &&
-    value.status === "queued" &&
-    value.queuedSubmission?.status === "pending" &&
-    !!value.queuedSubmission.id &&
-    !!value.queuedSubmission.clientUserMessageId
   );
 }
 
@@ -410,127 +407,6 @@ export function useSendPreviews(
   };
 }
 
-type SendDraftContext = {
-  attachmentNames: string[];
-  attachmentFiles: File[];
-  resources: SessionResource[];
-  restore: () => boolean;
-};
-type ComposerSendDraft = {
-  hasContext: boolean;
-  peekFiles?: () => File[];
-  take: () => SendDraftContext;
-  restore: (context: SendDraftContext) => void;
-  focus: () => void;
-};
-
-export function useSendDraftRegistration() {
-  const sendDraftVersion = useRef<{ draft?: ComposerSendDraft }>(undefined);
-  const registerSendDraft = useCallback((draft?: ComposerSendDraft) => {
-    const version = { draft };
-    sendDraftVersion.current = version;
-    return () => {
-      if (sendDraftVersion.current === version) sendDraftVersion.current = undefined;
-    };
-  }, []);
-  return { sendDraftVersion, registerSendDraft };
-}
-
-export function useRefusedSends(
-  client: WebClient,
-  selected: string,
-  scope: string | undefined,
-  {
-    selection,
-    excludedIds,
-    durableScope,
-    messageValue,
-    historyReferencesValue,
-    sendDraftVersion,
-    setMessage,
-    setHistoryReferences,
-    setNotice,
-  }: Pick<
-    SessionControlContext<SessionControlPending>,
-    | "selection"
-    | "excludedIds"
-    | "durableScope"
-    | "messageValue"
-    | "historyReferencesValue"
-    | "sendDraftVersion"
-    | "setMessage"
-    | "setHistoryReferences"
-    | "setNotice"
-  >,
-) {
-  const [entries, setEntries] = useState<
-    { client: WebClient; sessionId: string; scope: string; preview: PendingSendPreview }[]
-  >([]);
-  const remove = (requestId: string) =>
-    setEntries((current) => current.filter(({ preview }) => preview.requestId !== requestId));
-  const keep = (
-    sessionId: string,
-    preview: PendingSendPreview,
-    references: ResolvedHistoryReference[],
-    context?: SendDraftContext,
-  ) => {
-    if (!scope || (durableScope.current && durableScope.current !== scope)) return;
-    const restore = (focus: boolean) => {
-      if (
-        selection.current !== sessionId ||
-        excludedIds.current.has(sessionId) ||
-        durableScope.current !== scope
-      )
-        return false;
-      const composer = sendDraftVersion.current?.draft;
-      if (
-        messageValue.current ||
-        historyReferencesValue.current.length ||
-        composer?.hasContext ||
-        (context && !composer)
-      ) {
-        if (focus) composer?.focus();
-        return false;
-      }
-      if (context) composer?.restore(context);
-      setHistoryReferences(references);
-      messageValue.current = preview.text;
-      setMessage(preview.text);
-      if (focus) composer?.focus();
-      setNotice("notDispatched", undefined, "send");
-      return true;
-    };
-    if (restore(false)) return;
-    setEntries((current) =>
-      current.some((entry) => entry.preview.requestId === preview.requestId)
-        ? current
-        : [
-            ...current,
-            {
-              client,
-              sessionId,
-              scope,
-              preview: {
-                ...preview,
-                attachmentNames: context?.attachmentNames,
-                attachmentFiles: context?.attachmentFiles,
-                recover: () => {
-                  if (restore(true)) remove(preview.requestId);
-                },
-              },
-            },
-          ],
-    );
-  };
-  const reset = useCallback(() => setEntries([]), []);
-  const previews = entries.flatMap((entry) =>
-    entry.client === client && entry.sessionId === selected && entry.scope === scope
-      ? [entry.preview]
-      : [],
-  );
-  return { keep, reset, previews };
-}
-
 /** Other writes are exclusive. A send and one stop may overlap. */
 export type SessionMutation = boolean | "send" | "send-and-stop";
 
@@ -571,8 +447,8 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   durablePending: RefObject<Pending[]>;
   receipt: RefObject<LastControlReceipt | undefined>;
   verifyCapabilities: () => Promise<SessionCapabilities | undefined>;
-  blocksOutcome: (sessionId: string, kind: ControlKind) => boolean;
-  hasWriteRefusal: (kind: ControlKind) => boolean;
+  blocksOutcome: (sessionId: string, kind: ControlKind | "queue-add") => boolean;
+  hasWriteRefusal: (kind: ControlKind | "queue-add") => boolean;
   interactionOutcome: (
     kind: InteractionOperation,
     item: InteractionIdentity,
@@ -596,7 +472,11 @@ interface SessionControlContext<Pending extends SessionControlPending> {
   ) => void;
   settleResources: (submitted: readonly symbol[] | undefined) => void;
   setBusy: (busy: SessionMutation) => void;
-  setNotice: (notice?: ControlNotice, reason?: NotDispatchedReason, source?: ControlKind) => void;
+  setNotice: (
+    notice?: ControlNotice,
+    reason?: NotDispatchedReason,
+    source?: ControlKind | "queue-add",
+  ) => void;
   setControlReady: (ready: boolean) => void;
   setPendingSend: (pending?: PendingSend & { sessionId: string }) => void;
   setMessage: (message: string) => void;
@@ -616,7 +496,7 @@ interface SessionControlContext<Pending extends SessionControlPending> {
     pending: {
       requestId: string;
       sessionId: string;
-      kind: ControlKind;
+      kind: ControlKind | "queue-add";
       runtimeBootId?: string;
       interaction?: InteractionIdentity;
     },
@@ -647,7 +527,7 @@ export async function sendAfterSteerTurn(
   draftItems: OutcomeDraftItems | undefined,
   message: string,
   presentation: {
-    take?: ComposerSendDraft["take"];
+    take?: () => SendDraftContext;
     afterEventId?: string;
     continuationInput?: SourceSessionInputClaim;
   },
@@ -883,6 +763,9 @@ export function createSessionControl<Pending extends SessionControlPending>({
     if (card && interactionOutcome(card.kind, card.item)) return;
     const g = generation.current;
     const id = selected;
+    const sentSession = sessions.find((session) => session.id === id);
+    const sentWorkspaceId = sentSession?.workspace_id ?? undefined;
+    const composerAtSend = sendDraftVersion.current;
     const presentationId = crypto.randomUUID();
     let requestId = presentationId;
     const sendFields = {
@@ -1014,6 +897,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
       removeSubmittedText();
     };
     const context = detachInput ? takeContext?.() : undefined;
+    const draftSnapshot =
+      kind === "send" && !detachInput ? composerAtSend?.draft?.snapshot?.() : undefined;
     if (detachInput) removeSubmittedText();
     const refusedPreview = identifiedPreview ?? (settingsRefused && preview ? preview : undefined);
     const handleRefusal = refusedPreview
@@ -1023,6 +908,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
             { ...refusedPreview, text: submittedMessage || text, requestId },
             historyReferences,
             context,
+            sentWorkspaceId,
           )
       : undefined;
     if (settingsRefused) {
@@ -1042,6 +928,44 @@ export function createSessionControl<Pending extends SessionControlPending>({
     if (scope && sendingPreview && canRetainPreview) sendPreviews.put(scope, id, sendingPreview);
     if (preview) setPendingSend({ sessionId: id, ...(sendingPreview ?? preview) });
     let enteredTransport = false;
+    let sendRefusal: SendDraftRefusal | undefined;
+    let refusedWorkspaceId: string | undefined;
+    const keepDraftAfterRefusal = () => {
+      if (handleRefusal) {
+        handleRefusal();
+      } else if (sentWorkspaceId && sendRefusal) {
+        const listed = catalogSessions.current.find((row) => row.id === id);
+        const latest = liveValue.current;
+        const moved =
+          (listed?.workspace_id != null && listed.workspace_id !== sentWorkspaceId) ||
+          (latest?.sessionId === id &&
+            latest.workspaceId != null &&
+            latest.workspaceId !== sentWorkspaceId) ||
+          (refusedWorkspaceId !== undefined && refusedWorkspaceId !== sentWorkspaceId);
+        if (moved) {
+          if (
+            g === generation.current &&
+            selection.current === id &&
+            !extra?.draft?.preserveText &&
+            messageValue.current === submittedMessage &&
+            historyReferences.length === historyReferencesValue.current.length &&
+            historyReferences.every(
+              (reference, i) => reference === historyReferencesValue.current[i],
+            )
+          ) {
+            if (sendDraftVersion.current === composerAtSend) takeContext?.();
+            removeSubmittedText();
+          }
+          keepRefusedSend(
+            id,
+            { ...preview, text: submittedMessage || text, requestId },
+            historyReferences,
+            draftSnapshot,
+            sentWorkspaceId,
+          );
+        }
+      }
+    };
     try {
       if (
         !hostAdmission &&
@@ -1152,15 +1076,15 @@ export function createSessionControl<Pending extends SessionControlPending>({
             settingsRevisionForSend(committedModel.current, latest, g) ?? latest.revision;
         }
       }
-      const sentSession = sessions.find((session) => session.id === id);
       const attempt = async () => {
+        const operation = kind;
         if (hasWriteRefusal(kind))
           throw new ApiError(409, "session-state-unavailable", "not-dispatched");
         if (durableReceipt) {
           try {
             if (!scope) throw new Error("missing_device_scope");
             activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
-            rememberPending(scope, { ...pending, requestId });
+            rememberPending(scope, { ...pending, kind: operation, requestId });
             if (kind === "send")
               keepOutcomeDraft(
                 id,
@@ -1173,7 +1097,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
                   historyReferences,
                   onRefused: handleRefusal,
                 },
-                previewForRequest(true),
+                operation === "send" ? previewForRequest(true) : undefined,
               );
             durablePending.current = readPending(scope);
           } catch {
@@ -1235,6 +1159,8 @@ export function createSessionControl<Pending extends SessionControlPending>({
           continuationInput,
         );
       };
+      const sameSendWorkspace = (state: Live | undefined) =>
+        state?.workspaceId === undefined || state.workspaceId === sentWorkspaceId;
       const sameAccess = (value: Access | undefined) =>
         capabilityAccessBinding(value) === accessBinding &&
         value?.historySearchScope === access.historySearchScope &&
@@ -1247,17 +1173,28 @@ export function createSessionControl<Pending extends SessionControlPending>({
         !!sentSession &&
         !excludedIds.current.has(id) &&
         sameAccess(accessRef.current) &&
+        (kind !== "send" ||
+          (sameSendWorkspace(sentState) && sameSendWorkspace(liveValue.current))) &&
         catalogSessions.current.some(
           (row) =>
             row.id === id &&
             row.agent === sentSession.agent &&
-            row.workspace_id === sentSession.workspace_id &&
+            row.workspace_id === sentWorkspaceId &&
             row.availability === "readable",
         );
       const sameState = (next: Live) =>
         sameModelSendState(sentState, next) &&
         sentState.transcriptTurnId === next.transcriptTurnId &&
         sameRetrySendSettings(sentState, next);
+      const plainSendRecovery =
+        kind === "send" &&
+        !hostAdmission &&
+        sentState.status === "idle" &&
+        command === undefined &&
+        prompt === undefined &&
+        !text.startsWith("/") &&
+        !workspaceResumeTickets &&
+        !extra?.requiresGoal;
       const approvalToRetry =
         kind === "approve" &&
         approval?.supported &&
@@ -1269,20 +1206,52 @@ export function createSessionControl<Pending extends SessionControlPending>({
       const result = await attempt().catch(async (error: unknown) => {
         const previous = requestId;
         if (
+          plainSendRecovery &&
+          scope &&
+          !hasWriteRefusal(kind) &&
+          isUnexecutedStaleControl(error, false)
+        ) {
+          // Only a write-time, click-bound workspace condition can authorize a second submission.
+          sendRefusal = "send-workspace-unverified";
+          if (
+            stillCurrent() &&
+            (sendFields.attachmentIds?.length || sendFields.historyReferences?.length)
+          ) {
+            const checked = await readBeforeSend(async (signal) => {
+              const [currentAccess, next] = await Promise.all([
+                client.access(signal),
+                client.live(id, signal),
+              ]);
+              return { currentAccess, next };
+            }).catch(() => undefined);
+            refusedWorkspaceId = checked?.next.workspaceId ?? undefined;
+            if (checked && sameAccess(checked.currentAccess) && sameSendWorkspace(checked.next)) {
+              sendRefusal =
+                (await explainRefusedStructuredSend({
+                  sent: sentState,
+                  next: checked.next,
+                  access: checked.currentAccess,
+                  agent: sentSession?.agent,
+                  revision: expectedRevision,
+                  input: sendFields,
+                  stillCurrent: () => stillCurrent() && !blocksOutcome(id, kind),
+                  observedLive: () => liveValue.current,
+                  queueBlocked: () => blocksOutcome(id, "queue-add"),
+                  readCapabilities: (agent, signal) =>
+                    client.sessionCapabilities(id, agent, signal),
+                  readQueue: (agent, signal) => client.sessionQueue(id, agent, signal),
+                })) ?? sendRefusal;
+            }
+          }
+          throw error;
+        }
+        if (
           (kind !== "send" && !approvalToRetry) ||
           !scope ||
           sentState.executionMode !== "claude-managed" ||
           (!hostAdmission && !sentState.runtimeBootId) ||
           !stillCurrent() ||
-          !(error instanceof ApiError) ||
-          error.status !== 409 ||
-          error.code !== REMOTE_ERROR_CODES.staleState ||
-          (hostAdmission
-            ? error.reason !== REMOTE_ERROR_CODES.sendAdmissionUnsettled
-            : error.reason !== undefined &&
-              error.reason !== REMOTE_ERROR_CODES.staleState &&
-              error.reason !== REMOTE_ERROR_CODES.staleClaudeRevision) ||
-          error.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched
+          !isUnexecutedStaleControl(error, hostAdmission)
         )
           throw error;
         // Refresh the grants and current interaction before any second write. V1 sends
@@ -1298,6 +1267,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
           !checked ||
           !sameAccess(checked.currentAccess) ||
           !stillCurrent() ||
+          (kind === "send" && !sameSendWorkspace(checked.next)) ||
           blocksOutcome(id, kind)
         )
           throw error;
@@ -1387,7 +1357,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
       }
       // An accepted queue entry owns no native turn yet. The current owner may run its own turns.
       receipt.current =
-        kind === "send" && isQueuedSendAcknowledgement(result)
+        kind === "send" && (hostQueued || isQueuedSendAcknowledgement(result))
           ? undefined
           : {
               sessionId: id,
@@ -1404,7 +1374,7 @@ export function createSessionControl<Pending extends SessionControlPending>({
               // even if the owner uses an unfamiliar waiting-status label.
               observedActive: kind !== "send",
             };
-      setNotice("accepted", undefined, kind);
+      setNotice("accepted", undefined, hostQueued ? "queue-add" : kind);
       if (kind === "send" && command === undefined && !detachInput) {
         settleResources(extra?.resourceSelections);
         if (!continuationInput) removeSubmittedText();
@@ -1431,7 +1401,11 @@ export function createSessionControl<Pending extends SessionControlPending>({
         if (scope && uncertainPreview && canRetainPreview)
           sendPreviews.put(scope, id, uncertainPreview);
       }
-      if (refused && !(e instanceof ApiError && e.code === REMOTE_ERROR_CODES.accessEnded))
+      if (
+        refused &&
+        !sendRefusal &&
+        !(e instanceof ApiError && e.code === REMOTE_ERROR_CODES.accessEnded)
+      )
         handleRefusal?.();
       if (scope && refused) {
         try {
@@ -1460,11 +1434,12 @@ export function createSessionControl<Pending extends SessionControlPending>({
           } else if (refused) {
             setNotice(
               "notDispatched",
-              sessionControlRefusalReason(
-                catalogSessions.current.find((session) => session.id === id)?.agent,
-                e instanceof ApiError ? e.reason : undefined,
-                e instanceof ApiError ? e.code : undefined,
-              ),
+              sendRefusal ??
+                sessionControlRefusalReason(
+                  catalogSessions.current.find((session) => session.id === id)?.agent,
+                  e instanceof ApiError ? e.reason : undefined,
+                  e instanceof ApiError ? e.code : undefined,
+                ),
               kind,
             );
             // A local refusal has already settled. A recovery read may itself be blocked.
@@ -1486,6 +1461,15 @@ export function createSessionControl<Pending extends SessionControlPending>({
             await refresh();
           }
         }
+      }
+      if (
+        sendRefusal &&
+        refused &&
+        !(e instanceof ApiError && e.code === REMOTE_ERROR_CODES.accessEnded)
+      ) {
+        keepDraftAfterRefusal();
+        if (g === generation.current && !hasWriteRefusal(kind))
+          setNotice("notDispatched", sendRefusal, kind);
       }
     } finally {
       continuationInput?.finish();

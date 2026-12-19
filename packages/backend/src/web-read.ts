@@ -92,9 +92,7 @@ import {
 import { scopedCatalogWorkspaces, type CatalogSelection } from "./sessions/scoped-catalog";
 import { validateClaudeControl } from "./sessions/validate/claude-code";
 import type { BackendStore } from "./store";
-
 export type { LaneObserver } from "./sessions/lane-observer";
-
 const requestSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("catalog") }).strict(),
   z.object({ operation: z.literal("context"), sessionId: z.string().min(1).max(256) }).strict(),
@@ -143,11 +141,9 @@ const requestSchema = z.discriminatedUnion("operation", [
     })
     .strict(),
 ]);
-
 const sessionProviderOptionsScopeSchema = z
   .object({ workspaceId: z.string().min(1).max(256).optional() })
   .strict();
-
 function normalizeContextUsage(snapshot: { usage?: unknown; reason?: unknown }): ContextUsage {
   return (
     projectContextUsage(snapshot.usage) ?? {
@@ -157,7 +153,6 @@ function normalizeContextUsage(snapshot: { usage?: unknown; reason?: unknown }):
     }
   );
 }
-
 function unavailableClaudeProvider(): SessionProviders["claude-code"] {
   const reject = async () => {
     throw new Error("claude-managed-unavailable");
@@ -179,7 +174,6 @@ function unavailableClaudeProvider(): SessionProviders["claude-code"] {
     queue: reject,
   };
 }
-
 export class WebReadRequests {
   readonly #codex: CodexSessionProvider;
   readonly sessionProviders: SessionProviderRegistry;
@@ -1088,9 +1082,17 @@ export class WebReadRequests {
         ? scopedCatalogWorkspaces(this.store, selection.workspaces)
         : (this.store.listWorkspaces() as { id: string; name: string; path: string }[]);
       const sourceCoverage = (registered?: ReadonlySet<string>) => {
-        const workspaceIds = allWorkspaces.filter(({ id }) => !registered || registered.has(id)).map(({ id }) => id);
-        const sources = this.sessionIndex?.catalogSources(workspaceIds).filter(({ agent }) => visibleAgent(agent)) ?? [];
-        const sourceStates = this.sessionIndex?.catalogSourceStates(workspaceIds).filter(({ agent }) => visibleAgent(agent)) ?? [];
+        const workspaceIds = allWorkspaces
+          .filter(({ id }) => !registered || registered.has(id))
+          .map(({ id }) => id);
+        const sources =
+          this.sessionIndex
+            ?.catalogSources(workspaceIds)
+            .filter(({ agent }) => visibleAgent(agent)) ?? [];
+        const sourceStates =
+          this.sessionIndex
+            ?.catalogSourceStates(workspaceIds)
+            .filter(({ agent }) => visibleAgent(agent)) ?? [];
         return {
           indexEnabled: enabled,
           managedComplete: catalog.complete,

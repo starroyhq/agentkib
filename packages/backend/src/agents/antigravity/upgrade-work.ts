@@ -82,7 +82,7 @@ function oldCommandIsUnsettled(
   return result?.controlOutcome === "unknown" || result?.accepted === true;
 }
 
-/** Compatibility: Older ledgers may retain derived AGY tasks without a command receipt. */
+/** Legacy ledger derived tasks remain isolated until terminal evidence exists. */
 function hasLegacyDerivedTask(
   database: DatabaseSync,
   binding: ManagedBinding,

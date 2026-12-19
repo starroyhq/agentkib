@@ -41,6 +41,7 @@ const sourceProgress = new Set([
   "index-disabled",
   "antigravity-acp-disabled",
 ]);
+const sourceStates = new Set(["not-scanned", "refreshing", "disabled"]);
 
 function record(value: unknown): Record<string, unknown> | undefined {
   if (typeof value === "object" && value !== null && !Array.isArray(value))
@@ -53,10 +54,30 @@ function catalogReason(result: Record<string, unknown>) {
   // A source being scanned or turned off does not explain a read failure.
   let unavailable = coverage?.managedComplete === false || coverage === undefined;
   let sourceUnavailable = false;
+  let sourcePartial = false;
+  const states = Array.isArray(coverage?.sourceStates) ? coverage.sourceStates : [];
   if (coverage?.indexEnabled !== false && Array.isArray(coverage?.sources))
     for (const source of coverage.sources) {
       const info = record(source);
-      if (info?.complete !== false) continue;
+      if (info?.complete !== false && info?.state !== "stale") continue;
+      const state = states.find((entry) => {
+        const value = record(entry);
+        return value?.workspaceId === info?.workspaceId && value?.agent === info?.agent;
+      });
+      const stateValue = record(state)?.state;
+      if (typeof stateValue === "string" && stateValue === "writer-refused")
+        return REMOTE_ERROR_CODES.antigravityAcpList;
+      if (typeof stateValue === "string" && stateValue === "list-failed")
+        return REMOTE_ERROR_CODES.antigravityAcpList;
+      if (typeof stateValue === "string" && stateValue === "list-partial") {
+        sourcePartial = true;
+        continue;
+      }
+      if (typeof stateValue === "string" && stateValue === "stale") {
+        sourcePartial = true;
+        continue;
+      }
+      if (typeof stateValue === "string" && sourceStates.has(stateValue)) continue;
       if (!Array.isArray(info.reasons) || info.reasons.length === 0) {
         unavailable = true;
         continue;
@@ -74,6 +95,7 @@ function catalogReason(result: Record<string, unknown>) {
       }
     }
   if (sourceUnavailable) return REMOTE_ERROR_CODES.sourceUnavailable;
+  if (sourcePartial) return REMOTE_ERROR_CODES.sourcePartial;
   if (unavailable) return REMOTE_ERROR_CODES.requestFailed;
 }
 

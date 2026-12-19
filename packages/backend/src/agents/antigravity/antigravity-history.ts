@@ -1,5 +1,5 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { traceAntigravityAdmission } from "./admission-trace";
+import { traceAntigravityAdmission, traceAntigravityListState } from "./admission-trace";
 import { AntigravityLocalHistoryRequired, AntigravitySessions } from "./antigravity-sessions";
 import { AntigravityLocalStore, type AntigravityLocalRecord } from "./antigravity-local-store";
 import {
@@ -172,12 +172,14 @@ export class AntigravityHistory {
         return {
           sessions,
           incomplete: listing.incomplete,
+          sourceState: "not-scanned" as const,
           retainUnlisted: true as const,
           ...(listing.issues.length ? { issues: listing.issues } : {}),
         };
       return {
         sessions,
         incomplete: true,
+        sourceState: "writer-refused" as const,
         issues: [
           ...listing.issues,
           { code: REMOTE_ERROR_CODES.antigravityAcpList, scope: "source" as const },
@@ -191,6 +193,11 @@ export class AntigravityHistory {
         ? "writer-refused"
         : null;
     if (localOnly) {
+      traceAntigravityListState(
+        localOnly === "writer-refused" ? "writer-refused" : "not-scanned",
+        undefined,
+        localOnly === "writer-refused" ? "writer-refused" : "not-scanned",
+      );
       traceAntigravityAdmission({ stage: "native-list", result: localOnly }, started);
       return localListing();
     }
@@ -227,13 +234,25 @@ export class AntigravityHistory {
       });
       return {
         sessions: [...local, ...byId.values()],
+        sourceState: acp.noExecutable
+          ? ("not-scanned" as const)
+          : acp.incomplete
+            ? ("list-partial" as const)
+            : ("complete" as const),
         ...(acp.noExecutable && { retainUnlisted: true as const, noExecutable: true as const }),
         incomplete: listing.incomplete || acp.incomplete,
         ...(issues.length ? { issues } : {}),
       };
     } catch {
       traceAntigravityAdmission({ stage: "native-list", result: "unavailable" }, started);
-      return localListing();
+      const localResult = localListing();
+      return {
+        ...localResult,
+        sourceState:
+          localResult.sourceState === "not-scanned"
+            ? localResult.sourceState
+            : ("list-failed" as const),
+      };
     }
   }
   #localReference(

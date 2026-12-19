@@ -529,15 +529,16 @@ describe("ACP launch boundary", () => {
         await diagnostics.close();
       }
       const trace = readFileSync(localRuntimeTracePaths(cwd)[0]!, "utf8");
-      const stages = trace
+      const events = trace
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line))
-        .filter((row) => row.kind === "antigravity-worker-admission")
-        .map(({ stage, result }) => [stage, result]);
+        .filter((row) => row.kind === "antigravity-worker-admission");
+      const stages = events.map(({ stage, result }) => [stage, result]);
       expect(stages).toEqual([
         ["list-command", "ready"],
         ["list-permit", "ready"],
+        ["directory-source", "started"],
         ["list-ticket-permit", "ready"],
         ["list-ticket-identity", "ready"],
         ["codesign", "ready"],
@@ -545,8 +546,17 @@ describe("ACP launch boundary", () => {
         ["list-spawn-identity", "ready"],
         ["list-spawn", "ready"],
         ["list-initialize", "ready"],
+        ["directory-source", "handshake"],
+        ["directory-source", "requested"],
+        ["directory-source", "complete"],
         ["list-rpc", "ready"],
       ]);
+      expect(
+        events
+          .filter(({ stage }) => stage === "directory-source")
+          .map(({ sourceGeneration }) => sourceGeneration),
+      ).toEqual([1, 1, 1, 1]);
+      expect(trace).not.toMatch(/fixture|private|native/);
     },
   );
 

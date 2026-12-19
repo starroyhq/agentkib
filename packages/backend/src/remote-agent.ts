@@ -1361,13 +1361,21 @@ export class RemoteAgent {
     const sources = this.index.catalogSources(workspaces.map(({ id }) => id));
     const incompleteSources = projectIncompleteSessionSources(sources);
     const sourceIssues = projectCatalogSourceIssues(sources, registered);
+    const sourceStates = this.index.catalogSourceStates(workspaces.map(({ id }) => id));
+    const catalogComplete = incompleteSources.length === 0;
     const catalog = {
-      complete: incompleteSources.length === 0,
+      complete: catalogComplete,
       incompleteSources,
       ...(this.readStates
         ? { readStateMarkVersion: REMOTE_FEATURE_VERSIONS.readStateMarkVersion }
         : {}),
       ...(sourceIssues.length ? { sourceIssues } : {}),
+      taskSummarySourceCoverage: {
+        indexEnabled: true,
+        managedComplete: catalogComplete,
+        sources,
+        ...(sourceStates.length ? { sourceStates } : {}),
+      },
       workspaces: workspaces.map((workspace) => {
         const checkout = facts?.workspaces.get(workspace.id);
         return {

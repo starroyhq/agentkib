@@ -100,6 +100,30 @@ export function traceAntigravityListCheck<T>(
   }
 }
 
+export function traceAntigravityListState(
+  result:
+    | "started"
+    | "handshake"
+    | "requested"
+    | "complete"
+    | "partial"
+    | "list-failed"
+    | "writer-refused"
+    | "not-scanned",
+  sourceGeneration?: number,
+  sourceReason?: "antigravity-acp-list" | "writer-refused" | "source-partial" | "not-scanned",
+) {
+  traceAntigravityAdmission(
+    {
+      stage: "directory-source",
+      result,
+      ...(sourceGeneration !== undefined && { sourceGeneration }),
+      ...(sourceReason !== undefined && { sourceReason }),
+    },
+    performance.now(),
+  );
+}
+
 export async function antigravityWorkerDispatch(
   dispatch: (check: () => void) => Promise<unknown>,
   checkAssignment: () => void,

@@ -31,6 +31,7 @@ import { Sql } from "../../../packages/backend/src/sql";
 import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 
 const cleanup: Array<() => void> = [];
+const antigravityAgent: SessionAgent = "antigravity";
 const nativeChange = vi.hoisted(() => vi.fn<(changes: readonly CatalogSourceChange[]) => void>());
 vi.mock("../../../packages/backend/src/session-catalog-watch", () => ({
   catalogWatchSources: () => [],
@@ -1039,6 +1040,75 @@ describe("cached directory refresh", () => {
     expect(attempts()).toBe(3);
     expect(f.index.incompleteSources(["workspace"])).toEqual([]);
   });
+  it("backs off an incomplete Antigravity list while preserving its specific source state", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let available = false;
+    const list = vi.fn(async (agent: SessionAgent): Promise<NativeListing> => {
+      if (agent === antigravityAgent && !available)
+        return {
+          sessions: [],
+          incomplete: true,
+          sourceState: "writer-refused",
+          issues: [{ code: "antigravity-acp-list", scope: "source" as const }],
+        };
+      return { sessions: [native(agent, "recovered")], incomplete: false };
+    });
+    const f = fixture(list);
+    const refresh = () => f.index.refresh({ workspaceId: "workspace" });
+
+    await refresh();
+    expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(1);
+    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual({
+      workspaceId: "workspace",
+      agent: "antigravity",
+      state: "writer-refused",
+    });
+
+    await refresh();
+    expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(1);
+    vi.setSystemTime(Date.now() + 5_000);
+    available = true;
+    await refresh();
+    expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(2);
+    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual({
+      workspaceId: "workspace",
+      agent: "antigravity",
+      state: "complete",
+    });
+  });
+  it("keeps an optional Antigravity source unscanned instead of claiming complete coverage", async () => {
+    const list = vi.fn(async (agent: SessionAgent): Promise<NativeListing> =>
+      agent === antigravityAgent
+        ? { sessions: [], incomplete: false, sourceState: "not-scanned" }
+        : { sessions: [], incomplete: false },
+    );
+    const f = fixture(list);
+
+    await f.index.refresh({ workspaceId: "workspace" });
+
+    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual({
+      workspaceId: "workspace",
+      agent: "antigravity",
+      state: "not-scanned",
+    });
+    expect(f.index.incompleteSources(["workspace"])).toEqual([]);
+  });
+  it("projects a previous successful source as stale after the index state is reloaded", () => {
+    const f = fixture(async () => ({ sessions: [], incomplete: false }));
+    f.store.failure("workspace", "antigravity", JSON.stringify(["antigravity-acp-list"]));
+    f.sql.run(
+      "UPDATE conversation_index_status SET last_success_at=? WHERE workspace_id=? AND agent=?",
+      "2026-01-01T12:00:00Z",
+      "workspace",
+      "antigravity",
+    );
+
+    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual({
+      workspaceId: "workspace",
+      agent: "antigravity",
+      state: "stale",
+    });
+  });
   it("checks aliases only in the due workspace and source without loading the whole catalog twice", async () => {
     const list = vi.fn(async () => ({
       sessions: [],
@@ -1066,7 +1136,7 @@ describe("cached directory refresh", () => {
   });
   it("records actionable Antigravity reasons separately from unattributed records", async () => {
     const f = fixture(async (agent) =>
-      agent === "antigravity"
+      agent === antigravityAgent
         ? {
             sessions: [native(agent, "new")],
             incomplete: true,
@@ -1139,7 +1209,7 @@ describe("cached directory refresh", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const f = fixture(async (agent) =>
-        agent === "antigravity"
+        agent === antigravityAgent
           ? {
               sessions: [],
               incomplete: false,

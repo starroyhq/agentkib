@@ -1,5 +1,7 @@
 import { readUnknownManagedCommands } from "../../managed-ledger";
 import { readWorkerReportNativeMessageIds } from "../../worker-report-ledger";
+import { acceptNativeControlReceipt, isPendingNativeReceipt } from "../../control-receipt";
+import type { AntigravityRunnerRecord } from "./session-target";
 
 export const ANTIGRAVITY_EXECUTION_MODE = "antigravity-acp-managed" as const;
 
@@ -12,6 +14,35 @@ export type AntigravityRecoveryIdentity = {
 };
 
 export type AntigravityRecoveryProof = Omit<AntigravityRecoveryIdentity, "sessionId">;
+
+export function antigravityRecoveryIdentity(
+  record: AntigravityRunnerRecord,
+): AntigravityRecoveryIdentity | undefined {
+  const binding = record.binding;
+  const lease = record.runner.sharedLease;
+  if (binding?.storageScope !== "shared-slot" || !lease) return;
+  return {
+    sessionId: binding.sessionId,
+    nativeId: record.nativeId,
+    bindingHostId: lease.bindingHostId,
+    slotId: lease.slotId,
+    leaseEpoch: lease.leaseEpoch,
+  };
+}
+
+export function antigravityRecoveryEvidence(record: AntigravityRunnerRecord) {
+  const identity = antigravityRecoveryIdentity(record);
+  return identity
+    ? {
+        nativeId: identity.nativeId,
+        agyLease: {
+          bindingHostId: identity.bindingHostId,
+          slotId: identity.slotId,
+          leaseEpoch: identity.leaseEpoch,
+        },
+      }
+    : { nativeId: record.nativeId };
+}
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -86,4 +117,28 @@ export function canSettleAntigravitySend(
     return false;
   if (hasAntigravityRecoveryFence(dataDir, identity)) return false;
   return readWorkerReportNativeMessageIds(dataDir, identity.sessionId, requestId).length === 1;
+}
+
+export async function reconcileAntigravityReceipt(
+  dataDir: string,
+  value: unknown,
+  deviceId: string,
+): Promise<unknown> {
+  if (!isPendingNativeReceipt(value) || value.executionMode !== ANTIGRAVITY_EXECUTION_MODE)
+    return value;
+  const command = readUnknownManagedCommands(dataDir, value.sessionId).find(
+    ({ requestId }) => requestId === value.requestId,
+  );
+  const proof = antigravityRecoveryProof(command?.evidence);
+  if (!command || !proof || command.evidence?.operation !== "send") return value;
+  const identity: AntigravityRecoveryIdentity = {
+    sessionId: value.sessionId,
+    nativeId: proof.nativeId,
+    bindingHostId: proof.bindingHostId,
+    slotId: proof.slotId,
+    leaseEpoch: proof.leaseEpoch,
+  };
+  return canSettleAntigravitySend(dataDir, identity, value.requestId)
+    ? acceptNativeControlReceipt(dataDir, deviceId, value)
+    : value;
 }

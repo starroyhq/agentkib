@@ -152,7 +152,7 @@ export function hasAntigravityUpgradeWork(host: Host, binding: ManagedBinding): 
             })
           )
             return true;
-          return hasLegacyDerivedTask(database, binding, host.runtimeBootId);
+          return legacyCompatibilityDerivedTask(database, binding, host.runtimeBootId);
         },
         "no-wait",
       ) !== false

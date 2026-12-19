@@ -1903,6 +1903,58 @@ it("observes verified AGY history and only clears a stale read after all old com
   ).toMatchObject([{ params: { sessionId: id } }]);
 });
 
+it("rechecks upgrade work at the final ACP frame boundary", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const binding = f.binding(sessionId);
+  if (binding.status !== "active") throw new Error("expected an active shared binding");
+  const requestId = randomUUID();
+  const oldRequestId = randomUUID();
+  const nativeId = f.nativeId(sessionId);
+  const injectOldWork = () => {
+    expect(
+      managedLedger.claimManagedCommand(f.data, oldRequestId, sessionId, oldRequestId, deviceId, {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        runtimeBootId: "old-boot",
+        workspaceId,
+        nativeId,
+        agyLease: {
+          bindingHostId: binding.binding.hostId,
+          slotId: binding.binding.slotId,
+          leaseEpoch: 1,
+        },
+      }),
+    ).toBeNull();
+    managedLedger.dispatchManagedCommand(f.data, oldRequestId);
+  };
+  const promptsBefore = f.writes.filter(({ method }) => method === "session/prompt").length;
+  const provider = f.web.antigravitySessionProvider() as AntigravitySessionProvider;
+  await expect(
+    provider.control(
+      {
+        operation: "send",
+        sessionId,
+        requestId,
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: "must stay undispatched after upgrade work appears",
+      },
+      injectOldWork,
+    ),
+  ).resolves.toMatchObject({
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(promptsBefore);
+});
+
 it.each(["append", "replacement", "missing", "moved"] as const)(
   "checks the resident Worker observation against the shared source after %s",
   async (change) => {

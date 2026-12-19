@@ -1,5 +1,6 @@
 import {
   ApiError,
+  isSessionSettingsAction,
   REMOTE_ERROR_CODES,
   type ConversationSessionSummary,
   type WebClient,
@@ -128,6 +129,7 @@ export async function admitSettingsTurn(
     current.runtimeBootId !== live.runtimeBootId ||
     projectedExecutionMode(current) !== projectedExecutionMode(live) ||
     current.connectionGeneration !== live.connectionGeneration ||
+    current.activity !== live.activity ||
     current.execution?.owner !== live.execution?.owner
   )
     return false;
@@ -148,4 +150,31 @@ export async function admitSettingsTurn(
     checkedLive.revision === revision &&
     !settingsTurnLocked(request.action, request.fields, checkedLive, checked, settings, true)
   );
+}
+
+type SettingsAdmissionInput = readonly [
+  SessionAction,
+  Partial<SessionActionBody>,
+  { boundRevision?: number } | undefined,
+  () => number | undefined,
+  Live,
+  SessionCapabilities | undefined,
+  ConversationSessionSummary | undefined,
+  { current: Live | undefined },
+];
+
+export async function prepareSettingsAdmission(
+  client: WebClient,
+  [action, fields, draft, modelRevision, live, checked, session, liveValue]: SettingsAdmissionInput,
+) {
+  const confirmed = draft ? modelRevision() : undefined;
+  const expectedRevision = draft?.boundRevision ?? confirmed ?? live.revision ?? 0;
+  const admission =
+    !isSessionSettingsAction(action) ||
+    (await admitSettingsTurn(client, { action, fields, expectedRevision, confirmed }, liveValue, {
+      live,
+      checked,
+      session,
+    }));
+  return { expectedRevision, admission };
 }

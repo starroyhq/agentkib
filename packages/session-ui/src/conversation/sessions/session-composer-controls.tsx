@@ -413,7 +413,6 @@ export function SessionComposerControls({
   };
   const currentPreparation = useRef(preparationAuthority);
   currentPreparation.current = preparationAuthority;
-
   const [pending, setPendingSettings] = useState<PendingComposerSettings>();
   const pendingSettings =
     !pending?.followerAuthority || pending.followerAuthority === followerAuthority
@@ -527,8 +526,7 @@ export function SessionComposerControls({
         setContext(value);
         setContextNames(names);
 
-        // A directory response is only a partial catalog. Missing references may
-        // belong to another folder; the host revalidates every reference on send.
+        // Partial catalogs leave references to the host for revalidation.
         const current = resourcesRef.current;
         const visible = new Map(value.resources.map((item) => [item.id, item]));
         const next = current.flatMap((item) => {
@@ -617,7 +615,7 @@ export function SessionComposerControls({
                   readVersion !== settingsReadVersion.current
                 )
                   return;
-                // Desktop ties history to the last authorized HTTP read, independently of live.
+                // Desktop history follows its last authorized HTTP read.
                 if (desktop)
                   setSettingsRead(
                     value?.sessionId === selected &&

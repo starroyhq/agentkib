@@ -56,6 +56,7 @@ import {
 } from "../src/generated/remote-contract.ts";
 import { checkRemoteErrorRetry } from "../scripts/check-remote-error-retry.mjs";
 import type { ConversationQuestionnaire } from "../src/conversation-tools.ts";
+import { SESSION_ATTACHMENT_RASTER_TYPES } from "../src/session-attachments.ts";
 import type { SessionActivity } from "../src/session-providers.ts";
 import type {
   ProjectAgentAssignmentOptions,
@@ -73,6 +74,8 @@ import type {
   SessionCapabilities,
   SessionActionBody,
   SessionActionResult,
+  SessionQueue,
+  UploadedAttachment,
 } from "../../web-client/src/index.ts";
 import type { ConversationTaskSummary } from "../../web-client/src/task-summary.ts";
 
@@ -113,6 +116,59 @@ test("only host queues with the declared stop behavior opt into the P31 controls
   assert.equal(samples.olderHost.features[key], undefined);
   assert.equal(samples.olderHost.features["queue-pause"]?.available, true);
   assert.equal(samples.unsupportedMode.features[key], undefined);
+});
+
+test("ACP queues declare attachment kinds separately from upload and direct send", () => {
+  const { filesOnly, imageOnly, olderHost } = JSON.parse(
+    readFileSync(new URL("./fixtures/acp-queue-attachments.json", import.meta.url), "utf8"),
+  ) as {
+    filesOnly: {
+      capabilities: SessionCapabilities;
+      uploads: Pick<UploadedAttachment, "id" | "mime">[];
+      queueAdd: SessionActionBody & { operation: "queue-add" };
+      queue: SessionQueue;
+    };
+    imageOnly: SessionCapabilities;
+    olderHost: SessionCapabilities;
+  };
+  const { capabilities, uploads, queueAdd, queue } = filesOnly;
+  assert.equal(queueAdd.operation, "queue-add");
+  assert.equal(olderHost.features.attachments?.available, true);
+  assert.deepEqual(olderHost.features.attachments?.attachmentKinds, { image: true, files: true });
+  assert.deepEqual(olderHost.features[queueAdd.operation], { available: true });
+
+  for (const [sample, kinds] of [
+    [capabilities, { image: false, files: true }],
+    [imageOnly, { image: true, files: false }],
+  ] as const) {
+    assert.equal(sample.status, "running");
+    assert.equal(sample.features.send?.available, false);
+    const feature = { available: true, attachmentKinds: kinds };
+    assert.deepEqual(sample.features.attachments, feature);
+    assert.deepEqual(sample.features[queueAdd.operation], feature);
+  }
+  assert.equal(queueAdd.sessionId, capabilities.sessionId);
+  assert.equal(queue.sessionId, queueAdd.sessionId);
+  assert.deepEqual(
+    queueAdd.attachmentIds,
+    uploads.map(({ id }) => id),
+  );
+  assert.deepEqual(
+    uploads.map(({ mime }) => SESSION_ATTACHMENT_RASTER_TYPES.includes(mime)),
+    [true, false],
+  );
+  assert.equal(queue.data.length, 1);
+  const { id, ...preview } = queue.data[0]!;
+  assert.ok(id && !queueAdd.attachmentIds.includes(id));
+  assert.deepEqual(preview, {
+    status: "pending",
+    text: queueAdd.text,
+    hasAttachments: true,
+    actions: {
+      update: { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
+      delete: { available: true },
+    },
+  });
 });
 
 test("session activity samples separate host order and stable panel grouping", () => {

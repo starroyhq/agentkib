@@ -42,7 +42,7 @@ import {
   observeAcpWorkerTaskStart,
   trackAcpWorkerReportPrompt,
 } from "../../acp-worker-report-prompt";
-import type { AcpPromptBlock } from "../../acp-prompt-attachments";
+import type { AcpPromptBlock, QueuedAcpDispatch } from "../../acp-prompt-attachments";
 import { sanitizeHandoffExport } from "../../session-handoff";
 import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravity-sessions";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
@@ -72,6 +72,7 @@ type PermissionState = AcpPermission & {
   unsupportedReason: string | null;
 };
 type ReportableSend = {
+  queued?: QueuedAcpDispatch;
   requestId: string;
   accepted: Promise<boolean>;
   onNativeUserMessage?: (id: string) => void;
@@ -785,9 +786,10 @@ export class AntigravityManagedRunner {
           ? { prompt: trackAcpWorkerReportPrompt(text, alreadyObserved) }
           : {}),
       };
-      const verify = () => {
+      const verify = (id: AcpId) => {
         if (this.#updates.liveCompactions.size) throw new AcpUndispatchedError();
         beforeDispatch?.();
+        reportableTurn?.queued?.started(acpIdText(id));
         this.#reportableTurn = reportableTurn;
         if (this.#recordActivity && this.#shared)
           this.#promptActivity = new AntigravityPromptActivity(
@@ -1064,6 +1066,7 @@ export class AntigravityManagedRunner {
             ["end_turn", "max_tokens", "max_turn_requests"].includes(String(result.stopReason)),
         );
         this.#discardActivity();
+        this.#reportableTurn?.queued?.ended(acpIdText(event.id));
       }
       this.#completedTurn = this.#turnId;
       this.#turnId = null;

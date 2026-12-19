@@ -62,6 +62,7 @@ import { SerialSessionQueue, isSerialQueueControl } from "./sessions/serial-sess
 import type { SessionIndex } from "./session-index";
 import { managedDeleteWithReceipt } from "./sessions/control-receipts";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
+import type { QueuedAcpDispatch } from "./acp-prompt-attachments";
 import type { SessionReaders } from "./session-readers";
 import { projectIncompleteSessionSources } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
@@ -395,8 +396,8 @@ export class WebReadRequests {
       this.#bootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
-      (value, beforeDispatch, restrictNativePolicy, item) =>
-        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item),
+      (value, beforeDispatch, restrictNativePolicy, item, _, queued) =>
+        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item, queued),
       (id) =>
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
@@ -404,6 +405,7 @@ export class WebReadRequests {
       (id) => this.#serialQueueTarget(id, true),
       undefined,
       deferredCodex?.serialLeadReports,
+      environment,
     );
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);
@@ -601,7 +603,6 @@ export class WebReadRequests {
   }
 
   #sessionAgent(sessionId: string) {
-    // Newly created Codex sessions may only be present in the managed ledger until indexed.
     return this.store.sessions.get(sessionId)?.agent ?? "codex";
   }
 
@@ -649,7 +650,6 @@ export class WebReadRequests {
     return {
       agent: summary.agent,
       workspaceId: summary.workspace_id,
-      // The catalog ID is generated from the native reference without exposing it.
       nativeId: summary.id,
     } as const;
   }
@@ -672,16 +672,17 @@ export class WebReadRequests {
     beforeDispatch: () => void,
     restrictNativePolicy: boolean,
     item: ClaudeHostWork,
+    queued?: QueuedAcpDispatch,
   ) {
     return this.#runOperation(() => {
       const target =
         typeof value.sessionId === "string" ? this.#serialQueueTarget(value.sessionId) : null;
       if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
       if (target.agent === "antigravity")
-        return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy);
+        return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy, queued);
       if (target.agent === this.dshProvider.agent && this.#dshQueue)
         return this.#dshQueue.dispatch(value, beforeDispatch, item);
-      return this.#devin.control(value, beforeDispatch);
+      return this.#devin.control(value, beforeDispatch, restrictNativePolicy, queued);
     });
   }
 
@@ -797,34 +798,35 @@ export class WebReadRequests {
     });
   }
 
-  managedQuery(value: unknown) {
-    return this.#runOperation(() => this.#managedQuery(value));
+  serialQueueReceipt(value: unknown) {
+    return this.#serialQueue.receipt(value);
   }
 
-  async #managedQuery(value: unknown) {
-    const request = managedQuerySchema.parse(value);
-    const provider = this.#sessionProviderForSession(request.sessionId);
-    if (!provider) throw new Error("unsupported-session-provider");
-    const result = await provider.query(request);
-    if (
-      request.operation !== "capabilities" ||
-      !isObject(result) ||
-      result.status === "unsupported" ||
-      !this.#serialQueueTarget(request.sessionId)
-    )
-      return result;
-    return {
-      ...result,
-      features: {
-        ...(isObject(result.features) ? result.features : {}),
-        ...(await this.#serialQueue.features(
-          request.sessionId,
-          result,
-          request.experimentalEnabled === true,
-          provider !== this.dshProvider,
-        )),
-      },
-    };
+  managedQuery(value: unknown) {
+    return this.#runOperation(async () => {
+      const { queueAttachmentVersion, ...request } = managedQuerySchema.parse(value);
+      const provider = this.#sessionProviderForSession(request.sessionId);
+      if (!provider) throw new Error("unsupported-session-provider");
+      const result = await provider.query(request);
+      if (
+        request.operation !== "capabilities" ||
+        !isObject(result) ||
+        result.status === "unsupported" ||
+        !this.#serialQueueTarget(request.sessionId)
+      )
+        return result;
+      const queue = this.#serialQueue.features(
+        request.sessionId,
+        result,
+        request.experimentalEnabled === true,
+        provider !== this.dshProvider,
+        queueAttachmentVersion === 1,
+      );
+      return {
+        ...result,
+        features: { ...(isObject(result.features) ? result.features : {}), ...queue },
+      };
+    });
   }
 
   /** A device lost access: AgentKib no longer continues in its name after a usage limit. */
@@ -1274,7 +1276,6 @@ export class WebReadRequests {
       (summary && !this.store.sessions.get(request.sessionId))
     )
       throw new Error("session-unavailable");
-    // Even a live-only snapshot requires the generation check above.
     if (result instanceof ActiveTurnHistoryBusy) throw result;
     return result;
   }
@@ -1364,7 +1365,6 @@ export class WebReadRequests {
     captureNative = false,
     includeRefusal = false,
   ) {
-    // Detailed refusals belong only to the runtime's scoped authorization path.
     const denied = (refusal: "alias" | "binding-conflict") => ({
       handled: true,
       session: null,

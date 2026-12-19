@@ -2,12 +2,17 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
 import { acpObject } from "../../acp-json";
+import { isAcpPromptStopReason } from "../acp/prompt-result";
 import { acpPlanUpdate } from "../../acp-plan-progress";
 import {
   observeAcpWorkerTaskStart,
   trackAcpWorkerReportPrompt,
 } from "../../acp-worker-report-prompt";
-import type { AcpPromptAttachmentSupport, AcpPromptBlock } from "../../acp-prompt-attachments";
+import {
+  type AcpPromptAttachmentSupport,
+  type AcpPromptBlock,
+  type QueuedAcpDispatch,
+} from "../../acp-prompt-attachments";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { sanitizeHandoffExport } from "../../session-handoff";
 import { reportSessionLockEvidence } from "../../session-lock-evidence";
@@ -583,6 +588,7 @@ export class DevinManagedRunner {
   /** The usage limit the last turn met, until the next turn starts. */
   #usageLimit: UsageLimitView | null = null;
   #acp: AntigravityAcp | null = null;
+  #acpLaunchRevision?: number;
   #acpSession: string | null = null;
   #promptAttachments?: { support: AcpPromptAttachmentSupport | undefined; expiresAt: number };
   #promptProbe?: {
@@ -634,9 +640,16 @@ export class DevinManagedRunner {
     return this.#promptProbe?.result;
   }
 
-  /** Devin does not run an idle ACP process. Probe initialize without opening a native session. */
-  async promptAttachmentSupport(): Promise<AcpPromptAttachmentSupport | undefined> {
-    if (this.#closed) return undefined;
+  async promptAttachmentSupport(turnId: unknown): Promise<AcpPromptAttachmentSupport | undefined> {
+    if (this.#closed || turnId !== this.#turnId) return undefined;
+    // Drafts during a turn use only that turn's open connection, never a separate probe.
+    if (this.#acp)
+      return this.#status === "running" &&
+        this.#acp.transportOpen &&
+        this.#acpLaunchRevision === this.host.launchRevision?.()
+        ? this.#acp.promptAttachmentSupport
+        : undefined;
+    // Devin does not run an idle ACP process. Probe initialize without opening a native session.
     const previous = this.#promptAttachments;
     if (previous && Date.now() < previous.expiresAt) return previous.support;
     if (this.#promptProbe) return this.#promptProbe.result;
@@ -645,7 +658,7 @@ export class DevinManagedRunner {
       this.host.environment,
       this.host.launchRevision,
     );
-    if (ready.reason || this.#closed) return undefined;
+    if (ready.reason || this.#closed || turnId !== this.#turnId) return undefined;
     const pending = this.#currentPromptProbe();
     if (pending) return pending;
 
@@ -747,6 +760,7 @@ export class DevinManagedRunner {
     prepareInput?: (support: AcpPromptAttachmentSupport | undefined) => Promise<AcpPromptBlock[]>,
     options: {
       confirmPermission?: boolean;
+      queued?: QueuedAcpDispatch;
       onNativeUserMessage?: (id: string) => boolean;
       onTaskStarted?: (turnId: string) => void;
     } = {},
@@ -774,6 +788,7 @@ export class DevinManagedRunner {
     );
     if (ready.reason) throw new Error(ready.reason);
     const { binding, args } = ready.launch;
+    const launchRevision = this.host.launchRevision?.();
     const trustResult = await this.host.trust?.observe(
       this.workspace,
       binding.identity,
@@ -794,6 +809,7 @@ export class DevinManagedRunner {
       throw new Error("devin-cli-unavailable");
     }
     let session: string;
+    const turnId = randomUUID();
     let promptId: AcpId;
     let applied: AppliedDevinSettings;
     let startedAt = 0;
@@ -802,13 +818,13 @@ export class DevinManagedRunner {
       await this.#step(acp, acp.initialize());
       const support = acp.compatibility?.promptAttachments;
       this.#rememberPromptAttachments(support);
-      const prompt =
-        prepareInput === undefined
-          ? text
-          : await prepareInput(support).catch((error: unknown) => {
-              inputRejected = true;
-              throw error;
-            });
+      // Direct sends retain their pre-load rejection. A queued file may change during load.
+      const prepare = () =>
+        prepareInput?.(support).catch((error: unknown) => {
+          inputRejected = true;
+          throw error;
+        }) ?? text;
+      const input = !prepareInput ? text : options.queued && support ? undefined : await prepare();
       const attached = this.#nativeId
         ? await this.#step(acp, acp.loadSession(this.#nativeId, this.workspace, mcpServers))
         : await this.#step(acp, acp.newSession(this.workspace, mcpServers));
@@ -821,12 +837,14 @@ export class DevinManagedRunner {
         settings,
         options.confirmPermission,
       );
+      const prompt = input ?? (await prepare());
       if (this.#closed || expectedRevision !== this.#revision)
         throw new Error("stale-or-disabled-control");
       promptId = await acp.prompt(session, prompt, () => {
         binding.assertCurrent();
         try {
           beforeDispatch();
+          options.queued?.started(turnId);
         } catch (error) {
           // Preserve the host's refusal before ACP writes the prompt.
           throw new AcpUndispatchedError(
@@ -845,6 +863,7 @@ export class DevinManagedRunner {
       throw new Error(reason, { cause: error });
     }
     this.#acp = acp;
+    this.#acpLaunchRevision = launchRevision;
     this.#trustResult = trustResult;
     this.#acpSession = session;
     if (!this.#nativeId) {
@@ -859,7 +878,6 @@ export class DevinManagedRunner {
     this.#reason = null;
     this.#usageLimit = null;
     this.#approvals.clear();
-    const turnId = randomUUID();
     this.#turnId = turnId;
     this.#planProgress = null;
     this.#revision++;
@@ -882,6 +900,7 @@ export class DevinManagedRunner {
       lead ?? null,
       reportPrompt,
       observeAcpWorkerTaskStart(() => options.onTaskStarted?.(turnId)),
+      options.queued && (() => options.queued?.ended(turnId)),
     );
   }
 
@@ -1075,6 +1094,7 @@ export class DevinManagedRunner {
       anchor(id: string): boolean;
     },
     observeStart?: ReturnType<typeof observeAcpWorkerTaskStart>,
+    promptEnded?: () => void,
   ) {
     let outcome: DevinAcpOutcome = { error: "devin-run-failed" };
     try {
@@ -1102,12 +1122,15 @@ export class DevinManagedRunner {
           }
         }
         if (event.type === "response" && event.id === promptId) {
-          if (!event.error) observeStart?.(undefined, acpObject(event.result).stopReason);
+          const stopReason = event.error ? undefined : acpObject(event.result).stopReason;
+          // A transport failure or an unrecognised reply cannot release a live resource link.
+          if (event.error || isAcpPromptStopReason(stopReason)) promptEnded?.();
+          if (!event.error) observeStart?.(undefined, stopReason);
           const messageId = reportPrompt?.matcher.match();
           if (messageId && reportPrompt?.anchor(messageId)) this.#published = "";
           outcome = event.error
             ? { error: event.error.message, code: event.error.code }
-            : { stopReason: String(acpObject(event.result).stopReason ?? "end_turn") };
+            : { stopReason: String(stopReason ?? "end_turn") };
           break;
         }
       }
@@ -1192,6 +1215,7 @@ export class DevinManagedRunner {
     else if (trustResult && !stopped && !refused && error === null) await trustResult(true);
     const failed = !stopped && !limit && (error !== null || refused);
     this.#acp = null;
+    this.#acpLaunchRevision = undefined;
     this.#acpSession = null;
     this.#approvals.clear();
     this.#runningSettings = undefined;

@@ -19,6 +19,22 @@ export function serialQueueRequiresSend(operation: string): boolean {
   return ["queue-add", "queue-update", "queue-resume"].includes(operation);
 }
 
+export function serialQueueItemAccess(
+  item: { input: unknown; requiresAttachments: boolean; status: string },
+  structured: boolean,
+  codex: boolean,
+) {
+  // On text queues a non-string input is attachment evidence even if the flag
+  // was lost. Never downgrade such a row to editable, disposable plain text.
+  const protectedUpload =
+    !structured && (item.requiresAttachments !== false || typeof item.input !== "string");
+  return {
+    hasAttachments: protectedUpload || item.requiresAttachments,
+    protectedUpload,
+    unconfirmed: item.status === "unknown" && (codex || protectedUpload),
+  };
+}
+
 export function serialQueueAdmission(operation: string): ProviderValidation | undefined {
   if (!TEXT_QUEUE_OPERATIONS.includes(operation)) return;
   return {

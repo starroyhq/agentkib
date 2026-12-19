@@ -40,8 +40,23 @@ import {
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "../orchestration/worker-queue-receipt-evidence";
-import { replaceQueueText, serialQueueInput, serialQueuePreview } from "./serial-queue-input";
-import { serialQueueMode } from "./validate/serial-queue";
+import {
+  acpQueueInput,
+  assertQueuedAcpAttachments,
+  replaceQueueText,
+  serialQueueInput,
+  serialQueuePreview,
+} from "./serial-queue-input";
+import type { QueuedAcpDispatch } from "../acp-prompt-attachments";
+import {
+  projectQueuedUploadReceipt,
+  queuedAcpUploadsEnabled,
+  queuedUploadBinding,
+  queuedUploadDispatch,
+  verifyQueuedUploadAdmission,
+  withdrawQueuedUploads,
+} from "./queued-acp-uploads";
+import { serialQueueMode, serialQueueItemAccess } from "./validate/serial-queue";
 import {
   hasEligibleQueueWork,
   PersonalQueueRetry,
@@ -109,6 +124,12 @@ const structuredQueueOptions: Partial<
     nativeQueueEmpty: (live) => live.queuedCount === 0,
   },
 };
+const uploadSupport = z.object({
+  attachments: z.object({
+    available: z.literal(true),
+    attachmentKinds: z.object({ image: z.boolean(), files: z.boolean() }),
+  }),
+});
 const operations = [
   "queue-add",
   "queue-update",
@@ -294,11 +315,13 @@ export class SerialSessionQueue {
       restrictNativePolicy: boolean,
       item: ClaudeHostWork,
       assertCurrent: () => void,
+      queued?: QueuedAcpDispatch,
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
     private readonly receiptTarget = target,
     private readonly codex?: CodexSerialQueue,
     private readonly queuedReports?: () => QueuedLeadReportAuthority | undefined,
+    private readonly environment: NodeJS.ProcessEnv = {},
   ) {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
@@ -506,10 +529,28 @@ export class SerialSessionQueue {
     return !!scope && this.#store.peek(scope.key)?.work.some(({ id }) => id === itemId) === true;
   }
 
-  features(sessionId: string, live: State, experimentalEnabled: boolean, stopPausesQueue = true) {
+  receipt(value: unknown) {
+    return projectQueuedUploadReceipt(this.#store.dataDir, value);
+  }
+
+  features(
+    sessionId: string,
+    live: State,
+    experimentalEnabled: boolean,
+    stopPausesQueue = true,
+    attachmentQueue = false,
+  ) {
     const scope = this.scope(sessionId);
     const readable = !!scope && live.status !== "unsupported";
     const writable = readable && experimentalEnabled;
+    const kinds =
+      attachmentQueue &&
+      queuedAcpUploadsEnabled(this.environment) &&
+      writable &&
+      scope &&
+      serialQueueMode(executionModes[scope.agent])
+        ? uploadSupport.safeParse(live.features).data?.attachments.attachmentKinds
+        : undefined;
     const state = scope && this.#state(scope);
     const unresolved = state?.work.some(
       ({ status }) => status === "unknown" || status === "dispatched",
@@ -521,7 +562,10 @@ export class SerialSessionQueue {
       ...(stopPausesQueue &&
         writable && { [REMOTE_CAPABILITIES.session.stopPausesQueue]: { available: true } }),
       "queue-list": grant(readable),
-      "queue-add": grant(writable),
+      "queue-add": {
+        ...grant(writable),
+        ...((kinds?.image || kinds?.files) && { attachmentKinds: kinds }),
+      },
       "queue-update": grant(writable),
       "queue-delete": grant(writable),
       "queue-reorder": grant(writable),
@@ -537,6 +581,8 @@ export class SerialSessionQueue {
   list(sessionId: string, limit = 100) {
     const scope = this.#requireScope(sessionId);
     const state = this.#state(scope);
+    const codex = this.codex !== undefined;
+    const structured = codex || structuredQueueOptions[scope.agent] !== undefined;
     return {
       sessionId,
       paused: state?.paused ?? false,
@@ -545,24 +591,25 @@ export class SerialSessionQueue {
       data: (state?.work ?? [])
         .filter(isPendingWork)
         .slice(0, Math.min(100, Math.max(1, limit)))
-        .map((item) => ({
-          ...submission(item),
-          hasAttachments: item.requiresAttachments,
-          ...(this.codex ? codexQueuePreview(item.input) : serialQueuePreview(item.input)),
-          actions: {
-            update:
-              item.status === "pending" &&
-              (!item.requiresAttachments || this.codex || structuredQueueOptions[scope.agent])
-                ? { available: true }
-                : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
-            delete:
-              this.codex && item.status === "unknown"
+        .map((item) => {
+          const access = serialQueueItemAccess(item, structured, codex);
+          return {
+            ...submission(item),
+            hasAttachments: access.hasAttachments,
+            ...(codex ? codexQueuePreview(item.input) : serialQueuePreview(item.input)),
+            actions: {
+              update:
+                item.status === "pending" && !access.protectedUpload
+                  ? { available: true }
+                  : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
+              delete: access.unconfirmed
                 ? { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }
                 : item.status === "pending" || item.status === "unknown"
                   ? { available: true }
                   : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
-          },
-        })),
+            },
+          };
+        }),
     };
   }
 
@@ -588,7 +635,6 @@ export class SerialSessionQueue {
   observeAcpWorkerQueuePause(sessionId: string) {
     const scope = this.scope(sessionId);
     if (!scope) return null;
-    // Cross-boot recovery belongs to the scheduler. Do not call the recovering state reader here.
     const state = this.#store.peek(scope.key, "no-wait");
     if (state && state.bootId !== this.bootId && !state.paused && state.work.some(isPendingWork))
       return null;
@@ -622,10 +668,15 @@ export class SerialSessionQueue {
           request.historyInputHash
         )
           throw new Error("invalid-queue-input");
-        return {
-          input: serialQueueInput(request.input, request.text, false),
-          requiresAttachments: false,
-        };
+        const input = acpQueueInput(request.input, request.text);
+        verifyQueuedUploadAdmission(
+          this.#store.dataDir,
+          this.environment,
+          scope.sessionId,
+          { requestId: request.requestId, deviceId: request.deviceId },
+          input,
+        );
+        return { input, requiresAttachments: Array.isArray(input) };
       },
       {
         preservePause: true,
@@ -665,7 +716,16 @@ export class SerialSessionQueue {
       throw new Error("stale-or-disabled-control");
     const codex = this.codex !== undefined;
     const structured = codex || structuredQueueOptions[scope.agent] !== undefined;
-    if (!structured && (request.input || request.historyReferences || request.historyInputHash))
+    const acpAdd =
+      !structured &&
+      request.operation === "queue-add" &&
+      !delegated &&
+      !report &&
+      serialQueueMode(executionModes[scope.agent]);
+    if (
+      !structured &&
+      ((request.input && !acpAdd) || request.historyReferences || request.historyInputHash)
+    )
       throw new Error("invalid-queue-input");
     const live = await this.live(scope.sessionId);
     if (this.scope(scope.sessionId)?.key !== scope.key)
@@ -738,7 +798,17 @@ export class SerialSessionQueue {
             return refusal(REMOTE_ERROR_CODES.queueLimit);
           const input = codex
             ? codexQueueInput(request.input, request.text)
-            : serialQueueInput(request.input, request.text, structured);
+            : acpAdd
+              ? acpQueueInput(request.input, request.text)
+              : serialQueueInput(request.input, request.text, structured);
+          if (acpAdd)
+            verifyQueuedUploadAdmission(
+              this.#store.dataDir,
+              this.environment,
+              scope.sessionId,
+              request,
+              input,
+            );
           assertEnqueue?.();
           const item: ClaudeHostWork = {
             id: randomUUID(),
@@ -820,10 +890,11 @@ export class SerialSessionQueue {
             !(item.status === "unknown" && request.operation === "queue-delete"))
         )
           return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
-        // The original native add may still own a pending submission. Removing only
-        // the host row here would discard the proof needed to settle that attempt.
-        if (codex && item.status === "unknown")
-          return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+        const access = serialQueueItemAccess(item, structured, codex);
+        // Unconfirmed attempts still need the host row for native or upload settlement.
+        if (access.unconfirmed) return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+        if (request.operation === "queue-update" && access.protectedUpload)
+          return refusal(REMOTE_ERROR_CODES.queueAttachmentsEditUnsupported);
         const canTrackReport =
           !structuredQueueOptions[scope.agent] && request.operation === "queue-update";
         const origin = canTrackReport
@@ -850,6 +921,16 @@ export class SerialSessionQueue {
               ? mergeQueuedReportRouting(origin.routing, report.queueRouting)
               : origin.routing;
         }
+        if (request.operation === "queue-delete" && access.protectedUpload) {
+          const reason = withdrawQueuedUploads(
+            database,
+            this.#store.dataDir,
+            this.environment,
+            queuedUploadBinding(scope, executionModes[scope.agent], item),
+            item.input,
+          );
+          if (reason) return refusal(reason);
+        }
         if (
           item.originRequestId &&
           (request.operation === "queue-delete" || !structured || origin !== undefined)
@@ -861,8 +942,6 @@ export class SerialSessionQueue {
           state.work = state.work.filter((work) => work !== item);
           return {};
         }
-        if (!structured && (item.requiresAttachments || request.input))
-          return refusal(REMOTE_ERROR_CODES.queueAttachmentsEditUnsupported);
         if (item.requiresAttachments && !request.input) {
           item.input = codex
             ? [
@@ -1007,7 +1086,11 @@ export class SerialSessionQueue {
                 originDeviceId: next.originDeviceId,
                 editedByDeviceId: next.editedByDeviceId,
                 kind: "queue" as const,
-                requiresAttachments: next.requiresAttachments,
+                requiresAttachments: serialQueueItemAccess(
+                  next,
+                  !!this.codex || !!structuredQueueOptions[scope.agent],
+                  !!this.codex,
+                ).hasAttachments,
               }
             : null,
         });
@@ -1199,12 +1282,23 @@ export class SerialSessionQueue {
       )
         throw new Error(REMOTE_ERROR_CODES.receiptUnavailable);
     };
+    let attachment: ReturnType<typeof queuedUploadDispatch> | undefined;
     const beforeNativeDispatch = () => {
       assertCurrent();
       if (quotaRetry && !this.#dispatchReady(scope, live, quotaRetry))
         throw new Error("session-busy");
       try {
         this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
+          if (
+            attachment &&
+            (item.requestId !== permit.item.requestId ||
+              item.originRequestId !== permit.item.originRequestId ||
+              item.deviceId !== permit.item.deviceId ||
+              item.originDeviceId !== permit.item.originDeviceId ||
+              !item.requiresAttachments ||
+              JSON.stringify(item.input) !== JSON.stringify(permit.item.input))
+          )
+            throw new Error("attachment_changed");
           checkWorkerTask(database);
           const originRequestId = checkReport(database, item);
           // ACP anchors the native echo to this attempt's request ID.
@@ -1227,6 +1321,17 @@ export class SerialSessionQueue {
     };
     let result: State;
     try {
+      // Never downgrade a damaged attachment item to a text-only attempt.
+      const prompt = serialQueueMode(executionModes[scope.agent])
+        ? assertQueuedAcpAttachments(permit.item.input, permit.item.requiresAttachments)
+        : undefined;
+      if (prompt)
+        attachment = queuedUploadDispatch(
+          this.#store.dataDir,
+          this.environment,
+          queuedUploadBinding(scope, executionModes[scope.agent], permit.item),
+          prompt,
+        );
       const response = await this.send(
         {
           operation: "send",
@@ -1238,7 +1343,7 @@ export class SerialSessionQueue {
           experimentalEnabled: true,
           ...(typeof permit.item.input === "string"
             ? { text: permit.item.input }
-            : { input: permit.item.input }),
+            : { input: prompt ?? permit.item.input }),
         },
         beforeNativeDispatch,
         // An edit by a different device cannot inherit the queue owner's full access.
@@ -1246,6 +1351,7 @@ export class SerialSessionQueue {
           queueEditIsCrossDevice(permit.item.editedByDeviceId, request.deviceId),
         permit.item,
         assertCurrent,
+        attachment,
       );
       result = response && typeof response === "object" ? (response as State) : {};
     } catch (error) {
@@ -1383,6 +1489,7 @@ export class SerialSessionQueue {
         { success: true, usage: null },
         scope.sessionId,
       );
+      attachment?.accepted();
     }
     return {
       ...result,

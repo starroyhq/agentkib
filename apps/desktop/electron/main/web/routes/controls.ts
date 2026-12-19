@@ -34,9 +34,9 @@ import {
 import { workspaceResumeConfirmation } from "../codex-workspace-resume";
 import { HttpError, WebAdmissionBusyError } from "../http-error";
 import { continuationRuntimeRefusal } from "../continuation-reason";
-import { replayClaudeAttachments } from "../claude-attachment-receipts";
+import { replayClaudeAttachments, serialAttachmentResult } from "../claude-attachment-receipts";
 import { workspaceFileScope } from "../workspace-file-scope";
-import { isCodexMode } from "../session-capability-projection";
+import { isCodexMode, serialQueueAttachmentKinds } from "../session-capability-projection";
 import { resolvePendingInteractionDecision } from "../pending-interactions";
 import { isProjectAgentAssignmentControl, liveMessageLimitBytes } from "../conversation-transport";
 import { correlatedHandledElsewhere, interactionTarget } from "../interaction-decision-evidence";
@@ -45,8 +45,13 @@ import {
   ATTACHMENT_FORMATS,
   type AttachmentAvailability,
   attachmentInputFormat,
+  prepareControlAttachments,
+  assertQueueAttachmentGrant,
+  assertNoPriorAttachment,
+  replayQueuedAttachments,
+} from "../session-attachments";
+import {
   admitSessionAction,
-  terminalAttachmentInput,
   projectAgent,
   prepareClaudeSettings,
   manage,
@@ -259,6 +264,7 @@ export async function handleControlPost(
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.pushActionUnavailable);
   };
   const deviceId = svc.grant(hash, permission).id;
+  const attachmentStamp = svc.grantStamp(hash);
   const prior = await svc.controlReceipt(requestId, deviceId, control);
   const sessionId = svc.field(body.sessionId);
   const target = interactionTarget(operation, sessionId, body);
@@ -357,6 +363,22 @@ export async function handleControlPost(
     if (interactionDecisionId) throw expired(REMOTE_ERROR_CODES.interactionStateChanged);
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
   }
+  if (operation === "send" && prior?.found === true && isSerialQueueMode(prior.executionMode)) {
+    const ack = await replayQueuedAttachments(svc, prior, {
+      hash,
+      stamp: attachmentStamp,
+      deviceId,
+      sessionId,
+      requestId,
+      operation,
+      body,
+      control,
+    });
+    if (ack) {
+      settleOutcome(svc, sessionId, requestId);
+      return svc.json(res, 200, ack);
+    }
+  }
   // Bridged and managed providers replay a receipted request from their own ledger.
   const receiptedReplay =
     prior?.found === true &&
@@ -432,6 +454,9 @@ export async function handleControlPost(
       body.allowQueue === true &&
       svc.sendQueueVersion(snapshot.executionMode) === 1;
     const acpQueue = negotiatedQueue && isSerialQueueMode(snapshot.executionMode);
+    const serialAttachments = acpQueue && body.attachmentIds !== undefined;
+    if (operation === "send" && isSerialQueueMode(snapshot.executionMode))
+      await assertNoPriorAttachment(svc, deviceId, sessionId, requestId, control);
     if (
       !snapshot?.runtimeBootId ||
       (interactionRuntimeBootId && snapshot.runtimeBootId !== interactionRuntimeBootId) ||
@@ -579,6 +604,12 @@ export async function handleControlPost(
           : pendingInteractionRefusal(snapshot, "approvals", params.approvalId, params.turnId),
       );
     }
+    if (
+      acpQueue &&
+      (body.historyReferences !== undefined || body.resourceIds !== undefined) &&
+      sessionTurnInProgress(snapshot.status)
+    )
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.capabilityUnavailable);
     if (operation === "send" && body.historyReferences !== undefined) {
       const history = await resolveHistoryInput(svc, body, hash, operation);
       frozenText = history.text;
@@ -600,7 +631,7 @@ export async function handleControlPost(
       params.commandAccess = svc.dshCommandAccess(svc.grant(hash, permission));
     if (
       negotiatedQueue &&
-      (acpQueue ||
+      ((acpQueue && body.historyReferences === undefined && body.resourceIds === undefined) ||
         snapshot.executionMode === "claude-managed" ||
         snapshot.executionMode === "dsh-follower")
     )
@@ -612,7 +643,7 @@ export async function handleControlPost(
         operation: "capabilities",
         sessionId,
         experimentalEnabled: true,
-      })) as { features?: Record<string, AttachmentAvailability> };
+      })) as { executionMode?: string; features?: Record<string, AttachmentAvailability> };
       if (!receiptedReplay && capabilities.features?.attachments?.available !== true)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.attachmentsUnavailable);
       const mode = (snapshot as { executionMode?: string }).executionMode;
@@ -649,46 +680,46 @@ export async function handleControlPost(
         capabilities.features?.attachments,
       );
       if (!format) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.attachmentsUnavailable);
-      const pinnedFormat = format === "claude" || format === "claude-terminal";
-      const alreadyPinned =
-        pinnedFormat &&
-        (await svc.attachmentStore.pendingRequests(sessionId)).some(
-          (item) => item.deviceId === device.id && item.requestId === requestId,
-        );
-      const text = String(frozenText ?? "");
-      if (format === "claude-terminal") {
+      if (
+        serialAttachments &&
+        capabilities.executionMode !== undefined &&
+        capabilities.executionMode !== mode
+      )
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState);
+      const queueKinds =
+        serialAttachments &&
+        svc.supportsQueuedUploads &&
+        format === "acp" &&
+        capabilities.executionMode === mode &&
+        params.allowQueue === true &&
+        device.advancedControl === true
+          ? serialQueueAttachmentKinds(capabilities.features)
+          : undefined;
+      if (serialAttachments && !queueKinds) {
+        if (sessionTurnInProgress(snapshot.status))
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.attachmentsUnavailable);
+        // Compatibility: Older ACP runtimes can send attachments directly but only queue text.
+        delete params.allowQueue;
+      }
+      if (queueKinds) {
+        assertQueueAttachmentGrant(svc, hash, deviceId, attachmentStamp);
         if (snapshotField(snapshot, "workspaceId") !== workspaceId)
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-        params.input = await terminalAttachmentInput(svc, hash, workspaceId, {
-          deviceId: device.id,
-          sessionId,
-          ids: body.attachmentIds,
-          text,
-          requestId,
-          limitBytes,
-        });
-      } else {
-        params.input =
-          format === "claude"
-            ? await svc.attachmentStore.inputForAgent(
-                device.id,
-                sessionId,
-                body.attachmentIds,
-                text,
-                format,
-                requestId,
-                limitBytes,
-              )
-            : await svc.attachmentStore.input(
-                device.id,
-                sessionId,
-                body.attachmentIds,
-                text,
-                format,
-                limitBytes,
-              );
       }
-      if (pinnedFormat && !alreadyPinned) newlyPinnedDevice = device.id;
+      if (format === "claude-terminal" && snapshotField(snapshot, "workspaceId") !== workspaceId)
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+      const prepared = await prepareControlAttachments(svc, hash, workspaceId, {
+        deviceId: device.id,
+        sessionId,
+        ids: body.attachmentIds,
+        text: String(frozenText ?? ""),
+        requestId,
+        limitBytes,
+        format,
+        queueKinds,
+      });
+      params.input = prepared.input;
+      newlyPinnedDevice = prepared.newlyPinnedDevice;
       delete params.text;
       svc.grant(hash, REMOTE_CAPABILITIES.device.attachments);
     }
@@ -750,6 +781,8 @@ export async function handleControlPost(
       (lan || device.advancedControl === true)
     )
       params.allowOwnerWait = true;
+    if (serialAttachments && newlyPinnedDevice)
+      assertQueueAttachmentGrant(svc, hash, deviceId, attachmentStamp);
     const restrictCodexNativePolicy = operation === "send" && !svc.isFullAccess(device);
     checkPushAction();
     if (pushAction && (params.nativeDecision !== undefined || approval?.requiresExtendedApproval))
@@ -802,6 +835,12 @@ export async function handleControlPost(
         : dispatch()
     ).finally(release);
     const result = await svc.runtime(params, pending).finally(release);
+    const attachmentResult =
+      serialAttachments && newlyPinnedDevice
+        ? serialAttachmentResult(operation, result, requestId, sessionId, snapshot.runtimeBootId)
+        : undefined;
+    if (serialAttachments && newlyPinnedDevice && !attachmentResult)
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.outcomeUnknown);
     // Runtime admission is not owner dispatch: the bridge rechecks state
     // under its operation lock. Only a correlated definitive rejection can
     // release this fence; timeouts and unrecognized responses stay uncertain.
@@ -818,13 +857,14 @@ export async function handleControlPost(
       result.requestId === requestId &&
       (!("sessionId" in result) || result.sessionId === sessionId) &&
       "runtimeBootId" in result &&
-      result.runtimeBootId === snapshot.runtimeBootId
+      result.runtimeBootId === snapshot.runtimeBootId &&
+      (!serialAttachments || snapshotField(result, "sessionId") === sessionId)
     ) {
       settleOutcome(svc, sessionId, requestId);
       control.dispatched = false;
       control.priorUncertain = false;
       if (newlyPinnedDevice || snapshot.executionMode === "claude-managed")
-        await svc.attachmentStore.settle(String(params.deviceId), sessionId, requestId);
+        await svc.attachmentStore.settleUndispatched(String(params.deviceId), sessionId, requestId);
       svc.grant(hash, permission);
       if (boot !== svc.bootId) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
       if (interactionDecisionId && expiredInteractionRefusal(result)) {
@@ -861,6 +901,11 @@ export async function handleControlPost(
         REMOTE_ERROR_CONTRACT.outcomeUnknown.http.overrides.runtimeResponseUnconfirmed,
         REMOTE_ERROR_CODES.outcomeUnknown,
       );
+    if (serialAttachments && newlyPinnedDevice) {
+      if (attachmentResult === "direct")
+        await svc.attachmentStore.settle(newlyPinnedDevice, sessionId, requestId);
+      assertQueueAttachmentGrant(svc, hash, deviceId, attachmentStamp);
+    }
     res.once("finish", () => {
       // Node finish confirms the server wrote the response, not that a
       // browser received it. No automatic resend is safe even after this.
@@ -879,7 +924,7 @@ export async function handleControlPost(
   } finally {
     if (!dispatched && !parallelStop) {
       if (newlyPinnedDevice)
-        await svc.attachmentStore.settle(newlyPinnedDevice, sessionId, requestId);
+        await svc.attachmentStore.settleUndispatched(newlyPinnedDevice, sessionId, requestId);
       slot?.release();
     }
   }

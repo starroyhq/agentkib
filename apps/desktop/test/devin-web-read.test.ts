@@ -1756,7 +1756,7 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
         expect.objectContaining({ type: "text", text: expect.stringContaining("[notes.txt](") }),
       ]),
     );
-    expect((await f.features()).attachments).toMatchObject({ available: false });
+    expect((await f.features()).attachments).toMatchObject({ available: true });
     f.turn();
     await f.ended();
   });

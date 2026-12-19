@@ -1,6 +1,7 @@
 import {
   REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
+  type SessionAttachmentKinds,
   type SessionQueueItemActions,
 } from "@agentkib/runtime-protocol";
 import {
@@ -11,6 +12,7 @@ import type { WebDevice } from "./service";
 import { snapshotField } from "./catalog-stream";
 
 interface CapabilityProjectionAccess {
+  supportsQueuedUploads?: boolean;
   lan: boolean;
   controlsEnabled: boolean;
   fullAccess: boolean;
@@ -78,6 +80,27 @@ export function codexPermission(
     ? "send"
     : "advancedControl";
 }
+
+export function serialQueueAttachmentKinds(
+  features?: Record<string, { available: boolean; attachmentKinds?: SessionAttachmentKinds }>,
+): SessionAttachmentKinds | undefined {
+  const add = features?.["queue-add"];
+  const attachments = features?.attachments;
+  if (add?.available !== true || attachments?.available !== true) return;
+  const queue = add.attachmentKinds;
+  const upload = attachments.attachmentKinds;
+  if (
+    typeof queue?.image !== "boolean" ||
+    typeof queue.files !== "boolean" ||
+    typeof upload?.image !== "boolean" ||
+    typeof upload.files !== "boolean"
+  )
+    return;
+  const image = queue.image && upload.image;
+  const files = queue.files && upload.files;
+  if (image || files) return { image, files };
+}
+
 /** Also projects a connected DeepSeek Harness, whose features follow the same device roles. */
 export function projectClaudeCapabilities(
   result: unknown,
@@ -87,7 +110,10 @@ export function projectClaudeCapabilities(
 ) {
   const data = result as {
     executionMode?: unknown;
-    features?: Record<string, { available: boolean; reason?: string }>;
+    features?: Record<
+      string,
+      { available: boolean; reason?: string; attachmentKinds?: SessionAttachmentKinds }
+    >;
     commands?: unknown;
   };
   const roles: Record<string, keyof WebDevice> = {
@@ -197,6 +223,19 @@ export function projectClaudeCapabilities(
             device.send === true) &&
           (operation !== "goal-draft" ||
             (data.executionMode === "claude-managed" && device.send === true));
+        if (
+          allowed &&
+          operation === "queue-add" &&
+          isSerialQueueMode(data.executionMode) &&
+          feature.attachmentKinds
+        ) {
+          const { attachmentKinds: _kinds, ...textQueue } = feature;
+          const kinds =
+            access.supportsQueuedUploads &&
+            device.attachments === true &&
+            serialQueueAttachmentKinds(data.features);
+          return [operation, kinds ? { ...textQueue, attachmentKinds: kinds } : textQueue];
+        }
         return [
           operation,
           allowed

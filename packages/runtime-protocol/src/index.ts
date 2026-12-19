@@ -325,6 +325,7 @@ export interface SessionSubscription {
   cursor: string;
 }
 
+export const ACP_QUEUE_ATTACHMENTS_CAPABILITY = "acp-queued-attachments-v1";
 export const ACP_SEND_QUEUE_CAPABILITY = "acp-send-queue-v1";
 
 /** These live states still belong to the current turn, including its cancellation. */

@@ -162,6 +162,181 @@ function holdOperation(method: "get" | "update", failure?: Error) {
   };
 }
 
+describe("pinned send on a runtime without send-scope admission", () => {
+  const expectedSendScope = {
+    workspaceId: "origin",
+    runtimeBootId: "runtime-boot",
+    bindingId: "binding",
+  };
+  const scope = { workspaces: ["origin"], expect: { workspaceId: "origin" } };
+
+  it.each(["send", "queue-add"])(
+    "does not pass %s to an adapter that cannot enforce the condition",
+    async (operation) => {
+      const f = await fixture();
+      const handler = vi.spyOn(WebReadRequests.prototype, "managedControl").mockResolvedValue({
+        accepted: true,
+      });
+      const request = { operation, sessionId: f.sessionId, expectedSendScope };
+      const reply = await f.request(request, scope);
+
+      expect(reply.result).toBeUndefined();
+      expect(reply.error?.data).toMatchObject({
+        detail: "runtime_unavailable",
+        stage: "not-dispatched",
+      });
+      expect(handler).not.toHaveBeenCalled();
+
+      const unpinned = await f.request({ operation, sessionId: f.sessionId });
+      expect(unpinned.result).toEqual({ accepted: true });
+      expect(handler).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["send", "queue-add"])(
+    "refuses pinned %s carrying ACP queued attachments before custody or adapter dispatch",
+    async (operation) => {
+      const f = await fixture();
+      const handler = vi.spyOn(WebReadRequests.prototype, "managedControl").mockResolvedValue({
+        accepted: true,
+      });
+      const reply = await f.request(
+        {
+          operation,
+          sessionId: f.sessionId,
+          expectedSendScope,
+          input: [
+            { type: "text", text: "with upload" },
+            {
+              type: "acpAttachment",
+              id: "upload-1",
+              name: "note.txt",
+              mime: "text/plain",
+              size: 3,
+              version: "v1",
+            },
+          ],
+        },
+        scope,
+      );
+
+      expect(reply.result).toBeUndefined();
+      expect(reply.error?.data).toMatchObject({
+        detail: "runtime_unavailable",
+        stage: "not-dispatched",
+      });
+      expect(handler).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { scope: undefined, value: expectedSendScope, detail: "workspace_not_authorized" },
+    {
+      scope: { workspaces: ["origin"], expect: { workspaceId: "destination" } },
+      value: expectedSendScope,
+      detail: "workspace_not_authorized",
+    },
+    {
+      scope,
+      value: { ...expectedSendScope, bindingId: "" },
+      detail: "invalid-request",
+    },
+    {
+      scope,
+      value: { ...expectedSendScope, unexpected: true },
+      detail: "invalid-request",
+    },
+  ])("refuses untrusted or malformed conditions before invoking Claude", async (test) => {
+    const f = await fixture({ sourceAgent: "claude-code" });
+    const handler = vi.spyOn(ClaudeSessionProvider.prototype, "legacy");
+    const reply = await f.request(
+      { operation: "send", sessionId: f.sessionId, expectedSendScope: test.value },
+      test.scope,
+      "claude-code",
+    );
+    expect(reply.result).toBeUndefined();
+    expect(reply.error?.data).toMatchObject({ detail: test.detail, stage: "not-dispatched" });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it.each(["stop", "settings", "steer"])(
+    "refuses expectedSendScope on non-send %s operations before dispatch",
+    async (operation) => {
+      const f = await fixture();
+      const handler = vi.spyOn(WebReadRequests.prototype, "managedControl");
+      const reply = await f.request(
+        { operation, sessionId: f.sessionId, expectedSendScope },
+        scope,
+      );
+      expect(reply.result).toBeUndefined();
+      expect(reply.error?.data).toMatchObject({
+        detail: "invalid-request",
+        stage: "not-dispatched",
+      });
+      expect(handler).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses pinned send on a host-scoped Codex target before invoking the adapter", async () => {
+    const f = await fixture({ sourceAgent: "codex" });
+    const handler = vi.spyOn(WebReadRequests.prototype, "managedControl");
+    const reply = await f.request(
+      { operation: "send", sessionId: f.sessionId, expectedSendScope },
+      scope,
+      "codex",
+    );
+    expect(reply.result).toBeUndefined();
+    expect(reply.error?.data).toMatchObject({
+      detail: "runtime_unavailable",
+      stage: "not-dispatched",
+    });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it.each([null, undefined])(
+    "refuses an explicit expectedSendScope property set to %s",
+    async (value) => {
+      const f = await fixture();
+      const handler = vi.spyOn(WebReadRequests.prototype, "managedControl");
+      const reply = await f.request(
+        { operation: "send", sessionId: f.sessionId, expectedSendScope: value },
+        scope,
+      );
+      expect(reply.result).toBeUndefined();
+      expect(reply.error?.data).toMatchObject({
+        detail: "invalid-request",
+        stage: "not-dispatched",
+      });
+      expect(handler).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { method: RUNTIME_METHODS.webRequest, sourceAgent: "devin" as const },
+    { method: RUNTIME_METHODS.codexManaged, sourceAgent: "codex" as const },
+    { method: RUNTIME_METHODS.claudeManaged, sourceAgent: "claude-code" as const },
+  ])(
+    "refuses a pinned request on the legacy direct $method channel",
+    async ({ method, sourceAgent }) => {
+      const f = await fixture({ sourceAgent });
+      const webHandler = vi.spyOn(WebReadRequests.prototype, "managedControl");
+      const claudeHandler = vi.spyOn(ClaudeSessionProvider.prototype, "legacy");
+      const reply = await f.rpc(method, {
+        operation: "send",
+        sessionId: f.sessionId,
+        expectedSendScope,
+      });
+      expect(reply.result).toBeUndefined();
+      expect(reply.error?.data).toMatchObject({
+        detail: "workspace_not_authorized",
+        stage: "not-dispatched",
+      });
+      expect(webHandler).not.toHaveBeenCalled();
+      expect(claudeHandler).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe("host scope route coverage", () => {
   it.each(["queue-steer", "open-model-picker", "usage-limit-continue", "usage-limit-cancel"])(
     "keeps the legacy %s dispatch and checks its single session for a scoped call",

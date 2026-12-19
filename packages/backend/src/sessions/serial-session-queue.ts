@@ -641,10 +641,23 @@ export class SerialSessionQueue {
     return workerQueuePause(state);
   }
 
+  #admitEnqueue(
+    sessionId: string,
+    request: { requestId: string; deviceId?: string },
+    input: unknown,
+    verifyAcpUploads: boolean,
+    assertEnqueue?: () => void,
+  ) {
+    assertEnqueue?.();
+    if (verifyAcpUploads)
+      verifyQueuedUploadAdmission(this.#store.dataDir, this.environment, sessionId, request, input);
+  }
+
   async tryQueueAcpSend(
     request: ManagedControlRequest,
     fingerprint: string,
     blocksQueueAdd?: (id: string) => boolean,
+    assertEnqueue?: () => void,
   ) {
     const scope = this.#requireScope(request.sessionId);
     const executionMode = executionModes[scope.agent];
@@ -669,13 +682,7 @@ export class SerialSessionQueue {
         )
           throw new Error("invalid-queue-input");
         const input = acpQueueInput(request.input, request.text);
-        verifyQueuedUploadAdmission(
-          this.#store.dataDir,
-          this.environment,
-          scope.sessionId,
-          { requestId: request.requestId, deviceId: request.deviceId },
-          input,
-        );
+        this.#admitEnqueue(scope.sessionId, request, input, true, assertEnqueue);
         return { input, requiresAttachments: Array.isArray(input) };
       },
       {
@@ -801,15 +808,7 @@ export class SerialSessionQueue {
             : acpAdd
               ? acpQueueInput(request.input, request.text)
               : serialQueueInput(request.input, request.text, structured);
-          if (acpAdd)
-            verifyQueuedUploadAdmission(
-              this.#store.dataDir,
-              this.environment,
-              scope.sessionId,
-              request,
-              input,
-            );
-          assertEnqueue?.();
+          this.#admitEnqueue(scope.sessionId, request, input, acpAdd, assertEnqueue);
           const item: ClaudeHostWork = {
             id: randomUUID(),
             requestId: randomUUID(),

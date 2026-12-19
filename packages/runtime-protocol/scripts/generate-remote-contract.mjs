@@ -2,7 +2,9 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { checkContractSchemaRefs } from "./check-contract-schema-refs.mjs";
 import { checkRemoteErrorRetry } from "./check-remote-error-retry.mjs";
+import { sendScopeDart, sendScopeTypeScript } from "./generate-send-scope.mjs";
 import { sessionStateDart } from "./generate-session-state-dart.mjs";
 import { sessionStateNegotiationDart } from "./generate-session-state-negotiation-dart.mjs";
 import { sessionStateTypeScript } from "./generate-session-state-typescript.mjs";
@@ -49,6 +51,7 @@ if (values.base !== undefined) {
   if (!previousErrors) throw new Error("The base commit has no remote error contract.");
 }
 checkRemoteErrorRetry(errorRetryPolicies, errors, previousErrors);
+checkContractSchemaRefs(contract);
 const paths = Object.fromEntries(
   Object.entries(routes.entries).map(([key, { path }]) => [key, path]),
 );
@@ -88,6 +91,7 @@ const constants = {
   REMOTE_HEADERS: headers,
   REMOTE_CONTROL_OUTCOMES: controlOutcomes,
   REMOTE_SEND_QUEUE_CONTRACT: contract.sendQueue,
+  REMOTE_SEND_SCOPE_CONTRACT: contract.sendScope,
   REMOTE_NOTIFICATION_POLICY_CONTRACT: contract.notificationPolicy,
   REMOTE_WORKER_DISPATCH_CONTRACT: contract.workerDispatch,
   REMOTE_WORKER_REPORT_CONTRACT: contract.workerReport,
@@ -191,6 +195,8 @@ const tsTypes =
     ConversationReadStateMark: contract.readStateUpdate.properties.mark,
     SendQueueRequestFields: contract.sendQueue.requestFields,
     QueuedSendAck: contract.sendQueue.queuedAck,
+    SendScope: contract.sendScope.schema,
+    SendScopeRequestFields: contract.sendScope.requestFields,
     ConversationBlockIdentity: contract.conversationBlockIdentity.schema,
     ...contract.sessionState.schema.$defs,
     SessionState: contract.sessionState.schema,
@@ -213,7 +219,7 @@ const formatter = spawnSync(
   ],
   {
     cwd: fileURLToPath(new URL("../../..", import.meta.url)),
-    input: header + tsBody + "\n" + tsTypes + sessionStateTypeScript,
+    input: header + tsBody + "\n" + tsTypes + sendScopeTypeScript + sessionStateTypeScript,
     encoding: "utf8",
   },
 );
@@ -243,7 +249,7 @@ const dart = `${header}\nabstract final class AgentKibRemoteContract {\n${Object
   .map(([key, value]) => `  static const ${dartName(key)} = ${dartValue(value, 2)};\n`)
   .join(
     "\n",
-  )}}\n\n${sessionStateDart(contract.sessionState.schema)}\n${sessionStateNegotiationDart(contract.sessionState, versions.features.sessionStateVersion)}`;
+  )}}\n\n${sendScopeDart(contract.sendScope.schema)}\n${sessionStateDart(contract.sessionState.schema)}\n${sessionStateNegotiationDart(contract.sessionState, versions.features.sessionStateVersion)}`;
 
 for (const [path, output] of [
   [tsPath, formatter.stdout],

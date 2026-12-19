@@ -31,6 +31,7 @@ import {
   REMOTE_ROUTE_SPECS,
   REMOTE_SENT_ATTACHMENT_CONTRACT,
   REMOTE_SEND_QUEUE_CONTRACT,
+  REMOTE_SEND_SCOPE_CONTRACT,
   REMOTE_SESSION_ACTIVITIES_CONTRACT,
   REMOTE_SESSION_HISTORY_PROJECTION_CONTRACT,
   REMOTE_SESSION_QUESTION_CONTRACT,
@@ -41,6 +42,7 @@ import {
   REMOTE_WORKER_ROLE_CONTRACT,
   SESSION_HISTORY_LIMITS,
   SESSION_MESSAGE_LIMITS,
+  parseSendScope,
   parseSessionState,
   type ConversationBlockIdentity,
   type ProjectAgentNotice,
@@ -54,6 +56,7 @@ import {
   type UserTodoMutationResult,
   type WorkerReportView,
 } from "../src/generated/remote-contract.ts";
+import { checkContractSchemaRefs } from "../scripts/check-contract-schema-refs.mjs";
 import { checkRemoteErrorRetry } from "../scripts/check-remote-error-retry.mjs";
 import type { ConversationQuestionnaire } from "../src/conversation-tools.ts";
 import { SESSION_ATTACHMENT_RASTER_TYPES } from "../src/session-attachments.ts";
@@ -68,6 +71,7 @@ import type {
   ConversationEventPage,
 } from "../../web-client/src/conversation-event.ts";
 import type {
+  Access,
   ControlReceipt,
   Live,
   ProjectAgentState,
@@ -1350,7 +1354,110 @@ test("queue opt-in is negotiated and a queued acknowledgement settles the origin
   assert.deepEqual(receipt.ack, wire.queuedAck);
 });
 
+test("send scope is optional, strict, and limited to send and queue-add", () => {
+  const samples = JSON.parse(
+    readFileSync(new URL("./fixtures/send-scope.json", import.meta.url), "utf8"),
+  ) as {
+    legacy: {
+      access: Pick<Access, "sendScopeVersion">;
+      live: Pick<Live, "sessionId" | "sendScope">;
+      send: Pick<SessionActionBody, "expectedSendScope">;
+      queueAdd: Pick<SessionActionBody, "expectedSendScope">;
+    };
+    scoped: {
+      access: Required<Pick<Access, "sendScopeVersion">>;
+      live: Required<Pick<Live, "sessionId" | "sendScope">>;
+      send: Required<Pick<SessionActionBody, "expectedSendScope">>;
+      queueAdd: Required<Pick<SessionActionBody, "expectedSendScope">>;
+    };
+    invalid: unknown[];
+  };
+  const contract = REMOTE_SEND_SCOPE_CONTRACT;
+  const capability = REMOTE_CAPABILITIES.access.sendScopeVersion;
+  assert.equal(samples.legacy.access[capability], undefined);
+  assert.equal(samples.scoped.access[capability], REMOTE_FEATURE_VERSIONS.sendScopeVersion);
+  assert.equal(REMOTE_FEATURE_VERSIONS.sendScopeVersion, 1);
+  assert.equal(fixture.access.unpaired[capability], undefined);
+  assert.deepEqual(contract.operations, ["send", "queue-add"]);
+
+  const { accessField, liveField, requestFields, schema } = contract;
+  assert.equal(accessField, capability);
+  assert.equal(liveField, REMOTE_CAPABILITIES.live.sendScope);
+  assert.deepEqual(requestFields.required, []);
+  assert.deepEqual(requestFields.$defs.SendScope, schema);
+  assert.equal(parseSendScope(samples.legacy.live[liveField]), undefined);
+  const scope = samples.scoped.live[liveField];
+  assert.ok(matchesBodySchema(scope, schema));
+  const parsed = parseSendScope(scope);
+  assert.deepEqual(parsed, scope);
+  assert.notEqual(parsed, scope);
+
+  const requestField = "expectedSendScope";
+  for (const operation of ["send", "queueAdd"] as const) {
+    assert.equal(samples.legacy[operation][requestField], undefined);
+    assert.ok(matchesBodySchema({}, requestFields));
+    assert.deepEqual(samples.scoped[operation][requestField], scope);
+    assert.ok(matchesBodySchema({ [requestField]: scope }, requestFields));
+  }
+  for (const key of Object.keys(schema.properties)) {
+    const maxLength = schema.properties[key as keyof typeof schema.properties].maxLength;
+    assert.equal(maxLength, 256);
+    const atLimit = { ...scope, [key]: "𐐀".repeat(maxLength) };
+    assert.ok(matchesBodySchema(atLimit, schema));
+    assert.deepEqual(parseSendScope(atLimit), atLimit);
+    samples.invalid.push({ ...scope, [key]: "𐐀".repeat(maxLength + 1) });
+  }
+  for (const value of samples.invalid) {
+    assert.ok(!matchesBodySchema({ [requestField]: value }, requestFields));
+    assert.equal(parseSendScope(value), undefined);
+  }
+  const inheritedScope = Object.assign(Object.create(scope), { first: 1, second: 2, third: 3 });
+  assert.equal(parseSendScope(inheritedScope), undefined);
+  assert.equal(parseSendScope({ ...scope, [Symbol("extra")]: true }), undefined);
+});
+
+test("remote-contract JSON Schema $ref pointers resolve inside their own schema $defs", () => {
+  const rawContract = JSON.parse(
+    readFileSync(new URL("../remote-contract.json", import.meta.url), "utf8"),
+  ) as {
+    sendScope: {
+      requestFields: BodySchema;
+      schema: BodySchema;
+    };
+  };
+  checkContractSchemaRefs(rawContract);
+  const { requestFields, schema } = rawContract.sendScope;
+  assert.equal(requestFields.properties?.expectedSendScope?.$ref, "#/$defs/SendScope");
+  assert.deepEqual(requestFields.$defs?.SendScope, schema);
+  const validScope = {
+    workspaceId: "workspace-1",
+    runtimeBootId: "boot-1",
+    bindingId: "binding-1",
+  };
+  assert.ok(matchesBodySchema({ expectedSendScope: validScope }, requestFields, {}));
+  assert.ok(
+    !matchesBodySchema({ expectedSendScope: { ...validScope, bindingId: "" } }, requestFields, {}),
+  );
+  const dangling: BodySchema = {
+    type: "object",
+    required: [],
+    properties: { expectedSendScope: { $ref: "#/$defs/MissingScope" } },
+  };
+  assert.throws(() => matchesBodySchema({ expectedSendScope: validScope }, dangling, {}), {
+    message: /#\/\$defs\/MissingScope/,
+  });
+  const missingDefs = structuredClone(rawContract);
+  delete missingDefs.sendScope.requestFields.$defs;
+  assert.throws(() => checkContractSchemaRefs(missingDefs), /Dangling JSON Schema \$ref/);
+  const driftedDefs = structuredClone(rawContract);
+  driftedDefs.sendScope.requestFields.$defs = {
+    SendScope: { ...schema, required: ["workspaceId"] },
+  };
+  assert.throws(() => checkContractSchemaRefs(driftedDefs), /must match sendScope\.schema/);
+});
+
 type BodySchema = {
+  $defs?: Readonly<Record<string, BodySchema>>;
   $ref?: string;
   oneOf?: readonly BodySchema[];
   const?: unknown;
@@ -1377,11 +1484,16 @@ function matchesBodySchema(
   schema: BodySchema,
   definitions: Readonly<Record<string, BodySchema>> = httpBodySchemas,
 ): boolean {
-  const matches = (item: unknown, shape: BodySchema) => matchesBodySchema(item, shape, definitions);
+  const activeDefinitions = schema.$defs ?? definitions;
+  const matches = (item: unknown, shape: BodySchema) =>
+    matchesBodySchema(item, shape, activeDefinitions);
   if (schema.$ref) {
     const name = schema.$ref.slice("#/$defs/".length);
-    assert.ok(schema.$ref.startsWith("#/$defs/") && Object.hasOwn(definitions, name), schema.$ref);
-    return matches(value, definitions[name]!);
+    assert.ok(
+      schema.$ref.startsWith("#/$defs/") && Object.hasOwn(activeDefinitions, name),
+      schema.$ref,
+    );
+    return matches(value, activeDefinitions[name]!);
   }
   if (schema.oneOf) return schema.oneOf.filter((variant) => matches(value, variant)).length === 1;
   if (Object.hasOwn(schema, "const")) return Object.is(value, schema.const);

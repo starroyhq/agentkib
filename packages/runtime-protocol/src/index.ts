@@ -56,6 +56,8 @@ export type ConversationEventKind =
 export type ConversationCompactionTrigger =
   (typeof REMOTE_CONVERSATION_EVENTS.compactionBoundary.triggers)[number];
 
+/** Internal runtime handshake, independent of the public access version. */
+export const SESSION_SEND_SCOPE_CAPABILITY = "session-send-scope-v1";
 export const PROJECT_AGENT_MAX_WORKERS = 32;
 export const PROJECT_AGENT_ASSIGN_BATCH_MAX = 10;
 export const PROJECT_AGENT_WORKER_NOTICE_THRESHOLD = 10;

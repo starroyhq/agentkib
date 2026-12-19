@@ -24,6 +24,7 @@ import {
   verifyAcpControlIdentity,
 } from "./antigravity-acp";
 import { AntigravityActivityHistory } from "./activity-evidence";
+import { traceAntigravitySharedProcess } from "./admission-trace";
 import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
@@ -672,7 +673,7 @@ export class AntigravitySharedProcess {
     if (this.#uncertain === "cleanup") throw unavailable();
     if (this.#starting) return this.#starting;
     if (this.#current) {
-      if (this.#current.closing) throw new AntigravityDispatchRefusal("connection-closing");
+      if (this.#current.closing) throw new AcpUndispatchedError("operation-busy");
       if (!this.#current.client.transportOpen) throw unavailable();
       return this.#current;
     }
@@ -692,14 +693,21 @@ export class AntigravitySharedProcess {
     let state: "intent" | "active" = "intent";
     let childStarted = false;
     let exited = false;
+    let reconciling = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let releaseLogin: (() => void) | undefined;
+    let exitStarted: number | undefined;
+    let cliVersion: string | undefined;
     let confirmSettlement!: (retired: boolean) => void;
     this.#settledExit = new Promise<boolean>((resolve) => {
       confirmSettlement = resolve;
     });
 
     const settleExit = () => {
-      if (exited) return !this.#uncertain;
+      if (reconciling || (exited && !this.#uncertain)) return !this.#uncertain;
+      reconciling = true;
       exited = true;
+      exitStarted ??= performance.now();
       let retirementConfirmed = false;
       try {
         if (connection) this.#shutdown(connection);
@@ -709,13 +717,26 @@ export class AntigravitySharedProcess {
         // The lease is the authoritative retirement evidence. A later unlock or
         // close-handle failure must not make a settled lease look active.
         retirementConfirmed = true;
+        releaseLogin?.();
+        releaseLogin = undefined;
         unlock?.();
+        unlock = undefined;
+        this.#uncertain = undefined;
         confirmSettlement(true);
         return true;
       } catch {
         this.#uncertain = retirementConfirmed ? "cleanup" : "retirement";
         confirmSettlement(false);
         return false;
+      } finally {
+        reconciling = false;
+        if (this.#uncertain && !retryTimer) {
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined;
+            settleExit();
+          }, 1_000);
+          retryTimer.unref?.();
+        }
       }
     };
 
@@ -782,7 +803,19 @@ export class AntigravitySharedProcess {
       const client = await this.host.spawn(
         this.options,
         antigravitySharedSlotPath(dataDir, slotId),
-        { onExit: settleExit, signature: () => {}, ownLoginRelease: () => {} },
+        {
+          onExit: settleExit,
+          signature: (outcome, started) =>
+            traceAntigravitySharedProcess(
+              { stage: "signature", outcome },
+              lease!.leaseEpoch,
+              started,
+              cliVersion,
+            ),
+          ownLoginRelease: (release) => {
+            releaseLogin = release;
+          },
+        },
         this.beforeLoginRetirement,
       );
       childStarted = true;
@@ -823,7 +856,7 @@ export class AntigravitySharedProcess {
       const ready = await client.initialize();
       const event = await client.nextEvent();
       if (event?.type !== "response" || event.id !== ready || event.error) throw unavailable();
-      verifyAcpControlIdentity(event.result);
+      cliVersion = verifyAcpControlIdentity(event.result);
       if (!client.supportsSharedLifecycle()) throw unavailable();
       void this.#readEvents(connection);
       return connection;

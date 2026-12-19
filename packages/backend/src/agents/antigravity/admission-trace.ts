@@ -1,7 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { currentWorkerFrameFingerprint } from "../../control-delivery-trace";
 import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
-import type { AntigravityAdmissionResult } from "../../local-runtime-trace";
+import type {
+  AntigravityAdmissionResult,
+  AntigravitySharedProcessPhase,
+} from "../../local-runtime-trace";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 
@@ -37,6 +40,21 @@ export function traceAntigravityAdmission(
     ...event,
     durationMs: performance.now() - started,
     ...(requestFingerprint && { requestFingerprint }),
+  });
+}
+
+export function traceAntigravitySharedProcess(
+  phase: AntigravitySharedProcessPhase,
+  leaseEpoch: number,
+  started: number,
+  cliVersion?: string,
+) {
+  recordLocalRuntimeTrace({
+    kind: "antigravity-shared-process",
+    ...phase,
+    leaseEpoch,
+    cliVersion,
+    durationMs: performance.now() - started,
   });
 }
 

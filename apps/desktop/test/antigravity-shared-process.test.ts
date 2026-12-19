@@ -15,7 +15,6 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { streamHistoryForLive } from "../../../packages/backend/src/session-stream-reconciliation";
 import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
-import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import {
   AntigravityAcp,

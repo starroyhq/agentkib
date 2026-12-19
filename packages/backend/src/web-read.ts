@@ -1088,21 +1088,14 @@ export class WebReadRequests {
         ? scopedCatalogWorkspaces(this.store, selection.workspaces)
         : (this.store.listWorkspaces() as { id: string; name: string; path: string }[]);
       const sourceCoverage = (registered?: ReadonlySet<string>) => {
-        const workspaceIds = allWorkspaces
-          .filter(({ id }) => !registered || registered.has(id))
-          .map(({ id }) => id);
-        const sources =
-          this.sessionIndex
-            ?.catalogSources(workspaceIds)
-            .filter(({ agent }) => visibleAgent(agent)) ?? [];
-        const sourceStates = this.sessionIndex
-          ?.catalogSourceStates(workspaceIds)
-          .filter(({ agent }) => visibleAgent(agent));
+        const workspaceIds = allWorkspaces.filter(({ id }) => !registered || registered.has(id)).map(({ id }) => id);
+        const sources = this.sessionIndex?.catalogSources(workspaceIds).filter(({ agent }) => visibleAgent(agent)) ?? [];
+        const sourceStates = this.sessionIndex?.catalogSourceStates(workspaceIds).filter(({ agent }) => visibleAgent(agent)) ?? [];
         return {
           indexEnabled: enabled,
           managedComplete: catalog.complete,
           sources,
-          ...(sourceStates?.length ? { sourceStates } : {}),
+          ...(sourceStates.length ? { sourceStates } : {}),
         };
       };
       if (!enabled && managed.length === 0)

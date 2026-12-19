@@ -1057,7 +1057,7 @@ describe("cached directory refresh", () => {
     const refresh = () => f.index.refresh({ workspaceId: "workspace" });
 
     await refresh();
-    expect(list.mock.calls.filter(([agent]) => agent === "antigravity")).toHaveLength(1);
+    expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(1);
     expect(f.index.catalogSourceStates(["workspace"])).toContainEqual({
       workspaceId: "workspace",
       agent: "antigravity",
@@ -1065,11 +1065,11 @@ describe("cached directory refresh", () => {
     });
 
     await refresh();
-    expect(list.mock.calls.filter(([agent]) => agent === "antigravity")).toHaveLength(1);
+    expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(1);
     vi.setSystemTime(Date.now() + 5_000);
     available = true;
     await refresh();
-    expect(list.mock.calls.filter(([agent]) => agent === "antigravity")).toHaveLength(2);
+    expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(2);
     expect(f.index.catalogSourceStates(["workspace"])).toContainEqual({
       workspaceId: "workspace",
       agent: "antigravity",
@@ -1136,7 +1136,7 @@ describe("cached directory refresh", () => {
   });
   it("records actionable Antigravity reasons separately from unattributed records", async () => {
     const f = fixture(async (agent) =>
-      agent === "antigravity"
+      agent === antigravityAgent
         ? {
             sessions: [native(agent, "new")],
             incomplete: true,
@@ -1209,7 +1209,7 @@ describe("cached directory refresh", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const f = fixture(async (agent) =>
-        agent === "antigravity"
+        agent === antigravityAgent
           ? {
               sessions: [],
               incomplete: false,

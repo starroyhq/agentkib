@@ -703,7 +703,6 @@ export class AntigravitySharedProcess {
     let exited = false;
     let reconciling = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    let groupWatchTimer: ReturnType<typeof setTimeout> | undefined;
     let releaseLogin: (() => void) | undefined;
     let exitStarted: number | undefined;
     let cliVersion: string | undefined;
@@ -777,32 +776,6 @@ export class AntigravitySharedProcess {
       }
     };
 
-    const settleAfterGroupExit = () => {
-      // `afterExit` is already gated by ACP's process-group probe. Keep this
-      // callback separate from child `close` so no caller can bypass that proof.
-      return settleExit();
-    };
-
-    const watchGroup = () => {
-      groupWatchTimer = undefined;
-      const current = this.#current;
-      if (!current) return;
-      const process = readSharedSlotLease(dataDir, authBase)?.process;
-      if (process) {
-        try {
-          if (this.host.groupGone(process.pgid) && this.host.inspect(process.pid).kind === "gone") {
-            this.#shutdown(current);
-            settleExit();
-            return;
-          }
-        } catch {
-          // Ambiguous process evidence keeps the connection fenced for a later probe.
-        }
-      }
-      groupWatchTimer = setTimeout(watchGroup, 5_000);
-      groupWatchTimer.unref?.();
-    };
-
     try {
       const ownership = this.host.lock(authBase, dataDir);
       unlock = ownership.unlock;
@@ -824,14 +797,6 @@ export class AntigravitySharedProcess {
         const sameProcess =
           observed.kind === "live" && observed.startTime === previous.process.startTime;
         if (
-          previous.state === "retired" &&
-          observed.kind === "live" &&
-          observed.pid === previous.process.pid &&
-          !sameProcess &&
-          !this.host.groupGone(previous.process.pgid)
-        )
-          throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
-        if (
           sameProcess &&
           (observed.pid !== previous.process.pid ||
             observed.pgid !== previous.process.pgid ||
@@ -839,10 +804,7 @@ export class AntigravitySharedProcess {
         )
           throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
         try {
-          // A retired lease whose recorded process is already gone needs no
-          // second signed launch probe. Only terminate a positively matching
-          // live process before starting its successor.
-          const mustTerminate = sameProcess;
+          const mustTerminate = sameProcess || observed.kind === "gone";
           if (
             (mustTerminate && !(await this.host.terminate(previous.process, this.options))) ||
             (previous.state === "active" &&
@@ -879,7 +841,7 @@ export class AntigravitySharedProcess {
         this.options,
         antigravitySharedSlotPath(dataDir, slotId),
         {
-          onExit: settleAfterGroupExit,
+          onExit: settleExit,
           signature: (outcome, started) =>
             traceAntigravitySharedProcess(
               { stage: "signature", outcome },
@@ -946,8 +908,6 @@ export class AntigravitySharedProcess {
         cliVersion,
       );
       if (!client.supportsSharedLifecycle()) throw unavailable();
-      groupWatchTimer = setTimeout(watchGroup, 5_000);
-      groupWatchTimer.unref?.();
       void this.#readEvents(connection);
       return connection;
     } catch (error) {

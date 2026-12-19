@@ -388,7 +388,7 @@ it("fences a killed shared group until late exit, then dispatches on the same ho
       ...session.lease,
       state: "active",
     });
-    await expect(f.processOwner.connect(target)).rejects.toMatchObject({ reason: "operation-busy" });
+    await expect(f.processOwner.connect(target)).rejects.toMatchObject({ reason: "operation_busy" });
     f.groupExit();
     await vi.advanceTimersByTimeAsync(15_000);
     expect(readSharedSlotLease(dataDir, authBase)).toMatchObject({
@@ -479,7 +479,9 @@ it.each(["retired-same", "other-epoch", "other-birth", "takeover"])(
       const expected = readSharedSlotLease(dataDir, authBase);
       expect(f.exit()).toBe(state === "retired-same");
       await vi.advanceTimersByTimeAsync(15_000);
-      expect(readSharedSlotLease(dataDir, authBase)).toEqual(expected);
+      expect(readSharedSlotLease(dataDir, authBase)).toMatchObject(
+        state === "takeover" ? { ...expected, state: "active" } : expected,
+      );
       expect(f.launch.spawn).toHaveBeenCalledOnce();
       if (state === "retired-same") {
         expect(f.trace).toEqual(["spawn", "unlock"]);

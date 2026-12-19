@@ -10,6 +10,7 @@ import {
   beginSharedSlotLease,
   readSharedSlotLease,
   retireSharedSlotLease,
+  sameSharedProcessIdentity,
   sharedSlotLeaseMatches,
   withSharedSlotReader,
   reusableSharedSlot,
@@ -54,7 +55,11 @@ export type AntigravitySharedProcessOptions = {
   launchRevision?: () => number | undefined;
 };
 export type AntigravitySharedProcessHost = {
-  lock(authBase: string, dataDir: string): { unlock: () => void; ownershipExisted: boolean };
+  lock(authBase: string, dataDir: string): {
+    unlock: () => void;
+    ownershipExisted: boolean;
+    assertCurrent?(): void;
+  };
   scanOwnership(authBase: string, executable: string): void;
   inspect(pid: number): SharedProcessObservation;
   groupGone: (pgid: number) => boolean;
@@ -673,7 +678,7 @@ export class AntigravitySharedProcess {
     if (this.#uncertain === "cleanup") throw unavailable();
     if (this.#starting) return this.#starting;
     if (this.#current) {
-      if (this.#current.closing) throw new AcpUndispatchedError("operation-busy");
+      if (this.#current.closing) throw new AntigravityDispatchRefusal("connection-closing");
       if (!this.#current.client.transportOpen) throw unavailable();
       return this.#current;
     }
@@ -699,6 +704,8 @@ export class AntigravitySharedProcess {
     let releaseLogin: (() => void) | undefined;
     let exitStarted: number | undefined;
     let cliVersion: string | undefined;
+    let leaseProcess: ProcessIdentity | undefined;
+    let assertCurrent: (() => void) | undefined;
     let confirmSettlement!: (retired: boolean) => void;
     this.#settledExit = new Promise<boolean>((resolve) => {
       confirmSettlement = resolve;
@@ -718,8 +725,15 @@ export class AntigravitySharedProcess {
       exitStarted ??= performance.now();
       let retirementConfirmed = false;
       try {
+        assertCurrent?.();
         if (connection) this.#shutdown(connection);
         const current = lease && readSharedSlotLease(dataDir, authBase);
+        if (
+          lease &&
+          current?.state === "active" &&
+          !sameSharedProcessIdentity(current.process, leaseProcess ?? null)
+        )
+          throw unavailable();
         if (current?.state === "retired") {
           // An earlier exit path may have committed the same lease. Settlement is idempotent.
         } else if (lease) {
@@ -783,6 +797,7 @@ export class AntigravitySharedProcess {
     try {
       const ownership = this.host.lock(authBase, dataDir);
       unlock = ownership.unlock;
+      assertCurrent = ownership.assertCurrent;
       let previous: ReturnType<typeof readSharedSlotLease>;
       try {
         previous = readSharedSlotLease(dataDir, authBase);
@@ -905,6 +920,7 @@ export class AntigravitySharedProcess {
         )
       )
         throw unavailable();
+      leaseProcess = { pid, pgid: observed.pgid, startTime: observed.startTime };
       state = "active";
       this.#stopping.signal.throwIfAborted();
       const ready = await client.initialize();

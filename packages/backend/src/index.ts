@@ -261,6 +261,7 @@ import { watchScopeTarget } from "./sessions/scope-target-watch";
 import { requestScopedCatalog, type CatalogSelection } from "./sessions/scoped-catalog";
 import { canonicalize } from "./paths";
 import {
+  ACCENTS,
   writePreference,
   writePreferences,
   readPreferences,
@@ -1932,13 +1933,7 @@ export class TypeScriptBackend {
       case RUNTIME_METHODS.setThemePreference:
         return this.#setChoice(params, "theme_preference", ["system", "light", "dark"]);
       case RUNTIME_METHODS.setAccentThemePreference:
-        return this.#setChoice(params, "accent_theme_preference", [
-          "minimal-neutral",
-          "vtron",
-          "claude",
-          "sakura",
-          "ocean-breeze",
-        ]);
+        return this.#setChoice(params, "accent_theme_preference", ACCENTS);
       case RUNTIME_METHODS.setAppIconPreference:
         return this.#setChoice(params, "app_icon_preference", ["white", "black"]);
       case RUNTIME_METHODS.setSidebarWidthPreference: {
@@ -3635,7 +3630,7 @@ export class TypeScriptBackend {
       throw new Error("session-unavailable");
     return result;
   }
-  #setChoice(params: Record<string, unknown>, key: string, values: string[]): unknown {
+  #setChoice(params: Record<string, unknown>, key: string, values: readonly string[]): unknown {
     if (typeof params.preference !== "string" || !values.includes(params.preference))
       invalid(`Invalid ${key}`);
     writePreference(this.#dataDir!, key, params.preference);

@@ -11,11 +11,15 @@ import { api } from "@/core/api";
 import { desktopApi } from "@/core/desktop";
 import { cacheEffectiveLocale, changeLocale } from "@/core/i18n";
 import {
+  accentPreferenceVersion,
+  accentThemeToMigrate,
   applyAccentTheme,
   applyTheme,
-  backendAccentThemePreference,
+  beginAccentMigration,
   cacheAccentTheme,
   cacheEffectiveTheme,
+  clearRendererAccentTheme,
+  isAccentPreferenceCurrent,
   resolveRuntimeAccentTheme,
 } from "@/core/theme";
 import { useAppDialogs } from "@/components/AppDialogProvider";
@@ -28,7 +32,12 @@ import { useInsightsQueryEvents } from "@/features/insights/insights-query";
 import { useQuotaQueryEvents } from "@/features/quota/quota-query";
 import { useSkillSyncEvents } from "@/features/skills/skills-query";
 import { withAsyncCleanup } from "@/lib/utils";
-import type { AppMenuCommandRequest, AppNavigationRequest, EffectiveTheme } from "@/core/types";
+import type {
+  AppMenuCommandRequest,
+  AppNavigationRequest,
+  EffectiveTheme,
+  RuntimeInfo,
+} from "@/core/types";
 import type { DesktopRuntimeStatus, QuitRequest } from "../../../electron/api";
 
 /** Up to three of the sessions a quit would stop, by title, in the locale's list style. */
@@ -50,6 +59,37 @@ function hasUnsavedWorkspaceDraft(workspace: ReturnType<typeof useWorkspaceStore
   return manifestChanged || Object.keys(workspace.workspaceDrafts).length > 0;
 }
 
+async function reconcileRuntimeAccent(
+  runtime: RuntimeInfo,
+  accentVersion: number,
+): Promise<{ runtime: RuntimeInfo; accentCurrent: boolean }> {
+  if (!isAccentPreferenceCurrent(accentVersion)) {
+    return { runtime, accentCurrent: false };
+  }
+  const preference = accentThemeToMigrate(runtime.accent_theme_preference);
+  if (preference === undefined) {
+    return { runtime, accentCurrent: isAccentPreferenceCurrent(accentVersion) };
+  }
+  const migration = beginAccentMigration(accentVersion);
+  if (!migration) {
+    return { runtime, accentCurrent: false };
+  }
+  try {
+    const migrated = await api.setAccentThemePreference(preference);
+    return { runtime: migrated, accentCurrent: migration.complete() };
+  } catch (error) {
+    migration.abort();
+    throw error;
+  }
+}
+
+function applyRuntimeAccent(preference: RuntimeInfo["accent_theme_preference"]) {
+  const accent = resolveRuntimeAccentTheme(preference);
+  applyAccentTheme(accent);
+  cacheAccentTheme(accent);
+  if (accent === preference) clearRendererAccentTheme();
+}
+
 export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
   const { locale, localizeMessage, tr } = useI18n();
   const dialogs = useAppDialogs();
@@ -64,12 +104,44 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
   const [runtimeStatus, setRuntimeStatus] = useState<DesktopRuntimeStatus>();
   const [retrying, setRetrying] = useState(false);
   const runtimeErrorMessage = useRef<string | undefined>(undefined);
+  const accentMigrationError = useRef<string | undefined>(undefined);
   const clearRuntimeError = useCallback(() => {
     const previous = runtimeErrorMessage.current;
     runtimeErrorMessage.current = undefined;
     // A recovered Runtime must not dismiss a newer workspace/action error.
     if (previous !== undefined) setMessage((current) => (current === previous ? "" : current));
   }, [setMessage]);
+  const clearAccentMigrationError = useCallback(() => {
+    const previous = accentMigrationError.current;
+    accentMigrationError.current = undefined;
+    if (previous !== undefined) setMessage((current) => (current === previous ? "" : current));
+  }, [setMessage]);
+  const reportAccentMigrationError = useCallback(
+    (message: string) => {
+      accentMigrationError.current = message;
+      setMessage(message);
+    },
+    [setMessage],
+  );
+  const commitRuntime = useCallback(
+    (nextRuntime: RuntimeInfo, accentCurrent: boolean) => {
+      setRuntime((current) =>
+        accentCurrent || !current
+          ? nextRuntime
+          : { ...nextRuntime, accent_theme_preference: current.accent_theme_preference },
+      );
+    },
+    [setRuntime],
+  );
+
+  useEffect(() => {
+    if (
+      runtime !== undefined &&
+      accentThemeToMigrate(runtime.accent_theme_preference) === undefined
+    ) {
+      clearAccentMigrationError();
+    }
+  }, [clearAccentMigrationError, runtime]);
 
   useQuotaQueryEvents();
   useHomeQueryEvents();
@@ -95,24 +167,30 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
     };
     const synchronizeRuntime = async () => {
       const widthRevision = useSidebarWidthStore.getState().revision;
+      const accentVersion = accentPreferenceVersion();
       let nextRuntime = await api.runtime();
       if (disposed) return;
       clearRuntimeError();
-      if (nextRuntime.accent_theme_preference == null) {
-        try {
-          nextRuntime = await api.setAccentThemePreference(backendAccentThemePreference());
-        } catch (error) {
-          if (!disposed) setMessage(localizeMessage(error));
-        }
+      let accentCurrent = isAccentPreferenceCurrent(accentVersion);
+      try {
+        const reconciled = await reconcileRuntimeAccent(nextRuntime, accentVersion);
+        nextRuntime = reconciled.runtime;
+        accentCurrent = reconciled.accentCurrent;
+      } catch (error) {
+        accentCurrent = isAccentPreferenceCurrent(accentVersion);
+        if (!disposed && accentCurrent) reportAccentMigrationError(localizeMessage(error));
       }
       if (disposed) return;
       nextRuntime = synchronizeSidebarWidth(nextRuntime, widthRevision);
-      setRuntime(nextRuntime);
+      commitRuntime(nextRuntime, accentCurrent);
       applyTheme(nextRuntime.effective_theme);
       cacheEffectiveTheme(nextRuntime.effective_theme, nextRuntime.theme_preference);
-      const accentTheme = resolveRuntimeAccentTheme(nextRuntime.accent_theme_preference);
-      applyAccentTheme(accentTheme);
-      cacheAccentTheme(accentTheme);
+      if (accentCurrent) {
+        if (accentThemeToMigrate(nextRuntime.accent_theme_preference) === undefined) {
+          clearAccentMigrationError();
+        }
+        applyRuntimeAccent(nextRuntime.accent_theme_preference);
+      }
       cacheEffectiveLocale(nextRuntime.effective_locale, nextRuntime.locale_preference);
       await changeLocale(nextRuntime.effective_locale);
     };
@@ -168,8 +246,11 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
       unsubscribers.forEach((unsubscribe) => unsubscribe());
     };
   }, [
+    clearAccentMigrationError,
     clearRuntimeError,
+    commitRuntime,
     queryClient,
+    reportAccentMigrationError,
     setMenuCommand,
     setMessage,
     setNavigationRequest,
@@ -177,31 +258,41 @@ export function AppRuntimeBridge({ atHome = true }: { atHome?: boolean }) {
   ]);
 
   useEffect(() => {
+    let disposed = false;
     const refreshRuntime = () => {
       const widthRevision = useSidebarWidthStore.getState().revision;
+      const accentVersion = accentPreferenceVersion();
       void api
         .runtime()
         .then(async (runtime) => {
+          if (disposed) return;
           clearRuntimeError();
-          let nextRuntime =
-            runtime.accent_theme_preference == null
-              ? await api.setAccentThemePreference(backendAccentThemePreference())
-              : runtime;
-          nextRuntime = synchronizeSidebarWidth(nextRuntime, widthRevision);
-          setRuntime(nextRuntime);
-          applyTheme(nextRuntime.effective_theme);
-          cacheEffectiveTheme(nextRuntime.effective_theme, nextRuntime.theme_preference);
-          const accentTheme = resolveRuntimeAccentTheme(nextRuntime.accent_theme_preference);
-          applyAccentTheme(accentTheme);
-          cacheAccentTheme(accentTheme);
-          cacheEffectiveLocale(nextRuntime.effective_locale, nextRuntime.locale_preference);
-          await changeLocale(nextRuntime.effective_locale);
+          const { runtime: nextRuntime, accentCurrent } = await reconcileRuntimeAccent(
+            runtime,
+            accentVersion,
+          );
+          if (disposed) return;
+          const syncedRuntime = synchronizeSidebarWidth(nextRuntime, widthRevision);
+          commitRuntime(syncedRuntime, accentCurrent);
+          applyTheme(syncedRuntime.effective_theme);
+          cacheEffectiveTheme(syncedRuntime.effective_theme, syncedRuntime.theme_preference);
+          if (accentCurrent) {
+            if (accentThemeToMigrate(syncedRuntime.accent_theme_preference) === undefined) {
+              clearAccentMigrationError();
+            }
+            applyRuntimeAccent(syncedRuntime.accent_theme_preference);
+          }
+          cacheEffectiveLocale(syncedRuntime.effective_locale, syncedRuntime.locale_preference);
+          await changeLocale(syncedRuntime.effective_locale);
         })
         .catch(() => undefined);
     };
     window.addEventListener("focus", refreshRuntime);
-    return () => window.removeEventListener("focus", refreshRuntime);
-  }, [clearRuntimeError, setRuntime]);
+    return () => {
+      disposed = true;
+      window.removeEventListener("focus", refreshRuntime);
+    };
+  }, [clearAccentMigrationError, clearRuntimeError, commitRuntime]);
 
   useEffect(() => {
     const handleQuitRequest = async (request: QuitRequest) => {

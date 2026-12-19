@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -162,3 +162,31 @@ it.each(["fixture.missing", ...nativeOnlyMethods])(
     });
   },
 );
+
+it("writes all six accent choices and restores Iris after the runtime restarts", async () => {
+  const dataDir = path.join(root!, "data");
+  for (const preference of [
+    "minimal-neutral",
+    "vtron",
+    "claude",
+    "sakura",
+    "ocean-breeze",
+    "violet",
+  ]) {
+    const expected = { accent_theme_preference: preference };
+    expect(await rpc(RUNTIME_METHODS.setAccentThemePreference, { preference })).toMatchObject({
+      result: expected,
+    });
+    expect(JSON.parse(readFileSync(path.join(dataDir, "preferences.json"), "utf8"))).toMatchObject(
+      expected,
+    );
+  }
+
+  const environment = backend.environment;
+  await backend.closeAsync();
+  backend = new TypeScriptBackend(environment);
+  expect((await rpc(BACKEND_INITIALIZE, { dataDir })).error).toBeUndefined();
+  expect(await rpc(RUNTIME_METHODS.runtimeInfo)).toMatchObject({
+    result: { accent_theme_preference: "violet" },
+  });
+});

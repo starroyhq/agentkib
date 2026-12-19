@@ -69,14 +69,14 @@ describe("sidebar width IPC validation", () => {
 });
 
 describe("accent theme IPC validation", () => {
-  it.each(["minimal-neutral", "vtron", "claude", "sakura", "ocean-breeze"])(
+  it.each(["minimal-neutral", "vtron", "claude", "sakura", "ocean-breeze", "violet"])(
     "accepts the stable theme id %s",
     (theme) => {
       expect(requireAccentThemePreference(theme)).toBe(theme);
     },
   );
 
-  it.each(["black", "sky", "violet", "emerald", "unknown", null])(
+  it.each(["black", "sky", "iris", "emerald", "unknown", null])(
     "rejects the non-current theme id %s",
     (theme) => {
       expect(() => requireAccentThemePreference(theme)).toThrow(

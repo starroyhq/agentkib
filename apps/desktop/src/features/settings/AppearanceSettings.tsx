@@ -10,15 +10,13 @@ import {
   accentThemePreference,
   applyAccentTheme,
   applyTheme,
+  beginManualAccentUpdate,
   cacheAccentTheme,
   clearRendererAccentTheme,
-  isBackendAccentThemeId,
   resolveRuntimeAccentTheme,
-  saveRendererAccentTheme,
   systemTheme,
-  type RendererAccentThemeId,
 } from "@/core/theme";
-import type { EffectiveTheme, RuntimeInfo, ThemePreference } from "@/core/types";
+import type { AccentThemeId, EffectiveTheme, RuntimeInfo, ThemePreference } from "@/core/types";
 import { localizeMessage } from "@/core/i18n";
 import { withAsyncCleanup } from "@/lib/utils";
 
@@ -41,7 +39,7 @@ type AccentPreview = {
   darkSoft: string;
 };
 
-const accentPreviews: Record<RendererAccentThemeId, AccentPreview> = {
+const accentPreviews: Record<AccentThemeId, AccentPreview> = {
   "minimal-neutral": {
     lightAccent: "#181a20",
     lightSoft: "#e9ecf1",
@@ -178,13 +176,7 @@ function ThemeModePreview({ mode }: { mode: ThemePreference }) {
   );
 }
 
-function AccentThemePreview({
-  theme,
-  mode,
-}: {
-  theme: RendererAccentThemeId;
-  mode: EffectiveTheme;
-}) {
+function AccentThemePreview({ theme, mode }: { theme: AccentThemeId; mode: EffectiveTheme }) {
   const preview = accentPreviews[theme];
   const dark = mode === "dark";
   const style = {
@@ -265,12 +257,10 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
   const { t: tr } = useTranslation();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [localAccent, setLocalAccent] = useState<RendererAccentThemeId | undefined>();
   const selectedMode = runtime?.theme_preference ?? "system";
-  const resolvedAccent = runtime
+  const selectedAccent = runtime
     ? resolveRuntimeAccentTheme(runtime.accent_theme_preference)
     : accentThemePreference();
-  const selectedAccent = localAccent ?? resolvedAccent;
   const effectiveTheme = runtime?.effective_theme ?? systemTheme();
 
   const updateTheme = async (preference: ThemePreference) => {
@@ -291,15 +281,9 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
     );
   };
 
-  const updateAccent = async (preference: RendererAccentThemeId) => {
+  const updateAccent = async (preference: AccentThemeId) => {
     if (preference === selectedAccent || busy) return;
-    if (!isBackendAccentThemeId(preference)) {
-      setError("");
-      saveRendererAccentTheme(preference, runtime?.accent_theme_preference ?? null);
-      applyAccentTheme(preference);
-      setLocalAccent(preference);
-      return;
-    }
+    const finishAccentUpdate = beginManualAccentUpdate();
     setBusy(true);
     setError("");
     await withAsyncCleanup(
@@ -307,16 +291,18 @@ export function AppearanceSettings({ runtime, onChanged }: AppearanceSettingsPro
         try {
           const nextRuntime = await api.setAccentThemePreference(preference);
           const nextAccent = nextRuntime.accent_theme_preference ?? preference;
-          clearRendererAccentTheme();
           applyAccentTheme(nextAccent);
           cacheAccentTheme(nextAccent);
-          setLocalAccent(undefined);
+          clearRendererAccentTheme();
           onChanged(nextRuntime);
         } catch (reason) {
           setError(localizeMessage(reason));
         }
       },
-      () => setBusy(false),
+      () => {
+        finishAccentUpdate();
+        setBusy(false);
+      },
     );
   };
 

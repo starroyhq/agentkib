@@ -127,6 +127,16 @@ describe("D22 unified Web themes and decoupled running status", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(true);
   });
 
+  it.each(WEB_ACCENT_THEME_IDS)(
+    "restores %s from the paired browser's own preference",
+    (accent) => {
+      writeWebAccent(accent);
+      expect(window.localStorage.getItem(WEB_ACCENT_STORAGE_KEY)).toBe(accent);
+      render(<AppearanceHarness accent={readWebAccent()} />);
+      expect(document.documentElement.dataset.accent).toBe(accent);
+    },
+  );
+
   it("renders running spinners and unread dots using locked status-running instead of primary", () => {
     const { container: runningEl } = render(
       <SessionContinuationDot label="运行中" active unread />,

@@ -73,6 +73,7 @@ import {
   NATIVE_MEMORY_CHANGED,
   QUIT_WORK_RESULTS_CHANGED,
   SCHEDULE_CHANGED,
+  type AccentThemeId,
   type QuitWorkDecision,
   type QuitWorkPreview,
 } from "@agentkib/runtime-protocol";
@@ -202,13 +203,7 @@ interface ElectronRuntimeInfo {
   close_behavior?: "minimize-to-tray" | "quit";
   app_icon_preference?: "white" | "black";
   theme_preference?: "system" | "light" | "dark";
-  accent_theme_preference?:
-    | "minimal-neutral"
-    | "vtron"
-    | "claude"
-    | "sakura"
-    | "ocean-breeze"
-    | null;
+  accent_theme_preference?: AccentThemeId | null;
   sidebar_width_preference?: number | null;
   effective_theme?: "light" | "dark";
   effective_locale?: SupportedLocale;

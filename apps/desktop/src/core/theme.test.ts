@@ -5,14 +5,21 @@ import {
   accentThemePreference,
   applyAccentTheme,
   applyTheme,
-  backendAccentThemePreference,
+  accentThemeToMigrate,
   cacheAccentTheme,
   cacheEffectiveTheme,
   cachedEffectiveTheme,
   resolveRuntimeAccentTheme,
-  saveRendererAccentTheme,
   systemTheme,
 } from "./theme";
+
+function seedLocalIris(base: string | null) {
+  window.localStorage.setItem("agentkib.accent-theme", "violet");
+  window.localStorage.setItem(
+    "agentkib.accent-theme.local",
+    JSON.stringify({ theme: "violet", base }),
+  );
+}
 
 describe("theme runtime", () => {
   beforeEach(() => {
@@ -60,18 +67,18 @@ describe("theme runtime", () => {
     // Pre-D22 Desktop builds cached Sakura under the "violet" ID with no local Iris marker.
     window.localStorage.setItem("agentkib.accent-theme", "violet");
     expect(accentThemePreference()).toBe("sakura");
-    expect(backendAccentThemePreference()).toBe("sakura");
+    expect(accentThemeToMigrate(null)).toBe("sakura");
 
     // Explicit new Iris selection sets the local marker so restarts stay on Iris ("violet").
-    saveRendererAccentTheme("violet", "minimal-neutral");
+    seedLocalIris("minimal-neutral");
     expect(accentThemePreference()).toBe("violet");
-    expect(backendAccentThemePreference()).toBe("minimal-neutral");
+    expect(accentThemeToMigrate(null)).toBe("violet");
 
     window.localStorage.clear();
     for (const bad of ["unknown", "constructor", "__proto__", "toString", "hasOwnProperty"]) {
       window.localStorage.setItem("agentkib.accent-theme", bad);
       expect(accentThemePreference()).toBe("minimal-neutral");
-      expect(backendAccentThemePreference()).toBe("minimal-neutral");
+      expect(accentThemeToMigrate(null)).toBe("minimal-neutral");
       expect(window.localStorage.getItem("agentkib.accent-theme")).toBe(bad);
     }
   });
@@ -100,7 +107,7 @@ describe("theme runtime", () => {
   });
 
   it("retains local Iris (violet) choice bound to the current Runtime accent and yields when Runtime changes", () => {
-    saveRendererAccentTheme("violet", "minimal-neutral");
+    seedLocalIris("minimal-neutral");
     expect(resolveRuntimeAccentTheme(undefined)).toBe("violet");
     expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBe(
       JSON.stringify({ theme: "violet", base: "minimal-neutral" }),
@@ -109,9 +116,19 @@ describe("theme runtime", () => {
     expect(resolveRuntimeAccentTheme("vtron")).toBe("vtron");
 
     // When chosen before the host had a saved preference, bind to the initialized default and keep Iris.
-    saveRendererAccentTheme("violet", null);
+    seedLocalIris(null);
     expect(resolveRuntimeAccentTheme("minimal-neutral")).toBe("violet");
     expect(resolveRuntimeAccentTheme("vtron")).toBe("vtron");
+  });
+
+  it("restores the cached host Iris accent without relying on a renderer-only marker", () => {
+    cacheAccentTheme("violet");
+
+    expect(window.localStorage.getItem("agentkib.accent-theme")).toBe("iris");
+    expect(window.localStorage.getItem("agentkib.accent-theme.local")).toBeNull();
+    expect(accentThemePreference()).toBe("violet");
+    expect(resolveRuntimeAccentTheme("violet")).toBe("violet");
+    expect(accentThemeToMigrate("violet")).toBeUndefined();
   });
 
   it("applies and caches the selected accent independently", () => {

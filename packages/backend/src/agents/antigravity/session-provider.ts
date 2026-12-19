@@ -76,6 +76,7 @@ import {
 import { AntigravitySharedBindings } from "./shared-binding";
 import { antigravityRecoveryEvidence, reconcileAntigravityReceipt } from "./recovery-ledger";
 import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
+import { settleAntigravityUpgradeRefusal } from "./upgrade-refusal";
 import { antigravityActivityWriter } from "./managed-activity";
 import {
   AntigravityTargets,
@@ -581,7 +582,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       result: sessionResultProjectors[operation](this.agent, raw, this.host.projectAgentPlatform),
     } as SessionProviderResponse;
   }
-
   async #request(request: SessionProviderRequest): Promise<unknown> {
     switch (request.operation) {
       case "create":
@@ -612,7 +612,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
     }
   }
-
   async query(request: SessionQuery) {
     const experimental = request.experimentalEnabled === true;
     const live = await this.#live(
@@ -632,19 +631,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       features,
     );
   }
-
   snapshotHistoryVersion(id: string, live: Record<string, unknown>, generation: bigint) {
     return this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
   }
-
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
   }
-
   workerLive(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, true);
   }
-
   async #live(
     sessionId: string,
     supervision: boolean,
@@ -702,21 +697,18 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       };
     }
   }
-
   #writerRefusal(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     const writer = this.host.sessions.antigravityWriter;
     return shared
       ? writer.sharedRefusal(this.#shared.recoverableProcess, check)
       : writer.refusal(fresh, check);
   }
-
   async #checkWritable(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     const refusal = await this.#writerRefusal(fresh, shared, check ?? "dispatch-check");
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (refusal) throw new Error(refusal);
   }
-
   #rememberIdleVersion(record: AntigravityRunnerRecord) {
     try {
       const version = this.#dispatchStore.version(record.nativeId, false, record.binding);
@@ -728,7 +720,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       record.reloadBeforeNextTurn = true;
     }
   }
-
   async #observeDispatch(record: AntigravityRunnerRecord) {
     try {
       await this.#checkWritable(
@@ -742,7 +733,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       record.reloadBeforeNextTurn = true;
     }
   }
-
   reconcileWorkerRestart(lease: WorkerRestartLease) {
     const resident = this.#runners.get(lease.sessionId)?.runner;
     return reconcileSharedAntigravityRestart(this.host.dataDir, lease, resident, this.#shared);
@@ -1187,10 +1177,20 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   ) {
     const runtimeBootId = this.host.runtimeBootId;
     const started = performance.now();
+    const replay = replayManagedCommand(this.host.dataDir, request.requestId, fingerprint);
+    if (replay) return replay;
     let prepared;
     try {
       prepared = await this.#prepareControl(request);
     } catch (error) {
+      const settled = settleAntigravityUpgradeRefusal(
+        this.host,
+        request,
+        fingerprint,
+        runtimeBootId,
+        error,
+      );
+      if (settled) return settled;
       return {
         accepted: false,
         completed: false,

@@ -34,8 +34,10 @@ import {
   finishManagedCommand,
   managedSessionHasUnknownCommands,
   managedSessionHasPendingCommands,
+  readUnknownManagedCommands,
   replayManagedCommand,
 } from "../../managed-ledger";
+import { acceptNativeControlReceipt, isPendingNativeReceipt } from "../../control-receipt";
 import { canonicalize } from "../../paths";
 import { activityBlocks, assertActivityAllows } from "../../session-activity";
 import {
@@ -74,6 +76,12 @@ import {
   type AntigravityAdmissionCheck,
 } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
+import {
+  ANTIGRAVITY_EXECUTION_MODE,
+  antigravityRecoveryProof,
+  canSettleAntigravitySend,
+  type AntigravityRecoveryIdentity,
+} from "./recovery-ledger";
 import { antigravityActivityWriter } from "./managed-activity";
 import {
   AntigravityTargets,
@@ -101,6 +109,21 @@ type ControlAttachment = {
   scopedSettings: boolean;
   opened?: AntigravityRunnerRecord;
 };
+
+function recoveryIdentity(
+  record: AntigravityRunnerRecord,
+): AntigravityRecoveryIdentity | undefined {
+  const binding = record.binding;
+  const lease = record.runner.sharedLease;
+  if (binding?.storageScope !== "shared-slot" || !lease) return;
+  return {
+    sessionId: binding.sessionId,
+    nativeId: record.nativeId,
+    bindingHostId: lease.bindingHostId,
+    slotId: lease.slotId,
+    leaseEpoch: lease.leaseEpoch,
+  };
+}
 
 export class AntigravitySessionProvider implements AntigravityExecutor, TypedSessionProvider {
   readonly agent = "antigravity" as const;
@@ -292,6 +315,30 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
 
   updateSettings(value: Record<string, unknown>) {
     return this.control(value);
+  }
+
+  async receipt(value: unknown, deviceId: string): Promise<unknown> {
+    if (!isPendingNativeReceipt(value) || value.executionMode !== ANTIGRAVITY_EXECUTION_MODE)
+      return value;
+    const commands = readUnknownManagedCommands(this.host.dataDir, value.sessionId);
+    const command = commands.find(({ requestId }) => requestId === value.requestId);
+    const proof = antigravityRecoveryProof(command?.evidence);
+    if (
+      !command ||
+      !proof ||
+      command.evidence?.operation !== "send" ||
+      typeof command.evidence?.nativeId !== "string"
+    )
+      return value;
+    const identity: AntigravityRecoveryIdentity = {
+      sessionId: value.sessionId,
+      nativeId: command.evidence.nativeId,
+      bindingHostId: proof.bindingHostId,
+      slotId: proof.slotId,
+      leaseEpoch: proof.leaseEpoch,
+    };
+    if (!canSettleAntigravitySend(this.host.dataDir, identity, value.requestId)) return value;
+    return acceptNativeControlReceipt(this.host.dataDir, deviceId, value);
   }
 
   /** A session's effective ACP options, including the confirmed choices for the next load. */
@@ -1204,6 +1251,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const { record, live, opened, revision } = prepared;
     if (activityBlocks(live, request.operation))
       return this.host.compactingRejection(request, runtimeBootId);
+    const leaseIdentity = recoveryIdentity(record);
     const claimed = traceAntigravityCommandClaim(() =>
       claimManagedCommand(
         this.host.dataDir,
@@ -1219,6 +1267,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           turnId: request.turnId ?? null,
           nativeRequestId: request.approvalId ?? null,
           executionMode: "antigravity-acp-managed",
+          nativeId: record.nativeId,
+          ...(leaseIdentity && {
+            agyLease: {
+              bindingHostId: leaseIdentity.bindingHostId,
+              slotId: leaseIdentity.slotId,
+              leaseEpoch: leaseIdentity.leaseEpoch,
+            },
+          }),
           ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
         },
       ),

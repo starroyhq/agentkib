@@ -349,6 +349,7 @@ it("reports failed retirement as unconfirmed even after verified group exit", as
 });
 
 it("fences a killed shared group until late exit, then dispatches on the same host without a close event", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = fixture();
   const { dataDir, authBase, bindingHostId } = f.options;
   const target = f.target("same-original-id");
@@ -375,7 +376,6 @@ it("fences a killed shared group until late exit, then dispatches on the same ho
   const closed = Promise.withResolvers<void>();
   session.onTransportClosed(closed.resolve);
   const previousExit = f.exitCallback();
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     // A lost child notification leaves EOF as the only wakeup. The process group
     // still answers the probe through the original two-second confirmation window.
@@ -388,9 +388,7 @@ it("fences a killed shared group until late exit, then dispatches on the same ho
       ...session.lease,
       state: "active",
     });
-    await expect(f.processOwner.connect(target)).rejects.toMatchObject({
-      reason: "operation-busy",
-    });
+    await expect(f.processOwner.connect(target)).rejects.toMatchObject({ reason: "operation_busy" });
     f.groupExit();
     await vi.advanceTimersByTimeAsync(15_000);
     expect(readSharedSlotLease(dataDir, authBase)).toMatchObject({

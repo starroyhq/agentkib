@@ -33,7 +33,9 @@ export async function terminateOwnedAntigravityGroup(
   const signal = (name: NodeJS.Signals) => {
     const observed = macProcessExecutableIdentity(owned.pid);
     if (!observed) return antigravityProcessGroupGone(owned.pgid);
-    if (observed.startTime !== owned.startTime) return antigravityProcessGroupGone(owned.pgid);
+    // A PID reused by a different process is already fenced. Do not signal it,
+    // and treat the owned process as safely gone for the caller's settlement.
+    if (observed.startTime !== owned.startTime) return true;
     if (observed.pgid !== owned.pgid || observed.executable !== executable) return false;
     try {
       process.kill(-owned.pgid, name);
@@ -103,11 +105,11 @@ const host: AntigravitySharedProcessHost = {
         beforeLoginRetirement,
         ownLoginRelease: lifecycle.ownLoginRelease,
         loginEnvironment: environment,
+        afterExit: lifecycle.onExit,
         onSpawn: (_client, child) => {
-          // The owner holds the lease and supplies its own group-exit verification.
-          child.once("close", lifecycle.onExit);
+          // afterExit is supplied to ACP so settlement waits for group-exit
+          // confirmation rather than racing the child's individual close event.
           if (!child.pid) return;
-          child.once("exit", lifecycle.onExit);
           try {
             const observed = macProcessExecutableIdentity(child.pid);
             if (observed?.pgid === child.pid && observed.executable === executable)

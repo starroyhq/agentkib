@@ -715,12 +715,20 @@ export class AntigravitySharedProcess {
         const current = lease && readSharedSlotLease(dataDir, authBase);
         if (current?.state === "retired") {
           // An earlier exit path may have committed the same lease. Settlement is idempotent.
-        } else if (lease && !retireSharedSlotLease(dataDir, { ...lease, state }, this.host.now()))
-          throw unavailable();
+        } else if (lease) {
+          if (!retireSharedSlotLease(dataDir, { ...lease, state }, this.host.now()))
+            throw unavailable();
+        }
         if (this.#current === connection) this.#current = undefined;
         // The lease is the authoritative retirement evidence. A later unlock or
         // close-handle failure must not make a settled lease look active.
         retirementConfirmed = true;
+        traceAntigravitySharedProcess(
+          { stage: "lease-retirement", outcome: "retired" },
+          lease!.leaseEpoch,
+          exitStarted,
+          cliVersion,
+        );
         releaseLogin?.();
         releaseLogin = undefined;
         unlock?.();
@@ -843,6 +851,12 @@ export class AntigravitySharedProcess {
         this.beforeLoginRetirement,
       );
       childStarted = true;
+      traceAntigravitySharedProcess(
+        { stage: "spawn", outcome: "ready" },
+        lease.leaseEpoch,
+        this.#lastStart,
+        cliVersion,
+      );
       if (exited) throw unavailable();
       connection = {
         lease,
@@ -881,6 +895,12 @@ export class AntigravitySharedProcess {
       const event = await client.nextEvent();
       if (event?.type !== "response" || event.id !== ready || event.error) throw unavailable();
       cliVersion = verifyAcpControlIdentity(event.result);
+      traceAntigravitySharedProcess(
+        { stage: "handshake", outcome: "ready" },
+        lease.leaseEpoch,
+        this.#lastStart,
+        cliVersion,
+      );
       if (!client.supportsSharedLifecycle()) throw unavailable();
       groupWatchTimer = setTimeout(watchGroup, 5_000);
       groupWatchTimer.unref?.();

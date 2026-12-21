@@ -374,11 +374,13 @@ describe("HomeSessions answering in place", () => {
     expect(value.markAnswered).not.toHaveBeenCalled();
   });
 
-  it("lists a session whose decision may not have arrived as to verify, opening the session", () => {
+  it("opens the original session from its unconfirmed outcome without filling an action slot", () => {
     const { value } = replies({ unconfirmed: new Set(["approval"]) });
     const props = renderSessions([approvalSession], "ready", { replies: value });
-    const row = screen.getByRole("button", { name: /Fix the login timeout/ });
-    expect(row).toHaveTextContent(home.verifyResult);
+    expect(screen.queryByRole("region", { name: home.needsYou })).toBeNull();
+    const row = within(groupNamed(home.verifyResult)).getByRole("button", {
+      name: /Fix the login timeout/,
+    });
     expect(row).not.toHaveAttribute("aria-expanded");
     fireEvent.click(row);
     expect(props.onOpen).toHaveBeenCalledExactlyOnceWith(approvalSession);

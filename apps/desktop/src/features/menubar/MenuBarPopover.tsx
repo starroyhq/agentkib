@@ -61,6 +61,7 @@ type Session = ConversationSessionSummary;
 
 const EMPTY_SESSION_GROUPS: HomeListGroups<Session> = {
   needsYou: [],
+  unconfirmed: [],
   running: [],
   review: [],
   recent: [],
@@ -334,7 +335,7 @@ export function MenuBarPopover() {
   let content: ReactNode;
   if (!runtime) content = <Placeholder />;
   else if (sessionNotice && !todosModel) content = sessionNotice;
-  else if (!sessionNotice && !attention)
+  else if (!sessionNotice && !attention && !groups.unconfirmed.length)
     content = (
       <div className="grid justify-items-center gap-2 px-6 py-5 text-center">
         <span className="menubar-badge-success grid size-9 place-items-center rounded-full">

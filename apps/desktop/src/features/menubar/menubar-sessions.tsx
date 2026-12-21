@@ -201,7 +201,6 @@ export function MenuBarSessions({
   const needLabels: Record<HomeListNeed, string> = {
     approval: card.waitingApproval,
     question: card.waitingAnswer,
-    verify: t.verifyResult,
     delegation: t.delegationPaused,
   };
   const resultLabels: Record<HomeListResult, string> = {
@@ -394,6 +393,28 @@ export function MenuBarSessions({
           </ul>
         </Group>
       )}
+      {groups.unconfirmed.length > 0 && (
+        <Group title={t.verifyResult}>
+          <ul className="menubar-tile divide-y divide-[var(--mb-divider)] overflow-hidden">
+            {groups.unconfirmed.slice(0, MAX_POPOVER_REVIEW_ITEMS).map((session) => {
+              const text = describe(session);
+              return (
+                <li key={session.id}>
+                  <Row
+                    session={session}
+                    title={text.title}
+                    meta={text.workspace}
+                    after={text.time}
+                    tone="neutral"
+                    trailing={<Chevron />}
+                    onClick={() => onOpen(session)}
+                  />
+                </li>
+              );
+            })}
+          </ul>
+        </Group>
+      )}
     </div>
   );
 }
@@ -405,15 +426,15 @@ function Group({
   children,
 }: {
   title: string;
-  count: number;
-  badgeTone: "waiting" | "success";
+  count?: number;
+  badgeTone?: "waiting" | "success";
   children: ReactNode;
 }) {
   return (
     <section aria-label={title} className="grid gap-1.5">
       <h2 className="flex items-center justify-between gap-2 px-0.5 text-xs font-semibold text-[var(--mb-ink)]">
         <span>{title}</span>
-        {count > 0 && (
+        {count !== undefined && count > 0 && (
           <span
             className={cn(
               "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums leading-none",

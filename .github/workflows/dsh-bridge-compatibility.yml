@@ -20,7 +20,8 @@ concurrency:
 
 jobs:
   contracts:
-    runs-on: macos-15
+    # The contract requires the macOS sandbox. Leave ARM capacity for native packages.
+    runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7

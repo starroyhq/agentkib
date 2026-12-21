@@ -1075,7 +1075,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     );
     try {
       await this.#checkWritable(true, shared);
-      runner.verifyRecoveryLease();
+      if (verifyColdRecovery) runner.verifyRecoveryLease();
       const idleCliVersion = verifyAttachment();
       record = {
         nativeId,

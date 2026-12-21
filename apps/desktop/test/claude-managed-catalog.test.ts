@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -43,6 +44,41 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+});
+
+describe("Claude local in-place registration", () => {
+  it("registers once with no process, changed transcript or L1 activity", async () => {
+    const f = await fixture();
+    const bytes = readFileSync(f.file);
+    const mtime = statSync(f.file).mtimeMs;
+    const run = vi.mocked(f.commands.run);
+    run.mockClear();
+    const first = await f.owner.registerInPlace(f.id, "workspace");
+    const again = await f.owner.registerInPlace(f.id, "workspace");
+    expect(first).toEqual({ sessionId: f.id, updatedAt: f.originalAt });
+    expect(again).toEqual(first);
+    expect(f.owner.catalog().find(({ id }) => id === f.id)).toMatchObject({
+      updated_at: f.originalAt,
+      executionMode: "claude-managed",
+    });
+    expect(readFileSync(f.file)).toEqual(bytes);
+    expect(statSync(f.file).mtimeMs).toBe(mtime);
+    expect(existsSync(path.join(f.root, "codex-managed", "executions.sqlite"))).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("refuses a known bridge writer and a different workspace without registration", async () => {
+    const f = await fixture();
+    const run = vi.mocked(f.commands.run);
+    run.mockClear();
+    await expect(f.owner.registerInPlace(f.id, "other")).rejects.toThrow(
+      "session-workspace-mismatch",
+    );
+    f.owner.continuation.isSessionBridged = (id) => id === f.id;
+    await expect(f.owner.registerInPlace(f.id, "workspace")).rejects.toThrow("claude-owner-busy");
+    expect(f.owner.catalog()).toEqual([]);
+    expect(run).not.toHaveBeenCalled();
+  });
 });
 
 function managedRuntime(

@@ -22,6 +22,12 @@ import {
   writeSync,
 } from "node:fs";
 import path from "node:path";
+import {
+  claudeBridgeClaimsRecord,
+  prepareClaudeAdoptedRecord,
+  readClaudeAdoptionMetadata,
+  registerClaudeInPlace,
+} from "./claude-in-place-adoption";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   claudeContinuationTiming,
@@ -126,9 +132,7 @@ import {
   type ClaudeCatalogSelection,
 } from "./claude-catalog";
 import {
-  claudeAdoptedRecord,
   validateClaudeRecordLocation,
-  type ClaudeAdoptionTarget,
   claudeManagedSessionIdPattern as sessionIdPattern,
   claudeRecordScope,
   listClaudeRecords,
@@ -3434,7 +3438,8 @@ export class ClaudeManagedReadOwner {
         const proof = settingsProof.confirm();
         this.#assertNativeAliasesConfirmed(id, nativeId, workspace);
         const existing = this.#load(id);
-        const record = this.#adoptedRecord(
+        const record = prepareClaudeAdoptedRecord(
+          this,
           id,
           existing,
           { ...current.target, ...proof },
@@ -3569,7 +3574,8 @@ export class ClaudeManagedReadOwner {
           () => this.#ensureNoExternalOwner(target.nativeId),
           handover.recoverReports,
         );
-      const record = this.#adoptedRecord(
+      const record = prepareClaudeAdoptedRecord(
+        this,
         id,
         existing,
         { ...target, fingerprint: before?.fingerprint ?? existing?.fingerprint ?? null },
@@ -3607,19 +3613,6 @@ export class ClaudeManagedReadOwner {
         this.#prepareTerminalAdoption(record, source, bridge.reportOwner, settings, (current) =>
           bridge.finish(current),
         ),
-    });
-  }
-
-  #adoptedRecord(
-    id: string,
-    existing: ClaudeRecord | null,
-    target: ClaudeAdoptionTarget,
-    revision: number,
-  ) {
-    return claudeAdoptedRecord(id, existing, target, revision, {
-      registeredWorkspace: () => canonicalize(this.store.workspacePath(target.workspaceId)),
-      home: () => this.#home(),
-      nativeTitle: () => this.#nativeMetadata(target.nativeId, target.workspace)?.title,
     });
   }
 
@@ -4104,21 +4097,34 @@ export class ClaudeManagedReadOwner {
   }
 
   #isSessionBridged(record: ClaudeRecord, ignoreManagedReceipts = false): boolean {
-    if (!this.continuation.isSessionBridged) return false;
-    const aliases = new Set([
-      record.id,
-      this.store.sessions.id("claude-code", record.nativeId),
-      ...this.#listRecords()
-        .filter(
-          (other) =>
-            other.nativeId === record.nativeId &&
-            other.home === record.home &&
-            other.workspace === record.workspace,
-        )
-        .map((other) => other.id),
-    ]);
-    return [...aliases].some((id) =>
-      this.continuation.isSessionBridged!(id, ignoreManagedReceipts && id === record.id),
+    const claimed = this.continuation.isSessionBridged;
+    return (
+      !!claimed &&
+      claudeBridgeClaimsRecord(
+        record,
+        this.store.sessions.id("claude-code", record.nativeId),
+        this.#listRecords(),
+        (id, ignore) => claimed.call(this.continuation, id, ignore),
+        ignoreManagedReceipts,
+      )
+    );
+  }
+  registerInPlace(id: string, workspaceId: string) {
+    if (!supportsClaudeManagedRunner()) return Promise.reject(new Error("platform-unsupported"));
+    return this.#serializeSession(id, async () =>
+      registerClaudeInPlace(this, id, workspaceId, {
+        lock: () => {
+          if (this.#shuttingDown) throw new Error("session-unavailable");
+          this.#privateDirectory(true);
+          return this.#tryLock(id);
+        },
+        read: () => this.#validatedRecord(id),
+        fingerprint: (nativeId, workspace) =>
+          this.#transcriptProofs.resume(nativeId, workspace).fingerprint,
+        busy: (record) =>
+          this.#isSessionBridged(record, true) || this.#desktopClaimed(record.nativeId) === true,
+        save: (record) => this.#save(record, true),
+      }),
     );
   }
 
@@ -4502,13 +4508,7 @@ export class ClaudeManagedReadOwner {
   }
 
   #nativeMetadata(nativeId: string, workspace: string, share?: ClaudeControlMetadataShare) {
-    try {
-      return this.sessions.verifiedClaudeControlMetadata(nativeId, workspace, share);
-    } catch {
-      // Display-only fallback: unavailable or mismatched native history must never lend a
-      // title/activity time to this record. Control retains its separate mandatory proof.
-      return undefined;
-    }
+    return readClaudeAdoptionMetadata(this.sessions, nativeId, workspace, share);
   }
 
   catalogScopes(sessionId: string, includeNativeAliases: boolean) {

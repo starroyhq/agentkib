@@ -342,19 +342,48 @@ export function hasOtherManagedNativeOwner(
   const database = openManagedLedgerForRead(dataDir);
   if (!database) return false;
   try {
-    return (
-      database
-        .prepare(
-          `SELECT 1 FROM managed_sessions
-           WHERE id <> ? AND lower(json_extract(record, '$.native_id')) = lower(?)
-             AND (json_extract(record, '$.released') IS NOT 1
-               OR json_extract(record, '$.adopted') IS NOT 1)
-           LIMIT 1`,
-        )
-        .get(sessionId, nativeId) !== undefined
-    );
+    return otherManagedNativeOwner(database, sessionId, nativeId);
   } finally {
     releaseManagedLedgerReader(database);
+  }
+}
+
+function otherManagedNativeOwner(database: DatabaseSync, sessionId: string, nativeId: string) {
+  return !!database
+    .prepare(
+      `SELECT 1 FROM managed_sessions
+       WHERE id <> ? AND lower(json_extract(record, '$.native_id')) = lower(?)
+         AND (json_extract(record, '$.released') IS NOT 1
+           OR json_extract(record, '$.adopted') IS NOT 1)
+       LIMIT 1`,
+    )
+    .get(sessionId, nativeId);
+}
+
+/** An explicit first registration cannot replace an owner or advance activity. */
+export function registerUnownedManagedRecord(
+  dataDir: string,
+  record: Record<string, unknown> & { id: string; native_id: string },
+  verifyWriter: () => void,
+): void {
+  const database = openManagedLedger(dataDir, true, 0);
+  if (!database) throw new Error("session-unavailable");
+  try {
+    beginManagedLedgerWrite(database);
+    verifyWriter();
+    if (otherManagedNativeOwner(database, record.id, record.native_id))
+      throw new Error("session-not-adoptable");
+    const result = database
+      .prepare("INSERT INTO managed_sessions(id, record) VALUES (?, ?) ON CONFLICT(id) DO NOTHING")
+      .run(record.id, JSON.stringify(record));
+    if (!result.changes) throw new Error("session-busy");
+    database.exec("COMMIT");
+    changedManagedScope(dataDir, record.id, record.native_id);
+  } catch (error) {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw error;
+  } finally {
+    database.close();
   }
 }
 

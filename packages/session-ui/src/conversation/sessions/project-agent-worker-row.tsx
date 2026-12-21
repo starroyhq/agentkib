@@ -350,39 +350,37 @@ export function ProjectAgentWorkerRow({
   );
   const showHoverCard = hoverOpen && hasExtraDetails && !expanded && !menuOpen && !removing;
 
-  if (removing) {
-    return (
-      <div
-        data-operation-row=""
-        data-worker-remove-confirm={worker.sessionId}
-        className="grid gap-2.5 border-b border-destructive/30 bg-destructive/10 px-4 py-3 dark:bg-destructive/15"
-      >
-        <p className="text-xs leading-5 text-foreground">{copy.removeConfirm(worker.name)}</p>
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className={touchTarget}
-            disabled={busy}
-            onClick={onCancelRemove}
-          >
-            {copy.cancel}
-          </Button>
-          <Button
-            type="button"
-            variant="destructive"
-            size="sm"
-            className={touchTarget}
-            disabled={busy}
-            onClick={onConfirmRemove}
-          >
-            {copy.removeWorker}
-          </Button>
-        </div>
+  const confirmation = removing ? (
+    <div
+      data-operation-row=""
+      data-worker-remove-confirm={worker.sessionId}
+      className="grid gap-2.5 border-b border-destructive/30 bg-destructive/10 px-4 py-3 dark:bg-destructive/15"
+    >
+      <p className="text-xs leading-5 text-foreground">{copy.removeConfirm(worker.name)}</p>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className={touchTarget}
+          disabled={busy}
+          onClick={onCancelRemove}
+        >
+          {copy.cancel}
+        </Button>
+        <Button
+          type="button"
+          variant="destructive"
+          size="sm"
+          className={touchTarget}
+          disabled={busy}
+          onClick={onConfirmRemove}
+        >
+          {copy.removeWorker}
+        </Button>
       </div>
-    );
-  }
+    </div>
+  ) : null;
 
   const menuItems: SolidActionMenuItem[] = [
     ...(hasExtraDetails
@@ -533,9 +531,12 @@ export function ProjectAgentWorkerRow({
     );
   };
 
-  return (
+  // A pending recovery check still belongs to this assignment while confirmation is open.
+  const workerRow = (
     <div
       ref={rowRef}
+      hidden={removing}
+      inert={removing}
       role="button"
       tabIndex={0}
       data-operation-row=""
@@ -687,5 +688,11 @@ export function ProjectAgentWorkerRow({
         </Tooltip.Root>
       )}
     </div>
+  );
+  return (
+    <>
+      {workerRow}
+      {confirmation}
+    </>
   );
 }

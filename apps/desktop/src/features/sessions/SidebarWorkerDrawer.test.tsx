@@ -1652,11 +1652,23 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
         expect(drawer.getByText(/关联工作无法继续写入/)).toBeVisible();
       } else {
         expect(statusReads).toBe(3);
-        await act(() => resolveFresh({ lead: { sessionId: lead.id, workers: [] } }));
-        expect(drawer.queryByRole("button", { name: "重新核验" })).toBeNull();
-        await act(async () => useSessionViewStore.getState().setWorkerDrawerOpen(false));
-        await act(async () => useSessionViewStore.getState().setWorkerDrawerOpen(true));
-        expect(statusReads).toBe(4);
+        await act(() =>
+          resolveFresh({
+            lead: {
+              sessionId: lead.id,
+              workers: [
+                {
+                  ...workerStatus,
+                  recoveryEvidence: {
+                    status: "blocked",
+                    blocker: { reason: "native-store-unverified" },
+                  },
+                },
+              ],
+            },
+          }),
+        );
+        expect(drawer.getByRole("button", { name: "重新核验" })).toBeVisible();
         expect(drawer.queryByRole("button", { name: "复制原请求号" })).toBeNull();
       }
     },

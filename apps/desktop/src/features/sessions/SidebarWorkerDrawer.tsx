@@ -687,8 +687,7 @@ export function SidebarWorkerDrawer({
                       snapshot: leadStatus.snapshot,
                       issue,
                       request: () => recheckProjectAgentWorker(bodyModel.ownerLead.id, worker.id),
-                      withdraw: (removed: boolean) =>
-                        withdraw(recoveryScope, currentRecovery, removed),
+                      withdraw: () => withdraw(recoveryScope, currentRecovery, false),
                       refresh: refreshWorkerStatus,
                     },
                   }

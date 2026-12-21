@@ -15,7 +15,7 @@ export type ProjectAgentWorkerRecoveryAction = {
   snapshot: number;
   issue: () => number;
   request: () => Promise<unknown>;
-  withdraw: (removed: boolean) => void;
+  withdraw: () => void;
   refresh: () => void;
 };
 
@@ -224,7 +224,7 @@ function LocalRecovery({
         code === "access_ended";
       if (lostTarget) {
         setCheck({ status: "revoked", revision: overview.current });
-        action.withdraw(code === "worker-not-assigned");
+        action.withdraw();
         action.refresh();
       } else if (isLatest()) {
         const unsupported =

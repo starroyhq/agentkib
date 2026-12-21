@@ -526,7 +526,7 @@ export function ProjectAgentPanel({
         parsed.code === "worker-not-assigned" &&
         currentStatusScope.current === recoveryScope
       ) {
-        withdraw(recoveryScope, removalTarget, true);
+        withdraw(recoveryScope, removalTarget, false);
         refreshStatus();
       } else if (parsed.outcomeUnknown) refreshStatus();
       return false;
@@ -1163,7 +1163,7 @@ export function ProjectAgentPanel({
                         snapshot: recoveryStatus.revision,
                         issue,
                         request: () => recheck(selected, worker.sessionId),
-                        withdraw: (removed) => withdraw(recoveryScope, worker, removed),
+                        withdraw: () => withdraw(recoveryScope, worker, false),
                         refresh: () => setRecoveryReadRevision((revision) => revision + 1),
                       }}
                     />

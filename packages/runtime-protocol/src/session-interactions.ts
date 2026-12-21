@@ -1,5 +1,17 @@
 import { REMOTE_FEATURE_VERSIONS, type SessionQuestionOption } from "./generated/remote-contract";
 
+/** An ACP request the host confirmed has no usable decision. A device's lack of access is separate. */
+export function isUnavailableAcpApproval(approval: unknown): boolean {
+  if (!approval || typeof approval !== "object") return false;
+  const { method, supported, unsupportedReason } = approval as Record<string, unknown>;
+  return (
+    method === "session/request_permission" &&
+    supported === false &&
+    typeof unsupportedReason === "string" &&
+    unsupportedReason.length > 0
+  );
+}
+
 /** A known rule was withdrawn. The remaining decisions require the complete approval card. */
 export function approvalRequiresFullCard(approval: unknown): boolean {
   if (!approval || typeof approval !== "object") return false;

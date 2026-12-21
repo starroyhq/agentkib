@@ -1,4 +1,8 @@
-import type { Live, SessionProviderDeclaration } from "@agentkib/web-client";
+import {
+  isUnavailableAcpApproval,
+  type Live,
+  type SessionProviderDeclaration,
+} from "@agentkib/web-client";
 import { sessionApprovalRuntime } from "./agents/session-approvals";
 import { interactionRiskCopy } from "./interaction-risk-copy";
 import { interactionOutcomeKey } from "./interaction-outcomes";
@@ -61,14 +65,6 @@ const unavailableAcpCopy = {
   "en-US": ["This approval can't be handled in AgentKib.", "You can stop this turn."],
   "ja-JP": ["この承認リクエストは AgentKib で処理できません。", "このターンを停止できます。"],
 } as const;
-
-export function isUnavailableAcpApproval(approval: InteractionApproval): boolean {
-  return (
-    approval.method === "session/request_permission" &&
-    !approval.supported &&
-    !!approval.unsupportedReason
-  );
-}
 
 /** Stable key of one request in the session's queue of approvals and questions. */
 export function interactionKey(request: InteractionApproval | InteractionQuestionRequest) {

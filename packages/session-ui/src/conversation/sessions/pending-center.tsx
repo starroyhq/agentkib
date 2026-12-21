@@ -1,15 +1,16 @@
 import { Popover } from "@base-ui/react/popover";
 import { Bell, ListTodo } from "lucide-react";
 import { useEffect, useState } from "react";
-import type {
-  Access,
-  Approval,
-  ConversationSessionSummary,
-  Live,
-  UserQuestionRequest,
+import {
+  isUnavailableAcpApproval,
+  REMOTE_ERROR_CODES,
+  type Access,
+  type Approval,
+  type ConversationSessionSummary,
+  type Live,
+  type UserQuestionRequest,
 } from "@agentkib/web-client";
 import type { HomeListNeed } from "../../home-sessions";
-import { isUnavailableAcpApproval } from "../../interaction-items";
 import { interactionCardCopy, type InteractionLocale } from "../../interaction-model";
 import { useSessionPlatform } from "../../session-platform";
 import { interactionCopy } from "../interactions/interaction-copy";
@@ -108,7 +109,7 @@ export function PendingCenter({
       }
       return (
         row.continuation?.status !== "awaiting-approval" ||
-        row.continuation.reason !== "interaction-not-actionable"
+        row.continuation.reason !== REMOTE_ERROR_CODES.interactionNotActionable
       );
     }),
   );

@@ -70,3 +70,43 @@ it("decodes only bounded identity arrays and leaves unavailable evidence absent"
   });
   expect(parseSessionNotificationInteractions({ sessionId, approval: [12] })).toBeUndefined();
 });
+
+it("only alerts for actionable ACP approvals and clears the alert when only unavailable requests remain", () => {
+  const notify = vi.fn();
+  const observations = new SessionNotificationObservations(notify);
+  const blocked = {
+    requestId: "blocked",
+    method: "session/request_permission",
+    supported: false,
+    unsupportedReason: "unsupported-option-id",
+  };
+  const actionable = {
+    requestId: "actionable",
+    method: "session/request_permission",
+    supported: true,
+  };
+  const waiting = live("waiting-approval");
+  observations.update(sessionId, {
+    ...waiting,
+    approvals: [blocked],
+    reason: "interaction-not-actionable",
+  });
+  expect(notify).not.toHaveBeenCalled();
+  observations.update(sessionId, { ...waiting, approvals: [blocked, actionable] });
+  expect(notify).toHaveBeenLastCalledWith(SESSION_NOTIFICATION_INTERACTIONS_CHANGED, {
+    sessionId,
+    approval: ['["turn","actionable"]'],
+    question: [],
+  });
+  observations.update(sessionId, {
+    ...waiting,
+    approvals: [blocked],
+    reason: "interaction-not-actionable",
+  });
+  expect(notify).toHaveBeenLastCalledWith(SESSION_NOTIFICATION_INTERACTIONS_CHANGED, {
+    sessionId,
+    approval: [],
+    question: [],
+  });
+  expect(notify).toHaveBeenCalledTimes(2);
+});

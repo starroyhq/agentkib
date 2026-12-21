@@ -561,8 +561,21 @@ describe("offline Antigravity histories", () => {
         workspaceId: "workspace",
         agent: "antigravity",
         complete: false,
-        reasons: ["antigravity-acp-list"],
+        reasons: ["not-scanned"],
+        deferredWithCoverage: true,
       });
+      expect(index.incompleteSources(["workspace"])).toContainEqual({
+        workspaceId: "workspace",
+        agent: "antigravity",
+        progressOnly: true,
+      });
+      expect(index.catalogSourceStates(["workspace"])).toContainEqual(
+        expect.objectContaining({
+          agent: "antigravity",
+          attempt: "writer-deferred",
+          failureReasons: [],
+        }),
+      );
       // A manual refresh can recheck coverage immediately during automatic backoff.
       await index.refresh({ workspaceId: "workspace", force: true });
       expect(spawn).toHaveBeenCalledTimes(1);

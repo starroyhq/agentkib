@@ -52,6 +52,13 @@ const PARTIAL_SOURCE_DETAIL =
 
 type IndexStatus = ReturnType<SessionStore["status"]>[number];
 type SourceAttempt = NonNullable<NativeListing["sourceState"]> | "read-failed";
+type CatalogSource = {
+  workspaceId: string;
+  agent: SessionAgent;
+  complete: boolean;
+  reasons?: string[];
+  deferredWithCoverage?: true;
+};
 
 function scanPass(agents: readonly SessionAgent[], mode: "ordinary" | "force" | "classification") {
   return {
@@ -228,14 +235,9 @@ export class SessionIndex {
     return projectIncompleteSessionSources(this.catalogSources(workspaceIds));
   }
   /** Coverage of cached Provider reads, including sources that returned zero sessions. */
-  catalogSources(workspaceIds: readonly string[]): Array<{
-    workspaceId: string;
-    agent: SessionAgent;
-    complete: boolean;
-    reasons?: string[];
-  }> {
+  catalogSources(workspaceIds: readonly string[]): CatalogSource[] {
     const enabled = this.enabled();
-    return [...new Set(workspaceIds)].flatMap((workspaceId) => {
+    return [...new Set(workspaceIds)].flatMap<CatalogSource>((workspaceId) => {
       const agents = sessionCollection(workspaceId) ? ["codex" as const] : SESSION_AGENTS;
       if (!enabled)
         return agents.map((agent) => ({
@@ -270,12 +272,16 @@ export class SessionIndex {
       if (classifying) addIssue("codex", "classification-pending");
       for (const agent of refreshing) addIssue(agent, "refreshing");
       return [...new Set([...issues.keys(), ...agents])].map((agent) => {
-        const reasons = issues.get(agent);
+        const deferred = this.#sourceAttempts.get(`${workspaceId}:${agent}`) === "writer-deferred";
+        const reasons = issues.get(agent) ?? [];
+        if (deferred && !reasons.includes("not-scanned")) reasons.push("not-scanned");
         return {
           workspaceId,
           agent,
-          complete: reasons === undefined,
-          ...(reasons ? { reasons } : {}),
+          complete: reasons.length === 0,
+          ...(reasons.length ? { reasons } : {}),
+          ...(deferred &&
+            statuses.get(agent)?.last_success_at && { deferredWithCoverage: true as const }),
         };
       });
     });
@@ -297,7 +303,12 @@ export class SessionIndex {
         return {
           workspaceId,
           agent: "antigravity" as const,
-          state: attempt === "read-failed" ? state : (attempt ?? state),
+          state:
+            attempt === "writer-deferred"
+              ? "writer-refused"
+              : attempt === "read-failed"
+                ? state
+                : (attempt ?? state),
           lastSuccessAt,
           attempt,
           failureReasons,
@@ -309,16 +320,17 @@ export class SessionIndex {
     const statuses = this.store.status(workspaceId);
     const now = Date.now();
     return new Set(
-      agents.filter(
-        (agent) =>
-          pass.agents.has(agent) &&
-          (pass.forced.has(agent) ||
-            (now >= (this.#sourceRetryAfter.get(`${workspaceId}:${agent}`) ?? 0) &&
-              ((agent === "codex" && this.store.codexClassificationPending(workspaceId)) ||
-                !statuses.some(
-                  (status) => status.agent === agent && status.freshness === "fresh",
-                )))),
-      ),
+      agents.filter((agent) => {
+        if (!pass.agents.has(agent)) return false;
+        if (pass.forced.has(agent)) return true;
+        const key = `${workspaceId}:${agent}`;
+        if (now < (this.#sourceRetryAfter.get(key) ?? 0)) return false;
+        return (
+          this.#sourceAttempts.get(key) === "writer-deferred" ||
+          (agent === "codex" && this.store.codexClassificationPending(workspaceId)) ||
+          !statuses.some((status) => status.agent === agent && status.freshness === "fresh")
+        );
+      }),
     );
   }
   refresh(value: unknown) {
@@ -499,8 +511,8 @@ export class SessionIndex {
     }, 50);
     this.#changed.unref?.();
   }
-  #deferSourceRetry(key: string, reasons: readonly string[]) {
-    if (reasons.some((reason) => catalogSourceRetry(reason) === "after-backoff"))
+  #deferSourceRetry(key: string, reasons?: readonly string[]) {
+    if (!reasons || reasons.some((reason) => catalogSourceRetry(reason) === "after-backoff"))
       this.#sourceRetryAfter.set(key, Date.now() + CATALOG_SWEEP_INTERVAL_MS);
     else this.#sourceRetryAfter.delete(key);
   }
@@ -575,7 +587,10 @@ export class SessionIndex {
         );
       if (agent === "codex" && !this.store.codexClassificationPending(workspaceId))
         this.#classificationRetryAfter.delete(workspaceId);
-      if (
+      if (listing.sourceState === "writer-deferred") {
+        // Keep the last recorded failure and coverage. No native list ran this time.
+        this.#deferSourceRetry(retryKey);
+      } else if (
         listing.incomplete &&
         (!listing.issues?.length ||
           listing.issues.some(({ code }) => code !== ANTIGRAVITY_ACP_DISABLED))

@@ -22,6 +22,7 @@ export interface NativeListing {
     | "not-scanned"
     | "refreshing"
     | "writer-refused"
+    | "writer-deferred"
     | "list-failed"
     | "list-partial"
     | "complete";

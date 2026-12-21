@@ -84,6 +84,7 @@ function catalogReason(result: Record<string, unknown>) {
           continue;
         }
       }
+      if (evidence?.attempt === "writer-deferred") continue;
       if (typeof stateValue === "string" && stateValue === "writer-refused")
         return REMOTE_ERROR_CODES.antigravityAcpList;
       if (typeof stateValue === "string" && stateValue === "list-failed")

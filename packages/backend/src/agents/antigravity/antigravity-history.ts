@@ -166,7 +166,10 @@ export class AntigravityHistory {
         ))
     )
       return { sessions, incomplete: listing.incomplete, localOnly: true };
-    const localListing = () => {
+    const localListing = (
+      sourceState: "writer-refused" | "writer-deferred" | "list-failed",
+      failure?: string,
+    ) => {
       // Recheck policy after the writer probe or list. Only enabled ACP owes coverage.
       if (!this.canReadAcp)
         return {
@@ -176,22 +179,19 @@ export class AntigravityHistory {
           retainUnlisted: true as const,
           ...(listing.issues.length ? { issues: listing.issues } : {}),
         };
+      const issues = failure
+        ? [...listing.issues, { code: failure, scope: "source" as const }]
+        : listing.issues;
       return {
         sessions,
         incomplete: true,
-        sourceState: "writer-refused" as const,
-        issues: [
-          ...listing.issues,
-          { code: REMOTE_ERROR_CODES.antigravityAcpList, scope: "source" as const },
-        ],
+        sourceState,
+        ...(issues.length ? { issues } : {}),
       };
     };
     const started = performance.now();
-    const localOnly = !this.canReadAcp
-      ? "disabled"
-      : (await this.writer.refusal())
-        ? "writer-refused"
-        : null;
+    const refusal = this.canReadAcp ? await this.writer.refusal() : null;
+    const localOnly = !this.canReadAcp ? "disabled" : refusal ? "writer-refused" : null;
     if (localOnly) {
       traceAntigravityListState(
         localOnly === "writer-refused" ? "writer-refused" : "not-scanned",
@@ -199,7 +199,11 @@ export class AntigravityHistory {
         localOnly === "writer-refused" ? "writer-refused" : "not-scanned",
       );
       traceAntigravityAdmission({ stage: "native-list", result: localOnly }, started);
-      return localListing();
+      const writerPresent = refusal === REMOTE_ERROR_CODES.sessionOpenElsewhere;
+      return localListing(
+        writerPresent && !listing.incomplete ? "writer-deferred" : "writer-refused",
+        writerPresent ? undefined : REMOTE_ERROR_CODES.sourceUnavailable,
+      );
     }
     try {
       const acp = await this.#acp.list(workspace);
@@ -245,14 +249,7 @@ export class AntigravityHistory {
       };
     } catch {
       traceAntigravityAdmission({ stage: "native-list", result: "unavailable" }, started);
-      const localResult = localListing();
-      return {
-        ...localResult,
-        sourceState:
-          localResult.sourceState === "not-scanned"
-            ? localResult.sourceState
-            : ("list-failed" as const),
-      };
+      return localListing("list-failed", REMOTE_ERROR_CODES.antigravityAcpList);
     }
   }
   #localReference(

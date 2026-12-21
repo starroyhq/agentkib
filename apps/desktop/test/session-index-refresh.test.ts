@@ -1161,46 +1161,113 @@ describe("cached directory refresh", () => {
       failureReasons: [],
     });
   });
-  it("backs off an incomplete Antigravity list while preserving its specific source state", async () => {
+  it("retains successful coverage without warning and retries only the deferred source", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
+    const agent = antigravityAgent;
+    const successAt = "2026-01-01T12:00:00Z";
+    vi.setSystemTime(Date.parse(successAt));
     let available = false;
-    const list = vi.fn(async (agent: SessionAgent): Promise<NativeListing> => {
-      if (agent === antigravityAgent && !available)
-        return {
-          sessions: [],
-          incomplete: true,
-          sourceState: "writer-refused",
-          issues: [{ code: "antigravity-acp-list", scope: "source" as const }],
-        };
-      return { sessions: [native(agent, "recovered")], incomplete: false };
-    });
+    const list = vi.fn(async (source: SessionAgent): Promise<NativeListing> =>
+      source === agent && !available
+        ? { sessions: [], incomplete: true, sourceState: "writer-deferred" }
+        : { sessions: [native(source, "recovered")], incomplete: false },
+    );
     const f = fixture(list);
+    const workspaces = ["workspace"];
     const refresh = () => f.index.refresh({ workspaceId: "workspace" });
+    for (const source of SESSION_AGENTS)
+      f.store.sync("workspace", source, source === agent ? [native(source, "cached")] : []);
 
-    await refresh();
-    expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(1);
-    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual(
+    await f.index.refreshSource("workspace", agent);
+    const sources = f.index.catalogSources(workspaces);
+    const sourceStates = f.index.catalogSourceStates(workspaces);
+    const incompleteSources = f.index.incompleteSources(workspaces);
+    expect(f.store.list("workspace").map(({ title }) => title)).toEqual(["cached"]);
+    expect(f.store.status("workspace")).toContainEqual(
       expect.objectContaining({
-        workspaceId: "workspace",
-        agent: "antigravity",
-        state: "writer-refused",
+        agent,
+        last_success_at: successAt,
+        error_key: null,
+        error_detail: null,
       }),
     );
+    expect(incompleteSources).toEqual([{ workspaceId: "workspace", agent, progressOnly: true }]);
+    expect(projectCatalogSourceIssues(sources, new Set(workspaces))).toEqual([]);
+    expect(sourceStates).toContainEqual({
+      workspaceId: "workspace",
+      agent,
+      state: "writer-refused",
+      attempt: "writer-deferred",
+      lastSuccessAt: successAt,
+      failureReasons: [],
+    });
+    expect(
+      localRuntimeRequestResult(
+        { method: RUNTIME_METHODS.sessionRequest, operation: "catalog" },
+        {
+          result: {
+            complete: false,
+            incompleteSources,
+            taskSummarySourceCoverage: {
+              indexEnabled: true,
+              managedComplete: true,
+              sources,
+              sourceStates,
+            },
+          },
+        },
+      ),
+    ).toEqual({ stage: "runtime-dispatch", outcome: "completed" });
 
+    vi.setSystemTime(Date.parse(successAt) + 4_999);
     await refresh();
-    expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(1);
-    vi.setSystemTime(Date.now() + 5_000);
+    expect(list).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(Date.parse(successAt) + 5_000);
     available = true;
     await refresh();
-    expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(2);
-    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual(
-      expect.objectContaining({
-        workspaceId: "workspace",
-        agent: "antigravity",
-        state: "complete",
-      }),
-    );
+    expect(list.mock.calls.map(([source]) => source)).toEqual([agent, agent]);
+    expect(f.index.incompleteSources(workspaces)).toEqual([]);
+    expect(f.store.list("workspace").map(({ title }) => title)).toEqual(["recovered"]);
+    expect(f.index.catalogSourceStates(workspaces)).toContainEqual({
+      workspaceId: "workspace",
+      agent,
+      state: "complete",
+      attempt: "complete",
+      lastSuccessAt: new Date().toISOString().replace(".000Z", "Z"),
+      failureReasons: [],
+    });
   });
+  it.each(["unscanned", "recorded failure"] as const)(
+    "does not suppress coverage notices on writer deferral with %s",
+    async (prior) => {
+      const agent = antigravityAgent;
+      const f = fixture(async () => ({
+        sessions: [],
+        incomplete: true,
+        sourceState: "writer-deferred",
+      }));
+      if (prior === "recorded failure") {
+        f.store.sync("workspace", agent, [native(agent, "cached")]);
+        f.store.failure(
+          "workspace",
+          agent,
+          JSON.stringify([REMOTE_ERROR_CODES.antigravityAcpList]),
+        );
+      }
+      await f.index.refreshSource("workspace", agent);
+      expect(
+        f.index.incompleteSources(["workspace"]).find((source) => source.agent === agent),
+      ).toEqual({ workspaceId: "workspace", agent });
+      expect(
+        projectCatalogSourceIssues(f.index.catalogSources(["workspace"]), new Set(["workspace"])),
+      ).toEqual(
+        prior === "recorded failure"
+          ? [{ workspaceId: "workspace", agent, reasons: [REMOTE_ERROR_CODES.antigravityAcpList] }]
+          : [],
+      );
+    },
+  );
   it("keeps an optional Antigravity source unscanned instead of claiming complete coverage", async () => {
     const list = vi.fn(async (agent: SessionAgent): Promise<NativeListing> =>
       agent === antigravityAgent

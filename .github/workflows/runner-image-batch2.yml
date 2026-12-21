@@ -1,0 +1,66 @@
+name: Isolated runner image comparison
+
+on:
+  push:
+    branches: [ci/runner-images-26-batch2]
+    paths: [.github/workflows/runner-image-batch2.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    if: github.repository == 'starroyhq/agentkib' && github.ref == 'refs/heads/ci/runner-images-26-batch2'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, major: 15, host: arm64, node: arm64 }
+          - { os: macos-26, major: 26, host: arm64, node: arm64 }
+          - { os: macos-15-intel, major: 15, host: x86_64, node: x64 }
+          - { os: macos-26-intel, major: 26, host: x86_64, node: x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - name: Verify the actual image and native runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          echo "image=$ImageOS version=$ImageVersion"
+          sw_vers
+          uname -m
+          node -p "process.version + ' ' + process.arch"
+          xcodebuild -version
+          xcrun --show-sdk-version
+          test "$(sw_vers -productVersion | cut -d. -f1)" = "${{ matrix.major }}"
+          test "$(uname -m)" = "${{ matrix.host }}"
+          test "$(node -p process.arch)" = "${{ matrix.node }}"
+          test "$(node -v)" = v24.22.3
+      - name: Check isolation and early exit detection
+        run: node --test .github/scripts/dsh-bridge-compatibility.test.mjs
+      - name: Run bridge contracts against the official DSH package
+        shell: bash
+        run: |
+          set -eu
+          prefix=$(mktemp -d)
+          trap 'rm -rf "$prefix"' EXIT
+          npm install --prefix "$prefix" --registry=https://registry.npmjs.org --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.2.3-alpha.3
+          node scripts/test-dsh-contract.mjs "$prefix"
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+      - run: pnpm install --frozen-lockfile
+      - name: Verify Darwin app discovery and the native file lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter @agentkib/desktop exec vitest run --project=desktop test/codex-runtime-preflight.test.ts --reporter=verbose --reporter=json --outputFile="$RUNNER_TEMP/native.json"
+          node -e 'const r = require(process.env.RUNNER_TEMP + "/native.json"); if (r.numTotalTests !== 10 || r.numPassedTests !== 10) process.exit(1)'

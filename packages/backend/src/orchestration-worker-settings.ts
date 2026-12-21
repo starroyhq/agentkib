@@ -113,6 +113,7 @@ export function projectWorkerSettings(
         projectModelChoiceAvailability(row, {
           efforts,
           serviceTierIds: serviceTiers.map(({ id }) => id),
+          flattenVariants: true,
         })),
     });
   }

@@ -50,18 +50,30 @@ export function projectModelChoiceAvailability(
     efforts: readonly string[];
     serviceTierIds: readonly string[];
     retainedVariants?: number;
+    flattenVariants?: true;
   },
 ): { availability?: ModelAvailability; blockedSelections?: BlockedModelSelection[] } {
-  const projected = projectModelAvailability(row.availability);
-  const availability = projected ? { availability: projected } : {};
-  if (projected?.available === false) return availability;
+  let projected = projectModelAvailability(row.availability);
+  if (projected?.available === false) return { availability: projected };
   if (
     Array.isArray(row.variants) &&
     row.variants.length > (scope.retainedVariants ?? 0) &&
     (projected || row.variants.some((variant) => record(variant)?.availability !== undefined))
-  )
-    return { availability: unverified() };
+  ) {
+    // A flat surface can keep the row's own proof only if every omitted variant agrees that it
+    // may be used. Variants can lower verification, and cannot establish eligibility for the row.
+    if (!scope.flattenVariants || !projected?.available) return { availability: unverified() };
+    for (const value of row.variants) {
+      const variant = record(value);
+      const id = variant?.id;
+      const decision = projectModelAvailability(variant?.availability);
+      if (typeof id !== "string" || !id.trim() || !decision?.available)
+        return { availability: unverified() };
+      if (decision.verification === "on-use") projected = decision;
+    }
+  }
 
+  const availability = projected ? { availability: projected } : {};
   if (row.blockedSelections === undefined) return availability;
   const selections = row.blockedSelections;
   if (!Array.isArray(selections) || selections.length > maxBlockedSelections)

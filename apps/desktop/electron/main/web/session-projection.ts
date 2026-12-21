@@ -5,6 +5,8 @@ import {
   REMOTE_ROUTE_BASE,
   SESSION_RESOURCE_LIMIT,
   managedAgentOf,
+  projectModelAvailability,
+  projectModelChoiceAvailability,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   type ManagedAgent,
@@ -201,17 +203,144 @@ export function projectSessionProvider(value: unknown): SessionProviderCapabilit
   };
 }
 
+function optionRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value))
+    return value as Record<string, unknown>;
+}
+
+function contextLimit(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function modelRows(value: unknown, extendedCatalog: boolean): unknown[] {
+  return Array.isArray(value) ? value.slice(0, extendedCatalog ? 256 : 64) : [];
+}
+
+function optionIds(value: unknown, tierObjects = false): string[] {
+  if (!Array.isArray(value)) return [];
+  return [
+    ...new Set(
+      value.flatMap(
+        (entry) =>
+          optionalString(tierObjects ? (optionRecord(entry)?.id ?? entry) : entry, 128) ?? [],
+      ),
+    ),
+  ].slice(0, 32);
+}
+
+function projectModelVariant(value: unknown) {
+  const variant = optionRecord(value);
+  const id = optionalString(variant?.id, 128);
+  if (!variant || !id) return [];
+  const availability = projectModelAvailability(variant.availability);
+  return [
+    {
+      id,
+      name: optionalString(variant.name, 256),
+      effort: optionalString(variant.effort, 128),
+      serviceTierId: optionalString(variant.serviceTierId, 128),
+      maxContextTokens: contextLimit(variant.maxContextTokens),
+      ...(availability && { availability }),
+    },
+  ];
+}
+
+function projectModelRows(
+  rows: unknown[],
+  {
+    devin,
+    provider,
+    creation,
+    executionMode,
+  }: {
+    devin: boolean;
+    provider: SessionProviderCapabilities | undefined;
+    creation?: true;
+    executionMode?: unknown;
+  },
+) {
+  const includeVariants = provider?.models.selection === "variants" || (!provider && devin);
+  return rows.flatMap((value) => {
+    const model = optionRecord(value);
+    const id = optionalString(model?.id, 128);
+    if (!model || !id) return [];
+    const name = optionalString(model.name, 256);
+    const group = optionalString(model.group, 256);
+    const resolvedModel =
+      creation || executionMode === "claude-managed"
+        ? optionalString(model.resolvedModel, 128)
+        : undefined;
+    const defaultEffort = optionalString(model.defaultEffort ?? model.default_effort, 128);
+    const maxContextTokens =
+      creation || provider || devin ? contextLimit(model.maxContextTokens) : undefined;
+    const rawTiers = model.serviceTierIds ?? model.serviceTiers ?? model.service_tiers;
+    const efforts = optionIds(model.efforts);
+    const serviceTierIds = optionIds(rawTiers, true);
+    const variants =
+      includeVariants && Array.isArray(model.variants)
+        ? model.variants.slice(0, 128).flatMap(projectModelVariant)
+        : undefined;
+    return [
+      {
+        id,
+        ...(name ? { name } : {}),
+        ...(group ? { group } : {}),
+        ...(resolvedModel ? { resolvedModel } : {}),
+        ...(!creation || Array.isArray(model.efforts) ? { efforts } : {}),
+        ...(defaultEffort ? { defaultEffort } : {}),
+        ...(!creation || Array.isArray(rawTiers) ? { serviceTierIds } : {}),
+        ...(maxContextTokens ? { maxContextTokens } : {}),
+        ...(variants && (creation || variants.length) ? { variants } : {}),
+        ...(creation && typeof model.isDefault === "boolean" ? { isDefault: model.isDefault } : {}),
+        ...projectModelChoiceAvailability(model, {
+          efforts,
+          serviceTierIds,
+          retainedVariants: variants?.length ?? 0,
+        }),
+      },
+    ];
+  });
+}
+
 export function projectNewSessionOptions(
   svc: WebAccessService,
   options: unknown,
   device: WebDevice,
+  agent: ManagedAgent,
 ) {
-  const provider = projectSessionProvider(snapshotField(options, "provider"));
-  if (!provider) return {};
+  const {
+    models,
+    defaults,
+    nextTurnModelAvailability: _nextTurn,
+    ...fields
+  } = optionRecord(options) ?? {};
+  const defaultRow = optionRecord(defaults);
+  const provider = projectSessionProvider(fields.provider);
+  const extendedCatalog = sessionProviderCapabilities(agent)?.models.selection === "variants";
+  const projected = {
+    ...fields,
+    ...(models !== undefined && {
+      models: projectModelRows(modelRows(models, extendedCatalog), {
+        devin: extendedCatalog,
+        provider,
+        creation: true,
+      }),
+    }),
+    ...(defaults !== undefined && {
+      defaults: defaultRow
+        ? {
+            ...defaultRow,
+            modelAvailability: projectModelAvailability(defaultRow.modelAvailability),
+          }
+        : defaults,
+    }),
+  };
+  if (!provider) return projected;
   const { planMode, workspaceResources, goal, goalBudget, ...create } = provider.create;
   const advanced =
     device.manage === true && device.advancedControl === true && svc.isFullAccess(device);
   return {
+    ...projected,
     provider: {
       ...provider,
       create: {
@@ -243,6 +372,7 @@ export function projectSettings(raw: unknown, usage: unknown, fullAccess: boolea
           selected?: Record<string, unknown>;
           historicalSettings?: Record<string, unknown>;
           historicalUsage?: unknown;
+          nextTurnModelAvailability?: unknown;
           applicationStatus?: unknown;
           defaults?: Record<string, unknown>;
           writable?: Record<string, unknown>;
@@ -259,88 +389,17 @@ export function projectSettings(raw: unknown, usage: unknown, fullAccess: boolea
   const current = data.current ?? data.settings?.current;
   const selected = data.selected ?? data.settings?.selected;
   const applicationStatus = data.applicationStatus ?? data.settings?.applicationStatus;
+  const nextTurnModelAvailability = projectModelAvailability(data.nextTurnModelAvailability);
   const defaults = data.defaults ?? data.settings?.defaults;
   const writable = data.writable ?? data.settings?.writable;
   const provider = projectSessionProvider(data.provider);
   const devin = data.executionMode === "devin-print";
-  const contextLimit = (value: unknown) =>
-    typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-  const stringList = (value: unknown, max = 32) =>
-    Array.isArray(value)
-      ? [
-          ...new Set(
-            value
-              .map((entry) => optionalString(entry, 128))
-              .filter((entry): entry is string => !!entry),
-          ),
-        ].slice(0, max)
-      : [];
-  const tierIds = (value: unknown) =>
-    Array.isArray(value)
-      ? [
-          ...new Set(
-            value
-              .map((entry) =>
-                entry && typeof entry === "object"
-                  ? optionalString((entry as Record<string, unknown>).id, 128)
-                  : optionalString(entry, 128),
-              )
-              .filter((entry): entry is string => !!entry),
-          ),
-        ].slice(0, 32)
-      : [];
-  const models = Array.isArray(data.models)
-    ? data.models.slice(0, devin ? 256 : 64).flatMap((value) => {
-        if (!value || typeof value !== "object") return [];
-        const model = value as Record<string, unknown>;
-        const id = optionalString(model.id, 128);
-        if (!id) return [];
-        const name = optionalString(model.name, 256);
-        const resolvedModel =
-          data.executionMode === "claude-managed"
-            ? optionalString(model.resolvedModel, 128)
-            : undefined;
-        const defaultEffort = optionalString(model.defaultEffort ?? model.default_effort, 128);
-        // The provider an agent lists the model under (DeepSeek Harness).
-        const group = optionalString(model.group, 256);
-        const maxContextTokens =
-          provider || devin ? contextLimit(model.maxContextTokens) : undefined;
-        const variants =
-          (provider?.models.selection === "variants" || (!provider && devin)) &&
-          Array.isArray(model.variants)
-            ? model.variants.slice(0, 128).flatMap((entry) => {
-                if (!entry || typeof entry !== "object") return [];
-                const variant = entry as Record<string, unknown>;
-                const id = optionalString(variant.id, 128);
-                if (!id) return [];
-                return [
-                  {
-                    id,
-                    name: optionalString(variant.name, 256),
-                    effort: optionalString(variant.effort, 128),
-                    serviceTierId: optionalString(variant.serviceTierId, 128),
-                    maxContextTokens: contextLimit(variant.maxContextTokens),
-                  },
-                ];
-              })
-            : undefined;
-        return [
-          {
-            id,
-            ...(name ? { name } : {}),
-            ...(group ? { group } : {}),
-            ...(resolvedModel ? { resolvedModel } : {}),
-            efforts: stringList(model.efforts),
-            ...(defaultEffort ? { defaultEffort } : {}),
-            serviceTierIds: tierIds(
-              model.serviceTierIds ?? model.serviceTiers ?? model.service_tiers,
-            ),
-            ...(maxContextTokens ? { maxContextTokens } : {}),
-            ...(variants?.length ? { variants } : {}),
-          },
-        ];
-      })
-    : [];
+  const modelCandidates = modelRows(data.models, devin);
+  const models = projectModelRows(modelCandidates, {
+    devin,
+    provider,
+    executionMode: data.executionMode,
+  });
   const policies = Array.isArray(data.policies)
     ? data.policies.slice(0, 32).flatMap((value) => {
         if (!value || typeof value !== "object") return [];
@@ -354,14 +413,11 @@ export function projectSettings(raw: unknown, usage: unknown, fullAccess: boolea
     : [];
   const rawServiceTiers = [
     ...(Array.isArray(data.serviceTiers) ? data.serviceTiers : []),
-    ...(Array.isArray(data.models)
-      ? data.models.flatMap((model) => {
-          if (!model || typeof model !== "object") return [];
-          const { serviceTierOptions, serviceTiers } = model as Record<string, unknown>;
-          const values = serviceTierOptions ?? serviceTiers;
-          return Array.isArray(values) ? values : [];
-        })
-      : []),
+    ...modelCandidates.flatMap((model) => {
+      const row = optionRecord(model);
+      const values = row?.serviceTierOptions ?? row?.serviceTiers;
+      return Array.isArray(values) ? values : [];
+    }),
   ];
   const serviceTiers = new Map(
     rawServiceTiers.slice(0, 256).flatMap((value) => {
@@ -379,7 +435,7 @@ export function projectSettings(raw: unknown, usage: unknown, fullAccess: boolea
     // The native settings catalog can list only IDs for a model's service tiers.
     const fastTierIds =
       provider?.models.fastTierIds ?? sessionProviderCapabilities("codex")?.models.fastTierIds;
-    for (const id of new Set(models.flatMap((model) => model.serviceTierIds))) {
+    for (const id of new Set(models.flatMap((model) => model.serviceTierIds ?? []))) {
       if (serviceTiers.size >= 32) break;
       if (!serviceTiers.has(id))
         serviceTiers.set(id, { id, name: fastTierIds?.includes(id) ? "Fast" : id });
@@ -440,6 +496,7 @@ export function projectSettings(raw: unknown, usage: unknown, fullAccess: boolea
           },
         }
       : {}),
+    ...(nextTurnModelAvailability && { nextTurnModelAvailability }),
     ...(["pending", "confirmed", "unknown"].includes(String(applicationStatus))
       ? { applicationStatus }
       : {}),

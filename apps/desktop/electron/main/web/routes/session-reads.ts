@@ -623,8 +623,7 @@ export function matchSessionRead(
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
       }
       return svc.json(res, 200, {
-        ...(options as object),
-        ...projectNewSessionOptions(svc, options, current),
+        ...projectNewSessionOptions(svc, options, current, agent),
         workspaces: allowed.map(({ id, name }) => ({ id, name })),
       });
     };

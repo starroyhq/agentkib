@@ -2177,6 +2177,28 @@ export const REMOTE_SESSION_ACTIVITIES_CONTRACT = {
   unnamedTitle: "",
 } as const;
 
+export const REMOTE_MODEL_AVAILABILITY_CONTRACT = {
+  fields: {
+    option: "availability",
+    blockedSelections: "blockedSelections",
+    nextTurn: "nextTurnModelAvailability",
+    default: "modelAvailability",
+  },
+  optional: true,
+  description:
+    "Compatibility: Older model settings can omit availability evidence. Omission does not verify a selection.",
+  verification: ["prechecked", "on-use"],
+  reasons: [
+    "managed-mode-unsupported",
+    "account-restricted",
+    "model-not-offered",
+    "model-ambiguous",
+    "combination-unsupported",
+    "native-rejected",
+    "model-unverified",
+  ],
+} as const;
+
 export const REMOTE_SESSION_STATE_CONTRACT = {
   container: "live",
   field: "state",

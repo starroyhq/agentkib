@@ -27,6 +27,7 @@ import { AntigravityHistory } from "../../../packages/backend/src/agents/antigra
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
+import { hasAntigravityUpgradeWork } from "../../../packages/backend/src/agents/antigravity/upgrade-work";
 import {
   activateSharedSlotLease,
   beginSharedSlotLease,
@@ -386,9 +387,9 @@ function fixture(
       vi.restoreAllMocks();
     }
   });
-  const create = () =>
+  const create = (requestId = randomUUID()) =>
     web.sessionProviderCreate("antigravity", {
-      requestId: randomUUID(),
+      requestId,
       deviceId,
       workspaceId,
       prompt: "Synthetic first turn",
@@ -647,6 +648,7 @@ function fixture(
     reply,
     web,
     nativeId,
+    sessionForNative: (id: string) => store.sessions.id("antigravity", id),
     binding,
     readers,
     writes,
@@ -1951,6 +1953,75 @@ it("settles an upgrade refusal before preparation and replays it by request", as
   });
   await expect(provider.control(request)).resolves.toMatchObject(first);
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+});
+
+it("preserves the shared first-write identity when the create result is lost", async () => {
+  const f = fixture();
+  const { sessionId: neighbor } = await f.create();
+  await f.finishTurn(neighbor);
+  const otherBinding = f.binding(neighbor);
+  if (otherBinding.status !== "active") throw new Error("expected active neighbor");
+  const id = randomUUID();
+  const ledger = openManagedLedger(f.data, true)!;
+  onTestFinished(() => ledger.close());
+  ledger.exec(`CREATE TRIGGER fail_create_result BEFORE UPDATE OF result ON managed_commands
+    WHEN NEW.request_id='${id}' BEGIN SELECT RAISE(ABORT, 'fixture lost create result'); END`);
+
+  const beforeCreate = f.writes.length;
+  await expect(f.create(id)).resolves.toMatchObject({ controlOutcome: "unknown" });
+  const frames = f.writes.slice(beforeCreate).filter(({ method }) => method === "session/prompt");
+  expect(frames).toHaveLength(1);
+  const nativeId = frames[0].params.sessionId;
+  const sessionId = f.sessionForNative(nativeId);
+  const binding = f.binding(sessionId);
+  if (binding.status !== "active") throw new Error("expected active binding");
+  const row = ledger
+    .prepare("SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?")
+    .get(id)!;
+  expect(row).toMatchObject({
+    session_id: `antigravity-create:${id}`,
+    phase: "dispatched",
+    result: null,
+  });
+  expect(JSON.parse(String(row.evidence))).toMatchObject({
+    agyCreateSessionId: sessionId,
+    workspaceId,
+    nativeId,
+    agyLease: {
+      bindingHostId: binding.binding.hostId,
+      bindingCreatedAt: binding.binding.createdAt,
+      slotId: binding.binding.slotId,
+      leaseEpoch: 1,
+      hostInstanceId: expect.any(String),
+    },
+  });
+  const nextBoot = { dataDir: f.data, runtimeBootId: randomUUID() };
+  expect(hasAntigravityUpgradeWork(nextBoot, binding.binding)).toBe(true);
+  expect(hasAntigravityUpgradeWork(nextBoot, otherBinding.binding)).toBe(false);
+  const beforeReplay = f.writes.length;
+  await expect(f.create(id)).resolves.toMatchObject({ controlOutcome: "unknown" });
+  expect(f.writes).toHaveLength(beforeReplay);
+});
+
+it("refuses the first prompt when the ledger cannot bind the original create claim", async () => {
+  const f = fixture();
+  const ledger = openManagedLedger(f.data, true)!;
+  onTestFinished(() => ledger.close());
+  ledger.exec(`CREATE TRIGGER fail_create_association BEFORE UPDATE OF evidence ON managed_commands
+    WHEN OLD.session_id='antigravity-create:' || OLD.request_id
+    BEGIN SELECT RAISE(ABORT, 'fixture cannot store create evidence'); END`);
+  const id = randomUUID();
+  const outcome = await f.create(id);
+  expect(outcome).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(1);
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(0);
+  const beforeReplay = f.writes.length;
+  await expect(f.create(id)).resolves.toEqual(outcome);
+  expect(f.writes).toHaveLength(beforeReplay);
 });
 
 it("rechecks upgrade work at the final ACP frame boundary", async () => {

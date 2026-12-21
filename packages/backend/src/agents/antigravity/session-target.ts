@@ -43,7 +43,7 @@ export function sameTarget(a: AntigravityTarget, b: AntigravityTarget): boolean 
   );
 }
 
-function sameManagedBinding(a: ManagedBinding | undefined, b: ManagedBinding | undefined) {
+export function sameManagedBinding(a: ManagedBinding | undefined, b: ManagedBinding | undefined) {
   if (!a || !b) return a === b;
   return (
     a.sessionId === b.sessionId &&

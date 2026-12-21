@@ -465,10 +465,6 @@ export class SessionStreamHub {
     live?: Record<string, unknown>,
     payloadLive?: Record<string, unknown>,
   ): boolean {
-    if (!observedHistoryCurrent(source.snapshot)) {
-      this.#terminateSource(source);
-      return false;
-    }
     const scope = source.scope;
     if (!scope) return true;
     // A provider can announce a move before the next indexed attribution update.
@@ -918,7 +914,8 @@ export class SessionStreamHub {
         return;
       }
       if (source.historyRevision !== historyRevision) return;
-      if (!observedHistoryCurrent(read)) return this.#terminateSource(source);
+      if (!observedHistoryCurrent(read) || !observedHistoryCurrent(source.snapshot))
+        return this.#terminateSource(source);
       if (!this.#acceptPublication(source, read.live)) return;
       const previousCacheEpoch = source.historyCacheEpoch;
       const snapshot = this.#reconcileSnapshot(source, read);

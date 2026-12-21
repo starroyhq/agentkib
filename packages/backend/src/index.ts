@@ -2671,7 +2671,7 @@ export class TypeScriptBackend {
       workerRecovery: {
         antigravity: (...args) =>
           this.#withWebRead((owner) =>
-            owner.antigravitySessionProvider().recoverAssignedWorker(...args),
+            owner.antigravitySessionProvider().recheckAssignedWorker(...args),
           ),
       },
       sessionSettings: async (value) => (await this.#requestTypedSession(value, "worker")).result,

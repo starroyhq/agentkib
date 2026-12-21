@@ -104,8 +104,8 @@ it("drops an earlier assignment's response after the target changes", async () =
   expect(screen.queryByText("暂时无法读取恢复所需的记录。")).toBeNull();
   expect(screen.queryByRole("button", { name: "复制原请求号" })).toBeNull();
 
-  await act(() => current.resolve({ status: "verified", attachment: "eligible-for-recovery" }));
-  expect(screen.getByRole("status")).toHaveTextContent("原连接已核实，等待接回。");
+  await act(() => current.resolve({ status: "verified", attachment: "eligible-for-send" }));
+  expect(screen.getByRole("status")).toHaveTextContent("核验通过，可在发送时接回原会话。");
   expect(screen.getByRole("button", { name: "重新核验" })).toBeEnabled();
 });
 

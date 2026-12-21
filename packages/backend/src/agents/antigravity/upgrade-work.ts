@@ -10,7 +10,11 @@ import { hasWorkerTasksTable } from "../../orchestration-turn-sources";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
-import { exactBindingLease, hasNativeWriteAnchor } from "./upgrade-command-proof";
+import {
+  exactBindingLease,
+  hasNativeWriteAnchor,
+  matchesBindingOrigin,
+} from "./upgrade-command-proof";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
 
 type Host = { dataDir: string; runtimeBootId: string };
@@ -68,6 +72,70 @@ function verifiedZeroWrite(
   );
 }
 
+// A parent terminal can corroborate a settled receipt. It cannot settle outstanding work.
+function verifiedSettledSend(
+  row: CommandRow,
+  evidence: JsonRecord,
+  result: JsonRecord | undefined,
+  binding: ManagedBinding,
+  database?: string,
+) {
+  const terminal = evidence.agyPromptTerminal;
+  return (
+    row.phase === "resolved" &&
+    row.claim_version === 1 &&
+    evidence.operation === "send" &&
+    row.session_id === binding.sessionId &&
+    exactBindingLease(evidence, binding) &&
+    evidence.workspaceId === binding.workspaceId &&
+    typeof evidence.cliDatabaseIdentity === "string" &&
+    evidence.cliDatabaseIdentity.length > 0 &&
+    (database === undefined || database === evidence.cliDatabaseIdentity) &&
+    typeof evidence.runtimeBootId === "string" &&
+    evidence.runtimeBootId.length > 0 &&
+    result?.requestId === row.request_id &&
+    result.sessionId === binding.sessionId &&
+    result.runtimeBootId === evidence.runtimeBootId &&
+    result.accepted === true &&
+    result.completed === true &&
+    (result.controlOutcome === undefined || result.controlOutcome === "accepted") &&
+    terminal !== null &&
+    typeof terminal === "object" &&
+    "rpcId" in terminal &&
+    typeof terminal.rpcId === "string" &&
+    /^[1-9][0-9]{0,18}$/.test(terminal.rpcId) &&
+    "outcome" in terminal &&
+    terminal.outcome === "completed" &&
+    "at" in terminal &&
+    typeof terminal.at === "number" &&
+    Number.isSafeInteger(terminal.at) &&
+    terminal.at >= binding.createdAt
+  );
+}
+
+function verifiedSettingsCompletion(
+  row: CommandRow,
+  evidence: JsonRecord,
+  result: JsonRecord | undefined,
+  binding: ManagedBinding,
+) {
+  return (
+    evidence.operation === "settings" &&
+    row.phase === "resolved" &&
+    row.claim_version === 1 &&
+    row.session_id === binding.sessionId &&
+    exactBindingLease(evidence, binding) &&
+    typeof evidence.runtimeBootId === "string" &&
+    evidence.runtimeBootId.length > 0 &&
+    result?.requestId === row.request_id &&
+    result.sessionId === binding.sessionId &&
+    result.runtimeBootId === evidence.runtimeBootId &&
+    isCompleted(result) &&
+    (result.controlOutcome === undefined || result.controlOutcome === "accepted") &&
+    !hasNativeWriteAnchor(evidence)
+  );
+}
+
 function validBindingEvidence(evidence: JsonRecord, binding: ManagedBinding) {
   if (
     evidence.operation === "create" &&
@@ -100,7 +168,7 @@ function commandBindingCandidate(row: CommandRow, binding: ManagedBinding) {
     syntheticCreate &&
     (evidence?.agyCreateSessionId === binding.sessionId ||
       result?.sessionId === binding.sessionId ||
-      (evidence && exactBindingLease(evidence, binding)));
+      matchesBindingOrigin(evidence, binding));
   const workspaceCreate =
     syntheticCreate &&
     evidence?.operation === "create" &&
@@ -117,6 +185,21 @@ function commandBindingCandidate(row: CommandRow, binding: ManagedBinding) {
     result,
     linkedCreate,
   };
+}
+
+function isUnattributedControlRefusal(
+  row: CommandRow,
+  evidence: JsonRecord,
+  result: JsonRecord | undefined,
+  binding: ManagedBinding,
+) {
+  return (
+    (evidence.operation === "send" || evidence.operation === "settings") &&
+    row.session_id === binding.sessionId &&
+    evidence.nativeId === undefined &&
+    evidence.agyLease === undefined &&
+    verifiedZeroWrite(row, evidence, result, binding.sessionId)
+  );
 }
 
 function isUnlocatedCreateRefusal(
@@ -255,7 +338,6 @@ function commandBlocker(
 export function antigravityUpgradeBlocker(
   host: Host,
   binding: ManagedBinding,
-  mode?: "startup",
 ): AntigravityRecoveryBlocker | null {
   if (binding.storageScope !== "shared-slot") return null;
   try {
@@ -269,29 +351,25 @@ export function antigravityUpgradeBlocker(
           // A native-identity link with conflicting textual identity must also block in this boot.
           if (
             linkedCreate &&
-            evidence?.agyCreateSessionId !== binding.sessionId &&
-            result?.sessionId !== binding.sessionId
+            (!evidence ||
+              evidence.agyCreateSessionId !== binding.sessionId ||
+              (result?.sessionId !== undefined && result.sessionId !== binding.sessionId))
           )
             return commandBlocker(row, binding, "first-write-unverified");
           if (evidence?.runtimeBootId === host.runtimeBootId) continue;
-          if (!evidence) {
-            if (linkedCreate) return commandBlocker(row, binding, "first-write-unverified");
-            continue;
-          }
+          if (!evidence)
+            return commandBlocker(
+              row,
+              binding,
+              linkedCreate ? "first-write-unverified" : "old-binding-unverified",
+            );
           if (!linkedCreate && isUnlocatedCreateRefusal(row, evidence, result)) continue;
           const valid = validBindingEvidence(evidence, binding);
-          if (!mode && isQueueBookkeeping(row, evidence, result, binding)) continue;
+          if (isQueueBookkeeping(row, evidence, result, binding)) continue;
+          if (verifiedSettledSend(row, evidence, result, binding)) continue;
           // An early upgrade refusal settles before a runner/lease can be obtained.
           // Only an exact no-write receipt with no conflicting native identity can clear it.
-          if (
-            !mode &&
-            !valid &&
-            ["send", "settings"].includes(String(evidence.operation)) &&
-            evidence.nativeId === undefined &&
-            evidence.agyLease === undefined &&
-            verifiedZeroWrite(row, evidence, result, binding.sessionId)
-          )
-            continue;
+          if (!valid && isUnattributedControlRefusal(row, evidence, result, binding)) continue;
           if (!valid) {
             const state = oldCommandIsUnsettled(row, host.runtimeBootId);
             return {
@@ -324,10 +402,19 @@ export function assertAntigravityOrdinaryAttachment(
   host: Host,
   binding: ManagedBinding,
   database: string | null,
-  readOnly: boolean,
+  send: boolean,
 ): void {
-  if (!database || antigravityResumeBlocker(host, binding, database, readOnly ? "read" : "attach"))
+  const blocker = database
+    ? antigravityResumeBlocker(host, binding, database, send ? "send" : "read")
+    : { reason: "native-store-unverified" as const };
+  if (blocker) {
+    traceAntigravityRecoveryBlocker(
+      { stage: "upgrade-admission", result: blocker.reason },
+      blocker,
+      performance.now(),
+    );
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  }
 }
 
 /** A pre-prompt create receipt proves absence of old prompt work for this target only. */
@@ -335,7 +422,7 @@ export function antigravityResumeBlocker(
   host: Host,
   binding: ManagedBinding,
   cliDatabaseIdentity: string,
-  ordinary?: "read" | "attach",
+  ordinary?: "read" | "send",
 ): AntigravityRecoveryBlocker | null {
   try {
     const verdict = withManagedLedgerReader(
@@ -349,13 +436,17 @@ export function antigravityResumeBlocker(
             const { evidence, result, linkedCreate } = candidate;
             if (
               linkedCreate &&
-              evidence?.agyCreateSessionId !== binding.sessionId &&
-              result?.sessionId !== binding.sessionId
+              (!evidence ||
+                evidence.agyCreateSessionId !== binding.sessionId ||
+                (result?.sessionId !== undefined && result.sessionId !== binding.sessionId))
             )
               return commandBlocker(row, binding, "first-write-unverified");
             if (
               evidence?.runtimeBootId === host.runtimeBootId ||
-              (!linkedCreate && evidence && isUnlocatedCreateRefusal(row, evidence, result))
+              (!linkedCreate &&
+                evidence &&
+                (isUnlocatedCreateRefusal(row, evidence, result) ||
+                  isUnattributedControlRefusal(row, evidence, result, binding)))
             )
               continue;
             if (ordinary === "read") return commandBlocker(row, binding, "first-write-unverified");
@@ -364,7 +455,7 @@ export function antigravityResumeBlocker(
           }
           if (!oldWork) return true;
         }
-        let createdWithoutPrompt = false;
+        let originalSourceVerified = false;
         for (const row of bindingCommands(database, binding)) {
           const matched = commandBindingCandidate(row, binding);
           if (!matched) continue;
@@ -376,6 +467,11 @@ export function antigravityResumeBlocker(
               linkedCreate ? "first-write-unverified" : "old-binding-unverified",
             );
           if (isQueueBookkeeping(row, evidence, result, binding)) continue;
+          if (
+            verifiedSettledSend(row, evidence, result, binding, cliDatabaseIdentity) ||
+            verifiedSettingsCompletion(row, evidence, result, binding)
+          )
+            continue;
           if (
             evidence.operation === "create" &&
             evidence.agyCreateSessionId !== binding.sessionId
@@ -409,15 +505,15 @@ export function antigravityResumeBlocker(
               evidence.cliDatabaseIdentity !== cliDatabaseIdentity ||
               row.session_id !== `antigravity-create:${row.request_id}` ||
               evidence.agyFirstPromptWritten !== false ||
-              createdWithoutPrompt
+              originalSourceVerified
             )
               return commandBlocker(row, binding, "first-write-unverified");
-            createdWithoutPrompt = true;
+            originalSourceVerified = true;
           }
         }
         return (
           legacyCompatibilityDerivedTask(database, binding) ??
-          (createdWithoutPrompt || { reason: "first-write-unverified" as const })
+          (originalSourceVerified || { reason: "first-write-unverified" as const })
         );
       },
       "no-wait",
@@ -428,13 +524,9 @@ export function antigravityResumeBlocker(
   }
 }
 
-export function assertAntigravityUpgradeAdmission(
-  host: Host,
-  binding: ManagedBinding,
-  mode?: "startup",
-): void {
+export function assertAntigravityUpgradeAdmission(host: Host, binding: ManagedBinding): void {
   const started = performance.now();
-  const blocker = antigravityUpgradeBlocker(host, binding, mode);
+  const blocker = antigravityUpgradeBlocker(host, binding);
   if (!blocker) return;
   traceAntigravityRecoveryBlocker(
     { stage: "upgrade-admission", result: blocker.reason },

@@ -10,7 +10,6 @@ import {
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import {
-  ColdWorkerRecovery,
   projectLocalWorkerRecovery,
   recheckLocalWorker,
 } from "../../../packages/backend/src/orchestration/cold-worker-recovery";
@@ -265,73 +264,18 @@ it.each(["takeover", "delete"] as const)(
   },
 );
 
-it("refuses maintenance and explicit recheck after a confirmed deletion even before cleanup", async () => {
+it("rejects explicit recheck and projection after a confirmed deletion", async () => {
   const f = fixture();
   f.confirmDelete();
-  const recovery = new ColdWorkerRecovery();
-  await recovery.run(f.context, [f.registry.observeLead(leadId)!], Date.now());
-  expect(f.check).not.toHaveBeenCalled();
   await expect(recheckLocalWorker(f.context, scope, f.workers[0]!.sessionId)).rejects.toThrow(
     "worker-not-assigned",
   );
+  expect(f.check).not.toHaveBeenCalled();
   expect(await f.project()).toBeNull();
 });
 
-it("checks for confirmed deletion at the provider's dispatch boundary", async () => {
+it("does not consult recovery evidence from maintenance scans", async () => {
   const f = fixture();
-  const nativeWrite = vi.fn();
-  f.check.mockImplementation(async (_id, _workspace, assigned) => {
-    f.confirmDelete();
-    if (assigned()) nativeWrite();
-    return false;
-  });
-  await new ColdWorkerRecovery().run(f.context, [f.registry.observeLead(leadId)!], Date.now());
-  expect(f.check).toHaveBeenCalledOnce();
-  expect(nativeWrite).not.toHaveBeenCalled();
-});
-
-it("rejects a deleted lead while the catalog still retains its row", async () => {
-  const f = fixture();
-  f.confirmDelete();
-  // A stale catalog projection cannot supersede a matching authoritative receipt.
-  const lead = f.registry.observeLead(leadId)!;
-  const storedLead = { workspaceId: lead.workspaceId, agent: "codex" as const, title: null };
-  const context = {
-    ...f.context,
-    lanes: {
-      ...f.context.lanes,
-      session: (id: string) => (id === leadId ? storedLead : f.context.lanes.session(id)),
-    },
-  };
-  await new ColdWorkerRecovery().run(context, [lead], Date.now());
+  await f.service.catchUp();
   expect(f.check).not.toHaveBeenCalled();
-});
-
-it("does not equate a stale delete receipt or the catalog miss with confirmed deletion", async () => {
-  const f = fixture();
-  f.confirmDelete("old-lead-generation");
-  await new ColdWorkerRecovery().run(f.context, [f.registry.observeLead(leadId)!], Date.now());
-  expect(f.check).toHaveBeenCalledOnce();
-});
-
-it("gives every eligible worker a turn without exceeding the recovery batch limit", async () => {
-  const f = fixture(12);
-  const recovered = new Set<string>();
-  const attempted = new Set<string>();
-  f.check.mockImplementation(async (id) => {
-    attempted.add(id);
-    const canRecover = f.workers.findIndex((worker) => worker.sessionId === id) >= 6;
-    if (canRecover) recovered.add(id);
-    return canRecover;
-  });
-  const recovery = new ColdWorkerRecovery();
-  const now = Date.now() + 10_000;
-  const leads = [f.registry.observeLead(leadId)!];
-  for (let round = 0; round < 6; round++) {
-    const previousCount = f.check.mock.calls.length;
-    await recovery.run(f.context, leads, now + round * 20_000);
-    expect(f.check.mock.calls.length - previousCount).toBeLessThanOrEqual(2);
-  }
-  expect(attempted.size).toBe(12);
-  expect(recovered.size).toBe(6);
 });

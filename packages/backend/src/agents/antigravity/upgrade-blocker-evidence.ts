@@ -116,11 +116,7 @@ function rowsForBinding(
                json_extract(e,'$.agyCreateSessionId')=?1 OR json_extract(r,'$.sessionId')=?1 OR
                (json_extract(e,'$.nativeId')=?7 AND json_extract(e,'$.agyLease.slotId')=?8
                  AND json_extract(e,'$.agyLease.bindingHostId')=?9
-                 AND json_extract(e,'$.agyLease.bindingCreatedAt')=?10
-                 AND json_type(e,'$.agyLease.leaseEpoch')='integer'
-                 AND json_extract(e,'$.agyLease.leaseEpoch') BETWEEN 1 AND 9007199254740991
-                 AND json_type(e,'$.agyLease.hostInstanceId')='text'
-                 AND length(json_extract(e,'$.agyLease.hostInstanceId'))>0)
+                 AND json_extract(e,'$.agyLease.bindingCreatedAt')=?10)
             ))
             OR ((json_extract(e,'$.executionMode') IS NULL OR json_extract(e,'$.executionMode')=?3)
               AND (json_extract(e,'$.workspaceId') IS NULL OR json_extract(e,'$.workspaceId')=?4)

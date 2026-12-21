@@ -18,11 +18,12 @@ type Claim = {
 export function recordAntigravityPromptTerminal(
   dataDir: string,
   claim: Claim,
-  { binding, runner }: AntigravityRunnerRecord,
+  { binding, runner, idleCliVersion }: AntigravityRunnerRecord,
   terminal: AntigravityPromptTerminal,
 ): void {
   const lease = runner.sharedLease;
-  if (binding?.storageScope !== "shared-slot" || !lease) return;
+  const originalDatabase = idleCliVersion.cliDatabaseIdentity;
+  if (binding?.storageScope !== "shared-slot" || !lease || !originalDatabase) return;
   const started = performance.now();
   let outcome: "recorded" | "unverified" = "unverified";
   let database: ReturnType<typeof openManagedLedger> = null;
@@ -39,7 +40,7 @@ export function recordAntigravityPromptTerminal(
       return;
     const changed = database
       .prepare(
-        `UPDATE managed_commands SET evidence=json_set(evidence,'$.agyPromptTerminal',json(?))
+        `UPDATE managed_commands SET evidence=json_set(evidence,'$.agyPromptTerminal',json(?),'$.cliDatabaseIdentity',?)
        WHERE request_id=? AND session_id=? AND device_id=? AND fingerprint=?
          AND claim_version=1 AND phase='resolved' AND evidence=?
          AND json_extract(evidence,'$.workspaceId')=?
@@ -55,6 +56,7 @@ export function recordAntigravityPromptTerminal(
       )
       .run(
         JSON.stringify(terminal),
+        originalDatabase,
         claim.requestId,
         claim.sessionId,
         claim.deviceId ?? "",

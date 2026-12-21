@@ -12,77 +12,6 @@ import type { LaneHost } from "./lane-host";
 import { resolvedLeadDeletions } from "./deleted-leads";
 import { sameWorker, workerReadLaneMatches } from "./worker-reads";
 
-const MAX_PARALLEL = 2;
-const BACKOFF = [2_000, 15_000, 60_000];
-
-type Context = {
-  registry: LeadRegistry;
-  lanes: LaneHost;
-  closed(): boolean;
-  enabledLead(id: string): boolean;
-  restarting(id: string): boolean;
-  inAssignedWorkspace(lane: Lane): boolean;
-};
-
-/** Keep maintenance separate from the worker tools and their read-only projections. */
-export class ColdWorkerRecovery {
-  #retry = new Map<string, { attempts: number; at: number }>();
-  #pending = new Set<string>();
-
-  async run(context: Context, leads: Lead[], now: number): Promise<void> {
-    const recovery = context.lanes.workerRecovery;
-    if (!recovery) return;
-    const enabled = (lead: Lead, lane: Lane) =>
-      !context.closed() &&
-      !lead.paused &&
-      recovery[lane.agent ?? "codex"] !== undefined &&
-      context.enabledLead(lead.sessionId) &&
-      !context.restarting(lane.sessionId) &&
-      context.inAssignedWorkspace(lane);
-    const assignments = leads.flatMap((lead) =>
-      lead.lanes.filter((lane) => enabled(lead, lane)).map((lane) => ({ lead, lane })),
-    );
-    const ids = new Set(assignments.map(({ lane }) => lane.id));
-    for (const id of this.#retry.keys()) if (!ids.has(id)) this.#retry.delete(id);
-    const attempts: Promise<void>[] = [];
-    const due = (lane: Lane) => this.#retry.get(lane.id)?.at ?? -Infinity;
-    // Prefer a worker that has never run, then the one that has waited longest.
-    assignments.sort((left, right) => {
-      const first = due(left.lane);
-      const second = due(right.lane);
-      return first === second ? 0 : first - second;
-    });
-    for (const { lead, lane } of assignments) {
-      if (this.#pending.size >= MAX_PARALLEL) break;
-      const recover = recovery[lane.agent ?? "codex"]!;
-      const state = this.#retry.get(lane.id);
-      if (this.#pending.has(lane.id) || (state && state.at > now)) continue;
-      const assigned = () => {
-        if (!enabled(lead, lane)) return false;
-        const current = readRecoveryLead(context, lead);
-        return !!current && !current.paused && workerReadLaneMatches(context.lanes, current, lane);
-      };
-      if (!assigned()) continue;
-      this.#pending.add(lane.id);
-      attempts.push(
-        Promise.resolve()
-          .then(() => recover(lane.sessionId, lane.workspaceId, assigned))
-          .catch(() => false)
-          .then((recovered) => {
-            const count =
-              recovered === true ? 0 : Math.min(BACKOFF.length, (state?.attempts ?? 0) + 1);
-            this.#retry.set(lane.id, {
-              attempts: count,
-              at: Math.max(now, Date.now()) + (BACKOFF[count - 1] ?? BACKOFF.at(-1)!),
-            });
-          })
-          .finally(() => this.#pending.delete(lane.id)),
-      );
-    }
-    await Promise.all(attempts);
-  }
-}
-
 /** Only the trusted desktop bridge can request recovery evidence. */
 export async function recheckLocalWorker(
   host: RecoveryHost,
@@ -104,10 +33,10 @@ export async function recheckLocalWorker(
     receiptDeviceId: scope.deviceId,
   });
   if (!assigned()) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
-  return typeof result === "boolean" ? ({ status: "unsupported" } as const) : result;
+  return result;
 }
 
-type RecoveryHost = Pick<Context, "registry" | "lanes">;
+type RecoveryHost = { registry: LeadRegistry; lanes: LaneHost };
 
 function readRecoveryLead(host: RecoveryHost, expected: Lead, expectPausedTakeover = false) {
   try {
@@ -200,10 +129,9 @@ export async function projectLocalWorkerRecovery(
           receiptDeviceId: scope.deviceId,
         });
         if (
-          typeof result === "boolean" ||
-          (row.status === "idle" &&
-            ((result.status === "verified" && result.attachment === "resident") ||
-              (result.status === "blocked" && result.blocker.reason === "binding-unverified")))
+          row.status === "idle" &&
+          ((result.status === "verified" && result.attachment === "resident") ||
+            (result.status === "blocked" && result.blocker.reason === "binding-unverified"))
         )
           return { row, lane };
         return { row, lane, result };
@@ -220,7 +148,9 @@ export async function projectLocalWorkerRecovery(
     if (!result || !workerReadLaneMatches(host.lanes, current, lane) || !isObject(row))
       return [row];
     const blocked =
-      row.status === "idle" && (result.status === "blocked" || result.attachment !== "resident");
+      row.status === "idle" &&
+      result.status === "blocked" &&
+      result.blocker.reason !== "slot-startup-unverified";
     const eligibility = row.eligibility;
     return [
       {

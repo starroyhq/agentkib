@@ -964,6 +964,105 @@ it.each([
   },
 );
 
+it.each([
+  ["settings", "already withheld"],
+  ["role", "already withheld"],
+  ["settings", "worker-not-assigned"],
+  ["role", "access_changed"],
+] as const)(
+  "waits for a new overview after cancelling %s when recovery is %s",
+  async (editor, result) => {
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    const check = recoveryDeferred();
+    const fresh = recoveryDeferred();
+    const status = agent({ workers: [recoveryWorker], roleChanges: [] });
+    const newRequestId = "dc73308c-eb28-4442-b728-c3fdc0dc755a";
+    request
+      .mockResolvedValueOnce(status)
+      .mockReturnValueOnce(check.promise)
+      .mockReturnValue(fresh.promise);
+    try {
+      render(<DesktopPanel />);
+      await user.click(await screen.findByRole("button", { name: "Copy original request ID" }));
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(recoveryRequestId);
+      writeText.mockClear();
+      await user.click(screen.getByRole("button", { name: "Check again" }));
+      if (result === "already withheld") {
+        await act(() =>
+          check.resolve({ status: "blocked", blocker: { reason: "native-store-unverified" } }),
+        );
+        expect(screen.queryByRole("button", { name: "Copy original request ID" })).toBeNull();
+      }
+      if (editor === "settings") openLeadMenu();
+      else openWorkerMenu("Isolated");
+      await user.click(
+        screen.getByRole("menuitem", {
+          name: editor === "settings" ? "Change settings…" : "Set role…",
+        }),
+      );
+      if (result !== "already withheld") await act(async () => check.reject(new Error(result)));
+      expect(screen.queryByRole("button", { name: "Copy original request ID" })).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("button", { name: "Copy original request ID" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+      expect(writeText).not.toHaveBeenCalled();
+      expect(request.mock.calls.map(([input]) => input.operation)).toEqual([
+        "lead-status",
+        "lead-worker-recheck",
+        "lead-status",
+      ]);
+      await act(() =>
+        fresh.resolve(
+          agent({
+            workers: [
+              {
+                ...recoveryWorker,
+                recoveryEvidence: {
+                  status: "blocked",
+                  blocker: { reason: "old-binding-unverified", blockingRequestId: newRequestId },
+                },
+              },
+            ],
+          }),
+        ),
+      );
+      await user.click(screen.getByRole("button", { name: "Copy original request ID" }));
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(newRequestId);
+    } finally {
+      writeText.mockRestore();
+    }
+  },
+);
+
+it("does not restore recovery from an overview started inside the settings editor", async () => {
+  userEvent.setup();
+  vi.useFakeTimers();
+  try {
+    const editing = recoveryDeferred();
+    const fresh = recoveryDeferred();
+    const status = agent({ workers: [recoveryWorker] });
+    request
+      .mockResolvedValueOnce(status)
+      .mockReturnValueOnce(editing.promise)
+      .mockReturnValueOnce(fresh.promise);
+    render(<DesktopPanel />);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "Copy original request ID" })).toBeVisible();
+    openLeadMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Change settings…" }));
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Cancel" })));
+    await act(() => editing.resolve(status));
+    expect(screen.queryByRole("button", { name: "Copy original request ID" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+    await act(() => fresh.resolve(status));
+    expect(screen.getByRole("button", { name: "Copy original request ID" })).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("never reuses the removed assignment even after a later overview", async () => {
   userEvent.setup();
   vi.useFakeTimers();

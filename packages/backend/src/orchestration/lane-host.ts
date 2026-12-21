@@ -137,8 +137,8 @@ export type LaneHost = {
         id: string,
         workspaceId: string,
         assigned: () => boolean,
-        recheck?: AntigravityUpgradeBlockerScope,
-      ) => Promise<boolean | AntigravityRecoveryCheck>
+        recheck: AntigravityUpgradeBlockerScope,
+      ) => Promise<AntigravityRecoveryCheck>
     >
   >;
   /** The same typed settings read and control used by the conversation model picker. */

@@ -23,7 +23,6 @@ import {
 } from "../orchestration-worker-task-recovery";
 import { resolvedLeadDeletions } from "./deleted-leads";
 import type { WorkerQuotaReports } from "./worker-quota-reports";
-import type { ColdWorkerRecovery } from "./cold-worker-recovery";
 
 /** How often to check workers and catch up on unreported turns. */
 export const CATCH_UP_MS = 20_000;
@@ -43,7 +42,6 @@ export type WorkerObservation = {
 type WorkerScan = {
   registry: LeadRegistry;
   lanes: LaneHost;
-  coldRecovery: ColdWorkerRecovery;
   watch: Map<string, WorkerWatch>;
   quota: WorkerQuotaReports;
   samples: Map<string, WorkerSample>;
@@ -115,12 +113,6 @@ export async function scanWorkers(
     const deleted = missing.length
       ? withManagedLedgerReader(scan.registry.dataDir, (db) => resolvedLeadDeletions(db, missing))
       : null;
-    await scan.coldRecovery.run(
-      scan,
-      leads.filter(({ sessionId }) => !deleted?.has(sessionId)),
-      now,
-    );
-    if (scan.closed()) return;
     const assigned = new Set(leads.flatMap((lead) => lead.lanes.map((lane) => lane.id)));
     scan.quota.prune(assigned);
     for (const id of scan.watch.keys()) if (!assigned.has(id)) scan.watch.delete(id);

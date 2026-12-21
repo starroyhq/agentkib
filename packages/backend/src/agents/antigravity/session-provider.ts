@@ -17,11 +17,9 @@ import { antigravityCreateSchema } from "./create-schema";
 import { claimAntigravityCreate } from "./create-first-write";
 import {
   assertNoPendingAntigravityRepair,
-  assertAntigravityRecoveredSource,
   assertResidentRepairScope,
   residentAntigravitySendVersion,
   type RepairCheck,
-  type ColdRecoveryAttempt,
 } from "./resident-repair";
 import {
   prepareAcpPrompt,
@@ -84,13 +82,15 @@ import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./ad
 import { AntigravitySharedBindings } from "./shared-binding";
 import { reconcileAntigravityReceipt } from "./recovery-ledger";
 import { claimAntigravityControl, settleAntigravityControlRefusal } from "./control-command";
-import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
+import {
+  assertAntigravityOrdinaryAttachment,
+  assertAntigravityUpgradeAdmission,
+} from "./upgrade-work";
 import { settleAntigravityUpgradeRefusal } from "./upgrade-refusal";
 import { antigravityActivityWriter } from "./managed-activity";
 import {
-  antigravityAttachmentAdmission,
-  runAntigravityWorkerRecovery,
-  type ColdWorkerRecoveryArguments,
+  recheckColdAntigravityWorker,
+  type AntigravityWorkerRecheckArguments,
 } from "./cold-worker-recovery";
 import { recordAntigravityPromptTerminal } from "./prompt-terminal";
 import {
@@ -310,7 +310,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let record: AntigravityRunnerRecord;
     try {
       record = await this.#targets.readSettings(sessionId, (target) =>
-        this.#runner(sessionId, "settings", undefined, target),
+        this.#runner(sessionId, "settings", undefined, target, true),
       );
     } catch (error) {
       const reason = error instanceof Error ? error.message : "session-unavailable";
@@ -828,19 +828,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       },
     });
   }
-  recoverAssignedWorker(...args: ColdWorkerRecoveryArguments) {
-    const id = args[0];
-    return runAntigravityWorkerRecovery(
-      this.host,
-      this.#targets,
-      this.#shared,
-      this.#attachments,
-      () => this.acpEnabled && !this.#deletion.active(id),
-      (nativeId) => this.#settings.saved(nativeId),
-      (target, revision, verify, attempt) =>
-        this.#connectRunner(id, target, revision, null, undefined, undefined, { verify, attempt }),
-      ...args,
-    );
+  recheckAssignedWorker(...[id, workspace, assigned, scope]: AntigravityWorkerRecheckArguments) {
+    const context = {
+      host: this.host,
+      targets: this.#targets,
+      shared: this.#shared,
+      attachments: this.#attachments,
+      enabled: () => this.acpEnabled && !this.#deletion.active(id),
+    };
+    return recheckColdAntigravityWorker(context, id, workspace, assigned, scope);
   }
   async workerEvents(sessionId: string, limit: number): Promise<Record<string, unknown>[] | null> {
     try {
@@ -862,6 +858,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     operation: AntigravityControl["operation"],
     attachment?: ControlAttachment,
     settingsReadTarget?: AntigravityTarget,
+    passiveRead = false,
   ): Promise<AntigravityRunnerRecord> {
     const leadTools = this.leadCapable(sessionId)
       ? ((await this.#leadEndpoint?.(sessionId).catch(() => null)) ?? null)
@@ -892,7 +889,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const cached = this.#attachments.get(sessionId);
     const database = () =>
       this.#dispatchStore.version(nativeId, false, target.binding).cliDatabaseIdentity;
-    assertAntigravityRecoveredSource(cached, database);
     const runner = settingsReadTarget
       ? readableRunner(cached, target)
       : currentRunner(cached, target);
@@ -927,11 +923,18 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     }
     const pending = this.#attachments.pending(sessionId);
     if (pending && !this.#deletion.active(sessionId)) return pending;
-    if (settingsReadTarget && cached?.recovered)
-      throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    if (
+      target.binding?.storageScope === "shared-slot" &&
+      passiveRead &&
+      cached &&
+      database() !== cached.idleCliVersion.cliDatabaseIdentity
+    )
+      throw new AcpUndispatchedError("session-open-elsewhere");
     if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
     const launchRevision = this.host.launchRevision?.();
     const source = cached?.binding?.storageScope === "shared-slot" ? database() : null;
+    if (target.binding?.storageScope === "shared-slot" && source !== null)
+      assertAntigravityOrdinaryAttachment(this.host, target.binding, source, operation === "send");
     const flight = this.#attachments.startReplacement(
       sessionId,
       cached,
@@ -943,8 +946,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           leadTools,
           verifyRepair,
           attachment?.authorize,
-          undefined,
-          !!settingsReadTarget && (!cached || cached.recovered === true),
+          operation === "send",
+          passiveRead,
+          source,
         ),
       (original) => {
         assertResidentRepairScope(
@@ -976,8 +980,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     leadTools: LeadToolRegistration | null,
     verifyRepair?: RepairCheck,
     attachmentAuthority?: () => void,
-    recovery?: { verify(): void; attempt: ColdRecoveryAttempt },
+    send = false,
     passiveRead = false,
+    originalDatabase: string | null = null,
   ): Promise<AntigravityRunnerRecord> {
     const {
       nativeId,
@@ -987,7 +992,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       catalogWorkspace,
       attachmentVersion,
     } = target;
-    const verifyColdRecovery = recovery?.verify;
     const launchRevision = this.host.launchRevision?.();
     const { binding } = target;
     const shared = binding?.storageScope === "shared-slot";
@@ -1000,17 +1004,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         attachmentVersion.cli !== version.cli)
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
-    const savedSettings = this.#settings.saved(nativeId);
-    const admission = antigravityAttachmentAdmission(this.host, {
-      binding,
-      version,
-      savedSettings,
-      passiveRead,
-      recovery,
-      repair: !!verifyRepair,
-    });
+    const authorizeAttachment = () => {
+      if (!shared) return;
+      const identity = originalDatabase ?? version.cliDatabaseIdentity;
+      assertAntigravityOrdinaryAttachment(this.host, binding, identity, send && !passiveRead);
+    };
+    authorizeAttachment();
     const verifyAttachment = () => {
-      verifyColdRecovery?.();
       this.#targets.verifyBinding(sessionId, target);
       if (binding) assertAntigravityUpgradeAdmission(this.host, binding);
       if (this.host.launchRevision?.() !== launchRevision)
@@ -1024,12 +1024,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     };
     const verifyManagedWrite: RepairCheck = (operation) => {
       verifyAttachment();
-      if (operation === "attach") verify();
-      if (verifyRepair) {
+      if (operation === "attach" || (shared && send)) {
+        authorizeAttachment();
         attachmentAuthority?.();
+        if (operation === "attach") verify();
+      }
+      if (verifyRepair) {
+        if (!send) attachmentAuthority?.();
         verifyRepair(operation);
-      } else if (shared && (!recovery || operation === "attach"))
-        assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
+      } else if (shared) assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
     };
     let record: AntigravityRunnerRecord | undefined;
     const { runner, lease } = await connectAntigravityWithLease(
@@ -1041,7 +1044,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       nativeId,
       { ...process.env, ...this.host.environment },
       (type, payload, live) => {
-        if (verifyColdRecovery && !record) return;
         const current = { ...live, sessionId, runtimeBootId: this.host.runtimeBootId, workspaceId };
         const eventPayload = isObject(payload.live) ? { ...payload, live: current } : payload;
         this.host.publishConversationEvent?.(sessionId, type, eventPayload, current);
@@ -1053,9 +1055,24 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         launchRevision: this.host.launchRevision,
         shared: shared ? this.#shared.connection(executable, binding) : undefined,
         leadTools: leadTools ?? undefined,
-        config: savedSettings,
+        config: this.#settings.saved(nativeId),
         confirmSettings: true,
-        ...admission,
+        beforeSharedStart: shared
+          ? () => {
+              authorizeAttachment();
+              this.#shared.assertSharedStartup(executable, binding, (neighbor) => {
+                assertAntigravityUpgradeAdmission(this.host, neighbor);
+                if (managedSessionHasUnknownCommands(this.host.dataDir, neighbor.sessionId))
+                  throw new AcpUndispatchedError("control-outcome-unconfirmed");
+                const neighborDatabase = this.#dispatchStore.version(
+                  neighbor.nativeId,
+                  false,
+                  neighbor,
+                ).cliDatabaseIdentity;
+                assertAntigravityOrdinaryAttachment(this.host, neighbor, neighborDatabase, true);
+              });
+            }
+          : undefined,
         verifyManagedWrite: target.binding ? verifyManagedWrite : undefined,
         canRetireForLogin: () =>
           this.#attachments.get(sessionId) === record &&
@@ -1080,7 +1097,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     );
     try {
       await this.#checkWritable(true, shared);
-      if (verifyColdRecovery) runner.verifyRecoveryLease();
       const idleCliVersion = verifyAttachment();
       record = {
         nativeId,
@@ -1095,20 +1111,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         idleCliVersion,
         settingsScope: randomUUID(),
         launchRevision,
-        ...(recovery && { recovered: true }),
       };
-      if (recovery) recovery.attempt.complete();
-      else this.#settings.save(nativeId, runner.confirmedSettings);
+      this.#settings.save(nativeId, runner.confirmedSettings);
       this.#attachments.register(sessionId, record);
       this.#observeActivity(record);
-      if (verifyColdRecovery)
-        this.host.publishConversationEvent?.(sessionId, "invalidate", {
-          domains: ["capabilities", "settings"],
-        });
       return record;
     } catch (error) {
-      if (verifyColdRecovery) void runner.closeShared(verifyAttachment).catch(() => undefined);
-      else if (!verifyRepair) runner.close();
+      if (!verifyRepair) runner.close();
       throw error;
     }
   }

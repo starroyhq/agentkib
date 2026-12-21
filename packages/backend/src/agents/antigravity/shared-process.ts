@@ -4,10 +4,6 @@ import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { acpObject, stringifyAcpJson } from "../../acp-json";
 import { AntigravityDispatchRefusal } from "./dispatch-refusal";
-import {
-  antigravityResumeRefusal,
-  type AntigravityResumeRefusal,
-} from "./antigravity-turn-failure";
 import { canonicalize } from "../../paths";
 import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import {
@@ -93,15 +89,7 @@ type Attach = {
   mcpServers?: AcpMcpServer[];
   beforeDispatch?: () => void;
   onEvent: (event: AcpEvent) => void;
-  reuseOnly?: boolean;
   beforeStart?: () => void;
-  authorizeAttach?: (lease: SharedSlotLeaseHandle) => void;
-  beforeResumeWrite?: (
-    lease: SharedSlotLeaseHandle,
-    verify: () => void,
-    checkDeadline: () => void,
-  ) => void;
-  onResumeRefused?: (reason: AntigravityResumeRefusal) => void;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
 
@@ -276,11 +264,7 @@ export class AntigravitySharedProcess {
   }
 
   async connect(target: Attach) {
-    const connection = target.reuseOnly
-      ? this.#current
-      : await this.#connection(target.slotId, target.beforeStart);
-    if (!connection || (target.reuseOnly && !this.recoveryTransportAvailable))
-      throw new AcpUndispatchedError("session-not-running");
+    const connection = await this.#connection(target.slotId, target.beforeStart);
     if (target.slotId !== undefined && target.slotId !== connection.lease.slotId)
       throw unavailable();
     return this.#operation(connection, async () => {
@@ -296,36 +280,11 @@ export class AntigravitySharedProcess {
       };
       connection.refs.set(target.nativeId, reference);
       try {
-        const configuration = await this.#resume(
-          connection,
-          target.nativeId,
-          reference,
-          target.reuseOnly
-            ? (checkDeadline) =>
-                this.#withRecoveryWrite(connection, () => {
-                  const verify = () => target.beforeDispatch?.();
-                  if (target.beforeResumeWrite)
-                    target.beforeResumeWrite(connection.lease, verify, checkDeadline);
-                  else {
-                    verify();
-                    checkDeadline();
-                  }
-                })
-            : (checkDeadline) => {
-                target.beforeDispatch?.();
-                target.authorizeAttach?.(connection.lease);
-                checkDeadline();
-              },
-          target.onResumeRefused,
-        );
-        return this.#reference(
-          connection,
-          target.nativeId,
-          reference,
-          configuration,
-          false,
-          target.reuseOnly,
-        );
+        const configuration = await this.#resume(connection, target.nativeId, reference, () => {
+          target.beforeDispatch?.();
+          this.#assertAttachmentLease(connection);
+        });
+        return this.#reference(connection, target.nativeId, reference, configuration);
       } catch (error) {
         this.#forget(connection, target.nativeId, reference);
         throw error;
@@ -333,28 +292,28 @@ export class AntigravitySharedProcess {
     });
   }
 
-  get recoveryTransportAvailable() {
-    return !this.#starting && !!this.#current?.client.transportOpen && !this.#current.closing;
-  }
-
-  /** Observe the exact existing slot and lease without starting or reserving it. */
-  observedRecoveryLease(slotId: string | null) {
+  /** The current transport must still hold its exact persisted lease. */
+  hasVerifiedTransport(slotId: string | null): boolean {
     const current = this.#current;
-    if (!current || !this.recoveryTransportAvailable || current.lease.slotId !== slotId) return;
-    try {
-      this.#withRecoveryWrite(current);
-      return current.lease;
-    } catch {
-      return;
-    }
+    return (
+      !!current &&
+      current.lease.slotId === slotId &&
+      !current.closing &&
+      current.client.transportOpen &&
+      withSharedSlotReader(this.options.dataDir, (database) =>
+        sharedSlotLeaseMatches(database, current.lease),
+      ) === true
+    );
   }
 
-  #withRecoveryWrite(connection: Connection, verify?: () => void) {
-    const lease = withSharedSlotReader(this.options.dataDir, (database) =>
-      sharedSlotLeaseMatches(database, connection.lease),
-    );
-    if (!lease || connection !== this.#current || connection.closing) throw unavailable();
-    verify?.();
+  #assertAttachmentLease(connection: Connection) {
+    try {
+      if (connection === this.#current && this.hasVerifiedTransport(connection.lease.slotId))
+        return;
+    } catch {
+      // Unavailable lease evidence leaves the old attachment fenced.
+    }
+    throw new AcpUndispatchedError("control-outcome-unconfirmed");
   }
 
   #readFlights = new Map<string, Promise<Record<string, unknown>[]>>();
@@ -488,8 +447,11 @@ export class AntigravitySharedProcess {
     reference: Reference,
     configuration: unknown,
     created = false,
-    recovery = false,
   ) {
+    const checkLease = (verify?: () => void) => {
+      verify?.();
+      if (!created) this.#assertAttachmentLease(connection);
+    };
     const scoped = historyKey({
       nativeId: id,
       slotId: connection.lease.slotId,
@@ -547,7 +509,6 @@ export class AntigravitySharedProcess {
       activityHistory: this.#activityHistory(connection, id, reference, created),
       pendingHistory: () => this.#readFlights.get(scoped),
       retirementRefusal: () => this.#retirementRefusal(connection, id, reference),
-      verifyLease: recovery ? () => this.#withRecoveryWrite(connection) : undefined,
       get transportOpen() {
         return (
           !connection.closing &&
@@ -577,7 +538,7 @@ export class AntigravitySharedProcess {
         this.#operation(connection, async () => {
           checked();
           if (reference.turnUncertain) throw unavailable();
-          return connection.client.prompt(id, input, verify);
+          return connection.client.prompt(id, input, () => checkLease(verify));
         }),
       cancel: (verify?: () => void) =>
         this.#operation(connection, async () => {
@@ -589,7 +550,7 @@ export class AntigravitySharedProcess {
           checked();
           if (reference.turnUncertain) throw unavailable();
           return this.#request(connection, () =>
-            connection.client.setConfigOption(id, key, value, verify),
+            connection.client.setConfigOption(id, key, value, () => checkLease(verify)),
           );
         }),
       respondPermission: (
@@ -608,9 +569,11 @@ export class AntigravitySharedProcess {
           const receipt = await this.#request(connection, () =>
             connection.client.closeSession(
               id,
-              recovery && verify
-                ? (deadline) => this.#withRecoveryWrite(connection, () => verify(deadline))
-                : verify,
+              (deadline) => {
+                if (!created) this.#assertAttachmentLease(connection);
+                verify?.(deadline);
+                deadline();
+              },
               onLateReceipt &&
                 (() => {
                   releaseReference();
@@ -642,34 +605,9 @@ export class AntigravitySharedProcess {
     if (connection.refs.get(id) === reference) connection.refs.delete(id);
   }
 
-  #resume(
-    connection: Connection,
-    id: string,
-    target: Reference,
-    verify?: (checkDeadline: () => void) => void,
-    onRefused?: (reason: AntigravityResumeRefusal) => void,
-  ) {
-    return this.#request(
-      connection,
-      () =>
-        connection.client.resumeSession(
-          id,
-          target.workspace,
-          target.mcpServers,
-          verify,
-          onRefused &&
-            ((code) => {
-              const reason = antigravityResumeRefusal(code);
-              if (!reason || connection !== this.#current || connection.closing) return false;
-              try {
-                onRefused(reason);
-                return true;
-              } catch {
-                return false;
-              }
-            }),
-        ),
-      onRefused,
+  #resume(connection: Connection, id: string, target: Reference, verify?: () => void) {
+    return this.#request(connection, () =>
+      connection.client.resumeSession(id, target.workspace, target.mcpServers, verify),
     );
   }
 
@@ -714,11 +652,7 @@ export class AntigravitySharedProcess {
       this.retireIfUnused();
   }
 
-  async #request(
-    connection: Connection,
-    send: () => Promise<AcpId>,
-    onResumeRefused?: (reason: AntigravityResumeRefusal) => void,
-  ): Promise<unknown> {
+  async #request(connection: Connection, send: () => Promise<AcpId>): Promise<unknown> {
     const id = await send();
     if (connection.closing) throw new AcpSharedOutcomeUnknown();
     const received = connection.earlyReplies.get(id);
@@ -727,15 +661,10 @@ export class AntigravitySharedProcess {
       received ??
       (await new Promise<AcpEvent | null>((resolve) => connection.waiting.set(id, resolve)));
     if (event?.type !== "response") throw new AcpSharedOutcomeUnknown();
-    if (event.error) {
-      if (event.method === "session/resume" && onResumeRefused) {
-        const reason = antigravityResumeRefusal(event.error.code);
-        if (reason) onResumeRefused(reason);
-      }
+    if (event.error)
       throw Object.assign(new Error("Antigravity ACP request rejected"), {
         code: event.error.code,
       });
-    }
     return event.result;
   }
 

@@ -1,7 +1,7 @@
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { macProcessExecutableIdentity } from "../../mac-owned-process-tree";
-import { managedSessionHasUnknownCommands } from "../../managed-ledger";
+import { managedSessionHasUnknownCommands, withManagedLedgerReader } from "../../managed-ledger";
 import { readSharedSlotLease } from "../../sessions/shared-slot-leases";
 import { canonicalize } from "../../paths";
 import { userHome } from "../../mcp-config-read";
@@ -10,6 +10,7 @@ import {
   managedBindingHostId,
   registerSharedManagedBinding,
   readManagedBinding,
+  readManagedBindingsFrom,
   type ManagedBinding,
 } from "../../sessions/managed-bindings";
 import type { BackendStore } from "../../store";
@@ -54,6 +55,37 @@ export class AntigravitySharedBindings {
   source(binding: Pick<ManagedBinding, "storageScope" | "slotId"> | undefined) {
     if (binding?.storageScope === "shared-slot" && binding.slotId)
       return sharedAntigravityStore(this.host.environment, this.host.dataDir, binding.slotId);
+  }
+
+  /** Starting an existing physical slot requires every bound neighbor to be settled. */
+  assertSharedStartup(
+    executable: string,
+    binding: ManagedBinding,
+    verify: (neighbor: ManagedBinding) => void,
+  ) {
+    const owner = this.connection(executable, binding, "existing")?.owner;
+    if (owner?.hasVerifiedTransport(binding.slotId)) return;
+    const neighbors = withManagedLedgerReader(
+      this.host.dataDir,
+      (database) => {
+        const ids = database
+          .prepare("SELECT session_id FROM managed_bindings WHERE slot_id=? AND retired_at IS NULL")
+          .all(binding.slotId)
+          .map(({ session_id }) => String(session_id));
+        const rows = readManagedBindingsFrom(database, binding, ids);
+        if (!rows.has(binding.sessionId))
+          throw new AcpUndispatchedError("control-outcome-unconfirmed");
+        return ids.map((id) => {
+          const row = rows.get(id);
+          if (row?.status !== "active" || row.binding.storageScope !== "shared-slot")
+            throw new AcpUndispatchedError("control-outcome-unconfirmed");
+          return row.binding;
+        });
+      },
+      "no-wait",
+    );
+    if (!neighbors) throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    for (const neighbor of neighbors) verify(neighbor);
   }
 
   /** A new shared session cannot start while an existing binding has an unconfirmed write. */

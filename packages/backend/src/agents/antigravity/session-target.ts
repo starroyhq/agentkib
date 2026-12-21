@@ -70,7 +70,6 @@ export type AntigravityRunnerRecord = AntigravityTarget & {
   launchRevision?: number;
   reloadBeforeNextTurn?: boolean;
   controlStarted?: boolean;
-  recovered?: true;
 };
 
 export type LookupTarget = AntigravityTarget & {
@@ -650,8 +649,10 @@ export class AntigravityTargets {
       const version = this.checks.checkTrajectory(target.nativeId, target.binding);
       if (version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity)
         return resident;
-      if (resident.recovered) throw new AcpUndispatchedError("session-open-elsewhere");
-      return connect(target);
+      // A stale resident cannot provide fresh source authority for an independent ACP reconnect.
+      if (target.binding?.storageScope === "shared-slot")
+        throw new AcpUndispatchedError("session-open-elsewhere");
+      return connect();
     };
     try {
       return await this.read(sessionId, false, read);

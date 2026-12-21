@@ -366,7 +366,6 @@ const antigravityAdmissionResults = {
   "recovery-ledger": ["verified", ...antigravityRecoveryBlockReasons],
   "recovery-transport": ["verified", "slot-startup-unverified", "connection-unverified"],
   "recovery-recheck": ["verified", ...antigravityRecoveryBlockReasons],
-  "cold-recovery": ["resumed", "unverified", "startup-unverified"],
   "initial-live": ["read", "refused"],
   eligibility: ["ready", "refused"],
   "dispatch-check": ["ready", "refused", "skipped"],

@@ -332,7 +332,7 @@ export function ProjectAgentPanel({
     revision: number;
     agent: ProjectAgent;
   }>();
-  const statusRequests = useRef({ delivered: 0 });
+  const statusRequests = useRef({ delivered: 0, recoveryAfter: 0, refreshOnClose: false });
   const { issue, withdraw, withdrawn } = useProjectAgentRecoveryOrder();
   const currentStatusScope = useRef<object | undefined>(undefined);
 
@@ -455,7 +455,7 @@ export function ProjectAgentPanel({
           );
           const next = projectAgentOf(value);
           setRecoveryStatus(
-            next?.sessionId === selected
+            revision > requests.recoveryAfter && next?.sessionId === selected
               ? { scope: recoveryScope, revision, agent: next }
               : undefined,
           );
@@ -468,6 +468,23 @@ export function ProjectAgentPanel({
     },
     [selected, client, applyStatus, recoveryScope, issue],
   );
+
+  function enterRecoveryEditor() {
+    if (!allowWorkerRecheck || !agent?.workers.some((worker) => worker.recoveryRecheck === true))
+      return;
+    const requests = statusRequests.current;
+    requests.refreshOnClose = true;
+    requests.recoveryAfter = Infinity;
+    setRecoveryStatus(undefined);
+  }
+
+  const leaveRecoveryEditor = useCallback(() => {
+    const requests = statusRequests.current;
+    if (!requests.refreshOnClose) return;
+    requests.refreshOnClose = false;
+    requests.recoveryAfter = issue();
+    refreshStatus();
+  }, [issue, refreshStatus]);
 
   /** Resolves to whether the host did it; a refusal stays on screen with its reason. */
   async function run(params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean> {
@@ -551,20 +568,29 @@ export function ProjectAgentPanel({
   // Desktop only mounts this panel for a user with local manage access.
   const leadAvailable = leadEligibility ? leadEligibility.availability.available : capable;
   const designateBlocked = !mayLead || (!leadAvailable && !designateWithResume);
-  if (agent === undefined || !selected || (desktop && agent === null && !designateWithResume))
-    return null;
   const mayApprove = desktop || !!device?.approve;
   // Changing settings or resuming delegation takes the same permissions as setting it up.
   const mayTakeOver = desktop || (mayLead && (!agent?.scope.approvals?.length || mayApprove));
   const quotaResumeUnavailable =
     agent?.sessionId === selected && quotaDelegationResumeUnavailable(agent, providerHandlesQuota);
   const supportsRoleEditing =
-    agent !== null &&
+    !!agent &&
     (agent.roleChanges !== undefined || agent.workers.some((worker) => worker.role !== undefined));
   const editingRoleWorker = editingRoleWorkerId
     ? agent?.workers.find((worker) => worker.sessionId === editingRoleWorkerId)
     : undefined;
 
+  useLayoutEffect(() => {
+    if (
+      statusRequests.current.refreshOnClose &&
+      !form &&
+      !(editingRoleWorker && supportsRoleEditing)
+    )
+      leaveRecoveryEditor();
+  }, [form, editingRoleWorker, supportsRoleEditing, leaveRecoveryEditor]);
+
+  if (agent === undefined || !selected || (desktop && agent === null && !designateWithResume))
+    return null;
   const renderFailure = (currentFailure: ProjectAgentFailure | null) => {
     if (!currentFailure) return null;
     const resumeHandler =
@@ -894,6 +920,7 @@ export function ProjectAgentPanel({
             onSelect: () => {
               setFailure(null);
               setRemoving(null);
+              enterRecoveryEditor();
               setForm(formOf("update", agent.scope));
             },
           },
@@ -1183,6 +1210,7 @@ export function ProjectAgentPanel({
                 onEditRole={() => {
                   setFailure(null);
                   setRemoving(null);
+                  enterRecoveryEditor();
                   setEditingRoleWorkerId(worker.sessionId);
                 }}
                 onRequestRemove={() => setRemoving(worker.sessionId)}

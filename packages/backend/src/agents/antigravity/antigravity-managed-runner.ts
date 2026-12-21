@@ -14,12 +14,7 @@ import { traceAntigravityApprovalRequested } from "./approval-trace";
 import { safeWebField, projectPermissionToolCall, visible } from "./runner-permission";
 import { AntigravityRunnerUpdates } from "./runner-updates";
 import type { AntigravitySharedProcess } from "./shared-process";
-import {
-  antigravityAttachFailure,
-  AntigravityRecoverySettingsMismatch,
-  antigravityTurnFailure,
-  settleColdRecoverySettingsMismatch,
-} from "./antigravity-turn-failure";
+import { antigravityAttachFailure, antigravityTurnFailure } from "./antigravity-turn-failure";
 import { isRecord, textUpdate } from "./antigravity-frame-value";
 import { AntigravityPromptActivity, type AntigravityActivityWriter } from "./managed-activity";
 import { randomUUID } from "node:crypto";
@@ -53,7 +48,6 @@ import { sanitizeHandoffExport } from "../../session-handoff";
 import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravity-sessions";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
-import type { ColdRecoveryAttempt } from "./resident-repair";
 import type { AntigravityPromptTerminal } from "./prompt-terminal";
 
 const ATTACH_TIMEOUT_MS = 15_000;
@@ -103,11 +97,8 @@ export type AntigravityAttachOptions = {
   verifyManagedWrite?(operation: "attach" | "settings"): void;
   lease?: { transfer(): void; release(): void };
   shared?: { owner: AntigravitySharedProcess; slotId?: string };
-  reuseSharedProcess?: boolean;
   beforeSharedStart?(): void;
-  beforeSharedAttach?: Parameters<AntigravitySharedProcess["connect"]>[0]["authorizeAttach"];
-  coldRecovery?: ColdRecoveryAttempt;
-  verifySharedSettingsWithoutWrites?: boolean;
+  /** The Project Agent MCP tools registered for this session, if any. */
   leadTools?: LeadToolRegistration;
   /** Start a new session with `session/new` instead of resuming one. */
   create?: boolean;
@@ -342,11 +333,7 @@ export class AntigravityManagedRunner {
             ...target,
             nativeId,
             slotId: shared.slotId,
-            reuseOnly: options.reuseSharedProcess,
             beforeStart: options.beforeSharedStart,
-            authorizeAttach: options.beforeSharedAttach,
-            beforeResumeWrite: options.coldRecovery?.begin,
-            onResumeRefused: options.coldRecovery?.rejected,
           })
     ).catch((error: unknown) => {
       const code = (error as { code?: unknown })?.code;
@@ -362,6 +349,7 @@ export class AntigravityManagedRunner {
       if (!runner?.connected || runner.#turnId !== turnId) return [];
       const items = [...runner.#items.values()].filter((item) => item.turn_id === turnId);
       if (items.length <= 100) return items;
+      // Keep the opening input as the turn boundary when the oldest updates roll off.
       const input = items.find((item) => item.kind === "user-message");
       const recent = items.slice(-100);
       return input && !recent.includes(input) ? [input, ...recent.slice(1)] : recent;
@@ -381,9 +369,7 @@ export class AntigravityManagedRunner {
       options.lease.transfer();
     }
     try {
-      attached.verifyLease?.();
       await options.beforeConfigure?.(runner.sessionId);
-      attached.verifyLease?.();
       await runner.#initializeSession(
         attached.configuration,
         initialRevision,
@@ -393,12 +379,9 @@ export class AntigravityManagedRunner {
       );
       return runner;
     } catch (error) {
-      const verify = () => options.verifyManagedWrite?.("settings");
-      if (options.coldRecovery && error instanceof AntigravityRecoverySettingsMismatch)
-        await settleColdRecoverySettingsMismatch(options.coldRecovery.settingsMismatch, (receipt) =>
-          runner.closeShared(verify, receipt, true),
-        );
-      else await runner.closeShared(verify).catch(() => undefined);
+      await runner
+        .closeShared(() => options.verifyManagedWrite?.("settings"))
+        .catch(() => undefined);
       throw error;
     }
   }
@@ -410,12 +393,11 @@ export class AntigravityManagedRunner {
     configure: (id: string, value: string) => Promise<unknown>,
   ) {
     this.#readConfig(attached);
+    // A new ACP process can report defaults after loading an existing session.
     const settings = options.confirmSettings
       ? this.#attachmentSettings(options.config)
       : (options.config ?? {});
-    for (const [id, value] of antigravitySettingsInOrder(
-      options.verifySharedSettingsWithoutWrites ? {} : settings,
-    )) {
+    for (const [id, value] of antigravitySettingsInOrder(settings)) {
       const verify = options.create && id === "mode";
       const restore = options.confirmSettings && !options.create && options.config?.[id];
       if (options.create && options.confirmSettings && id === "thought_level") {
@@ -444,11 +426,12 @@ export class AntigravityManagedRunner {
       if (verify && this.option("mode") !== value) throw new Error("create-permission-unconfirmed");
     }
     if (options.confirmSettings) {
-      this.#verifySettings(settings, !options.verifySharedSettingsWithoutWrites);
+      this.#verifySettings(settings);
       this.#expectedSettings = settings;
     }
     this.#onIdle = options.onIdle;
     this.#onNativeMode = options.onNativeMode;
+    // Attachment replays native history. It establishes the baseline, not a live turn.
     this.#items.clear();
     this.#messageText.clear();
     this.#toolCalls.clear();
@@ -474,9 +457,6 @@ export class AntigravityManagedRunner {
 
   get sharedLease() {
     return this.#shared?.lease;
-  }
-  verifyRecoveryLease(): void {
-    this.#shared?.verifyLease?.();
   }
 
   ownSharedLease(release: () => void) {
@@ -560,15 +540,12 @@ export class AntigravityManagedRunner {
   async closeShared(
     verify?: Parameters<AntigravityAcp["closeSession"]>[1],
     onLateReceipt?: () => void,
-    requireTransport = false,
   ) {
     if (!this.#shared) return;
     const closed = () => {
       this.#closed = true;
       this.#releaseSharedLease?.();
     };
-    if (!this.#shared.transportOpen && requireTransport)
-      throw new AcpUndispatchedError("control-outcome-unconfirmed");
     if (!this.#shared.transportOpen) return closed();
     this.#sharedClose ??= this.#shared.close(
       verify,
@@ -653,9 +630,8 @@ export class AntigravityManagedRunner {
     return { model, mode, ...config };
   }
 
-  #verifySettings(expected: Record<string, string>, closeOnMismatch = true): void {
+  #verifySettings(expected: Record<string, string>): void {
     if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) return;
-    if (!closeOnMismatch) throw new AntigravityRecoverySettingsMismatch();
     this.close();
     throw new AcpUndispatchedError("session-unavailable");
   }

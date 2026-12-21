@@ -44,13 +44,18 @@ describe("Worker recovery copy", () => {
     expect(old).not.toContain("请勿重复发送");
   });
 
+  it.each([
+    ["zh-CN", "核验通过，可在发送时接回原会话。"],
+    ["zh-Hant", "核驗通過，可在傳送時接回原對話。"],
+    ["en-US", "Verified. Sending can reconnect to the original session."],
+    ["ja-JP", "確認済みです。送信時に元のセッションへ再接続できます。"],
+  ])("explains that sending may reconnect in %s", (locale, text) => {
+    for (const attachment of ["eligible-for-send", "eligible-for-recovery"]) {
+      expect(projectAgentRecoveryText(locale, { status: "verified", attachment })).toBe(text);
+    }
+  });
+
   it("distinguishes eligibility from a resident connection and keeps unknown reasons private", () => {
-    expect(
-      projectAgentRecoveryText("zh-CN", {
-        status: "verified",
-        attachment: "eligible-for-recovery",
-      }),
-    ).toBe("原连接已核实，等待接回。");
     expect(projectAgentRecoveryText("zh-CN", { status: "verified", attachment: "resident" })).toBe(
       "已确认会话连接。",
     );

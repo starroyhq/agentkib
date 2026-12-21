@@ -157,9 +157,7 @@ function fixture(
   let launches = 0;
   let slotDir = "";
   let duringResume: ((id: string) => void) | undefined;
-  let suppressResume: string | undefined;
   let refuseNew = false;
-  let refuseResume: { id: string; code: bigint } | undefined;
   let holdClose: ((release: () => void) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
   let storedReplyId: string | undefined;
@@ -334,14 +332,6 @@ function fixture(
                   break;
                 case "session/resume":
                   duringResume?.(params.sessionId);
-                  if (params.sessionId === suppressResume) break;
-                  if (refuseResume && params.sessionId === refuseResume.id) {
-                    respond({
-                      id,
-                      error: { code: refuseResume.code, message: "Synthetic refusal" },
-                    });
-                    break;
-                  }
                   respond({
                     id,
                     result: {
@@ -472,17 +462,8 @@ function fixture(
     refuseNextCreate() {
       refuseNew = true;
     },
-    replyToResume(id: bigint, code: bigint) {
-      respond({ id, error: { code, message: "Synthetic resume refusal" } });
-    },
     data,
     store,
-    suppressResume(id: string | undefined) {
-      suppressResume = id;
-    },
-    refuseResume(id: string, code?: bigint) {
-      refuseResume = code === undefined ? undefined : { id, code };
-    },
     duringResume(callback: (id: string) => void) {
       duringResume = callback;
     },
@@ -2105,7 +2086,12 @@ it("observes verified AGY history and only clears a stale read after all old com
   await f.finishTurn(sessionId);
   const data = f.web.dataDir;
   const before = f.writes.slice();
-  const evidence = { operation: "send", workspaceId };
+  const evidence = {
+    operation: "send",
+    workspaceId,
+    executionMode: "antigravity-acp-managed",
+    runtimeBootId: provider.host.runtimeBootId,
+  };
   const pending = [randomUUID(), randomUUID()];
   for (const requestId of pending) {
     expect(
@@ -5180,19 +5166,6 @@ const ordinaryColdEntries = [
   "cold replaced database settings read",
 ] as const;
 
-const coldRecoveryAttempts = [
-  "lost resume",
-  "settings mismatch",
-  "login refusal",
-  "missing session refusal",
-  "unknown native failure",
-  "adjacent error code",
-  "refusal after retirement",
-  "late login refusal",
-  "late missing session refusal",
-  "late opposite error",
-] as const;
-
 const reusedSlotEntries = [
   "warm legacy settings read",
   "warm legacy settings write",
@@ -5220,38 +5193,17 @@ it.each([
   "replaced database",
   "revoked lease",
   ...coldRecoveryContradictions,
-  ...coldRecoveryAttempts,
   ...ordinaryColdEntries,
   ...reusedSlotEntries,
   ...attributedCreateCases,
-  "resident replaced database settings read",
-  "resident replaced database settings write",
-  "resident replaced database send",
+  "reattached replaced database settings read",
+  "reattached replaced database settings write",
+  "reattached replaced database send",
 ] as const)(
   "checks the original binding before resuming an assigned session without a prompt (%s)",
   async (state) => {
-    const f = fixture(false, state === "settings mismatch");
-    const refusalCode =
-      state === "adjacent error code"
-        ? -32001n
-        : state === "login refusal" ||
-            state === "late login refusal" ||
-            state === "refusal after retirement"
-          ? -32000n
-          : state === "missing session refusal" || state === "late missing session refusal"
-            ? -32002n
-            : state === "unknown native failure" || state === "late opposite error"
-              ? -32603n
-              : undefined;
-    const late = state.startsWith("late ");
-    const refusedWithProof =
-      refusalCode === -32002n || (refusalCode === -32000n && state !== "refusal after retirement");
-    const recoveryMayAttach =
-      state === "verified" ||
-      state === "lost resume" ||
-      state === "settings mismatch" ||
-      refusalCode !== undefined ||
-      state.startsWith("resident ");
+    const f = fixture();
+    const recoveryMayAttach = state === "verified" || state.startsWith("reattached ");
     const nativeId = randomUUID();
     f.reuseNextNativeId(nativeId);
     const refusal = vi
@@ -5275,7 +5227,7 @@ it.each([
           projectAgentPlatform: "darwin",
           antigravityAcpEnabled: true,
           workerReads: { antigravity: (...args) => provider.workerReadSnapshot(...args) },
-          workerRecovery: { antigravity: (...args) => provider.recoverAssignedWorker(...args) },
+          workerRecovery: { antigravity: (...args) => provider.recheckAssignedWorker(...args) },
           session: (id) =>
             id === leadId
               ? { workspaceId, agent: "codex", title: null }
@@ -5374,7 +5326,7 @@ it.each([
       if (
         state.includes("replaced database") &&
         state !== "replaced database" &&
-        !state.startsWith("resident ")
+        !state.startsWith("reattached ")
       )
         f.replaceTrajectory(nativeId);
       if (state.includes("legacy") && state !== "legacy send") {
@@ -5416,17 +5368,33 @@ it.each([
           const changes = state.endsWith("settings write")
             ? { operation: "settings", model: "second" }
             : { operation: "send", text: "Must wait for startup evidence" };
-          expect(
-            await provider.control({
-              ...changes,
-              sessionId,
-              deviceId,
-              requestId: randomUUID(),
-              runtimeBootId: live.runtimeBootId,
-              expectedRevision: live.revision,
-              experimentalEnabled: true,
-            }),
-          ).toMatchObject({ accepted: false, reason: "control-outcome-unconfirmed" });
+          const result = await provider.control({
+            ...changes,
+            sessionId,
+            deviceId,
+            requestId: randomUUID(),
+            runtimeBootId: live.runtimeBootId,
+            expectedRevision: live.revision,
+            experimentalEnabled: true,
+          });
+          if (state === "cold send") {
+            expect(result).toMatchObject({ accepted: true });
+            expect(
+              f.writes
+                .slice(frames.length)
+                .filter(
+                  ({ params, method }) =>
+                    params.sessionId === nativeId && method !== "session/set_config_option",
+                )
+                .map(({ method }) => method),
+            ).toEqual(["session/resume", "session/prompt"]);
+            expect(f.launches()).toBe(launches + 1);
+            expect(f.binding(sessionId)).toEqual(binding);
+            expect(queueRows()).toEqual(beforeRead);
+            await f.finishTurn(sessionId);
+            return;
+          }
+          expect(result).toMatchObject({ accepted: false, reason: "control-outcome-unconfirmed" });
         } else {
           expect(
             await web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
@@ -5682,8 +5650,6 @@ it.each([
         state !== "legacy send" &&
         state !== "replaced database" &&
         state !== "revoked lease" &&
-        state !== "lost resume" &&
-        state !== "settings mismatch" &&
         state !== "completed parent still has descendants"
       ) {
         const db = openManagedLedger(f.data)!;
@@ -5731,139 +5697,44 @@ it.each([
         });
       };
       const checked = persistedRows();
-      if (state === "completed parent still has descendants") {
-        const rechecked = await check();
-        await cold.catchUp(Date.now() + 5_000);
-        // A completed parent does not prove that reconnecting cannot wake a descendant.
-        expect(f.writes).toEqual(residentFrames);
-        expect(persistedRows()).toEqual(checked);
-        expect(rechecked).toMatchObject({ status: "blocked" });
-        await f.finishTurn(String(peer.sessionId));
-        expect(queueContents()).toEqual(queued);
-        return;
-      }
-      if (recoveryMayAttach) {
-        expect(await check()).toEqual({ status: "verified", attachment: "eligible-for-recovery" });
-      } else {
-        const reason =
-          state === "replaced database"
-            ? "first-write-unverified"
-            : state === "revoked lease"
-              ? "connection-unverified"
-              : expected.reason;
-        if (state === "legacy send" || state === "replaced database" || state === "revoked lease")
-          expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
-        else expect(await check()).toMatchObject({ status: "blocked" });
-      }
+      const result = await check();
+      if (recoveryMayAttach)
+        expect(result).toEqual({ status: "verified", attachment: "eligible-for-send" });
+      else expect(result).toMatchObject({ status: "blocked" });
+      await cold.catchUp(Date.now() + 5_000);
       expect(f.writes).toEqual(residentFrames);
       expect(persistedRows()).toEqual(checked);
-      const holdRefusal =
-        state === "refusal after retirement" ? Promise.withResolvers<void>() : undefined;
-      if (holdRefusal)
-        f.duringResume((id) => {
-          if (id === nativeId) holdRefusal.resolve();
+
+      if (!recoveryMayAttach) {
+        expect(await ordinaryControl("send")).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
         });
-      if (state === "lost resume" || late || holdRefusal) f.suppressResume(nativeId);
-      else if (refusalCode !== undefined) f.refuseResume(nativeId, refusalCode);
-      const recovery = cold.catchUp(Date.now() + 5_000);
-      if (holdRefusal) {
-        await holdRefusal.promise;
-        f.retireSlotLease();
-        const sent = f.writes
-          .slice(residentFrames.length)
-          .find(
-            ({ method, params }) => method === "session/resume" && params.sessionId === nativeId,
-          )!;
-        f.replyToResume(sent.id!, refusalCode!);
-      }
-      await recovery;
-      if (refusalCode !== undefined) {
-        const writes = () =>
-          f.writes
-            .slice(residentFrames.length)
-            .filter(({ params }) => params.sessionId === nativeId)
-            .map(({ method }) => method);
-        expect(writes()).toEqual(["session/resume"]);
-        const repairState = () => {
-          const db = openManagedLedger(f.data)!;
-          try {
-            return db
-              .prepare("SELECT state FROM managed_antigravity_repairs_v1 WHERE session_id=?")
-              .get(sessionId)?.state;
-          } finally {
-            db.close();
-          }
-        };
-        if (late) {
-          expect(repairState()).toBe("attaching");
-          expect(await check()).toMatchObject({
-            status: "blocked",
-            blocker: { reason: "repair-unconfirmed" },
-          });
-          const resume = f.writes
-            .slice(residentFrames.length)
-            .find(
-              ({ method, params }) => method === "session/resume" && params.sessionId === nativeId,
-            )!;
-          f.replyToResume(resume.id!, refusalCode);
-          f.suppressResume(undefined);
-        }
-        await f.finishTurn(String(peer.sessionId));
-        const reason = refusedWithProof
-          ? refusalCode === -32000n
-            ? "antigravity-login-required"
-            : "session-unavailable"
-          : "repair-unconfirmed";
-        expect(repairState()).toBe(refusedWithProof ? "settled" : "attaching");
-        // Time elapsed and explicit checks cannot reissue the management request.
-        expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
-        if (refusedWithProof)
-          expect(await ordinaryControl("send")).toMatchObject({ accepted: false, reason });
-        await cold.catchUp(Date.now() + 62 * 60_000);
-        expect(writes()).toEqual(["session/resume"]);
-        if (state === "refusal after retirement") return;
-        expect(f.confirmExit()).toBe(true);
-        await cold.close();
-        await web.closeAsync();
-        f.refuseResume(nativeId);
-        const renewed = f.restartHost();
-        const service = orchestration(renewed);
-        try {
-          const independent = await renewed.sessionProviderCreate("antigravity", {
-            operation: "antigravity-create",
-            requestId: randomUUID(),
-            deviceId,
-            workspaceId,
-            prompt: "Independent synthetic fresh lease",
-          });
-          expect(independent).toMatchObject({ accepted: true });
-          await service.catchUp(Date.now() + 63 * 60_000);
-          expect(writes()).toEqual(
-            refusedWithProof ? ["session/resume", "session/resume"] : ["session/resume"],
-          );
-          if (refusedWithProof)
-            expect(
-              await recheckLocalWorker(
-                service,
-                { sessionId: leadId, deviceId: "agentkib-local-owner" },
-                sessionId,
-              ),
-            ).toEqual({ status: "verified", attachment: "resident" });
-          await f.finishTurn(String(independent.sessionId));
-          expect(queueContents()).toEqual(queued);
-        } finally {
-          await service.close();
-          await renewed.closeAsync();
-        }
+        expect(f.writes).toEqual(residentFrames);
+        if (state !== "revoked lease") await f.finishTurn(String(peer.sessionId));
         return;
       }
-      if (state.startsWith("resident ")) {
-        expect(await check()).toEqual({ status: "verified", attachment: "resident" });
+
+      // Only the independently authorized send can issue one resume and one prompt.
+      await f.finishTurn(String(peer.sessionId));
+      expect(await ordinaryControl("send")).toMatchObject({ accepted: true });
+      expect(
+        f.writes
+          .slice(residentFrames.length)
+          .filter(
+            ({ params, method }) =>
+              params.sessionId === nativeId &&
+              (method === "session/resume" || method === "session/prompt"),
+          )
+          .map(({ method }) => method),
+      ).toEqual(["session/resume", "session/prompt"]);
+      await f.finishTurn(sessionId);
+      expect(await check()).toEqual({ status: "verified", attachment: "resident" });
+      expect(f.binding(sessionId)).toEqual(binding);
+      expect(queueContents()).toEqual(queued);
+
+      if (state.startsWith("reattached ")) {
         f.replaceTrajectory(nativeId);
-        expect(await check()).toMatchObject({
-          status: "blocked",
-          blocker: { reason: "native-store-unverified" },
-        });
         const frames = [...f.writes];
         if (state.endsWith("settings read")) {
           expect(
@@ -5878,105 +5749,6 @@ it.each([
           );
         }
         expect(f.writes).toEqual(frames);
-        await f.finishTurn(String(peer.sessionId));
-        return;
-      }
-      if (state === "lost resume" || state === "settings mismatch") {
-        const reason = state === "lost resume" ? "repair-unconfirmed" : "settings-unverified";
-        const writes = () =>
-          f.writes.filter(
-            ({ params, method }) =>
-              params?.sessionId === nativeId &&
-              ["session/resume", "session/close", "session/prompt"].includes(method),
-          );
-        const after = writes().slice(
-          residentFrames.filter(
-            ({ params, method }) =>
-              params?.sessionId === nativeId &&
-              ["session/resume", "session/close", "session/prompt"].includes(method),
-          ).length,
-        );
-        expect(after.map(({ method }) => method)).toEqual(
-          state === "lost resume" ? ["session/resume"] : ["session/resume", "session/close"],
-        );
-        expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
-        if (state === "settings mismatch") {
-          const afterMismatch = [...f.writes];
-          expect(
-            await web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
-          ).toMatchObject({ available: false, reason: "control-outcome-unconfirmed" });
-          expect(await ordinaryControl("settings")).toMatchObject({
-            accepted: false,
-            reason: "control-outcome-unconfirmed",
-          });
-          expect(await ordinaryControl("send")).toMatchObject({
-            accepted: false,
-            reason: "control-outcome-unconfirmed",
-          });
-          expect(f.writes).toEqual(afterMismatch);
-        }
-        const count = writes().length;
-        await cold.catchUp(Date.now() + 90_000);
-        expect(writes()).toHaveLength(count);
-        if (state === "lost resume") {
-          f.suppressResume(undefined);
-          await f.finishTurn(String(peer.sessionId));
-          expect(f.confirmExit()).toBe(true);
-          const next = await web.sessionProviderCreate("antigravity", {
-            operation: "antigravity-create",
-            requestId: randomUUID(),
-            deviceId,
-            workspaceId,
-            prompt: "Next synthetic lease",
-          });
-          expect(next).toMatchObject({ accepted: true });
-          await cold.catchUp(Date.now() + 180_000);
-          expect(writes()).toHaveLength(count);
-          expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
-          await f.finishTurn(String(next.sessionId));
-        } else await f.finishTurn(String(peer.sessionId));
-        expect(queueContents()).toEqual(queued);
-        return;
-      }
-      if (state !== "verified") {
-        expect(f.writes).toEqual(residentFrames);
-        expect(await read()).toMatchObject({
-          status: "unavailable",
-          reason: "worker-state-unavailable",
-        });
-      } else {
-        expect(f.writes.slice(residentFrames.length)).toMatchObject([
-          { method: "session/resume", params: { sessionId: nativeId } },
-        ]);
-        expect(await read()).toMatchObject({
-          status: "idle",
-          role: { label: "Fixture role" },
-          queue: { paused: true },
-        });
-        expect(f.binding(sessionId)).toEqual(binding);
-        expect(await check()).toEqual({ status: "verified", attachment: "resident" });
-      }
-      expect(queueContents()).toEqual(queued);
-      if (state !== "revoked lease") {
-        expect(
-          await web.request({
-            operation: "live",
-            experimentalEnabled: true,
-            sessionId: peer.sessionId,
-          }),
-        ).toMatchObject({ status: "running" });
-        await f.finishTurn(String(peer.sessionId));
-        if (state === "verified") {
-          const afterRecovery = f.writes.length;
-          expect(await ordinaryControl("send")).toMatchObject({ accepted: true });
-          expect(
-            f.writes
-              .slice(afterRecovery)
-              .filter(({ params }) => params.sessionId === nativeId)
-              .map(({ method }) => method),
-          ).toEqual(["session/prompt"]);
-          await f.finishTurn(sessionId);
-        }
       }
     } finally {
       await cold.close();

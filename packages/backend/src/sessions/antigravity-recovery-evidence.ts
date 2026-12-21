@@ -9,9 +9,6 @@ export const antigravityRecoveryBlockReasons = [
   "derived-work-unverified",
   "first-write-unverified",
   "repair-unconfirmed",
-  "settings-unverified",
-  "antigravity-login-required",
-  "session-unavailable",
   "slot-startup-unverified",
   "connection-unverified",
 ] as const;
@@ -28,4 +25,4 @@ export type AntigravityRecoveryCheck =
       blocker: AntigravityRecoveryBlocker;
       evidence?: AntigravityUpgradeBlockers;
     }
-  | { status: "verified"; attachment: "resident" | "eligible-for-recovery" };
+  | { status: "verified"; attachment: "resident" | "eligible-for-send" };

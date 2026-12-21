@@ -9,7 +9,7 @@ const copies = {
     copied: "已复制原请求号",
     copyFailed: "无法复制原请求号",
     unknownBlocker: "工位所需的恢复证据尚未核实。",
-    eligible: "原连接已核实，等待接回。",
+    eligible: "核验通过，可在发送时接回原会话。",
     resident: "已确认会话连接。",
     oldBindingOutcome: "尚未核实旧任务的会话和原槽，也未确认旧工作已结束或失去写入权限。",
     waitingFor: "待核实的证据",
@@ -48,7 +48,7 @@ const copies = {
     copied: "已複製原請求編號",
     copyFailed: "無法複製原請求編號",
     unknownBlocker: "工位所需的恢復證據尚未核實。",
-    eligible: "原連線已核實，等待接回。",
+    eligible: "核驗通過，可在傳送時接回原對話。",
     resident: "已確認對話連線。",
     oldBindingOutcome: "尚未核實舊任務的對話和原槽，也未確認舊工作已結束或失去寫入權限。",
     waitingFor: "待核實的證據",
@@ -87,7 +87,7 @@ const copies = {
     copied: "Original request ID copied",
     copyFailed: "Unable to copy the original request ID",
     unknownBlocker: "The evidence needed to recover this worker is unconfirmed.",
-    eligible: "Original connection verified. Waiting to reconnect.",
+    eligible: "Verified. Sending can reconnect to the original session.",
     resident: "Session connection verified.",
     oldBindingOutcome:
       "The original session and slot are unverified. Earlier work may still be able to write.",
@@ -133,7 +133,7 @@ const copies = {
     copied: "元のリクエスト ID をコピーしました",
     copyFailed: "元のリクエスト ID をコピーできません",
     unknownBlocker: "この Worker の復旧に必要な証拠を確認できていません。",
-    eligible: "元の接続を確認しました。再接続を待っています。",
+    eligible: "確認済みです。送信時に元のセッションへ再接続できます。",
     resident: "セッションの接続を確認しました。",
     oldBindingOutcome:
       "前のタスクのセッションと元のスロットは未確認です。前の処理がまだ書き込める可能性があります。",
@@ -182,7 +182,8 @@ export function projectAgentRecoveryText(locale: string, value: unknown): string
   const copy = projectAgentRecoveryCopy(locale);
   if (value.status === "verified" && "attachment" in value) {
     if (value.attachment === "resident") return copy.resident;
-    if (value.attachment === "eligible-for-recovery") return copy.eligible;
+    if (value.attachment === "eligible-for-send" || value.attachment === "eligible-for-recovery")
+      return copy.eligible;
   }
   if (value.status !== "blocked") return undefined;
   const blocker = "blocker" in value ? value.blocker : undefined;

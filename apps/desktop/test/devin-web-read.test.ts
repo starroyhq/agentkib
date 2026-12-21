@@ -207,8 +207,18 @@ const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
 let pending = null;
 const options = (id) => {
   const declared = JSON.parse(read("declared-options") ?? "null");
-  const value = { mode: "accept-edits", model: "swe-2-high", ...(declared ? { thought_level: "high" } : {}), ...saved()[id] };
-  return Object.entries(value).map(([key, currentValue]) => ({ id: key, type: "select", currentValue, options: (declared?.[key] ?? []).map(value => ({ value, name: value })) }));
+  const value = { mode: "accept-edits", model: "swe-2-high", ...(declared && !read("variant-only") ? { thought_level: "high" } : {}), ...saved()[id] };
+  if (read("starting-speed")) value.speed ??= read("starting-speed");
+  const preferredModel = read("preferred-model");
+  return Object.entries(value).map(([key, currentValue]) => ({
+    id: key,
+    type: "select",
+    currentValue,
+    ...(key === "model" && preferredModel ? { defaultValue: preferredModel } : {}),
+    ...(declared?.[key] !== undefined
+      ? { options: declared[key].map(value => ({ value, name: value })) }
+      : {}),
+  }));
 };
 function finish(result) {
   if (!pending) return;
@@ -270,6 +280,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
   if (method === "session/new") return send({ jsonrpc: "2.0", id, result: { sessionId: read("new-session-id") ?? "new-otter", configOptions: options("") } });
   if (method === "session/load") { append("resume.log", params.sessionId); return send({ jsonrpc: "2.0", id, result: { configOptions: options(params.sessionId) } }); }
   if (method === "session/set_config_option") {
+    append("config-writes.log", params.configId + "=" + params.value);
     const confirmation = read("mode-confirmation");
     if (params.configId === "model" && confirmation === "stale") {
       const all = saved();
@@ -290,15 +301,34 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       return send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } });
     const all = saved(); all[params.sessionId] = { ...all[params.sessionId], [params.configId]: params.value };
     fs.writeFileSync(file("acp-sessions.json"), JSON.stringify(all));
+    if (params.configId === "model" && read("model-ack-only"))
+      return send({ jsonrpc: "2.0", id, result: {} });
+    const modelConflict = read("model-conflict");
+    if (params.configId === "thought_level" && modelConflict && modelConflict !== "omits") {
+      all[params.sessionId].model = "other-model";
+      fs.writeFileSync(file("acp-sessions.json"), JSON.stringify(all));
+    }
+    if (params.configId === "speed" && modelConflict === "returns") {
+      all[params.sessionId].model = "swe-2-high";
+      fs.writeFileSync(file("acp-sessions.json"), JSON.stringify(all));
+    }
     if (params.configId === "model") append("models.log", params.value);
     if (params.configId === "thought_level") append("efforts.log", params.value);
     if (params.configId === "mode") append("permissions.log", names[params.value] ?? params.value);
-    return send({ jsonrpc: "2.0", id, result: { configOptions: options(params.sessionId) } });
+    const configOptions = options(params.sessionId);
+    return send({ jsonrpc: "2.0", id, result: {
+      configOptions: params.configId === "thought_level" && modelConflict === "omits"
+        ? configOptions.filter(option => option.id !== "model")
+        : configOptions,
+    } });
   }
   if (method === "session/cancel") return finish({ result: { stopReason: "cancelled" } });
   if (method === "session/prompt") {
     const text = (params.prompt ?? []).map((block) => block.text ?? "").join("");
     append("prompt-blocks.log", JSON.stringify(params.prompt));
+    append("prompt-settings.log", JSON.stringify(Object.fromEntries(
+      options(params.sessionId).map(option => [option.id, option.currentValue]),
+    )));
     append("prompts.log", text);
     if (read("echo-user-prompts")) {
       const messageId = require("node:crypto").randomUUID();
@@ -1978,6 +2008,333 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     },
   );
 
+  it("marks cold Devin model options for confirmation without loading a session", async () => {
+    const f = fixture();
+    offerSwe21(f);
+    const available = { available: true, verification: "on-use" };
+    const expected = {
+      models: expect.arrayContaining([
+        expect.objectContaining({ id: "swe-2.1", availability: available }),
+      ]),
+    };
+
+    expect(await f.web.devinOptions()).toMatchObject(expected);
+    expect(
+      await f.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.id }),
+    ).toMatchObject(expected);
+    expect(f.log("initialize.log")).toBe("");
+    expect(f.log("resume.log")).toBe("");
+    expect(f.log("models.log")).toBe("");
+    expect(f.log("prompts.log")).toBe("");
+  });
+
+  it.each([
+    { extra: "swe-2-1-priority", target: "swe-2-1-medium", preferred: false, ambiguous: false },
+    { extra: "swe-2-1-high", target: "swe-2-1-high", preferred: false, ambiguous: true },
+    { extra: "swe-2-1-high", target: "swe-2-1-high", preferred: true, ambiguous: false },
+  ])(
+    "projects observed Devin entry points for $extra with preferred=$preferred",
+    async ({ extra, target, preferred, ambiguous }) => {
+      const f = fixture();
+      offerSwe21(f, extra);
+      if (preferred) writeFileSync(path.join(f.root, "bin", "preferred-model"), target);
+      const available = { available: true, verification: "on-use" };
+      const read = () =>
+        f.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.id });
+
+      await runTurn(f, () => f.send("Observe native options"));
+      expect(await read()).toMatchObject({
+        nextTurnModelAvailability: { available: true, verification: "prechecked" },
+        models: expect.arrayContaining([
+          expect.objectContaining({
+            id: "swe-2.1",
+            availability: ambiguous ? { available: false, reason: "model-ambiguous" } : available,
+          }),
+          ...(ambiguous ? [expect.objectContaining({ id: target, availability: available })] : []),
+        ]),
+      });
+      expect(f.log("initialize.log")).toBe("initialize\n");
+      expect(f.log("resume.log")).toBe("brisk-otter\n");
+      expect(f.log("models.log")).toBe("");
+
+      const choice = ambiguous ? { model: target } : { model: "swe-2.1", effort: "max" };
+      expect(await f.control("settings", choice)).toMatchObject({ accepted: true });
+      await runTurn(f, () => f.send("Use the available entry"));
+      expect(f.log("models.log")).toBe(`${target}\n`);
+      expect(f.log("efforts.log")).toBe(ambiguous ? "" : "max\n");
+      expect(f.log("prompts.log")).toBe("Observe native options\nUse the available entry\n");
+      expect(f.log("resume.log")).toBe("brisk-otter\nbrisk-otter\n");
+    },
+  );
+
+  it("blocks only the unsupported Devin variant combination", async () => {
+    const f = fixture();
+    const choices = ["swe-2-high", "swe-2-high-fast", "swe-2-max"];
+    f.models([{ slug: "swe-2", variants: choices.map((model_uid) => ({ model_uid })) }]);
+    writeFileSync(path.join(f.root, "bin", "variant-only"), "1");
+    writeFileSync(path.join(f.root, "bin", "declared-options"), JSON.stringify({ model: choices }));
+
+    await runTurn(f, () => f.send("Observe variant choices"));
+    expect(
+      await f.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.id }),
+    ).toMatchObject({
+      models: [
+        {
+          id: "swe-2",
+          availability: { available: true, verification: "prechecked" },
+          blockedSelections: [
+            { effort: "max", serviceTierId: "fast", reason: "combination-unsupported" },
+          ],
+        },
+      ],
+    });
+    expect(
+      await f.control("settings", { model: "swe-2", effort: "high", serviceTier: "fast" }),
+    ).toMatchObject({
+      accepted: true,
+    });
+    await runTurn(f, () => f.send("Use the offered combination"));
+    expect(f.log("models.log")).toBe("swe-2-high-fast\n");
+    expect(f.log("prompts.log")).toBe("Observe variant choices\nUse the offered combination\n");
+  });
+
+  it("does not try an exact Devin model when ACP explicitly offers no choices", async () => {
+    const f = fixture();
+    const target = "fixture-thinking";
+    f.models([{ slug: "fixture-family", variants: [{ model_uid: target }] }]);
+    writeFileSync(path.join(f.root, "bin", "declared-options"), JSON.stringify({ model: [] }));
+
+    writeFileSync(
+      path.join(f.root, "devin-session-settings.json"),
+      JSON.stringify({ "brisk-otter": { model: target } }),
+    );
+    expect(await f.send("Keep this unsent")).toMatchObject({
+      accepted: false,
+      reason: "unsupported-model",
+      controlOutcome: "not-dispatched",
+    });
+    expect(
+      await f.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.id }),
+    ).toMatchObject({
+      nextTurnModelAvailability: { available: false, reason: "model-not-offered" },
+    });
+    expect(f.log("resume.log")).toBe("brisk-otter\n");
+    expect(f.log("models.log")).toBe("");
+    expect(f.log("prompts.log")).toBe("");
+  });
+
+  describe("O-01 Devin setup evidence", () => {
+    type Fixture = ReturnType<typeof fixture>;
+    const writeFixture = (f: Fixture, name: string, value = "1") =>
+      writeFileSync(path.join(f.root, "bin", name), value);
+    const readSettings = (f: Fixture) =>
+      f.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.id });
+    const observe = (f: Fixture) => runTurn(f, () => f.send("Observe setup evidence"));
+    const prompts = (f: Fixture) =>
+      f
+        .log("prompt-settings.log")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    const configure = (f: Fixture, declared: Record<string, string[]>) =>
+      writeFixture(f, "declared-options", JSON.stringify(declared));
+
+    it.each(["offered", "excluded", "undeclared"] as const)(
+      "preserves the exact Thinking target when candidates are %s",
+      async (mode) => {
+        const f = fixture();
+        const current = "swe-2-high";
+        const target = "swe-2-thinking";
+        f.models([
+          { slug: "swe-2", variants: [current, target].map((model_uid) => ({ model_uid })) },
+        ]);
+        if (mode !== "undeclared")
+          configure(f, {
+            model: mode === "offered" ? [current, target] : [current],
+            thought_level: ["high"],
+          });
+        await observe(f);
+        const availability =
+          mode === "excluded"
+            ? { available: false, reason: "model-not-offered" }
+            : { available: true, verification: "on-use" };
+        expect.soft(await readSettings(f)).toMatchObject({
+          models: expect.arrayContaining([expect.objectContaining({ id: target, availability })]),
+        });
+        expect(await f.control("settings", { model: target })).toMatchObject({ accepted: true });
+        if (mode === "excluded") {
+          expect(await f.send("Send using Thinking")).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "unsupported-model",
+          });
+          expect(f.log("config-writes.log")).toBe("");
+          expect(prompts(f)).toHaveLength(1);
+        } else {
+          await runTurn(f, () => f.send("Send using Thinking"));
+          expect(f.log("config-writes.log")).toBe(`model=${target}\n`);
+          expect(prompts(f)).toHaveLength(2);
+          expect(prompts(f).at(-1)).toMatchObject({ model: target });
+        }
+      },
+    );
+
+    it.each([false, true])(
+      "keeps setting evidence scoped after a model ACK-only reply=%s",
+      async (bare) => {
+        const f = fixture();
+        offerSwe21(f);
+        if (bare) writeFixture(f, "model-ack-only");
+        await observe(f);
+        expect(await f.control("settings", { model: "swe-2.1", effort: "max" })).toMatchObject({
+          accepted: true,
+        });
+        if (bare) {
+          expect.soft(await f.send("Use max")).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "unsupported-effort",
+          });
+          expect(f.log("config-writes.log")).toBe("model=swe-2-1-medium\n");
+          expect(prompts(f)).toHaveLength(1);
+        } else {
+          await runTurn(f, () => f.send("Use max"));
+          expect(f.log("config-writes.log")).toBe("model=swe-2-1-medium\nthought_level=max\n");
+          expect(prompts(f).at(-1)).toMatchObject({
+            model: "swe-2-1-medium",
+            thought_level: "max",
+          });
+        }
+      },
+    );
+
+    it.each(["none", "omits", "stays", "returns"] as const)(
+      "stops at the first contradictory model readback (%s)",
+      async (effect) => {
+        const f = fixture();
+        f.models([
+          {
+            slug: "swe-2",
+            variants: ["swe-2-high", "swe-2-medium"].map((model_uid) => ({ model_uid })),
+          },
+        ]);
+        writeFixture(f, "starting-speed", "standard");
+        configure(f, {
+          model: ["swe-2-high", "other-model"],
+          thought_level: ["high", "medium"],
+          speed: ["standard", "fast"],
+        });
+        if (effect !== "none") writeFixture(f, "model-conflict", effect);
+        await observe(f);
+        expect(
+          await f.control("settings", { model: "swe-2", effort: "medium", serviceTier: "fast" }),
+        ).toMatchObject({ accepted: true });
+        if (effect === "none" || effect === "omits") {
+          await runTurn(f, () => f.send("Use fast"));
+          expect(f.log("config-writes.log")).toBe("thought_level=medium\nspeed=fast\n");
+          expect(prompts(f).at(-1)).toMatchObject({
+            model: "swe-2-high",
+            thought_level: "medium",
+            speed: "fast",
+          });
+        } else {
+          expect.soft(await f.send("Use fast")).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "unsupported-model",
+          });
+          expect.soft(f.log("config-writes.log")).toBe("thought_level=medium\n");
+          expect(prompts(f)).toHaveLength(1);
+        }
+      },
+    );
+
+    it.each(["unavailable", "standard", "omit"] as const)(
+      "distinguishes clearing the speed from inheriting fast (%s)",
+      async (mode) => {
+        const f = fixture();
+        f.models([
+          {
+            slug: "swe-2",
+            variants: ["swe-2-high", "swe-2-medium"].map((model_uid) => ({ model_uid })),
+          },
+        ]);
+        writeFixture(f, "starting-speed", "fast");
+        configure(f, {
+          model: ["swe-2-high"],
+          thought_level: ["high", "medium"],
+          speed: mode === "standard" ? ["standard", "fast"] : ["fast"],
+        });
+        await observe(f);
+        const state = (await readSettings(f)) as {
+          models: { id: string; blockedSelections?: unknown[] }[];
+        };
+        const row = state.models.find(({ id }) => id === "swe-2");
+        expect(row).toBeDefined();
+        const standardWithMedium = {
+          effort: "medium",
+          serviceTierId: null,
+          reason: "combination-unsupported",
+        };
+        if (mode === "standard")
+          expect(row?.blockedSelections ?? []).not.toContainEqual(standardWithMedium);
+        else expect.soft(row?.blockedSelections).toContainEqual(standardWithMedium);
+        expect(
+          await f.control("settings", {
+            model: "swe-2",
+            effort: "medium",
+            ...(mode === "omit" ? {} : { serviceTier: null }),
+          }),
+        ).toMatchObject({ accepted: true });
+        if (mode === "unavailable") {
+          expect(await f.send("Apply speed selection")).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "unsupported-service-tier",
+          });
+          expect.soft(f.log("config-writes.log")).toBe("");
+          expect(prompts(f)).toHaveLength(1);
+        } else {
+          await runTurn(f, () => f.send("Apply speed selection"));
+          expect(prompts(f)).toHaveLength(2);
+          expect(prompts(f).at(-1)).toMatchObject({
+            thought_level: "medium",
+            speed: mode === "standard" ? "standard" : "fast",
+          });
+        }
+      },
+    );
+
+    it.each([false, true])(
+      "keeps an inherited model without adding an unoffered choice, offered=%s",
+      async (offered) => {
+        const f = fixture();
+        const current = "swe-2-high";
+        f.models([
+          { slug: "next", variants: [{ model_uid: "next-high" }] },
+          ...(offered ? [{ slug: "swe-2", variants: [{ model_uid: current }] }] : []),
+        ]);
+        configure(f, {
+          model: offered ? [current, "next-high"] : ["next-high"],
+          thought_level: ["high"],
+        });
+        vi.spyOn(f.readers, "devinSessionModel").mockReturnValue(current);
+        await observe(f);
+        const state = (await readSettings(f)) as {
+          models: { id: string; availability?: { available: boolean } }[];
+        };
+        const row = state.models.find(({ id }) => id === "swe-2");
+        expect.soft(!!row && row.availability?.available !== false).toBe(offered);
+        expect(state).toMatchObject({ nextTurnModelAvailability: { available: true } });
+        await runTurn(f, () => f.send("Keep the inherited model"));
+        expect(f.log("config-writes.log")).toBe("");
+        expect(prompts(f)).toHaveLength(2);
+        expect(prompts(f).at(-1)).toMatchObject({ model: current });
+      },
+    );
+  });
+
   it.each(["new settings", "legacy file"])(
     "uses the separate ACP thought level from %s",
     async (source) => {
@@ -2089,6 +2446,7 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
           efforts: ["low", "high"],
           serviceTierIds: ["fast"],
           maxContextTokens: 1_000_000,
+          availability: { available: true, verification: "on-use" },
           variants: expect.any(Array),
         },
         expect.objectContaining({ id: "claude-opus-4-6-thinking-1m", maxContextTokens: 1_000_000 }),

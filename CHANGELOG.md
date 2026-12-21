@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.40.1
+
+### English
+
+- Fixed a Devin draft staying in the composer after the host confirmed it was accepted. A late receipt clears the matching draft and preserves any edits you made while waiting.
+- Worker reports appear as report cards when delivery is confirmed or the report is linked to its native message, even if the conversation has already been loaded.
+- Antigravity directory diagnostics distinguish a failed or partial read from a successful one. Temporary failures are retried with a delay.
+- On desktop and paired Web, the outgoing queue explains when the host cannot show it and offers a retry when a read temporarily fails. The resume action uses the current queue state.
+- After upgrading, AgentKib keeps unconfirmed Antigravity work on record and blocks new writes in affected sessions while that work remains unresolved. A request confirmed as unsent stays unsent if the same request is retried, even after the block clears. When an Antigravity shared process exits, AgentKib can release its slot once the exit and ownership are confirmed.
+- Select text in a conversation to quote it in your draft on desktop or paired Web. The desktop Worker drawer and the activity and tool-call rows now animate when expanded or collapsed. The desktop accent color keeps your indigo selection across restarts.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0401).
+
+### 简体中文
+
+- 修复 Devin 确认受理后原稿仍留在输入框的问题。迟到的回执会清除与该请求匹配的原稿，并保留等待期间的新编辑。
+- Worker 汇报的投递或原生消息关联得到确认后，已打开的会话也能显示汇报卡片。
+- Antigravity 目录诊断区分读取失败、部分可用与完整读取。临时读取失败会延后重试。
+- 桌面和配对 Web 的待发队列会说明宿主何时无法提供队列，临时读取失败时可以重试。恢复操作依据当前队列状态。
+- 升级后，AgentKib 保留尚未确认的 Antigravity 工作记录。在旧工作结清前，受影响的会话会拦住新的写入。已明确未发送的请求即使在解除阻塞后用原号重试，也不会再次派发。共享进程退出后，AgentKib 核实退出与归属即可释放原槽位。
+- 桌面和配对 Web 支持选中会话正文并引用到草稿。桌面 Worker 抽屉、消息里的执行过程和工具调用行展开收起时都有过场动画。桌面靛紫主题色在重启后仍能保留。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0401)。
+
+### 繁體中文
+
+- 修正 Devin 確認受理後，原稿仍停留在輸入框的問題。延遲到達的回執會清除與該請求相符的原稿，並保留等待期間的新編輯。
+- Worker 回報的投遞或原生訊息關聯獲得確認後，已開啟的對話也會顯示回報卡片。
+- Antigravity 目錄診斷能區分讀取失敗、部分可用與完整讀取。暫時讀取失敗時會延後重試。
+- 桌面版和配對 Web 的待傳送佇列會說明主機何時無法提供佇列，暫時讀取失敗時可以重試。恢復操作依據目前的佇列狀態。
+- 升級後，AgentKib 會保留尚未確認的 Antigravity 工作記錄。舊工作結清前，受影響的對話會擋下新的寫入。已確認未傳送的請求即使在解除阻擋後以原請求重試，也不會再次派工。共享程序結束後，AgentKib 確認程序已結束且歸屬相符，即可釋放原先的槽位。
+- 桌面版和配對 Web 可選取對話文字並引用到草稿。桌面 Worker 抽屜、訊息中的執行過程和工具呼叫列展開或收合時都有轉場動畫。桌面靛紫主題色在重新啟動後仍會保留。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0401)。
+
+### 日本語
+
+- Devin が送信を受理した後も、入力欄に元の下書きが残る問題を修正しました。受理通知が遅れて届いた場合は、そのリクエストと一致する下書きだけが消去され、待っている間の編集は保持されます。
+- Worker の報告の配信、または元のメッセージとの関連付けが確認されると、すでに開いている会話にも報告カードが表示されます。
+- Antigravity のセッション一覧の診断で、読み込み失敗、一部のみ取得、全件取得を区別します。一時的な失敗が起きた場合は、間隔を空けて再試行します。
+- デスクトップ版とペアリング済み Web では、ホストから送信待ちキューを取得できないときに理由を表示し、一時的な読み込み失敗の場合は再試行できます。再開操作には現在のキューの状態が使われます。
+- アップグレード後も未確認の Antigravity の処理記録を保持し、処理結果が確定するまで対象の会話への新規書き込みを止めます。未送信と確認されたリクエストは、制限の解除後に同じリクエストを再試行しても再送されません。共有プロセスの終了と所有者を確認できた場合は、使用していた枠を解放します。
+- デスクトップ版とペアリング済み Web で、会話内のテキストを選択して下書きに引用できます。デスクトップの Worker ドロワーと、メッセージ内の実行過程やツール呼び出しの開閉にアニメーションを追加しました。再起動後もデスクトップのインディゴのテーマカラーが保持されます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0401)をご覧ください。
+
 ## 0.40.0
 
 ### English

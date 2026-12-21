@@ -47,6 +47,12 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0401"></a>
+
+### Updating to 0.40.1
+
+Use the normal desktop update path. Let important Antigravity turns finish before quitting for the update. If an Antigravity session shows an unconfirmed result after restart, check the original conversation before sending again. Work that is still unconfirmed can block new writes in the affected session.
+
 <a id="updating-to-0400"></a>
 
 ### Updating to 0.40.0
@@ -323,6 +329,12 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0401"></a>
+
+### 更新至 0.40.1
+
+按常规桌面升级路径更新。退出安装前，先等 Antigravity 的重要轮次结束。重启后若会话显示结果未确认，请先查看原会话再决定是否发送。旧工作仍未确认时，受影响的会话可能暂时无法写入。
 
 <a id="更新至-0400"></a>
 

@@ -1,0 +1,254 @@
+// @vitest-environment node
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { expect, it, onTestFinished } from "vitest";
+import { readAntigravityUpgradeBlockers } from "../../../packages/backend/src/agents/antigravity/upgrade-blocker-evidence";
+import {
+  claimManagedCommand,
+  openManagedLedger,
+  dispatchManagedCommand,
+  finishManagedCommand,
+  withManagedLedgerReader,
+} from "../../../packages/backend/src/managed-ledger";
+import {
+  registerSharedManagedBinding,
+  retireManagedBinding,
+} from "../../../packages/backend/src/sessions/managed-bindings";
+import {
+  activateSharedSlotLease,
+  beginSharedSlotLease,
+} from "../../../packages/backend/src/sessions/shared-slot-leases";
+
+const oldBoot = "old-boot";
+const device = "original-device";
+const allGaps = [
+  "execution-identity",
+  "parent-terminal",
+  "descendant-write-rights",
+  "startup-no-revival",
+  "resume-no-revival",
+];
+
+function fixture() {
+  const dataDir = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-blocker-evidence-")));
+  onTestFinished(() => rmSync(dataDir, { recursive: true, force: true }));
+  const host = { dataDir, runtimeBootId: "current-boot" };
+  const reservation = beginSharedSlotLease(
+    dataDir,
+    {
+      authBase: dataDir,
+      slotId: "fixture-slot",
+      bindingHostId: "binding-host",
+      hostInstanceId: "fixture-instance",
+    },
+    1,
+  );
+  if (reservation.status !== "reserved") throw Error("fixture lease unavailable");
+  const lease = reservation.lease;
+  expect(
+    activateSharedSlotLease(dataDir, lease, { pid: 100, pgid: 100, startTime: "synthetic" }, 2),
+  ).toBe(true);
+  const recorded = registerSharedManagedBinding(
+    dataDir,
+    {
+      sessionId: "worker-session",
+      nativeId: "native-session",
+      workspaceId: "workspace",
+      slotId: lease.slotId,
+      provider: "antigravity",
+      storageScope: "shared-slot",
+      ownershipMode: "agentkib-managed",
+      hostId: lease.bindingHostId,
+      verifiedCwd: dataDir,
+      workspaceRoot: dataDir,
+    },
+    lease,
+    3,
+  );
+  if (recorded.status !== "created") throw Error("fixture binding unavailable");
+  const binding = recorded.binding;
+  const agyLease = {
+    bindingHostId: binding.hostId,
+    bindingCreatedAt: binding.createdAt,
+    hostInstanceId: lease.hostInstanceId,
+    leaseEpoch: lease.leaseEpoch,
+    slotId: binding.slotId,
+  };
+
+  function insert(
+    evidence: Record<string, unknown> = {},
+    receipt: Record<string, unknown> | null = {},
+    target: "binding" | "create" | "other" = "binding",
+  ) {
+    const requestId = randomUUID();
+    const rowSessionId = {
+      binding: binding.sessionId,
+      create: `antigravity-create:${requestId}`,
+      other: "another-session",
+    }[target];
+    claimManagedCommand(dataDir, requestId, rowSessionId, requestId, device, {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: binding.workspaceId,
+      runtimeBootId: oldBoot,
+      ...evidence,
+    });
+    if (receipt === null) dispatchManagedCommand(dataDir, requestId);
+    else
+      finishManagedCommand(dataDir, requestId, {
+        requestId,
+        sessionId: target === "create" ? undefined : rowSessionId,
+        runtimeBootId: oldBoot,
+        accepted: true,
+        completed: false,
+        ...receipt,
+      });
+    return requestId;
+  }
+
+  return { host, binding, agyLease, insert };
+}
+
+it("lists each old acceptance and exposes its original receipt only to that device", () => {
+  const { host, binding, insert } = fixture();
+  const first = insert({ internalTrace: "private evidence" });
+  const second = insert(
+    { nativeId: binding.nativeId },
+    { completed: true, reply: "private reply" },
+  );
+  const read = () =>
+    withManagedLedgerReader(host.dataDir, (database) =>
+      database.prepare("SELECT * FROM managed_commands ORDER BY rowid").all(),
+    );
+  const before = read();
+  const exact = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: device });
+  expect(exact.status).toBe("readable");
+  expect(exact.waitFor).toEqual(allGaps);
+  expect(exact.blockers).toEqual(
+    [first, second].map((receiptRequestId, index) => ({
+      ordinal: index + 1,
+      receiptRequestId,
+      operation: "send",
+      attribution: "binding",
+      acceptance: "accepted",
+      source: "unattributed",
+      hostTerminal: "missing",
+      missing: allGaps,
+    })),
+  );
+  const other = JSON.stringify(
+    readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: "unrelated-device" }),
+  );
+  for (const privateValue of [first, second, "private evidence", "private reply", binding.nativeId])
+    expect(other).not.toContain(privateValue);
+  expect(read()).toEqual(before);
+});
+
+it.each([
+  ["verified", ["descendant-write-rights", "startup-no-revival", "resume-no-revival"]],
+  ["wrong lease", allGaps],
+  ["stale timestamp", allGaps],
+  ["remote error", allGaps.slice(1)],
+] as const)("only a scoped native terminal can close the parent gap (%s)", (shape, expected) => {
+  const { host, binding, agyLease, insert } = fixture();
+  insert({
+    nativeId: binding.nativeId,
+    agyLease: shape === "wrong lease" ? { ...agyLease, bindingCreatedAt: 1 } : agyLease,
+    agyPromptTerminal: {
+      rpcId: "42",
+      outcome: shape === "remote error" ? "failed" : "completed",
+      at: shape === "stale timestamp" ? 2 : 100,
+    },
+  });
+  const report = readAntigravityUpgradeBlockers(host, binding);
+  expect(report.blockers).toHaveLength(1);
+  expect(report.blockers[0]?.missing).toEqual(expected);
+  expect(report.waitFor).toEqual(expected);
+});
+
+it("distinguishes resolved queue bookkeeping and exact zero-write from possible dispatch", () => {
+  const { host, binding, insert } = fixture();
+  insert({ operation: "queue-add" }, { completed: true });
+  const noWrite = { accepted: false, completed: false, controlOutcome: "not-dispatched" };
+  insert({}, noWrite);
+  insert({ runtimeBootId: host.runtimeBootId }, null);
+  insert({ workspaceId: "other-workspace" });
+  insert({}, {}, "other");
+  const contradiction = insert({ turnId: "possible-native-write" }, noWrite);
+  const wrongReceipt = insert({}, { ...noWrite, requestId: "wrong-request" });
+  const dispatched = insert({}, null);
+  const report = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: device });
+  expect(
+    report.blockers.map(({ receiptRequestId, acceptance }) => ({ receiptRequestId, acceptance })),
+  ).toEqual([
+    { receiptRequestId: contradiction, acceptance: "possibly-dispatched" },
+    { receiptRequestId: undefined, acceptance: "unverified" },
+    { receiptRequestId: undefined, acceptance: "possibly-dispatched" },
+  ]);
+  expect(JSON.stringify(report)).not.toContain(wrongReceipt);
+  expect(JSON.stringify(report)).not.toContain(dispatched);
+});
+
+it("keeps workspace-only creates unidentifiable and verifies current ownership in the snapshot", () => {
+  const { host, binding, insert } = fixture();
+  const unlocated = insert({ operation: "create" }, {}, "create");
+  const report = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: device });
+  expect(report.blockers).toMatchObject([{ ordinal: 1, operation: "create", missing: allGaps }]);
+  expect(JSON.stringify(report)).not.toContain(unlocated);
+  expect(
+    readAntigravityUpgradeBlockers(host, binding, {
+      assignment: { leadId: "missing-lead", laneId: "missing-lane" },
+    }),
+  ).toMatchObject({ status: "unavailable", problem: "assignment-unverified" });
+  expect(retireManagedBinding(host.dataDir, binding, 4).status).toBe("retired");
+  expect(readAntigravityUpgradeBlockers(host, binding)).toEqual({
+    status: "unavailable",
+    problem: "binding-unverified",
+    blockers: [],
+    waitFor: [],
+  });
+});
+
+it("keeps unscoped damage visible without disclosing putative receipt IDs", () => {
+  const { host, binding, insert } = fixture();
+  const damaged = insert();
+  const database = openManagedLedger(host.dataDir, true)!;
+  try {
+    database.prepare("UPDATE managed_commands SET evidence='{' WHERE request_id=?").run(damaged);
+  } finally {
+    database.close();
+  }
+  const report = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: device });
+  expect(report.blockers).toMatchObject([{ acceptance: "unverified", missing: allGaps }]);
+  expect(JSON.stringify(report)).not.toContain(damaged);
+  expect(readAntigravityUpgradeBlockers(host, { ...binding, createdAt: 1 })).toMatchObject({
+    status: "unavailable",
+    problem: "binding-unverified",
+  });
+});
+
+it("distinguishes a bounded report from an empty and complete command inspection", () => {
+  const { host, binding, insert } = fixture();
+  expect(readAntigravityUpgradeBlockers(host, binding)).toEqual({
+    status: "readable",
+    blockers: [],
+    waitFor: [],
+  });
+  const template = insert();
+  const database = openManagedLedger(host.dataDir, true)!;
+  try {
+    database
+      .prepare(`INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,
+      claim_version,device_id,evidence)
+      SELECT CAST(s.value AS TEXT),session_id,fingerprint,phase,result,claim_version,device_id,evidence
+      FROM managed_commands, json_each(?) s WHERE request_id=?`)
+      .run(JSON.stringify(Array.from({ length: 256 }, () => randomUUID())), template);
+  } finally {
+    database.close();
+  }
+  const report = readAntigravityUpgradeBlockers(host, binding);
+  expect(report).toMatchObject({ status: "truncated", waitFor: allGaps });
+  expect(report.blockers).toHaveLength(256);
+});

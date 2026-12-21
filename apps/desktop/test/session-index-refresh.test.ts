@@ -1040,6 +1040,127 @@ describe("cached directory refresh", () => {
     expect(attempts()).toBe(3);
     expect(f.index.incompleteSources(["workspace"])).toEqual([]);
   });
+  it("keeps Antigravity coverage, current attempt and failure evidence independent", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const agent = antigravityAgent;
+    const initialSuccess = "2026-01-01T12:00:00Z";
+    const recovery = "2026-01-01T12:00:15Z";
+    vi.setSystemTime(Date.parse(initialSuccess));
+    const started = Promise.withResolvers<void>();
+    const partial = Promise.withResolvers<NativeListing>();
+    let read = async (): Promise<NativeListing> => ({
+      sessions: [native(agent, "cached")],
+      incomplete: false,
+    });
+    const f = fixture(async (source) =>
+      source === agent ? read() : { sessions: [], incomplete: false },
+    );
+    const state = () =>
+      f.index.catalogSourceStates(["workspace"]).find((source) => source.agent === agent);
+    const scan = () => f.index.refreshSource("workspace", agent);
+    const trace = () =>
+      localRuntimeRequestResult(
+        { method: RUNTIME_METHODS.sessionRequest, operation: "catalog" },
+        {
+          result: {
+            complete: f.index.complete(["workspace"]),
+            taskSummarySourceCoverage: {
+              indexEnabled: true,
+              managedComplete: true,
+              sources: f.index.catalogSources(["workspace"]),
+              sourceStates: f.index.catalogSourceStates(["workspace"]),
+            },
+          },
+        },
+      );
+    expect(state()).toMatchObject({
+      state: "not-scanned",
+      lastSuccessAt: null,
+      attempt: null,
+      failureReasons: [],
+    });
+
+    await scan();
+    expect(state()).toMatchObject({
+      state: "complete",
+      lastSuccessAt: initialSuccess,
+      attempt: "complete",
+      failureReasons: [],
+    });
+
+    read = () => {
+      started.resolve();
+      return partial.promise;
+    };
+    const scanning = scan();
+    await started.promise;
+    try {
+      expect(state()).toMatchObject({
+        state: "refreshing",
+        lastSuccessAt: initialSuccess,
+        attempt: "refreshing",
+        failureReasons: [],
+      });
+    } finally {
+      partial.resolve({
+        sessions: [],
+        incomplete: true,
+        sourceState: "list-partial",
+        issues: [{ code: REMOTE_ERROR_CODES.antigravityAcpList, scope: "source" }],
+      });
+      await scanning;
+    }
+    expect(state()).toMatchObject({
+      state: "list-partial",
+      lastSuccessAt: initialSuccess,
+      attempt: "list-partial",
+      failureReasons: [REMOTE_ERROR_CODES.antigravityAcpList],
+    });
+    expect(f.store.list("workspace").map(({ title }) => title)).toEqual(["cached"]);
+
+    read = async () => {
+      throw new BackendTaskError("queue-full");
+    };
+    await scan();
+    expect(state()).toMatchObject({
+      lastSuccessAt: initialSuccess,
+      attempt: "read-failed",
+      failureReasons: [REMOTE_ERROR_CODES.queueFull],
+    });
+
+    const failedTrace = {
+      stage: "runtime-dispatch",
+      outcome: "partial",
+      reason: REMOTE_ERROR_CODES.queueFull,
+    };
+    expect(trace()).toEqual(failedTrace);
+
+    f.index.invalidate();
+    expect(state()).toMatchObject({
+      state: "stale",
+      lastSuccessAt: initialSuccess,
+      attempt: null,
+      failureReasons: [REMOTE_ERROR_CODES.queueFull],
+    });
+
+    expect(trace()).toEqual(failedTrace);
+
+    read = async () => {
+      throw new Error("fixture source failure");
+    };
+    await scan();
+    expect(trace()).toEqual({ ...failedTrace, reason: REMOTE_ERROR_CODES.sourceUnavailable });
+
+    vi.setSystemTime(Date.parse(recovery));
+    read = async () => ({ sessions: [], incomplete: false });
+    expect(await scan()).toEqual([]);
+    expect(state()).toMatchObject({
+      state: "complete",
+      lastSuccessAt: recovery,
+      attempt: "complete",
+      failureReasons: [],
+    });
+  });
   it("backs off an incomplete Antigravity list while preserving its specific source state", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     let available = false;
@@ -1058,11 +1179,13 @@ describe("cached directory refresh", () => {
 
     await refresh();
     expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(1);
-    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual({
-      workspaceId: "workspace",
-      agent: "antigravity",
-      state: "writer-refused",
-    });
+    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual(
+      expect.objectContaining({
+        workspaceId: "workspace",
+        agent: "antigravity",
+        state: "writer-refused",
+      }),
+    );
 
     await refresh();
     expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(1);
@@ -1070,11 +1193,13 @@ describe("cached directory refresh", () => {
     available = true;
     await refresh();
     expect(list.mock.calls.filter(([agent]) => agent === antigravityAgent)).toHaveLength(2);
-    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual({
-      workspaceId: "workspace",
-      agent: "antigravity",
-      state: "complete",
-    });
+    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual(
+      expect.objectContaining({
+        workspaceId: "workspace",
+        agent: "antigravity",
+        state: "complete",
+      }),
+    );
   });
   it("keeps an optional Antigravity source unscanned instead of claiming complete coverage", async () => {
     const list = vi.fn(async (agent: SessionAgent): Promise<NativeListing> =>
@@ -1086,11 +1211,13 @@ describe("cached directory refresh", () => {
 
     await f.index.refresh({ workspaceId: "workspace" });
 
-    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual({
-      workspaceId: "workspace",
-      agent: "antigravity",
-      state: "not-scanned",
-    });
+    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual(
+      expect.objectContaining({
+        workspaceId: "workspace",
+        agent: "antigravity",
+        state: "not-scanned",
+      }),
+    );
     expect(f.index.incompleteSources(["workspace"])).toEqual([]);
   });
   it("projects a previous successful source as stale after the index state is reloaded", () => {
@@ -1103,11 +1230,13 @@ describe("cached directory refresh", () => {
       "antigravity",
     );
 
-    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual({
-      workspaceId: "workspace",
-      agent: "antigravity",
-      state: "stale",
-    });
+    expect(f.index.catalogSourceStates(["workspace"])).toContainEqual(
+      expect.objectContaining({
+        workspaceId: "workspace",
+        agent: "antigravity",
+        state: "stale",
+      }),
+    );
   });
   it("checks aliases only in the due workspace and source without loading the whole catalog twice", async () => {
     const list = vi.fn(async () => ({

@@ -64,7 +64,26 @@ function catalogReason(result: Record<string, unknown>) {
         const value = record(entry);
         return value?.workspaceId === info?.workspaceId && value?.agent === info?.agent;
       });
-      const stateValue = record(state)?.state;
+      const evidence = record(state);
+      const stateValue = evidence?.state;
+      if (stateValue !== "refreshing" && Array.isArray(evidence?.failureReasons)) {
+        const recorded = evidence.failureReasons.map(localRuntimeTraceReason);
+        const specific = recorded.find(
+          (reason) =>
+            reason &&
+            reason !== REMOTE_ERROR_CODES.sourceUnavailable &&
+            reason !== REMOTE_ERROR_CODES.sourcePartial,
+        );
+        // The attempt phase alone cannot identify which source error was observed.
+        if (specific) return specific;
+        const unavailableSource = recorded.includes(REMOTE_ERROR_CODES.sourceUnavailable);
+        const partialSource = recorded.includes(REMOTE_ERROR_CODES.sourcePartial);
+        if (unavailableSource || partialSource) {
+          sourceUnavailable ||= unavailableSource;
+          sourcePartial ||= partialSource;
+          continue;
+        }
+      }
       if (typeof stateValue === "string" && stateValue === "writer-refused")
         return REMOTE_ERROR_CODES.antigravityAcpList;
       if (typeof stateValue === "string" && stateValue === "list-failed")

@@ -24,7 +24,6 @@ export interface NativeListing {
     | "writer-refused"
     | "list-failed"
     | "list-partial"
-    | "stale"
     | "complete";
   issues?: SessionListingIssue[];
   /** The source could not be opened or read. Preserve the last successful index. */

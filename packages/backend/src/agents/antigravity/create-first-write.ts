@@ -1,89 +1,158 @@
 import {
   beginManagedLedgerWrite,
-  dispatchManagedCommand,
+  claimManagedCommand,
+  notifyManagedCommandResolution,
   openManagedLedger,
 } from "../../managed-ledger";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import { isRecord } from "./antigravity-frame-value";
 import { ANTIGRAVITY_EXECUTION_MODE } from "./recovery-ledger";
 import { sameManagedBinding, type AntigravityRunnerRecord } from "./session-target";
 
-/** Keep the original create replay key, even if the first prompt's result is lost. */
-export function dispatchAntigravityFirstWrite(
+type CreateClaimKey = {
+  requestId: string;
+  claimId: string;
+  deviceId: string;
+  fingerprint: string;
+  evidence: string;
+};
+
+const claimMatch = `request_id=$requestId AND session_id=$claimId AND device_id=$deviceId
+  AND fingerprint=$fingerprint AND claim_version=1 AND evidence=$evidence`;
+
+export function claimAntigravityCreate(
   host: { dataDir: string; runtimeBootId: string },
   request: { requestId: string; deviceId: string; workspaceId: string },
   fingerprint: string,
-  record: AntigravityRunnerRecord,
-): void {
+) {
   const { requestId, deviceId, workspaceId } = request;
+  const claimId = `antigravity-create:${requestId}`;
+  const evidence = {
+    operation: "create",
+    workspaceId,
+    runtimeBootId: host.runtimeBootId,
+    executionMode: ANTIGRAVITY_EXECUTION_MODE,
+    claimedAt: Date.now(),
+  };
+  const previous = claimManagedCommand(
+    host.dataDir,
+    requestId,
+    claimId,
+    fingerprint,
+    deviceId,
+    evidence,
+  );
+  const key = { requestId, claimId, deviceId, fingerprint, evidence: JSON.stringify(evidence) };
+  let dispatchedKey: CreateClaimKey | undefined;
+  return {
+    previous,
+    dispatch(record: AntigravityRunnerRecord) {
+      // The first-write transaction adds the association used to reconcile this prompt.
+      const dispatchedEvidence = dispatchAntigravityFirstWrite(
+        host.dataDir,
+        workspaceId,
+        key,
+        record,
+      );
+      dispatchedKey = { ...key, evidence: dispatchedEvidence };
+    },
+    settle(phase: "prepared" | "dispatched", outcome: Record<string, unknown>) {
+      const expected = phase === "prepared" ? key : dispatchedKey;
+      if (expected) return settleAntigravityCreate(host.dataDir, expected, phase, outcome);
+    },
+  };
+}
+
+/** Keep the original create replay key, even if the first prompt's result is lost. */
+function dispatchAntigravityFirstWrite(
+  dataDir: string,
+  workspaceId: string,
+  key: CreateClaimKey,
+  record: AntigravityRunnerRecord,
+): string {
   const { binding, nativeId, runner } = record;
-  if (binding?.storageScope !== "shared-slot") {
-    dispatchManagedCommand(host.dataDir, requestId);
-    return;
-  }
+  const shared = binding?.storageScope === "shared-slot";
   const lease = runner.sharedLease;
   const refuse = () => new AcpUndispatchedError("control-outcome-unconfirmed");
   if (
-    !lease ||
-    lease.slotId !== binding.slotId ||
-    lease.bindingHostId !== binding.hostId ||
-    binding.nativeId !== nativeId ||
-    binding.workspaceId !== workspaceId
+    shared &&
+    (!lease ||
+      lease.slotId !== binding.slotId ||
+      lease.bindingHostId !== binding.hostId ||
+      binding.nativeId !== nativeId ||
+      binding.workspaceId !== workspaceId)
   )
     throw refuse();
 
   let database: ReturnType<typeof openManagedLedger> = null;
   try {
-    database = openManagedLedger(host.dataDir, false, 0);
+    database = openManagedLedger(dataDir, false, shared ? 0 : undefined);
     if (!database) throw refuse();
-    beginManagedLedgerWrite(database);
-    const current = readManagedBindingFrom(database, binding);
-    if (
-      current.status !== "active" ||
-      !sameManagedBinding(current.binding, binding) ||
-      !sharedSlotLeaseMatches(database, lease)
-    )
-      throw refuse();
-
-    const evidence = JSON.stringify({
-      agyCreateSessionId: binding.sessionId,
-      nativeId,
-      agyLease: {
-        bindingHostId: lease.bindingHostId,
-        bindingCreatedAt: binding.createdAt,
-        slotId: lease.slotId,
-        leaseEpoch: lease.leaseEpoch,
-        hostInstanceId: lease.hostInstanceId,
-      },
-    });
-    const update = database
-      .prepare(`UPDATE managed_commands SET phase='dispatched', evidence=json_patch(evidence,$evidence)
-        WHERE request_id=$requestId AND session_id=$claimId AND device_id=$deviceId
-          AND fingerprint=$fingerprint AND phase='prepared' AND result IS NULL
-          AND json_extract(evidence,'$.operation')='create'
-          AND json_extract(evidence,'$.executionMode')=$mode
-          AND json_extract(evidence,'$.runtimeBootId')=$bootId
-          AND json_extract(evidence,'$.workspaceId')=$workspaceId
-          AND json_type(evidence,'$.agyCreateSessionId') IS NULL
-          AND json_type(evidence,'$.nativeId') IS NULL
-          AND json_type(evidence,'$.agyLease') IS NULL`)
-      .run({
-        evidence,
-        requestId,
-        claimId: `antigravity-create:${requestId}`,
-        deviceId,
-        fingerprint,
-        mode: ANTIGRAVITY_EXECUTION_MODE,
-        bootId: host.runtimeBootId,
-        workspaceId,
+    let association = "{}";
+    if (shared && lease) {
+      beginManagedLedgerWrite(database);
+      const current = readManagedBindingFrom(database, binding);
+      if (
+        current.status !== "active" ||
+        !sameManagedBinding(current.binding, binding) ||
+        !sharedSlotLeaseMatches(database, lease)
+      )
+        throw refuse();
+      association = JSON.stringify({
+        agyCreateSessionId: binding.sessionId,
+        nativeId,
+        agyLease: {
+          bindingHostId: lease.bindingHostId,
+          bindingCreatedAt: binding.createdAt,
+          slotId: lease.slotId,
+          leaseEpoch: lease.leaseEpoch,
+          hostInstanceId: lease.hostInstanceId,
+        },
       });
-    if (update.changes !== 1) throw refuse();
-    database.exec("COMMIT");
+    }
+    const updated = database
+      .prepare(`UPDATE managed_commands SET phase='dispatched', evidence=json_patch(evidence,$association)
+        WHERE ${claimMatch} AND phase='prepared' AND result IS NULL
+        RETURNING evidence`)
+      .get({ ...key, association });
+    if (typeof updated?.evidence !== "string") throw refuse();
+    if (database.isTransaction) database.exec("COMMIT");
+    return updated.evidence;
   } catch {
     if (database?.isTransaction) database.exec("ROLLBACK");
     throw refuse();
   } finally {
     database?.close();
+  }
+}
+
+function settleAntigravityCreate(
+  dataDir: string,
+  key: CreateClaimKey,
+  phase: "prepared" | "dispatched",
+  outcome: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const database = openManagedLedger(dataDir);
+  if (!database) throw new Error("session-unavailable");
+  try {
+    const { changes } = database
+      .prepare(`UPDATE managed_commands SET phase='resolved',result=$result
+        WHERE ${claimMatch} AND phase=$phase AND result IS NULL`)
+      .run({ ...key, phase, result: JSON.stringify(outcome) });
+    if (changes === 1) {
+      notifyManagedCommandResolution(dataDir, key.requestId);
+      return outcome;
+    }
+    const prior = database
+      .prepare(`SELECT result FROM managed_commands
+        WHERE ${claimMatch} AND phase='resolved' AND json_valid(result)`)
+      .get(key);
+    if (typeof prior?.result !== "string") return;
+    const recorded: unknown = JSON.parse(prior.result);
+    if (isRecord(recorded)) return recorded;
+  } finally {
+    database.close();
   }
 }

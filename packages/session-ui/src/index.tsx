@@ -728,6 +728,8 @@ export {
   workerModelSummary,
   type ProjectAgentCopy,
 } from "./project-agent-copy";
+export { projectAgentRecoveryCopy, projectAgentRecoveryText } from "./project-agent-recovery-copy";
+export { ProjectAgentWorkerRecovery } from "./project-agent-worker-recovery";
 export {
   extractProjectAgentFailure,
   projectAgentReasonPhrase,

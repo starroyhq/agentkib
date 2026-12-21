@@ -2478,6 +2478,87 @@ it("reports a closing shared connection through the delegated send acknowledgeme
 });
 
 it.each([
+  ["prepared", "not-dispatched", "session-busy"],
+  ["settled", "not-dispatched", "access-changed"],
+  ["dispatched", "unknown", "control-outcome-unconfirmed"],
+  ["different device", "unknown", "control-outcome-unconfirmed"],
+  ["different evidence", "unknown", "control-outcome-unconfirmed"],
+] as const)(
+  "settles a late AGY refusal only against its original claim (%s)",
+  async (stage, controlOutcome, reason) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { runtimeBootId, revision } = await f.live(sessionId);
+    const requestId = randomUUID();
+    const frames = f.writes.slice();
+    const database = new DatabaseSync(f.ledgerFile);
+    try {
+      const read = database.prepare(
+        "SELECT phase, device_id, evidence, result FROM managed_commands WHERE request_id=?",
+      );
+      let atRefusal: ReturnType<typeof read.get>;
+      const refuse = vi.fn(() => {
+        expect(read.get(requestId)).toMatchObject({ phase: "prepared", device_id: deviceId });
+        if (stage === "settled") {
+          finishManagedCommand(f.data, requestId, {
+            sessionId,
+            requestId,
+            runtimeBootId,
+            accepted: false,
+            completed: false,
+            controlOutcome: "not-dispatched",
+            reason: "access-changed",
+          });
+        } else if (stage === "dispatched") {
+          dispatchManagedCommand(f.data, requestId);
+        } else if (stage === "different device") {
+          database
+            .prepare("UPDATE managed_commands SET device_id=? WHERE request_id=?")
+            .run("fixture-other-device", requestId);
+        } else if (stage === "different evidence") {
+          database
+            .prepare(
+              "UPDATE managed_commands SET evidence=json_set(evidence,'$.expectedRevision',?) WHERE request_id=?",
+            )
+            .run(revision + 1, requestId);
+        }
+        atRefusal = read.get(requestId);
+        throw new Error("session-busy");
+      });
+      const request = {
+        operation: "send",
+        sessionId,
+        requestId,
+        deviceId,
+        runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "Fixture input",
+      };
+      const provider = f.web.antigravitySessionProvider();
+      expect(await provider.control(request, refuse)).toMatchObject({
+        accepted: false,
+        controlOutcome,
+        reason,
+      });
+      expect(refuse).toHaveBeenCalledOnce();
+      expect(f.writes).toEqual(frames);
+      if (stage === "prepared") {
+        expect(f.receipt(requestId)).toMatchObject({
+          status: "not-dispatched",
+          ack: { reason },
+        });
+      } else {
+        expect(read.get(requestId)).toEqual(atRefusal);
+      }
+    } finally {
+      database.close();
+    }
+  },
+);
+
+it.each([
   ["still closing", "operation_busy", "connection-closing"],
   ["retirement unconfirmed", "session-unavailable", "slot-retirement-unconfirmed"],
   ["retired", "stale-or-disabled-control", undefined],

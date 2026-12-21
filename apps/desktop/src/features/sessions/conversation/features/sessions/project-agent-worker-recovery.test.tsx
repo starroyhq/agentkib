@@ -15,6 +15,8 @@ function deferred() {
   return { promise, resolve };
 }
 
+const recoveryOrder = { snapshot: 0, issue: () => 0, withdraw: vi.fn() };
+
 const blocked = {
   status: "blocked",
   blocker: { reason: "old-binding-unverified", outcomeUnconfirmed: true },
@@ -39,7 +41,7 @@ it("presents only supported missing evidence and copies the host-approved reques
           waitFor: ["parent-terminal", "private-path-token", "parent-terminal"],
         },
       }}
-      action={{ scope: "assignment-a", request, refresh: vi.fn() }}
+      action={{ ...recoveryOrder, scope: "assignment-a", request, refresh: vi.fn() }}
     />,
   );
   fireEvent.click(screen.getByText("待核实的证据"));
@@ -57,7 +59,7 @@ it("checks only on an explicit click, deduplicates pending clicks and hides an u
     <ProjectAgentWorkerRecovery
       locale="zh-CN"
       evidence={blocked}
-      action={{ scope: "assignment-a", request, refresh: vi.fn() }}
+      action={{ ...recoveryOrder, scope: "assignment-a", request, refresh: vi.fn() }}
     />,
   );
 
@@ -75,8 +77,18 @@ it("checks only on an explicit click, deduplicates pending clicks and hides an u
 it("drops an earlier assignment's response after the target changes", async () => {
   const old = deferred();
   const current = deferred();
-  const firstAction = { scope: "assignment-a", request: () => old.promise, refresh: vi.fn() };
-  const nextAction = { scope: "assignment-b", request: () => current.promise, refresh: vi.fn() };
+  const firstAction = {
+    ...recoveryOrder,
+    scope: "assignment-a",
+    request: () => old.promise,
+    refresh: vi.fn(),
+  };
+  const nextAction = {
+    ...recoveryOrder,
+    scope: "assignment-b",
+    request: () => current.promise,
+    refresh: vi.fn(),
+  };
   const view = render(<ProjectAgentWorkerRecovery locale="zh-CN" action={firstAction} />);
   fireEvent.click(screen.getByRole("button", { name: "重新核验" }));
   view.rerender(<ProjectAgentWorkerRecovery locale="zh-CN" action={nextAction} />);
@@ -107,7 +119,7 @@ it("clears the previous response and hides the original request on loss of acces
     <ProjectAgentWorkerRecovery
       locale="zh-CN"
       evidence={blocked}
-      action={{ scope: "assignment-a", request, refresh }}
+      action={{ ...recoveryOrder, scope: "assignment-a", request, refresh }}
     />,
   );
   await user.click(screen.getByRole("button", { name: "重新核验" }));
@@ -143,7 +155,14 @@ it("invalidates both an answered check and a pending check when the overview adv
     <ProjectAgentWorkerRecovery
       locale="zh-CN"
       evidence={blocked}
-      action={{ scope: "assignment-a", snapshot: 1, request, refresh }}
+      action={{
+        ...recoveryOrder,
+        scope: "assignment-a",
+        snapshot: 1,
+        issue: () => 1,
+        request,
+        refresh,
+      }}
     />,
   );
   fireEvent.click(screen.getByRole("button", { name: "重新核验" }));
@@ -152,7 +171,14 @@ it("invalidates both an answered check and a pending check when the overview adv
     <ProjectAgentWorkerRecovery
       locale="zh-CN"
       evidence={blocked}
-      action={{ scope: "assignment-a", snapshot: 2, request, refresh }}
+      action={{
+        ...recoveryOrder,
+        scope: "assignment-a",
+        snapshot: 2,
+        issue: () => 2,
+        request,
+        refresh,
+      }}
     />,
   );
   expect(screen.queryByText("已确认会话连接。")).toBeNull();
@@ -162,7 +188,7 @@ it("invalidates both an answered check and a pending check when the overview adv
     <ProjectAgentWorkerRecovery
       locale="zh-CN"
       evidence={blocked}
-      action={{ scope: "assignment-a", snapshot: 3, request, refresh }}
+      action={{ ...recoveryOrder, scope: "assignment-a", snapshot: 3, request, refresh }}
     />,
   );
   await act(() => later.resolve({ status: "verified", attachment: "resident" }));
@@ -184,7 +210,7 @@ it("does not restore an earlier receipt after a later recheck fails", async () =
         ...blocked,
         blocker: { ...blocked.blocker, blockingRequestId: "77e9ffd9-2fa5-4bcb-988e-351b22f101ec" },
       }}
-      action={{ scope: "assignment-a", request, refresh: vi.fn() }}
+      action={{ ...recoveryOrder, scope: "assignment-a", request, refresh: vi.fn() }}
     />,
   );
   expect(screen.getByRole("button", { name: "复制原请求号" })).toBeVisible();

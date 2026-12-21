@@ -21,6 +21,7 @@ import {
   type ProjectAgentReviewSummary,
 } from "@agentkib/web-client";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { cn } from "cn";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Button } from "@agentkib/ui/button";
@@ -786,6 +787,158 @@ it("honors completed removal over a poll delivered during the command", async ()
     await act(() => finishRemoval(agent({ workers: [] })));
     expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
   } finally {
+    vi.useRealTimers();
+  }
+});
+
+const recoveryRequestId = "63e07cad-1e35-499f-896d-953cd7a298ee";
+const recoveryWorker = {
+  sessionId: "w-recovery",
+  name: "Isolated",
+  status: "unavailable",
+  recoveryRecheck: true,
+  recoveryScope: "first-assignment",
+  recoveryEvidence: {
+    status: "blocked",
+    blocker: { reason: "old-binding-unverified", blockingRequestId: recoveryRequestId },
+  },
+};
+
+function recoveryDeferred() {
+  let resolve!: (value: unknown) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+it("withdraws the original request when a removal is rejected as already removed", async () => {
+  userEvent.setup();
+  const fresh = recoveryDeferred();
+  request
+    .mockResolvedValueOnce(agent({ workers: [recoveryWorker] }))
+    .mockRejectedValueOnce(new Error("worker-not-assigned"))
+    .mockReturnValue(fresh.promise);
+  render(<DesktopPanel />);
+  expect(await screen.findByRole("button", { name: "Copy original request ID" })).toBeVisible();
+  openWorkerMenu("Isolated");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Remove" }));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Remove" })));
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("button", { name: "Copy original request ID" })).toBeNull();
+  expect(request.mock.calls.map(([input]) => input.operation)).toEqual([
+    "lead-status",
+    "lead-worker-remove",
+    "lead-status",
+  ]);
+  await act(() => fresh.resolve(agent({ workers: [] })));
+  expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+});
+
+it.each(["overview-during-check", "overview-before-check", "check-before-overview-reply"] as const)(
+  "keeps recovery authority in request order in the full card: %s",
+  async (order) => {
+    userEvent.setup();
+    vi.useFakeTimers();
+    try {
+      const overview = recoveryDeferred();
+      const check = recoveryDeferred();
+      const fresh = recoveryDeferred();
+      const nextAssignment = recoveryDeferred();
+      const status = agent({ workers: [recoveryWorker] });
+      let statusReads = 0;
+      request.mockImplementation(({ operation }) => {
+        if (operation === "lead-worker-recheck") return check.promise;
+        return [Promise.resolve(status), overview.promise, fresh.promise, nextAssignment.promise][
+          statusReads++
+        ];
+      });
+      render(<DesktopPanel />);
+      await act(async () => {});
+      expect(screen.getByRole("button", { name: "Copy original request ID" })).toBeVisible();
+      const clickRecheck = async () =>
+        act(async () => fireEvent.click(screen.getByRole("button", { name: "Check again" })));
+      if (order === "overview-during-check") await clickRecheck();
+      await act(async () => vi.advanceTimersByTimeAsync(5_000));
+      expect(statusReads).toBe(2);
+      if (order !== "overview-during-check") await clickRecheck();
+      if (order === "check-before-overview-reply") {
+        await act(() =>
+          check.resolve({ status: "blocked", blocker: { reason: "derived-work-unverified" } }),
+        );
+        expect(screen.queryByRole("button", { name: "Copy original request ID" })).toBeNull();
+        await act(() => overview.resolve(agent({ workers: [recoveryWorker] })));
+      } else {
+        await act(() => overview.resolve(agent({ workers: [recoveryWorker] })));
+        await act(() => check.reject(new Error("worker-not-assigned")));
+      }
+      expect(screen.queryByRole("button", { name: "Copy original request ID" })).toBeNull();
+      if (order === "check-before-overview-reply") {
+        expect(screen.getByText(/related work/i)).toBeVisible();
+        await act(async () => vi.advanceTimersByTimeAsync(5_000));
+      }
+      expect(statusReads).toBe(3);
+      await act(() => fresh.resolve(agent({ workers: [{ ...recoveryWorker }] })));
+      if (order === "check-before-overview-reply") {
+        expect(screen.getByRole("button", { name: "Copy original request ID" })).toBeVisible();
+      } else {
+        expect(screen.queryByRole("button", { name: "Copy original request ID" })).toBeNull();
+        await act(async () => vi.advanceTimersByTimeAsync(5_000));
+        await act(() =>
+          nextAssignment.resolve(
+            agent({ workers: [{ ...recoveryWorker, recoveryScope: "new-assignment" }] }),
+          ),
+        );
+        expect(screen.getByRole("button", { name: "Copy original request ID" })).toBeVisible();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("ignores a removed response for a prior assignment after reassigning the same session", async () => {
+  userEvent.setup();
+  const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+  vi.useFakeTimers();
+  try {
+    const check = recoveryDeferred();
+    const overview = recoveryDeferred();
+    const newRequestId = "dc73308c-eb28-4442-b728-c3fdc0dc755a";
+    request
+      .mockResolvedValueOnce(agent({ workers: [recoveryWorker] }))
+      .mockReturnValueOnce(check.promise)
+      .mockReturnValueOnce(overview.promise);
+    render(<DesktopPanel />);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "Copy original request ID" })).toBeVisible();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Check again" })));
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    await act(() =>
+      overview.resolve(
+        agent({
+          workers: [
+            {
+              ...recoveryWorker,
+              recoveryScope: "new-assignment",
+              recoveryEvidence: {
+                status: "blocked",
+                blocker: { reason: "old-binding-unverified", blockingRequestId: newRequestId },
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    await act(() => check.reject(new Error("worker-not-assigned")));
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Copy original request ID" })),
+    );
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(newRequestId);
+  } finally {
+    writeText.mockRestore();
     vi.useRealTimers();
   }
 });

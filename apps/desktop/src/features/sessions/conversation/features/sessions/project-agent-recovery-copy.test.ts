@@ -20,6 +20,8 @@ describe("Worker recovery copy", () => {
       "native-store-unverified",
       "ledger-unavailable",
       "repair-unconfirmed",
+      "antigravity-login-required",
+      "session-unavailable",
       "slot-startup-unverified",
       "connection-unverified",
     ];

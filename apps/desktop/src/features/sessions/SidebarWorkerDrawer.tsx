@@ -18,6 +18,7 @@ import {
   SessionContinuationDot,
   sessionGroupActivity,
   type SessionManagementRowMenuProps,
+  useProjectAgentRecoveryOrder,
   WindowedSessionRows,
 } from "@agentkib/session-ui";
 import type { ProjectAgentState } from "@agentkib/web-client";
@@ -155,7 +156,7 @@ export function SidebarWorkerDrawer({
     snapshot: number;
   }>();
   const [localStatusRevision, setLocalStatusRevision] = useState(0);
-  const statusRequests = useRef(0);
+  const { issue, withdraw, withdrawn } = useProjectAgentRecoveryOrder();
   const [stoppingWorkerId, setStoppingWorkerId] = useState<string>();
   const [activeDrag, setActiveDrag] = useState<WorkerDrawerDragState>();
   const activeDragRef = useRef<WorkerDrawerDragState | undefined>(undefined);
@@ -233,19 +234,25 @@ export function SidebarWorkerDrawer({
         ])
       : "";
   // An expanded drawer may still be painting an earlier team, or retain its cached metadata.
-  const recoveryScopeKey = JSON.stringify([
-    ready,
-    expanded,
+  const recoveryAuthority = JSON.stringify([
     activeLeadId,
-    activeLeadReadOnly,
-    recoveryTargets,
-    statusRevision,
     access?.bootId,
     access?.status,
     access?.device?.id,
     access?.device?.manage,
   ]);
-  const recoveryScope = useMemo(() => ({ key: recoveryScopeKey }), [recoveryScopeKey]);
+  const recoveryScopeKey = JSON.stringify([
+    recoveryAuthority,
+    ready,
+    expanded,
+    activeLeadReadOnly,
+    recoveryTargets,
+    statusRevision,
+  ]);
+  const recoveryScope = useMemo(
+    () => ({ authority: recoveryAuthority }),
+    [recoveryAuthority, recoveryScopeKey],
+  );
   const activeWorkersSignalKey =
     model.kind === "lead" || model.kind === "worker-team"
       ? [
@@ -268,7 +275,7 @@ export function SidebarWorkerDrawer({
   useEffect(() => {
     if (!expanded || !activeLeadId || activeLeadReadOnly || !hasProjectAgentControl()) return;
     let live = true;
-    const snapshot = ++statusRequests.current;
+    const snapshot = issue();
     const clearRecovery = () => {
       if (!live) return;
       setLeadStatus((status) =>
@@ -304,6 +311,7 @@ export function SidebarWorkerDrawer({
     statusRevision,
     localStatusRevision,
     recoveryScope,
+    issue,
   ]);
 
   const workerDetails = useMemo(
@@ -665,7 +673,9 @@ export function SidebarWorkerDrawer({
                 ? leadStatus.workers.get(worker.id)
                 : undefined;
             const recovery =
-              currentRecovery?.recoveryRecheck === true
+              currentRecovery?.recoveryRecheck === true &&
+              leadStatus &&
+              !withdrawn(recoveryScope, currentRecovery, leadStatus.snapshot)
                 ? {
                     evidence: currentRecovery.recoveryEvidence,
                     action: {
@@ -674,8 +684,11 @@ export function SidebarWorkerDrawer({
                         worker.id,
                         currentRecovery.recoveryScope,
                       ]),
-                      snapshot: leadStatus?.snapshot,
+                      snapshot: leadStatus.snapshot,
+                      issue,
                       request: () => recheckProjectAgentWorker(bodyModel.ownerLead.id, worker.id),
+                      withdraw: (removed: boolean) =>
+                        withdraw(recoveryScope, currentRecovery, removed),
                       refresh: refreshWorkerStatus,
                     },
                   }

@@ -37,7 +37,10 @@ import {
   type ProjectAgentRecoveryKind,
 } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
-import { ProjectAgentWorkerRecovery } from "../../project-agent-worker-recovery";
+import {
+  ProjectAgentWorkerRecovery,
+  useProjectAgentRecoveryOrder,
+} from "../../project-agent-worker-recovery";
 import {
   quotaDelegationResumeUnavailable,
   sessionProviderControlsDisabled,
@@ -329,7 +332,8 @@ export function ProjectAgentPanel({
     revision: number;
     agent: ProjectAgent;
   }>();
-  const statusRequests = useRef({ next: 0, delivered: 0 });
+  const statusRequests = useRef({ delivered: 0 });
+  const { issue, withdraw, withdrawn } = useProjectAgentRecoveryOrder();
   const currentStatusScope = useRef<object | undefined>(undefined);
 
   const [noticeClock, setNoticeClock] = useState<ProjectAgentNoticeClock>();
@@ -400,17 +404,23 @@ export function ProjectAgentPanel({
     };
   }, [selected, providerDisabled, mayLead, designateWithResume]);
 
-  const recoveryScopeKey = JSON.stringify([
+  const recoveryAuthority = JSON.stringify([
     selected,
     allowWorkerRecheck,
-    providerDisabled,
     device?.id,
     device?.manage,
     workerRecheckAccess?.bootId,
     workerRecheckAccess?.status,
+  ]);
+  const recoveryScopeKey = JSON.stringify([
+    recoveryAuthority,
+    providerDisabled,
     workerRecheckAccess?.disabledSessionProviders,
   ]);
-  const recoveryScope = useMemo(() => ({ key: recoveryScopeKey }), [recoveryScopeKey]);
+  const recoveryScope = useMemo(
+    () => ({ key: recoveryScopeKey, authority: recoveryAuthority }),
+    [recoveryAuthority, recoveryScopeKey],
+  );
   useLayoutEffect(() => {
     currentStatusScope.current = recoveryScope;
     return () => {
@@ -422,7 +432,7 @@ export function ProjectAgentPanel({
     (isCurrent: () => boolean = () => true) => {
       if (!selected) return;
       const requests = statusRequests.current;
-      const revision = ++requests.next;
+      const revision = issue();
       const deliver = () => {
         if (
           !isCurrent() ||
@@ -456,16 +466,20 @@ export function ProjectAgentPanel({
         },
       );
     },
-    [selected, client, applyStatus, recoveryScope],
+    [selected, client, applyStatus, recoveryScope, issue],
   );
 
   /** Resolves to whether the host did it; a refusal stays on screen with its reason. */
   async function run(params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean> {
     if (!selected) return false;
-    const revision = ++statusRequests.current.next;
+    const revision = issue();
     setBusyOperation(params.operation);
     setFailure(null);
     const command = { ...params, sessionId: selected };
+    const removalTarget =
+      allowWorkerRecheck && params.operation === "remove-worker"
+        ? agent?.workers.find((worker) => worker.sessionId === params.worker)
+        : undefined;
     const acceptCommandStatus = (value: unknown) => {
       if (currentStatusScope.current !== recoveryScope) return;
       const requests = statusRequests.current;
@@ -475,7 +489,8 @@ export function ProjectAgentPanel({
         (params.operation === "remove-worker" || params.operation === "release")
       ) {
         // A read started during the command could still describe the old membership.
-        requests.delivered = ++requests.next;
+        requests.delivered = issue();
+        if (removalTarget) withdraw(recoveryScope, removalTarget, true);
         setRecoveryStatus(undefined);
         if (superseded) setRecoveryReadRevision((current) => current + 1);
       } else if (!superseded) {
@@ -506,7 +521,14 @@ export function ProjectAgentPanel({
     } catch (error) {
       const parsed = extractProjectAgentFailure(error, locale);
       setFailure(parsed);
-      if (parsed.outcomeUnknown) refreshStatus();
+      if (
+        removalTarget &&
+        parsed.code === "worker-not-assigned" &&
+        currentStatusScope.current === recoveryScope
+      ) {
+        withdraw(recoveryScope, removalTarget, true);
+        refreshStatus();
+      } else if (parsed.outcomeUnknown) refreshStatus();
       return false;
     } finally {
       setBusyOperation(undefined);
@@ -1112,6 +1134,7 @@ export function ProjectAgentPanel({
               !sessionProviderControlsDisabled(workerRecheckAccess, resolvedAgent) &&
               recoveryStatus?.scope === recoveryScope &&
               recoveryStatus.agent === agent &&
+              !withdrawn(recoveryScope, worker, recoveryStatus.revision) &&
               agent.sessionId === selected &&
               worker.recoveryRecheck === true
                 ? client.recheckWorker
@@ -1126,7 +1149,8 @@ export function ProjectAgentPanel({
                 formatCatalogTime={formatCatalogTime}
                 reviewBadge={reviewBadge}
                 recovery={
-                  recheck && (
+                  recheck &&
+                  recoveryStatus && (
                     <ProjectAgentWorkerRecovery
                       locale={locale}
                       evidence={worker.recoveryEvidence}
@@ -1136,8 +1160,10 @@ export function ProjectAgentPanel({
                           worker.sessionId,
                           worker.recoveryScope,
                         ]),
-                        snapshot: recoveryStatus?.revision,
+                        snapshot: recoveryStatus.revision,
+                        issue,
                         request: () => recheck(selected, worker.sessionId),
+                        withdraw: (removed) => withdraw(recoveryScope, worker, removed),
                         refresh: () => setRecoveryReadRevision((revision) => revision + 1),
                       }}
                     />

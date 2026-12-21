@@ -1573,6 +1573,95 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     expect(drawer.queryByText(/关联工作无法继续写入/)).toBeNull();
   });
 
+  it.each(["check-before-overview", "overview-before-check"] as const)(
+    "keeps recovery authority in request order in the drawer: %s",
+    async (order) => {
+      userEvent.setup();
+      const lead = makeSession({
+        id: "recovery-lead",
+        agent: "claude-code",
+        orchestration: { role: "lead", workers: 1, paused: true },
+      });
+      const worker = makeSession({
+        id: "isolated-worker",
+        agent: "antigravity",
+        orchestration: { role: "worker", leadId: lead.id, name: "Isolated" },
+      });
+      const workerStatus = {
+        sessionId: worker.id,
+        status: "unavailable",
+        recoveryScope: "first-assignment",
+        recoveryRecheck: true,
+        recoveryEvidence: {
+          status: "blocked",
+          blocker: {
+            reason: "old-binding-unverified",
+            blockingRequestId: "63e07cad-1e35-499f-896d-953cd7a298ee",
+          },
+        },
+      };
+      const status = () => ({ lead: { sessionId: lead.id, workers: [{ ...workerStatus }] } });
+      let resolveOverview!: (value: unknown) => void;
+      const overview = new Promise((resolve) => {
+        resolveOverview = resolve;
+      });
+      let resolveCheck!: (value: unknown) => void;
+      let rejectCheck!: (reason: Error) => void;
+      const check = new Promise((resolve, reject) => {
+        resolveCheck = resolve;
+        rejectCheck = reject;
+      });
+      let resolveFresh!: (value: unknown) => void;
+      const fresh = new Promise((resolve) => {
+        resolveFresh = resolve;
+      });
+      let statusReads = 0;
+      claudeRequest.mockImplementation(({ operation }) => {
+        if (operation === "lead-worker-recheck") return check;
+        return [Promise.resolve(status()), overview, fresh, Promise.resolve(status())][
+          statusReads++
+        ];
+      });
+      hub.sessions = [lead, worker];
+      hub.selected = lead;
+      useSessionViewStore.setState({ workerDrawerOpen: true });
+      const { container, rerender } = renderDirectory();
+      const drawer = within(container.querySelector<HTMLElement>("[data-worker-drawer]")!);
+      expect(await drawer.findByRole("button", { name: "复制原请求号" })).toBeVisible();
+      hub.sessions = [lead, { ...worker, updated_at: "2026-12-22T21:00:00.000Z" }];
+      rerender(
+        <AppDialogProvider>
+          <SessionDirectory />
+        </AppDialogProvider>,
+      );
+      await act(async () => {});
+      expect(statusReads).toBe(2);
+      await act(async () => fireEvent.click(drawer.getByRole("button", { name: "重新核验" })));
+      if (order === "check-before-overview") {
+        await act(() =>
+          resolveCheck({ status: "blocked", blocker: { reason: "derived-work-unverified" } }),
+        );
+        expect(drawer.queryByRole("button", { name: "复制原请求号" })).toBeNull();
+        await act(() => resolveOverview(status()));
+      } else {
+        await act(() => resolveOverview(status()));
+        await act(() => rejectCheck(new Error("worker-not-assigned")));
+      }
+      expect(drawer.queryByRole("button", { name: "复制原请求号" })).toBeNull();
+      if (order === "check-before-overview") {
+        expect(drawer.getByText(/关联工作无法继续写入/)).toBeVisible();
+      } else {
+        expect(statusReads).toBe(3);
+        await act(() => resolveFresh({ lead: { sessionId: lead.id, workers: [] } }));
+        expect(drawer.queryByRole("button", { name: "重新核验" })).toBeNull();
+        await act(async () => useSessionViewStore.getState().setWorkerDrawerOpen(false));
+        await act(async () => useSessionViewStore.getState().setWorkerDrawerOpen(true));
+        expect(statusReads).toBe(4);
+        expect(drawer.queryByRole("button", { name: "复制原请求号" })).toBeNull();
+      }
+    },
+  );
+
   it("waits for a new recovery overview after re-enabling the worker provider", async () => {
     const lead = makeSession({
       id: "recheck-scope-lead",

@@ -1,5 +1,5 @@
 import { LoaderCircle } from "lucide-react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useDelayedBusy } from "./delayed-busy";
 import { extractProjectAgentFailure } from "./project-agent-reasons";
 import { projectAgentRecoveryCopy, projectAgentRecoveryText } from "./project-agent-recovery-copy";
@@ -12,13 +12,59 @@ type RecoveryView = {
 
 export type ProjectAgentWorkerRecoveryAction = {
   scope: string;
-  snapshot?: number;
+  snapshot: number;
+  issue: () => number;
   request: () => Promise<unknown>;
+  withdraw: (removed: boolean) => void;
   refresh: () => void;
 };
 
+type RecoveryTarget = { sessionId: string; recoveryScope?: string };
+type RecoveryScope = { authority: string };
+
+export function useProjectAgentRecoveryOrder() {
+  const next = useRef(0);
+  const [withdrawals, setWithdrawals] = useState<{
+    scope: RecoveryScope;
+    before: Map<string, number>;
+    retired: Set<string>;
+  }>();
+  const issue = useCallback(() => ++next.current, []);
+
+  const withdraw = useCallback(
+    (scope: RecoveryScope, target: RecoveryTarget, removed: boolean) => {
+      // Earlier requests can still report the old assignment or the old access.
+      const revision = issue();
+      setWithdrawals((previous) => {
+        const before = new Map(previous?.scope === scope ? previous.before : undefined);
+        before.set(target.sessionId, revision);
+        // Keep confirmed removals across transient presentation changes, such as reopening a drawer.
+        const retired = new Set(
+          previous?.scope.authority === scope.authority ? previous.retired : undefined,
+        );
+        if (removed && target.recoveryScope !== undefined) retired.add(target.recoveryScope);
+        return { scope, before, retired };
+      });
+    },
+    [issue],
+  );
+
+  function withdrawn(scope: RecoveryScope, target: RecoveryTarget, revision: number) {
+    if (!withdrawals) return false;
+    return (
+      (withdrawals.scope === scope &&
+        revision <= (withdrawals.before.get(target.sessionId) ?? 0)) ||
+      (withdrawals.scope.authority === scope.authority &&
+        target.recoveryScope !== undefined &&
+        withdrawals.retired.has(target.recoveryScope))
+    );
+  }
+
+  return { issue, withdraw, withdrawn };
+}
+
 type CheckState = {
-  snapshot: string;
+  revision: number;
 } & (
   | { status: "checking" | "failed" | "unsupported" | "revoked" }
   | { status: "answered"; evidence: unknown }
@@ -67,25 +113,12 @@ export function ProjectAgentWorkerRecovery({
   evidence,
   action,
 }: RecoveryView & { action?: ProjectAgentWorkerRecoveryAction }) {
-  const details = recoveryDetails(evidence);
   return action ? (
-    <LocalRecovery
-      key={action.scope}
-      snapshot={JSON.stringify([
-        action.snapshot,
-        projectAgentRecoveryText("en-US", evidence),
-        details.original,
-        details.waitFor?.filter((entry) => typeof entry === "string"),
-        details.coverage,
-      ])}
-      locale={locale}
-      evidence={evidence}
-      action={action}
-    />
+    <LocalRecovery key={action.scope} locale={locale} evidence={evidence} action={action} />
   ) : (
     <>
       <RecoveryEvidence locale={locale} evidence={evidence} />
-      <RecoveryProofs locale={locale} details={details} />
+      <RecoveryProofs locale={locale} details={recoveryDetails(evidence)} />
     </>
   );
 }
@@ -131,45 +164,46 @@ function LocalRecovery({
   locale,
   evidence,
   action,
-  snapshot,
-}: RecoveryView & { action: ProjectAgentWorkerRecoveryAction; snapshot: string }) {
+}: RecoveryView & { action: ProjectAgentWorkerRecoveryAction }) {
   const copy = projectAgentRecoveryCopy(locale);
   const [check, setCheck] = useState<CheckState>();
   const pending = useRef(false);
-  const currentSnapshot = useRef<string | undefined>(undefined);
-  const current = check?.snapshot === snapshot ? check : undefined;
+  const overview = useRef<number | undefined>(undefined);
+  const current = check && check.revision >= action.snapshot ? check : undefined;
   const checking = check?.status === "checking";
   const showChecking = useDelayedBusy(checking);
 
   useLayoutEffect(() => {
-    currentSnapshot.current = snapshot;
+    overview.current = action.snapshot;
     return () => {
-      currentSnapshot.current = undefined;
+      overview.current = undefined;
     };
-  }, [snapshot]);
+  }, [action.snapshot]);
 
   async function recheck() {
     if (
-      currentSnapshot.current !== snapshot ||
+      overview.current !== action.snapshot ||
       pending.current ||
       current?.status === "unsupported" ||
       current?.status === "revoked"
     )
       return;
+    const revision = action.issue();
+    const isLatest = () => overview.current !== undefined && revision >= overview.current;
     pending.current = true;
-    setCheck({ status: "checking", snapshot });
+    setCheck({ status: "checking", revision });
     try {
       const result = await action.request();
-      if (currentSnapshot.current !== snapshot) return;
+      if (!isLatest()) return;
       if (
         result &&
         typeof result === "object" &&
         "status" in result &&
         result.status === "unsupported"
       ) {
-        setCheck({ status: "unsupported", snapshot });
+        setCheck({ status: "unsupported", revision });
       } else if (projectAgentRecoveryText(locale, result)) {
-        setCheck({ status: "answered", evidence: result, snapshot });
+        setCheck({ status: "answered", evidence: result, revision });
         if (
           result &&
           typeof result === "object" &&
@@ -178,28 +212,30 @@ function LocalRecovery({
         )
           action.refresh();
       } else {
-        setCheck({ status: "failed", snapshot });
+        setCheck({ status: "failed", revision });
       }
     } catch (error) {
-      if (currentSnapshot.current !== snapshot) return;
+      if (overview.current === undefined) return;
       const { code } = extractProjectAgentFailure(error, locale);
-      const unsupported =
-        error instanceof Error && /(?:^|:\s*)unsupported_operation$/.test(error.message);
       const lostTarget =
         code === "worker-not-assigned" ||
         code === "workspace_not_authorized" ||
         code === "access_changed" ||
         code === "access_ended";
-      setCheck({
-        status: lostTarget ? "revoked" : unsupported ? "unsupported" : "failed",
-        snapshot,
-      });
-      if (lostTarget) action.refresh();
+      if (lostTarget) {
+        setCheck({ status: "revoked", revision: overview.current });
+        action.withdraw(code === "worker-not-assigned");
+        action.refresh();
+      } else if (isLatest()) {
+        const unsupported =
+          error instanceof Error && /(?:^|:\s*)unsupported_operation$/.test(error.message);
+        setCheck({ status: unsupported ? "unsupported" : "failed", revision });
+      }
     } finally {
       pending.current = false;
-      if (currentSnapshot.current !== undefined && currentSnapshot.current !== snapshot) {
+      if (overview.current !== undefined && !isLatest()) {
         setCheck((state) =>
-          state?.status === "checking" && state.snapshot === snapshot ? undefined : state,
+          state?.status === "checking" && state.revision === revision ? undefined : state,
         );
       }
     }

@@ -731,6 +731,7 @@ export {
 export { projectAgentRecoveryCopy, projectAgentRecoveryText } from "./project-agent-recovery-copy";
 export {
   ProjectAgentWorkerRecovery,
+  useProjectAgentRecoveryOrder,
   type ProjectAgentWorkerRecoveryAction,
 } from "./project-agent-worker-recovery";
 export {

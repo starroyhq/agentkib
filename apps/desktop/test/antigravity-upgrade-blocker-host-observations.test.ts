@@ -4,6 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
 import { readAntigravityBlockerHostObservations } from "../../../packages/backend/src/agents/antigravity/upgrade-blocker-host-observations";
 
+import { workerTurnReportId } from "../../../packages/backend/src/orchestration-turn-sources";
+
 const binding = { sessionId: "worker", workspaceId: "workspace" };
 const assignment = { leadId: "lead", laneId: "station" };
 const attempt = { requestId: "actual", deviceId: "executor" };
@@ -91,6 +93,8 @@ function fixture() {
     );
   }
   function report(part: Record<string, unknown> = {}, leadId = assignment.leadId) {
+    const workerTurnId =
+      typeof part.workerTurnId === "string" ? part.workerTurnId : attempt.requestId;
     db.prepare("INSERT INTO worker_report_deliveries VALUES(?,'delivery',?)").run(
       leadId,
       JSON.stringify({
@@ -98,7 +102,8 @@ function fixture() {
           {
             kind: "turn-ended",
             workerSessionId: binding.sessionId,
-            workerTurnId: attempt.requestId,
+            workerTurnId,
+            eventId: workerTurnReportId(assignment.laneId, workerTurnId, "turn-ended"),
             taskRequestIds: [attempt.requestId],
             outcome: "completed",
             reply: "sensitive fixture body",
@@ -214,6 +219,7 @@ it("ignores another lead, another worker, another attempt, stale lane identity a
   f.report({ workerSessionId: "another-worker" });
   f.report({ workerTurnId: "another-attempt" });
   f.report({ eventId: "another-lane" });
+  f.report({ eventId: undefined });
   f.report({ outcome: "unknown" });
   expect(f.read()?.get("actual")).toEqual({ source: "direct", terminal: "missing" });
 });

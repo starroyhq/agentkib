@@ -194,10 +194,7 @@ export function readAntigravityBlockerHostObservations(
     const taskId = attributed ? (origin ?? requestId) : undefined;
     const eventId = workerTurnReportId(laneId, requestId, "turn-ended");
     const matched = parts.filter(
-      (part) =>
-        part.execution === requestId &&
-        part.outcome !== null &&
-        (part.eventId === null || part.eventId === eventId),
+      (part) => part.execution === requestId && part.outcome !== null && part.eventId === eventId,
     );
     let terminal: Observation["terminal"] = "missing";
     if (new Set(matched.map((part) => part.outcome)).size > 1) terminal = "conflicting";

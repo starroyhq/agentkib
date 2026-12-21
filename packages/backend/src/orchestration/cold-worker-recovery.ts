@@ -126,20 +126,14 @@ export async function projectLocalWorkerRecovery(
       if (!check) return row;
       if (!assigned()) return;
       try {
-        const result = await check(lane.sessionId, lane.workspaceId, assigned, { summary: true });
+        const result = await check(lane.sessionId, lane.workspaceId, assigned, {
+          summary: true,
+          assignment: { leadId: lead.sessionId, laneId: lane.id },
+          receiptDeviceId: scope.deviceId,
+        });
         if (!assigned()) return;
         if (typeof result === "boolean") return row;
-        if (result.status !== "blocked")
-          return { ...row, recoveryRecheck: true, recoveryEvidence: result };
-        const { reason, outcomeUnconfirmed } = result.blocker;
-        return {
-          ...row,
-          recoveryRecheck: true,
-          recoveryEvidence: {
-            status: "blocked",
-            blocker: { reason, ...(outcomeUnconfirmed && { outcomeUnconfirmed }) },
-          },
-        };
+        return { ...row, recoveryRecheck: true, recoveryEvidence: result };
       } catch {
         return row;
       }

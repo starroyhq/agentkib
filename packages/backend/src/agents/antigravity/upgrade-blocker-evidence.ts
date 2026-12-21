@@ -1,3 +1,7 @@
+import {
+  controlRequestFingerprint,
+  workerReviewRequestFingerprint,
+} from "../../control-delivery-trace";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { withManagedLedgerReader } from "../../managed-ledger";
@@ -9,7 +13,10 @@ import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
 import { isRecord } from "./antigravity-frame-value";
 import { ANTIGRAVITY_EXECUTION_MODE as executionMode } from "./recovery-ledger";
-import { readAntigravityBlockerHostObservations } from "./upgrade-blocker-host-observations";
+import {
+  assignedAntigravityBlockerTarget,
+  readAntigravityBlockerHostObservations,
+} from "./upgrade-blocker-host-observations";
 
 const gaps = [
   "execution-identity",
@@ -79,7 +86,14 @@ function nonempty(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
-function rowsForBinding(database: DatabaseSync, host: Host, binding: ManagedBinding) {
+type CandidateTarget = { requestId?: string };
+
+function rowsForBinding(
+  database: DatabaseSync,
+  host: Host,
+  binding: ManagedBinding,
+  target?: CandidateTarget,
+) {
   // Direct rows with damaged attribution remain visible. Synthetic create rows
   // need a positive link to the binding or an unlocated create in its workspace.
   return database
@@ -89,12 +103,13 @@ function rowsForBinding(database: DatabaseSync, host: Host, binding: ManagedBind
                 CASE WHEN json_valid(evidence) THEN evidence END AS e,
                 CASE WHEN json_valid(result) THEN result END AS r
            FROM managed_commands
-          WHERE session_id=?1 OR session_id LIKE 'antigravity-create:%'
+          WHERE (session_id=?1 OR session_id LIKE 'antigravity-create:%')
+            AND (?6 IS NULL OR request_id=?6)
        )
        SELECT request_id AS requestId, session_id AS sessionId, device_id AS deviceId,
               phase, claim_version AS claimVersion, evidence, result
          FROM candidates
-        WHERE json_extract(e,'$.runtimeBootId') IS NOT ?2
+        WHERE (?6 IS NOT NULL OR json_extract(e,'$.runtimeBootId') IS NOT ?2)
           AND (json_extract(e,'$.executionMode') IS NULL OR json_extract(e,'$.executionMode')=?3)
           AND (json_extract(e,'$.workspaceId') IS NULL OR json_extract(e,'$.workspaceId')=?4)
           AND (session_id=?1 OR json_extract(e,'$.agyCreateSessionId')=?1
@@ -111,6 +126,7 @@ function rowsForBinding(database: DatabaseSync, host: Host, binding: ManagedBind
       executionMode,
       binding.workspaceId,
       rowLimit + 1,
+      target?.requestId ?? null,
     ) as Row[];
 }
 
@@ -255,7 +271,12 @@ function classify(row: Row, binding: ManagedBinding, scope: AntigravityUpgradeBl
       return true;
     }),
   };
-  if (ack && nonempty(scope.receiptDeviceId) && row.deviceId === scope.receiptDeviceId)
+  if (
+    ack &&
+    (controlRequestFingerprint(row.requestId) || workerReviewRequestFingerprint(row.requestId)) &&
+    nonempty(scope.receiptDeviceId) &&
+    row.deviceId === scope.receiptDeviceId
+  )
     detail.receiptRequestId = row.requestId;
   return detail;
 }
@@ -271,23 +292,32 @@ function inspect(
   host: Host,
   binding: ManagedBinding,
   scope: AntigravityUpgradeBlockerScope,
+  target?: CandidateTarget,
 ): AntigravityUpgradeBlockers {
   const current = readManagedBindingFrom(database, binding);
   if (current.status !== "active" || !isDeepStrictEqual(current.binding, binding))
     return unavailable("binding-unverified");
-  const rows = rowsForBinding(database, host, current.binding);
+  if (
+    target &&
+    scope.assignment &&
+    !assignedAntigravityBlockerTarget(database, current.binding, scope.assignment)
+  )
+    return unavailable("assignment-unverified");
+  const rows =
+    target && !target.requestId ? [] : rowsForBinding(database, host, current.binding, target);
   const candidates = rows.slice(0, rowLimit).flatMap((row) => {
     const detail = classify(row, current.binding, scope);
     return detail ? [{ row, detail }] : [];
   });
-  const observations = scope.assignment
-    ? readAntigravityBlockerHostObservations(
-        database,
-        current.binding,
-        scope.assignment,
-        candidates.filter(({ detail }) => detail.operation === "send").map(({ row }) => row),
-      )
-    : new Map();
+  const observations =
+    scope.assignment && !target
+      ? readAntigravityBlockerHostObservations(
+          database,
+          current.binding,
+          scope.assignment,
+          candidates.filter(({ detail }) => detail.operation === "send").map(({ row }) => row),
+        )
+      : new Map();
   if (!observations) return unavailable("assignment-unverified");
   const blockers: AntigravityUpgradeBlocker[] = candidates.map(({ row, detail }, index) => {
     const observation = detail.operation === "send" ? observations.get(row.requestId) : undefined;
@@ -312,6 +342,7 @@ export function readAntigravityUpgradeBlockers(
   host: Host,
   binding: ManagedBinding,
   scope: AntigravityUpgradeBlockerScope = {},
+  target?: CandidateTarget,
 ): AntigravityUpgradeBlockers {
   const parsed = managedBindingRowSchema.safeParse(binding);
   if (
@@ -329,7 +360,7 @@ export function readAntigravityUpgradeBlockers(
         (database) => {
           database.exec("BEGIN");
           try {
-            return inspect(database, host, parsed.data, scope);
+            return inspect(database, host, parsed.data, scope, target);
           } finally {
             database.exec("ROLLBACK");
           }

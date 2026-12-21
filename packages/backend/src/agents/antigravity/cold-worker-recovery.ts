@@ -169,7 +169,6 @@ export function recheckColdAntigravityWorker(
       blocker: { reason, ...(outcomeUnconfirmed && { outcomeUnconfirmed }) },
     };
     if (
-      scope.summary ||
       ![
         "old-binding-unverified",
         "old-outcome-unconfirmed",
@@ -182,7 +181,12 @@ export function recheckColdAntigravityWorker(
     try {
       if (!assigned()) return blocked("binding-unverified");
       const target = recovery.targets.boundRecoveryTarget(sessionId, workspaceId);
-      const evidence = readAntigravityUpgradeBlockers(recovery.host, target.binding, scope);
+      const evidence = readAntigravityUpgradeBlockers(
+        recovery.host,
+        target.binding,
+        scope,
+        scope.summary ? { requestId: blockingRequestId } : undefined,
+      );
       const receiptAllowed =
         !!blockingRequestId &&
         evidence.blockers.some((row) => row.receiptRequestId === blockingRequestId);

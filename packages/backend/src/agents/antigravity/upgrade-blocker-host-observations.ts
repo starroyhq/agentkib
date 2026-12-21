@@ -16,7 +16,11 @@ const REPORT_SCAN_LIMIT = 2_000;
 const validJson = (column: string) =>
   `CASE WHEN json_valid(${column}) THEN ${column} ELSE '{}' END`;
 
-function hasAssignment(db: DatabaseSync, binding: Binding, assignment: Assignment) {
+export function assignedAntigravityBlockerTarget(
+  db: DatabaseSync,
+  binding: Binding,
+  assignment: Assignment,
+) {
   const matches = db
     .prepare(`
     SELECT json_extract(lane.value,'$.id') AS id,
@@ -155,7 +159,11 @@ export function readAntigravityBlockerHostObservations(
       .all()
       .map(({ name }) => name),
   );
-  if (!tables.has("orchestration_leads") || !hasAssignment(db, binding, assignment)) return;
+  if (
+    !tables.has("orchestration_leads") ||
+    !assignedAntigravityBlockerTarget(db, binding, assignment)
+  )
+    return;
   const direct = tables.has("worker_dispatches")
     ? db.prepare(`
     SELECT 1 FROM worker_dispatches

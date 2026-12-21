@@ -5233,12 +5233,44 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
           recoveryEvidence: { status: "blocked", blocker: { reason: expected.reason } },
         },
       ]);
-      expect(JSON.stringify(projected)).not.toContain(oldRequestId);
+      if (state === "legacy send")
+        expect(projected?.workers).toMatchObject([
+          {
+            recoveryEvidence: {
+              blocker: { blockingRequestId: oldRequestId },
+              evidence: {
+                status: "readable",
+                blockers: [
+                  {
+                    acceptance: "accepted",
+                    receiptRequestId: oldRequestId,
+                    missing: expect.arrayContaining([
+                      "execution-identity",
+                      "parent-terminal",
+                      "descendant-write-rights",
+                      "startup-no-revival",
+                      "resume-no-revival",
+                    ]),
+                  },
+                ],
+                waitFor: expect.arrayContaining(["descendant-write-rights", "resume-no-revival"]),
+              },
+            },
+          },
+        ]);
+      expect(JSON.stringify(projected)).not.toContain(otherDeviceRequestId);
       const remote = { workers: [{ sessionId, status: "unavailable" }] };
       expect(
         await projectLocalWorkerRecovery(
           cold,
           { deviceId: "paired-device", sessionId: leadId },
+          remote,
+        ),
+      ).toEqual(remote);
+      expect(
+        await projectLocalWorkerRecovery(
+          { registry: cold.registry, lanes: { ...cold.lanes, workerRecovery: undefined } },
+          { deviceId: "agentkib-local-owner", sessionId: leadId },
           remote,
         ),
       ).toEqual(remote);

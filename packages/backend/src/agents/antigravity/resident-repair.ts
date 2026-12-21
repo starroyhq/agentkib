@@ -139,21 +139,21 @@ export function coldRecoveryAttempt(
     )
       throw unconfirmed();
   };
-  const settle = (mismatch?: string) => {
+  const settle = (settledId?: string) => {
     if (!lease) throw unconfirmed();
     const expected = lease;
     transaction(dataDir, (db) => {
       verify(db, expected);
-      if (mismatch)
+      if (settledId)
         db.prepare(
           "DELETE FROM managed_antigravity_repairs_v1 WHERE session_id=? AND binding_created_at=? AND state='settled' AND (id LIKE 'cold-settings:%' OR id LIKE 'cold-refusal:%')",
         ).run(binding.sessionId, binding.createdAt);
-      const changed = mismatch
+      const changed = settledId
         ? db
             .prepare(
               `UPDATE managed_antigravity_repairs_v1 SET state='settled',id=? WHERE ${matches}`,
             )
-            .run(mismatch, ...identity(expected)).changes
+            .run(settledId, ...identity(expected)).changes
         : db
             .prepare(`DELETE FROM managed_antigravity_repairs_v1 WHERE ${matches}`)
             .run(...identity(expected)).changes;

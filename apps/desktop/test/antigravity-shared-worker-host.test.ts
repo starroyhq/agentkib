@@ -5118,6 +5118,7 @@ const attributedCreateCases = [
   "second create wrong workspace",
   "second create wrong mode",
   "second zero write create missing mode",
+  "second create linked only by receipt",
 ] as const;
 
 it.each([
@@ -5483,6 +5484,11 @@ it.each([
           if (state.endsWith("missing mode")) delete evidence.executionMode;
           if (state.endsWith("wrong workspace")) evidence.workspaceId = "another-workspace";
           if (state.endsWith("wrong mode")) evidence.executionMode = "another-mode";
+          const linkedOnlyByReceipt = state === "second create linked only by receipt";
+          if (linkedOnlyByReceipt) {
+            delete evidence.agyCreateSessionId;
+            delete evidence.executionMode;
+          }
           const requestId = randomUUID();
           expect(
             claimManagedCommand(
@@ -5495,7 +5501,15 @@ it.each([
             ),
           ).toBeNull();
           dispatchManagedCommand(f.data, requestId);
-          if (state.startsWith("second zero write "))
+          if (linkedOnlyByReceipt)
+            finishManagedCommand(f.data, requestId, {
+              requestId,
+              sessionId,
+              runtimeBootId: evidence.runtimeBootId,
+              accepted: true,
+              completed: false,
+            });
+          else if (state.startsWith("second zero write "))
             finishManagedCommand(f.data, requestId, {
               requestId,
               runtimeBootId: evidence.runtimeBootId,

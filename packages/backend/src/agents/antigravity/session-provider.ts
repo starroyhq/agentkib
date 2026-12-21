@@ -14,8 +14,8 @@ import { AntigravityDispatchStore } from "./dispatch-store";
 import { withPersonStop } from "../../sessions/person-stop";
 import { createHash, randomUUID } from "node:crypto";
 import { antigravityCreateSchema } from "./create-schema";
+import { dispatchAntigravityFirstWrite } from "./create-first-write";
 import {
-  acpPromptInput,
   prepareAcpPrompt,
   type AcpPromptAttachmentSupport,
   type QueuedAcpDispatch,
@@ -515,7 +515,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             this.#targets.verifyBinding(binding.sessionId, record!);
             assertAntigravityUpgradeAdmission(this.host, binding);
           }
-          dispatchManagedCommand(this.host.dataDir, request.requestId);
+          dispatchAntigravityFirstWrite(this.host, request, fingerprint, record!);
           dispatched = true;
         },
         binding ? { requestId: request.requestId, accepted: firstSend } : undefined,

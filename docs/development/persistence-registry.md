@@ -81,6 +81,8 @@ macOS 的 `~/.agentkib/antigravity-launch/account.lock` 是一个空文件，供
 
 ## 托管和编排账本
 
+AGY 共享槽在首条 `session/prompt` 提交前，将真实会话 ID（`agyCreateSessionId`）、原生 ID 和 `agyLease` 中的槽、绑定代及租约身份写入原创会请求的 `managed_commands.evidence`，与 `dispatched` 阶段同事务提交。保留合成创会键与原回执格式。旧宿主可读原回执，忽略这些可选的关联证据。重新升级时保留原账本和槽；旧请求缺目标时继续按原工作区保守核查，无需回填。该关联只证明写入归属，不证明轮次或派生工作结束。
+
 | 表                                                                                     | 主要读写模块                                                   | 旧版处理未知值和失败范围                                                             |
 | -------------------------------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `managed_session_activity_v1` | `sessions/activity-storage.ts`、`sessions/activity-catalog.ts` | P36，统一报批单 01。`codex-managed/executions.sqlite` 内的私有表，每个受管代次一行，首批 Codex 和 Antigravity。`owner_key` 是用本机会话盐对数据域、工作区、Provider、规范会话及归属代次计算的 HMAC。`activity_ms` 保存最近已核实事件的 UTC 毫秒，`kind` 保存类别，`fact_digest` 保存事实 HMAC，`source_seq` 在可证时保存原入账序号。只在首次有效写入时建表，不含正文、路径副本、凭据和逐帧事件。删除、交还或绑定退役时按旧代清退。归档、移出 Worker、持租约的进程重启和索引重建保留。旧宿主忽略并保留表，回升后重核归属。无证 AGY 旧行保留创建时间。共享 schema 版本、公开目录字段和 `agentkib.db` 版本均沿用现有值。 |

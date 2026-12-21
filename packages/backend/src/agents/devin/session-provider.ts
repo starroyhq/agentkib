@@ -57,7 +57,12 @@ import { DevinRoleReadiness } from "./devin-role-readiness";
 import { devinWorkspaceResources } from "./devin-workspace-resources";
 import { devinExecutable } from "./devin-executable";
 import { DevinManagementControls } from "./devin-management-controls";
-import { devinModelOptions, type DevinModelControls } from "./devin-model-options";
+import {
+  devinModelOptions,
+  devinSelectedVariant,
+  type DevinModelControls,
+} from "./devin-model-options";
+import { devinModelAvailability } from "./devin-model-selection";
 import { devinCreateSchema } from "./devin-session-create";
 import { devinSessionHome } from "./devin-sessions";
 import {
@@ -92,21 +97,6 @@ type DevinModelSelection = Pick<
   Extract<SessionProviderRequest, { operation: "settings" }>,
   "model" | "effort" | "serviceTier"
 >;
-
-function devinSelectedVariant(
-  catalog: DevinModelCatalog,
-  selectedModel?: string | null,
-  nativeModel?: string | null,
-) {
-  const native = nativeModel ? devinModelVariant(catalog, nativeModel) : undefined;
-  if (!selectedModel) return native;
-  // A family previously saved by AgentKib still goes to the CLI as a family. Its last actual
-  // variant can identify the existing effort, as long as that variant belongs to this family.
-  return (
-    devinModelVariant(catalog, selectedModel) ??
-    (native?.familyId === selectedModel ? native : undefined)
-  );
-}
 
 function devinSettingsChoice(
   choice: DevinModelSelection,
@@ -1371,9 +1361,10 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       };
     }
     const catalog = await this.#readCatalog();
-    const options = devinModelOptions(catalog, record.runner.modelControls);
     const { nativeId, workspace } = record.runner;
     const nativeModel = nativeId ? await this.host.sessions.devinSessionModel(nativeId) : null;
+    const modelEvidence = record.runner.modelEvidence;
+    const options = devinModelOptions(catalog, record.runner.modelControls, modelEvidence);
     const live = record.runner.snapshot();
     const project = (settings: Readonly<DevinTurnSettings>) => {
       const selectedModel = settings.model ?? nativeModel;
@@ -1435,6 +1426,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       settings: selected,
       defaults: { model: null, effort: null, permissionMode: DEVIN_DEFAULT_PERMISSION_MODE },
       applicationStatus: "confirmed",
+      nextTurnModelAvailability: devinModelAvailability(catalog, modelEvidence, record.settings),
       ...options,
       ...(historicalUsage && capacity !== undefined && historicalUsage.usedTokens <= capacity
         ? {
@@ -1471,6 +1463,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       available: true,
       messageTextLimitBytes: DEVIN_MAX_PROMPT_BYTES,
       permissionModes: DEVIN_PERMISSION_MODES.map((id) => ({ id })),
+      defaults: { modelAvailability: { available: true, verification: "on-use" } },
       ...devinModelOptions(await this.#catalog(executable, environment)),
     };
   }

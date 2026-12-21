@@ -27,6 +27,8 @@
 
 | `packages/runtime-protocol/remote-contract.json` | `Compatibility: Older model settings can omit availability evidence.` | M1448 模型、变体、精确禁用组合、下一轮模型及新建默认均为可选读响应。缺省保留既有选择路径，且不作为已核实证据。旧客户端可忽略这些字段，原写请求、错误码和权限不变。 | 未输出模型可用性字段的受支持宿主、尚未供证的适配器及旧客户端。 | 所有受支持宿主与覆盖的适配器都提供可用性投影，且混版用例确认缺省不再出现后评估。 |
 
+| `packages/backend/src/agents/devin/devin-config-evidence.ts` | `Compatibility: Older Devin configuration responses omit availability evidence.` | 缺省、空集、损坏和截断的 ACP 配置响应不授予模型选择能力，旧客户端继续沿用原设置路径。 | 未返回模型可用性证据的受支持 Devin 宿主。 | 受支持宿主均返回完整证据并完成混版往返后复核移除。 |
+
 CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库相对路径和源码中对应的标识符或注释片段。注释片段须包含用于识别分支的文字，例如 `legacy`、`compat` 或 `fallback`。单元格内避免使用竖线。
 
 | 代码位置                                                                       | 标识符或注释片段                                                                               | 保留原因                                                                                                                                                                                                                                   | 支持版本                                                       | 删除条件                                                                                                                                                    |

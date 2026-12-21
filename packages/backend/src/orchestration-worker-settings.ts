@@ -1,4 +1,6 @@
 import {
+  projectModelAvailability,
+  projectModelChoiceAvailability,
   REMOTE_ERROR_CODES,
   sessionModelCatalogPolicy,
   sessionProviderCapabilities,
@@ -13,7 +15,7 @@ type ModelOption = SettingOption & {
   defaultEffort?: string;
   defaultServiceTier?: string;
   resolvedModel?: string;
-};
+} & ReturnType<typeof projectModelChoiceAvailability>;
 
 function record(value: unknown): RecordValue {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as RecordValue) : {};
@@ -69,6 +71,7 @@ export function projectWorkerSettings(
   live: RecordValue | null,
   raw: unknown,
   status: string,
+  surface?: "worker-settings",
 ) {
   const capability = sessionProviderDeclaration(agent);
   const modelControls = sessionProviderCapabilities(agent)?.models;
@@ -96,15 +99,21 @@ export function projectWorkerSettings(
         serviceTiers.push(display);
       }
     }
+    const efforts = Array.isArray(row.efforts)
+      ? row.efforts.flatMap((entry) => string(entry) ?? [])
+      : [];
     models.push({
       ...model,
-      efforts: Array.isArray(row.efforts)
-        ? row.efforts.flatMap((entry) => string(entry) ?? [])
-        : [],
+      efforts,
       serviceTiers,
       defaultEffort: string(row.defaultEffort),
       defaultServiceTier: string(row.defaultServiceTier),
       resolvedModel: string(row.resolvedModel),
+      ...(surface === "worker-settings" &&
+        projectModelChoiceAvailability(row, {
+          efforts,
+          serviceTierIds: serviceTiers.map(({ id }) => id),
+        })),
     });
   }
   const current = record(state.current ?? settings.current ?? snapshot.current ?? live);
@@ -182,6 +191,10 @@ export function projectWorkerSettings(
     state.available === true &&
     Object.values(canEdit).some(Boolean);
   const reason = running ? "worker-running" : !editable ? "worker-settings-unavailable" : undefined;
+  const nextTurnModelAvailability =
+    surface === "worker-settings"
+      ? projectModelAvailability(state.nextTurnModelAvailability)
+      : undefined;
   return {
     settings: {
       model: modelId ? { id: modelId, label: matchingModel?.label ?? modelId } : null,
@@ -189,16 +202,30 @@ export function projectWorkerSettings(
       speed,
       editable,
       ...(reason ? { reason } : {}),
+      ...(nextTurnModelAvailability && { nextTurnModelAvailability }),
     },
     options: {
-      models: models.map(({ id, label, efforts, serviceTiers, resolvedModel, defaultEffort }) => ({
-        id,
-        label,
-        efforts,
-        serviceTiers,
-        resolvedModel,
-        defaultEffort,
-      })),
+      models: models.map(
+        ({
+          id,
+          label,
+          efforts,
+          serviceTiers,
+          resolvedModel,
+          defaultEffort,
+          availability,
+          blockedSelections,
+        }) => ({
+          id,
+          label,
+          efforts,
+          serviceTiers,
+          resolvedModel,
+          defaultEffort,
+          ...(availability && { availability }),
+          ...(blockedSelections && { blockedSelections }),
+        }),
+      ),
       serviceTiers: tiers.size ? [{ id: null, label: "Standard" }, ...tiers.values()] : [],
     },
     findModel,

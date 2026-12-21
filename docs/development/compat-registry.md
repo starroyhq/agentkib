@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `packages/runtime-protocol/remote-contract.json` | `Compatibility: Older model settings can omit availability evidence.` | M1448 模型、变体、精确禁用组合、下一轮模型及新建默认均为可选读响应。缺省保留既有选择路径，且不作为已核实证据。旧客户端可忽略这些字段，原写请求、错误码和权限不变。 | 未输出模型可用性字段的受支持宿主、尚未供证的适配器及旧客户端。 | 所有受支持宿主与覆盖的适配器都提供可用性投影，且混版用例确认缺省不再出现后评估。 |
 | `packages/backend/src/sessions/activity-storage.ts` | `Compatibility: Empty and older ledgers may lack directory activity.` | 只读缺表时使用已核实原生时间或创建时间。旧宿主忽略并保留独立活动表，回升时重核归属。 | 支持的桌面升级与降级版本，以及尚未记录过活动的新库。 | 只要建表仍按需，就保留缺表分支。移除旧版适配前核对往返、无证 AGY 旧行和 Codex 交还后再接回的夹具。 |
 | `packages/backend/src/agents/devin/devin-managed-runner.ts` | `Compatibility: Devin ACP can advertise standard and priority models without a default.` | 从另一模型切到 SWE-2.1 时，按 CLI 目录识别唯一标准入口，推理强度单独设置。 | Devin 3000.17.16 及返回同类选项的版本。 | 支持的 CLI 都为多入口模型提供明确默认值后，重跑跨家族切换和歧义拒发用例再删除。 |
 | `apps/desktop/electron/main/web/service.ts` | `Compatibility: Older shells cannot pin queued uploads.` | 共享 Runtime 须有 `acp-queued-attachments-v1`，桌面须在能力查询中声明 `queueAttachmentVersion: 1`。没有双方证据只开放原有动作，队列只收文字。 | 0.39.2 及更早的壳或 Runtime。 | 受支持版本全都实现固定、终检、结算且混版演练通过后，再移除旧端分支。原请求关联和终结证据仍须核对。 |

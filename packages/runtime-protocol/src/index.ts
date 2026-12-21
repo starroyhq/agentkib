@@ -10,6 +10,7 @@ export * from "./desktop-appearance";
 export * from "./remote-error";
 export * from "./agents";
 export * from "./session-providers";
+export * from "./model-availability";
 export * from "./provider-policy";
 export * from "./session-catalog";
 export * from "./session-state-negotiation";

@@ -10,6 +10,7 @@ export {
   workerReceiptProjectionNotice,
 } from "@agentkib/runtime-protocol";
 import type { SessionPermissionOption } from "./session-permission-option";
+import type { BlockedModelSelection, ModelAvailability } from "@agentkib/runtime-protocol";
 import type { SessionCapabilities } from "./session-capabilities";
 import type { SessionQueue, SessionQueueItem } from "./session-queue";
 export type { CodexQueue, CodexQueueItem, SessionQueue, SessionQueueItem } from "./session-queue";
@@ -28,8 +29,11 @@ export type {
   ConversationImageData,
 } from "./conversation-event";
 export type {
+  BlockedModelSelection,
   ConversationCatalogSourceIssue,
   ConversationSentAttachment,
+  ModelAvailability,
+  ModelAvailabilityReason,
   SendScope,
   WorkerReportKind,
   WorkerReportPart,
@@ -803,6 +807,7 @@ export interface DevinModelVariantOption {
   effort?: string;
   serviceTierId?: string;
   maxContextTokens?: number;
+  availability?: ModelAvailability;
 }
 export interface ManagedOptions {
   available: boolean;
@@ -821,6 +826,8 @@ export interface ManagedOptions {
     serviceTierIds?: string[];
     maxContextTokens?: number;
     variants?: DevinModelVariantOption[];
+    availability?: ModelAvailability;
+    blockedSelections?: BlockedModelSelection[];
   }[];
   /** The model and effort the Agent reports for a new session. */
   defaults?: {
@@ -828,6 +835,7 @@ export interface ManagedOptions {
     effort?: string | null;
     serviceTierId?: string | null;
     permissionMode?: string | null;
+    modelAvailability?: ModelAvailability;
   };
   serviceTiers?: { id: string; name: string; description?: string }[];
   /** Codex: the execution policies a session can start with. */
@@ -1000,6 +1008,7 @@ export interface CodexSessionSettings {
   /** Last used in native history. These values are display-only. */
   historicalSettings?: Pick<SessionSettingValues, "modelId" | "effort">;
   applicationStatus?: "pending" | "confirmed" | "unknown";
+  nextTurnModelAvailability?: ModelAvailability;
   defaults: {
     modelId?: string;
     effort?: string;
@@ -1028,6 +1037,8 @@ export interface CodexSessionSettings {
       serviceTierIds: string[];
       maxContextTokens?: number;
       variants?: DevinModelVariantOption[];
+      availability?: ModelAvailability;
+      blockedSelections?: BlockedModelSelection[];
     }[];
     policies: { id: string; name: string; description?: string }[];
     serviceTiers: { id: string; name: string; description?: string }[];

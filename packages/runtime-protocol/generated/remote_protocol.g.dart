@@ -2505,6 +2505,30 @@ abstract final class AgentKibRemoteContract {
     "unnamedTitle": "",
   };
 
+  static const remoteModelAvailabilityContract = {
+    "fields": {
+      "option": "availability",
+      "blockedSelections": "blockedSelections",
+      "nextTurn": "nextTurnModelAvailability",
+      "default": "modelAvailability",
+    },
+    "optional": true,
+    "description": "Compatibility: Older model settings can omit availability evidence. Omission does not verify a selection.",
+    "verification": [
+      "prechecked",
+      "on-use",
+    ],
+    "reasons": [
+      "managed-mode-unsupported",
+      "account-restricted",
+      "model-not-offered",
+      "model-ambiguous",
+      "combination-unsupported",
+      "native-rejected",
+      "model-unverified",
+    ],
+  };
+
   static const remoteSessionStateContract = {
     "container": "live",
     "field": "state",

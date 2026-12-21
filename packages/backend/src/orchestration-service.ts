@@ -2703,7 +2703,7 @@ export class OrchestrationService {
     this.#currentAssignment(lead, lane, changing);
     let raw = await route({ operation: "settings-state", ...session });
     const current = this.#currentAssignment(lead, lane, changing);
-    let view = projectWorkerSettings(agent, live, raw, status);
+    let view = projectWorkerSettings(agent, live, raw, status, "worker-settings");
     if (
       current.deviceId === lead.deviceId &&
       !current.paused &&
@@ -2723,7 +2723,7 @@ export class OrchestrationService {
         expectedRevision: view.expected.revision,
         experimentalEnabled: true,
       });
-      view = projectWorkerSettings(agent, live, raw, status);
+      view = projectWorkerSettings(agent, live, raw, status, "worker-settings");
     }
     if (!changing) {
       const allowed = this.#currentAssignment(lead, lane, false);

@@ -5,6 +5,8 @@ import {
   REMOTE_ROUTE_BASE,
   SESSION_RESOURCE_LIMIT,
   managedAgentOf,
+  projectModelAvailability,
+  projectModelChoiceAvailability,
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   type ManagedAgent,
@@ -201,17 +203,77 @@ export function projectSessionProvider(value: unknown): SessionProviderCapabilit
   };
 }
 
+function optionRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value))
+    return value as Record<string, unknown>;
+}
+
+function optionIds(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
+}
+
+function projectCreationModel(value: unknown) {
+  const row = optionRecord(value);
+  if (!row) return value;
+  const {
+    availability: _availability,
+    blockedSelections: _blockedSelections,
+    variants,
+    ...fields
+  } = row;
+  const projectedVariants = Array.isArray(variants)
+    ? variants.map((entry: unknown) => {
+        const variant = optionRecord(entry);
+        if (!variant) return entry;
+        const { availability, blockedSelections: _blockedSelections, ...fields } = variant;
+        const decision = projectModelAvailability(availability);
+        return { ...fields, ...(decision && { availability: decision }) };
+      })
+    : variants;
+  return {
+    ...fields,
+    ...(variants !== undefined && { variants: projectedVariants }),
+    ...projectModelChoiceAvailability(row, {
+      efforts: optionIds(row.efforts),
+      serviceTierIds: optionIds(row.serviceTierIds),
+      retainedVariants: Array.isArray(projectedVariants) ? projectedVariants.length : 0,
+    }),
+  };
+}
+
 export function projectNewSessionOptions(
   svc: WebAccessService,
   options: unknown,
   device: WebDevice,
 ) {
-  const provider = projectSessionProvider(snapshotField(options, "provider"));
-  if (!provider) return {};
+  const {
+    models,
+    defaults,
+    nextTurnModelAvailability: _nextTurn,
+    ...fields
+  } = optionRecord(options) ?? {};
+  const defaultRow = optionRecord(defaults);
+  const projected = {
+    ...fields,
+    ...(models !== undefined && {
+      models: Array.isArray(models) ? models.map(projectCreationModel) : models,
+    }),
+    ...(defaults !== undefined && {
+      defaults: defaultRow
+        ? {
+            ...defaultRow,
+            modelAvailability: projectModelAvailability(defaultRow.modelAvailability),
+          }
+        : defaults,
+    }),
+  };
+  const provider = projectSessionProvider(fields.provider);
+  if (!provider) return projected;
   const { planMode, workspaceResources, goal, goalBudget, ...create } = provider.create;
   const advanced =
     device.manage === true && device.advancedControl === true && svc.isFullAccess(device);
   return {
+    ...projected,
     provider: {
       ...provider,
       create: {
@@ -243,6 +305,7 @@ export function projectSettings(raw: unknown, usage: unknown, fullAccess: boolea
           selected?: Record<string, unknown>;
           historicalSettings?: Record<string, unknown>;
           historicalUsage?: unknown;
+          nextTurnModelAvailability?: unknown;
           applicationStatus?: unknown;
           defaults?: Record<string, unknown>;
           writable?: Record<string, unknown>;
@@ -259,6 +322,7 @@ export function projectSettings(raw: unknown, usage: unknown, fullAccess: boolea
   const current = data.current ?? data.settings?.current;
   const selected = data.selected ?? data.settings?.selected;
   const applicationStatus = data.applicationStatus ?? data.settings?.applicationStatus;
+  const nextTurnModelAvailability = projectModelAvailability(data.nextTurnModelAvailability);
   const defaults = data.defaults ?? data.settings?.defaults;
   const writable = data.writable ?? data.settings?.writable;
   const provider = projectSessionProvider(data.provider);
@@ -313,6 +377,7 @@ export function projectSettings(raw: unknown, usage: unknown, fullAccess: boolea
                 const variant = entry as Record<string, unknown>;
                 const id = optionalString(variant.id, 128);
                 if (!id) return [];
+                const availability = projectModelAvailability(variant.availability);
                 return [
                   {
                     id,
@@ -320,23 +385,31 @@ export function projectSettings(raw: unknown, usage: unknown, fullAccess: boolea
                     effort: optionalString(variant.effort, 128),
                     serviceTierId: optionalString(variant.serviceTierId, 128),
                     maxContextTokens: contextLimit(variant.maxContextTokens),
+                    ...(availability && { availability }),
                   },
                 ];
               })
             : undefined;
+        const efforts = stringList(model.efforts);
+        const serviceTierIds = tierIds(
+          model.serviceTierIds ?? model.serviceTiers ?? model.service_tiers,
+        );
         return [
           {
             id,
             ...(name ? { name } : {}),
             ...(group ? { group } : {}),
             ...(resolvedModel ? { resolvedModel } : {}),
-            efforts: stringList(model.efforts),
+            efforts,
             ...(defaultEffort ? { defaultEffort } : {}),
-            serviceTierIds: tierIds(
-              model.serviceTierIds ?? model.serviceTiers ?? model.service_tiers,
-            ),
+            serviceTierIds,
             ...(maxContextTokens ? { maxContextTokens } : {}),
             ...(variants?.length ? { variants } : {}),
+            ...projectModelChoiceAvailability(model, {
+              efforts,
+              serviceTierIds,
+              retainedVariants: variants?.length ?? 0,
+            }),
           },
         ];
       })
@@ -440,6 +513,7 @@ export function projectSettings(raw: unknown, usage: unknown, fullAccess: boolea
           },
         }
       : {}),
+    ...(nextTurnModelAvailability && { nextTurnModelAvailability }),
     ...(["pending", "confirmed", "unknown"].includes(String(applicationStatus))
       ? { applicationStatus }
       : {}),

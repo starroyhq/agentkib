@@ -106,6 +106,7 @@ const constants = {
   REMOTE_SESSION_QUESTION_CONTRACT: contract.sessionQuestion,
   REMOTE_READ_STATE_UPDATE_CONTRACT: contract.readStateUpdate,
   REMOTE_SESSION_ACTIVITIES_CONTRACT: contract.sessionActivities,
+  REMOTE_MODEL_AVAILABILITY_CONTRACT: contract.modelAvailability,
   REMOTE_SESSION_STATE_CONTRACT: contract.sessionState,
   SESSION_HISTORY_LIMITS: {
     pageBytes: contract.sessionHistoryLimits.pageBytes,

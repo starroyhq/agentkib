@@ -5380,7 +5380,8 @@ describe("Project Agent worker settings", () => {
       workers: [{ ...worker, agent: "codex", settings }],
     });
     expect(await f.call("worker_read")).toMatchObject({ ...worker, agent: "codex", settings });
-    expect(await f.call("worker_settings")).toMatchObject({
+    const result = await f.call("worker_settings");
+    expect(result).toMatchObject({
       agent: "codex",
       settings,
       writable: { modelId: true, reasoningEffort: true, serviceTierId: true },
@@ -5392,6 +5393,110 @@ describe("Project Agent worker settings", () => {
         serviceTiers: expect.arrayContaining([expect.objectContaining({ id: fast.id })]),
       },
     });
+    expect(result.settings).not.toHaveProperty("nextTurnModelAvailability");
+    expect(result.options.models[0]).not.toHaveProperty("availability");
+    expect(result.options.models[0]).not.toHaveProperty("blockedSelections");
+    expect(f.writeSettings).not.toHaveBeenCalled();
+  });
+
+  it("projects model availability only in worker_settings and keeps the running selection", async () => {
+    const f = await fixture();
+    const read = f.lanes.sessionSettings!;
+    const availability = { available: true, verification: "prechecked" };
+    const blocked = { effort: "high", serviceTierId: fast.id, reason: "combination-unsupported" };
+    const nextTurnModelAvailability = { available: false, reason: "model-ambiguous" };
+    f.lanes.sessionSettings = async (value) => {
+      const raw = (await read(value)) as { models: Array<Record<string, unknown>> };
+      return {
+        ...raw,
+        nextTurnModelAvailability,
+        models: [
+          {
+            ...raw.models[0],
+            availability,
+            blockedSelections: [blocked, blocked],
+          },
+          {
+            ...raw.models[1],
+            variants: [{ id: "fixture-unexposed", availability }],
+          },
+        ],
+      };
+    };
+    f.lives.set(WORKER, { status: "running", turnId: "active-turn" });
+
+    const result = await f.call("worker_settings");
+    expect(result).toMatchObject({
+      settings: { model: { id: "fixture-model-a" }, editable: false, nextTurnModelAvailability },
+      writable: { modelId: false, reasoningEffort: false, serviceTierId: false },
+      options: {
+        models: [
+          expect.objectContaining({
+            id: "fixture-model-a",
+            availability,
+            blockedSelections: [blocked],
+          }),
+          expect.objectContaining({
+            id: "fixture-model-b",
+            availability: { available: false, reason: "model-unverified" },
+          }),
+        ],
+      },
+    });
+    expect(result.options.models[1]).not.toHaveProperty("variants");
+    expect(JSON.stringify(result.options)).not.toContain("fixture-unexposed");
+    expect((await f.call("worker_read")).settings).not.toHaveProperty("nextTurnModelAvailability");
+    const listed = await f.call("worker_list", {});
+    expect(listed.workers[0].settings).not.toHaveProperty("nextTurnModelAvailability");
+    expect(f.writeSettings).not.toHaveBeenCalled();
+  });
+
+  it("does not expose worker options hidden by the existing tier scope", async () => {
+    const f = await fixture("claude-code");
+    const read = f.lanes.sessionSettings!;
+    const unknownReason = "synthetic-native-policy-detail";
+    f.lanes.sessionSettings = async (value) => {
+      const raw = (await read(value)) as { models: Array<Record<string, unknown>> };
+      return {
+        ...raw,
+        nextTurnModelAvailability: { available: false, reason: unknownReason },
+        models: [
+          {
+            ...raw.models[0],
+            availability: { available: true, verification: "prechecked" },
+            blockedSelections: [
+              { effort: "low", serviceTierId: fast.id, reason: "combination-unsupported" },
+            ],
+          },
+          { ...raw.models[1], availability: { available: false, reason: unknownReason } },
+        ],
+      };
+    };
+
+    const unavailable = { available: false, reason: "model-unverified" };
+    const result = await f.call("worker_settings");
+    expect(result).toMatchObject({
+      settings: { nextTurnModelAvailability: unavailable },
+      writable: { serviceTierId: false },
+      options: {
+        serviceTiers: [],
+        models: [
+          expect.objectContaining({
+            id: "fixture-model-a",
+            availability: unavailable,
+            serviceTiers: [],
+          }),
+          expect.objectContaining({
+            id: "fixture-model-b",
+            availability: unavailable,
+            serviceTiers: [],
+          }),
+        ],
+      },
+    });
+    expect(result.options.models[0]).not.toHaveProperty("blockedSelections");
+    expect(JSON.stringify(result)).not.toContain(unknownReason);
+    expect(JSON.stringify(result.options)).not.toContain(fast.id);
     expect(f.writeSettings).not.toHaveBeenCalled();
   });
 

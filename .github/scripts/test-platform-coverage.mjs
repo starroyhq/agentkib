@@ -1,5 +1,4 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -396,17 +395,11 @@ function runMacos() {
       desktop,
     );
     const report = JSON.parse(readFileSync(reportFile, "utf8"));
-    // Compare actual cases across runner architectures without logging paths or test data.
-    const cases = [];
     for (const file of vitest) {
       const result = report.testResults.find((test) => test.name === path.join(desktop, file));
       if (!result?.assertionResults.some((test) => test.status === "passed"))
         throw new Error(file + ": no declared macOS tests executed");
-      for (const { fullName, status } of result.assertionResults)
-        cases.push(JSON.stringify([file, fullName, status]));
     }
-    const digest = createHash("sha256").update(cases.sort().join("\n")).digest("hex");
-    console.log(`macOS Vitest ${process.arch} cases=${cases.length} sha256=${digest}`);
   } finally {
     rmSync(reportDirectory, { recursive: true, force: true });
   }

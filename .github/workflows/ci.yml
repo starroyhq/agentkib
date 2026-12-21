@@ -166,8 +166,7 @@ jobs:
     name: macOS platform tests
     needs: changes
     if: ${{ needs.changes.outputs.mode != 'docs' }}
-    # Run the same Darwin suite on Intel for PRs and keep ARM coverage on main.
-    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-15' }}
+    runs-on: macos-15
     timeout-minutes: 12
     steps:
       - name: Checkout

@@ -1,3 +1,4 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import path from "node:path";
 import { userHome } from "../../mcp-config-read";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
@@ -5,6 +6,7 @@ import { finishDocument } from "../../session-document-providers";
 import type { SessionHistoryContext } from "../../sessions/history-provider";
 import { managedBindingHostId } from "../../sessions/managed-bindings";
 import type { AntigravityBindingCatalog } from "./binding-catalog";
+import { AcpUndispatchedError } from "./antigravity-acp";
 import { AntigravityPaging } from "./antigravity-paging";
 import { parseAntigravityReplay } from "./antigravity-replay";
 import { antigravitySharedProcess } from "./shared-process-host";
@@ -63,12 +65,18 @@ export function sharedAntigravityHistory(
       environment: { ...process.env, ...environment },
       launchRevision,
     });
-    const updates = await owner.history({
-      nativeId,
-      workspace: initial.session.workspace,
-      slotId: initial.binding.slotId!,
-      beforeDispatch: verify,
-    });
+    const updates = await owner
+      .history({
+        nativeId,
+        workspace: initial.session.workspace,
+        slotId: initial.binding.slotId!,
+        beforeDispatch: verify,
+      })
+      .catch((error: unknown) => {
+        if (error instanceof AcpUndispatchedError && error.reason === "operation-busy")
+          throw new Error(REMOTE_ERROR_CODES.operationBusy, { cause: error });
+        throw error;
+      });
     verify();
     return { session: initial.session, updates };
   };

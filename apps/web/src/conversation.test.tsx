@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StrictMode, useState } from "react";
 import {
   ApiError,
+  decodeApiError,
   WebClient,
   type Approval,
   type ConversationCatalog,
@@ -5338,6 +5339,43 @@ describe("history read error ownership", () => {
       ).toBe(true);
     },
   );
+
+  it("keeps active history busy separate from live approval and clears it on retry", async () => {
+    const approval: Approval = {
+      requestId: "900",
+      turnId: "5",
+      method: "session/request_permission",
+      supported: true,
+      availableDecisions: ["deny"],
+    };
+    const { client, sessions } = fixture(false, {
+      status: "waiting-approval",
+      turnId: "5",
+      runtimeBootId: "runtime",
+      sendEnabled: false,
+      stopEnabled: true,
+      executionMode: "acp-managed",
+      approvals: [approval],
+    });
+    sessions[0].agent = "antigravity";
+    const events = vi
+      .spyOn(client, "events")
+      .mockRejectedValueOnce(
+        decodeApiError(500, { error: "request_failed", reason: "session-busy" }, "events"),
+      );
+    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(2));
+    await act(async () => view.result.current.choose("first"));
+    expect(view.result.current.historyFailure?.reason).toBe("session-busy");
+    expect(view.result.current.live?.approvals).toEqual([approval]);
+    expect(view.result.current.canStop).toBe(true);
+    const reads = events.mock.calls.length;
+    await act(async () => view.result.current.refresh(true));
+    expect(events).toHaveBeenCalledTimes(reads + 1);
+    expect(view.result.current.page?.events[0].content).toBe("first history");
+    expect(view.result.current.historyFailure).toBeUndefined();
+    expect(view.result.current.canStop).toBe(true);
+  });
 
   it("retains a late history failure after the concurrent live request has failed", async () => {
     const { client, streams } = fixture();

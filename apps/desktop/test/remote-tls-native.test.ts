@@ -344,6 +344,18 @@ describe("native remote identity protection", () => {
       primary: "TRANSCRIPT_SCAN_STATE_LIMIT",
     },
     {
+      name: "history busy during an active session",
+      error: () => sessionHistoryError(new Error("session-busy")),
+      primary: "request-failed",
+      reason: "session-busy",
+    },
+    {
+      name: "history admission contention",
+      error: () => sessionHistoryError(new Error("operation_busy")),
+      primary: "request-failed",
+      reason: "operation_busy",
+    },
+    {
       name: "classified history read error",
       error: () => sessionHistoryError(new Error("private native details")),
       primary: "request-failed",

@@ -2,6 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import { ProjectAgentWorkerRecovery } from "@agentkib/session-ui";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 
 afterEach(cleanup);
@@ -70,4 +71,36 @@ it("drops an earlier assignment's response after the target changes", async () =
   await act(() => current.resolve({ status: "verified", attachment: "eligible-for-recovery" }));
   expect(screen.getByRole("status")).toHaveTextContent("原连接已核实，等待接回。");
   expect(screen.getByRole("button", { name: "重新核验" })).toBeEnabled();
+});
+
+it("clears the previous response and hides the original request on loss of access", async () => {
+  const user = userEvent.setup();
+  const first = deferred();
+  const denied = deferred();
+  const request = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(denied.promise);
+  const refresh = vi.fn();
+  render(
+    <ProjectAgentWorkerRecovery
+      locale="zh-CN"
+      evidence={blocked}
+      action={{ scope: "assignment-a", request, refresh }}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "重新核验" }));
+  await act(() =>
+    first.resolve({
+      status: "blocked",
+      blocker: { reason: "ledger-unavailable", blockingRequestId: "authorized-fixture-receipt" },
+    }),
+  );
+  await user.click(screen.getByRole("button", { name: "复制原请求号" }));
+  expect(await navigator.clipboard.readText()).toBe("authorized-fixture-receipt");
+  expect(screen.queryByText("authorized-fixture-receipt")).toBeNull();
+
+  await user.click(screen.getByRole("button", { name: "重新核验" }));
+  expect(screen.queryByRole("button", { name: "复制原请求号" })).toBeNull();
+  await act(() => denied.resolve(Promise.reject(new Error("access_changed"))));
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("button", { name: "重新核验" })).toBeNull();
+  expect(screen.queryByText(/旧任务的会话和原槽/)).toBeNull();
 });

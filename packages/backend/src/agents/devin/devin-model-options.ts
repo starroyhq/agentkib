@@ -3,7 +3,6 @@ import type { DevinConfig } from "./devin-config-evidence";
 import {
   devinModelAvailability,
   devinModelControls,
-  modelOffered,
   type DevinModelControls,
 } from "./devin-model-selection";
 export type { DevinModelControls } from "./devin-model-selection";
@@ -51,13 +50,14 @@ export function devinModelOptions(
     const blockedSelections: BlockedModelSelection[] = [];
     // The independent controls only prove restrictions for the model they came from.
     if (config && availability.verification === "prechecked") {
+      const hasTierChoice = row.serviceTierIds.length > 0;
       for (const effort of [null, ...row.efforts]) {
         for (const serviceTierId of [null, ...row.serviceTierIds]) {
-          if (effort === null && serviceTierId === null) continue;
+          if (effort === null && !hasTierChoice) continue;
           const selection = devinModelAvailability(catalog, config, {
             model: row.id,
             effort,
-            serviceTier: serviceTierId ?? undefined,
+            serviceTier: hasTierChoice ? serviceTierId : undefined,
           });
           if (!selection.available)
             blockedSelections.push({ effort, serviceTierId, reason: selection.reason });
@@ -73,9 +73,12 @@ export function devinModelOptions(
   };
   const familyIds = new Set(catalog.families.map(({ id }) => id));
   const activeFamily = controls && (catalog.familyOf.get(controls.model) ?? controls.familyId);
+  // ACP can offer a family absent from the CLI directory. Its current value alone
+  // only supports inheriting the session's model.
   const available =
     controls?.efforts !== undefined &&
     lastControls?.model === controls.model &&
+    config?.model?.choices.has(controls.model) === true &&
     activeFamily &&
     !familyIds.has(activeFamily)
       ? [...catalog.families, { id: activeFamily }]
@@ -135,14 +138,18 @@ export function devinModelOptions(
   const models = [...families, ...exact].map(describe);
   const visible = new Set(models.map(({ id }) => id));
   for (const row of [...models]) {
-    if (row.availability?.available !== false || row.availability.reason !== "model-ambiguous")
+    if (
+      row.availability?.available !== false ||
+      (row.availability.reason !== "model-ambiguous" &&
+        row.availability.reason !== "model-not-offered")
+    )
       continue;
-    // An explicitly selectable ID can be used independently of an ambiguous family.
+    // An explicitly offered variant can be selected even when the family ID cannot.
     for (const variant of row.variants) {
       if (models.length >= 256) break;
       if (
         visible.has(variant.id) ||
-        !modelOffered(config?.model, variant.id) ||
+        config?.model?.choices.has(variant.id) !== true ||
         variant.availability?.available !== true
       )
         continue;

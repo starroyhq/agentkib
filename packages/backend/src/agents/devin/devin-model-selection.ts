@@ -122,6 +122,8 @@ type DevinModelEntry = {
   requested: string;
   family: string;
   base?: string;
+  activeModel?: string;
+  exactOnly: boolean;
   variant: ReturnType<typeof devinModelVariant>;
   suffix: ReturnType<typeof devinVariantControls>;
 };
@@ -144,16 +146,31 @@ export function devinModelEntry(
     settings.model && !offered && family !== requested
       ? devinVariantControls(requested, [family])
       : {};
-  const canUseFamily =
-    requested === family || !!variant || !!suffix.effort || !!suffix.serviceTierId;
+  // An opaque variant such as Thinking requires its own native ID. Only suffixes that
+  // encode real controls can be reproduced by setting those controls on a family entry.
+  const exactOnly =
+    settings.model !== undefined &&
+    requested !== family &&
+    !variant?.effort &&
+    !variant?.serviceTierId &&
+    !suffix.effort &&
+    !suffix.serviceTierId;
   const base = advertisedAcpModel(
     config.model,
     requested,
     family,
     catalog,
-    canUseFamily && config.completeness !== "partial",
+    !exactOnly && config.completeness !== "partial",
   );
-  return { requested, family, base, variant, suffix };
+  return {
+    requested,
+    family,
+    base,
+    activeModel: config.model?.current,
+    exactOnly,
+    variant,
+    suffix,
+  };
 }
 
 type ModelRefusal = "unsupported-model" | "unsupported-effort" | "unsupported-service-tier";
@@ -168,21 +185,21 @@ function allowsUnlistedModelChoices(config: DevinConfig) {
   );
 }
 
+type ModelAdjustment = {
+  model?: string;
+  effort?: DevinModelEffort;
+  tier?: DevinModelSpeed | null;
+  variantEffort?: DevinModelEffort;
+  variantTier?: DevinModelSpeed | null;
+};
+
 /** Compute the rest of setup using the declaration after the base model is applied. */
 export function devinModelAdjustment(
   entry: DevinModelEntry,
   config: DevinConfig,
   catalog: DevinModelCatalog,
   settings: ModelChoice,
-):
-  | { refusal: ModelRefusal }
-  | {
-      model?: string;
-      effort?: DevinModelEffort;
-      tier?: DevinModelSpeed | null;
-      variantEffort?: DevinModelEffort;
-      variantTier?: DevinModelSpeed | null;
-    } {
+): ModelAdjustment | { refusal: ModelRefusal } {
   if (config.completeness === "invalid" || config.completeness === "truncated")
     return { refusal: "unsupported-model" };
   const effort =
@@ -198,7 +215,11 @@ export function devinModelAdjustment(
   const variantEffort = config.thought_level ? undefined : effort;
   const variantTier = config.speed ? undefined : tier;
   let model: string | undefined;
-  const allowsUnlistedExactId = allowsUnlistedModelChoices(config);
+  // A switch acknowledgement cannot renew permission to guess unlisted variants.
+  const allowsUnlistedExactId =
+    (!entry.base || entry.base === entry.activeModel) && allowsUnlistedModelChoices(config);
+  if (entry.exactOnly && !entry.base && !allowsUnlistedExactId)
+    return { refusal: "unsupported-model" };
   if (variantEffort || variantTier !== undefined) {
     model = selectAcpVariant(
       config,
@@ -209,7 +230,7 @@ export function devinModelAdjustment(
       variantTier,
       allowsUnlistedExactId,
     );
-    if (!model)
+    if (!model || (entry.exactOnly && model !== entry.requested))
       return {
         refusal: variantTier === undefined ? "unsupported-effort" : "unsupported-service-tier",
       };
@@ -219,6 +240,22 @@ export function devinModelAdjustment(
     model = entry.requested;
   }
   return { model, effort, tier, variantEffort, variantTier };
+}
+
+/** Independent controls must be permitted by the current model's declaration before writing either. */
+export function devinModelControlPlan(
+  config: DevinConfig,
+  { effort, tier, variantEffort, variantTier }: ModelAdjustment,
+): { effort?: DevinModelEffort; speed?: DevinModelSpeed | "standard" } | { refusal: ModelRefusal } {
+  const independentEffort = effort && (config.thought_level || !variantEffort) ? effort : undefined;
+  const speed =
+    tier !== undefined && (config.speed || variantTier === undefined)
+      ? (tier ?? "standard")
+      : undefined;
+  if (independentEffort && !modelOffered(config.thought_level, independentEffort))
+    return { refusal: "unsupported-effort" };
+  if (speed && !modelOffered(config.speed, speed)) return { refusal: "unsupported-service-tier" };
+  return { effort: independentEffort, speed };
 }
 
 const onUse: ModelAvailability = { available: true, verification: "on-use" };
@@ -238,7 +275,9 @@ function modelRefusal(config: DevinConfig, entry: DevinModelEntry, catalog: Devi
   const choices = [...(config.model?.choices ?? [])].filter(
     (choice) => modelFamily(choice, catalog) === entry.family,
   );
-  return unavailable(choices.length > 1 ? "model-ambiguous" : "model-not-offered");
+  return unavailable(
+    !entry.exactOnly && choices.length > 1 ? "model-ambiguous" : "model-not-offered",
+  );
 }
 
 /** Directory decisions are advisory. A model switch requires the new declaration before
@@ -247,6 +286,7 @@ export function devinModelAvailability(
   catalog: DevinModelCatalog,
   config: DevinConfig | undefined,
   settings: ModelChoice,
+  intent: "select" | "continue" = "select",
 ): ModelAvailability {
   const requested = settings.model;
   if (!config) {
@@ -261,6 +301,14 @@ export function devinModelAvailability(
 
   const entry = devinModelEntry(config, catalog, settings);
   if (!entry) return unavailable("model-unverified");
+  if (
+    intent === "select" &&
+    entry.base === config.model?.current &&
+    entry.base &&
+    (config.model?.completeness === "complete" || config.model?.completeness === "empty") &&
+    !config.model.choices.has(entry.base)
+  )
+    return unavailable("model-not-offered");
   if (entry.base && entry.base !== config.model?.current) return onUse;
 
   const adjustment = devinModelAdjustment(entry, config, catalog, settings);
@@ -277,14 +325,7 @@ export function devinModelAvailability(
     return unavailable("combination-unsupported");
   }
   if (adjustment.model && adjustment.model !== config.model?.current) return onUse;
-  if (
-    (adjustment.effort &&
-      !adjustment.variantEffort &&
-      !modelOffered(config.thought_level, adjustment.effort)) ||
-    (adjustment.tier !== undefined &&
-      adjustment.variantTier === undefined &&
-      !modelOffered(config.speed, adjustment.tier ?? "standard"))
-  )
+  if ("refusal" in devinModelControlPlan(config, adjustment))
     return unavailable("combination-unsupported");
   return prechecked;
 }

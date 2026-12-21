@@ -20,7 +20,7 @@ type Recovery = {
   targets: AntigravityTargets;
   shared: AntigravitySharedBindings;
   attachments: AntigravityAttachmentLifecycle;
-  enabled(): boolean;
+  enabled: boolean;
 };
 
 const blocked = (reason: AntigravityRecoveryBlocker["reason"]) =>
@@ -34,7 +34,7 @@ function inspectRecovery(
   assigned: () => boolean,
   summary = false,
 ): AntigravityRecoveryCheck {
-  if (!enabled() || !assigned()) return blocked("binding-unverified");
+  if (!enabled || !assigned()) return blocked("binding-unverified");
   const stages = {
     "binding-unverified": "recovery-binding",
     "native-store-unverified": "recovery-store",
@@ -124,9 +124,14 @@ export type AntigravityWorkerRecheckArguments = [
 
 /** An explicit evidence query; even a verified result writes no management or business frame. */
 export function recheckColdAntigravityWorker(
-  recovery: Parameters<typeof inspectRecovery>[0],
+  host: AntigravitySessionHost,
+  targets: AntigravityTargets,
+  shared: AntigravitySharedBindings,
+  attachments: AntigravityAttachmentLifecycle,
+  enabled: boolean,
   ...[sessionId, workspaceId, assigned, scope]: AntigravityWorkerRecheckArguments
 ): AntigravityRecoveryCheck {
+  const recovery: Recovery = { host, targets, shared, attachments, enabled };
   const started = performance.now();
   const result = inspectRecovery(recovery, sessionId, workspaceId, assigned, scope.summary);
   if (result.status === "blocked") {

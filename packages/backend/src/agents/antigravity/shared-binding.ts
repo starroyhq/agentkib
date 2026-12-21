@@ -22,6 +22,11 @@ import {
 import { bindingWorkspace, projectAntigravityBinding } from "./binding-catalog";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import { antigravitySharedProcess } from "./shared-process-host";
+import type { AntigravityDispatchStore } from "./dispatch-store";
+import {
+  assertAntigravityOrdinaryAttachment,
+  assertAntigravityUpgradeAdmission,
+} from "./upgrade-work";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
 export function sharedAntigravityStore(
@@ -45,6 +50,7 @@ export class AntigravitySharedBindings {
         "antigravityControlExecutable"
       >;
       launchRevision?(): number | undefined;
+      runtimeBootId: string;
     },
   ) {}
 
@@ -61,7 +67,7 @@ export class AntigravitySharedBindings {
   assertSharedStartup(
     executable: string,
     binding: ManagedBinding,
-    verify: (neighbor: ManagedBinding) => void,
+    dispatchStore: AntigravityDispatchStore,
   ) {
     const owner = this.connection(executable, binding, "existing")?.owner;
     if (owner?.hasVerifiedTransport(binding.slotId)) return;
@@ -85,7 +91,13 @@ export class AntigravitySharedBindings {
       "no-wait",
     );
     if (!neighbors) throw new AcpUndispatchedError("control-outcome-unconfirmed");
-    for (const neighbor of neighbors) verify(neighbor);
+    for (const neighbor of neighbors) {
+      assertAntigravityUpgradeAdmission(this.host, neighbor);
+      if (managedSessionHasUnknownCommands(this.host.dataDir, neighbor.sessionId))
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
+      const { cliDatabaseIdentity } = dispatchStore.version(neighbor.nativeId, false, neighbor);
+      assertAntigravityOrdinaryAttachment(this.host, neighbor, cliDatabaseIdentity, true);
+    }
   }
 
   /** A new shared session cannot start while an existing binding has an unconfirmed write. */

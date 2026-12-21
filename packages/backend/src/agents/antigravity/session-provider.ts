@@ -829,14 +829,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     });
   }
   recheckAssignedWorker(...[id, workspace, assigned, scope]: AntigravityWorkerRecheckArguments) {
-    const context = {
-      host: this.host,
-      targets: this.#targets,
-      shared: this.#shared,
-      attachments: this.#attachments,
-      enabled: () => this.acpEnabled && !this.#deletion.active(id),
-    };
-    return recheckColdAntigravityWorker(context, id, workspace, assigned, scope);
+    return recheckColdAntigravityWorker(
+      this.host,
+      this.#targets,
+      this.#shared,
+      this.#attachments,
+      this.acpEnabled && !this.#deletion.active(id),
+      id,
+      workspace,
+      assigned,
+      scope,
+    );
   }
   async workerEvents(sessionId: string, limit: number): Promise<Record<string, unknown>[] | null> {
     try {
@@ -1060,17 +1063,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         beforeSharedStart: shared
           ? () => {
               authorizeAttachment();
-              this.#shared.assertSharedStartup(executable, binding, (neighbor) => {
-                assertAntigravityUpgradeAdmission(this.host, neighbor);
-                if (managedSessionHasUnknownCommands(this.host.dataDir, neighbor.sessionId))
-                  throw new AcpUndispatchedError("control-outcome-unconfirmed");
-                const neighborDatabase = this.#dispatchStore.version(
-                  neighbor.nativeId,
-                  false,
-                  neighbor,
-                ).cliDatabaseIdentity;
-                assertAntigravityOrdinaryAttachment(this.host, neighbor, neighborDatabase, true);
-              });
+              this.#shared.assertSharedStartup(executable, binding, this.#dispatchStore);
             }
           : undefined,
         verifyManagedWrite: target.binding ? verifyManagedWrite : undefined,

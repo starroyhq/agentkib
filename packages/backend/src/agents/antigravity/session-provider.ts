@@ -14,7 +14,7 @@ import { AntigravityDispatchStore } from "./dispatch-store";
 import { withPersonStop } from "../../sessions/person-stop";
 import { createHash, randomUUID } from "node:crypto";
 import { antigravityCreateSchema } from "./create-schema";
-import { dispatchAntigravityFirstWrite } from "./create-first-write";
+import { claimAntigravityCreate } from "./create-first-write";
 import {
   prepareAcpPrompt,
   type AcpPromptAttachmentSupport,
@@ -357,6 +357,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       controlOutcome: outcome,
       ...extra,
     });
+    const unconfirmed = () => result("unknown", { reason: "control-outcome-unconfirmed" });
     if (!this.acpEnabled) return result("not-dispatched", { reason: ANTIGRAVITY_ACP_DISABLED });
     if (
       request.requireInteractivePermission &&
@@ -379,21 +380,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     }
     if (useShared && this.#shared.hasUnconfirmedWorkspaceWork(request.workspaceId))
       return result("not-dispatched", { reason: "control-outcome-unconfirmed" });
-    const prior = claimManagedCommand(
-      this.host.dataDir,
-      request.requestId,
-      `antigravity-create:${request.requestId}`,
-      fingerprint,
-      request.deviceId,
-      {
-        operation: "create",
-        workspaceId: request.workspaceId,
-        runtimeBootId: this.host.runtimeBootId,
-        executionMode: "antigravity-acp-managed",
-        claimedAt: Date.now(),
-      },
-    );
-    if (prior) return prior;
+    const claim = claimAntigravityCreate(this.host, request, fingerprint);
+    if (claim.previous) return claim.previous;
     let created: string | null = null;
     let runner: AntigravityManagedRunner | undefined;
     let record: AntigravityRunnerRecord | undefined;
@@ -515,7 +503,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             this.#targets.verifyBinding(binding.sessionId, record!);
             assertAntigravityUpgradeAdmission(this.host, binding);
           }
-          dispatchAntigravityFirstWrite(this.host, request, fingerprint, record!);
+          claim.dispatch(record!);
           dispatched = true;
         },
         binding ? { requestId: request.requestId, accepted: firstSend } : undefined,
@@ -543,10 +531,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       record.catalogWorkspace = this.#targets.catalogWorkspace(created);
       this.#runners.set(created, record);
       registered = true;
-      settleFirstSend(true);
-      const outcome = result("accepted", { sessionId: created });
-      finishManagedCommand(this.host.dataDir, request.requestId, outcome);
-      return outcome;
+      const outcome = claim.settle("dispatched", result("accepted", { sessionId: created }));
+      settleFirstSend(outcome?.accepted === true);
+      return outcome ?? unconfirmed();
     } catch (error) {
       if (!dispatched) {
         const reason =
@@ -555,14 +542,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             : error instanceof Error
               ? error.message
               : "control-preflight-rejected";
-        const outcome = result("not-dispatched", { reason });
-        finishManagedCommand(this.host.dataDir, request.requestId, outcome);
-        return outcome;
+        return claim.settle("prepared", result("not-dispatched", { reason })) ?? unconfirmed();
       }
-      return result("unknown", { reason: "control-outcome-unconfirmed" });
+      return unconfirmed();
     } finally {
+      settleFirstSend(false);
       if (!registered) {
-        settleFirstSend(false);
         if (created && this.#runners.get(created) === record) this.#runners.delete(created);
         if (runner?.sharedLease) await runner.closeShared().catch(() => undefined);
         else runner?.close();

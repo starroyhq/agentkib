@@ -1317,6 +1317,94 @@ it("separates shared-turn activity when a new runner reuses a native prompt RPC 
   expect(prompts[2].id).toBe(prompts[1].id);
 });
 
+it.each([
+  ["before prompt", "settled", "not-dispatched"],
+  ["before prompt", "changed device", "unknown"],
+  ["after prompt", "settled", "unknown"],
+  ["after prompt", "changed device", "unknown"],
+  ["after prompt", "changed association", "unknown"],
+] as const)(
+  "keeps the original create command when its claim is %s / %s",
+  async (when, change, controlOutcome) => {
+    const f = fixture();
+    const nativeId = randomUUID();
+    f.reuseNextNativeId(nativeId);
+    const request = {
+      requestId: randomUUID(),
+      deviceId,
+      workspaceId,
+      prompt: "Fixture first turn",
+    };
+    const create = () => f.web.sessionProviderCreate("antigravity", request);
+    const row = (database: DatabaseSync) =>
+      database.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(request.requestId);
+    const reply = {
+      requestId: request.requestId,
+      accepted: false,
+      completed: false,
+      controlOutcome,
+      reason: change === "settled" ? "access-changed" : "control-outcome-unconfirmed",
+    };
+    let recorded: ReturnType<typeof row>;
+    const changeClaim = () => {
+      const database = new DatabaseSync(f.ledgerFile);
+      try {
+        expect(row(database)).toMatchObject({
+          phase: when === "before prompt" ? "prepared" : "dispatched",
+          device_id: deviceId,
+        });
+        if (when === "after prompt")
+          expect(JSON.parse(String(row(database)?.evidence))).toMatchObject({
+            agyCreateSessionId: f.store.sessions.id("antigravity", nativeId),
+            nativeId,
+            agyLease: { leaseEpoch: expect.any(Number) },
+          });
+        if (change === "settled") {
+          finishManagedCommand(f.data, request.requestId, reply);
+        } else if (change === "changed association") {
+          database
+            .prepare(`UPDATE managed_commands
+              SET evidence=json_set(evidence,'$.agyLease.leaseEpoch',json_extract(evidence,'$.agyLease.leaseEpoch')+1)
+              WHERE request_id=?`)
+            .run(request.requestId);
+        } else {
+          database
+            .prepare("UPDATE managed_commands SET device_id=? WHERE request_id=?")
+            .run("fixture-other-device", request.requestId);
+        }
+        recorded = row(database);
+      } finally {
+        database.close();
+      }
+    };
+    const prompt = AntigravityAcp.prototype.prompt;
+    const dispatch = vi
+      .spyOn(AntigravityAcp.prototype, "prompt")
+      .mockImplementationOnce(async function (this: AntigravityAcp, ...args) {
+        if (when === "before prompt") changeClaim();
+        const id = await prompt.apply(this, args);
+        if (when === "after prompt") changeClaim();
+        return id;
+      });
+
+    expect(await create()).toMatchObject(reply);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(
+      when === "before prompt" ? 0 : 1,
+    );
+    const frames = f.writes.slice();
+    expect(await create()).toMatchObject(change === "settled" ? reply : { controlOutcome });
+    expect(f.writes).toEqual(frames);
+    const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    try {
+      expect(row(database)).toEqual(recorded);
+    } finally {
+      database.close();
+    }
+    if (when === "after prompt") await f.finishTurn(f.store.sessions.id("antigravity", nativeId));
+  },
+);
+
 it("reports a busy first turn on expiry and replay without resending when capacity returns", async () => {
   const f = fixture();
   const a = await f.create();

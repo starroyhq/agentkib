@@ -776,6 +776,7 @@ export class DevinManagedRunner {
     };
     if (settings.model || settings.effort || settings.serviceTier !== undefined) {
       catalog = (await this.host.modelCatalog?.()) ?? catalog;
+      // Compatibility: Devin ACP can advertise standard and priority models without a default.
       const entry = devinModelEntry(config, catalog, settings);
       if (!entry) throw new Error("unsupported-model");
       if (entry.base) await set("model", entry.base);

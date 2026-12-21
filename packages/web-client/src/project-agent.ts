@@ -240,6 +240,9 @@ export interface ProjectAgentState {
     sessionId: string;
     status: string;
     stateReason?: RemoteErrorCode;
+    /** Local desktop only. The host revalidates the current assignment on click. */
+    recoveryRecheck?: true;
+    recoveryEvidence?: unknown;
     /** Whether a turn runs that the person can stop from the panel; absent on older hosts. */
     stopEnabled?: boolean;
     /** Absent for unsupported Workers. Null means supported and currently disabled. */

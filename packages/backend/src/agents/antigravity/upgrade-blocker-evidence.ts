@@ -47,6 +47,7 @@ export type AntigravityUpgradeBlockers =
     } & BlockerDetails);
 
 export type AntigravityUpgradeBlockerScope = {
+  summary?: true;
   assignment?: { leadId: string; laneId: string };
   /** Only pass the authenticated caller's device when it is allowed to read original receipts. */
   receiptDeviceId?: string;

@@ -129,7 +129,10 @@ import {
   projectAgentId,
   PROJECT_AGENT_LOCAL_OWNER,
 } from "./orchestration-request";
-import { recheckLocalWorker } from "./orchestration/cold-worker-recovery";
+import {
+  projectLocalWorkerRecovery,
+  recheckLocalWorker,
+} from "./orchestration/cold-worker-recovery";
 import { assignmentProjectLookup } from "./orchestration-assignment-project";
 import { parseDelegationAuthorizationSource } from "./local-runtime-trace";
 import { createRelayCsr } from "./relay-csr";
@@ -221,11 +224,7 @@ import {
   SessionCatalogRead,
 } from "./session-catalog-stream";
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
-import {
-  SessionSnapshotHistory,
-  snapshotHistoryFromNativePage,
-  snapshotHistoryFromPage,
-} from "./session-snapshot-history";
+import { SessionSnapshotHistory, snapshotHistoryFromNativePage } from "./session-snapshot-history";
 import {
   observeManagedCommandResolutions,
   retainManagedLedgerReaders,
@@ -2493,15 +2492,14 @@ export class TypeScriptBackend {
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
     const eligibility = await orchestration.leadEligibility(sessionId, workspaceId);
-    return {
-      lead: await orchestration.overview(
-        sessionId,
-        workspaceId,
-        operation === "lead-status" ? authorizedLeadWorkspaces(params) : assignmentWorkspaces,
-      ),
-      capable: eligibility.availability.available,
-      eligibility,
-    };
+    const workspaces =
+      operation === "lead-status" ? authorizedLeadWorkspaces(params) : assignmentWorkspaces;
+    const overview = await orchestration.overview(sessionId, workspaceId, workspaces);
+    const lead =
+      operation === "lead-status"
+        ? await projectLocalWorkerRecovery(orchestration, scope, overview)
+        : overview;
+    return { lead, capable: eligibility.availability.available, eligibility };
   }
 
   #leadOwnTurn(sessionId: string, turnId: string) {

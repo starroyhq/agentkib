@@ -41,6 +41,7 @@ function inspectRecovery(
   sessionId: string,
   workspaceId: string,
   assigned: () => boolean,
+  summary = false,
 ): RecoveryEvidence {
   if (!enabled() || !assigned()) return blocked("binding-unverified");
   const stages = {
@@ -53,7 +54,8 @@ function inspectRecovery(
   const check: { failure: StageFailure } = { failure: "binding-unverified" };
   let started = performance.now();
   function passed(next: StageFailure) {
-    traceAntigravityAdmission({ stage: stages[check.failure], result: "verified" }, started);
+    if (!summary)
+      traceAntigravityAdmission({ stage: stages[check.failure], result: "verified" }, started);
     check.failure = next;
     started = performance.now();
   }
@@ -73,11 +75,12 @@ function inspectRecovery(
       antigravityUpgradeBlocker(host, binding) ??
       (!existing ? antigravityResumeBlocker(host, binding, database) : null);
     if (blocker) {
-      traceAntigravityRecoveryBlocker(
-        { stage: "recovery-ledger", result: blocker.reason },
-        blocker,
-        started,
-      );
+      if (!summary)
+        traceAntigravityRecoveryBlocker(
+          { stage: "recovery-ledger", result: blocker.reason },
+          blocker,
+          started,
+        );
       return { status: "blocked", blocker };
     }
     assertNoPendingAntigravityRepair(host.dataDir, sessionId);
@@ -90,10 +93,11 @@ function inspectRecovery(
     )?.owner;
     if (!owner?.recoveryTransportAvailable) {
       if (owner?.hasProcess) throw new AcpUndispatchedError("session-not-running");
-      traceAntigravityAdmission(
-        { stage: "recovery-transport", result: "slot-startup-unverified" },
-        started,
-      );
+      if (!summary)
+        traceAntigravityAdmission(
+          { stage: "recovery-transport", result: "slot-startup-unverified" },
+          started,
+        );
       return blocked("slot-startup-unverified");
     }
     if (
@@ -104,7 +108,8 @@ function inspectRecovery(
           existing.launchRevision !== host.launchRevision?.()))
     )
       throw new AcpUndispatchedError("session-not-running");
-    traceAntigravityAdmission({ stage: "recovery-transport", result: "verified" }, started);
+    if (!summary)
+      traceAntigravityAdmission({ stage: "recovery-transport", result: "verified" }, started);
     if (existing) return { status: "verified", attachment: "resident" };
     const verify = () => {
       if (!enabled() || !assigned() || attachments.get(sessionId))
@@ -129,6 +134,7 @@ function inspectRecovery(
     return { status: "cold", target: { ...target, attachmentVersion: initial }, verify };
   } catch {
     const { failure } = check;
+    if (summary) return blocked(failure);
     if (failure === "repair-unconfirmed")
       traceAntigravityAdmission({ stage: "recovery-ledger", result: failure }, started);
     else if (failure === "native-store-unverified")
@@ -149,19 +155,21 @@ export function recheckColdAntigravityWorker(
   scope: AntigravityUpgradeBlockerScope,
 ): AntigravityRecoveryCheck {
   const started = performance.now();
-  const result = inspectRecovery(recovery, sessionId, workspaceId, assigned);
+  const result = inspectRecovery(recovery, sessionId, workspaceId, assigned, scope.summary);
   if (result.status === "blocked") {
-    traceAntigravityRecoveryBlocker(
-      { stage: "recovery-recheck", result: result.blocker.reason },
-      result.blocker,
-      started,
-    );
     const { reason, blockingRequestId, outcomeUnconfirmed } = result.blocker;
+    if (!scope.summary)
+      traceAntigravityRecoveryBlocker(
+        { stage: "recovery-recheck", result: reason },
+        result.blocker,
+        started,
+      );
     const safe = {
       status: "blocked" as const,
       blocker: { reason, ...(outcomeUnconfirmed && { outcomeUnconfirmed }) },
     };
     if (
+      scope.summary ||
       ![
         "old-binding-unverified",
         "old-outcome-unconfirmed",
@@ -190,7 +198,8 @@ export function recheckColdAntigravityWorker(
       return safe;
     }
   }
-  traceAntigravityAdmission({ stage: "recovery-recheck", result: "verified" }, started);
+  if (!scope.summary)
+    traceAntigravityAdmission({ stage: "recovery-recheck", result: "verified" }, started);
   return result.status === "cold"
     ? { status: "verified", attachment: "eligible-for-recovery" }
     : result;

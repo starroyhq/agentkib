@@ -4,6 +4,7 @@ import {
   projectAgentId,
   type ProjectAgentRequestScope,
 } from "../orchestration-request";
+import { isObject } from "../orchestration-worker-state";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "./lane-host";
 import { workerReadAssignment } from "./worker-reads";
@@ -73,7 +74,7 @@ export class ColdWorkerRecovery {
 
 /** Only the trusted desktop bridge can request recovery evidence. */
 export async function recheckLocalWorker(
-  host: Pick<Context, "registry" | "lanes">,
+  host: RecoveryHost,
   scope: ProjectAgentRequestScope,
   worker: unknown,
 ) {
@@ -83,10 +84,7 @@ export async function recheckLocalWorker(
   const lead = host.registry.observeLead(scope.sessionId);
   const lane = lead?.lanes.find((item) => item.sessionId === sessionId);
   if (!lead || !lane) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
-  const assigned = () => {
-    const current = workerReadAssignment(host, lead, lane);
-    return !!current;
-  };
+  const assigned = activeRecoveryAssignment(host, lead, lane);
   if (!assigned()) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
   const provider = host.lanes.workerRecovery?.[lane.agent ?? "codex"];
   if (!provider) return { status: "unsupported" } as const;
@@ -96,4 +94,56 @@ export async function recheckLocalWorker(
   });
   if (!assigned()) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
   return typeof result === "boolean" ? ({ status: "unsupported" } as const) : result;
+}
+
+type RecoveryHost = Pick<Context, "registry" | "lanes">;
+
+function activeRecoveryAssignment(host: RecoveryHost, lead: Lead, lane: Lane) {
+  return () => !!workerReadAssignment(host, lead, lane);
+}
+
+/** Local overview can describe a blocked assignment without opening its receipt details. */
+export async function projectLocalWorkerRecovery(
+  host: RecoveryHost,
+  scope: ProjectAgentRequestScope,
+  overview: Record<string, unknown> | null,
+) {
+  if (scope.deviceId !== PROJECT_AGENT_LOCAL_OWNER || !Array.isArray(overview?.workers))
+    return overview;
+  const lead = host.registry.observeLead(scope.sessionId);
+  if (!lead) return overview;
+  const workers = await Promise.all(
+    (overview.workers as unknown[]).map(async (row) => {
+      if (
+        !isObject(row) ||
+        !["unavailable", "unsupported", "outcome-unknown"].includes(String(row.status))
+      )
+        return row;
+      const lane = lead.lanes.find((entry) => entry.sessionId === row.sessionId);
+      if (!lane) return row;
+      const check = host.lanes.workerRecovery?.[lane.agent ?? "codex"];
+      const assigned = activeRecoveryAssignment(host, lead, lane);
+      if (!check) return row;
+      if (!assigned()) return;
+      try {
+        const result = await check(lane.sessionId, lane.workspaceId, assigned, { summary: true });
+        if (!assigned()) return;
+        if (typeof result === "boolean") return row;
+        if (result.status !== "blocked")
+          return { ...row, recoveryRecheck: true, recoveryEvidence: result };
+        const { reason, outcomeUnconfirmed } = result.blocker;
+        return {
+          ...row,
+          recoveryRecheck: true,
+          recoveryEvidence: {
+            status: "blocked",
+            blocker: { reason, ...(outcomeUnconfirmed && { outcomeUnconfirmed }) },
+          },
+        };
+      } catch {
+        return row;
+      }
+    }),
+  );
+  return { ...overview, workers: workers.filter((row) => row !== undefined) };
 }

@@ -46,7 +46,10 @@ import {
   withWorkerSendTrace,
 } from "../../../packages/backend/src/control-delivery-trace";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
-import { recheckLocalWorker } from "../../../packages/backend/src/orchestration/cold-worker-recovery";
+import {
+  projectLocalWorkerRecovery,
+  recheckLocalWorker,
+} from "../../../packages/backend/src/orchestration/cold-worker-recovery";
 import {
   localRuntimeTracePaths,
   parseLocalRuntimeTraceRow,
@@ -5219,6 +5222,26 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
       } finally {
         await diagnostics.close();
       }
+      const projected = await projectLocalWorkerRecovery(
+        cold,
+        { deviceId: "agentkib-local-owner", sessionId: leadId },
+        { workers: [{ sessionId, status: "unavailable" }] },
+      );
+      expect(projected?.workers).toMatchObject([
+        {
+          recoveryRecheck: true,
+          recoveryEvidence: { status: "blocked", blocker: { reason: expected.reason } },
+        },
+      ]);
+      expect(JSON.stringify(projected)).not.toContain(oldRequestId);
+      const remote = { workers: [{ sessionId, status: "unavailable" }] };
+      expect(
+        await projectLocalWorkerRecovery(
+          cold,
+          { deviceId: "paired-device", sessionId: leadId },
+          remote,
+        ),
+      ).toEqual(remote);
       expect(f.writes).toEqual(diagnosticFrames);
       expect(persistedRows()).toEqual(beforeCheck);
       const trace = readFileSync(localRuntimeTracePaths(f.data)[0]!, "utf8");

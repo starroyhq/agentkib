@@ -442,18 +442,28 @@ describe("git worktrees and program-started sessions", () => {
     },
   ];
 
-  it("keeps scan progress out of a usable catalog but shows scoped failures and unscoped limits", () => {
+  it("marks the retained group without warning and keeps other catalog failures visible", () => {
     const props = { sessions, workspaces, selected: "", onSelect: vi.fn(), complete: false };
     const progress = { workspaceId: "alpha", agent: "codex", progressOnly: true as const };
     const failure = { workspaceId: "beta", agent: "claude-code" };
     const notice = "会话目录未完整读取";
     const view = render(<SessionCatalog {...props} incompleteSources={[progress]} />);
+    expect(screen.getByRole("button", { name: /目录未更新/ })).toBeVisible();
+    expect(screen.getAllByText("目录未更新")).toHaveLength(1);
     expect(screen.queryByText(notice)).toBeNull();
     expect(screen.getByRole("button", { name: /Primary session/ })).toBeVisible();
     view.rerender(<SessionCatalog {...props} incompleteSources={[progress, failure]} />);
     expect(screen.getByText(notice)).toBeVisible();
+    expect(screen.getByText("目录未更新")).toBeVisible();
+    view.rerender(
+      <SessionCatalog {...props} incompleteSources={[{ ...progress, agent: "claude-code" }]} />,
+    );
+    expect(screen.queryByText("目录未更新")).toBeNull();
     view.rerender(<SessionCatalog {...props} />);
     expect(screen.getByText(notice)).toBeVisible();
+    view.rerender(<SessionCatalog {...props} complete incompleteSources={[]} />);
+    expect(screen.queryByText(notice)).toBeNull();
+    expect(screen.queryByText("目录未更新")).toBeNull();
   });
   const row = (
     id: string,

@@ -4,6 +4,7 @@ import {
   restoreSessionScrollAnchor,
   sessionScrollPosition,
   WindowedSessionRows,
+  catalogCopyForSurface,
 } from "@agentkib/session-ui";
 import { useI18n } from "@/core/useI18n";
 import { api } from "@/core/api";
@@ -12,7 +13,7 @@ import {
   PROJECT_AGENT_WORKER_NOTICE_THRESHOLD,
   sessionCollection,
 } from "@agentkib/runtime-protocol";
-import { partitionProjectSessions } from "@agentkib/session-catalog";
+import { hasCatalogRowsAwaitingRefresh, partitionProjectSessions } from "@agentkib/session-catalog";
 import {
   ProjectSessionOverflow,
   sessionGroupActivity,
@@ -484,6 +485,13 @@ export function SessionDirectory({
             )?.session.id;
           const worktreeNames = group.worktrees.join("\n");
           const activity = sessionGroupActivity(project?.sessions ?? sessions, locale);
+          const refreshLabel =
+            !workspace.remote &&
+            directoryReady &&
+            hub.catalogComplete === false &&
+            hasCatalogRowsAwaitingRefresh(group.sessions, hub.incompleteSources)
+              ? catalogCopyForSurface(locale).catalogNotUpdated
+              : undefined;
           const groupDescription = [
             group.path ? `${group.name}\n${group.path}` : group.name,
             group.worktree ? tr("sessions.worktree.group") : "",
@@ -590,6 +598,7 @@ export function SessionDirectory({
                             aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
                           />
                         }
+                        aria-label={refreshLabel ? `${label} · ${refreshLabel}` : undefined}
                         aria-description={groupDescription}
                       >
                         {sessionCollection(workspace.id) ? (
@@ -600,6 +609,9 @@ export function SessionDirectory({
                           <FolderOpen size={16} aria-hidden="true" />
                         )}
                         <strong>{label}</strong>
+                        {refreshLabel && (
+                          <span className="shrink-0 text-[11px]">{refreshLabel}</span>
+                        )}
                         {!expanded && activity.label && (
                           <span className="ml-auto -mr-3 flex h-5 w-8 shrink-0 items-center justify-center">
                             <SessionContinuationDot

@@ -29,6 +29,10 @@ import type { NativeCatalogListing } from "../../../packages/backend/src/session
 import { migrateSharedSchema } from "../../../packages/backend/src/store-migrations";
 import { Sql } from "../../../packages/backend/src/sql";
 import { BackendTaskError } from "../../../packages/backend/src/task-executor";
+import {
+  projectCatalogForClient,
+  projectCatalogReadScope,
+} from "../electron/main/web/catalog-stream";
 
 const cleanup: Array<() => void> = [];
 const antigravityAgent: SessionAgent = "antigravity";
@@ -989,24 +993,27 @@ describe("cached directory refresh", () => {
       "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES ('other','/fixture/other','Other','healthy',?)",
       new Date().toISOString(),
     );
-    const scopedReads = () =>
-      list.mock.calls.filter(
-        ([source, workspace]) => source === agent && workspace === "/fixture/project",
-      );
+    const reads = (agent: SessionAgent, directory = "/fixture/project") =>
+      list.mock.calls.filter(([source, workspace]) => source === agent && workspace === directory)
+        .length;
     await f.index.refresh({ workspaceId: "workspace" });
+    const priorCodexReads = reads("codex");
+    f.store.failure("workspace", "codex", JSON.stringify([REMOTE_ERROR_CODES.sourceUnavailable]));
     await f.index.refresh({ workspaceId: "workspace" });
-    expect(scopedReads()).toHaveLength(1);
+    expect(reads(agent)).toBe(1);
+    expect(reads("codex")).toBe(priorCodexReads + 1);
     expect(f.index.incompleteSources(["workspace"])).toEqual([{ workspaceId: "workspace", agent }]);
 
     await f.index.refresh({ workspaceId: "other" });
+    expect(reads(agent, "/fixture/other")).toBe(1);
     expect(f.index.incompleteSources(["other"])).toEqual([]);
     await f.index.refresh({ workspaceId: "workspace", force: true });
-    expect(scopedReads()).toHaveLength(2);
+    expect(reads(agent)).toBe(2);
 
     vi.setSystemTime(Date.now() + 5_000);
     ready = true;
     await f.index.refresh({ workspaceId: "workspace" });
-    expect(scopedReads()).toHaveLength(3);
+    expect(reads(agent)).toBe(3);
     expect(f.index.incompleteSources(["workspace"])).toEqual([]);
   });
   it("backs off a thrown Antigravity listing failure until its deadline or invalidation", async () => {
@@ -1055,6 +1062,20 @@ describe("cached directory refresh", () => {
     const f = fixture(async (source) =>
       source === agent ? read() : { sessions: [], incomplete: false },
     );
+    const workspaceIds = ["workspace"];
+    for (const source of SESSION_AGENTS)
+      if (source !== agent) f.store.sync("workspace", source, []);
+    const scope = { workspaceId: "workspace", agent };
+    const projection = () =>
+      projectCatalogReadScope(
+        {
+          complete: f.index.complete(workspaceIds),
+          incompleteSources: f.index.incompleteSources(workspaceIds),
+          sourceIssues: f.index.catalogSources(workspaceIds),
+        },
+        workspaceIds,
+        true,
+      );
     const state = () =>
       f.index.catalogSourceStates(["workspace"]).find((source) => source.agent === agent);
     const scan = () => f.index.refreshSource("workspace", agent);
@@ -1079,6 +1100,11 @@ describe("cached directory refresh", () => {
       attempt: null,
       failureReasons: [],
     });
+    expect(projection()).toMatchObject({
+      complete: false,
+      incompleteSources: [scope],
+    });
+    expect(projection()).not.toHaveProperty("sourceIssues");
 
     await scan();
     expect(state()).toMatchObject({
@@ -1087,6 +1113,8 @@ describe("cached directory refresh", () => {
       attempt: "complete",
       failureReasons: [],
     });
+    expect(projection()).toMatchObject({ complete: true, incompleteSources: [] });
+    expect(projection()).not.toHaveProperty("sourceIssues");
 
     read = () => {
       started.resolve();
@@ -1117,6 +1145,11 @@ describe("cached directory refresh", () => {
       failureReasons: [REMOTE_ERROR_CODES.antigravityAcpList],
     });
     expect(f.store.list("workspace").map(({ title }) => title)).toEqual(["cached"]);
+    expect(projection()).toMatchObject({
+      complete: false,
+      incompleteSources: [scope],
+      sourceIssues: [{ ...scope, reasons: [REMOTE_ERROR_CODES.antigravityAcpList] }],
+    });
 
     read = async () => {
       throw new BackendTaskError("queue-full");
@@ -1126,6 +1159,11 @@ describe("cached directory refresh", () => {
       lastSuccessAt: initialSuccess,
       attempt: "read-failed",
       failureReasons: [REMOTE_ERROR_CODES.queueFull],
+    });
+    expect(projection()).toMatchObject({
+      complete: false,
+      incompleteSources: [scope],
+      sourceIssues: [{ ...scope, reasons: [REMOTE_ERROR_CODES.queueFull] }],
     });
 
     const failedTrace = {
@@ -1160,6 +1198,8 @@ describe("cached directory refresh", () => {
       attempt: "complete",
       failureReasons: [],
     });
+    expect(projection()).toMatchObject({ complete: true, incompleteSources: [] });
+    expect(projection()).not.toHaveProperty("sourceIssues");
   });
   it("retains successful coverage without warning and retries only the deferred source", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -1177,8 +1217,36 @@ describe("cached directory refresh", () => {
     const refresh = () => f.index.refresh({ workspaceId: "workspace" });
     for (const source of SESSION_AGENTS)
       f.store.sync("workspace", source, source === agent ? [native(source, "cached")] : []);
+    const snapshot = () => ({
+      complete: f.index.complete(workspaces),
+      incompleteSources: f.index.incompleteSources(workspaces),
+      sessions: f.store.list("workspace"),
+      sourceIssues: projectCatalogSourceIssues(
+        f.index.catalogSources(workspaces),
+        new Set(workspaces),
+      ),
+    });
+    const complete = snapshot();
+    const stream = new SessionCatalogStream(complete);
 
     await f.index.refreshSource("workspace", agent);
+    const retained = snapshot();
+    expect(stream.reconcile(complete, retained, false)).toEqual({ domains: ["catalog"] });
+    for (const remote of [false, true]) {
+      const wire = projectCatalogForClient(retained, remote, "darwin");
+      const visible = projectCatalogReadScope(wire, workspaces, true);
+      expect(visible).toMatchObject({
+        complete: false,
+        sessions: [{ title: "cached" }],
+        incompleteSources: [{ workspaceId: "workspace", agent, progressOnly: true }],
+      });
+      expect(visible).not.toHaveProperty("sourceIssues");
+      expect(projectCatalogReadScope(wire, ["elsewhere"], true)).toMatchObject({
+        complete: true,
+        sessions: [],
+        incompleteSources: [],
+      });
+    }
     const sources = f.index.catalogSources(workspaces);
     const sourceStates = f.index.catalogSourceStates(workspaces);
     const incompleteSources = f.index.incompleteSources(workspaces);
@@ -1222,6 +1290,7 @@ describe("cached directory refresh", () => {
     vi.setSystemTime(Date.parse(successAt) + 4_999);
     await refresh();
     expect(list).toHaveBeenCalledTimes(1);
+    expect(stream.reconcile(retained, snapshot(), false)).toBeUndefined();
 
     vi.setSystemTime(Date.parse(successAt) + 5_000);
     available = true;
@@ -1229,6 +1298,7 @@ describe("cached directory refresh", () => {
     expect(list.mock.calls.map(([source]) => source)).toEqual([agent, agent]);
     expect(f.index.incompleteSources(workspaces)).toEqual([]);
     expect(f.store.list("workspace").map(({ title }) => title)).toEqual(["recovered"]);
+    expect(stream.reconcile(retained, snapshot(), false)).toEqual({ domains: ["catalog"] });
     expect(f.index.catalogSourceStates(workspaces)).toContainEqual({
       workspaceId: "workspace",
       agent,

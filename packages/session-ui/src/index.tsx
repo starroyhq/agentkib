@@ -735,6 +735,7 @@ export {
   projectAgentReasonPhrase,
   projectAgentReasonRetry,
   projectAgentRecoveryKind,
+  projectAgentWorkerUnavailableText,
   type ProjectAgentFailure,
   type ProjectAgentRecoveryKind,
   type ProjectAgentRetryPolicy,

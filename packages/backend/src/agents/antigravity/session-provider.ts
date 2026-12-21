@@ -68,13 +68,10 @@ import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
 import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
-import {
-  traceAntigravityStoreCheck,
-  traceAntigravityCommandClaim,
-  type AntigravityAdmissionCheck,
-} from "./admission-trace";
+import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
-import { antigravityRecoveryEvidence, reconcileAntigravityReceipt } from "./recovery-ledger";
+import { reconcileAntigravityReceipt } from "./recovery-ledger";
+import { claimAntigravityControl, settleAntigravityControlRefusal } from "./control-command";
 import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
 import { settleAntigravityUpgradeRefusal } from "./upgrade-refusal";
 import { antigravityActivityWriter } from "./managed-activity";
@@ -1203,27 +1200,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const { record, live, opened, revision } = prepared;
     if (activityBlocks(live, request.operation))
       return this.host.compactingRejection(request, runtimeBootId);
-    const claimed = traceAntigravityCommandClaim(() =>
-      claimManagedCommand(
-        this.host.dataDir,
-        request.requestId,
-        request.sessionId,
-        fingerprint,
-        request.deviceId ?? null,
-        {
-          operation: request.operation,
-          workspaceId: this.host.store.sessions.get(request.sessionId)?.workspace_id ?? null,
-          runtimeBootId,
-          expectedRevision: request.expectedRevision,
-          turnId: request.turnId ?? null,
-          nativeRequestId: request.approvalId ?? null,
-          executionMode: "antigravity-acp-managed",
-          ...antigravityRecoveryEvidence(record),
-          ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
-        },
-      ),
-    );
-    if (claimed) return claimed;
+    const { previous, identity } = claimAntigravityControl(this.host, request, fingerprint, record);
+    if (previous) return previous;
     let finishReport!: (accepted: boolean) => void;
     const sendAccepted = new Promise<boolean>((resolve) => {
       finishReport = resolve;
@@ -1459,9 +1437,22 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         requestId: request.requestId,
         runtimeBootId,
       };
+      if (!outcomeUnknown) {
+        return (
+          settleAntigravityControlRefusal(this.host.dataDir, identity, result) ?? {
+            accepted: false,
+            completed: false,
+            sessionId: request.sessionId,
+            requestId: request.requestId,
+            runtimeBootId,
+            controlOutcome: "unknown",
+            reason: "control-outcome-unconfirmed",
+          }
+        );
+      }
       // A failed readback can follow native writes. Keep that receipt unknown, but the
       // next operation must reconnect and restore the last verified settings before it writes.
-      if (!outcomeUnknown || settingsReadbackFailed)
+      if (settingsReadbackFailed)
         finishManagedCommand(this.host.dataDir, request.requestId, result);
       return result;
     }

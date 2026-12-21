@@ -393,28 +393,33 @@ export function MenuBarSessions({
           </ul>
         </Group>
       )}
-      {groups.unconfirmed.length > 0 && (
-        <Group title={t.verifyResult}>
-          <ul className="menubar-tile divide-y divide-[var(--mb-divider)] overflow-hidden">
-            {groups.unconfirmed.slice(0, MAX_POPOVER_REVIEW_ITEMS).map((session) => {
-              const text = describe(session);
-              return (
-                <li key={session.id}>
-                  <Row
-                    session={session}
-                    title={text.title}
-                    meta={text.workspace}
-                    after={text.time}
-                    tone="neutral"
-                    trailing={<Chevron />}
-                    onClick={() => onOpen(session)}
-                  />
-                </li>
-              );
-            })}
-          </ul>
-        </Group>
-      )}
+      {[
+        { title: t.verifyResult, sessions: groups.unconfirmed },
+        { title: t.approvalUnavailable, sessions: groups.approvalUnavailable },
+      ]
+        .filter(({ sessions }) => sessions.length)
+        .map(({ title, sessions }) => (
+          <Group key={title} title={title}>
+            <ul className="menubar-tile divide-y divide-[var(--mb-divider)] overflow-hidden">
+              {sessions.slice(0, MAX_POPOVER_REVIEW_ITEMS).map((session) => {
+                const text = describe(session);
+                return (
+                  <li key={session.id}>
+                    <Row
+                      session={session}
+                      title={text.title}
+                      meta={text.workspace}
+                      after={text.time}
+                      tone="neutral"
+                      trailing={<Chevron />}
+                      onClick={() => onOpen(session)}
+                    />
+                  </li>
+                );
+              })}
+            </ul>
+          </Group>
+        ))}
     </div>
   );
 }
@@ -677,6 +682,7 @@ function MenuBarApproval({
           agent: agentName(session.agent),
           workspacePath,
           connection: sessionProviderDeclaration(session.agent)?.connection?.kind,
+          actionQueue: true,
           canStop: false,
           ready: !busy,
           uncertain: false,

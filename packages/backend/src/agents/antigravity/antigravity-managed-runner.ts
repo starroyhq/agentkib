@@ -708,6 +708,7 @@ export class AntigravityManagedRunner {
   }
 
   snapshot(): JsonRecord {
+    const approvals = [...this.#approvals.values()];
     return {
       sessionId: this.sessionId,
       executionMode: "acp-managed",
@@ -731,13 +732,18 @@ export class AntigravityManagedRunner {
         ["running", "waiting-approval"].includes(this.#status),
       cancelling: this.#cancellingAt !== null,
       streamText: this.#streamText,
-      approvals: [...this.#approvals.values()].map(({ id, ...permission }) => ({
+      approvals: approvals.map(({ id, ...permission }) => ({
         ...permission,
         requestId: acpIdText(id),
         method: "session/request_permission",
         presentation: "tool",
       })),
-      reason: this.#reason,
+      reason:
+        this.#status === "waiting-approval" &&
+        approvals.length > 0 &&
+        approvals.every(({ supported }) => !supported)
+          ? REMOTE_ERROR_CODES.interactionNotActionable
+          : this.#reason,
       historySyncPending: this.#historySyncPending,
     };
   }

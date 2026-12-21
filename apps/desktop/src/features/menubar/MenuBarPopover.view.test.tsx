@@ -1550,7 +1550,7 @@ describe("menu bar popover P13 user todos", () => {
     ).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("fills slot 4 with the real approval and excludes unconfirmed results from the action count", async () => {
+  it("fills slot 4 with the real approval and excludes information rows from the action count", async () => {
     const fourTodos = [1, 2, 3, 4].map((index) =>
       todoEntry({
         id: `todo-mixed-${index}`,
@@ -1574,6 +1574,20 @@ describe("menu bar popover P13 user todos", () => {
         archived: false,
         sidechain: false,
         continuation: { status: "outcome-unknown" as const },
+      },
+      {
+        id: "external-approval",
+        agent: "antigravity",
+        title: "Unavailable approval session",
+        workspace_id: "workspace",
+        updated_at: "2026-12-06T10:30:00.000Z",
+        availability: "readable" as const,
+        archived: false,
+        sidechain: false,
+        continuation: {
+          status: "awaiting-approval" as const,
+          reason: "interaction-not-actionable",
+        },
       },
       {
         id: "approval-older",
@@ -1621,6 +1635,11 @@ describe("menu bar popover P13 user todos", () => {
     expect(
       within(screen.getByRole("region", { name: home.verifyResult })).getByRole("button", {
         name: /Verify outcome session/,
+      }),
+    ).not.toHaveAttribute("aria-expanded");
+    expect(
+      within(screen.getByRole("region", { name: home.approvalUnavailable })).getByRole("button", {
+        name: /Unavailable approval session/,
       }),
     ).not.toHaveAttribute("aria-expanded");
   });

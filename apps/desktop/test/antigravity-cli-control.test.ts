@@ -1425,31 +1425,40 @@ describe("Antigravity CLI file read approvals", () => {
     ).toBe(false);
   });
 
-  it("does not direct an unreviewable ACP approval to a native app that cannot see the slot", () => {
-    const approval = {
-      requestId: "r",
-      turnId: "turn",
-      method: "session/request_permission",
-      toolCall: fileRead,
-      supported: false,
-      availableDecisions: [],
-    };
-    const [card] = sessionInteractionItems(
-      { executionMode: "acp-managed", revision: 1, approvals: [approval] },
-      { bootId: "boot", experimentalEnabled: true, device: { approve: true, send: true } },
-      {
-        locale: "zh-CN",
-        sessionId: "known",
-        agent: "Antigravity",
-        connection: "acp",
-        canStop: true,
-        ready: true,
-        uncertain: false,
-      },
-    ).items;
-    expect(card).toMatchObject({
-      enabled: false,
-      notice: { text: "AgentKib 暂不支持处理此类请求" },
-    });
-  });
+  it.each([
+    { canStop: true, ready: true, send: true, copy: "可以停止本轮" },
+    { canStop: false, ready: true, send: true, copy: "" },
+    { canStop: true, ready: false, send: true, copy: "" },
+    { canStop: true, ready: true, send: false, copy: "" },
+  ])(
+    "offers only a reachable next step for an unavailable approval (%j)",
+    ({ canStop, ready, send, copy }) => {
+      const approval = {
+        requestId: "r",
+        turnId: "turn",
+        method: "session/request_permission",
+        toolCall: fileRead,
+        supported: false,
+        unsupportedReason: "unsupported-option-id",
+        availableDecisions: [],
+      };
+      const [card] = sessionInteractionItems(
+        { executionMode: "acp-managed", revision: 1, approvals: [approval] },
+        { bootId: "boot", experimentalEnabled: true, device: { approve: true, send } },
+        {
+          locale: "zh-CN",
+          sessionId: "known",
+          agent: "Antigravity",
+          connection: "acp",
+          canStop,
+          ready,
+          uncertain: false,
+        },
+      ).items;
+      expect(card).toMatchObject({
+        enabled: false,
+        notice: { text: "此审批无法在 AgentKib 中处理。" + (copy ? copy + "。" : "") },
+      });
+    },
+  );
 });

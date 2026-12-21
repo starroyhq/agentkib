@@ -1,3 +1,6 @@
+import { REMOTE_ERROR_CODES } from "./generated/remote-contract";
+import { isUnavailableAcpApproval } from "./session-interactions";
+
 /** Local Runtime notification. Only native request identities cross this boundary. */
 export const SESSION_NOTIFICATION_INTERACTIONS_CHANGED =
   "session-notifications.interactions-changed";
@@ -48,6 +51,7 @@ export function sessionNotificationInteractions(
     state.approvals,
     state.status === "awaiting-approval" || state.status === "waiting-approval",
     state.turnId,
+    isUnavailableAcpApproval,
   );
   const question = projectKeys(state.questions, state.status === "waiting-input", state.turnId);
   if (approval === undefined && question === undefined) return;
@@ -71,6 +75,7 @@ const knownReasons = new Set([
   "claude-terminal-question",
   "dsh-approval-pending",
   "dsh-question-pending",
+  REMOTE_ERROR_CODES.interactionNotActionable,
 ]);
 
 function workspaceStateConfirmed(state: Record<string, unknown>): boolean {
@@ -90,12 +95,14 @@ function projectKeys(
   rows: unknown,
   waiting: boolean,
   currentTurnId: unknown,
+  exclude?: (row: object) => boolean,
 ): string[] | undefined {
   if (!Array.isArray(rows) || rows.length > SESSION_NOTIFICATION_INTERACTION_LIMIT) return;
   if (waiting && rows.length === 0) return;
   const keys = new Set<string>();
   for (const row of rows) {
     if (!row || typeof row !== "object") return;
+    if (exclude?.(row)) continue;
     const { requestId, turnId = currentTurnId } = row as Record<string, unknown>;
     if (
       !(

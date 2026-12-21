@@ -1239,9 +1239,19 @@ it("records the native waiting state even when no local approval option is suppo
   expect(await f.live(sessionId)).toMatchObject({
     status: "waiting-approval",
     approvals: [{ requestId: "900", supported: false }],
+    reason: "interaction-not-actionable",
   });
   expect(f.recordedActivity(sessionId)).toBe(createdAt + 200);
   expect(await f.activityAt(sessionId)).toBe(createdAt + 200);
+  await f.awaitApproval(sessionId, 901n, "reject_once", "other-tool");
+  expect(await f.live(sessionId)).toMatchObject({
+    status: "waiting-approval",
+    approvals: [
+      { requestId: "900", supported: false },
+      { requestId: "901", supported: true },
+    ],
+    reason: null,
+  });
   await f.finishTurn(sessionId);
 });
 

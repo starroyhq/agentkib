@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ConversationSessionSummary } from "@/core/types";
-import { workStoppedByQuit } from "@agentkib/session-catalog";
+import { homeTaskGroups, workStoppedByQuit } from "@agentkib/session-catalog";
 import { formatRunningTime, homeSessionGroups } from "./home-sessions";
 
 let clock = 0;
@@ -93,6 +93,31 @@ describe("homeSessionGroups", () => {
       expect.objectContaining({ id: "answered" }),
     ]);
     expect(groups.running).toEqual([]);
+  });
+
+  it("separates unavailable approvals without losing active work on quit", () => {
+    const blocked = session("blocked", {
+      agent: "antigravity",
+      continuation: {
+        status: "awaiting-approval",
+        executionLocation: "agentkib",
+        reason: "interaction-not-actionable",
+      },
+    });
+    const actionable = session("actionable", {
+      agent: "antigravity",
+      continuation: { status: "awaiting-approval", executionLocation: "agentkib" },
+    });
+    const rows = [blocked, actionable];
+    const groups = homeSessionGroups(rows);
+    expect(ids(groups.needsYou)).toEqual(["actionable"]);
+    expect(groups.approvalUnavailable).toEqual([blocked]);
+    expect(groups.recent).toEqual([]);
+    expect(ids(homeTaskGroups(rows).pendingApproval)).toEqual(["actionable"]);
+    expect(workStoppedByQuit(rows)).toEqual([actionable, blocked]);
+    expect(
+      ids(homeSessionGroups([{ ...blocked, continuation: actionable.continuation }]).needsYou),
+    ).toEqual(["blocked"]);
   });
 
   it("lists a Project Agent whose delegation paused for the person, once it is not working", () => {

@@ -54,6 +54,7 @@ interface HomeRunningSession {
 export interface HomeSessionGroups<S extends HomeSession = HomeSession> {
   needsYou: { session: S; need: HomeNeed }[];
   unconfirmed: S[];
+  approvalUnavailable: S[];
   review: { session: S; result: HomeResult }[];
   running: ({ session: S } & HomeRunningSession)[];
   recent: S[];
@@ -96,7 +97,7 @@ function visibleHomeSessions<S extends HomeSession>(sessions: readonly S[]): S[]
 function homeActivity(
   session: HomeSession,
   unconfirmed?: boolean,
-): { need: HomeNeed } | HomeRunningSession | "unconfirmed" | undefined {
+): { need: HomeNeed } | HomeRunningSession | "unconfirmed" | "approval-unavailable" | undefined {
   const state = session.continuation;
   if (
     unconfirmed ||
@@ -104,7 +105,10 @@ function homeActivity(
     state?.reason === "control-outcome-unconfirmed"
   )
     return "unconfirmed";
-  if (state?.status === "awaiting-approval") return { need: "approval" };
+  if (state?.status === "awaiting-approval")
+    return state.reason === "interaction-not-actionable"
+      ? "approval-unavailable"
+      : { need: "approval" };
   if (state?.status === "waiting-input") return { need: "question" };
   if (state?.status === "running" || state?.status === "starting")
     return {
@@ -136,9 +140,8 @@ export function recommendHomeSessions<S extends HomeSession>(
   const other: S[] = [];
   for (const session of visibleHomeSessions(sessions)) {
     const activity = homeActivity(session);
-    if (activity && activity !== "unconfirmed" && "place" in activity) running.push(session);
-    else if (activity && activity !== "unconfirmed" && !answered?.has(session.id))
-      waiting.push(session);
+    if (typeof activity === "object" && "place" in activity) running.push(session);
+    else if (typeof activity === "object" && !answered?.has(session.id)) waiting.push(session);
     else if (canContinue(session)) continuable.push(session);
     else other.push(session);
   }
@@ -175,6 +178,7 @@ export function homeSessionGroups<S extends HomeSession>(
   const groups: HomeSessionGroups<S> = {
     needsYou: [],
     unconfirmed: [],
+    approvalUnavailable: [],
     review: [],
     running: [],
     recent: [],
@@ -184,6 +188,7 @@ export function homeSessionGroups<S extends HomeSession>(
   for (const session of pinnedFirst ? pinnedSessionsFirst(sorted) : sorted) {
     const activity = homeActivity(session, unconfirmed?.has(session.id));
     if (activity === "unconfirmed") groups.unconfirmed.push(session);
+    else if (activity === "approval-unavailable") groups.approvalUnavailable.push(session);
     else if (activity && "need" in activity) groups.needsYou.push({ session, ...activity });
     else if (activity) groups.running.push({ session, ...activity });
     else if (session.readState?.status === "unread") {
@@ -215,7 +220,7 @@ export function homeTaskGroups<S extends HomeSession>(sessions: readonly S[]): H
   };
   for (const session of visibleHomeSessions(sessions)) {
     const activity = homeActivity(session);
-    if (activity === "unconfirmed") continue;
+    if (typeof activity === "string") continue;
     if (activity) {
       if ("place" in activity) groups.running.push({ session, ...activity });
       else if (activity.need === "approval") groups.pendingApproval.push({ session });
@@ -255,6 +260,7 @@ export function workStoppedByQuit<S extends HomeSession>(sessions: readonly S[])
         (entry) => (entry.need === "approval" || entry.need === "question") && here(entry.session),
       )
       .map((entry) => entry.session),
+    ...groups.approvalUnavailable.filter(here),
     ...groups.running.filter((entry) => entry.place === "agentkib").map((entry) => entry.session),
   ];
   // Background tasks end with the process that runs them, even while no turn runs.

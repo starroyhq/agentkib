@@ -360,6 +360,29 @@ describe("Web home", () => {
     });
   });
 
+  it("opens an unavailable approval from its information group without dispatching a decision", () => {
+    const { fake } = setup({
+      list: [
+        session("blocked", "Publish branch", {
+          agent: "antigravity",
+          continuation: { status: "awaiting-approval", reason: "interaction-not-actionable" },
+        }),
+      ],
+    });
+    expect(screen.queryByRole("region", { name: home.needsYou })).toBeNull();
+    const entry = within(screen.getByRole("region", { name: "Approval unavailable" })).getByRole(
+      "button",
+      { name: /Publish branch/ },
+    );
+    expect(entry).not.toHaveAttribute("aria-expanded");
+    fireEvent.click(entry);
+    expect(fixture.navigate).toHaveBeenCalledWith({
+      to: "/sessions/$sessionId",
+      params: { sessionId: "blocked" },
+    });
+    expect(fake.request).not.toHaveBeenCalled();
+  });
+
   it("settles a kept decision once the host's receipt says it ran", async () => {
     const scope = pendingScope("http://127.0.0.1:1423", "browser");
     const requestId = "00000000-0000-4000-8000-000000000001";

@@ -146,7 +146,13 @@ export function HomeSessions({
   ) : null;
 
   const attention = groups.needsYou.length + groups.review.length + groups.running.length;
-  if (!attention && !groups.unconfirmed.length && !groups.recent.length && !todoGroup)
+  if (
+    !attention &&
+    !groups.unconfirmed.length &&
+    !groups.approvalUnavailable.length &&
+    !groups.recent.length &&
+    !todoGroup
+  )
     return sources;
   return (
     <div className="grid gap-5">

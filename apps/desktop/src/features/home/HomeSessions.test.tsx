@@ -386,6 +386,24 @@ describe("HomeSessions answering in place", () => {
     expect(props.onOpen).toHaveBeenCalledExactlyOnceWith(approvalSession);
   });
 
+  it("links an unavailable approval to its session without offering a decision", () => {
+    const { value, live } = replies();
+    const blocked = session("blocked", "Publish branch", {
+      agent: "antigravity",
+      continuation: { status: "awaiting-approval", reason: "interaction-not-actionable" },
+    });
+    const props = renderSessions([blocked, approvalSession], "ready", { replies: value });
+    const row = within(groupNamed("Approval unavailable")).getByRole("button", {
+      name: /Publish branch/,
+    });
+    expect(row).not.toHaveAttribute("aria-expanded");
+    expect(within(groupNamed(home.needsYou)).queryByText("Publish branch")).toBeNull();
+    fireEvent.click(row);
+    expect(props.onOpen).toHaveBeenCalledExactlyOnceWith(blocked);
+    expect(live).not.toHaveBeenCalled();
+    expect(value.reply).not.toHaveBeenCalled();
+  });
+
   it("keeps an answered request off the list and still opens the session from the card", async () => {
     const { value } = replies({ answered: new Set(["approval"]) });
     const other = session("question", "Write the API docs", {

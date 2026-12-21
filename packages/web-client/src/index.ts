@@ -85,6 +85,7 @@ export {
   type SendWhileRunning,
   type SendWhileRunningWrite,
   approvalRequiresFullCard,
+  isUnavailableAcpApproval,
   antigravityPermissionRequiresFullAccess,
   claudeModelDisplayName,
   parseSendScope,

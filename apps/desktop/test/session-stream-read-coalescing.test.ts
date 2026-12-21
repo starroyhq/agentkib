@@ -952,6 +952,32 @@ describe("session stream snapshot reads", () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it("streams changes to approval availability while the session is still waiting", async () => {
+    vi.useFakeTimers();
+    const row = {
+      id: "waiting",
+      agent: "antigravity",
+      workspace_id: "workspace",
+      continuation: { status: "awaiting-approval", reason: null },
+    };
+    const { hub, notify } = createHub(async () => catalogSnapshot([row]));
+    await hub.subscribe("");
+    const publish = (reason: string | null) =>
+      hub.catalogContinuation(row.id, {
+        status: "waiting-approval",
+        workspaceId: row.workspace_id,
+        reason,
+      });
+    for (const reason of ["interaction-not-actionable", null]) {
+      publish(reason);
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(notify.mock.lastCall?.[0].payload.catalogPatch).toMatchObject({
+        updates: [{ sessionId: row.id, continuation: { status: "awaiting-approval", reason } }],
+      });
+    }
+    expect(notify).toHaveBeenCalledTimes(2);
+  });
+
   it("sends the final fast batch even when the previous timer fires late", async () => {
     vi.useFakeTimers();
     let now = 1_000;

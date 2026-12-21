@@ -1,12 +1,14 @@
 import { Popover } from "@base-ui/react/popover";
 import { Bell, ListTodo } from "lucide-react";
 import { useEffect, useState } from "react";
-import type {
-  Access,
-  Approval,
-  ConversationSessionSummary,
-  Live,
-  UserQuestionRequest,
+import {
+  isUnavailableAcpApproval,
+  REMOTE_ERROR_CODES,
+  type Access,
+  type Approval,
+  type ConversationSessionSummary,
+  type Live,
+  type UserQuestionRequest,
 } from "@agentkib/web-client";
 import type { HomeListNeed } from "../../home-sessions";
 import { interactionCardCopy, type InteractionLocale } from "../../interaction-model";
@@ -82,10 +84,13 @@ export function PendingCenter({
       .filter(({ id, availability }) => availability === "readable" && !excludedSessionIds?.has(id))
       .map((item) => [item.id, item]),
   );
-  const interactions =
-    live?.sessionId === selected && readable.has(selected)
-      ? [...(live.approvals ?? []), ...(live.questions ?? [])]
-      : [];
+  const selectedLive = live?.sessionId === selected && readable.has(selected) ? live : undefined;
+  const interactions = selectedLive
+    ? [
+        ...(selectedLive.approvals ?? []).filter((approval) => !isUnavailableAcpApproval(approval)),
+        ...(selectedLive.questions ?? []),
+      ]
+    : [];
   const needs = new Map(
     needsYou
       ?.filter(({ need }) => need === "approval" || need === "question")
@@ -94,7 +99,20 @@ export function PendingCenter({
   const candidateIds = needsYou
     ? [...needs.keys()]
     : Object.keys(pendingSessions).filter((id) => pendingSessions[id]);
-  const pendingIds = new Set(candidateIds.filter((id) => readable.has(id)));
+  const pendingIds = new Set(
+    candidateIds.filter((id) => {
+      const row = readable.get(id);
+      if (!row) return false;
+      if (id === selected && selectedLive) {
+        if (interactions.length) return true;
+        if (selectedLive.approvals?.some(isUnavailableAcpApproval)) return false;
+      }
+      return (
+        row.continuation?.status !== "awaiting-approval" ||
+        row.continuation.reason !== REMOTE_ERROR_CODES.interactionNotActionable
+      );
+    }),
+  );
   if (!needsYou && interactions.length) pendingIds.add(selected);
   const todos = useUserTodos()?.summary;
   const todoWords = userTodoCopy(locale);

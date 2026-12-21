@@ -18,10 +18,17 @@ const identityFields = z.object({
   workspaceRoot: absolutePath.nullable(),
   hostId: z.string().min(1),
   storageScope: storageScopeSchema,
-  ownershipMode: z.enum(["agentkib-managed", "imported-copy", "compat-default"]),
+  ownershipMode: z.enum([
+    "agentkib-managed",
+    "imported-copy",
+    "compat-default",
+    "adopted-in-place",
+  ]),
+  originRequestId: z.uuid().nullable().optional(),
 });
-const validStorage = ({ storageScope, slotId }: z.infer<typeof identityFields>) =>
+const validStorage = ({ storageScope, slotId, ownershipMode }: z.infer<typeof identityFields>) =>
   (storageScope === "provider-default") === (slotId === null) &&
+  (ownershipMode !== "adopted-in-place" || storageScope === "provider-default") &&
   (storageScope !== "shared-slot" || sharedSlotIdSchema.safeParse(slotId).success);
 export const validBindingOwnership = ({
   storageScope,

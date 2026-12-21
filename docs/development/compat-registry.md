@@ -11,6 +11,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
 | `packages/backend/src/sessions/activity-storage.ts` | `Compatibility: Empty and older ledgers may lack directory activity.` | 只读缺表时使用已核实原生时间或创建时间。旧宿主忽略并保留独立活动表，回升时重核归属。 | 支持的桌面升级与降级版本，以及尚未记录过活动的新库。 | 只要建表仍按需，就保留缺表分支。移除旧版适配前核对往返、无证 AGY 旧行和 Codex 交还后再接回的夹具。 |
+| `packages/backend/src/sessions/managed-bindings.ts` | `Compatibility: Existing binding tables stay readable without migrating on a read.` | P42 以前的绑定缺少 `origin_request_id`，读取按空关联处理，至首次登记才事务内增列。旧宿主忽略列并安全跳过无法识别的 `adopted-in-place`。 | 仍可升级的旧绑定账本及从 P42 降级再回升的宿主。 | 支持的升级起点都已有此列且缺列往返用例仍覆盖读取边界后评估移除。 |
 | `packages/backend/src/agents/devin/devin-managed-runner.ts` | `Compatibility: Devin ACP can advertise standard and priority models without a default.` | 从另一模型切到 SWE-2.1 时，按 CLI 目录识别唯一标准入口，推理强度单独设置。 | Devin 3000.17.16 及返回同类选项的版本。 | 支持的 CLI 都为多入口模型提供明确默认值后，重跑跨家族切换和歧义拒发用例再删除。 |
 | `apps/desktop/electron/main/web/service.ts` | `Compatibility: Older shells cannot pin queued uploads.` | 共享 Runtime 须有 `acp-queued-attachments-v1`，桌面须在能力查询中声明 `queueAttachmentVersion: 1`。没有双方证据只开放原有动作，队列只收文字。 | 0.39.2 及更早的壳或 Runtime。 | 受支持版本全都实现固定、终检、结算且混版演练通过后，再移除旧端分支。原请求关联和终结证据仍须核对。 |
 | `packages/session-ui/src/conversation/sessions/session-composer.tsx` | `Compatibility: Older ACP hosts only queue text.` | Devin 和 Antigravity 可上传附件的会话仍可能只支持文字排队。缺少 `features["queue-add"].attachmentKinds` 时保留附件草稿，禁止只把正文排队。旧客户端可忽略该声明。 | 0.39.2 及更早的受支持宿主，以及仍在使用的旧桌面和 Web 客户端。 | 所有受支持宿主均能分别声明上传和待发类型，且已验证新旧客户端混用后，再移除旧版本说明。原生能力不明时仍禁用附件排队。 |

@@ -35,6 +35,14 @@ export function assertResidentRepairScope(
     throw new AcpUndispatchedError("stale-or-disabled-control");
 }
 
+export function assertAntigravityRecoveredSource(
+  record: AntigravityRunnerRecord | undefined,
+  read: () => string | null,
+) {
+  if (record?.recovered && record.idleCliVersion.cliDatabaseIdentity !== read())
+    throw new AcpUndispatchedError("session-open-elsewhere");
+}
+
 export function assertNoPendingAntigravityRepair(dataDir: string, sessionId: string) {
   try {
     if (!hasPendingAntigravityRepair(dataDir, sessionId)) return;
@@ -113,6 +121,7 @@ export function coldRecoveryAttempt(
   binding: NonNullable<AntigravityRunnerRecord["binding"]>,
   settingsEvidence: unknown,
   connectionEvidence: unknown,
+  verifyRefusalTarget: () => void,
 ): ColdRecoveryAttempt {
   const id = "cold-recovery:" + randomUUID();
   let lease: SharedSlotLeaseHandle | undefined;
@@ -139,11 +148,12 @@ export function coldRecoveryAttempt(
     )
       throw unconfirmed();
   };
-  const settle = (settledId?: string) => {
+  const settle = (settledId?: string, confirm?: () => void) => {
     if (!lease) throw unconfirmed();
     const expected = lease;
     transaction(dataDir, (db) => {
       verify(db, expected);
+      confirm?.();
       if (settledId)
         db.prepare(
           "DELETE FROM managed_antigravity_repairs_v1 WHERE session_id=? AND binding_created_at=? AND state='settled' AND (id LIKE 'cold-settings:%' OR id LIKE 'cold-refusal:%')",
@@ -190,7 +200,7 @@ export function coldRecoveryAttempt(
     },
     complete: () => settle(),
     settingsMismatch: () => settle(coldRecoveryId(mismatchPrefix, settingsEvidence)),
-    rejected: (reason) => settle(refusalId(reason, connectionEvidence)),
+    rejected: (reason) => settle(refusalId(reason, connectionEvidence), verifyRefusalTarget),
   };
 }
 

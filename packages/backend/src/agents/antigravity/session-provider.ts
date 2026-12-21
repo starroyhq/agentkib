@@ -17,6 +17,7 @@ import { antigravityCreateSchema } from "./create-schema";
 import { claimAntigravityCreate } from "./create-first-write";
 import {
   assertNoPendingAntigravityRepair,
+  assertAntigravityRecoveredSource,
   assertResidentRepairScope,
   residentAntigravitySendVersion,
   type RepairCheck,
@@ -889,6 +890,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (target.binding?.storageScope === "shared-slot")
       assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
     const cached = this.#attachments.get(sessionId);
+    const database = () =>
+      this.#dispatchStore.version(nativeId, false, target.binding).cliDatabaseIdentity;
+    assertAntigravityRecoveredSource(cached, database);
     const runner = settingsReadTarget
       ? readableRunner(cached, target)
       : currentRunner(cached, target);
@@ -914,7 +918,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (reattachCheck && (!sameDatabase || !sameVersion))
         traceAntigravityStoreCheck(baseline, latest, reattachCheck);
       if (!sameVersion) cached.reloadBeforeNextTurn = true;
-      // Ordinary WAL/DB updates need a history reload before a turn, not before settings.
       const reloadForTurn =
         operation !== "settings" &&
         (cached.leadUrl !== leadUrl ||
@@ -924,12 +927,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     }
     const pending = this.#attachments.pending(sessionId);
     if (pending && !this.#deletion.active(sessionId)) return pending;
+    if (settingsReadTarget && cached?.recovered)
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
     if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
     const launchRevision = this.host.launchRevision?.();
-    const source =
-      cached?.binding?.storageScope === "shared-slot"
-        ? this.#dispatchStore.version(nativeId, false, target.binding).cliDatabaseIdentity
-        : null;
+    const source = cached?.binding?.storageScope === "shared-slot" ? database() : null;
     const flight = this.#attachments.startReplacement(
       sessionId,
       cached,
@@ -942,7 +944,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           verifyRepair,
           attachment?.authorize,
           undefined,
-          !!settingsReadTarget && !cached,
+          !!settingsReadTarget && (!cached || cached.recovered === true),
         ),
       (original) => {
         assertResidentRepairScope(
@@ -956,11 +958,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         this.#targets.verifyBinding(sessionId, target);
         attachment?.authorize?.();
         assertAntigravityUpgradeAdmission(this.host, original.binding!);
-        if (
-          this.#dispatchStore.version(nativeId, false, target.binding).cliDatabaseIdentity !==
-          source
-        )
-          throw new AcpUndispatchedError("session-open-elsewhere");
+        if (database() !== source) throw new AcpUndispatchedError("session-open-elsewhere");
       },
     );
     try {
@@ -1097,6 +1095,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         idleCliVersion,
         settingsScope: randomUUID(),
         launchRevision,
+        ...(recovery && { recovered: true }),
       };
       if (recovery) recovery.attempt.complete();
       else this.#settings.save(nativeId, runner.confirmedSettings);

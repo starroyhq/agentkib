@@ -95,11 +95,14 @@ function validBindingEvidence(evidence: JsonRecord, binding: ManagedBinding) {
 function commandBindingCandidate(row: CommandRow, binding: ManagedBinding) {
   const evidence = record(row.evidence);
   const result = record(row.result);
+  const syntheticCreate = row.session_id.startsWith("antigravity-create:");
   const linkedCreate =
-    row.session_id.startsWith("antigravity-create:") &&
-    (evidence?.agyCreateSessionId === binding.sessionId || result?.sessionId === binding.sessionId);
+    syntheticCreate &&
+    (evidence?.agyCreateSessionId === binding.sessionId ||
+      result?.sessionId === binding.sessionId ||
+      (evidence && exactBindingLease(evidence, binding)));
   const workspaceCreate =
-    row.session_id.startsWith("antigravity-create:") &&
+    syntheticCreate &&
     evidence?.operation === "create" &&
     evidence.workspaceId === binding.workspaceId &&
     evidence.agyCreateSessionId === undefined &&
@@ -114,6 +117,22 @@ function commandBindingCandidate(row: CommandRow, binding: ManagedBinding) {
     result,
     linkedCreate,
   };
+}
+
+function isUnlocatedCreateRefusal(
+  row: CommandRow,
+  evidence: JsonRecord,
+  result: JsonRecord | undefined,
+) {
+  return (
+    evidence.operation === "create" &&
+    row.session_id === `antigravity-create:${row.request_id}` &&
+    evidence.agyCreateSessionId === undefined &&
+    evidence.nativeId === undefined &&
+    evidence.agyLease === undefined &&
+    evidence.cliDatabaseIdentity === undefined &&
+    verifiedZeroWrite(row, evidence, result, undefined)
+  );
 }
 
 function bindingCommands(database: DatabaseSync, binding: ManagedBinding) {
@@ -245,12 +264,21 @@ export function antigravityUpgradeBlocker(
       (database) => {
         for (const row of bindingCommands(database, binding)) {
           const matched = commandBindingCandidate(row, binding);
-          if (!matched || matched.evidence?.runtimeBootId === host.runtimeBootId) continue;
+          if (!matched) continue;
           const { evidence, result, linkedCreate } = matched;
+          // A native-identity link with conflicting textual identity must also block in this boot.
+          if (
+            linkedCreate &&
+            evidence?.agyCreateSessionId !== binding.sessionId &&
+            result?.sessionId !== binding.sessionId
+          )
+            return commandBlocker(row, binding, "first-write-unverified");
+          if (evidence?.runtimeBootId === host.runtimeBootId) continue;
           if (!evidence) {
             if (linkedCreate) return commandBlocker(row, binding, "first-write-unverified");
             continue;
           }
+          if (!linkedCreate && isUnlocatedCreateRefusal(row, evidence, result)) continue;
           const valid = validBindingEvidence(evidence, binding);
           if (!mode && isQueueBookkeeping(row, evidence, result, binding)) continue;
           // An early upgrade refusal settles before a runner/lease can be obtained.
@@ -317,7 +345,19 @@ export function antigravityResumeBlocker(
           let oldWork = false;
           for (const row of bindingCommands(database, binding)) {
             const candidate = commandBindingCandidate(row, binding);
-            if (!candidate || candidate.evidence?.runtimeBootId === host.runtimeBootId) continue;
+            if (!candidate) continue;
+            const { evidence, result, linkedCreate } = candidate;
+            if (
+              linkedCreate &&
+              evidence?.agyCreateSessionId !== binding.sessionId &&
+              result?.sessionId !== binding.sessionId
+            )
+              return commandBlocker(row, binding, "first-write-unverified");
+            if (
+              evidence?.runtimeBootId === host.runtimeBootId ||
+              (!linkedCreate && evidence && isUnlocatedCreateRefusal(row, evidence, result))
+            )
+              continue;
             if (ordinary === "read") return commandBlocker(row, binding, "first-write-unverified");
             oldWork = true;
             break;
@@ -340,13 +380,7 @@ export function antigravityResumeBlocker(
             evidence.operation === "create" &&
             evidence.agyCreateSessionId !== binding.sessionId
           ) {
-            // Another create's no-write receipt has no bearing on this session.
-            if (
-              verifiedZeroWrite(row, evidence, result, undefined) &&
-              evidence.nativeId === undefined &&
-              evidence.agyLease === undefined
-            )
-              continue;
+            if (!linkedCreate && isUnlocatedCreateRefusal(row, evidence, result)) continue;
             return commandBlocker(row, binding, "first-write-unverified");
           }
           if (

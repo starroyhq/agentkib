@@ -14,6 +14,7 @@ import {
 import { windowsProcessTree, type WindowsProcessTree } from "../../native-process";
 import { absolute, id, isRecord, sessionId, type AcpId } from "./antigravity-frame-value";
 import { traceAntigravityApprovalEnd } from "./approval-trace";
+import { antigravityPrompt } from "./prompt-wire-input";
 import { hasText } from "../../session-events";
 import { MAX_IMAGE_RECORD_BYTES, MAX_SESSION_IMAGE_BYTES } from "../../session-images";
 import { versionAtLeast } from "../../native-version";
@@ -25,6 +26,7 @@ import {
 
 import { bindAcpPermission, type AcpPermission } from "../acp/permission-request";
 import { issueAntigravityWritePermit } from "./write-gate";
+import { AcpLateResumeRefusals } from "./late-resume-refusals";
 export type { AcpPermission } from "../acp/permission-request";
 
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
@@ -324,6 +326,7 @@ export class AntigravityAcp {
   #pending = new Map<AcpId, PendingRequest>();
   readonly #shared?: AcpSharedSessions;
   readonly #retiredPrompts = new Map<AcpId, string>();
+  readonly #lateResumeRefusals = new AcpLateResumeRefusals();
   readonly #lateCloseReceipts = new Map<AcpId, () => void>();
   readonly #unconfirmedCloses = new Map<string, AcpId | null>();
   #newUnconfirmed = false;
@@ -587,8 +590,9 @@ export class AntigravityAcp {
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: (checkDeadline: () => void) => void,
+    onLateRefusal?: (code: bigint) => boolean,
   ): Promise<AcpId> {
-    return this.#attach("session/resume", value, cwd, mcpServers, beforeDispatch);
+    return this.#attach("session/resume", value, cwd, mcpServers, beforeDispatch, onLateRefusal);
   }
   #attach(
     method: "session/load" | "session/resume",
@@ -596,6 +600,7 @@ export class AntigravityAcp {
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
     beforeDispatch?: (checkDeadline: () => void) => void,
+    onLateRefusal?: (code: bigint) => boolean,
   ): Promise<AcpId> {
     return this.#serialize(() => {
       const compatibility = this.#ready();
@@ -613,12 +618,13 @@ export class AntigravityAcp {
         value,
         (checkDeadline) => {
           beforeDispatch?.(checkDeadline);
+          if (this.#shared && onLateRefusal)
+            this.#lateResumeRefusals.add(this.#nextId, value, onLateRefusal);
           this.#shared?.setPhase(value, "attaching");
         },
       );
     }, value);
   }
-  /** Sets one of the session's own options (`configOptions`), such as its mode or model. */
   setConfigOption(
     value: string,
     configId: string,
@@ -653,27 +659,12 @@ export class AntigravityAcp {
           if (shared && shared.generation(value) !== generation)
             throw new AcpUndispatchedError("session-unavailable");
           this.#checkWritableSession(value);
-          const prompt: AcpPromptBlock[] =
-            typeof input === "string" ? [{ type: "text", text: input }] : input;
-          const text = prompt
-            .flatMap((block) => (block.type === "text" ? [block.text] : []))
-            .join("");
-          if (
-            Buffer.byteLength(text) > MAX_ACP_PROMPT_BYTES ||
-            (!hasText(text) && !prompt.some((block) => block.type !== "text"))
-          )
-            throw new AcpUndispatchedError(
-              `ACP prompt must be 1–${MAX_ACP_PROMPT_BYTES} text bytes or contain attachments`,
-            );
-          if (
-            prompt.some(
-              (block) =>
-                (block.type === "image" && !support?.image) ||
-                (block.type === "resource" && !support?.embeddedContext) ||
-                (block.type === "resource_link" && !support?.resourceLink),
-            )
-          )
-            throw new AcpUndispatchedError("attachments-unsupported");
+          const prompt = antigravityPrompt(
+            input,
+            support,
+            MAX_ACP_PROMPT_BYTES,
+            (reason) => new AcpUndispatchedError(reason),
+          );
           const request = await this.#request(
             "session/prompt",
             { sessionId: value, prompt },
@@ -907,8 +898,6 @@ export class AntigravityAcp {
       };
     }
     if (!pending) {
-      // IDs are dense and monotonic. The issued range is a constant-size ledger of
-      // completed/retired requests, including IDs newer than any individual session.
       if (
         !this.#shared ||
         typeof responseId !== "bigint" ||
@@ -916,6 +905,9 @@ export class AntigravityAcp {
         responseId >= this.#nextId
       )
         throw new Error("ACP protocol error: response id is not pending");
+      const refusal = this.#lateResumeRefusals.take(responseId, error?.code);
+      if (refusal && this.#shared.phase(refusal.session) === "closing" && refusal.accept())
+        this.#shared.confirmedClose(refusal.session);
       const session = this.#retiredPrompts.get(responseId);
       if (session !== undefined) {
         this.#retiredPrompts.delete(responseId);
@@ -939,7 +931,7 @@ export class AntigravityAcp {
     }
     this.#pending.delete(responseId);
     this.#lateCloseReceipts.delete(responseId);
-    // A valid RPC response settles transport observability even if its result is unusable.
+    this.#lateResumeRefusals.delete(responseId);
     pending.trace?.("acknowledged");
     const session = pending.sessionId;
     let result = value.result;
@@ -1031,6 +1023,7 @@ export class AntigravityAcp {
     this.#pending.delete(id);
     const { method, sessionId, generation } = pending;
     pending.trace?.("unconfirmed");
+    if (reason !== "timeout") this.#lateResumeRefusals.delete(id);
     if (sessionId === null && method !== "session/new") return;
     if (sessionId !== null && method === "session/prompt") {
       this.#active.delete(sessionId);
@@ -1447,6 +1440,7 @@ export class AntigravityAcp {
       this.#retiredPrompts.clear();
       this.#unconfirmedCloses.clear();
       this.#lateCloseReceipts.clear();
+      this.#lateResumeRefusals.clear();
     } else {
       for (const pending of this.#pending.values()) pending.trace?.("unconfirmed");
     }

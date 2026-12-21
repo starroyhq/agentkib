@@ -70,6 +70,7 @@ export type AntigravityRunnerRecord = AntigravityTarget & {
   launchRevision?: number;
   reloadBeforeNextTurn?: boolean;
   controlStarted?: boolean;
+  recovered?: true;
 };
 
 export type LookupTarget = AntigravityTarget & {
@@ -647,10 +648,10 @@ export class AntigravityTargets {
       if (pending) throw new AntigravityHistoryBusy(pending);
       if (!resident.runner.snapshot().sendEnabled) return resident;
       const version = this.checks.checkTrajectory(target.nativeId, target.binding);
-      // A replaced database requires a fresh lookup before connecting another runner.
-      return version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity
-        ? resident
-        : connect();
+      if (version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity)
+        return resident;
+      if (resident.recovered) throw new AcpUndispatchedError("session-open-elsewhere");
+      return connect(target);
     };
     try {
       return await this.read(sessionId, false, read);

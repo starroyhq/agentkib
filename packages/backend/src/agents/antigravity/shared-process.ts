@@ -651,7 +651,24 @@ export class AntigravitySharedProcess {
   ) {
     return this.#request(
       connection,
-      () => connection.client.resumeSession(id, target.workspace, target.mcpServers, verify),
+      () =>
+        connection.client.resumeSession(
+          id,
+          target.workspace,
+          target.mcpServers,
+          verify,
+          onRefused &&
+            ((code) => {
+              const reason = antigravityResumeRefusal(code);
+              if (!reason || connection !== this.#current || connection.closing) return false;
+              try {
+                onRefused(reason);
+                return true;
+              } catch {
+                return false;
+              }
+            }),
+        ),
       onRefused,
     );
   }

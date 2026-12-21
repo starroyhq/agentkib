@@ -158,6 +158,7 @@ function fixture(
   let slotDir = "";
   let duringResume: ((id: string) => void) | undefined;
   let suppressResume: string | undefined;
+  let refuseNew = false;
   let refuseResume: { id: string; code: bigint } | undefined;
   let holdClose: ((release: () => void) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
@@ -265,6 +266,11 @@ function fixture(
                   });
                   break;
                 case "session/new": {
+                  if (refuseNew) {
+                    refuseNew = false;
+                    respond({ id, error: { code: -32000n, message: "Synthetic login refusal" } });
+                    break;
+                  }
                   const sessionId = nextNativeId ?? randomUUID();
                   nextNativeId = undefined;
                   const trajectory = new DatabaseSync(
@@ -463,6 +469,12 @@ function fixture(
   return {
     create,
     restartHost,
+    refuseNextCreate() {
+      refuseNew = true;
+    },
+    replyToResume(id: bigint, code: bigint) {
+      respond({ id, error: { code, message: "Synthetic resume refusal" } });
+    },
     data,
     store,
     suppressResume(id: string | undefined) {
@@ -5076,6 +5088,79 @@ it("counts a prior explicit restart against automatic repair in the same window"
   expect(f.writes.slice(start)).toEqual([]);
 });
 
+it.each(["cold send", "warm send", "warm settings", "warm second send"] as const)(
+  "allows same-workspace healthy controls after an unrelated settled create refusal (%s)",
+  async (scenario) => {
+    const f = fixture();
+    const refusedId = randomUUID();
+    f.refuseNextCreate();
+    expect(await f.create(refusedId)).toMatchObject({
+      accepted: false,
+      completed: false,
+      requestId: refusedId,
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.writes.map(({ method }) => method)).toEqual(["initialize", "session/new"]);
+    await f.web.closeAsync();
+    f.confirmExit();
+    const web = f.restartHost();
+    const provider = web.antigravitySessionProvider();
+    const create = () =>
+      web.sessionProviderCreate("antigravity", {
+        operation: "antigravity-create",
+        requestId: randomUUID(),
+        deviceId,
+        workspaceId,
+        prompt: "Synthetic healthy creation",
+      });
+    try {
+      const result = await create();
+      expect(result).toMatchObject({ accepted: true });
+      const sessionId = String(result.sessionId);
+      await f.finishTurn(sessionId);
+      expect(f.confirmExit()).toBe(true);
+      const neighbor = scenario.startsWith("warm") ? await create() : undefined;
+      const send = async (operation: "send" | "settings") => {
+        const live = (await web.request({
+          operation: "live",
+          sessionId,
+          experimentalEnabled: true,
+        })) as {
+          revision: number;
+          runtimeBootId: string;
+        };
+        return provider.control({
+          operation,
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          ...(operation === "send" ? { text: "Synthetic new turn" } : { model: "second" }),
+        });
+      };
+      const baseline = f.writes.length;
+      const operation =
+        scenario.endsWith("settings") || scenario.endsWith("second send") ? "settings" : "send";
+      expect(await send(operation)).toMatchObject({ accepted: true });
+      if (scenario.endsWith("second send"))
+        expect(await send("send")).toMatchObject({ accepted: true });
+      const prompts = f.writes
+        .slice(baseline)
+        .filter(
+          ({ method, params }) =>
+            method === "session/prompt" && params.sessionId === f.nativeId(sessionId),
+        );
+      expect(prompts).toHaveLength(scenario === "warm settings" ? 0 : 1);
+      if (prompts.length) await f.finishTurn(sessionId);
+      if (neighbor?.accepted) await f.finishTurn(String(neighbor.sessionId));
+    } finally {
+      await web.closeAsync();
+    }
+  },
+);
+
 const coldRecoveryContradictions = [
   "create terminal",
   "queue terminal",
@@ -5101,6 +5186,11 @@ const coldRecoveryAttempts = [
   "login refusal",
   "missing session refusal",
   "unknown native failure",
+  "adjacent error code",
+  "refusal after retirement",
+  "late login refusal",
+  "late missing session refusal",
+  "late opposite error",
 ] as const;
 
 const reusedSlotEntries = [
@@ -5119,6 +5209,9 @@ const attributedCreateCases = [
   "second create wrong mode",
   "second zero write create missing mode",
   "second create linked only by receipt",
+  "second create native match with null session",
+  "second create native match with empty session",
+  "second create native match with other session",
 ] as const;
 
 it.each([
@@ -5131,23 +5224,34 @@ it.each([
   ...ordinaryColdEntries,
   ...reusedSlotEntries,
   ...attributedCreateCases,
+  "resident replaced database settings read",
+  "resident replaced database settings write",
+  "resident replaced database send",
 ] as const)(
   "checks the original binding before resuming an assigned session without a prompt (%s)",
   async (state) => {
     const f = fixture(false, state === "settings mismatch");
     const refusalCode =
-      state === "login refusal"
-        ? -32000n
-        : state === "missing session refusal"
-          ? -32002n
-          : state === "unknown native failure"
-            ? -32603n
-            : undefined;
+      state === "adjacent error code"
+        ? -32001n
+        : state === "login refusal" ||
+            state === "late login refusal" ||
+            state === "refusal after retirement"
+          ? -32000n
+          : state === "missing session refusal" || state === "late missing session refusal"
+            ? -32002n
+            : state === "unknown native failure" || state === "late opposite error"
+              ? -32603n
+              : undefined;
+    const late = state.startsWith("late ");
+    const refusedWithProof =
+      refusalCode === -32002n || (refusalCode === -32000n && state !== "refusal after retirement");
     const recoveryMayAttach =
       state === "verified" ||
       state === "lost resume" ||
       state === "settings mismatch" ||
-      refusalCode !== undefined;
+      refusalCode !== undefined ||
+      state.startsWith("resident ");
     const nativeId = randomUUID();
     f.reuseNextNativeId(nativeId);
     const refusal = vi
@@ -5267,7 +5371,11 @@ it.each([
       };
       const check = (owner = "agentkib-local-owner", worker = sessionId) =>
         recheckLocalWorker(cold, { deviceId: owner, sessionId: leadId }, worker);
-      if (state.includes("replaced database") && state !== "replaced database")
+      if (
+        state.includes("replaced database") &&
+        state !== "replaced database" &&
+        !state.startsWith("resident ")
+      )
         f.replaceTrajectory(nativeId);
       if (state.includes("legacy") && state !== "legacy send") {
         const db = openManagedLedger(f.data)!;
@@ -5484,6 +5592,9 @@ it.each([
           if (state.endsWith("missing mode")) delete evidence.executionMode;
           if (state.endsWith("wrong workspace")) evidence.workspaceId = "another-workspace";
           if (state.endsWith("wrong mode")) evidence.executionMode = "another-mode";
+          if (state.endsWith("with null session")) evidence.agyCreateSessionId = null;
+          if (state.endsWith("with empty session")) evidence.agyCreateSessionId = "";
+          if (state.endsWith("with other session")) evidence.agyCreateSessionId = peer.sessionId;
           const linkedOnlyByReceipt = state === "second create linked only by receipt";
           if (linkedOnlyByReceipt) {
             delete evidence.agyCreateSessionId;
@@ -5646,9 +5757,26 @@ it.each([
       }
       expect(f.writes).toEqual(residentFrames);
       expect(persistedRows()).toEqual(checked);
-      if (state === "lost resume") f.suppressResume(nativeId);
-      if (refusalCode !== undefined) f.refuseResume(nativeId, refusalCode);
-      await cold.catchUp(Date.now() + 5_000);
+      const holdRefusal =
+        state === "refusal after retirement" ? Promise.withResolvers<void>() : undefined;
+      if (holdRefusal)
+        f.duringResume((id) => {
+          if (id === nativeId) holdRefusal.resolve();
+        });
+      if (state === "lost resume" || late || holdRefusal) f.suppressResume(nativeId);
+      else if (refusalCode !== undefined) f.refuseResume(nativeId, refusalCode);
+      const recovery = cold.catchUp(Date.now() + 5_000);
+      if (holdRefusal) {
+        await holdRefusal.promise;
+        f.retireSlotLease();
+        const sent = f.writes
+          .slice(residentFrames.length)
+          .find(
+            ({ method, params }) => method === "session/resume" && params.sessionId === nativeId,
+          )!;
+        f.replyToResume(sent.id!, refusalCode!);
+      }
+      await recovery;
       if (refusalCode !== undefined) {
         const writes = () =>
           f.writes
@@ -5656,19 +5784,44 @@ it.each([
             .filter(({ params }) => params.sessionId === nativeId)
             .map(({ method }) => method);
         expect(writes()).toEqual(["session/resume"]);
-        const reason =
-          state === "login refusal"
-            ? "antigravity-login-required"
-            : state === "missing session refusal"
-              ? "session-unavailable"
-              : "repair-unconfirmed";
+        const repairState = () => {
+          const db = openManagedLedger(f.data)!;
+          try {
+            return db
+              .prepare("SELECT state FROM managed_antigravity_repairs_v1 WHERE session_id=?")
+              .get(sessionId)?.state;
+          } finally {
+            db.close();
+          }
+        };
+        if (late) {
+          expect(repairState()).toBe("attaching");
+          expect(await check()).toMatchObject({
+            status: "blocked",
+            blocker: { reason: "repair-unconfirmed" },
+          });
+          const resume = f.writes
+            .slice(residentFrames.length)
+            .find(
+              ({ method, params }) => method === "session/resume" && params.sessionId === nativeId,
+            )!;
+          f.replyToResume(resume.id!, refusalCode);
+          f.suppressResume(undefined);
+        }
         await f.finishTurn(String(peer.sessionId));
+        const reason = refusedWithProof
+          ? refusalCode === -32000n
+            ? "antigravity-login-required"
+            : "session-unavailable"
+          : "repair-unconfirmed";
+        expect(repairState()).toBe(refusedWithProof ? "settled" : "attaching");
         // Time elapsed and explicit checks cannot reissue the management request.
         expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
-        if (state !== "unknown native failure")
+        if (refusedWithProof)
           expect(await ordinaryControl("send")).toMatchObject({ accepted: false, reason });
         await cold.catchUp(Date.now() + 62 * 60_000);
         expect(writes()).toEqual(["session/resume"]);
+        if (state === "refusal after retirement") return;
         expect(f.confirmExit()).toBe(true);
         await cold.close();
         await web.closeAsync();
@@ -5686,11 +5839,9 @@ it.each([
           expect(independent).toMatchObject({ accepted: true });
           await service.catchUp(Date.now() + 63 * 60_000);
           expect(writes()).toEqual(
-            state === "unknown native failure"
-              ? ["session/resume"]
-              : ["session/resume", "session/resume"],
+            refusedWithProof ? ["session/resume", "session/resume"] : ["session/resume"],
           );
-          if (state !== "unknown native failure")
+          if (refusedWithProof)
             expect(
               await recheckLocalWorker(
                 service,
@@ -5704,6 +5855,30 @@ it.each([
           await service.close();
           await renewed.closeAsync();
         }
+        return;
+      }
+      if (state.startsWith("resident ")) {
+        expect(await check()).toEqual({ status: "verified", attachment: "resident" });
+        f.replaceTrajectory(nativeId);
+        expect(await check()).toMatchObject({
+          status: "blocked",
+          blocker: { reason: "native-store-unverified" },
+        });
+        const frames = [...f.writes];
+        if (state.endsWith("settings read")) {
+          expect(
+            await web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
+          ).toMatchObject({ available: false });
+        } else {
+          expect(await ordinaryControl(state.endsWith("send") ? "send" : "settings")).toMatchObject(
+            {
+              accepted: false,
+              controlOutcome: "not-dispatched",
+            },
+          );
+        }
+        expect(f.writes).toEqual(frames);
+        await f.finishTurn(String(peer.sessionId));
         return;
       }
       if (state === "lost resume" || state === "settings mismatch") {

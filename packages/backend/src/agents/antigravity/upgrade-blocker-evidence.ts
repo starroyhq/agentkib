@@ -111,16 +111,24 @@ function rowsForBinding(
               phase, claim_version AS claimVersion, evidence, result
          FROM candidates
         WHERE (?6 IS NOT NULL OR json_extract(e,'$.runtimeBootId') IS NOT ?2)
-          AND ((session_id LIKE 'antigravity-create:%'
-                AND (json_extract(e,'$.agyCreateSessionId')=?1 OR json_extract(r,'$.sessionId')=?1))
-               OR ((json_extract(e,'$.executionMode') IS NULL OR json_extract(e,'$.executionMode')=?3)
-                   AND (json_extract(e,'$.workspaceId') IS NULL OR json_extract(e,'$.workspaceId')=?4)))
-          AND (session_id=?1 OR json_extract(e,'$.agyCreateSessionId')=?1
-               OR json_extract(r,'$.sessionId')=?1
-               OR (json_extract(e,'$.operation')='create'
-                   AND json_extract(e,'$.workspaceId')=?4
-                   AND json_extract(e,'$.agyCreateSessionId') IS NULL
-                   AND json_extract(r,'$.sessionId') IS NULL))
+          AND (
+            (session_id LIKE 'antigravity-create:%' AND (
+               json_extract(e,'$.agyCreateSessionId')=?1 OR json_extract(r,'$.sessionId')=?1 OR
+               (json_extract(e,'$.nativeId')=?7 AND json_extract(e,'$.agyLease.slotId')=?8
+                 AND json_extract(e,'$.agyLease.bindingHostId')=?9
+                 AND json_extract(e,'$.agyLease.bindingCreatedAt')=?10
+                 AND json_type(e,'$.agyLease.leaseEpoch')='integer'
+                 AND json_extract(e,'$.agyLease.leaseEpoch') BETWEEN 1 AND 9007199254740991
+                 AND json_type(e,'$.agyLease.hostInstanceId')='text'
+                 AND length(json_extract(e,'$.agyLease.hostInstanceId'))>0)
+            ))
+            OR ((json_extract(e,'$.executionMode') IS NULL OR json_extract(e,'$.executionMode')=?3)
+              AND (json_extract(e,'$.workspaceId') IS NULL OR json_extract(e,'$.workspaceId')=?4)
+              AND (session_id=?1 OR (json_extract(e,'$.operation')='create'
+                AND json_extract(e,'$.workspaceId')=?4
+                AND json_extract(e,'$.agyCreateSessionId') IS NULL
+                AND json_extract(r,'$.sessionId') IS NULL)))
+          )
         ORDER BY rowid LIMIT ?5`,
     )
     .all(
@@ -130,6 +138,10 @@ function rowsForBinding(
       binding.workspaceId,
       rowLimit + 1,
       target?.requestId ?? null,
+      binding.nativeId,
+      binding.slotId,
+      binding.hostId,
+      binding.createdAt,
     ) as Row[];
 }
 

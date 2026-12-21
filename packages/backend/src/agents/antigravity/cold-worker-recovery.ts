@@ -124,6 +124,7 @@ type RecoveryEvidence =
       status: "cold";
       target: LookupTarget;
       verify(): void;
+      verifyTarget(): void;
       settingsEvidence: unknown;
       connectionEvidence: unknown;
     };
@@ -221,19 +222,22 @@ function inspectRecovery(
         traceAntigravityAdmission({ stage: "recovery-ledger", result: refusal }, started);
       return blocked(refusal);
     }
-    const verify = () => {
+    const verifyTarget = () => {
       if (!enabled() || !assigned() || attachments.get(sessionId))
         throw new AcpUndispatchedError("session-unavailable");
       targets.verifyBinding(sessionId, target);
+      if (
+        proof?.proveSharedWorkspace(target.nativeId, target.workspace).cliDatabaseIdentity !==
+        database
+      )
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    };
+    const verify = () => {
+      verifyTarget();
       const currentLease = owner.observedRecoveryLease(binding.slotId);
       if (
         currentLease?.leaseEpoch !== lease.leaseEpoch ||
         currentLease.hostInstanceId !== lease.hostInstanceId
-      )
-        throw new AcpUndispatchedError("control-outcome-unconfirmed");
-      if (
-        proof?.proveSharedWorkspace(target.nativeId, target.workspace).cliDatabaseIdentity !==
-        database
       )
         throw new AcpUndispatchedError("control-outcome-unconfirmed");
       const blocker = antigravityResumeBlocker(host, binding, database);
@@ -250,6 +254,7 @@ function inspectRecovery(
       status: "cold",
       target: { ...target, attachmentVersion: initial },
       verify,
+      verifyTarget,
       settingsEvidence,
       connectionEvidence,
     };
@@ -345,12 +350,13 @@ export async function recoverColdAntigravityWorker(
   const inspected = inspectRecovery(recovery, sessionId, workspaceId, assigned);
   if (inspected.status !== "cold") return false;
   const { attachments, connect } = recovery;
-  const { target, verify, settingsEvidence, connectionEvidence } = inspected;
+  const { target, verify, verifyTarget, settingsEvidence, connectionEvidence } = inspected;
   const attempt = coldRecoveryAttempt(
     recovery.host.dataDir,
     target.binding!,
     settingsEvidence,
     connectionEvidence,
+    verifyTarget,
   );
   let result: "resumed" | "unverified" = "unverified";
   try {

@@ -167,6 +167,7 @@ export type SessionHistoryContext = {
     dataDir: string;
     environment: NodeJS.ProcessEnv;
     launchRevision?(): number | undefined;
+    runtimeBootId?(): string | undefined;
   };
   codex: CodexSessions;
   claude: ClaudeSessions;

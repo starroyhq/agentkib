@@ -318,7 +318,7 @@ export class AntigravitySharedProcess {
 
   #readFlights = new Map<string, Promise<Record<string, unknown>[]>>();
 
-  history(target: HistoryTarget & { beforeDispatch: () => void }) {
+  history(target: HistoryTarget & { beforeDispatch: () => void; beforeStart?: () => void }) {
     const scoped = historyKey(target);
     const pending = this.#readFlights.get(scoped);
     // A coalesced reader must verify its own binding even when replay is
@@ -340,7 +340,7 @@ export class AntigravitySharedProcess {
   }
 
   async #readHistory(target: Parameters<AntigravitySharedProcess["history"]>[0]) {
-    const connection = await this.#connection(target.slotId);
+    const connection = await this.#connection(target.slotId, target.beforeStart);
     if (target.slotId !== connection.lease.slotId) throw unavailable();
     return this.#operation(connection, async () => {
       const resident = connection.refs.get(target.nativeId);

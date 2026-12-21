@@ -11,10 +11,17 @@ import { AntigravityPaging } from "./antigravity-paging";
 import { parseAntigravityReplay } from "./antigravity-replay";
 import { antigravitySharedProcess } from "./shared-process-host";
 import { assertNoPendingAntigravityRepair } from "./resident-repair";
+import {
+  assertAntigravityOrdinaryAttachment,
+  assertAntigravityUpgradeAdmission,
+} from "./upgrade-work";
+import { withManagedLedgerReader } from "../../managed-ledger";
+import { readManagedBindingsFrom } from "../../sessions/managed-bindings";
 
 export function sharedAntigravityHistory(
   { store, providerEnvironment, antigravity }: SessionHistoryContext,
   catalog: AntigravityBindingCatalog,
+  runtimeBootId: () => string | undefined,
 ) {
   if (!providerEnvironment) throw new Error("session-unavailable");
   const { dataDir, environment, launchRevision } = providerEnvironment;
@@ -44,10 +51,15 @@ export function sharedAntigravityHistory(
     if (!workspace) throw new Error("session-unavailable");
     const initial = source(nativeId, workspace);
     const revision = launchRevision?.();
+    const boot = runtimeBootId();
     const verify = () => {
       const { binding, version } = source(nativeId, workspace);
       assertNoPendingAntigravityRepair(dataDir, binding.sessionId);
+      const host = { dataDir, runtimeBootId: boot };
+      assertAntigravityUpgradeAdmission(host, binding);
+      assertAntigravityOrdinaryAttachment(host, binding, version.cliDatabaseIdentity, false);
       if (
+        runtimeBootId() !== boot ||
         launchRevision?.() !== revision ||
         binding.createdAt !== initial.binding.createdAt ||
         binding.slotId !== initial.binding.slotId ||
@@ -71,6 +83,24 @@ export function sharedAntigravityHistory(
         workspace: initial.session.workspace,
         slotId: initial.binding.slotId!,
         beforeDispatch: verify,
+        beforeStart: () => {
+          verify();
+          const canStart = withManagedLedgerReader(
+            dataDir,
+            (database) => {
+              const ids = database
+                .prepare(
+                  "SELECT session_id FROM managed_bindings WHERE slot_id=? AND retired_at IS NULL",
+                )
+                .all(initial.binding.slotId)
+                .map(({ session_id }) => String(session_id));
+              const rows = readManagedBindingsFrom(database, initial.binding, ids);
+              return ids.length === 1 && rows.get(initial.binding.sessionId)?.status === "active";
+            },
+            "no-wait",
+          );
+          if (canStart !== true) throw new AcpUndispatchedError("control-outcome-unconfirmed");
+        },
       })
       .catch((error: unknown) => {
         if (error instanceof AcpUndispatchedError && error.reason === "operation-busy")

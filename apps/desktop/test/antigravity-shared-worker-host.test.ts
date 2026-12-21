@@ -5411,6 +5411,15 @@ it.each([
       }
       const diagnosticFrames = [...f.writes];
       const beforeCheck = persistedRows();
+      if (state === "legacy send") {
+        const launches = f.launches();
+        await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+          "control-outcome-unconfirmed",
+        );
+        expect(f.writes).toEqual(diagnosticFrames);
+        expect(f.launches()).toBe(launches);
+        expect(persistedRows()).toEqual(beforeCheck);
+      }
       await expect(check("paired-device")).rejects.toThrow("workspace_not_authorized");
       await expect(check(undefined, randomUUID())).rejects.toThrow("worker-not-assigned");
       const diagnostics = startLocalRuntimeDiagnostics(f.data);

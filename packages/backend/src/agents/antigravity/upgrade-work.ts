@@ -17,7 +17,7 @@ import {
 } from "./upgrade-command-proof";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
 
-type Host = { dataDir: string; runtimeBootId: string };
+type Host = { dataDir: string; runtimeBootId: string | undefined };
 
 type JsonRecord = Record<string, unknown>;
 type CommandRow = {
@@ -256,12 +256,12 @@ function isQueueBookkeeping(
 
 function oldCommandIsUnsettled(
   row: { phase: string; evidence: string | null; result: string | null },
-  runtimeBootId: string,
+  runtimeBootId: string | undefined,
 ) {
   const evidence = record(row.evidence);
   const result = record(row.result);
-  if (evidence?.runtimeBootId === runtimeBootId) return false;
   if (typeof evidence?.runtimeBootId !== "string") return true;
+  if (evidence.runtimeBootId === runtimeBootId) return false;
   if (row.phase === "dispatched") return true;
   if (isSettledWithoutWrite(result) || isCompleted(result)) return false;
   return result?.controlOutcome === "unknown" || result?.accepted === true;
@@ -356,7 +356,11 @@ export function antigravityUpgradeBlocker(
               (result?.sessionId !== undefined && result.sessionId !== binding.sessionId))
           )
             return commandBlocker(row, binding, "first-write-unverified");
-          if (evidence?.runtimeBootId === host.runtimeBootId) continue;
+          if (
+            evidence?.runtimeBootId !== undefined &&
+            evidence.runtimeBootId === host.runtimeBootId
+          )
+            continue;
           if (!evidence)
             return commandBlocker(
               row,
@@ -442,7 +446,8 @@ export function antigravityResumeBlocker(
             )
               return commandBlocker(row, binding, "first-write-unverified");
             if (
-              evidence?.runtimeBootId === host.runtimeBootId ||
+              (evidence?.runtimeBootId !== undefined &&
+                evidence.runtimeBootId === host.runtimeBootId) ||
               (!linkedCreate &&
                 evidence &&
                 (isUnlocatedCreateRefusal(row, evidence, result) ||

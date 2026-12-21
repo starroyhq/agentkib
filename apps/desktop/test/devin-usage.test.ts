@@ -513,8 +513,12 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
     });
 
     it("stops a REPL in its own PTY group when the caller cancels", async () => {
+      const replConnected = Promise.withResolvers<void>();
       const replClosed = Promise.withResolvers<void>();
-      const observer = net.createServer((socket) => socket.once("close", replClosed.resolve));
+      const observer = net.createServer((socket) => {
+        socket.once("close", replClosed.resolve);
+        replConnected.resolve();
+      });
       observer.listen(0, "127.0.0.1");
       await once(observer, "listening");
       const devin = fakeRepl("silent", undefined, {
@@ -530,7 +534,7 @@ describe.runIf(["darwin", "linux"].includes(process.platform))(
         { signal: abort.signal },
       );
       try {
-        await devin.waitUntilReady();
+        await Promise.all([devin.waitUntilReady(), replConnected.promise]);
         expect(devin.keys()).toContain("start true");
         const wrapper = launch.mock.results[0]?.value;
         const pid = readFileSync(path.join(devin.root, "pid"), "utf8");

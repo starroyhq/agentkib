@@ -19,6 +19,7 @@ import {
   WORKER_RESTART_WINDOW_MS,
 } from "../../sessions/worker-restart-budget";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import type { AntigravityResumeRefusal } from "./antigravity-turn-failure";
 import { sameManagedBinding, sameTarget, type AntigravityRunnerRecord } from "./session-target";
 
 function unconfirmed() {
@@ -65,35 +66,44 @@ function transaction<T>(dataDir: string, write: (db: DatabaseSync) => T) {
 export type ColdRecoveryAttempt = {
   begin(lease: SharedSlotLeaseHandle, verify: () => void, checkDeadline: () => void): void;
   settingsMismatch(): void;
+  rejected(reason: AntigravityResumeRefusal): void;
   complete(): void;
 };
 
 const mismatchPrefix = "cold-settings:";
-const pendingPrefix = "cold-recovery:";
+const refusalPrefix = "cold-refusal:";
 
-function coldRecoveryId(evidence: unknown) {
-  return mismatchPrefix + createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
+function coldRecoveryId(prefix: string, evidence: unknown) {
+  return prefix + createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
 }
 
-export function hasColdRecoverySettingsMismatch(dataDir: string, id: string, evidence: unknown) {
-  return (
-    withManagedLedgerReader(
-      dataDir,
-      (db) => {
-        if (
-          !db
-            .prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_antigravity_repairs_v1'")
-            .get()
-        )
-          return false;
-        return !!db
-          .prepare(
-            "SELECT 1 FROM managed_antigravity_repairs_v1 WHERE id=? AND session_id=? AND state='settled'",
-          )
-          .get(coldRecoveryId(evidence), id);
-      },
-      "no-wait",
-    ) === true
+function refusalId(reason: AntigravityResumeRefusal, evidence: unknown) {
+  return coldRecoveryId(`${refusalPrefix}${reason}:`, evidence);
+}
+
+export function coldRecoveryBlocker(
+  dataDir: string,
+  id: string,
+  settingsEvidence: unknown,
+  connectionEvidence?: unknown,
+) {
+  return withManagedLedgerReader(
+    dataDir,
+    (db) => {
+      if (
+        !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_antigravity_repairs_v1'").get()
+      )
+        return;
+      const settled = db.prepare(
+        "SELECT 1 FROM managed_antigravity_repairs_v1 WHERE id=? AND session_id=? AND state='settled'",
+      );
+      if (settingsEvidence && settled.get(coldRecoveryId(mismatchPrefix, settingsEvidence), id))
+        return "settings-unverified" as const;
+      if (!connectionEvidence) return;
+      for (const reason of ["antigravity-login-required", "session-unavailable"] as const)
+        if (settled.get(refusalId(reason, connectionEvidence), id)) return reason;
+    },
+    "no-wait",
   );
 }
 
@@ -102,8 +112,9 @@ export function coldRecoveryAttempt(
   dataDir: string,
   binding: NonNullable<AntigravityRunnerRecord["binding"]>,
   settingsEvidence: unknown,
+  connectionEvidence: unknown,
 ): ColdRecoveryAttempt {
-  const id = pendingPrefix + randomUUID();
+  const id = "cold-recovery:" + randomUUID();
   let lease: SharedSlotLeaseHandle | undefined;
   const matches =
     "id=? AND session_id=? AND native_id=? AND binding_host_id=? AND binding_created_at=? " +
@@ -135,7 +146,7 @@ export function coldRecoveryAttempt(
       verify(db, expected);
       if (mismatch)
         db.prepare(
-          "DELETE FROM managed_antigravity_repairs_v1 WHERE session_id=? AND binding_created_at=? AND state='settled' AND id LIKE 'cold-settings:%'",
+          "DELETE FROM managed_antigravity_repairs_v1 WHERE session_id=? AND binding_created_at=? AND state='settled' AND (id LIKE 'cold-settings:%' OR id LIKE 'cold-refusal:%')",
         ).run(binding.sessionId, binding.createdAt);
       const changed = mismatch
         ? db
@@ -178,7 +189,8 @@ export function coldRecoveryAttempt(
       lease = expected;
     },
     complete: () => settle(),
-    settingsMismatch: () => settle(coldRecoveryId(settingsEvidence)),
+    settingsMismatch: () => settle(coldRecoveryId(mismatchPrefix, settingsEvidence)),
+    rejected: (reason) => settle(refusalId(reason, connectionEvidence)),
   };
 }
 
@@ -254,7 +266,7 @@ export async function replaceAntigravityResident<T>(
         if (window.pending || window.repairPending) throw unconfirmed();
         if (window.retryAt !== null) throw new AcpUndispatchedError("worker-restart-rate-limit");
         db.prepare(
-          "DELETE FROM managed_antigravity_repairs_v1 WHERE attempted_at<=? AND state='settled' AND id NOT LIKE 'cold-settings:%'",
+          "DELETE FROM managed_antigravity_repairs_v1 WHERE attempted_at<=? AND state='settled' AND id NOT LIKE 'cold-settings:%' AND id NOT LIKE 'cold-refusal:%'",
         ).run(now - WORKER_RESTART_WINDOW_MS);
         db.prepare(
           "INSERT INTO managed_antigravity_repairs_v1 VALUES(?,?,?,?,?,?,?,?,?,'closing')",

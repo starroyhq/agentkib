@@ -92,22 +92,28 @@ function validBindingEvidence(evidence: JsonRecord, binding: ManagedBinding) {
   );
 }
 
-function commandTargetsBinding(row: CommandRow, binding: ManagedBinding) {
+function commandBindingCandidate(row: CommandRow, binding: ManagedBinding) {
   const evidence = record(row.evidence);
   const result = record(row.result);
-  const sessionMatches =
-    row.session_id === binding.sessionId ||
-    (row.session_id.startsWith("antigravity-create:") &&
-      (evidence?.agyCreateSessionId === binding.sessionId ||
-        result?.sessionId === binding.sessionId ||
-        (evidence?.operation === "create" &&
-          evidence.workspaceId === binding.workspaceId &&
-          evidence.agyCreateSessionId === undefined &&
-          result?.sessionId === undefined)));
-  if (!sessionMatches) return;
-  if (!evidence || evidence.executionMode !== EXECUTION_MODE) return;
-  if (evidence.workspaceId !== binding.workspaceId) return;
-  return { evidence, result, valid: validBindingEvidence(evidence, binding) };
+  const linkedCreate =
+    row.session_id.startsWith("antigravity-create:") &&
+    (evidence?.agyCreateSessionId === binding.sessionId || result?.sessionId === binding.sessionId);
+  const workspaceCreate =
+    row.session_id.startsWith("antigravity-create:") &&
+    evidence?.operation === "create" &&
+    evidence.workspaceId === binding.workspaceId &&
+    evidence.agyCreateSessionId === undefined &&
+    result?.sessionId === undefined;
+  if (row.session_id !== binding.sessionId && !linkedCreate && !workspaceCreate) return;
+  const validScope =
+    evidence?.executionMode === EXECUTION_MODE &&
+    evidence.workspaceId === binding.workspaceId &&
+    (!linkedCreate || evidence.operation === "create");
+  return {
+    evidence: validScope ? evidence : undefined,
+    result,
+    linkedCreate,
+  };
 }
 
 function bindingCommands(database: DatabaseSync, binding: ManagedBinding) {
@@ -238,9 +244,14 @@ export function antigravityUpgradeBlocker(
       host.dataDir,
       (database) => {
         for (const row of bindingCommands(database, binding)) {
-          const matched = commandTargetsBinding(row, binding);
-          if (!matched || matched.evidence.runtimeBootId === host.runtimeBootId) continue;
-          const { evidence, result, valid } = matched;
+          const matched = commandBindingCandidate(row, binding);
+          if (!matched || matched.evidence?.runtimeBootId === host.runtimeBootId) continue;
+          const { evidence, result, linkedCreate } = matched;
+          if (!evidence) {
+            if (linkedCreate) return commandBlocker(row, binding, "first-write-unverified");
+            continue;
+          }
+          const valid = validBindingEvidence(evidence, binding);
           if (!mode && isQueueBookkeeping(row, evidence, result, binding)) continue;
           // An early upgrade refusal settles before a runner/lease can be obtained.
           // Only an exact no-write receipt with no conflicting native identity can clear it.
@@ -281,25 +292,49 @@ export function hasAntigravityUpgradeWork(host: Host, binding: ManagedBinding): 
   return antigravityUpgradeBlocker(host, binding) !== null;
 }
 
+export function assertAntigravityOrdinaryAttachment(
+  host: Host,
+  binding: ManagedBinding,
+  database: string | null,
+  readOnly: boolean,
+): void {
+  if (!database || antigravityResumeBlocker(host, binding, database, readOnly ? "read" : "attach"))
+    throw new AcpUndispatchedError("control-outcome-unconfirmed");
+}
+
 /** A pre-prompt create receipt proves absence of old prompt work for this target only. */
 export function antigravityResumeBlocker(
   host: Host,
   binding: ManagedBinding,
   cliDatabaseIdentity: string,
+  ordinary?: "read" | "attach",
 ): AntigravityRecoveryBlocker | null {
   try {
     const verdict = withManagedLedgerReader(
       host.dataDir,
       (database) => {
+        if (ordinary) {
+          let oldWork = false;
+          for (const row of bindingCommands(database, binding)) {
+            const candidate = commandBindingCandidate(row, binding);
+            if (!candidate || candidate.evidence?.runtimeBootId === host.runtimeBootId) continue;
+            if (ordinary === "read") return commandBlocker(row, binding, "first-write-unverified");
+            oldWork = true;
+            break;
+          }
+          if (!oldWork) return true;
+        }
         let createdWithoutPrompt = false;
         for (const row of bindingCommands(database, binding)) {
-          const matched = commandTargetsBinding(row, binding);
-          if (!matched) {
-            if (row.session_id === binding.sessionId)
-              return commandBlocker(row, binding, "old-binding-unverified");
-            continue;
-          }
-          const { evidence, result } = matched;
+          const matched = commandBindingCandidate(row, binding);
+          if (!matched) continue;
+          const { evidence, result, linkedCreate } = matched;
+          if (!evidence)
+            return commandBlocker(
+              row,
+              binding,
+              linkedCreate ? "first-write-unverified" : "old-binding-unverified",
+            );
           if (isQueueBookkeeping(row, evidence, result, binding)) continue;
           if (
             evidence.operation === "create" &&

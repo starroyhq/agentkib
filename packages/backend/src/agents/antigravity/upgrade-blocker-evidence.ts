@@ -111,8 +111,10 @@ function rowsForBinding(
               phase, claim_version AS claimVersion, evidence, result
          FROM candidates
         WHERE (?6 IS NOT NULL OR json_extract(e,'$.runtimeBootId') IS NOT ?2)
-          AND (json_extract(e,'$.executionMode') IS NULL OR json_extract(e,'$.executionMode')=?3)
-          AND (json_extract(e,'$.workspaceId') IS NULL OR json_extract(e,'$.workspaceId')=?4)
+          AND ((session_id LIKE 'antigravity-create:%'
+                AND (json_extract(e,'$.agyCreateSessionId')=?1 OR json_extract(r,'$.sessionId')=?1))
+               OR ((json_extract(e,'$.executionMode') IS NULL OR json_extract(e,'$.executionMode')=?3)
+                   AND (json_extract(e,'$.workspaceId') IS NULL OR json_extract(e,'$.workspaceId')=?4)))
           AND (session_id=?1 OR json_extract(e,'$.agyCreateSessionId')=?1
                OR json_extract(r,'$.sessionId')=?1
                OR (json_extract(e,'$.operation')='create'

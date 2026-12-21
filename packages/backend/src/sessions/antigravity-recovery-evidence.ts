@@ -10,6 +10,8 @@ export const antigravityRecoveryBlockReasons = [
   "first-write-unverified",
   "repair-unconfirmed",
   "settings-unverified",
+  "antigravity-login-required",
+  "session-unavailable",
   "slot-startup-unverified",
   "connection-unverified",
 ] as const;

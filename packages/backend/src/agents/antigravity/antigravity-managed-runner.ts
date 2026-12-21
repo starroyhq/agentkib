@@ -105,6 +105,7 @@ export type AntigravityAttachOptions = {
   shared?: { owner: AntigravitySharedProcess; slotId?: string };
   reuseSharedProcess?: boolean;
   beforeSharedStart?(): void;
+  beforeSharedAttach?: Parameters<AntigravitySharedProcess["connect"]>[0]["authorizeAttach"];
   coldRecovery?: ColdRecoveryAttempt;
   verifySharedSettingsWithoutWrites?: boolean;
   leadTools?: LeadToolRegistration;
@@ -343,7 +344,9 @@ export class AntigravityManagedRunner {
             slotId: shared.slotId,
             reuseOnly: options.reuseSharedProcess,
             beforeStart: options.beforeSharedStart,
+            authorizeAttach: options.beforeSharedAttach,
             beforeResumeWrite: options.coldRecovery?.begin,
+            onResumeRefused: options.coldRecovery?.rejected,
           })
     ).catch((error: unknown) => {
       const code = (error as { code?: unknown })?.code;
@@ -407,7 +410,6 @@ export class AntigravityManagedRunner {
     configure: (id: string, value: string) => Promise<unknown>,
   ) {
     this.#readConfig(attached);
-    // A new ACP process can report defaults after loading an existing session.
     const settings = options.confirmSettings
       ? this.#attachmentSettings(options.config)
       : (options.config ?? {});
@@ -447,7 +449,6 @@ export class AntigravityManagedRunner {
     }
     this.#onIdle = options.onIdle;
     this.#onNativeMode = options.onNativeMode;
-    // Attachment replays native history. It establishes the baseline, not a live turn.
     this.#items.clear();
     this.#messageText.clear();
     this.#toolCalls.clear();

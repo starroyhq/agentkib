@@ -8,6 +8,13 @@ export function antigravityTurnFailure(message: string): string {
   return "antigravity-run-failed";
 }
 
+export type AntigravityResumeRefusal = "antigravity-login-required" | "session-unavailable";
+
+export function antigravityResumeRefusal(code: bigint): AntigravityResumeRefusal | undefined {
+  if (code === -32000n) return "antigravity-login-required";
+  if (code === -32002n) return "session-unavailable";
+}
+
 /** A refused attach or create has not sent the user's input. Keep upstream details local. */
 export function antigravityAttachFailure(method: string, code: bigint): string | undefined {
   const attaching = method === "session/resume" || method === "session/load";

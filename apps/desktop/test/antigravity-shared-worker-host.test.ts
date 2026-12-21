@@ -158,6 +158,7 @@ function fixture(
   let slotDir = "";
   let duringResume: ((id: string) => void) | undefined;
   let suppressResume: string | undefined;
+  let refuseResume: { id: string; code: bigint } | undefined;
   let holdClose: ((release: () => void) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
   let storedReplyId: string | undefined;
@@ -328,6 +329,13 @@ function fixture(
                 case "session/resume":
                   duringResume?.(params.sessionId);
                   if (params.sessionId === suppressResume) break;
+                  if (refuseResume && params.sessionId === refuseResume.id) {
+                    respond({
+                      id,
+                      error: { code: refuseResume.code, message: "Synthetic refusal" },
+                    });
+                    break;
+                  }
                   respond({
                     id,
                     result: {
@@ -459,6 +467,9 @@ function fixture(
     store,
     suppressResume(id: string | undefined) {
       suppressResume = id;
+    },
+    refuseResume(id: string, code?: bigint) {
+      refuseResume = code === undefined ? undefined : { id, code };
     },
     duringResume(callback: (id: string) => void) {
       duringResume = callback;
@@ -5084,7 +5095,30 @@ const ordinaryColdEntries = [
   "cold replaced database settings read",
 ] as const;
 
-const coldRecoveryAttempts = ["lost resume", "settings mismatch"] as const;
+const coldRecoveryAttempts = [
+  "lost resume",
+  "settings mismatch",
+  "login refusal",
+  "missing session refusal",
+  "unknown native failure",
+] as const;
+
+const reusedSlotEntries = [
+  "warm legacy settings read",
+  "warm legacy settings write",
+  "warm legacy send",
+  "warm replaced database settings read",
+  "warm replaced database settings write",
+  "warm replaced database send",
+] as const;
+
+const attributedCreateCases = [
+  "second create missing workspace",
+  "second create missing mode",
+  "second create wrong workspace",
+  "second create wrong mode",
+  "second zero write create missing mode",
+] as const;
 
 it.each([
   "verified",
@@ -5094,10 +5128,25 @@ it.each([
   ...coldRecoveryContradictions,
   ...coldRecoveryAttempts,
   ...ordinaryColdEntries,
+  ...reusedSlotEntries,
+  ...attributedCreateCases,
 ] as const)(
   "checks the original binding before resuming an assigned session without a prompt (%s)",
   async (state) => {
     const f = fixture(false, state === "settings mismatch");
+    const refusalCode =
+      state === "login refusal"
+        ? -32000n
+        : state === "missing session refusal"
+          ? -32002n
+          : state === "unknown native failure"
+            ? -32603n
+            : undefined;
+    const recoveryMayAttach =
+      state === "verified" ||
+      state === "lost resume" ||
+      state === "settings mismatch" ||
+      refusalCode !== undefined;
     const nativeId = randomUUID();
     f.reuseNextNativeId(nativeId);
     const refusal = vi
@@ -5217,8 +5266,9 @@ it.each([
       };
       const check = (owner = "agentkib-local-owner", worker = sessionId) =>
         recheckLocalWorker(cold, { deviceId: owner, sessionId: leadId }, worker);
-      if (state === "cold replaced database settings read") f.replaceTrajectory(nativeId);
-      if (state === "cold legacy settings read") {
+      if (state.includes("replaced database") && state !== "replaced database")
+        f.replaceTrajectory(nativeId);
+      if (state.includes("legacy") && state !== "legacy send") {
         const db = openManagedLedger(f.data)!;
         try {
           db.prepare(`UPDATE managed_commands SET evidence=json_remove(evidence,
@@ -5228,7 +5278,7 @@ it.each([
           db.close();
         }
       }
-      if (state.startsWith("cold ")) {
+      const checkOrdinaryEntrypoints = async () => {
         const beforeOperations = persistedRows();
         const frames = [...f.writes];
         const launches = f.launches();
@@ -5237,8 +5287,7 @@ it.each([
             status: "blocked",
             blocker: {
               reason:
-                state === "cold legacy settings read" ||
-                state === "cold replaced database settings read"
+                state.includes("legacy") || state.includes("replaced database")
                   ? "first-write-unverified"
                   : "slot-startup-unverified",
             },
@@ -5254,11 +5303,10 @@ it.each([
           revision: number;
           runtimeBootId: string;
         };
-        if (state === "cold settings write" || state === "cold send") {
-          const changes =
-            state === "cold settings write"
-              ? { operation: "settings", model: "second" }
-              : { operation: "send", text: "Must wait for startup evidence" };
+        if (state.endsWith("settings write") || state.endsWith("send")) {
+          const changes = state.endsWith("settings write")
+            ? { operation: "settings", model: "second" }
+            : { operation: "send", text: "Must wait for startup evidence" };
           expect(
             await provider.control({
               ...changes,
@@ -5279,6 +5327,9 @@ it.each([
         expect(f.writes).toEqual(frames);
         expect(f.launches()).toBe(launches);
         expect(f.binding(sessionId)).toEqual(binding);
+      };
+      if (state.startsWith("cold ")) {
+        await checkOrdinaryEntrypoints();
         return;
       }
       const diagnosticFrames = [...f.writes];
@@ -5293,7 +5344,9 @@ it.each([
               blockingRequestId: oldRequestId,
               outcomeUnconfirmed: true,
             }
-          : { reason: "slot-startup-unverified" };
+          : state.startsWith("warm ")
+            ? { reason: "first-write-unverified" }
+            : { reason: "slot-startup-unverified" };
       try {
         const result = await check();
         expect(result).toMatchObject({ status: "blocked", blocker: expected });
@@ -5412,6 +5465,55 @@ it.each([
         prompt: "Independent synthetic neighbor",
       });
       expect(peer).toMatchObject({ accepted: true });
+      if (state.startsWith("warm ")) {
+        await checkOrdinaryEntrypoints();
+        await f.finishTurn(String(peer.sessionId));
+        return;
+      }
+      if (state.startsWith("second ")) {
+        const db = openManagedLedger(f.data)!;
+        try {
+          const original = db
+            .prepare(
+              "SELECT evidence FROM managed_commands WHERE json_extract(evidence,'$.agyCreateSessionId')=?",
+            )
+            .get(sessionId)!;
+          const evidence = JSON.parse(String(original.evidence));
+          if (state.endsWith("missing workspace")) delete evidence.workspaceId;
+          if (state.endsWith("missing mode")) delete evidence.executionMode;
+          if (state.endsWith("wrong workspace")) evidence.workspaceId = "another-workspace";
+          if (state.endsWith("wrong mode")) evidence.executionMode = "another-mode";
+          const requestId = randomUUID();
+          expect(
+            claimManagedCommand(
+              f.data,
+              requestId,
+              `antigravity-create:${requestId}`,
+              requestId,
+              deviceId,
+              evidence,
+            ),
+          ).toBeNull();
+          dispatchManagedCommand(f.data, requestId);
+          if (state.startsWith("second zero write "))
+            finishManagedCommand(f.data, requestId, {
+              requestId,
+              runtimeBootId: evidence.runtimeBootId,
+              accepted: false,
+              completed: false,
+              controlOutcome: "not-dispatched",
+            });
+        } finally {
+          db.close();
+        }
+        const frames = [...f.writes];
+        const result = await check();
+        await cold.catchUp(Date.now() + 5_000);
+        expect(f.writes).toEqual(frames);
+        expect(result).toMatchObject({ status: "blocked" });
+        await f.finishTurn(String(peer.sessionId));
+        return;
+      }
       const queueContents = () =>
         queueRows().map(({ record }) => {
           const { work, paused, reason } = JSON.parse(String(record));
@@ -5451,7 +5553,7 @@ it.each([
         }
       }
       if (
-        state !== "verified" &&
+        !recoveryMayAttach &&
         state !== "legacy send" &&
         state !== "replaced database" &&
         state !== "revoked lease" &&
@@ -5484,6 +5586,25 @@ it.each([
         }
       }
       const residentFrames = [...f.writes];
+      const ordinaryControl = async (operation: "send" | "settings") => {
+        const live = (await web.request({
+          operation: "live",
+          sessionId,
+          experimentalEnabled: true,
+        })) as { revision: number; runtimeBootId: string };
+        return provider.control({
+          operation,
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          ...(operation === "send"
+            ? { text: "Independent new prompt with current authorization" }
+            : { model: "second" }),
+        });
+      };
       const checked = persistedRows();
       if (state === "completed parent still has descendants") {
         const rechecked = await check();
@@ -5496,7 +5617,7 @@ it.each([
         expect(queueContents()).toEqual(queued);
         return;
       }
-      if (state === "verified" || state === "lost resume" || state === "settings mismatch") {
+      if (recoveryMayAttach) {
         expect(await check()).toEqual({ status: "verified", attachment: "eligible-for-recovery" });
       } else {
         const reason =
@@ -5512,7 +5633,65 @@ it.each([
       expect(f.writes).toEqual(residentFrames);
       expect(persistedRows()).toEqual(checked);
       if (state === "lost resume") f.suppressResume(nativeId);
+      if (refusalCode !== undefined) f.refuseResume(nativeId, refusalCode);
       await cold.catchUp(Date.now() + 5_000);
+      if (refusalCode !== undefined) {
+        const writes = () =>
+          f.writes
+            .slice(residentFrames.length)
+            .filter(({ params }) => params.sessionId === nativeId)
+            .map(({ method }) => method);
+        expect(writes()).toEqual(["session/resume"]);
+        const reason =
+          state === "login refusal"
+            ? "antigravity-login-required"
+            : state === "missing session refusal"
+              ? "session-unavailable"
+              : "repair-unconfirmed";
+        await f.finishTurn(String(peer.sessionId));
+        // Time elapsed and explicit checks cannot reissue the management request.
+        expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
+        if (state !== "unknown native failure")
+          expect(await ordinaryControl("send")).toMatchObject({ accepted: false, reason });
+        await cold.catchUp(Date.now() + 62 * 60_000);
+        expect(writes()).toEqual(["session/resume"]);
+        expect(f.confirmExit()).toBe(true);
+        await cold.close();
+        await web.closeAsync();
+        f.refuseResume(nativeId);
+        const renewed = f.restartHost();
+        const service = orchestration(renewed);
+        try {
+          const independent = await renewed.sessionProviderCreate("antigravity", {
+            operation: "antigravity-create",
+            requestId: randomUUID(),
+            deviceId,
+            workspaceId,
+            prompt: "Independent synthetic fresh lease",
+          });
+          expect(independent).toMatchObject({ accepted: true });
+          await service.catchUp(Date.now() + 63 * 60_000);
+          expect(writes()).toEqual(
+            state === "unknown native failure"
+              ? ["session/resume"]
+              : ["session/resume", "session/resume"],
+          );
+          if (state !== "unknown native failure")
+            expect(
+              await recheckLocalWorker(
+                service,
+                { sessionId: leadId, deviceId: "agentkib-local-owner" },
+                sessionId,
+              ),
+            ).toEqual({ status: "verified", attachment: "resident" });
+          await f.finishTurn(String(independent.sessionId));
+          expect(queueContents()).toEqual(queued);
+        } finally {
+          await service.close();
+          await renewed.closeAsync();
+        }
+        return;
+      }
       if (state === "lost resume" || state === "settings mismatch") {
         const reason = state === "lost resume" ? "repair-unconfirmed" : "settings-unverified";
         const writes = () =>
@@ -5532,6 +5711,21 @@ it.each([
           state === "lost resume" ? ["session/resume"] : ["session/resume", "session/close"],
         );
         expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
+        if (state === "settings mismatch") {
+          const afterMismatch = [...f.writes];
+          expect(
+            await web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
+          ).toMatchObject({ available: false, reason: "control-outcome-unconfirmed" });
+          expect(await ordinaryControl("settings")).toMatchObject({
+            accepted: false,
+            reason: "control-outcome-unconfirmed",
+          });
+          expect(await ordinaryControl("send")).toMatchObject({
+            accepted: false,
+            reason: "control-outcome-unconfirmed",
+          });
+          expect(f.writes).toEqual(afterMismatch);
+        }
         const count = writes().length;
         await cold.catchUp(Date.now() + 90_000);
         expect(writes()).toHaveLength(count);
@@ -5583,6 +5777,17 @@ it.each([
           }),
         ).toMatchObject({ status: "running" });
         await f.finishTurn(String(peer.sessionId));
+        if (state === "verified") {
+          const afterRecovery = f.writes.length;
+          expect(await ordinaryControl("send")).toMatchObject({ accepted: true });
+          expect(
+            f.writes
+              .slice(afterRecovery)
+              .filter(({ params }) => params.sessionId === nativeId)
+              .map(({ method }) => method),
+          ).toEqual(["session/prompt"]);
+          await f.finishTurn(sessionId);
+        }
       }
     } finally {
       await cold.close();

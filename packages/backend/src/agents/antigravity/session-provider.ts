@@ -36,7 +36,6 @@ import {
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { observeRoleChanges } from "../../orchestration/role-changes";
 import {
-  claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
   managedSessionHasUnknownCommands,
@@ -88,7 +87,7 @@ import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
 import { settleAntigravityUpgradeRefusal } from "./upgrade-refusal";
 import { antigravityActivityWriter } from "./managed-activity";
 import {
-  antigravityRecoveryConnectionOptions,
+  antigravityAttachmentAdmission,
   runAntigravityWorkerRecovery,
   type ColdWorkerRecoveryArguments,
 } from "./cold-worker-recovery";
@@ -863,7 +862,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     attachment?: ControlAttachment,
     settingsReadTarget?: AntigravityTarget,
   ): Promise<AntigravityRunnerRecord> {
-    // A change of Project Agent tools takes effect by reconnecting between turns.
     const leadTools = this.leadCapable(sessionId)
       ? ((await this.#leadEndpoint?.(sessionId).catch(() => null)) ?? null)
       : null;
@@ -928,7 +926,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (pending && !this.#deletion.active(sessionId)) return pending;
     if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
     const launchRevision = this.host.launchRevision?.();
-    // The current dispatch proof can legitimately select a rebuilt local database.
     const source =
       cached?.binding?.storageScope === "shared-slot"
         ? this.#dispatchStore.version(nativeId, false, target.binding).cliDatabaseIdentity
@@ -944,6 +941,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           leadTools,
           verifyRepair,
           attachment?.authorize,
+          undefined,
+          !!settingsReadTarget && !cached,
         ),
       (original) => {
         assertResidentRepairScope(
@@ -980,6 +979,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     verifyRepair?: RepairCheck,
     attachmentAuthority?: () => void,
     recovery?: { verify(): void; attempt: ColdRecoveryAttempt },
+    passiveRead = false,
   ): Promise<AntigravityRunnerRecord> {
     const {
       nativeId,
@@ -1002,6 +1002,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         attachmentVersion.cli !== version.cli)
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
+    const savedSettings = this.#settings.saved(nativeId);
+    const admission = antigravityAttachmentAdmission(this.host, {
+      binding,
+      version,
+      savedSettings,
+      passiveRead,
+      recovery,
+      repair: !!verifyRepair,
+    });
     const verifyAttachment = () => {
       verifyColdRecovery?.();
       this.#targets.verifyBinding(sessionId, target);
@@ -1009,7 +1018,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (this.host.launchRevision?.() !== launchRevision)
         throw new AcpUndispatchedError("stale-or-disabled-control");
       const current = this.#dispatchStore.version(nativeId, false, binding, "dispatch-check");
-      // Resume can change the database's contents, but must stay on the same file.
       if (current.cliDatabaseIdentity !== version.cliDatabaseIdentity) {
         traceAntigravityStoreCheck(version, current, "dispatch-check");
         throw new AcpUndispatchedError("session-open-elsewhere");
@@ -1047,14 +1055,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         launchRevision: this.host.launchRevision,
         shared: shared ? this.#shared.connection(executable, binding) : undefined,
         leadTools: leadTools ?? undefined,
-        config: this.#settings.saved(nativeId),
+        config: savedSettings,
         confirmSettings: true,
-        ...antigravityRecoveryConnectionOptions(
-          recovery,
-          shared
-            ? () => assertAntigravityUpgradeAdmission(this.host, binding, "startup")
-            : undefined,
-        ),
+        ...admission,
         verifyManagedWrite: target.binding ? verifyManagedWrite : undefined,
         canRetireForLogin: () =>
           this.#attachments.get(sessionId) === record &&
@@ -1127,7 +1130,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new Error("unsupported-setting-clear");
     if (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId)
       throw new Error("stale-or-disabled-control");
-    // Wait only for the replay already borrowing this session. Recheck the target before claim.
     if (request.operation === "send") await this.#targets.waitForIdleReplay(request.sessionId);
     if (managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId))
       throw new Error("control-outcome-unconfirmed");
@@ -1170,7 +1172,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     };
     const record = await this.#runner(request.sessionId, request.operation, attachment);
     const live = record.runner.snapshot();
-    // Only the caller that opened this idle transport can adopt its startup revisions.
     const opened =
       writesIdleSession &&
       (!settings || !before) &&
@@ -1189,8 +1190,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new Error("stale-or-disabled-control");
     return { record, live, opened, revision: live.revision };
   }
-  // Keep user controls on this path so a new attachment can distinguish another control's
-  // revision from the revisions produced by startup alone.
   async #executeControl(
     request: AntigravityControl,
     fingerprint: string,

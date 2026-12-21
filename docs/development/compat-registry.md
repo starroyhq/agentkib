@@ -25,6 +25,8 @@
 | `packages/backend/src/sessions/managed-command-completion.ts` | `Compatibility: Claude/DSH legacy receipts may omit request IDs.` | Claude 和 DSH 的旧终止回执可能没有宿主请求号。仅在单一原生轮次、运行代和会话证据唯一匹配时补结算，证据不唯一或缺失保持 unknown。AGY 不使用该兼容分支。 | 仍支持缺请求号的 Claude/DSH 旧桥接回执。 | 所有受支持桥接均持久化请求号并完成旧回执往返核验后，移除兼容分支及唯一性回归。 |
 | `packages/backend/src/managed/d4-claim-observer.ts` | `Keep the diagnostic observation safe if a legacy row is malformed.` | D4 观察挂点读取已提交 claim。旧账本证据 JSON 损坏时只省略诊断观察，不补造身份，也不影响已提交的生产 claim。 | 仍可读取旧 managed ledger 的受支持宿主。 | D4 P1 观察挂点和旧账本兼容读取退役，且不再需要保留损坏旧行的诊断分支后移除。 |
 
+| `packages/runtime-protocol/remote-contract.json` | `Compatibility: Older model settings can omit availability evidence.` | M1448 模型、变体、精确禁用组合、下一轮模型及新建默认均为可选读响应。缺省保留既有选择路径，且不作为已核实证据。旧客户端可忽略这些字段，原写请求、错误码和权限不变。 | 未输出模型可用性字段的受支持宿主、尚未供证的适配器及旧客户端。 | 所有受支持宿主与覆盖的适配器都提供可用性投影，且混版用例确认缺省不再出现后评估。 |
+
 CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库相对路径和源码中对应的标识符或注释片段。注释片段须包含用于识别分支的文字，例如 `legacy`、`compat` 或 `fallback`。单元格内避免使用竖线。
 
 | 代码位置                                                                       | 标识符或注释片段                                                                               | 保留原因                                                                                                                                                                                                                                   | 支持版本                                                       | 删除条件                                                                                                                                                    |

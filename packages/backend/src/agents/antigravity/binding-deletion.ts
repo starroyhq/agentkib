@@ -1,3 +1,4 @@
+import { assertNoPendingAntigravityRepair } from "./resident-repair";
 import { z } from "zod";
 import {
   beginManagedLedgerWrite,
@@ -284,6 +285,8 @@ export class AntigravityBindingDeletion {
         const binding = this.#binding(sessionId);
         if (!binding || binding.workspaceId !== workspaceId)
           throw new AcpUndispatchedError("session-unavailable");
+        if (binding.storageScope === "shared-slot")
+          assertNoPendingAntigravityRepair(dataDir, sessionId);
         if (this.#hasBlockingReceipt(binding, requestId))
           throw new AcpUndispatchedError("control-outcome-unconfirmed");
         return binding;

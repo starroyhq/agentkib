@@ -1,3 +1,4 @@
+import { replaceAntigravityResident, type RepairCheck } from "./resident-repair";
 import { closeBoundAntigravityRunners } from "./session-lease";
 import type { AntigravityRunnerRecord } from "./session-target";
 
@@ -7,7 +8,10 @@ export class AntigravityAttachmentLifecycle {
   readonly #retiredRevisions = new Map<string, number>();
   readonly #flights = new Map<string, Promise<AntigravityRunnerRecord>>();
 
-  constructor(readonly initialRevision: number) {}
+  constructor(
+    readonly initialRevision: number,
+    private readonly dataDir: string,
+  ) {}
 
   get(sessionId: string) {
     return this.#runners.get(sessionId);
@@ -43,18 +47,17 @@ export class AntigravityAttachmentLifecycle {
   startReplacement(
     sessionId: string,
     cached: AntigravityRunnerRecord | undefined,
-    connect: (initialRevision: number) => Promise<AntigravityRunnerRecord>,
+    connect: (
+      initialRevision: number,
+      verifyRepair?: RepairCheck,
+    ) => Promise<AntigravityRunnerRecord>,
+    verifyClose: (record: AntigravityRunnerRecord) => void,
   ) {
     const initialRevision = this.inactiveRevision(sessionId, cached);
-    if (cached) {
-      this.#retiredRevisions.set(sessionId, initialRevision - 1);
-      this.#runners.delete(sessionId);
-    }
-    const flight = (async () => {
-      if (cached?.binding?.storageScope === "shared-slot") await cached.runner.closeShared();
-      else cached?.runner.close();
-      return connect(initialRevision);
-    })();
+    const flight = replaceAntigravityResident(this.dataDir, cached, verifyClose, (verifyRepair) => {
+      if (cached) this.retire(sessionId, cached);
+      return connect(initialRevision, verifyRepair);
+    });
     this.#flights.set(sessionId, flight);
     return flight;
   }

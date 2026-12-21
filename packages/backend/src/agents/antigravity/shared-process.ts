@@ -1,3 +1,4 @@
+import { isRecord } from "./antigravity-frame-value";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
@@ -502,6 +503,7 @@ export class AntigravitySharedProcess {
       get compatibility() {
         return connection.client.compatibility;
       },
+      assertRepairCapacity: () => connection.client.assertRepairCapacity(),
       prompt: (
         input: Parameters<AntigravityAcp["prompt"]>[1],
         verify?: Parameters<AntigravityAcp["prompt"]>[2],
@@ -534,10 +536,22 @@ export class AntigravitySharedProcess {
           checked();
           return connection.client.respondPermission(request, option, verify, id, onWrite);
         }),
-      close: (verify?: () => void) =>
+      close: (verify?: Parameters<AntigravityAcp["closeSession"]>[1], onLateReceipt?: () => void) =>
         change(async () => {
-          await this.#request(connection, () => connection.client.closeSession(id, verify));
-          this.#forget(connection, id, reference);
+          const releaseReference = () => this.#forget(connection, id, reference);
+          const receipt = await this.#request(connection, () =>
+            connection.client.closeSession(
+              id,
+              verify,
+              onLateReceipt &&
+                (() => {
+                  releaseReference();
+                  onLateReceipt();
+                }),
+            ),
+          );
+          if (onLateReceipt && !isRecord(receipt)) throw new AcpSharedOutcomeUnknown();
+          releaseReference();
         }),
       restart: (verify?: () => void) =>
         change(async () => {

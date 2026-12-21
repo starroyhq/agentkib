@@ -1426,7 +1426,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       settings: selected,
       defaults: { model: null, effort: null, permissionMode: DEVIN_DEFAULT_PERMISSION_MODE },
       applicationStatus: "confirmed",
-      nextTurnModelAvailability: devinModelAvailability(catalog, modelEvidence, record.settings),
+      nextTurnModelAvailability: devinModelAvailability(
+        catalog,
+        modelEvidence,
+        record.settings,
+        "continue",
+      ),
       ...options,
       ...(historicalUsage && capacity !== undefined && historicalUsage.usedTokens <= capacity
         ? {

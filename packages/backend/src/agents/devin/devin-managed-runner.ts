@@ -53,9 +53,9 @@ import {
 import {
   devinModelEntry,
   devinModelAdjustment,
+  devinModelControlPlan,
   devinModelControls,
   type DevinModelControls,
-  modelOffered,
 } from "./devin-model-selection";
 
 export {
@@ -737,12 +737,11 @@ export class DevinManagedRunner {
     let confirmedMode = config.mode?.current;
     let catalog = emptyDevinModelCatalog();
     const selected = new Map<DevinOptionId, string>();
-    const contradicted = new Set<DevinOptionId>();
+    if (config.model?.current) selected.set("model", config.model.current);
     const set = async (id: DevinOptionId, value: string) => {
       const verify = id === "mode" && confirmPermission;
       const changesModel = id === "model" && config.model?.current !== value;
       selected.set(id, value);
-      contradicted.delete(id);
       if ((verify ? confirmedMode : config[id]?.current) === value) return;
       let result: Record<string, unknown>;
       try {
@@ -758,15 +757,12 @@ export class DevinManagedRunner {
       // An acknowledgement without a declaration does not carry controls from the old model.
       config = updated ?? (changesModel ? {} : config);
       const confirmed = updated?.[id];
-      // A reply can report a previous selection as well. A later omission does not resolve
-      // a known conflict, and available choices do not certify which setting was applied.
+      // Once native readback contradicts an established target, no later setup command
+      // may run or clear the contradiction.
       for (const [field, desired] of selected) {
         const actual = updated?.[field]?.current;
-        if (actual === undefined) continue;
-        if (actual === desired) contradicted.delete(field);
-        else contradicted.add(field);
+        if (actual !== undefined && actual !== desired) throw new Error(devinSettingRefusal[field]);
       }
-      if (contradicted.has(id)) throw new Error(devinSettingRefusal[id]);
       // Some acknowledgements do not repeat options. Keep the acknowledged value in that case.
       if (!confirmed?.current)
         config = {
@@ -784,20 +780,14 @@ export class DevinManagedRunner {
       const adjustment = devinModelAdjustment(entry, config, catalog, settings);
       if ("refusal" in adjustment) throw new Error(adjustment.refusal);
       if (adjustment.model) await set("model", adjustment.model);
-      const { effort, tier, variantEffort, variantTier } = adjustment;
-      if (effort && (config.thought_level || !variantEffort)) {
-        if (!modelOffered(config.thought_level, effort)) throw new Error("unsupported-effort");
-        await set("thought_level", effort);
-      }
-      if (tier !== undefined && (config.speed || variantTier === undefined)) {
-        const speed = tier ?? "standard";
-        if (!modelOffered(config.speed, speed)) throw new Error("unsupported-service-tier");
-        await set("speed", speed);
-      }
+      const controls = devinModelControlPlan(config, adjustment);
+      if ("refusal" in controls) throw new Error(controls.refusal);
+      if (controls.effort) await set("thought_level", controls.effort);
+      const remaining = devinModelControlPlan(config, adjustment);
+      if ("refusal" in remaining) throw new Error(remaining.refusal);
+      if (remaining.speed) await set("speed", remaining.speed);
     }
     if (settings.permissionMode) await set("mode", DEVIN_ACP_MODES[settings.permissionMode]);
-    const [conflict] = contradicted;
-    if (conflict) throw new Error(devinSettingRefusal[conflict]);
     return { settings: confirmedSettings(config), controls: devinModelControls(config, catalog) };
   }
 

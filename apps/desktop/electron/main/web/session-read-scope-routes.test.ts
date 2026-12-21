@@ -82,6 +82,7 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
     alias: false,
     scopeReason: undefined as SessionScopeRefusalReason | undefined,
     nativeUnavailable: false,
+    eventsFailure: undefined as string | undefined,
   };
   const peer = { workspaceId: alsoAllowed, registered: true };
   let events: unknown[] = [];
@@ -167,6 +168,11 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
           !scope.workspaces.includes(state.workspaceId) && {
             scopeReadUnavailable: true,
           }),
+      });
+    if (operation === "events" && state.eventsFailure)
+      throw scopeFault({
+        rpcCode: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+        detail: state.eventsFailure,
       });
     const page = { events, next_cursor: "older", warnings: [] };
     const results: Record<string, unknown> = {
@@ -572,6 +578,27 @@ it.each(["read-state", "events", "session-image"] as const)(
     expect(await host.get(operation)).toEqual(baseline);
     expect(host.calls).toHaveBeenCalledTimes(1);
     expect(host.calls.mock.calls[0]![0].host.scope).toBeDefined();
+  },
+);
+
+it.each([
+  ["session-busy", 500, { error: "request_failed", reason: "session-busy" }],
+  ["operation_busy", 409, { error: "operation_busy" }],
+] as const)(
+  "preserves %s for an authorized history read and accepts a retry",
+  async (reason, status, body) => {
+    const host = await fixture("restricted");
+    Object.assign(host.state, { agent: "antigravity", enabled: true, eventsFailure: reason });
+    for (const suffix of ["", "&cursor=older"])
+      await expect(host.http(routes.events + suffix)).resolves.toMatchObject({
+        status,
+        body: JSON.stringify(body),
+      });
+    host.state.workspaceId = outside;
+    await expect(host.get("events")).resolves.toMatchObject(outsideScope);
+    host.state.workspaceId = allowed;
+    host.state.eventsFailure = undefined;
+    await expect(host.get("events")).resolves.toMatchObject({ status: 200 });
   },
 );
 

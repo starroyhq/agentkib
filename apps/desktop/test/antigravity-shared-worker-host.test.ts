@@ -72,6 +72,7 @@ import {
   snapshotHistoryFromPage,
 } from "../../../packages/backend/src/session-snapshot-history";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { readSessionHistory } from "../../../packages/backend/src/session-history-errors";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import {
@@ -1776,6 +1777,57 @@ it("reads the idle session through the shared transport while leaving the runnin
       .map(({ params }) => params.sessionId),
   ).toEqual([f.nativeId(b.sessionId), f.nativeId(b.sessionId)]);
   expect(f.launches()).toBe(1);
+});
+
+it("keeps an active shared history read retryable without sending native frames", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const read = () => readSessionHistory(() => f.readers.events({ sessionId, limit: 10 }));
+  const writes = [...f.writes];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await expect(read()).rejects.toThrow("session-busy");
+    expect(f.writes).toEqual(writes);
+  }
+  expect(await f.live(sessionId)).toMatchObject({ status: "running", stopEnabled: true });
+  await f.finishTurn(sessionId);
+  await expect(read()).resolves.toMatchObject({
+    events: [expect.objectContaining({ content: "Stored shared reply" })],
+  });
+});
+
+it("classifies shared history contention during a session restart as a busy read", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const { runtimeBootId, revision, turnId } = await f.live(sessionId);
+  const closing = f.holdNextClose();
+  const restarted = f.web.sessionProviders.restartWorker(
+    "antigravity",
+    {
+      sessionId,
+      workspaceId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId,
+      expectedRevision: revision,
+      turnId,
+      experimentalEnabled: true,
+    },
+    vi.fn(),
+  );
+  const release = await closing;
+  const read = () => readSessionHistory(() => f.readers.events({ sessionId, limit: 10 }));
+  const writes = [...f.writes];
+  try {
+    await expect(read()).rejects.toThrow("operation_busy");
+    expect(f.writes).toEqual(writes);
+  } finally {
+    release();
+    await expect(restarted).resolves.toMatchObject({ accepted: true });
+  }
+  await expect(read()).resolves.toMatchObject({
+    events: [expect.objectContaining({ content: "Stored shared reply" })],
+  });
 });
 
 it("reopens a waiting Worker with live controls when native history would interrupt its turn", async () => {

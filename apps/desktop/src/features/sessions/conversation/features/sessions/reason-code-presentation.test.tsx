@@ -176,6 +176,24 @@ describe("reason-code presentation", () => {
     });
   });
 
+  it("shows a retry for the active session's history without exposing the busy code", () => {
+    const error = decodeApiError(
+      500,
+      { error: "request_failed", reason: "session-busy" },
+      "events?sessionId=s",
+    );
+    expect(presentHistoryFailure(conversationHistoryFailure(error), "zh-CN")).toEqual({
+      phrase: "会话忙碌，历史暂不可读",
+      action: "retry",
+      actionLabel: "重试",
+    });
+    const retry = vi.fn();
+    renderWithDesktopPlatform(<HistoryError error={new Error("session-busy")} onRetry={retry} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("会话忙碌，历史暂不可读");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(retry).toHaveBeenCalledOnce();
+  });
+
   it("handles DSH cached vs offline warnings and hides raw unknown warnings", () => {
     const cached = presentHistoryPageWarnings(["dsh-history-unavailable"], true, "zh-CN");
     expect(cached.suppressEmptyState).toBe(false);

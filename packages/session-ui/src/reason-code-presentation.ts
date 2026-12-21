@@ -732,12 +732,21 @@ export function presentReasonCode(
   return buildPresentation(UNKNOWN_REASON_PHRASE[locale], "none", locale);
 }
 
+const BUSY_HISTORY_PHRASE: Record<Locale, string> = {
+  "zh-CN": "会话忙碌，历史暂不可读",
+  "zh-Hant": "對話忙碌，暫時無法讀取歷史",
+  "en-US": "Session busy. History is temporarily unavailable.",
+  "ja-JP": "セッションが処理中のため、履歴を一時的に読み取れません。",
+};
+
 export function presentHistoryFailure(
   failure: ConversationHistoryFailure | undefined,
   locale: Locale,
 ): ReasonCodePresentation | undefined {
   if (!failure) return undefined;
   if (failure.unregistered) return presentReasonCode(undefined, locale);
+  if (failure.reason === "session-busy")
+    return buildPresentation(BUSY_HISTORY_PHRASE[locale], "retry", locale);
   return presentReasonCode(failure.reason, locale);
 }
 

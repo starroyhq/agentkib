@@ -65,6 +65,8 @@ const LEGACY_HISTORY_ERROR_CODES: Partial<Record<SessionHistoryReadReason, strin
   [REMOTE_ERROR_CODES.transcriptCursorStale]: REMOTE_ERROR_CODES.transcriptCursorInvalid,
   [REMOTE_ERROR_CODES.staleCursor]: "request-failed",
   [REMOTE_ERROR_CODES.historyReadFailed]: "request-failed",
+  [REMOTE_ERROR_CODES.sessionBusy]: "request-failed",
+  [REMOTE_ERROR_CODES.operationBusy]: "request-failed",
   [REMOTE_ERROR_CODES.dshHistoryTimeout]: "request-failed",
   [REMOTE_ERROR_CODES.dshHistoryUnavailable]: "request-failed",
   [REMOTE_ERROR_CODES.antigravityAcpDisabled]: "request-failed",

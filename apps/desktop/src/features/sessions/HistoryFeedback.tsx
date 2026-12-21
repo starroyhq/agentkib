@@ -1,6 +1,10 @@
 import { CircleAlert, Info } from "lucide-react";
-import { lookupRegisteredReasonPhrase, presentReasonCode } from "@agentkib/session-ui";
-import { ApiError } from "@agentkib/web-client";
+import {
+  lookupRegisteredReasonPhrase,
+  presentHistoryFailure,
+  presentReasonCode,
+} from "@agentkib/session-ui";
+import { ApiError, REMOTE_ERROR_CONTRACT } from "@agentkib/web-client";
 import { Button } from "@agentkib/ui/button";
 import { useI18n } from "@/core/useI18n";
 
@@ -25,7 +29,10 @@ function extractHistoryErrorCode(error: unknown): string | undefined {
 export function HistoryError({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   const { locale } = useI18n();
   const code = extractHistoryErrorCode(error);
-  const presented = presentReasonCode(code, locale);
+  const { code: busy, retry } = REMOTE_ERROR_CONTRACT.sessionBusy;
+  const history =
+    code === busy ? presentHistoryFailure({ reason: busy, retry }, locale) : undefined;
+  const presented = history ?? presentReasonCode(code, locale);
   const showAction = !!onRetry && presented.action !== "none" && !!presented.actionLabel;
   return (
     <div

@@ -4,6 +4,7 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@agentkib/web-client";
+import { AppDialogProvider } from "@/components/AppDialogProvider";
 import { api } from "@/core/api";
 import { initializeI18n, tr } from "@/core/i18n";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
@@ -11,6 +12,7 @@ import type { RemoteConnection } from "@/core/remote-types";
 import { readRemoteHistory } from "@/features/remote/remote-catalog-store";
 import { SessionHubPage } from "./SessionHubPage";
 import { useSessionHub } from "./SessionHubContext";
+import { SessionDirectory } from "./SessionDirectory";
 import { SessionDirectoryNotices } from "./SessionSourceNotices";
 import { catalogReadError, isCatalogReadTimeout } from "./catalog-read-error";
 import { useSessionViewStore } from "./session-view-store";
@@ -42,7 +44,10 @@ vi.mock("./DesktopConversationPane", () => ({
     </div>
   ),
 }));
-vi.mock("@/features/remote/remote-catalog-store", () => ({ readRemoteHistory: vi.fn() }));
+vi.mock("@/features/remote/remote-catalog-store", async (original) => ({
+  ...(await original<typeof import("@/features/remote/remote-catalog-store")>()),
+  readRemoteHistory: vi.fn(),
+}));
 vi.mock("@/features/agents/AgentIcon", () => ({
   AgentIcon: () => <span aria-hidden="true" />,
 }));
@@ -203,6 +208,37 @@ describe("session directory notices", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByText(tr("sessions.partialFailure", { count: 2 }))).toBeNull();
     expect(screen.queryByText("Conversation catalog unavailable")).toBeNull();
+  });
+
+  it("marks retained sessions in a deferred source without adding a directory warning", () => {
+    const otherWorkspace = { ...workspace, id: "workspace-b", name: "Launch kit" };
+    const otherSession = {
+      ...session,
+      id: "session-b",
+      workspace_id: otherWorkspace.id,
+      title: "Review launch",
+    };
+    hub = {
+      ...hub,
+      workspaces: [workspace, otherWorkspace],
+      sessions: [session, otherSession],
+      filtered: [session, otherSession],
+      catalogComplete: false,
+      catalogProgressOnly: true,
+      incompleteSources: [{ workspaceId: workspace.id, agent: session.agent, progressOnly: true }],
+    };
+    const view = render(<SessionDirectory />, { wrapper: AppDialogProvider });
+    expect(screen.getByRole("button", { name: "Design kit · Catalog not updated" })).toBeVisible();
+    expect(screen.getByText("Catalog not updated")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Launch kit" })).toBeVisible();
+    expect(screen.getByText(session.title!)).toBeVisible();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: tr("sessions.retry") })).not.toBeInTheDocument();
+
+    hub = { ...hub, catalogComplete: true, catalogProgressOnly: undefined, incompleteSources: [] };
+    view.rerender(<SessionDirectory />);
+    expect(screen.getByRole("button", { name: "Design kit" })).toBeVisible();
+    expect(screen.queryByText("Catalog not updated")).not.toBeInTheDocument();
   });
 
   it("localizes read failures by code and only retries verified timeout responses", () => {

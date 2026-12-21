@@ -45,6 +45,7 @@ import {
   filterSessions,
   groupSessions,
   groupWorkersUnderLeads,
+  hasCatalogRowsAwaitingRefresh,
   isSessionListed,
   partitionProjectSessions,
   sortSessions,
@@ -385,6 +386,12 @@ export function SessionCatalog({
             )}
             {groups.map(({ group, visible, hidden, hasOverflow, showAll, open }) => {
               const { sessions: rows, label } = group;
+              const refreshLabel =
+                status === "ready" &&
+                complete === false &&
+                hasCatalogRowsAwaitingRefresh(rows, incompleteSources)
+                  ? c.catalogNotUpdated
+                  : "";
               const activeTopLevel = visible.find(
                 ({ session, workers }) =>
                   session.id === selected || workers.some(({ id }) => id === selected),
@@ -419,6 +426,7 @@ export function SessionCatalog({
                         label,
                         group.worktree ? w.group : "",
                         worktrees,
+                        refreshLabel,
                         activity.label,
                         rows.length,
                       ]
@@ -440,6 +448,7 @@ export function SessionCatalog({
                           · {w.count(group.worktrees.length)}
                         </span>
                       )}
+                      {refreshLabel && <small className="shrink-0">{refreshLabel}</small>}
                       <SessionGroupActivity {...activity} className="ml-auto" />
                       <small className={activity.label ? undefined : "ml-auto"}>
                         {rows.length}

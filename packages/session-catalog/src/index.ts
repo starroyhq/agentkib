@@ -54,6 +54,19 @@ export interface SessionVisibility {
   execution?: boolean;
 }
 
+export function hasCatalogRowsAwaitingRefresh(
+  rows: readonly Pick<CatalogSession, "workspace_id" | "agent">[],
+  sources?: readonly { workspaceId: string; agent: string; progressOnly?: true }[],
+): boolean {
+  return (
+    sources?.some(
+      ({ workspaceId, agent, progressOnly }) =>
+        progressOnly === true &&
+        rows.some((row) => row.workspace_id === workspaceId && row.agent === agent),
+    ) ?? false
+  );
+}
+
 const internalTitlePrefixes = [
   "<path>",
   "<content>",

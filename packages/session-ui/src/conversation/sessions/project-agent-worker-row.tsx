@@ -16,7 +16,7 @@ import {
   workerModelSummary,
   type ProjectAgentCopy,
 } from "../../project-agent-copy";
-import { projectAgentReasonPhrase } from "../../project-agent-reasons";
+import { projectAgentWorkerUnavailableText } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
 import { WorkerReviewBadge } from "./project-agent-review-loops";
 
@@ -324,10 +324,7 @@ export function ProjectAgentWorkerRow({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hoverOpen]);
 
-  const workerUnavailable =
-    worker.eligibility && !worker.eligibility.availability.available
-      ? projectAgentReasonPhrase(locale, worker.eligibility.availability.reason)
-      : undefined;
+  const workerUnavailable = projectAgentWorkerUnavailableText(locale, worker);
   const executionLabel =
     worker.eligibility?.executionSide === "terminal"
       ? copy.executionTerminal

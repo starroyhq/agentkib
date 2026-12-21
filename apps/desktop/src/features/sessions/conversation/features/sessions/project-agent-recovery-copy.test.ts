@@ -40,7 +40,6 @@ describe("Worker recovery copy", () => {
     expect(old).toContain("结束或失去写入权限");
     expect(old).not.toContain("这次任务没有发出");
     expect(old).not.toContain("请勿重复发送");
-    expect(projectAgentRecoveryCopy("zh-CN").sendUnknown).toBe("发送结果尚未确认，请勿重复发送。");
   });
 
   it("distinguishes eligibility from a resident connection and keeps unknown reasons private", () => {

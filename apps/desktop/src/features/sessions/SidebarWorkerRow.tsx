@@ -2,7 +2,7 @@ import { useState, type DragEvent } from "react";
 import { Square } from "lucide-react";
 import {
   projectAgentCopy,
-  projectAgentReasonPhrase,
+  projectAgentWorkerUnavailableText,
   readStateCopy,
   SessionContinuationDot,
   sessionContinuationCopy,
@@ -103,10 +103,7 @@ export function SidebarWorkerRow({
     (stopAction !== undefined && stopAction !== true);
   const roleEditDisabled = busy || providerDisabled;
 
-  const unavailableReason =
-    detail?.eligibility && !detail.eligibility.availability.available
-      ? projectAgentReasonPhrase(locale, detail.eligibility.availability.reason)
-      : undefined;
+  const unavailableReason = projectAgentWorkerUnavailableText(locale, detail);
   const modelLine = detail?.settings ? workerModelSummary(locale, detail.settings) : undefined;
   const executionLine =
     detail?.eligibility?.executionSide === "terminal"

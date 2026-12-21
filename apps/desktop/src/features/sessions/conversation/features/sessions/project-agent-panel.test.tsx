@@ -697,6 +697,7 @@ it("renders unified Worker status marks: plain muted idle, amber dot for waiting
           name: "unknown",
           sessionId: "w-3",
           status: "unavailable",
+          stateReason: "worker-state-unavailable",
           title: null,
           lastReportAt: null,
         },
@@ -712,6 +713,7 @@ it("renders unified Worker status marks: plain muted idle, amber dot for waiting
   expect(unavailable).toHaveLength(1);
   expect(unavailable[0]).toHaveClass("bg-amber-500");
   expect(unavailable[0]).not.toHaveClass("bg-destructive-icon");
+  expect(screen.getByText("Unable to read state")).toBeVisible();
   expect(container.querySelector('[data-worker-status-tone="idle"]')).toBeNull();
   expect(container.querySelector('[data-worker-status-tone="error"]')).toBeNull();
   expect(container.querySelectorAll("[data-worker-status-slot]")).toHaveLength(4);

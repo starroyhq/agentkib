@@ -325,6 +325,19 @@ describe("Antigravity read-only history aggregation", () => {
     expect(listing.sessions.map(({ native_ref }) => native_ref)).toEqual([appAlias, OTHER_ID]);
   });
 
+  it("defers listing behind another writer without reporting an ACP list failure", async () => {
+    localRecords([record("app")]);
+    vi.mocked(AntigravityWriter.prototype.refusal).mockResolvedValueOnce("session-open-elsewhere");
+
+    const listing = await new AntigravityHistory(acpOptIn, enabledPolicy).list(workspace);
+    expect(listing).toMatchObject({
+      incomplete: true,
+      sourceState: "writer-deferred",
+      sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
+    });
+    expect(listing.issues).toBeUndefined();
+    expect(sources.acp.list).not.toHaveBeenCalled();
+  });
   it.each(["session-open-elsewhere", "session-unavailable"])(
     "attributes missing ACP coverage on %s without losing local rows or issues",
     async (reason) => {
@@ -341,7 +354,10 @@ describe("Antigravity read-only history aggregation", () => {
         incomplete: true,
         sourceState: "writer-refused",
         sessions: [{ native_ref: antigravityLocalRef("app", ID) }],
-        issues: [localIssue, { code: "antigravity-acp-list", scope: "source" }],
+        issues:
+          reason === "session-open-elsewhere"
+            ? [localIssue]
+            : [localIssue, { code: "source-unavailable", scope: "source" }],
       });
       expect(sources.acp.list).not.toHaveBeenCalled();
     },

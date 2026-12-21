@@ -20,14 +20,20 @@ function isScanProgress(reason: string): boolean {
 
 /** Both scan progress and retryable failures leave missing rows unverified. */
 export function projectIncompleteSessionSources(
-  sources: ReadonlyArray<{ workspaceId: string; agent: string; reasons?: readonly string[] }>,
+  sources: ReadonlyArray<{
+    workspaceId: string;
+    agent: string;
+    reasons?: readonly string[];
+    deferredWithCoverage?: true;
+  }>,
 ): IncompleteSessionSource[] {
-  return sources.flatMap(({ workspaceId, agent, reasons }) => {
+  return sources.flatMap(({ workspaceId, agent, reasons, deferredWithCoverage }) => {
     if (!reasons?.some((reason) => isScanProgress(reason) || canRetrySessionSource(reason)))
       return [];
     const progressOnly =
       reasons.every(isScanProgress) &&
-      reasons.some((reason) => reason === "refreshing" || reason === "classification-pending");
+      (deferredWithCoverage ||
+        reasons.some((reason) => reason === "refreshing" || reason === "classification-pending"));
     return [{ workspaceId, agent, ...(progressOnly && { progressOnly: true }) }];
   });
 }

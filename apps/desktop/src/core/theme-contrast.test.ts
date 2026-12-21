@@ -1200,6 +1200,70 @@ describe("composer primary action resume and guard contrast (P31 / U313)", () =>
   });
 });
 
+const codeBlockCss = readFileSync(
+  new URL("../../../../packages/session-ui/src/code-block.css", import.meta.url),
+  "utf8",
+);
+const lightCode = rule(codeBlockCss, ".session-code-block");
+const darkCode = {
+  ...lightCode,
+  ...parseTopLevelBlocks(codeBlockCss).find(
+    ({ selector }) => selector === ':where(.dark, [data-theme="dark"]) .session-code-block',
+  )?.values,
+};
+
+function selectionPalettes<A extends string>(
+  accents: readonly A[],
+  resolve: (accent: A, mode: "light" | "dark", media?: string) => Palette,
+) {
+  return accents.flatMap((accent) =>
+    (["light", "dark"] as const).map((mode) => ({
+      name: `${accent}/${mode}`,
+      mode,
+      variants: [resolve(accent, mode), resolve(accent, mode, "(prefers-contrast: more)")],
+    })),
+  );
+}
+
+describe.each([
+  {
+    surface: "desktop",
+    css: desktopTokensCss,
+    palettes: selectionPalettes(DESKTOP_ACCENTS, resolveDesktopPalette),
+  },
+  { surface: "web", css: webCss, palettes: selectionPalettes(WEB_ACCENTS, resolveWebPalette) },
+])("$surface native text selection", ({ css, palettes }) => {
+  const selection = rule(css, "::selection");
+  it("retains the originating text color", () => {
+    expect(selection.color).toBe("inherit");
+  });
+
+  it.each(palettes)("$name retains AA contrast for selected text", ({ mode, variants }) => {
+    for (const colors of variants) {
+      const fill = color(selection["background-color"], colors);
+      const background = over(fill, color(colors["--background"], colors));
+      for (const token of [
+        "--foreground",
+        "--muted-foreground",
+        "--accent-foreground",
+        "--destructive-text",
+        "--status-running-text",
+        "--status-waiting-text",
+        "--status-failed-text",
+        "--status-completed-text",
+      ]) {
+        expect(contrast(color(colors[token], colors), background), token).toBeGreaterThanOrEqual(
+          4.5,
+        );
+      }
+      for (const [token, value] of Object.entries(mode === "dark" ? darkCode : lightCode)) {
+        if (token.startsWith("--syntax-"))
+          expect(contrast(color(value, colors), background), token).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+});
+
 for (const { name, palette } of [...desktopPalettes, ...webPalettes]) {
   describe(name, () => {
     const get = (token: string) => color(palette[token], palette);
@@ -1269,7 +1333,7 @@ for (const { name, palette } of [...desktopPalettes, ...webPalettes]) {
       }
     });
 
-    it("keeps selected text readable", () => {
+    it("keeps selected controls readable", () => {
       const desktopSelection = name.startsWith("desktop/");
       const background = get(desktopSelection ? "--primary-selected-bg" : "--accent");
       expect(

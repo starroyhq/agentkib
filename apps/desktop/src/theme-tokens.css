@@ -36,6 +36,6 @@
 @layer base {
   ::selection {
     background-color: var(--selection-bg);
-    color: var(--selection-fg);
+    color: inherit;
   }
 }

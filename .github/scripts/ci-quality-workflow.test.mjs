@@ -98,7 +98,12 @@ test("only a successful docs scope skips quality branches before dependency inst
     assert.deepEqual([job.needs].flat(), ["changes"]);
     // GitHub's implicit success() also prevents a failed scope from starting work.
     assert.equal(expression(job.if), "needs.changes.outputs.mode != 'docs'");
-    assert.equal(job["runs-on"], name === "macos" ? "macos-15" : "ubuntu-22.04");
+    assert.equal(
+      job["runs-on"],
+      name === "macos"
+        ? "${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-15' }}"
+        : "ubuntu-22.04",
+    );
     assert.equal(job["timeout-minutes"], name === "macos" ? 12 : 20);
     assert.equal(checkout(job)?.with?.["persist-credentials"], false);
     const setup = job.steps.filter((step) => step.uses === "./.github/actions/setup-quality");

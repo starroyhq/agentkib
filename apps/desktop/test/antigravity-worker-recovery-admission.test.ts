@@ -25,16 +25,17 @@ import { PROJECT_AGENT_LOCAL_OWNER } from "../../../packages/backend/src/orchest
 
 const leadId = "lead";
 const workspaceId = "workspace";
+const originalDevice = "paired-original-device";
 const scope = { sessionId: leadId, deviceId: PROJECT_AGENT_LOCAL_OWNER };
 const blocked = { status: "blocked", blocker: { reason: "old-binding-unverified" } } as const;
 type Check = NonNullable<NonNullable<LaneHost["workerRecovery"]>["antigravity"]>;
 
-function fixture(count = 1) {
+function fixture(count = 1, owner = scope.deviceId) {
   const dataDir = mkdtempSync(path.join(tmpdir(), "ak-worker-recovery-admission-"));
   const registry = new LeadRegistry(dataDir, "boot");
   const lead = registry.create({
     sessionId: leadId,
-    deviceId: scope.deviceId,
+    deviceId: owner,
     createdAt: new Date().toISOString(),
     scope: defaultLeadScope([workspaceId]),
     paused: false,
@@ -115,7 +116,7 @@ function fixture(count = 1) {
     }
   }
   const project = () => projectLocalWorkerRecovery(service, scope, () => service.overview(leadId));
-  return { lead, workers, check, registry, state, context, project, confirmDelete };
+  return { lead, workers, check, registry, state, context, service, project, confirmDelete };
 }
 
 it("checks the actual idle overview for a cold blocked worker", async () => {
@@ -190,8 +191,7 @@ it.each(["remove", "revoke", "delete"] as const)(
     ).toBe("started");
     if (change === "remove")
       f.registry.update(leadId, (lead) => (lead.lanes = lead.lanes.slice(1)));
-    if (change === "revoke")
-      f.registry.update(leadId, (lead) => (lead.reason = "authorization-changed"));
+    if (change === "revoke") f.service.invalidateDevice(scope.deviceId);
     if (change === "delete") f.confirmDelete();
     release.resolve();
     const result = await projected;
@@ -200,6 +200,68 @@ it.each(["remove", "revoke", "delete"] as const)(
         { sessionId: f.workers[1]!.sessionId, recoveryRecheck: true },
       ]);
     else expect(result).toBeNull();
+  },
+);
+
+it("keeps the local takeover card available after the original device is revoked", async () => {
+  const f = fixture(1, originalDevice);
+  const blockingRequestId = randomUUID();
+  f.check.mockResolvedValue({ ...blocked, blocker: { ...blocked.blocker, blockingRequestId } });
+  expect((await f.project())?.workers).toMatchObject([
+    { recoveryEvidence: { blocker: { blockingRequestId } } },
+  ]);
+  f.check.mockClear();
+  f.service.invalidateDevice(originalDevice);
+  const overview = await f.project();
+  expect(overview).toMatchObject({
+    sessionId: leadId,
+    paused: true,
+    reason: "authorization-changed",
+    scope: expect.any(Object),
+    workers: [{ sessionId: f.workers[0]!.sessionId }],
+  });
+  expect(JSON.stringify(overview)).not.toContain(blockingRequestId);
+  const [row] = overview?.workers as object[];
+  for (const field of ["recoveryRecheck", "recoveryScope", "recoveryEvidence"])
+    expect(row).not.toHaveProperty(field);
+  await expect(recheckLocalWorker(f.context, scope, f.workers[0]!.sessionId)).rejects.toThrow(
+    "worker-not-assigned",
+  );
+  expect(f.check).not.toHaveBeenCalled();
+  expect(f.registry.observeLead(leadId)).toMatchObject({
+    deviceId: originalDevice,
+    paused: true,
+  });
+
+  expect(f.service.resume(leadId, scope.deviceId)).toMatchObject({
+    deviceId: scope.deviceId,
+    paused: false,
+    reason: null,
+  });
+  expect((await f.project())?.workers).toMatchObject([{ recoveryRecheck: true }]);
+});
+
+it.each(["takeover", "delete"] as const)(
+  "withdraws an in-flight local takeover card if the paused delegation changes (%s)",
+  async (change) => {
+    const f = fixture(1, originalDevice);
+    f.service.invalidateDevice(originalDevice);
+    const entered = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    f.context.lanes.live = async () => {
+      entered.resolve();
+      await released.promise;
+      return { status: "unavailable" };
+    };
+    const pending = f.project();
+    expect(
+      await Promise.race([entered.promise.then(() => "started"), pending.then(() => "returned")]),
+    ).toBe("started");
+    if (change === "takeover") f.service.resume(leadId, scope.deviceId);
+    else f.confirmDelete();
+    released.resolve();
+    expect(await pending).toBeNull();
+    expect(f.check).not.toHaveBeenCalled();
   },
 );
 

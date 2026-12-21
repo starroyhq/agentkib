@@ -109,7 +109,7 @@ export async function recheckLocalWorker(
 
 type RecoveryHost = Pick<Context, "registry" | "lanes">;
 
-function readRecoveryLead(host: RecoveryHost, expected: Lead) {
+function readRecoveryLead(host: RecoveryHost, expected: Lead, expectPausedTakeover = false) {
   try {
     return withManagedLedgerReader(
       host.registry.dataDir,
@@ -118,7 +118,9 @@ function readRecoveryLead(host: RecoveryHost, expected: Lead) {
         if (
           current?.createdAt !== expected.createdAt ||
           current.deviceId !== expected.deviceId ||
-          current.reason === "authorization-changed" ||
+          (expectPausedTakeover
+            ? !current.paused || current.reason !== "authorization-changed"
+            : current.reason === "authorization-changed") ||
           resolvedLeadDeletions(db, [expected]).has(expected.sessionId)
         )
           return null;
@@ -169,7 +171,11 @@ export async function projectLocalWorkerRecovery(
   const lead = host.registry.observeLead(scope.sessionId);
   if (!lead?.lanes.some((lane) => host.lanes.workerRecovery?.[lane.agent ?? "codex"]))
     return readOverview();
-  if (!readRecoveryLead(host, lead)) return null;
+  // A fresh local read can show the paused card for explicit takeover without
+  // letting an earlier read publish evidence from the revoked assignment.
+  const pausedTakeover = lead.paused && lead.reason === "authorization-changed";
+  const readCurrent = () => readRecoveryLead(host, lead, pausedTakeover);
+  if (!readCurrent()) return null;
   const overview = await readOverview();
   if (!Array.isArray(overview?.workers)) return overview;
   const results = await Promise.all(
@@ -178,6 +184,7 @@ export async function projectLocalWorkerRecovery(
         ? lead.lanes.find((entry) => entry.sessionId === row.sessionId)
         : undefined;
       if (
+        pausedTakeover ||
         !lane ||
         !isObject(row) ||
         !["idle", "unavailable", "unsupported", "outcome-unknown"].includes(String(row.status))
@@ -205,7 +212,7 @@ export async function projectLocalWorkerRecovery(
       }
     }),
   );
-  const current = readRecoveryLead(host, lead);
+  const current = readCurrent();
   if (!current) return null;
   const workers = results.flatMap(({ row, lane, result }) => {
     if (!lane || !current.lanes.some((worker) => sameWorker(worker, lane))) return [];

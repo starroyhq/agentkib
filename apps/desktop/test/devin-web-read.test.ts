@@ -1713,6 +1713,52 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     },
   );
 
+  it.each(["codex", "claude-code"] as const)(
+    "refuses beforePersonSend on non-ACP %s sessions without dispatching to the provider",
+    async (agent) => {
+      const f = fixture();
+      expect(await f.live()).not.toHaveProperty("sendScope");
+      f.store.sessions.sync("workspace", agent, [
+        {
+          native_ref: `${agent}-non-acp`,
+          agent,
+          title: `Non-ACP ${agent} session`,
+          origin: "interactive",
+          created_at: "2026-11-16T00:00:00.000Z",
+          updated_at: "2026-11-16T00:00:00.000Z",
+          message_count: null,
+          git_branch: null,
+          archived: false,
+          sidechain: false,
+          availability: "readable",
+        },
+      ]);
+      const sessionId = f.store.sessions.id(agent, `${agent}-non-acp`);
+      const providerControl = vi
+        .spyOn(f.web.sessionProviders.require(agent), "control")
+        .mockResolvedValue({ accepted: true } as never);
+      const check = vi.fn();
+      await expect(
+        f.web.managedControl(
+          {
+            operation: "send",
+            sessionId,
+            requestId: randomUUID(),
+            deviceId: "phone",
+            runtimeBootId: "fixture-boot",
+            expectedRevision: 0,
+            experimentalEnabled: true,
+            text: "Must not silently drop beforePersonSend",
+          },
+          false,
+          { beforePersonSend: check },
+        ),
+      ).rejects.toThrow("runtime_unavailable");
+      expect(providerControl).not.toHaveBeenCalled();
+      expect(check).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["idle backlog", "paused queue", "running turn"])(
     "queues a negotiated Devin send once with its original receipt (%s)",
     async (state) => {

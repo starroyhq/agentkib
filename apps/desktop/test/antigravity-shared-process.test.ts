@@ -63,6 +63,7 @@ function fixture(promptTimeout?: number) {
   let omitCreateReply = false;
   let sessionCounter = 0;
   let delayedResume: Record<string, unknown> | undefined;
+  let holdClose = true;
   let historyReplay: "complete" | "load-error" | "close-error" | undefined;
   const textFrame = (sessionId: string, text: string) =>
     reply({
@@ -150,6 +151,11 @@ function fixture(promptTimeout?: number) {
               reply({ id: frame.id, error: { code: -32603n, message: "load rejected" } });
             else reply({ id: frame.id, result: {} });
           } else if (frame.method === "session/close") {
+            if (params.sessionId === "held-close" && holdClose) {
+              holdClose = false;
+              done();
+              return;
+            }
             states.delete(params.sessionId!);
             if (historyReplay === "close-error" && params.sessionId === "replay") {
               historyReplay = undefined;
@@ -578,6 +584,25 @@ it("verifies each coalesced history reader independently while a native turn blo
   expect(f.frames.map((frame) => frame.method)).not.toContain("session/close");
   f.reply(turn);
   await a.close();
+  f.exit();
+});
+
+it("does not reclose the target through history, restart or cleanup after a close timeout", async () => {
+  const f = fixture();
+  const target = f.target("held-close");
+  const a = await f.processOwner.connect(target);
+  const neighbor = await f.processOwner.connect(f.target("neighbor"));
+  await expect(a.restart()).rejects.toThrow("ACP request outcome unknown");
+  const before = f.frames.length;
+  const refused = { reason: "control-outcome-unconfirmed" };
+  await expect(
+    f.processOwner.history({ ...target, slotId: a.lease.slotId, beforeDispatch: () => {} }),
+  ).rejects.toMatchObject(refused);
+  await expect(a.restart()).rejects.toMatchObject(refused);
+  await expect(a.close()).rejects.toMatchObject(refused);
+  expect(f.frames).toHaveLength(before);
+  expect(f.states.has(target.nativeId)).toBe(true);
+  expect(await neighbor.prompt("independent work")).toEqual(expect.any(BigInt));
   f.exit();
 });
 

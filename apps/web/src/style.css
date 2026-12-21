@@ -363,7 +363,7 @@
   }
   ::selection {
     background-color: var(--selection-bg);
-    color: var(--selection-fg);
+    color: inherit;
   }
   button:not(:disabled),
   summary {

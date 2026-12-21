@@ -42,6 +42,7 @@ export function notificationActivityGroups<T extends NotificationActivitySession
         : true,
     ),
     needsYou: groups.needsYou.filter(({ session }) => session.orchestration?.role !== "worker"),
+    unconfirmed: groups.unconfirmed.filter((session) => session.orchestration?.role !== "worker"),
   };
 }
 
@@ -89,6 +90,7 @@ export class NotificationActivityWork {
     for (const { session } of groups.running) active(session, true);
     for (const { session, need } of groups.needsYou)
       active(session, need === "approval" || need === "question");
+    for (const session of groups.unconfirmed) active(session, false);
     for (const session of sessions) {
       if (
         !observed.has(session.id) &&
@@ -176,7 +178,6 @@ export class NotificationActivityWork {
 const priorityOrder: readonly NotificationActivityCategory[] = [
   "approval",
   "question",
-  "verify",
   "delegation",
 ];
 

@@ -9,11 +9,12 @@ import { sessionContinuationCopy } from "./session-continuation";
  * The home's session groups as desktop, Web and the menu bar draw them. The groups come from
  * `homeSessionGroups` in session-catalog; these types match its result structurally.
  */
-export type HomeListNeed = "approval" | "question" | "verify" | "delegation";
+export type HomeListNeed = "approval" | "question" | "delegation";
 export type HomeListResult = "completed" | "failed" | "cancelled" | "ended" | "unread";
 export type HomeListPlace = "agentkib" | "terminal" | "external";
 export interface HomeListGroups<S> {
   needsYou: { session: S; need: HomeListNeed }[];
+  unconfirmed: S[];
   review: { session: S; result: HomeListResult }[];
   running: { session: S; place: HomeListPlace; startedAt?: string }[];
   recent: S[];
@@ -178,7 +179,6 @@ const TEXT_TONES: Record<Tone, string> = {
 const NEED_ICONS: Record<HomeListNeed, IconName> = {
   approval: "approval",
   question: "question",
-  verify: "verify",
   delegation: "pause",
 };
 const RESULTS: Record<HomeListResult, { icon: IconName; tag: IconName; tone: Tone }> = {
@@ -346,7 +346,6 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
     // One word on every client (ruling 2); the card itself says approval or question.
     approval: continuation.waiting,
     question: continuation.waiting,
-    verify: t.verifyResult,
     delegation: t.delegationPaused,
   };
   const resultLabels: Record<HomeListResult, string> = {
@@ -365,6 +364,7 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
           t.running;
   const join = (parts: (string | undefined)[]) => parts.filter(Boolean).join(" · ");
   const wide = layout === "wide";
+  const hasStatus = groups.unconfirmed.length > 0;
   const attention = groups.needsYou.length + groups.review.length + groups.running.length;
   const recentRows = recent ? groups.recent.slice(0, recent.limit) : [];
   const pinMark = (session: S) => session.pinned === true && <SessionPinnedMark locale={locale} />;
@@ -477,13 +477,35 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
             </div>
           )}
         </div>
-      ) : (
+      ) : !hasStatus ? (
         <div className="grid justify-items-center gap-2 rounded-xl border border-border bg-card px-6 py-9 text-center">
           <span className={`mb-1 grid size-10 place-items-center rounded-full ${TONES.success}`}>
             <Icon name="check" className="size-5" />
           </span>
           <h2 className="text-sm font-semibold">{t.allClear}</h2>
           <p className="text-xs text-muted-foreground">{t.allClearHint}</p>
+        </div>
+      ) : null}
+      {hasStatus && (
+        <div className={groupClass}>
+          <Group title={t.verifyResult}>
+            {groups.unconfirmed.map((session) => {
+              const text = describe(session);
+              return (
+                <Row
+                  key={session.id}
+                  layout={layout}
+                  icon="verify"
+                  tone="neutral"
+                  title={text.title}
+                  menu={rowMenu?.(session)}
+                  pinMark={pinMark(session)}
+                  meta={join([text.agent, text.workspace, text.time])}
+                  onClick={() => onOpen(session)}
+                />
+              );
+            })}
+          </Group>
         </div>
       )}
       {recent && recentRows.length > 0 && (
@@ -567,13 +589,15 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
   );
 }
 
-function Group({ title, count, children }: { title: string; count: number; children: ReactNode }) {
-  if (!count) return null;
+function Group({ title, count, children }: { title: string; count?: number; children: ReactNode }) {
+  if (count === 0) return null;
   return (
     <section aria-label={title} className="py-2">
       <h2 className="px-4 pb-1 pt-2 text-sm font-semibold sm:px-5">
         {title}
-        <span className="ml-2 font-normal text-muted-foreground">{count}</span>
+        {count !== undefined && (
+          <span className="ml-2 font-normal text-muted-foreground">{count}</span>
+        )}
       </h2>
       <ul>{children}</ul>
     </section>
@@ -602,8 +626,8 @@ function Row({
   title: string;
   menu?: ReactNode;
   pinMark?: ReactNode;
-  status: string;
-  statusIcon: IconName;
+  status?: string;
+  statusIcon?: IconName;
   meta: string;
   /** Set on rows that open a card in place: whether it is open now. */
   expanded?: boolean;
@@ -620,7 +644,7 @@ function Row({
           aria-expanded={expanded}
           aria-controls={expanded ? panel : undefined}
           className={`grid min-w-0 flex-1 items-center gap-3 px-4 py-2.5 text-left hover:bg-muted/40 sm:px-5 ${focusRing} ${
-            wide
+            wide && status
               ? "grid-cols-[auto_minmax(0,1fr)_auto_auto]"
               : "grid-cols-[auto_minmax(0,1fr)_auto]"
           }`}
@@ -637,7 +661,7 @@ function Row({
               <strong className="truncate text-sm font-medium">{title}</strong>
               {pinMark}
             </span>
-            {wide ? (
+            {wide || !status ? (
               <span className="truncate text-xs text-muted-foreground">{meta}</span>
             ) : (
               <span className="truncate text-xs text-muted-foreground">
@@ -646,11 +670,11 @@ function Row({
               </span>
             )}
           </span>
-          {wide && (
+          {wide && status && (
             <span
               className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium ${TONES[tone]}`}
             >
-              <Icon name={statusIcon} className="size-3" />
+              {statusIcon && <Icon name={statusIcon} className="size-3" />}
               {status}
             </span>
           )}

@@ -346,7 +346,11 @@ describe("Web home", () => {
     fireEvent.click(row(/Fix the login timeout/));
     const region = await screen.findByRole("region", { name: card.waitingApproval });
     fireEvent.click(within(region).getByRole("button", { name: /Allow once/ }));
-    await waitFor(() => expect(row(/Fix the login timeout/)).toHaveTextContent(home.verifyResult));
+    const unconfirmed = await screen.findByRole("region", { name: home.verifyResult });
+    expect(screen.queryByRole("region", { name: home.needsYou })).toBeNull();
+    expect(
+      within(unconfirmed).getByRole("button", { name: /Fix the login timeout/ }),
+    ).toBeVisible();
     expect(fake.request).toHaveBeenCalledOnce();
     expect(row(/Fix the login timeout/)).not.toHaveAttribute("aria-expanded");
     fireEvent.click(row(/Fix the login timeout/));
@@ -361,7 +365,11 @@ describe("Web home", () => {
     const requestId = "00000000-0000-4000-8000-000000000001";
     rememberPending(scope, { requestId, sessionId: "login", kind: "approve" });
     const { fake } = setup();
-    expect(row(/Fix the login timeout/)).toHaveTextContent(home.verifyResult);
+    expect(
+      within(screen.getByRole("region", { name: home.verifyResult })).getByRole("button", {
+        name: /Fix the login timeout/,
+      }),
+    ).toBeVisible();
     fake.receipt.mockResolvedValue({
       found: true,
       requestId,
@@ -372,6 +380,7 @@ describe("Web home", () => {
     } as never);
     await act(async () => publishSessionInvalidation(fake, "login", ["receipts"]));
     await waitFor(() => expect(row(/Fix the login timeout/)).toHaveTextContent("Needs you"));
+    expect(screen.queryByRole("region", { name: home.verifyResult })).toBeNull();
     expect(readPending(scope)).toEqual([]);
   });
 

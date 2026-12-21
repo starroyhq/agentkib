@@ -35,7 +35,7 @@ const ids = (items: { session: ConversationSessionSummary }[]) =>
   items.map(({ session }) => session.id);
 
 describe("homeSessionGroups", () => {
-  it("puts requests and unconfirmed outcomes under needs you, newest first", () => {
+  it("keeps unconfirmed outcomes out of needs you, with each group newest first", () => {
     const groups = homeSessionGroups([
       session("approval", { continuation: { status: "awaiting-approval" } }),
       session("question", { continuation: { status: "waiting-input" } }),
@@ -45,10 +45,12 @@ describe("homeSessionGroups", () => {
       }),
     ]);
     expect(groups.needsYou.map(({ session, need }) => [session.id, need])).toEqual([
-      ["unconfirmed", "verify"],
-      ["unknown", "verify"],
       ["question", "question"],
       ["approval", "approval"],
+    ]);
+    expect(groups).toHaveProperty("unconfirmed", [
+      expect.objectContaining({ id: "unconfirmed" }),
+      expect.objectContaining({ id: "unknown" }),
     ]);
     expect(groups.running).toEqual([]);
   });
@@ -74,7 +76,7 @@ describe("homeSessionGroups", () => {
     expect(groups.recent.map(({ id }) => id)).toEqual(["old-pin", "new-recent-2"]);
   });
 
-  it("lists a session whose decision may not have arrived as to verify, never to answer again", () => {
+  it("separates unconfirmed decisions from requests that can still be answered", () => {
     const groups = homeSessionGroups(
       [
         session("answered", { continuation: { status: "awaiting-approval" } }),
@@ -85,8 +87,10 @@ describe("homeSessionGroups", () => {
     );
     expect(groups.needsYou.map(({ session, need }) => [session.id, need])).toEqual([
       ["other", "question"],
-      ["running", "verify"],
-      ["answered", "verify"],
+    ]);
+    expect(groups).toHaveProperty("unconfirmed", [
+      expect.objectContaining({ id: "running" }),
+      expect.objectContaining({ id: "answered" }),
     ]);
     expect(groups.running).toEqual([]);
   });

@@ -2,6 +2,7 @@ import type { HomeNeed, HomeSession, HomeSessionGroups } from "@agentkib/session
 
 export type NotificationState =
   | `needs:${HomeNeed}`
+  | "unconfirmed"
   | "running"
   | "result:completed"
   | "result:failed";
@@ -18,6 +19,7 @@ export function notificationSessionIds(session: HomeSession): string[] {
 export function notificationStates(groups: HomeSessionGroups): Map<string, NotificationState> {
   const next = new Map<string, NotificationState>();
   for (const entry of groups.needsYou) next.set(entry.session.id, `needs:${entry.need}`);
+  for (const session of groups.unconfirmed) next.set(session.id, "unconfirmed");
   for (const entry of groups.running) next.set(entry.session.id, "running");
   for (const entry of groups.review)
     if (entry.result === "completed" || entry.result === "failed")
@@ -50,6 +52,6 @@ export function leadNotificationBusy(
     )
       return false;
     const state = states.get(session.id);
-    return state === "running" || !!state?.startsWith("needs:");
+    return state === "running" || state === "unconfirmed" || !!state?.startsWith("needs:");
   });
 }

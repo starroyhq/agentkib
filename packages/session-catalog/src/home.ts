@@ -2,7 +2,7 @@ import { isSessionVisible, pinnedSessionsFirst, sortSessions, type CatalogSessio
 
 /** What a session on the home waits for from the person. */
 /** "delegation": a Project Agent whose delegation paused until the person looks at it. */
-export type HomeNeed = "approval" | "question" | "verify" | "delegation";
+export type HomeNeed = "approval" | "question" | "delegation";
 /** The unread result of a session; "unread" is a session marked unread without a result. */
 export type HomeResult = "completed" | "failed" | "cancelled" | "ended" | "unread";
 /** Where a turn runs now: in AgentKib, in a connected terminal, or in another client. */
@@ -53,6 +53,7 @@ interface HomeRunningSession {
 
 export interface HomeSessionGroups<S extends HomeSession = HomeSession> {
   needsYou: { session: S; need: HomeNeed }[];
+  unconfirmed: S[];
   review: { session: S; result: HomeResult }[];
   running: ({ session: S } & HomeRunningSession)[];
   recent: S[];
@@ -95,14 +96,14 @@ function visibleHomeSessions<S extends HomeSession>(sessions: readonly S[]): S[]
 function homeActivity(
   session: HomeSession,
   unconfirmed?: boolean,
-): { need: HomeNeed } | HomeRunningSession | undefined {
+): { need: HomeNeed } | HomeRunningSession | "unconfirmed" | undefined {
   const state = session.continuation;
   if (
     unconfirmed ||
     state?.status === "outcome-unknown" ||
     state?.reason === "control-outcome-unconfirmed"
   )
-    return { need: "verify" };
+    return "unconfirmed";
   if (state?.status === "awaiting-approval") return { need: "approval" };
   if (state?.status === "waiting-input") return { need: "question" };
   if (state?.status === "running" || state?.status === "starting")
@@ -135,8 +136,8 @@ export function recommendHomeSessions<S extends HomeSession>(
   const other: S[] = [];
   for (const session of visibleHomeSessions(sessions)) {
     const activity = homeActivity(session);
-    if (activity && "place" in activity) running.push(session);
-    else if (activity && activity.need !== "verify" && !answered?.has(session.id))
+    if (activity && activity !== "unconfirmed" && "place" in activity) running.push(session);
+    else if (activity && activity !== "unconfirmed" && !answered?.has(session.id))
       waiting.push(session);
     else if (canContinue(session)) continuable.push(session);
     else other.push(session);
@@ -154,8 +155,8 @@ export function recommendHomeSessions<S extends HomeSession>(
  * once; a running session that waits for the person is under "needs you" only. Only what the
  * catalog reports counts, so a session another client merely has open shows nothing.
  *
- * `unconfirmed` names sessions whose last decision may or may not have reached the Agent; they
- * wait for the person to verify the result and are never offered for answering again.
+ * `unconfirmed` names sessions whose last decision may or may not have reached the Agent. They
+ * appear as information and remain unavailable for another answer while the outcome is unknown.
  */
 export function homeSessionGroups<S extends HomeSession>(
   sessions: readonly S[],
@@ -171,12 +172,19 @@ export function homeSessionGroups<S extends HomeSession>(
     canContinue?: (session: S) => boolean;
   } = {},
 ): HomeSessionGroups<S> {
-  const groups: HomeSessionGroups<S> = { needsYou: [], review: [], running: [], recent: [] };
+  const groups: HomeSessionGroups<S> = {
+    needsYou: [],
+    unconfirmed: [],
+    review: [],
+    running: [],
+    recent: [],
+  };
   const browse: S[] = [];
   const sorted = visibleHomeSessions(sessions);
   for (const session of pinnedFirst ? pinnedSessionsFirst(sorted) : sorted) {
     const activity = homeActivity(session, unconfirmed?.has(session.id));
-    if (activity && "need" in activity) groups.needsYou.push({ session, ...activity });
+    if (activity === "unconfirmed") groups.unconfirmed.push(session);
+    else if (activity && "need" in activity) groups.needsYou.push({ session, ...activity });
     else if (activity) groups.running.push({ session, ...activity });
     else if (session.readState?.status === "unread") {
       const outcome = session.readState.latestResult?.outcome;
@@ -207,6 +215,7 @@ export function homeTaskGroups<S extends HomeSession>(sessions: readonly S[]): H
   };
   for (const session of visibleHomeSessions(sessions)) {
     const activity = homeActivity(session);
+    if (activity === "unconfirmed") continue;
     if (activity) {
       if ("place" in activity) groups.running.push({ session, ...activity });
       else if (activity.need === "approval") groups.pendingApproval.push({ session });

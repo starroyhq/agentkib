@@ -419,6 +419,25 @@ describe("push alerts", () => {
     ]);
   });
 
+  it("does not ask the phone to handle a pure unconfirmed outcome", async () => {
+    const test = harness();
+    test.notifier.update([session("unconfirmed", "running")]);
+    test.notifier.update([
+      {
+        ...session("unconfirmed"),
+        continuation: { status: "outcome-unknown" },
+      },
+    ]);
+    await settle();
+    expect(test.take()).toEqual([]);
+
+    test.notifier.update([session("unconfirmed", "completed")]);
+    await settle();
+    expect(test.take().map(alertOf)).toEqual([
+      expect.objectContaining({ kind: "completed", sessionId: "unconfirmed" }),
+    ]);
+  });
+
   it("uses the existing verification alert for new supervision incidents", async () => {
     const test = harness();
     const worker = session("worker", "failed");

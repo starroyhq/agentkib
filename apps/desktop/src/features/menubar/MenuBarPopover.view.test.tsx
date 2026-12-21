@@ -1550,7 +1550,7 @@ describe("menu bar popover P13 user todos", () => {
     ).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("keeps a realtime approval in slot 4 instead of letting a newer unconfirmed verify session displace it", async () => {
+  it("fills slot 4 with the real approval and excludes unconfirmed results from the action count", async () => {
     const fourTodos = [1, 2, 3, 4].map((index) =>
       todoEntry({
         id: `todo-mixed-${index}`,
@@ -1604,6 +1604,9 @@ describe("menu bar popover P13 user todos", () => {
     const section = await screen.findByRole("region", {
       name: tr("menubar.needsYouWithTodos"),
     });
+    expect(within(section).getByRole("heading")).toHaveTextContent(
+      `${tr("menubar.needsYouWithTodos")}5`,
+    );
     const items = within(section).getAllByRole("listitem");
     expect(items).toHaveLength(4);
     expect(items[0]).toHaveTextContent("#61 Mixed todo 1");
@@ -1612,8 +1615,13 @@ describe("menu bar popover P13 user todos", () => {
     expect(items[3]).toHaveTextContent("Approve migration command");
     expect(
       within(section).getByRole("button", {
-        name: tr("menubar.priorityOverflow", { count: 2 }),
+        name: tr("menubar.priorityOverflow", { count: 1 }),
       }),
     ).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("region", { name: home.verifyResult })).getByRole("button", {
+        name: /Verify outcome session/,
+      }),
+    ).not.toHaveAttribute("aria-expanded");
   });
 });

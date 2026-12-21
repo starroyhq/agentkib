@@ -6,6 +6,7 @@ import {
 } from "@agentkib/backend/local-runtime-trace";
 import {
   NOTIFICATION_ACTIVITY_LIMITS,
+  type NotificationActivityCategory,
   type NotificationActivitySnapshot,
   type PushApprovalAction,
   type SessionPendingInteraction,
@@ -56,7 +57,13 @@ export interface PushTarget {
 }
 
 /** Why an alert is sent: the session waits for the person, or its turn ended. */
-export type PushAlertKind = HomeNeed | "completed" | "failed" | "lead-unreachable" | "todo";
+export type PushAlertKind =
+  | HomeNeed
+  | "verify"
+  | "completed"
+  | "failed"
+  | "lead-unreachable"
+  | "todo";
 
 export interface PushAlertContext {
   summary?: string;
@@ -92,7 +99,7 @@ export interface PushActivityContent {
   running: number;
   waiting: number;
   /** The highest-priority waiting category, if any. */
-  need?: HomeNeed;
+  need?: NotificationActivityCategory;
   startedAt: number;
   endedAt?: number;
   version?: string;
@@ -390,7 +397,9 @@ export class PushNotifier {
         // Worker's turn goes to its Project Agent as a report; the person hears from that one.
         else if (
           (state === "result:completed" || state === "result:failed") &&
-          (previous === "running" || previous?.startsWith("needs:")) &&
+          (previous === "running" ||
+            previous === "unconfirmed" ||
+            previous?.startsWith("needs:")) &&
           (session.orchestration?.role !== "worker" || this.#options.workerResults?.() === true)
         )
           this.#pending.set(id, {

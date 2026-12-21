@@ -175,7 +175,7 @@ describe("notification activity snapshot", () => {
     ).toMatchObject({ waiting: 0, running: 0 });
   });
 
-  it("keeps unknown outcomes in the waiting group without offering them as approvals", () => {
+  it("leaves unknown outcomes out of the Live Activity waiting count and priority", () => {
     const awaiting = session("same-decision", "awaiting-approval");
     const paused = session("lead", "idle", {
       orchestration: { role: "lead", paused: true, reason: "report-undelivered" },
@@ -184,10 +184,13 @@ describe("notification activity snapshot", () => {
     expect(
       projectNotificationActivity([awaiting, paused], { ...scope, unconfirmed }, NOW).snapshot,
     ).toMatchObject({
-      waiting: 2,
+      waiting: 1,
       running: 0,
-      priority: { sessionId: awaiting.id, category: "verify", count: 1 },
+      priority: { sessionId: paused.id, category: "delegation", count: 1 },
     });
+    expect(
+      projectNotificationActivity([awaiting], { ...scope, unconfirmed }, NOW).snapshot,
+    ).not.toHaveProperty("priority");
     expect(projectNotificationActivity([paused], scope, NOW).snapshot).toMatchObject({
       waiting: 1,
       priority: { sessionId: paused.id, category: "delegation", count: 1 },

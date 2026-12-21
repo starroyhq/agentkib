@@ -46,6 +46,7 @@ import {
   withWorkerSendTrace,
 } from "../../../packages/backend/src/control-delivery-trace";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import { recheckLocalWorker } from "../../../packages/backend/src/orchestration/cold-worker-recovery";
 import {
   localRuntimeTracePaths,
   parseLocalRuntimeTraceRow,
@@ -5072,6 +5073,7 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
     const binding = f.binding(sessionId);
     if (binding.status !== "active") throw new Error("fixture binding missing");
     const leadId = "fixture-p0-lead";
+    const oldRequestId = randomUUID();
     const orchestration = (web: WebReadRequests) => {
       const provider = web.antigravitySessionProvider();
       return new OrchestrationService(
@@ -5121,7 +5123,7 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
         accepted: true,
       });
       if (state === "legacy send") {
-        const requestId = randomUUID();
+        const requestId = oldRequestId;
         const runtimeBootId = f.web.antigravitySessionProvider().host.runtimeBootId;
         expect(
           claimManagedCommand(f.data, requestId, sessionId, requestId, deviceId, {
@@ -5159,6 +5161,52 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
         }
       };
       const beforeRead = queueRows();
+      const persistedRows = () => {
+        const db = openManagedLedger(f.data)!;
+        try {
+          return {
+            commands: db.prepare("SELECT * FROM managed_commands ORDER BY request_id").all(),
+            lead: db.prepare("SELECT * FROM orchestration_leads").all(),
+            queue: queueRows(),
+          };
+        } finally {
+          db.close();
+        }
+      };
+      const check = (owner = "agentkib-local-owner", worker = sessionId) =>
+        recheckLocalWorker(cold, { deviceId: owner, sessionId: leadId }, worker);
+      const diagnosticFrames = [...f.writes];
+      const beforeCheck = persistedRows();
+      await expect(check("paired-device")).rejects.toThrow("workspace_not_authorized");
+      await expect(check(undefined, randomUUID())).rejects.toThrow("worker-not-assigned");
+      const diagnostics = startLocalRuntimeDiagnostics(f.data);
+      const expected =
+        state === "legacy send"
+          ? {
+              reason: "old-binding-unverified",
+              blockingRequestId: oldRequestId,
+              outcomeUnconfirmed: true,
+            }
+          : { reason: "slot-startup-unverified" };
+      try {
+        const result = { status: "blocked", blocker: expected };
+        expect(await check()).toEqual(result);
+        expect(await check()).toEqual(result);
+      } finally {
+        await diagnostics.close();
+      }
+      expect(f.writes).toEqual(diagnosticFrames);
+      expect(persistedRows()).toEqual(beforeCheck);
+      const trace = readFileSync(localRuntimeTracePaths(f.data)[0]!, "utf8");
+      expect(trace).not.toContain(oldRequestId);
+      expect(trace).not.toContain(sessionId);
+      expect(trace).not.toContain(f.data);
+      if (state === "legacy send") {
+        expect(trace).toContain(
+          `"blockingRequestFingerprint":"${controlRequestFingerprint(oldRequestId)}"`,
+        );
+      }
+      expect(trace).toContain(`"stage":"recovery-recheck","result":"${expected.reason}"`);
       expect(provider.workerReadSnapshot(sessionId, workspaceId, 0)).toMatchObject({
         sessionId,
         workspaceId,
@@ -5196,6 +5244,20 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
       if (state === "replaced database") f.replaceTrajectory(nativeId);
       if (state === "revoked lease") f.retireSlotLease();
       const residentFrames = [...f.writes];
+      const checked = persistedRows();
+      if (state === "verified") {
+        expect(await check()).toEqual({ status: "verified", attachment: "eligible-for-recovery" });
+      } else {
+        const reason =
+          state === "replaced database"
+            ? "first-write-unverified"
+            : state === "revoked lease"
+              ? "connection-unverified"
+              : expected.reason;
+        expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
+      }
+      expect(f.writes).toEqual(residentFrames);
+      expect(persistedRows()).toEqual(checked);
       await cold.catchUp(Date.now() + 5_000);
       if (state !== "verified") {
         expect(f.writes).toEqual(residentFrames);
@@ -5213,6 +5275,7 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
           queue: { paused: true },
         });
         expect(f.binding(sessionId)).toEqual(binding);
+        expect(await check()).toEqual({ status: "verified", attachment: "resident" });
       }
       expect(queueContents()).toEqual(queued);
       if (state !== "revoked lease") {

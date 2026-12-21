@@ -1,11 +1,15 @@
 import { AcpUndispatchedError } from "./antigravity-acp";
-import { traceAntigravityAdmission } from "./admission-trace";
+import { traceAntigravityAdmission, traceAntigravityRecoveryBlocker } from "./admission-trace";
 import type { AntigravityAttachmentLifecycle } from "./attachment-lifecycle";
 import { assertNoPendingAntigravityRepair } from "./resident-repair";
 import type { AntigravitySessionHost } from "./session-host";
 import type { AntigravityTargets, AntigravityRunnerRecord, LookupTarget } from "./session-target";
 import type { AntigravitySharedBindings } from "./shared-binding";
-import { hasSafeAntigravityResume } from "./upgrade-work";
+import { antigravityResumeBlocker, antigravityUpgradeBlocker } from "./upgrade-work";
+import type {
+  AntigravityRecoveryBlocker,
+  AntigravityRecoveryCheck,
+} from "../../sessions/antigravity-recovery-evidence";
 
 type Recovery = {
   host: AntigravitySessionHost;
@@ -20,31 +24,84 @@ type Recovery = {
   ): Promise<AntigravityRunnerRecord>;
 };
 
-/** Explicit host maintenance, called after assignment checks and outside conversation reads. */
-export async function recoverColdAntigravityWorker(
-  { host, targets, shared, attachments, enabled, connect }: Recovery,
+const blocked = (reason: AntigravityRecoveryBlocker["reason"]) =>
+  ({ status: "blocked", blocker: { reason } }) as const;
+
+type RecoveryEvidence =
+  | AntigravityRecoveryCheck
+  | { status: "cold"; target: LookupTarget; verify(): void };
+
+/** Shared evidence path for the explicit read-only check and automatic host maintenance. */
+function inspectRecovery(
+  { host, targets, shared, attachments, enabled }: Omit<Recovery, "connect">,
   sessionId: string,
   workspaceId: string,
   assigned: () => boolean,
-): Promise<boolean> {
-  if (!enabled() || !assigned()) return false;
-  const existing = attachments.get(sessionId);
-  if (existing) return existing.runner.connected;
-  if (attachments.pending(sessionId)) return false;
-  const started = performance.now();
-  let outcome: "resumed" | "unverified" | "startup-unverified" = "unverified";
+): RecoveryEvidence {
+  if (!enabled() || !assigned()) return blocked("binding-unverified");
+  const stages = {
+    "binding-unverified": "recovery-binding",
+    "native-store-unverified": "recovery-store",
+    "repair-unconfirmed": "recovery-ledger",
+    "connection-unverified": "recovery-transport",
+  } as const;
+  type StageFailure = keyof typeof stages;
+  const check: { failure: StageFailure } = { failure: "binding-unverified" };
+  let started = performance.now();
+  function passed(next: StageFailure) {
+    traceAntigravityAdmission({ stage: stages[check.failure], result: "verified" }, started);
+    check.failure = next;
+    started = performance.now();
+  }
   try {
     const target = targets.boundRecoveryTarget(sessionId, workspaceId);
     const binding = target.binding;
-    const owner = shared.connection(host.sessions.antigravityControlExecutable(), binding)?.owner;
-    if (!owner?.recoveryTransportAvailable) {
-      outcome = "startup-unverified";
-      return false;
-    }
+    const existing = attachments.get(sessionId);
+    passed("native-store-unverified");
     const proof = shared.source(binding);
     const initial = proof?.proveSharedWorkspace(target.nativeId, target.workspace);
-    if (!initial?.cliDatabaseIdentity) return false;
+    if (!initial?.cliDatabaseIdentity) throw new AcpUndispatchedError("session-unavailable");
+    if (existing && existing.idleCliVersion.cliDatabaseIdentity !== initial.cliDatabaseIdentity)
+      throw new AcpUndispatchedError("session-unavailable");
     const database = initial.cliDatabaseIdentity;
+    passed("repair-unconfirmed");
+    const blocker =
+      antigravityUpgradeBlocker(host, binding) ??
+      (!existing ? antigravityResumeBlocker(host, binding, database) : null);
+    if (blocker) {
+      traceAntigravityRecoveryBlocker(
+        { stage: "recovery-ledger", result: blocker.reason },
+        blocker,
+        started,
+      );
+      return { status: "blocked", blocker };
+    }
+    assertNoPendingAntigravityRepair(host.dataDir, sessionId);
+    passed("connection-unverified");
+    if (attachments.pending(sessionId)) throw new AcpUndispatchedError("session-not-running");
+    const owner = shared.connection(
+      host.sessions.antigravityControlExecutable(),
+      binding,
+      "existing",
+    )?.owner;
+    if (!owner?.recoveryTransportAvailable) {
+      if (owner?.hasProcess) throw new AcpUndispatchedError("session-not-running");
+      traceAntigravityAdmission(
+        { stage: "recovery-transport", result: "slot-startup-unverified" },
+        started,
+      );
+      return blocked("slot-startup-unverified");
+    }
+    if (
+      !owner.recoverySlotVerified(binding.slotId) ||
+      (existing &&
+        (!existing.runner.connected ||
+          existing.runner.snapshot().status === "outcome-unknown" ||
+          existing.launchRevision !== host.launchRevision?.()))
+    )
+      throw new AcpUndispatchedError("session-not-running");
+    traceAntigravityAdmission({ stage: "recovery-transport", result: "verified" }, started);
+    if (existing) return { status: "verified", attachment: "resident" };
     const verify = () => {
       if (!enabled() || !assigned() || attachments.get(sessionId))
         throw new AcpUndispatchedError("session-unavailable");
@@ -52,33 +109,87 @@ export async function recoverColdAntigravityWorker(
       assertNoPendingAntigravityRepair(host.dataDir, sessionId);
       if (
         proof?.proveSharedWorkspace(target.nativeId, target.workspace).cliDatabaseIdentity !==
-          database ||
-        !hasSafeAntigravityResume(host, binding, database)
+        database
       )
         throw new AcpUndispatchedError("control-outcome-unconfirmed");
+      const blocker = antigravityResumeBlocker(host, binding, database);
+      if (blocker) {
+        traceAntigravityRecoveryBlocker(
+          { stage: "recovery-ledger", result: blocker.reason },
+          blocker,
+          started,
+        );
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
+      }
     };
-    verify();
-    // Startup can activate other sessions in the same process. Until there is a
-    // complete vendor startup proof, background recovery only reuses a live transport.
-    outcome = "startup-unverified";
+    return { status: "cold", target: { ...target, attachmentVersion: initial }, verify };
+  } catch {
+    const { failure } = check;
+    if (failure === "repair-unconfirmed")
+      traceAntigravityAdmission({ stage: "recovery-ledger", result: failure }, started);
+    else if (failure === "native-store-unverified")
+      traceAntigravityAdmission({ stage: "recovery-store", result: failure }, started);
+    else if (failure === "connection-unverified")
+      traceAntigravityAdmission({ stage: "recovery-transport", result: failure }, started);
+    else traceAntigravityAdmission({ stage: "recovery-binding", result: failure }, started);
+    return blocked(failure);
+  }
+}
+
+/** An explicit evidence query; even a verified result writes no management or business frame. */
+export function recheckColdAntigravityWorker(
+  ...args: Parameters<typeof inspectRecovery>
+): AntigravityRecoveryCheck {
+  const started = performance.now();
+  const result = inspectRecovery(...args);
+  if (result.status === "blocked") {
+    traceAntigravityRecoveryBlocker(
+      { stage: "recovery-recheck", result: result.blocker.reason },
+      result.blocker,
+      started,
+    );
+    return result;
+  }
+  traceAntigravityAdmission({ stage: "recovery-recheck", result: "verified" }, started);
+  return result.status === "cold"
+    ? { status: "verified", attachment: "eligible-for-recovery" }
+    : result;
+}
+
+/** Only maintenance may use the evidence to attach. The native write rechecks it independently. */
+export async function recoverColdAntigravityWorker(
+  recovery: Recovery,
+  sessionId: string,
+  workspaceId: string,
+  assigned: () => boolean,
+): Promise<boolean> {
+  if (!recovery.enabled() || !assigned()) return false;
+  const existing = recovery.attachments.get(sessionId);
+  if (existing) return existing.runner.connected;
+  if (recovery.attachments.pending(sessionId)) return false;
+  const started = performance.now();
+  const inspected = inspectRecovery(recovery, sessionId, workspaceId, assigned);
+  if (inspected.status !== "cold") return false;
+  const { attachments, connect } = recovery;
+  const { target, verify } = inspected;
+  let result: "resumed" | "unverified" = "unverified";
+  try {
     const flight = attachments.startReplacement(
       sessionId,
       undefined,
-      (revision) => connect({ ...target, attachmentVersion: initial }, revision, verify),
+      (revision) => connect(target, revision, verify),
       () => {},
     );
     try {
       await flight;
-      outcome = "resumed";
+      result = "resumed";
       return true;
     } finally {
       attachments.finishReplacement(sessionId, flight);
     }
-  } catch (error) {
-    if (!(error instanceof AcpUndispatchedError) || error.reason !== "session-not-running")
-      outcome = "unverified";
+  } catch {
     return false;
   } finally {
-    traceAntigravityAdmission({ stage: "cold-recovery", result: outcome }, started);
+    traceAntigravityAdmission({ stage: "cold-recovery", result }, started);
   }
 }

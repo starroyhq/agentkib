@@ -309,6 +309,19 @@ export class AntigravitySharedProcess {
     return !this.#starting && !!this.#current?.client.transportOpen && !this.#current.closing;
   }
 
+  /** Observe the exact existing slot and lease without starting or reserving it. */
+  recoverySlotVerified(slotId: string | null): boolean {
+    const current = this.#current;
+    if (!current || !this.recoveryTransportAvailable || current.lease.slotId !== slotId)
+      return false;
+    try {
+      this.#withRecoveryWrite(current);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   #withRecoveryWrite(connection: Connection, verify?: () => void) {
     const lease = withSharedSlotReader(this.options.dataDir, (database) =>
       sharedSlotLeaseMatches(database, connection.lease),

@@ -96,7 +96,7 @@ export class AntigravitySharedBindings {
     );
   };
 
-  connection(executable: string, binding?: ManagedBinding) {
+  connection(executable: string, binding?: ManagedBinding, mode?: "existing") {
     if (!this.supportsCreate || (binding && binding.storageScope !== "shared-slot"))
       return undefined;
     const { dataDir, environment, store } = this.host;
@@ -106,17 +106,16 @@ export class AntigravitySharedBindings {
     } catch {
       throw new AcpUndispatchedError("antigravity-login-required");
     }
-    return {
-      owner: antigravitySharedProcess({
-        dataDir: canonicalize(dataDir),
-        authBase,
-        executable: canonicalize(executable),
-        environment: { ...process.env, ...environment },
-        bindingHostId: managedBindingHostId(store.sessions.identitySalt()),
-        launchRevision: this.host.launchRevision,
-      }),
-      slotId: binding?.slotId ?? undefined,
+    const options = {
+      dataDir: canonicalize(dataDir),
+      authBase,
+      executable: canonicalize(executable),
+      environment: { ...process.env, ...environment },
+      bindingHostId: managedBindingHostId(store.sessions.identitySalt()),
+      launchRevision: this.host.launchRevision,
     };
+    const owner = antigravitySharedProcess(options, mode);
+    return owner && { owner, slotId: binding?.slotId ?? undefined };
   }
 
   withBindingCustody<T>(id: string, run: () => T) {

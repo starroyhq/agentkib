@@ -1,3 +1,9 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  PROJECT_AGENT_LOCAL_OWNER,
+  projectAgentId,
+  type ProjectAgentRequestScope,
+} from "../orchestration-request";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "./lane-host";
 import { workerReadAssignment } from "./worker-reads";
@@ -51,7 +57,8 @@ export class ColdWorkerRecovery {
           .then(() => recover(lane.sessionId, lane.workspaceId, assigned))
           .catch(() => false)
           .then((recovered) => {
-            const count = recovered ? 0 : Math.min(BACKOFF.length, (state?.attempts ?? 0) + 1);
+            const count =
+              recovered === true ? 0 : Math.min(BACKOFF.length, (state?.attempts ?? 0) + 1);
             this.#retry.set(lane.id, {
               attempts: count,
               at: Math.max(now, Date.now()) + (BACKOFF[count - 1] ?? BACKOFF.at(-1)!),
@@ -62,4 +69,28 @@ export class ColdWorkerRecovery {
     }
     await Promise.all(attempts);
   }
+}
+
+/** Only the trusted desktop bridge can request recovery evidence. */
+export async function recheckLocalWorker(
+  host: Pick<Context, "registry" | "lanes">,
+  scope: ProjectAgentRequestScope,
+  worker: unknown,
+) {
+  if (scope.deviceId !== PROJECT_AGENT_LOCAL_OWNER)
+    throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
+  const sessionId = projectAgentId(worker);
+  const lead = host.registry.observeLead(scope.sessionId);
+  const lane = lead?.lanes.find((item) => item.sessionId === sessionId);
+  if (!lead || !lane) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
+  const assigned = () => {
+    const current = workerReadAssignment(host, lead, lane);
+    return !!current;
+  };
+  if (!assigned()) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
+  const provider = host.lanes.workerRecovery?.[lane.agent ?? "codex"];
+  if (!provider) return { status: "unsupported" } as const;
+  const result = await provider(sessionId, lane.workspaceId, assigned, "recheck");
+  if (!assigned()) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
+  return typeof result === "boolean" ? ({ status: "unsupported" } as const) : result;
 }

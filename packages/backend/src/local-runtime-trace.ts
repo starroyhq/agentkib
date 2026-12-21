@@ -1,3 +1,4 @@
+import { antigravityRecoveryBlockReasons } from "./sessions/antigravity-recovery-evidence";
 import {
   isTraceFingerprint,
   lockDecisionStage,
@@ -359,6 +360,12 @@ const antigravityAdmissionResults = {
   "business-frame": ["not-written", "possibly-written", "acknowledged", "unconfirmed"],
   recovery: ["resumed", "refused", "unconfirmed"],
   "prompt-terminal": ["recorded", "unverified"],
+  "upgrade-admission": antigravityRecoveryBlockReasons,
+  "recovery-binding": ["verified", "binding-unverified"],
+  "recovery-store": ["verified", "native-store-unverified"],
+  "recovery-ledger": ["verified", ...antigravityRecoveryBlockReasons],
+  "recovery-transport": ["verified", "slot-startup-unverified", "connection-unverified"],
+  "recovery-recheck": ["verified", ...antigravityRecoveryBlockReasons],
   "cold-recovery": ["resumed", "unverified", "startup-unverified"],
   "initial-live": ["read", "refused"],
   eligibility: ["ready", "refused"],
@@ -414,6 +421,7 @@ export type AntigravityAdmissionTrace = AntigravityAdmissionResult & {
   kind: "antigravity-worker-admission";
   durationMs: number;
   requestFingerprint?: string;
+  blockingRequestFingerprint?: string;
 };
 
 const antigravitySharedProcessOutcomes = {
@@ -759,7 +767,7 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
       break;
     }
     case "antigravity-worker-admission": {
-      const { stage, result, durationMs, requestFingerprint } = value;
+      const { stage, result, durationMs, requestFingerprint, blockingRequestFingerprint } = value;
       const check = antigravityAdmissionChecks.find((candidate) => candidate === value.check);
       const stages = Object.keys(
         antigravityAdmissionResults,
@@ -776,6 +784,7 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
           result,
           durationMs,
           ...(isTraceFingerprint(requestFingerprint) && { requestFingerprint }),
+          ...(isTraceFingerprint(blockingRequestFingerprint) && { blockingRequestFingerprint }),
           ...(counter(value.sourceGeneration) && { sourceGeneration: value.sourceGeneration }),
           ...(typeof value.sourceReason === "string" &&
             ["antigravity-acp-list", "writer-refused", "source-partial", "not-scanned"].includes(

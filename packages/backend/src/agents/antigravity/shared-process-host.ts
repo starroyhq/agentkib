@@ -137,7 +137,17 @@ function childEnvironment(environment: NodeJS.ProcessEnv) {
 }
 
 /** There is one in-process owner per canonical auth root across provider instances. */
-export function antigravitySharedProcess(options: AntigravitySharedProcessOptions) {
+export function antigravitySharedProcess(
+  options: AntigravitySharedProcessOptions,
+): AntigravitySharedProcess;
+export function antigravitySharedProcess(
+  options: AntigravitySharedProcessOptions,
+  mode: "existing" | undefined,
+): AntigravitySharedProcess | undefined;
+export function antigravitySharedProcess(
+  options: AntigravitySharedProcessOptions,
+  mode?: "existing",
+) {
   if (
     process.platform !== "darwin" ||
     canonicalize(options.authBase) !== options.authBase ||
@@ -154,6 +164,7 @@ export function antigravitySharedProcess(options: AntigravitySharedProcessOption
       throw new Error("session-unavailable");
     return previous;
   }
+  if (mode === "existing") return;
   const owner = new AntigravitySharedProcess(options, host);
   owners.set(options.authBase, owner);
   return owner;

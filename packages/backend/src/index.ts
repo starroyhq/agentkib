@@ -129,6 +129,7 @@ import {
   projectAgentId,
   PROJECT_AGENT_LOCAL_OWNER,
 } from "./orchestration-request";
+import { recheckLocalWorker } from "./orchestration/cold-worker-recovery";
 import { assignmentProjectLookup } from "./orchestration-assignment-project";
 import { parseDelegationAuthorizationSource } from "./local-runtime-trace";
 import { createRelayCsr } from "./relay-csr";
@@ -2336,14 +2337,10 @@ export class TypeScriptBackend {
     }
   }
 
-  /** Marks indexed sessions that ran in a git worktree; the index itself stores only directories. */
-  #withWorktrees<T>(rows: T[]): T[] {
-    if (!this.#store) return rows;
-    return catalogCheckouts(this.#store, { ...process.env, ...this.environment }).sessions(rows);
-  }
-
   #withIndexedPins<T>(rows: T[]): Promise<T[]> {
-    const projected = this.#withWorktrees(rows);
+    const projected = this.#store
+      ? catalogCheckouts(this.#store, { ...process.env, ...this.environment }).sessions(rows)
+      : rows;
     return this.#withWebRead(() => this.#sessionPins?.project(projected) ?? projected);
   }
 
@@ -2351,7 +2348,9 @@ export class TypeScriptBackend {
     const orchestration = this.#orchestration;
     if (!orchestration) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
     return scopedProjectAgentRequest(params, orchestration.assignmentAdmissions, (scope) =>
-      this.#executeLeadRequest(params, orchestration, scope),
+      params.operation === "lead-worker-recheck"
+        ? recheckLocalWorker(orchestration, scope, params.worker)
+        : this.#executeLeadRequest(params, orchestration, scope),
     );
   }
 
@@ -2672,9 +2671,9 @@ export class TypeScriptBackend {
           )?.workerReadSnapshot(id, workspaceId, limit),
       },
       workerRecovery: {
-        antigravity: (id, workspaceId, assigned) =>
+        antigravity: (...args) =>
           this.#withWebRead((owner) =>
-            owner.antigravitySessionProvider().recoverAssignedWorker(id, workspaceId, assigned),
+            owner.antigravitySessionProvider().recoverAssignedWorker(...args),
           ),
       },
       sessionSettings: async (value) => (await this.#requestTypedSession(value, "worker")).result,

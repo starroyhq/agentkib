@@ -86,7 +86,7 @@ import { claimAntigravityControl, settleAntigravityControlRefusal } from "./cont
 import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
 import { settleAntigravityUpgradeRefusal } from "./upgrade-refusal";
 import { antigravityActivityWriter } from "./managed-activity";
-import { recoverColdAntigravityWorker } from "./cold-worker-recovery";
+import { recheckColdAntigravityWorker, recoverColdAntigravityWorker } from "./cold-worker-recovery";
 import { recordAntigravityPromptTerminal } from "./prompt-terminal";
 import {
   AntigravityTargets,
@@ -827,23 +827,28 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       },
     });
   }
-  recoverAssignedWorker(sessionId: string, workspaceId: string, assigned: () => boolean) {
-    return recoverColdAntigravityWorker(
+  async recoverAssignedWorker(
+    id: string,
+    workspaceId: string,
+    assigned: () => boolean,
+    mode?: "recheck",
+  ) {
+    const run = mode === "recheck" ? recheckColdAntigravityWorker : recoverColdAntigravityWorker;
+    return run(
       {
         host: this.host,
         targets: this.#targets,
         shared: this.#shared,
         attachments: this.#attachments,
-        enabled: () => this.acpEnabled && !this.#deletion.active(sessionId),
+        enabled: () => this.acpEnabled && !this.#deletion.active(id),
         connect: (target, revision, verify) =>
-          this.#connectRunner(sessionId, target, revision, null, undefined, undefined, verify),
+          this.#connectRunner(id, target, revision, null, undefined, undefined, verify),
       },
-      sessionId,
+      id,
       workspaceId,
       assigned,
     );
   }
-  /** Read visible replies not yet persisted by ACP without starting a second transport. */
   async workerEvents(sessionId: string, limit: number): Promise<Record<string, unknown>[] | null> {
     try {
       return await this.#targets.read(sessionId, true, (target) => {

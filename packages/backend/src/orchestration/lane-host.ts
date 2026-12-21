@@ -1,3 +1,4 @@
+import type { AntigravityRecoveryCheck } from "../sessions/antigravity-recovery-evidence";
 import type { ProjectAgentUrgentTodo } from "@agentkib/runtime-protocol";
 import type { ProviderRoleFacts, ProviderRolePurpose } from "../agents/project-agent-role-adapters";
 import type { HostResourceSummary } from "../host-resource-summary";
@@ -131,7 +132,12 @@ export type LaneHost = {
   workerRecovery?: Partial<
     Record<
       LaneAgent,
-      (id: string, workspaceId: string, assigned: () => boolean) => Promise<boolean>
+      (
+        id: string,
+        workspaceId: string,
+        assigned: () => boolean,
+        mode?: "recheck",
+      ) => Promise<boolean | AntigravityRecoveryCheck>
     >
   >;
   /** The same typed settings read and control used by the conversation model picker. */

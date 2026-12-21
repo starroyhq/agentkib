@@ -9,7 +9,10 @@ import {
   dispatchManagedCommand,
   finishManagedCommand,
 } from "../../../packages/backend/src/managed-ledger";
-import { hasAntigravityUpgradeWork } from "../../../packages/backend/src/agents/antigravity/upgrade-work";
+import {
+  antigravityUpgradeBlocker,
+  hasAntigravityUpgradeWork,
+} from "../../../packages/backend/src/agents/antigravity/upgrade-work";
 import type { ManagedBinding } from "../../../packages/backend/src/sessions/managed-binding-record";
 
 function fixture() {
@@ -48,6 +51,7 @@ function command(f: ReturnType<typeof fixture>, result?: Record<string, unknown>
   ).toBeNull();
   dispatchManagedCommand(f.dataDir, requestId);
   if (result) finishManagedCommand(f.dataDir, requestId, result);
+  return requestId;
 }
 
 it("keeps an old dispatched command isolated", () => {
@@ -153,3 +157,37 @@ it.each(["exact", "wrong boot", "wrong target", "wrong request", "native start"]
     expect(hasAntigravityUpgradeWork(f.host, f.binding)).toBe(proof !== "exact");
   },
 );
+
+it("identifies the original unresolved request and recomputes after it settles", () => {
+  const f = fixture();
+  const id = command(f);
+  expect(antigravityUpgradeBlocker(f.host, f.binding)).toEqual({
+    reason: "old-outcome-unconfirmed",
+    blockingRequestId: id,
+  });
+  expect(antigravityUpgradeBlocker(f.host, f.binding)).toEqual({
+    reason: "old-outcome-unconfirmed",
+    blockingRequestId: id,
+  });
+  finishManagedCommand(f.dataDir, id, {
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+  });
+  expect(antigravityUpgradeBlocker(f.host, f.binding)).toBeNull();
+});
+
+it("does not expose an unbound create request in the worker's diagnostics", () => {
+  const f = fixture();
+  const id = randomUUID();
+  claimManagedCommand(f.dataDir, id, `antigravity-create:${id}`, id, "device", {
+    operation: "create",
+    executionMode: "antigravity-acp-managed",
+    runtimeBootId: "old-boot",
+    workspaceId: f.binding.workspaceId,
+  });
+  dispatchManagedCommand(f.dataDir, id);
+  expect(antigravityUpgradeBlocker(f.host, f.binding)).toEqual({
+    reason: "old-outcome-unconfirmed",
+  });
+});

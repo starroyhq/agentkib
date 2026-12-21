@@ -41,6 +41,21 @@ describe("trusted Claude owner boundary", () => {
     expectedRevision: 1,
     text: "hello",
   };
+  it("supplies the trusted device for a worker evidence recheck", async () => {
+    await localClaudeRequest(deps, {
+      operation: "lead-worker-recheck",
+      sessionId: "lead",
+      worker: "worker",
+      deviceId: "forged-device",
+      force: true,
+    });
+    expect(deps.managed).toHaveBeenCalledExactlyOnceWith({
+      operation: "lead-worker-recheck",
+      sessionId: "lead",
+      worker: "worker",
+      deviceId: "agentkib-local-owner",
+    });
+  });
   it("hands a long Chinese message to its runtime intact", async () => {
     const text = "始" + "中".repeat(199_998) + "终";
     expect(Buffer.byteLength(text, "utf8")).toBe(600_000);

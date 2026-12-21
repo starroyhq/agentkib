@@ -1,5 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { currentWorkerFrameFingerprint } from "../../control-delivery-trace";
+import {
+  controlRequestFingerprint,
+  currentWorkerFrameFingerprint,
+  workerReviewRequestFingerprint,
+} from "../../control-delivery-trace";
+import type { AntigravityRecoveryBlocker } from "../../sessions/antigravity-recovery-evidence";
 import { recordLocalRuntimeTrace } from "../../local-runtime-activity";
 import type {
   AntigravityAdmissionResult,
@@ -40,6 +45,23 @@ export function traceAntigravityAdmission(
     ...event,
     durationMs: performance.now() - started,
     ...(requestFingerprint && { requestFingerprint }),
+  });
+}
+
+export function traceAntigravityRecoveryBlocker(
+  event: Extract<
+    AntigravityAdmissionResult,
+    { stage: "upgrade-admission" | "recovery-ledger" | "recovery-recheck" }
+  >,
+  { blockingRequestId: id }: AntigravityRecoveryBlocker,
+  started: number,
+) {
+  const fingerprint = id && (controlRequestFingerprint(id) ?? workerReviewRequestFingerprint(id));
+  recordLocalRuntimeTrace({
+    kind: "antigravity-worker-admission",
+    ...event,
+    durationMs: performance.now() - started,
+    ...(fingerprint && { blockingRequestFingerprint: fingerprint }),
   });
 }
 

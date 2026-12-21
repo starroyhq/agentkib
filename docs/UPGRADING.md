@@ -51,9 +51,9 @@ Devin sends its usage-limit continuation directly. A scheduled continuation can 
 
 ### Updating to 0.40.2
 
-Use the normal desktop update path and let important Antigravity turns finish before quitting. When AgentKib can verify the existing connection and confirm that earlier requests did not write to the conversation, the existing Worker can reconnect automatically. Its conversation, assignment, and queue are kept. Earlier tasks are not resent, and a paused queue stays paused.
+Use the normal desktop update path and let important Antigravity turns finish before quitting. From this version onward, AgentKib records verified turn outcomes so later upgrades can recognize work that has already settled. Requests confirmed as unsent keep that result and no longer block later dispatches on their own. Workers with no unresolved earlier work regain normal dispatch automatically.
 
-If the Worker remains unavailable, open its card from the desktop Worker drawer or the Project Agent panel. The card explains what AgentKib still needs to verify. Select **Check again** if the button is available. It updates the check without restarting the session, retrying a task, or changing the queue. Some older Workers may remain unavailable until their earlier work can be verified. If a send result is still unconfirmed, check the original conversation before sending again.
+Workers with missing evidence from earlier tasks can remain blocked after this update. Open the Worker card in the desktop Worker drawer or Project Agent panel to see what still needs verification. If **Check again** is available, select it for a read-only check. If a send result is still unconfirmed, check the original conversation before sending again.
 
 <a id="updating-to-0401"></a>
 
@@ -342,9 +342,9 @@ Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍�
 
 ### 更新至 0.40.2
 
-按常规桌面升级路径更新。退出安装前，先等 Antigravity 的重要轮次结束。AgentKib 核实原连接仍可用，并确认旧请求确实未写入时，已有 Worker 可以自动接回原会话。原会话、指派和待发队列会保留，旧任务不会重发，已暂停的队列继续保持暂停。
+按常规桌面升级路径更新。退出安装前，先等 Antigravity 的重要轮次结束。从此版本起，AgentKib 会记录已核实的轮次结果，以便后续升级识别已经结清的任务。已明确拒绝且确认未发出的请求会保留原结果，不再被当作未决任务阻塞后续派工。没有未决旧任务的工位会自动恢复正常派工。
 
-如果工位仍不可用，可在桌面的 Worker 抽屉或项目 Agent 面板打开工位卡片，查看还需核实什么。按钮可用时，点击「重新核验」刷新结果。这个操作不会重启会话、重试任务或改动待发队列。部分旧工位可能一直受限，直到旧工作得到核实。若发送结果仍未确认，请先查看原会话再决定是否发送。
+旧任务证据不足的工位升级后仍可能受限。在桌面的 Worker 抽屉或项目 Agent 面板打开工位卡片，可以查看还需核实什么。按钮可用时，点击「重新核验」做只读检查。若发送结果仍未确认，请先查看原会话再决定是否发送。
 
 <a id="更新至-0401"></a>
 

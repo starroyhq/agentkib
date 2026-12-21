@@ -1,3 +1,5 @@
+import path from "node:path";
+
 type JsonRecord = Record<string, unknown>;
 
 export function textUpdate(update: JsonRecord): string | null {
@@ -13,4 +15,20 @@ export function textUpdate(update: JsonRecord): string | null {
 
 export function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export type AcpId = bigint | string;
+
+export function id(value: unknown): AcpId {
+  if (typeof value === "string") return value;
+  if (typeof value === "bigint" && value >= -9223372036854775808n && value <= 9223372036854775807n)
+    return value;
+  throw new Error("ACP protocol error: invalid RPC id");
+}
+export function sessionId(value: string): void {
+  if (!value || Buffer.byteLength(value) > 4096) throw new Error("Invalid ACP session id");
+}
+export function absolute(value: string): string {
+  if (!path.isAbsolute(value)) throw new Error("ACP cwd must be absolute");
+  return value;
 }

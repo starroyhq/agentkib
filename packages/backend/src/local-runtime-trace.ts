@@ -460,6 +460,17 @@ type CodexAccountReadTrace = {
   | { attempt: 2; outcome: "recovered" }
 );
 
+const antigravityApprovalPhases = [
+  "requested",
+  "decision-written",
+  "cancelled",
+  "timed-out",
+  "disconnected",
+  "closed",
+] as const;
+
+export type AntigravityApprovalPhase = (typeof antigravityApprovalPhases)[number];
+
 export type LocalRuntimeTraceEvent =
   | ({ kind: "request"; durationMs: number; budgetExceeded?: true } & LocalRuntimeTraceContext &
       LocalRuntimeDecisionEvidence &
@@ -484,6 +495,7 @@ export type LocalRuntimeTraceEvent =
       device: string;
     }
   | AntigravityAdmissionTrace
+  | { kind: "antigravity-approval"; phase: AntigravityApprovalPhase }
   | AntigravitySharedProcessTrace
   | CodexAccountReadTrace
   | ScheduleResultTrace
@@ -714,6 +726,11 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
           ? { cliVersion }
           : {}),
       };
+    }
+    case "antigravity-approval": {
+      const phase = antigravityApprovalPhases.find((entry) => entry === value.phase);
+      if (phase) return { kind: "antigravity-approval", phase };
+      break;
     }
     case "antigravity-shared-process": {
       const { stage, outcome, leaseEpoch, cliVersion, durationMs } = value;

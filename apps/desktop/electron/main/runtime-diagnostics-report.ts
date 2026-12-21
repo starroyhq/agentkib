@@ -19,6 +19,7 @@ const RECENT_CLAUDE_QUIT_VALIDATIONS = 50;
 const RECENT_READ_DEADLINES = 50;
 const RECENT_SNAPSHOT_READS = 50;
 const RECENT_ANTIGRAVITY_ADMISSIONS = 50;
+const RECENT_ANTIGRAVITY_APPROVALS = 50;
 const RECENT_ANTIGRAVITY_SHARED_PROCESSES = 50;
 const RECENT_EVENT_LOOP_DELAYS = 60;
 const RECENT_SCHEDULE_RESULTS = 50;
@@ -37,6 +38,7 @@ type DevinUsageProbe = Extract<LocalRuntimeTraceRow, { kind: "devin-usage-probe"
 type ReadDeadline = Extract<LocalRuntimeTraceRow, { kind: "read-deadline" }>;
 type SnapshotRead = Extract<LocalRuntimeTraceRow, { kind: "session-snapshot-read" }>;
 type AntigravityAdmission = Extract<LocalRuntimeTraceRow, { kind: "antigravity-worker-admission" }>;
+type AntigravityApproval = Extract<LocalRuntimeTraceRow, { kind: "antigravity-approval" }>;
 type AntigravitySharedProcess = Extract<
   LocalRuntimeTraceRow,
   { kind: "antigravity-shared-process" }
@@ -170,6 +172,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
   const recentReadDeadlines: ReadDeadline[] = [];
   const recentSnapshotReads: SnapshotRead[] = [];
   const recentAntigravityAdmissions: AntigravityAdmission[] = [];
+  const recentAntigravityApprovals: AntigravityApproval[] = [];
   const recentAntigravitySharedProcesses: AntigravitySharedProcess[] = [];
   const recentEventLoopDelays: EventLoopDelay[] = [];
   const recentScheduleResults: ScheduleResult[] = [];
@@ -209,6 +212,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     "devin-usage-probe": 0,
     "control-delivery": 0,
     "antigravity-worker-admission": 0,
+    "antigravity-approval": 0,
     "antigravity-shared-process": 0,
     "schedule-result": 0,
   };
@@ -268,6 +272,8 @@ export async function readRuntimeDiagnostics(dataDir: string) {
           keepRecent(recentSnapshotReads, row, RECENT_SNAPSHOT_READS);
         if (row.kind === "antigravity-worker-admission")
           keepRecent(recentAntigravityAdmissions, row, RECENT_ANTIGRAVITY_ADMISSIONS);
+        if (row.kind === "antigravity-approval")
+          keepRecent(recentAntigravityApprovals, row, RECENT_ANTIGRAVITY_APPROVALS);
         if (row.kind === "antigravity-shared-process")
           keepRecent(recentAntigravitySharedProcesses, row, RECENT_ANTIGRAVITY_SHARED_PROCESSES);
         if (row.kind === "event-loop-delay")
@@ -399,6 +405,7 @@ export async function readRuntimeDiagnostics(dataDir: string) {
     recentReadDeadlines,
     recentSnapshotReads,
     recentAntigravityAdmissions,
+    recentAntigravityApprovals,
     recentAntigravitySharedProcesses,
     recentEventLoopDelays,
     recentScheduleResults,

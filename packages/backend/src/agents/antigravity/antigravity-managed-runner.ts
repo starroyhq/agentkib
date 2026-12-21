@@ -10,6 +10,7 @@ import {
 } from "./antigravity-config-options";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { traceAntigravityFrame } from "./admission-trace";
+import { traceAntigravityApprovalRequested } from "./approval-trace";
 import { safeWebField, projectPermissionToolCall, visible } from "./runner-permission";
 import { AntigravityRunnerUpdates } from "./runner-updates";
 import type { AntigravitySharedProcess } from "./shared-process";
@@ -1363,6 +1364,7 @@ export class AntigravityManagedRunner {
       availableDecisions: usable.map(({ optionId }) => optionId),
     });
     this.#status = "waiting-approval";
+    traceAntigravityApprovalRequested(request);
     this.#promptActivity?.waitingForApproval(key, request.toolCall);
   }
 

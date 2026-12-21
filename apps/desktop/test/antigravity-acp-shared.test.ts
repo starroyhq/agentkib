@@ -9,6 +9,7 @@ import { PassThrough, Writable } from "node:stream";
 import { onTestFinished, expect, it, vi } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import { traceAntigravityFrame } from "../../../packages/backend/src/agents/antigravity/admission-trace";
+import { traceAntigravityApprovalRequested } from "../../../packages/backend/src/agents/antigravity/approval-trace";
 import {
   AntigravityAcp,
   type AcpId,
@@ -80,7 +81,17 @@ function peer(
       await client.nextEvent();
     }
   };
-  return { client, frames, reply, refuse, update, permission, send, start };
+  return {
+    client,
+    frames,
+    reply,
+    refuse,
+    update,
+    permission,
+    send,
+    start,
+    endInput: () => reader.end(),
+  };
 }
 
 it("keeps two prompts live, queues a third and settles in response-id order", async () => {
@@ -150,6 +161,74 @@ it("keeps management and prompt evidence linked to the initiating request across
   expect(raw).not.toContain("private fixture input");
   expect(raw).not.toContain("fixture blocked the native write");
 });
+
+it.each(["cancelled", "closed", "disconnected", "timed-out"] as const)(
+  "traces the verified approval boundary %s once",
+  async (phase) => {
+    const root = await mkdtemp(path.join(tmpdir(), "ak-agy-approval-trace-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const pausedWrite = Promise.withResolvers<void>();
+    const f = peer({
+      onWrite(frame) {
+        if (phase === "timed-out" && frame.id === "synthetic-blocked") return pausedWrite.promise;
+      },
+    });
+    await f.start("A");
+    await f.client.prompt("A", "synthetic private prompt");
+    const diagnostics = startLocalRuntimeDiagnostics(root);
+    const request = async (id: string) => {
+      f.update("A", "tool_call", { toolCallId: id });
+      await f.client.nextEvent();
+      f.permission(id, "A", id);
+      const event = await f.client.nextEvent();
+      if (event?.type !== "permission") throw new Error("Expected a permission request");
+      traceAntigravityApprovalRequested(event.request);
+      traceAntigravityApprovalRequested(event.request);
+    };
+    try {
+      await request("synthetic-blocked");
+      switch (phase) {
+        case "cancelled":
+          await f.client.cancel("A");
+          break;
+        case "closed":
+          f.client.shutdown();
+          break;
+        case "disconnected":
+          f.endInput();
+          expect(await f.client.nextEvent()).toMatchObject({
+            type: "request-unknown",
+            reason: "connection",
+          });
+          break;
+        case "timed-out":
+          await request("synthetic-neighbor");
+          await expect(f.client.respondPermission("synthetic-blocked", "allow")).rejects.toThrow(
+            "timed out",
+          );
+          break;
+      }
+      // Cleanup after a terminal observation must not write another row.
+      f.client.shutdown();
+    } finally {
+      pausedWrite.resolve();
+      await diagnostics.close();
+    }
+    const raw = await readFile(localRuntimeTracePaths(root)[0]!, "utf8");
+    const phases = raw
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter(({ kind }) => kind === "antigravity-approval");
+    expect(phases).toEqual(
+      (phase === "timed-out"
+        ? ["requested", "requested", "timed-out", "disconnected"]
+        : ["requested", phase]
+      ).map((phase) => ({ v: 1, at: expect.any(Number), kind: "antigravity-approval", phase })),
+    );
+    expect(raw).not.toMatch(/synthetic-(blocked|neighbor)|synthetic private prompt/);
+  },
+);
 
 it("records a sent default-library prompt as unconfirmed when ACP disconnects", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "ak-agy-default-disconnect-"));

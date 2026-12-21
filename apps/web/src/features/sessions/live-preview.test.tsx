@@ -282,7 +282,7 @@ describe("the web preview in a browser", () => {
       within(tabs)
         .getAllByRole("tab")
         .map((tab) => tab.textContent),
-    ).toEqual([files.artifacts, files.files, files.diff, files.preview]);
+    ).toEqual([files.artifactsShort, files.filesShort, files.diffShort, files.previewShort]);
     fireEvent.click(within(tabs).getByRole("tab", { name: files.preview }));
     expect(await screen.findByRole("button", { name: "localhost:5173/app" })).toBeVisible();
     unmount();

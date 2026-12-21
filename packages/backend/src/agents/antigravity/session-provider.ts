@@ -831,23 +831,20 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     id: string,
     workspaceId: string,
     assigned: () => boolean,
-    mode?: "recheck",
+    recheck?: Parameters<typeof recheckColdAntigravityWorker>[4],
   ) {
-    const run = mode === "recheck" ? recheckColdAntigravityWorker : recoverColdAntigravityWorker;
-    return run(
-      {
-        host: this.host,
-        targets: this.#targets,
-        shared: this.#shared,
-        attachments: this.#attachments,
-        enabled: () => this.acpEnabled && !this.#deletion.active(id),
-        connect: (target, revision, verify) =>
-          this.#connectRunner(id, target, revision, null, undefined, undefined, verify),
-      },
-      id,
-      workspaceId,
-      assigned,
-    );
+    const recovery: Parameters<typeof recoverColdAntigravityWorker>[0] = {
+      host: this.host,
+      targets: this.#targets,
+      shared: this.#shared,
+      attachments: this.#attachments,
+      enabled: () => this.acpEnabled && !this.#deletion.active(id),
+      connect: (target, revision, verify) =>
+        this.#connectRunner(id, target, revision, null, undefined, undefined, verify),
+    };
+    return recheck
+      ? recheckColdAntigravityWorker(recovery, id, workspaceId, assigned, recheck)
+      : recoverColdAntigravityWorker(recovery, id, workspaceId, assigned);
   }
   async workerEvents(sessionId: string, limit: number): Promise<Record<string, unknown>[] | null> {
     try {

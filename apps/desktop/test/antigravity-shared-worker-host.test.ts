@@ -5074,6 +5074,7 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
     if (binding.status !== "active") throw new Error("fixture binding missing");
     const leadId = "fixture-p0-lead";
     const oldRequestId = randomUUID();
+    const otherDeviceRequestId = randomUUID();
     const orchestration = (web: WebReadRequests) => {
       const provider = web.antigravitySessionProvider();
       return new OrchestrationService(
@@ -5123,24 +5124,28 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
         accepted: true,
       });
       if (state === "legacy send") {
-        const requestId = oldRequestId;
         const runtimeBootId = f.web.antigravitySessionProvider().host.runtimeBootId;
-        expect(
-          claimManagedCommand(f.data, requestId, sessionId, requestId, deviceId, {
-            operation: "send",
-            workspaceId,
+        for (const [requestId, origin] of [
+          [oldRequestId, "agentkib-local-owner"],
+          [otherDeviceRequestId, "other-device"],
+        ]) {
+          expect(
+            claimManagedCommand(f.data, requestId, sessionId, requestId, origin, {
+              operation: "send",
+              workspaceId,
+              runtimeBootId,
+              executionMode: "antigravity-acp-managed",
+            }),
+          ).toBeNull();
+          dispatchManagedCommand(f.data, requestId);
+          finishManagedCommand(f.data, requestId, {
+            requestId,
+            sessionId,
             runtimeBootId,
-            executionMode: "antigravity-acp-managed",
-          }),
-        ).toBeNull();
-        dispatchManagedCommand(f.data, requestId);
-        finishManagedCommand(f.data, requestId, {
-          requestId,
-          sessionId,
-          runtimeBootId,
-          accepted: true,
-          completed: false,
-        });
+            accepted: true,
+            completed: false,
+          });
+        }
       }
     } finally {
       await warm.close();
@@ -5189,9 +5194,28 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
             }
           : { reason: "slot-startup-unverified" };
       try {
-        const result = { status: "blocked", blocker: expected };
+        const result = await check();
+        expect(result).toMatchObject({ status: "blocked", blocker: expected });
         expect(await check()).toEqual(result);
-        expect(await check()).toEqual(result);
+        if (state === "legacy send") {
+          expect(result).toMatchObject({
+            evidence: {
+              status: "readable",
+              blockers: expect.arrayContaining([
+                expect.objectContaining({
+                  acceptance: "accepted",
+                  receiptRequestId: oldRequestId,
+                  missing: expect.arrayContaining([
+                    "execution-identity",
+                    "descendant-write-rights",
+                    "resume-no-revival",
+                  ]),
+                }),
+              ]),
+            },
+          });
+          expect(JSON.stringify(result)).not.toContain(otherDeviceRequestId);
+        }
       } finally {
         await diagnostics.close();
       }

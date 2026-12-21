@@ -46,7 +46,7 @@ export type AntigravityUpgradeBlockers =
       problem: "binding-unverified" | "assignment-unverified" | "ledger-unavailable";
     } & BlockerDetails);
 
-type Scope = {
+export type AntigravityUpgradeBlockerScope = {
   assignment?: { leadId: string; laneId: string };
   /** Only pass the authenticated caller's device when it is allowed to read original receipts. */
   receiptDeviceId?: string;
@@ -149,7 +149,7 @@ function contradictsBinding(evidence: JsonRecord | undefined, binding: ManagedBi
   );
 }
 
-function classify(row: Row, binding: ManagedBinding, scope: Scope) {
+function classify(row: Row, binding: ManagedBinding, scope: AntigravityUpgradeBlockerScope) {
   const evidence = parseRecord(row.evidence);
   const result = parseRecord(row.result);
   const operation =
@@ -269,7 +269,7 @@ function inspect(
   database: DatabaseSync,
   host: Host,
   binding: ManagedBinding,
-  scope: Scope,
+  scope: AntigravityUpgradeBlockerScope,
 ): AntigravityUpgradeBlockers {
   const current = readManagedBindingFrom(database, binding);
   if (current.status !== "active" || !isDeepStrictEqual(current.binding, binding))
@@ -310,7 +310,7 @@ function inspect(
 export function readAntigravityUpgradeBlockers(
   host: Host,
   binding: ManagedBinding,
-  scope: Scope = {},
+  scope: AntigravityUpgradeBlockerScope = {},
 ): AntigravityUpgradeBlockers {
   const parsed = managedBindingRowSchema.safeParse(binding);
   if (

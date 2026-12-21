@@ -90,7 +90,10 @@ export async function recheckLocalWorker(
   if (!assigned()) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
   const provider = host.lanes.workerRecovery?.[lane.agent ?? "codex"];
   if (!provider) return { status: "unsupported" } as const;
-  const result = await provider(sessionId, lane.workspaceId, assigned, "recheck");
+  const result = await provider(sessionId, lane.workspaceId, assigned, {
+    assignment: { leadId: lead.sessionId, laneId: lane.id },
+    receiptDeviceId: scope.deviceId,
+  });
   if (!assigned()) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
   return typeof result === "boolean" ? ({ status: "unsupported" } as const) : result;
 }

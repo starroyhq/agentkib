@@ -1,3 +1,5 @@
+import type { AntigravityUpgradeBlockers } from "../agents/antigravity/upgrade-blocker-evidence";
+
 export const antigravityRecoveryBlockReasons = [
   "binding-unverified",
   "native-store-unverified",
@@ -18,5 +20,9 @@ export type AntigravityRecoveryBlocker = {
 };
 
 export type AntigravityRecoveryCheck =
-  | { status: "blocked"; blocker: AntigravityRecoveryBlocker }
+  | {
+      status: "blocked";
+      blocker: AntigravityRecoveryBlocker;
+      evidence?: AntigravityUpgradeBlockers;
+    }
   | { status: "verified"; attachment: "resident" | "eligible-for-recovery" };

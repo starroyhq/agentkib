@@ -6,6 +6,10 @@ import type { AntigravitySessionHost } from "./session-host";
 import type { AntigravityTargets, AntigravityRunnerRecord, LookupTarget } from "./session-target";
 import type { AntigravitySharedBindings } from "./shared-binding";
 import { antigravityResumeBlocker, antigravityUpgradeBlocker } from "./upgrade-work";
+import {
+  readAntigravityUpgradeBlockers,
+  type AntigravityUpgradeBlockerScope,
+} from "./upgrade-blocker-evidence";
 import type {
   AntigravityRecoveryBlocker,
   AntigravityRecoveryCheck,
@@ -138,17 +142,53 @@ function inspectRecovery(
 
 /** An explicit evidence query; even a verified result writes no management or business frame. */
 export function recheckColdAntigravityWorker(
-  ...args: Parameters<typeof inspectRecovery>
+  recovery: Parameters<typeof inspectRecovery>[0],
+  sessionId: string,
+  workspaceId: string,
+  assigned: () => boolean,
+  scope: AntigravityUpgradeBlockerScope,
 ): AntigravityRecoveryCheck {
   const started = performance.now();
-  const result = inspectRecovery(...args);
+  const result = inspectRecovery(recovery, sessionId, workspaceId, assigned);
   if (result.status === "blocked") {
     traceAntigravityRecoveryBlocker(
       { stage: "recovery-recheck", result: result.blocker.reason },
       result.blocker,
       started,
     );
-    return result;
+    const { reason, blockingRequestId, outcomeUnconfirmed } = result.blocker;
+    const safe = {
+      status: "blocked" as const,
+      blocker: { reason, ...(outcomeUnconfirmed && { outcomeUnconfirmed }) },
+    };
+    if (
+      ![
+        "old-binding-unverified",
+        "old-outcome-unconfirmed",
+        "derived-work-unverified",
+        "first-write-unverified",
+        "ledger-unavailable",
+      ].includes(reason)
+    )
+      return safe;
+    try {
+      if (!assigned()) return blocked("binding-unverified");
+      const target = recovery.targets.boundRecoveryTarget(sessionId, workspaceId);
+      const evidence = readAntigravityUpgradeBlockers(recovery.host, target.binding, scope);
+      const receiptAllowed =
+        !!blockingRequestId &&
+        evidence.blockers.some((row) => row.receiptRequestId === blockingRequestId);
+      return {
+        ...safe,
+        blocker: {
+          ...safe.blocker,
+          ...(receiptAllowed && blockingRequestId && { blockingRequestId }),
+        },
+        evidence,
+      };
+    } catch {
+      return safe;
+    }
   }
   traceAntigravityAdmission({ stage: "recovery-recheck", result: "verified" }, started);
   return result.status === "cold"

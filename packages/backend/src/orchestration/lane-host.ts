@@ -1,3 +1,4 @@
+import type { AntigravityUpgradeBlockerScope } from "../agents/antigravity/upgrade-blocker-evidence";
 import type { AntigravityRecoveryCheck } from "../sessions/antigravity-recovery-evidence";
 import type { ProjectAgentUrgentTodo } from "@agentkib/runtime-protocol";
 import type { ProviderRoleFacts, ProviderRolePurpose } from "../agents/project-agent-role-adapters";
@@ -136,7 +137,7 @@ export type LaneHost = {
         id: string,
         workspaceId: string,
         assigned: () => boolean,
-        mode?: "recheck",
+        recheck?: AntigravityUpgradeBlockerScope,
       ) => Promise<boolean | AntigravityRecoveryCheck>
     >
   >;

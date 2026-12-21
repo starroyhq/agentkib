@@ -1,3 +1,4 @@
+import { ColdWorkerRecovery } from "./orchestration/cold-worker-recovery";
 import {
   needsColdCodexProof,
   recoverCodexLeadQuota,
@@ -1259,6 +1260,7 @@ export class OrchestrationService {
     this.delegationChanged();
   }
 
+  readonly #coldWorkerRecovery = new ColdWorkerRecovery();
   #scanWorkers(now: number): Promise<void> {
     const previousSamples = this.#missingTerminalSamples;
     this.#missingTerminalSamples = new Map();
@@ -1266,6 +1268,7 @@ export class OrchestrationService {
       {
         registry: this.registry,
         lanes: this.lanes,
+        coldRecovery: this.#coldWorkerRecovery,
         watch: this.#workerWatch,
         quota: this.#quotaReports,
         samples: this.#workerSamples,

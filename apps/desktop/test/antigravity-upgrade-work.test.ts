@@ -126,3 +126,30 @@ it("does not treat a current-boot command as upgrade work", () => {
   dispatchManagedCommand(f.dataDir, requestId);
   expect(hasAntigravityUpgradeWork(f.host, f.binding)).toBe(false);
 });
+
+it.each(["exact", "wrong boot", "wrong target", "wrong request", "native start"] as const)(
+  "admits only a verified zero-write claim across boots (%s)",
+  (proof) => {
+    const f = fixture();
+    const requestId = randomUUID();
+    const evidence = {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      runtimeBootId: "old-boot",
+      workspaceId: f.binding.workspaceId,
+      ...(proof === "native start" && { turnId: "native-turn" }),
+    };
+    expect(
+      claimManagedCommand(f.dataDir, requestId, f.binding.sessionId, requestId, "device", evidence),
+    ).toBeNull();
+    finishManagedCommand(f.dataDir, requestId, {
+      requestId: proof === "wrong request" ? randomUUID() : requestId,
+      sessionId: proof === "wrong target" ? "other-target" : f.binding.sessionId,
+      runtimeBootId: proof === "wrong boot" ? "other-boot" : evidence.runtimeBootId,
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(hasAntigravityUpgradeWork(f.host, f.binding)).toBe(proof !== "exact");
+  },
+);

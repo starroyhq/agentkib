@@ -70,7 +70,11 @@ import {
   connectAntigravityWithLease,
   recoverUnboundAntigravityHistory,
 } from "./session-lease";
-import { antigravityLiveState, projectAntigravityQuery } from "./control-capabilities";
+import {
+  antigravityContinuation,
+  antigravityLiveState,
+  projectAntigravityQuery,
+} from "./control-capabilities";
 import { AntigravityListRecovery } from "./list-recovery";
 import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
@@ -82,6 +86,8 @@ import { claimAntigravityControl, settleAntigravityControlRefusal } from "./cont
 import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
 import { settleAntigravityUpgradeRefusal } from "./upgrade-refusal";
 import { antigravityActivityWriter } from "./managed-activity";
+import { recoverColdAntigravityWorker } from "./cold-worker-recovery";
+import { recordAntigravityPromptTerminal } from "./prompt-terminal";
 import {
   AntigravityTargets,
   currentRunner,
@@ -512,7 +518,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           claim.dispatch(record!);
           dispatched = true;
         },
-        binding ? { requestId: request.requestId, accepted: firstSend } : undefined,
+        binding
+          ? {
+              requestId: request.requestId,
+              accepted: firstSend,
+              onNativeTerminal: (terminal) => claim.terminal(record!, terminal),
+            }
+          : undefined,
       );
       void this.#observeDispatch(record);
       // Antigravity lists a session once it has a message; index it so that its ID resolves.
@@ -548,7 +560,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             : error instanceof Error
               ? error.message
               : "control-preflight-rejected";
-        return claim.settle("prepared", result("not-dispatched", { reason })) ?? unconfirmed();
+        const refused = result("not-dispatched", { reason });
+        return (
+          (record?.binding
+            ? claim.settleBeforeFirstPrompt(refused, record)
+            : claim.settle("prepared", refused)) ?? unconfirmed()
+        );
       }
       return unconfirmed();
     } finally {
@@ -810,6 +827,22 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       },
     });
   }
+  recoverAssignedWorker(sessionId: string, workspaceId: string, assigned: () => boolean) {
+    return recoverColdAntigravityWorker(
+      {
+        host: this.host,
+        targets: this.#targets,
+        shared: this.#shared,
+        attachments: this.#attachments,
+        enabled: () => this.acpEnabled && !this.#deletion.active(sessionId),
+        connect: (target, revision, verify) =>
+          this.#connectRunner(sessionId, target, revision, null, undefined, undefined, verify),
+      },
+      sessionId,
+      workspaceId,
+      assigned,
+    );
+  }
   /** Read visible replies not yet persisted by ACP without starting a second transport. */
   async workerEvents(sessionId: string, limit: number): Promise<Record<string, unknown>[] | null> {
     try {
@@ -948,6 +981,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     leadTools: LeadToolRegistration | null,
     verifyRepair?: RepairCheck,
     attachmentAuthority?: () => void,
+    verifyColdRecovery?: () => void,
   ): Promise<AntigravityRunnerRecord> {
     const {
       nativeId,
@@ -970,6 +1004,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
     const verifyAttachment = () => {
+      verifyColdRecovery?.();
       this.#targets.verifyBinding(sessionId, target);
       if (binding) assertAntigravityUpgradeAdmission(this.host, binding);
       if (this.host.launchRevision?.() !== launchRevision)
@@ -1000,6 +1035,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       nativeId,
       { ...process.env, ...this.host.environment },
       (type, payload, live) => {
+        if (verifyColdRecovery && !record) return;
         const current = { ...live, sessionId, runtimeBootId: this.host.runtimeBootId, workspaceId };
         const eventPayload = isObject(payload.live) ? { ...payload, live: current } : payload;
         this.host.publishConversationEvent?.(sessionId, type, eventPayload, current);
@@ -1013,6 +1049,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         leadTools: leadTools ?? undefined,
         config: this.#settings.saved(nativeId),
         confirmSettings: true,
+        reuseSharedProcess: verifyColdRecovery !== undefined,
+        verifySharedSettingsWithoutWrites: verifyColdRecovery !== undefined,
         verifyManagedWrite: target.binding ? verifyManagedWrite : undefined,
         canRetireForLogin: () =>
           this.#attachments.get(sessionId) === record &&
@@ -1037,6 +1075,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     );
     try {
       await this.#checkWritable(true, shared);
+      runner.verifyRecoveryLease();
       const idleCliVersion = verifyAttachment();
       record = {
         nativeId,
@@ -1052,12 +1091,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         settingsScope: randomUUID(),
         launchRevision,
       };
-      this.#settings.save(nativeId, runner.confirmedSettings);
+      if (!verifyColdRecovery) this.#settings.save(nativeId, runner.confirmedSettings);
       this.#attachments.register(sessionId, record);
       this.#observeActivity(record);
+      if (verifyColdRecovery)
+        this.host.publishConversationEvent?.(sessionId, "invalidate", {
+          domains: ["capabilities", "settings"],
+        });
       return record;
     } catch (error) {
-      if (!verifyRepair) runner.close();
+      if (verifyColdRecovery) void runner.closeShared(verifyAttachment).catch(() => undefined);
+      else if (!verifyRepair) runner.close();
       throw error;
     }
   }
@@ -1285,6 +1329,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             requestId: request.requestId,
             accepted: sendAccepted,
             queued,
+            onNativeTerminal: (terminal) =>
+              recordAntigravityPromptTerminal(
+                this.host.dataDir,
+                { ...identity, evidence: JSON.stringify(identity.evidence) },
+                record,
+                terminal,
+              ),
             onNativeUserMessage: (id) =>
               anchorWorkerReportMessage(this.host.dataDir, request.sessionId, request.requestId, {
                 type: "native-message",
@@ -1438,35 +1489,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       return result;
     }
   }
-  /**
-   * An Antigravity row of the catalog while AgentKib holds the session's ACP runner, as for
-   * Devin: its turns run in the `antigravity` process AgentKib started, which quitting ends. A
-   * turn waiting for a permission waits for the person, as a Codex approval does.
-   */
   continuation<T extends { id: string }>(session: T): T {
-    const live = this.#attachments.get(session.id)?.runner.snapshot();
-    if (!live) return session;
-    const status =
-      live.status === "running"
-        ? "running"
-        : live.status === "waiting-approval"
-          ? "awaiting-approval"
-          : live.status === "outcome-unknown"
-            ? "outcome-unknown"
-            : "idle";
-    return {
-      ...session,
-      continuation: {
-        status,
-        executionLocation: "agentkib",
-        ownershipReason: null,
-        reason:
-          status === "outcome-unknown"
-            ? "control-outcome-unconfirmed"
-            : typeof live.reason === "string"
-              ? live.reason
-              : null,
-      },
-    };
+    return antigravityContinuation(session, this.#attachments.get(session.id)?.runner.snapshot());
   }
 }

@@ -48,6 +48,7 @@ import { sanitizeHandoffExport } from "../../session-handoff";
 import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravity-sessions";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
+import type { AntigravityPromptTerminal } from "./prompt-terminal";
 
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
@@ -77,6 +78,7 @@ type ReportableSend = {
   requestId: string;
   accepted: Promise<boolean>;
   onNativeUserMessage?: (id: string) => void;
+  onNativeTerminal?: (terminal: AntigravityPromptTerminal) => void;
 };
 type AntigravityTurnObserver = {
   started?(requestId: string): void;
@@ -95,6 +97,9 @@ export type AntigravityAttachOptions = {
   verifyManagedWrite?(operation: "attach" | "settings"): void;
   lease?: { transfer(): void; release(): void };
   shared?: { owner: AntigravitySharedProcess; slotId?: string };
+  /** Recovery may resume the verified resident transport without starting an ACP process. */
+  reuseSharedProcess?: boolean;
+  verifySharedSettingsWithoutWrites?: boolean;
   /** The Project Agent MCP tools registered for this session, if any. */
   leadTools?: LeadToolRegistration;
   /** Start a new session with `session/new` instead of resuming one. */
@@ -326,7 +331,12 @@ export class AntigravityManagedRunner {
     const attached = await (
       options.create
         ? shared.owner.create(target)
-        : shared.owner.connect({ ...target, nativeId, slotId: shared.slotId })
+        : shared.owner.connect({
+            ...target,
+            nativeId,
+            slotId: shared.slotId,
+            reuseOnly: options.reuseSharedProcess,
+          })
     ).catch((error: unknown) => {
       const code = (error as { code?: unknown })?.code;
       const reason =
@@ -361,7 +371,9 @@ export class AntigravityManagedRunner {
       options.lease.transfer();
     }
     try {
+      attached.verifyLease?.();
       await options.beforeConfigure?.(runner.sessionId);
+      attached.verifyLease?.();
       await runner.#initializeSession(
         attached.configuration,
         initialRevision,
@@ -389,7 +401,9 @@ export class AntigravityManagedRunner {
     const settings = options.confirmSettings
       ? this.#attachmentSettings(options.config)
       : (options.config ?? {});
-    for (const [id, value] of antigravitySettingsInOrder(settings)) {
+    for (const [id, value] of antigravitySettingsInOrder(
+      options.verifySharedSettingsWithoutWrites ? {} : settings,
+    )) {
       const verify = options.create && id === "mode";
       const restore = options.confirmSettings && !options.create && options.config?.[id];
       if (options.create && options.confirmSettings && id === "thought_level") {
@@ -418,7 +432,7 @@ export class AntigravityManagedRunner {
       if (verify && this.option("mode") !== value) throw new Error("create-permission-unconfirmed");
     }
     if (options.confirmSettings) {
-      this.#verifySettings(settings);
+      this.#verifySettings(settings, !options.verifySharedSettingsWithoutWrites);
       this.#expectedSettings = settings;
     }
     this.#onIdle = options.onIdle;
@@ -449,6 +463,9 @@ export class AntigravityManagedRunner {
 
   get sharedLease() {
     return this.#shared?.lease;
+  }
+  verifyRecoveryLease(): void {
+    this.#shared?.verifyLease?.();
   }
 
   ownSharedLease(release: () => void) {
@@ -622,9 +639,9 @@ export class AntigravityManagedRunner {
     return { model, mode, ...config };
   }
 
-  #verifySettings(expected: Record<string, string>): void {
+  #verifySettings(expected: Record<string, string>, closeOnMismatch = true): void {
     if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) return;
-    this.close();
+    if (closeOnMismatch) this.close();
     throw new AcpUndispatchedError("session-unavailable");
   }
 
@@ -1124,9 +1141,12 @@ export class AntigravityManagedRunner {
           const replyText = Array.from(this.#messageText.values()).at(-1) ?? null;
           const terminalOutcome = outcome,
             endedAt = Date.now();
+          const terminalId = this.#completedTurn;
           const nativeUserMessage = turn.prompt?.match();
           void turn.accepted.then(async (accepted) => {
             if (!accepted) return;
+            if (terminalId)
+              turn.onNativeTerminal?.({ rpcId: terminalId, outcome: terminalOutcome, at: endedAt });
             if (nativeUserMessage)
               turn.onNativeUserMessage?.(antigravityAcpReportProof(nativeUserMessage));
             if (replyText !== null && observer)

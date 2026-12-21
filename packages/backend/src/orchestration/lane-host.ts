@@ -128,6 +128,12 @@ export type LaneHost = {
       (sessionId: string, workspaceId: string, limit: number) => WorkerReadSnapshot | undefined
     >
   >;
+  workerRecovery?: Partial<
+    Record<
+      LaneAgent,
+      (id: string, workspaceId: string, assigned: () => boolean) => Promise<boolean>
+    >
+  >;
   /** The same typed settings read and control used by the conversation model picker. */
   sessionSettings?(value: Record<string, unknown>): Promise<unknown>;
   /** Only a Worker tool may wait for a cold model catalog. */

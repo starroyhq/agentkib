@@ -3,12 +3,20 @@ import { withManagedLedgerReader } from "../../managed-ledger";
 import { hasWorkerTasksTable } from "../../orchestration-turn-sources";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { AcpUndispatchedError } from "./antigravity-acp";
-
-const EXECUTION_MODE = "antigravity-acp-managed";
+import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
+import { isRecord } from "./antigravity-frame-value";
+import { isSerialQueueControl } from "../../sessions/serial-session-queue";
 
 type Host = { dataDir: string; runtimeBootId: string };
 
 type JsonRecord = Record<string, unknown>;
+type CommandRow = {
+  request_id: string;
+  session_id: string;
+  phase: string;
+  evidence: string | null;
+  result: string | null;
+};
 
 function record(value: string | null): JsonRecord | undefined {
   if (!value) return;
@@ -34,6 +42,26 @@ function isCompleted(result: JsonRecord | undefined) {
   return result?.accepted === true && result.completed === true;
 }
 
+function verifiedZeroWrite(
+  row: CommandRow,
+  evidence: JsonRecord,
+  result: JsonRecord | undefined,
+  sessionId: string | undefined,
+) {
+  return (
+    row.phase === "resolved" &&
+    isSettledWithoutWrite(result) &&
+    result?.requestId === row.request_id &&
+    result.sessionId === sessionId &&
+    typeof evidence.runtimeBootId === "string" &&
+    evidence.runtimeBootId.length > 0 &&
+    result.runtimeBootId === evidence.runtimeBootId &&
+    evidence.nativeMessageId == null &&
+    evidence.nativeRequestId == null &&
+    evidence.turnId == null
+  );
+}
+
 function validBindingEvidence(evidence: JsonRecord, binding: ManagedBinding) {
   if (evidence.operation === "create" && evidence.nativeId === undefined) return true;
   const lease = evidence.agyLease;
@@ -45,13 +73,14 @@ function validBindingEvidence(evidence: JsonRecord, binding: ManagedBinding) {
   )
     return false;
   const row = lease as Record<string, unknown>;
-  return row.bindingHostId === binding.hostId && row.slotId === binding.slotId;
+  return (
+    row.bindingHostId === binding.hostId &&
+    row.slotId === binding.slotId &&
+    (row.bindingCreatedAt === undefined || row.bindingCreatedAt === binding.createdAt)
+  );
 }
 
-function commandTargetsBinding(
-  row: { session_id: string; evidence: string | null; result: string | null },
-  binding: ManagedBinding,
-) {
+function commandTargetsBinding(row: CommandRow, binding: ManagedBinding) {
   const evidence = record(row.evidence);
   const result = record(row.result);
   const sessionMatches =
@@ -67,6 +96,28 @@ function commandTargetsBinding(
   if (!evidence || evidence.executionMode !== EXECUTION_MODE) return;
   if (evidence.workspaceId !== binding.workspaceId) return;
   return { evidence, result, valid: validBindingEvidence(evidence, binding) };
+}
+
+function bindingCommands(database: DatabaseSync, binding: ManagedBinding) {
+  return database
+    .prepare(
+      `SELECT request_id, session_id, phase, evidence, result
+         FROM managed_commands
+         WHERE session_id=? OR session_id LIKE 'antigravity-create:%'`,
+    )
+    .iterate(binding.sessionId) as Iterable<CommandRow>;
+}
+
+function isQueueBookkeeping(row: CommandRow, evidence: JsonRecord, result: JsonRecord | undefined) {
+  // A queued draft can survive recovery. Its native dispatch has a separate send claim.
+  return (
+    row.phase === "resolved" &&
+    isSerialQueueControl(evidence.operation) &&
+    result?.accepted === true &&
+    result.controlOutcome !== "unknown" &&
+    evidence.nativeMessageId == null &&
+    evidence.turnId == null
+  );
 }
 
 function oldCommandIsUnsettled(
@@ -86,7 +137,7 @@ function oldCommandIsUnsettled(
 function legacyCompatibilityDerivedTask(
   database: DatabaseSync,
   binding: ManagedBinding,
-  runtimeBootId: string,
+  runtimeBootId?: string,
 ) {
   if (!hasWorkerTasksTable(database)) return false;
   const rows = database
@@ -110,8 +161,9 @@ function legacyCompatibilityDerivedTask(
   }>;
   return rows.some((row) => {
     const evidence = record(row.evidence ?? null);
+    if (runtimeBootId === undefined && (!evidence || row.turnId)) return true;
     if (!evidence || evidence.executionMode !== EXECUTION_MODE) return false;
-    if (evidence.runtimeBootId === runtimeBootId) return false;
+    if (runtimeBootId !== undefined && evidence.runtimeBootId === runtimeBootId) return false;
     if (row.phase === "dispatched" || row.turnId) return true;
     return !isSettledWithoutWrite(record(row.result ?? null));
   });
@@ -128,30 +180,24 @@ export function hasAntigravityUpgradeWork(host: Host, binding: ManagedBinding): 
       withManagedLedgerReader(
         host.dataDir,
         (database) => {
-          const rows = database
-            .prepare(
-              `SELECT session_id, phase, evidence, result
-             FROM managed_commands
-             WHERE session_id=? OR session_id LIKE 'antigravity-create:%'`,
+          for (const row of bindingCommands(database, binding)) {
+            const matched = commandTargetsBinding(row, binding);
+            if (!matched || matched.evidence.runtimeBootId === host.runtimeBootId) continue;
+            const { evidence, result, valid } = matched;
+            if (isQueueBookkeeping(row, evidence, result)) continue;
+            // An early upgrade refusal settles before a runner/lease can be obtained.
+            // Only an exact no-write receipt with no conflicting native identity can clear it.
+            if (
+              !valid &&
+              ["send", "settings"].includes(String(evidence.operation)) &&
+              evidence.nativeId === undefined &&
+              evidence.agyLease === undefined &&
+              !isRecord(evidence.agyPromptTerminal) &&
+              verifiedZeroWrite(row, evidence, result, binding.sessionId)
             )
-            .all(binding.sessionId) as Array<{
-            session_id: string;
-            phase: string;
-            evidence: string | null;
-            result: string | null;
-          }>;
-          if (
-            rows.some((row) => {
-              const matched = commandTargetsBinding(row, binding);
-              if (matched === undefined) return false;
-              const old = oldCommandIsUnsettled(row, host.runtimeBootId);
-              return (
-                old ||
-                (!matched.valid && record(row.evidence)?.runtimeBootId !== host.runtimeBootId)
-              );
-            })
-          )
-            return true;
+              continue;
+            if (!valid || oldCommandIsUnsettled(row, host.runtimeBootId)) return true;
+          }
           return legacyCompatibilityDerivedTask(database, binding, host.runtimeBootId);
         },
         "no-wait",
@@ -159,6 +205,68 @@ export function hasAntigravityUpgradeWork(host: Host, binding: ManagedBinding): 
     );
   } catch {
     return true;
+  }
+}
+
+/** A pre-prompt create receipt proves absence of old prompt work for this target only. */
+export function hasSafeAntigravityResume(
+  host: Host,
+  binding: ManagedBinding,
+  cliDatabaseIdentity: string,
+): boolean {
+  try {
+    return (
+      withManagedLedgerReader(
+        host.dataDir,
+        (database) => {
+          let createdWithoutPrompt = false;
+          for (const row of bindingCommands(database, binding)) {
+            const matched = commandTargetsBinding(row, binding);
+            if (!matched) {
+              if (row.session_id === binding.sessionId) return false;
+              continue;
+            }
+            const { evidence, result, valid } = matched;
+            if (isQueueBookkeeping(row, evidence, result)) continue;
+            if (
+              evidence.operation === "create" &&
+              evidence.agyCreateSessionId !== binding.sessionId
+            ) {
+              // Another create's no-write receipt has no bearing on this session.
+              if (row.phase === "resolved" && isSettledWithoutWrite(result)) continue;
+              return false;
+            }
+            if (
+              !verifiedZeroWrite(
+                row,
+                evidence,
+                result,
+                evidence.operation === "create" ? undefined : binding.sessionId,
+              )
+            )
+              return false;
+            if (!valid && (evidence.nativeId !== undefined || evidence.agyLease !== undefined))
+              return false;
+            if (evidence.operation === "create") {
+              const lease = isRecord(evidence.agyLease) ? evidence.agyLease : undefined;
+              const proven =
+                !!lease &&
+                valid &&
+                lease.bindingCreatedAt === binding.createdAt &&
+                evidence.cliDatabaseIdentity === cliDatabaseIdentity &&
+                row.session_id === `antigravity-create:${row.request_id}` &&
+                evidence.agyFirstPromptWritten === false;
+              if (!proven || createdWithoutPrompt) return false;
+              createdWithoutPrompt = true;
+            }
+          }
+          return createdWithoutPrompt && !legacyCompatibilityDerivedTask(database, binding);
+        },
+        "no-wait",
+      ) === true
+    );
+  } catch {
+    return false;
   }
 }
 

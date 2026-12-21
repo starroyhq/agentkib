@@ -358,6 +358,8 @@ const antigravityAdmissionResults = {
   "management-frame": ["not-written", "possibly-written", "acknowledged", "unconfirmed"],
   "business-frame": ["not-written", "possibly-written", "acknowledged", "unconfirmed"],
   recovery: ["resumed", "refused", "unconfirmed"],
+  "prompt-terminal": ["recorded", "unverified"],
+  "cold-recovery": ["resumed", "unverified", "startup-unverified"],
   "initial-live": ["read", "refused"],
   eligibility: ["ready", "refused"],
   "dispatch-check": ["ready", "refused", "skipped"],

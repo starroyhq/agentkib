@@ -89,6 +89,7 @@ type Attach = {
   mcpServers?: AcpMcpServer[];
   beforeDispatch?: () => void;
   onEvent: (event: AcpEvent) => void;
+  reuseOnly?: boolean;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
 
@@ -263,7 +264,9 @@ export class AntigravitySharedProcess {
   }
 
   async connect(target: Attach) {
-    const connection = await this.#connection(target.slotId);
+    const connection = target.reuseOnly ? this.#current : await this.#connection(target.slotId);
+    if (!connection || (target.reuseOnly && !this.recoveryTransportAvailable))
+      throw new AcpUndispatchedError("session-not-running");
     if (target.slotId !== undefined && target.slotId !== connection.lease.slotId)
       throw unavailable();
     return this.#operation(connection, async () => {
@@ -283,14 +286,35 @@ export class AntigravitySharedProcess {
           connection,
           target.nativeId,
           reference,
-          target.beforeDispatch,
+          target.reuseOnly
+            ? () => this.#withRecoveryWrite(connection, target.beforeDispatch)
+            : target.beforeDispatch,
         );
-        return this.#reference(connection, target.nativeId, reference, configuration);
+        return this.#reference(
+          connection,
+          target.nativeId,
+          reference,
+          configuration,
+          false,
+          target.reuseOnly,
+        );
       } catch (error) {
         this.#forget(connection, target.nativeId, reference);
         throw error;
       }
     });
+  }
+
+  get recoveryTransportAvailable() {
+    return !this.#starting && !!this.#current?.client.transportOpen && !this.#current.closing;
+  }
+
+  #withRecoveryWrite(connection: Connection, verify?: () => void) {
+    const lease = withSharedSlotReader(this.options.dataDir, (database) =>
+      sharedSlotLeaseMatches(database, connection.lease),
+    );
+    if (!lease || connection !== this.#current || connection.closing) throw unavailable();
+    verify?.();
   }
 
   #readFlights = new Map<string, Promise<Record<string, unknown>[]>>();
@@ -424,6 +448,7 @@ export class AntigravitySharedProcess {
     reference: Reference,
     configuration: unknown,
     created = false,
+    recovery = false,
   ) {
     const scoped = historyKey({
       nativeId: id,
@@ -482,6 +507,7 @@ export class AntigravitySharedProcess {
       activityHistory: this.#activityHistory(connection, id, reference, created),
       pendingHistory: () => this.#readFlights.get(scoped),
       retirementRefusal: () => this.#retirementRefusal(connection, id, reference),
+      verifyLease: recovery ? () => this.#withRecoveryWrite(connection) : undefined,
       get transportOpen() {
         return (
           !connection.closing &&
@@ -542,7 +568,9 @@ export class AntigravitySharedProcess {
           const receipt = await this.#request(connection, () =>
             connection.client.closeSession(
               id,
-              verify,
+              recovery && verify
+                ? (deadline) => this.#withRecoveryWrite(connection, () => verify(deadline))
+                : verify,
               onLateReceipt &&
                 (() => {
                   releaseReference();

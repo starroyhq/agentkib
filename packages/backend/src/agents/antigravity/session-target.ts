@@ -440,6 +440,15 @@ export class AntigravityTargets {
     }
   }
 
+  boundRecoveryTarget(sessionId: string, workspaceId: string) {
+    const binding = this.#managedBinding(sessionId, "dispatch-check");
+    if (binding?.storageScope !== "shared-slot" || binding.workspaceId !== workspaceId)
+      throw new AcpUndispatchedError("session-unavailable");
+    const target = this.#boundTarget(binding, "dispatch-check");
+    this.verifyBinding(sessionId, target);
+    return { ...target, binding };
+  }
+
   async lookup(
     sessionId: string,
     allowActiveRunner = false,

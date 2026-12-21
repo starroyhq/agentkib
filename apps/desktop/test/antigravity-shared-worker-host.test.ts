@@ -22,7 +22,11 @@ import { expect, it, vi, onTestFinished } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import { traceAntigravityFrame } from "../../../packages/backend/src/agents/antigravity/admission-trace";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
-import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import {
+  AcpUndispatchedError,
+  AntigravityAcp,
+} from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
@@ -5050,4 +5054,229 @@ it("counts a prior explicit restart against automatic repair in the same window"
     reason: "worker-restart-rate-limit",
   });
   expect(f.writes.slice(start)).toEqual([]);
+});
+
+it.each(["verified", "legacy send", "replaced database", "revoked lease"] as const)(
+  "checks the original binding before resuming an assigned session without a prompt (%s)",
+  async (state) => {
+    const f = fixture();
+    const nativeId = randomUUID();
+    f.reuseNextNativeId(nativeId);
+    const refusal = vi
+      .spyOn(AntigravityManagedRunner.prototype, "send")
+      .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
+    expect(await f.create()).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(refusal).toHaveBeenCalledOnce();
+    refusal.mockRestore();
+    const sessionId = f.store.sessions.id("antigravity", nativeId);
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("fixture binding missing");
+    const leadId = "fixture-p0-lead";
+    const orchestration = (web: WebReadRequests) => {
+      const provider = web.antigravitySessionProvider();
+      return new OrchestrationService(
+        f.data,
+        provider.host.runtimeBootId,
+        {
+          projectAgentPlatform: "darwin",
+          antigravityAcpEnabled: true,
+          workerReads: { antigravity: (...args) => provider.workerReadSnapshot(...args) },
+          workerRecovery: { antigravity: (...args) => provider.recoverAssignedWorker(...args) },
+          session: (id) =>
+            id === leadId
+              ? { workspaceId, agent: "codex", title: null }
+              : id === sessionId
+                ? { workspaceId, agent: "antigravity", title: null }
+                : null,
+          workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
+          managed: async () => true,
+          events: async () => [],
+          live: (id) => web.projectAgentWorkerSendLive(id),
+          control: (request, _intent, _interaction, verify) =>
+            web.managedControl(request, false, { delegated: true, beforeWorkerDispatch: verify }),
+          restart: (request, verify) =>
+            web.sessionProviders.restartWorker("antigravity", request, verify),
+        },
+        (id) => id === leadId,
+      );
+    };
+    const warm = orchestration(f.web);
+    try {
+      await warm.assignWorkers({ sessionId: leadId, deviceId, workspaceId, workers: [sessionId] });
+      warm.setWorkerRole(leadId, sessionId, { label: "Fixture role", description: "Synthetic" });
+      const live = await f.live(sessionId);
+      const queue = (operation: string, extra = {}) =>
+        f.web.managedControl({
+          operation,
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          ...extra,
+        });
+      expect(await queue("queue-pause")).toMatchObject({ accepted: true });
+      expect(await queue("queue-add", { text: "Keep this queued draft" })).toMatchObject({
+        accepted: true,
+      });
+      if (state === "legacy send") {
+        const requestId = randomUUID();
+        const runtimeBootId = f.web.antigravitySessionProvider().host.runtimeBootId;
+        expect(
+          claimManagedCommand(f.data, requestId, sessionId, requestId, deviceId, {
+            operation: "send",
+            workspaceId,
+            runtimeBootId,
+            executionMode: "antigravity-acp-managed",
+          }),
+        ).toBeNull();
+        dispatchManagedCommand(f.data, requestId);
+        finishManagedCommand(f.data, requestId, {
+          requestId,
+          sessionId,
+          runtimeBootId,
+          accepted: true,
+          completed: false,
+        });
+      }
+    } finally {
+      await warm.close();
+      await f.web.closeAsync();
+    }
+    f.confirmExit();
+    const web = f.restartHost();
+    const cold = orchestration(web);
+    try {
+      const provider = web.antigravitySessionProvider();
+      expect(f.binding(sessionId)).toEqual(binding);
+      const queueRows = () => {
+        const db = openManagedLedger(f.data)!;
+        try {
+          return db.prepare("SELECT * FROM claude_host_states").all();
+        } finally {
+          db.close();
+        }
+      };
+      const beforeRead = queueRows();
+      expect(provider.workerReadSnapshot(sessionId, workspaceId, 0)).toMatchObject({
+        sessionId,
+        workspaceId,
+        live: null,
+      });
+      const read = () =>
+        cold
+          .call(leadId, "worker_read", { worker: "worker-1" })
+          .then((res) => JSON.parse(res.text));
+      const frames = [...f.writes];
+      expect(await read()).toMatchObject({
+        status: "unavailable",
+        reason: "worker-state-unavailable",
+        role: { label: "Fixture role" },
+        queue: { paused: true },
+      });
+      expect(f.writes).toEqual(frames);
+      expect(queueRows()).toEqual(beforeRead);
+      await cold.catchUp();
+      expect(f.writes).toEqual(frames);
+      const peer = await web.sessionProviderCreate("antigravity", {
+        operation: "antigravity-create",
+        requestId: randomUUID(),
+        deviceId,
+        workspaceId,
+        prompt: "Independent synthetic neighbor",
+      });
+      expect(peer).toMatchObject({ accepted: true });
+      const queueContents = () =>
+        queueRows().map(({ record }) => {
+          const { work, paused, reason } = JSON.parse(String(record));
+          return { work, paused, reason };
+        });
+      const queued = queueContents();
+      if (state === "replaced database") f.replaceTrajectory(nativeId);
+      if (state === "revoked lease") f.retireSlotLease();
+      const residentFrames = [...f.writes];
+      await cold.catchUp(Date.now() + 5_000);
+      if (state !== "verified") {
+        expect(f.writes).toEqual(residentFrames);
+        expect(await read()).toMatchObject({
+          status: "unavailable",
+          reason: "worker-state-unavailable",
+        });
+      } else {
+        expect(f.writes.slice(residentFrames.length)).toMatchObject([
+          { method: "session/resume", params: { sessionId: nativeId } },
+        ]);
+        expect(await read()).toMatchObject({
+          status: "idle",
+          role: { label: "Fixture role" },
+          queue: { paused: true },
+        });
+        expect(f.binding(sessionId)).toEqual(binding);
+      }
+      expect(queueContents()).toEqual(queued);
+      if (state !== "revoked lease") {
+        expect(
+          await web.request({
+            operation: "live",
+            experimentalEnabled: true,
+            sessionId: peer.sessionId,
+          }),
+        ).toMatchObject({ status: "running" });
+        await f.finishTurn(String(peer.sessionId));
+      }
+    } finally {
+      await cold.close();
+      await web.closeAsync();
+    }
+  },
+);
+
+it("records an observed shared prompt terminal without rewriting the create or send receipt", async () => {
+  const f = fixture();
+  const createId = randomUUID();
+  const { sessionId } = await f.create(createId);
+  const read = (id: string) => {
+    const db = openManagedLedger(f.data)!;
+    try {
+      const row = db
+        .prepare("SELECT evidence,result FROM managed_commands WHERE request_id=?")
+        .get(id)!;
+      return {
+        evidence: JSON.parse(row.evidence as string),
+        result: JSON.parse(row.result as string),
+      };
+    } finally {
+      db.close();
+    }
+  };
+  const createReceipt = read(createId).result;
+  expect(read(createId).evidence.agyPromptTerminal).toBeUndefined();
+  await f.finishTurn(sessionId);
+  expect(read(createId)).toMatchObject({
+    evidence: { agyPromptTerminal: { outcome: "completed", rpcId: expect.any(String) } },
+    result: createReceipt,
+  });
+  const live = await f.live(sessionId);
+  const request = {
+    operation: "send",
+    sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "Synthetic second turn",
+  };
+  const provider = f.web.antigravitySessionProvider();
+  const accepted = await provider.control(request);
+  expect(accepted).toMatchObject({ accepted: true, completed: false });
+  const sendReceipt = read(request.requestId).result;
+  expect(read(request.requestId).evidence.agyPromptTerminal).toBeUndefined();
+  await f.finishTurn(sessionId, "refusal");
+  expect(read(request.requestId)).toMatchObject({
+    evidence: { agyPromptTerminal: { outcome: "refusal", rpcId: expect.any(String) } },
+    result: sendReceipt,
+  });
+  expect(await provider.control(request)).toEqual(accepted);
 });

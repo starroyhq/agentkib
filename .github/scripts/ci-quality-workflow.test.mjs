@@ -36,6 +36,17 @@ function checkout(job) {
 
 const branches = ["checks", "desktop", "safety", "macos", "web"];
 
+test("DSH runs the isolation check and official contracts on Intel macOS", async () => {
+  const { jobs } = await readYaml("../workflows/dsh-bridge-compatibility.yml");
+  const job = jobs.contracts;
+  assert.equal(job["runs-on"], "macos-15-intel");
+  const steps = commands(job);
+  const isolation = steps.indexOf("node --test .github/scripts/dsh-bridge-compatibility.test.mjs");
+  assert.ok(
+    isolation >= 0 && isolation < steps.indexOf('node scripts/test-dsh-contract.mjs "$prefix"'),
+  );
+});
+
 test("quality keeps the required check and waits for scope and every quality branch", async () => {
   const workflow = await readYaml("../workflows/ci.yml");
   assert.deepEqual(workflow.on.push.branches, ["main"]);

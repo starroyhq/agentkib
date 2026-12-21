@@ -524,18 +524,31 @@ export class AntigravityManagedRunner {
     if (antigravityOptionsChanged(before, this.#confirmedConfig)) this.invalidateSettingsScope();
   }
 
-  async closeShared(verify?: () => void) {
+  assertRepairCapacity() {
+    this.#shared?.assertRepairCapacity();
+  }
+
+  async closeShared(
+    verify?: Parameters<AntigravityAcp["closeSession"]>[1],
+    onLateReceipt?: () => void,
+  ) {
     if (!this.#shared) return;
-    if (!this.#shared.transportOpen) {
+    const closed = () => {
       this.#closed = true;
       this.#releaseSharedLease?.();
-      return;
-    }
-    this.#sharedClose ??= this.#shared.close(verify);
+    };
+    if (!this.#shared.transportOpen) return closed();
+    this.#sharedClose ??= this.#shared.close(
+      verify,
+      onLateReceipt &&
+        (() => {
+          closed();
+          onLateReceipt();
+        }),
+    );
     try {
       await this.#sharedClose;
-      this.#closed = true;
-      this.#releaseSharedLease?.();
+      closed();
     } catch (error) {
       this.#sharedClose = undefined;
       throw error;

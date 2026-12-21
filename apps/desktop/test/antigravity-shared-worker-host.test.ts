@@ -53,6 +53,7 @@ import {
   finishManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { workerCatalogSession } from "../../../packages/backend/src/orchestration/lane-host";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -147,6 +148,7 @@ function fixture(
   let launches = 0;
   let slotDir = "";
   let duringResume: ((id: string) => void) | undefined;
+  let holdClose: ((release: () => void) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
   let storedReplyId: string | undefined;
   let historyFailure: "load" | "close" | undefined;
@@ -307,6 +309,10 @@ function fixture(
                     closeAfterHistory = false;
                     historyFailure = undefined;
                     respond({ id, error: { code: -32603n, message: "Fixture close failed" } });
+                  } else if (holdClose) {
+                    const hold = holdClose;
+                    holdClose = undefined;
+                    hold(() => respond({ id, result: {} }));
                   } else respond({ id, result: { configOptions: choices } });
                   break;
                 case "session/resume":
@@ -581,6 +587,11 @@ function fixture(
       expect(retireSharedSlotLease(data, lease)).toBe(true);
     },
     disconnect: () => disconnect?.(),
+    holdNextClose: () => {
+      const started = Promise.withResolvers<() => void>();
+      holdClose = started.resolve;
+      return started.promise;
+    },
     holdNextLoad: () => {
       const started = Promise.withResolvers<() => void>();
       holdLoad = started.resolve;
@@ -4736,4 +4747,198 @@ it("reports the current local review refusal and withdraws that conclusion while
   } finally {
     vi.useRealTimers();
   }
+});
+
+it.each(["on time", "late"] as const)(
+  "reserves a shared Worker repair before close and settles the %s original receipt",
+  async (timing) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const registry = new LeadRegistry(f.data, "new-host");
+    const send = async () => {
+      const live = await f.live(sessionId);
+      return f.web.managedControl({
+        operation: "send",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: "Independent new turn",
+      });
+    };
+    await f.finishTurn(sessionId);
+    f.appendTrajectory(f.nativeId(sessionId));
+
+    const start = f.writes.length;
+    const closing = f.holdNextClose();
+    const result = send();
+    const release = await closing;
+    expect(registry.workerRestartWindow(sessionId)).toMatchObject({ repairPending: true });
+    expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+
+    if (timing === "late") {
+      expect(await result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      const newer = new LeadRegistry(f.data, "another-host");
+      expect(newer.workerRestartWindow(sessionId, Date.now() + 3_600_001)).toMatchObject({
+        retryAt: null,
+        repairPending: true,
+      });
+      await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+        "control-outcome-unconfirmed",
+      );
+      const restarted = f.restartHost();
+      try {
+        const live = await restarted.request({
+          operation: "live",
+          experimentalEnabled: true,
+          sessionId,
+        });
+        expect(
+          await restarted.managedControl({
+            operation: "send",
+            sessionId,
+            requestId: randomUUID(),
+            deviceId,
+            runtimeBootId: live.runtimeBootId,
+            expectedRevision: live.revision,
+            experimentalEnabled: true,
+            text: "Must not repeat the uncertain repair",
+          }),
+        ).toMatchObject({ accepted: false, reason: "control-outcome-unconfirmed" });
+      } finally {
+        await restarted.closeAsync();
+      }
+      expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+    }
+    release();
+    if (timing === "on time") {
+      expect(await result).toMatchObject({ accepted: true });
+      await f.finishTurn(sessionId);
+    } else {
+      await vi.waitFor(() => {
+        expect(registry.workerRestartWindow(sessionId).repairPending).toBeUndefined();
+      });
+      expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/close"]);
+    }
+    expect(registry.workerRestartWindow(sessionId).repairPending).toBeUndefined();
+  },
+);
+
+it("charges confirmed shared repairs to the same restart window and refuses a fourth before close", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  for (let index = 0; index < 4; index++) {
+    await f.finishTurn(sessionId);
+    const live = await f.live(sessionId);
+    f.appendTrajectory(f.nativeId(sessionId));
+    const start = f.writes.length;
+    const result = await f.web.managedControl({
+      operation: "send",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "Independent turn after a store change",
+    });
+    if (index < 3) {
+      expect(result).toMatchObject({ accepted: true });
+      expect(f.writes.slice(start).filter(({ method }) => method === "session/close")).toHaveLength(
+        1,
+      );
+    } else {
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "worker-restart-rate-limit",
+      });
+      expect(f.writes.slice(start)).toEqual([]);
+    }
+  }
+  const window = new LeadRegistry(f.data, "new-host").workerRestartWindow(sessionId);
+  expect(window.retryAt).toBeGreaterThan(Date.now());
+});
+
+it.each([false, true])(
+  "leaves restart budget untouched when no close can write (full: %s)",
+  async (full) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const live = await f.live(sessionId);
+    if (full) {
+      expect((await f.create()).accepted).toBe(true);
+      expect((await f.create()).accepted).toBe(true);
+    }
+    f.appendTrajectory(f.nativeId(sessionId));
+
+    const ledger = openManagedLedger(f.data)!;
+    try {
+      if (!full) ledger.exec("BEGIN IMMEDIATE");
+      const start = f.writes.length;
+      const provider = f.web.antigravitySessionProvider() as AntigravitySessionProvider;
+      expect(
+        await provider.control({
+          operation: "send",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Must be refused before changing the existing attachment",
+        }),
+      ).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: full ? "operation_busy" : "control-outcome-unconfirmed",
+      });
+      expect(f.writes.slice(start)).toEqual([]);
+    } finally {
+      ledger.close();
+    }
+    expect(new LeadRegistry(f.data, "new-host").workerRestartWindow(sessionId)).toEqual({
+      retryAt: null,
+      pending: null,
+    });
+  },
+);
+
+it("counts a prior explicit restart against automatic repair in the same window", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+  const lead = worker.service.status("fixture-lead");
+  const lane = lead.lanes[0]!;
+  for (let index = 0; index < 3; index++) {
+    const requestId = randomUUID();
+    expect(
+      worker.service.registry.reserveWorkerRestart("fixture-lead", lane, deviceId, requestId),
+    ).toEqual({ pending: null, retryAt: null });
+    worker.service.registry.finishWorkerRestart("fixture-lead", lane, requestId, "accepted");
+  }
+  const live = await f.live(sessionId);
+  f.appendTrajectory(f.nativeId(sessionId));
+  const start = f.writes.length;
+  expect(
+    await f.web.managedControl({
+      operation: "send",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "Must share the explicit restart window",
+    }),
+  ).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "worker-restart-rate-limit",
+  });
+  expect(f.writes.slice(start)).toEqual([]);
 });

@@ -8,6 +8,7 @@ import type { AntigravityBindingCatalog } from "./binding-catalog";
 import { AntigravityPaging } from "./antigravity-paging";
 import { parseAntigravityReplay } from "./antigravity-replay";
 import { antigravitySharedProcess } from "./shared-process-host";
+import { assertNoPendingAntigravityRepair } from "./resident-repair";
 
 export function sharedAntigravityHistory(
   { store, providerEnvironment, antigravity }: SessionHistoryContext,
@@ -43,6 +44,7 @@ export function sharedAntigravityHistory(
     const revision = launchRevision?.();
     const verify = () => {
       const { binding, version } = source(nativeId, workspace);
+      assertNoPendingAntigravityRepair(dataDir, binding.sessionId);
       if (
         launchRevision?.() !== revision ||
         binding.createdAt !== initial.binding.createdAt ||
@@ -51,6 +53,7 @@ export function sharedAntigravityHistory(
       )
         throw new Error("session-unavailable");
     };
+    verify();
     const executable = antigravity.controlExecutable();
     const owner = antigravitySharedProcess({
       authBase,

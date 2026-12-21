@@ -2942,7 +2942,12 @@ export class OrchestrationService {
       return workerControlUnavailable(stateReason);
     if (this.#workerRestarts.has(lane.sessionId)) return refuse("worker-restart-in-progress");
 
-    const { pending, retryAt: initialRetryAt } = this.registry.workerRestartWindow(lane.sessionId);
+    const {
+      pending,
+      repairPending,
+      retryAt: initialRetryAt,
+    } = this.registry.workerRestartWindow(lane.sessionId);
+    if (repairPending) return refuse("control-outcome-unconfirmed");
     if (pending) {
       const settled = settledWorkerRestart(this.registry.dataDir, pending, lane);
       if (!settled) return unknownWorkerRestart(pending.requestId);
@@ -2980,6 +2985,7 @@ export class OrchestrationService {
           lead.deviceId,
           request.requestId,
         );
+        if (window.repairPending) throw new Error("control-outcome-unconfirmed");
         if (window.pending) {
           pendingRequestId = window.pending.requestId;
           throw new Error("worker-restart-outcome-unknown");

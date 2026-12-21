@@ -336,6 +336,7 @@ export class AntigravityAcp {
   #pending = new Map<AcpId, PendingRequest>();
   readonly #shared?: AcpSharedSessions;
   readonly #retiredPrompts = new Map<AcpId, string>();
+  readonly #lateCloseReceipts = new Map<AcpId, () => void>();
   readonly #unconfirmedCloses = new Map<string, AcpId | null>();
   #newUnconfirmed = false;
   readonly #localEvents: AcpEvent[] = [];
@@ -469,6 +470,9 @@ export class AntigravityAcp {
       !this.#shared || this.#shared.busy || this.#pending.size > 0 || this.#permissions.size > 0
     );
   }
+  assertRepairCapacity() {
+    if (this.#shared?.allSlotsHeldBy(() => true)) throw new AcpUndispatchedError("operation-busy");
+  }
   get allSlotsAwaitingApproval(): boolean {
     return (
       this.#shared?.allSlotsHeldBy((id) =>
@@ -524,7 +528,11 @@ export class AntigravityAcp {
       );
     }, value);
   }
-  closeSession(value: string, beforeDispatch?: () => void): Promise<AcpId> {
+  closeSession(
+    value: string,
+    beforeDispatch?: (checkDeadline: () => void) => void,
+    onLateReceipt?: () => void,
+  ): Promise<AcpId> {
     return this.#serialize(async () => {
       if (!this.#ready().closeSession) throw new AcpUndispatchedError("unsupported-operation");
       sessionId(value);
@@ -537,8 +545,12 @@ export class AntigravityAcp {
       if (this.#unconfirmedCloses.has(value))
         throw new AcpUndispatchedError("control-outcome-unconfirmed");
       const closing = await this.#request("session/close", { sessionId: value }, value, () => {
-        beforeDispatch?.();
+        beforeDispatch?.(() => {
+          if (performance.now() >= this.#operationDeadline)
+            throw new AcpUndispatchedError("operation-busy");
+        });
         if (!shared) return;
+        if (onLateReceipt) this.#lateCloseReceipts.set(this.#nextId, onLateReceipt);
         shared.close(value);
         this.#sessions.delete(value);
         this.#active.delete(value);
@@ -920,9 +932,12 @@ export class AntigravityAcp {
       }
       for (const [target, closeId] of this.#unconfirmedCloses) {
         if (closeId !== responseId) continue;
+        const onReceipt = this.#lateCloseReceipts.get(responseId);
+        this.#lateCloseReceipts.delete(responseId);
         if (error?.code === -32002n || (!error && isRecord(value.result))) {
           this.#unconfirmedCloses.delete(target);
           this.#confirmSharedClose(target);
+          onReceipt?.();
         } else {
           // An inconclusive reply consumes the ID without releasing the fence.
           this.#unconfirmedCloses.set(target, null);
@@ -932,6 +947,7 @@ export class AntigravityAcp {
       return;
     }
     this.#pending.delete(responseId);
+    this.#lateCloseReceipts.delete(responseId);
     // A valid RPC response settles transport observability even if its result is unusable.
     pending.trace?.("acknowledged");
     const session = pending.sessionId;
@@ -1432,6 +1448,7 @@ export class AntigravityAcp {
       this.#commands.shutdown();
       this.#retiredPrompts.clear();
       this.#unconfirmedCloses.clear();
+      this.#lateCloseReceipts.clear();
     } else {
       for (const pending of this.#pending.values()) pending.trace?.("unconfirmed");
     }

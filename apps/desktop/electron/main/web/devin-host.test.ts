@@ -298,6 +298,95 @@ it("keeps a known next-turn rejection when model constraints cannot be safely na
   );
 });
 
+it.each([
+  ...[
+    [256, 128],
+    [257, 128],
+    [256, 129],
+    [257, 129],
+  ].map(([modelCount, variantCount]) => ({
+    agent: "devin",
+    executionMode: "devin-print",
+    modelLimit: 256,
+    modelCount,
+    variantCount,
+  })),
+  ...[64, 65].map((modelCount) => ({
+    agent: "codex",
+    executionMode: "codex-managed",
+    modelLimit: 64,
+    modelCount,
+    variantCount: 0,
+  })),
+])(
+  "bounds $agent model and variant lists in both settings routes ($modelCount / $variantCount)",
+  async ({ agent, executionMode, modelLimit, modelCount, variantCount }) => {
+    const raw = runtime.getMockImplementation()!;
+    const availability = { available: true, verification: "prechecked" };
+    const unavailable = { available: false, reason: "native-rejected" };
+    const variants = Array.from({ length: variantCount }, (_, index) => ({
+      id: `variant-${index}`,
+      availability: index === 128 ? unavailable : availability,
+    }));
+    const models = Array.from({ length: modelCount }, (_, index) => ({
+      id: `model-${index}`,
+      availability,
+      ...(index === 0 && variants.length ? { variants } : {}),
+    }));
+    await runtime.withImplementation(
+      async (input) => {
+        const output = await raw(input);
+        const { operation } = input as { operation: string };
+        if (operation === "catalog") {
+          return { sessions: [{ id: "devin-session", agent, workspace_id: "workspace" }] };
+        }
+        if (operation === "settings-state" || operation === "provider-options") {
+          return {
+            ...output,
+            executionMode,
+            provider: sessionProviderCapabilities(agent),
+            models,
+            defaults: { model: models.at(-1)!.id, modelAvailability: unavailable },
+            nextTurnModelAvailability: unavailable,
+          };
+        }
+        return { ...output, executionMode };
+      },
+      async () => {
+        const settings = await service.localRequest(
+          `/managed/settings?sessionId=devin-session&agent=${agent}`,
+        );
+        const creation = await service.localRequest(
+          `/managed/options?agent=${agent}&workspaceId=workspace`,
+        );
+        expect([settings.status, creation.status]).toEqual([200, 200]);
+        type Row = { id: string; variants?: { id: string }[]; availability: unknown };
+        const existing = settings.body as {
+          options: { models: Row[] };
+          nextTurnModelAvailability: unknown;
+        };
+        const initial = creation.body as {
+          models: Row[];
+          defaults: { modelAvailability: unknown };
+        };
+        for (const projected of [existing.options.models, initial.models]) {
+          const retainedModels = Math.min(modelCount, modelLimit);
+          expect.soft(projected).toHaveLength(retainedModels);
+          expect.soft(projected.at(-1)?.id).toBe(`model-${retainedModels - 1}`);
+          expect.soft(projected[0]?.variants ?? []).toHaveLength(Math.min(variantCount, 128));
+          expect
+            .soft(projected[0]?.availability)
+            .toEqual(
+              variantCount > 128 ? { available: false, reason: "model-unverified" } : availability,
+            );
+        }
+        expect(existing.nextTurnModelAvailability).toEqual(unavailable);
+        expect(initial.defaults.modelAvailability).toEqual(unavailable);
+      },
+    );
+  },
+);
+
 it("forwards Devin's preferred effort and tier on create and allows turning Fast off on resume", async () => {
   expect(
     await service.localRequest("/managed/create", {

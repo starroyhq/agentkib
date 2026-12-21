@@ -5500,6 +5500,102 @@ describe("Project Agent worker settings", () => {
     expect(f.writeSettings).not.toHaveBeenCalled();
   });
 
+  const prechecked = { available: true, verification: "prechecked" };
+  const onUse = { available: true, verification: "on-use" };
+  const denied = { available: false, reason: "native-rejected" };
+  const unverified = { available: false, reason: "model-unverified" };
+  const exactId = "fixture-family-high";
+
+  it.each([
+    {
+      label: "equivalent exact ID",
+      availability: onUse,
+      variants: [{ id: exactId, effort: "high", availability: onUse }],
+      expected: onUse,
+    },
+    {
+      label: "equivalent exact ID after prepare",
+      availability: onUse,
+      variants: [{ id: exactId, effort: "high", availability: onUse }],
+      expected: onUse,
+      prepare: true,
+    },
+    {
+      label: "weaker verification on an alternate variant",
+      availability: prechecked,
+      variants: [
+        { id: "unexposed-high", effort: "high", availability: prechecked },
+        { id: "unexposed-max", effort: "max", availability: onUse },
+      ],
+      expected: onUse,
+    },
+    {
+      label: "stricter verdict on the same ID",
+      availability: prechecked,
+      variants: [{ id: exactId, effort: "high", availability: denied }],
+      expected: unverified,
+    },
+    {
+      label: "stricter verdict on an alternate variant",
+      availability: onUse,
+      variants: [{ id: "unexposed-max", effort: "max", availability: denied }],
+      expected: unverified,
+    },
+    {
+      label: "missing alternate verdict",
+      availability: prechecked,
+      variants: [{ id: "unexposed-max", effort: "max" }],
+      expected: unverified,
+    },
+  ])(
+    "projects $label through delegated settings",
+    async ({ availability, variants, expected, prepare }) => {
+      const f = await fixture(prepare ? "claude-code" : "devin");
+      const read = f.lanes.sessionSettings!;
+      const calls: unknown[] = [];
+      f.lanes.sessionSettings = async (request) => {
+        calls.push(request.operation);
+        const raw = (await read({ ...request, operation: "settings-state" })) as Record<
+          string,
+          unknown
+        >;
+        return {
+          ...raw,
+          models:
+            prepare && request.operation === "settings-state"
+              ? []
+              : [
+                  {
+                    id: exactId,
+                    efforts: [],
+                    serviceTierIds: [],
+                    availability,
+                    variants,
+                  },
+                ],
+          nextTurnModelAvailability: denied,
+        };
+      };
+
+      const result = await f.call("worker_settings");
+
+      expect(calls).toEqual(prepare ? ["settings-state", "settings-prepare"] : ["settings-state"]);
+      expect(result.options.models).toMatchObject([
+        {
+          id: exactId,
+          efforts: [],
+          serviceTiers: [],
+          availability: expected,
+        },
+      ]);
+      expect(result.options.serviceTiers).toEqual([]);
+      expect(result.options.models[0]).not.toHaveProperty("variants");
+      expect(JSON.stringify(result.options)).not.toContain("unexposed");
+      expect(result.settings.nextTurnModelAvailability).toEqual(denied);
+      expect(f.writeSettings).not.toHaveBeenCalled();
+    },
+  );
+
   it("writes through the existing session control and shows its new selection in the session view", async () => {
     const f = await fixture();
     const saved = await f.call("worker_settings", {

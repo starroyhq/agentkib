@@ -51,6 +51,7 @@ const schema = `
     ownership_mode TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     retired_at INTEGER,
+    origin_request_id TEXT,
     CHECK ((storage_scope = 'provider-default') = (slot_id IS NULL)),
     CHECK (slot_id IS NULL OR length(slot_id) > 0)
   );
@@ -101,13 +102,28 @@ function schemaReady(database: DatabaseSync) {
   );
 }
 
+function hasOriginRequestId(database: DatabaseSync) {
+  return !!database
+    .prepare("SELECT 1 FROM pragma_table_info('managed_bindings') WHERE name='origin_request_id'")
+    .get();
+}
+
+function readColumns(database: DatabaseSync) {
+  // Compatibility: Existing binding tables stay readable without migrating on a read.
+  const origin = hasOriginRequestId(database) ? "origin_request_id" : "NULL";
+  return `${columns}, ${origin} AS originRequestId`;
+}
+
 function ensureSchema(database: DatabaseSync) {
-  if (schemaReady(database)) return;
+  if (schemaReady(database) && hasOriginRequestId(database)) return;
   // A binding schema failure must stay out of the shared ledger's opening path.
   withWrite(database, () => {
-    if (schemaReady(database)) return;
-    database.exec(schema);
-    if (!schemaReady(database)) throw new Error("invalid-managed-bindings-schema");
+    if (!schemaReady(database)) {
+      database.exec(schema);
+      if (!schemaReady(database)) throw new Error("invalid-managed-bindings-schema");
+    }
+    if (!hasOriginRequestId(database))
+      database.exec("ALTER TABLE managed_bindings ADD COLUMN origin_request_id TEXT");
   });
 }
 
@@ -117,7 +133,7 @@ type BindingRead =
 
 function readBinding(database: DatabaseSync, scope: BindingScope): BindingRead {
   const row = database
-    .prepare(`SELECT ${columns} FROM managed_bindings WHERE session_id=?`)
+    .prepare(`SELECT ${readColumns(database)} FROM managed_bindings WHERE session_id=?`)
     .get(scope.sessionId);
   return row ? classifyBinding(row, scope) : { status: "missing" };
 }
@@ -161,7 +177,7 @@ export function readManagedBindingsFrom(
   const found = new Map<string, BindingRead>();
   if (!sessionIds.length || !tableExists(database)) return found;
   const rows = database
-    .prepare(`SELECT ${columns} FROM managed_bindings
+    .prepare(`SELECT ${readColumns(database)} FROM managed_bindings
       WHERE session_id IN (SELECT value FROM json_each(?))`)
     .iterate(JSON.stringify(sessionIds));
   for (const row of rows) {
@@ -261,14 +277,15 @@ function registerBinding(
       )
         return { status: "conflict" };
 
+      const binding = { ...identity, originRequestId: identity.originRequestId ?? null, createdAt };
       database
         .prepare(`INSERT INTO managed_bindings (
         session_id, provider, native_id, slot_id, verified_cwd, workspace_id, workspace_root, host_id,
-        storage_scope, ownership_mode, created_at, retired_at)
+        storage_scope, ownership_mode, created_at, retired_at, origin_request_id)
         VALUES ($sessionId,$provider,$nativeId,$slotId,$verifiedCwd,$workspaceId,$workspaceRoot,$hostId,
-          $storageScope,$ownershipMode,$createdAt,NULL)`)
-        .run({ ...identity, createdAt });
-      return { status: "created", binding: { ...identity, createdAt, retiredAt: null } };
+          $storageScope,$ownershipMode,$createdAt,NULL,$originRequestId)`)
+        .run(binding);
+      return { status: "created", binding: { ...binding, retiredAt: null } };
     });
   } finally {
     database.close();
@@ -366,7 +383,7 @@ export function listManagedBindings(
       (database) => {
         if (!tableExists(database)) return empty;
         const rows = database
-          .prepare(`SELECT ${columns} FROM managed_bindings
+          .prepare(`SELECT ${readColumns(database)} FROM managed_bindings
         WHERE host_id=? AND provider=? AND session_id>?
           ${scope.workspaceId ? "AND workspace_id=?" : ""}
           ${scope.activeOnly ? "AND retired_at IS NULL" : ""}

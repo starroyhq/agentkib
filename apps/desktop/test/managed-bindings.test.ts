@@ -89,7 +89,55 @@ it("leaves reads and the previous ledger format usable across upgrade and downgr
       "ownership_mode",
       "created_at",
       "retired_at",
+      "origin_request_id",
     ]);
+  } finally {
+    database.close();
+  }
+});
+
+it("reads an old binding without migrating it and adds a nullable origin on registration", () => {
+  const { dir, binding, file } = fixture();
+  expect(registerManagedBinding(dir, binding, 100).status).toBe("created");
+  const database = new DatabaseSync(file);
+  const hasOrigin = () =>
+    database
+      .prepare("PRAGMA table_info(managed_bindings)")
+      .all()
+      .some(({ name }) => name === "origin_request_id");
+  try {
+    if (hasOrigin()) database.exec("ALTER TABLE managed_bindings DROP COLUMN origin_request_id");
+    expect(readManagedBinding(dir, binding)).toMatchObject({
+      status: "active",
+      binding: { createdAt: 100, originRequestId: null },
+    });
+    expect(hasOrigin()).toBe(false);
+
+    const adopted = {
+      ...binding,
+      sessionId: "adopted",
+      nativeId: "external-native",
+      provider: "deepseek-harness",
+      storageScope: "provider-default",
+      slotId: null,
+      ownershipMode: "adopted-in-place",
+      originRequestId: "7feaba0f-ab09-4fe7-a7a9-bee7b2b39b8a",
+    } as const;
+    expect(registerManagedBinding(dir, adopted, 200)).toMatchObject({
+      status: "created",
+      binding: adopted,
+    });
+    expect(hasOrigin()).toBe(true);
+    expect(registerManagedBinding(dir, { ...adopted, originRequestId: null }, 300)).toMatchObject({
+      status: "existing",
+      binding: { ...adopted, createdAt: 200 },
+    });
+    expect(readManagedBinding(dir, adopted)).toMatchObject({ status: "active", binding: adopted });
+    expect(
+      database
+        .prepare("SELECT origin_request_id FROM managed_bindings WHERE session_id=?")
+        .get(binding.sessionId)?.origin_request_id,
+    ).toBeNull();
   } finally {
     database.close();
   }
@@ -189,7 +237,8 @@ it("keeps registration immutable and one-slot-per-session, with a model-neutral 
   try {
     // Simulate a later release choosing several sessions per slot, with a value unknown to K4.
     db.prepare(`
-      INSERT INTO managed_bindings
+      INSERT INTO managed_bindings (session_id, provider, native_id, slot_id, verified_cwd,
+        workspace_id, workspace_root, host_id, storage_scope, ownership_mode, created_at, retired_at)
       SELECT 'later', provider, 'later-native', slot_id, verified_cwd, workspace_id, workspace_root,
              'later-host', storage_scope, 'later-ownership', created_at, 500
       FROM managed_bindings WHERE session_id = ?

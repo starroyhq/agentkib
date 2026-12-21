@@ -14,9 +14,6 @@ export interface BlockedModelSelection {
 }
 
 const maxBlockedSelections = 128;
-export const MODEL_CATALOG_LIMIT = 256;
-export const MODEL_INDEPENDENT_LIMIT = 64;
-export const MODEL_VARIANT_LIMIT = 128;
 const unverified = (): ModelAvailability => ({ available: false, reason: "model-unverified" });
 const reason = (value: unknown): ModelAvailabilityReason =>
   MODEL_AVAILABILITY_REASONS.find((item) => item === value) ?? "model-unverified";
@@ -53,32 +50,18 @@ export function projectModelChoiceAvailability(
     efforts: readonly string[];
     serviceTierIds: readonly string[];
     retainedVariants?: number;
-    flattenVariants?: true;
-    catalogTruncated?: true;
   },
 ): { availability?: ModelAvailability; blockedSelections?: BlockedModelSelection[] } {
-  let projected = projectModelAvailability(row.availability);
-  if (scope.catalogTruncated) return { availability: unverified() };
-  if (projected?.available === false) return { availability: projected };
+  const projected = projectModelAvailability(row.availability);
+  const availability = projected ? { availability: projected } : {};
+  if (projected?.available === false) return availability;
   if (
     Array.isArray(row.variants) &&
     row.variants.length > (scope.retainedVariants ?? 0) &&
     (projected || row.variants.some((variant) => record(variant)?.availability !== undefined))
-  ) {
-    // A flat surface can keep the row's own proof only if every omitted variant agrees that it
-    // may be used. Variants can lower verification, and cannot establish eligibility for the row.
-    if (!scope.flattenVariants || !projected?.available) return { availability: unverified() };
-    for (const value of row.variants) {
-      const variant = record(value);
-      const id = variant?.id;
-      const decision = projectModelAvailability(variant?.availability);
-      if (typeof id !== "string" || !id.trim() || !decision?.available)
-        return { availability: unverified() };
-      if (decision.verification === "on-use") projected = decision;
-    }
-  }
+  )
+    return { availability: unverified() };
 
-  const availability = projected ? { availability: projected } : {};
   if (row.blockedSelections === undefined) return availability;
   const selections = row.blockedSelections;
   if (!Array.isArray(selections) || selections.length > maxBlockedSelections)
@@ -97,21 +80,4 @@ export function projectModelChoiceAvailability(
   return blocked.size
     ? { ...availability, blockedSelections: [...blocked.values()] }
     : availability;
-}
-
-export function projectModelCatalogRows(
-  value: unknown,
-  limit = MODEL_CATALOG_LIMIT,
-): Record<string, unknown>[] {
-  return Array.isArray(value)
-    ? value
-        .slice(0, limit)
-        .filter((row): row is Record<string, unknown> => !!record(row))
-        .map((row) => ({
-          ...row,
-          ...(Array.isArray(row.variants)
-            ? { variants: row.variants.slice(0, MODEL_VARIANT_LIMIT) }
-            : {}),
-        }))
-    : [];
 }

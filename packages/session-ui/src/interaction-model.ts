@@ -35,6 +35,7 @@ export interface InteractionApproval {
   changes?: unknown;
   availableDecisions: string[];
   supported: boolean;
+  unsupportedReason?: string | null;
   decisionOptions?: {
     id: string;
     label: string;

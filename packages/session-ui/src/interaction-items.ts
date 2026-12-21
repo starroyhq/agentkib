@@ -44,6 +44,8 @@ export interface InteractionItemsContext {
   agent: string;
   workspacePath?: string;
   connection?: NonNullable<SessionProviderDeclaration["connection"]>["kind"];
+  /** Compact action queues put available decisions before informational ACP cards. */
+  actionQueue?: boolean;
   /** Whether the composer offers Stop for this turn; outside the session view it does not. */
   canStop: boolean;
   /** Connected and ready for controls; otherwise the cards only show the requests. */
@@ -51,6 +53,21 @@ export interface InteractionItemsContext {
   blocked?: (kind: "approve" | "answer") => boolean;
   /** The last decision's outcome is unknown; nothing is sent again until it is known. */
   uncertain: boolean;
+}
+
+const unavailableAcpCopy = {
+  "zh-CN": ["此审批无法在 AgentKib 中处理。", "可以停止本轮。"],
+  "zh-Hant": ["此核准請求無法在 AgentKib 中處理。", "可以停止本輪。"],
+  "en-US": ["This approval can't be handled in AgentKib.", "You can stop this turn."],
+  "ja-JP": ["この承認リクエストは AgentKib で処理できません。", "このターンを停止できます。"],
+} as const;
+
+export function isUnavailableAcpApproval(approval: InteractionApproval): boolean {
+  return (
+    approval.method === "session/request_permission" &&
+    !approval.supported &&
+    !!approval.unsupportedReason
+  );
 }
 
 /** Stable key of one request in the session's queue of approvals and questions. */
@@ -90,8 +107,14 @@ export function sessionInteractionItems<
     !supported && handleThere ? { tone: "terminal", text: handleThere } : undefined;
   const approvals = new Map<string, A>();
   const questions = new Map<string, Q>();
+  const source = context.actionQueue
+    ? [
+        ...live.approvals.filter((approval) => !isUnavailableAcpApproval(approval)),
+        ...live.approvals.filter(isUnavailableAcpApproval),
+      ]
+    : live.approvals;
   const items: InteractionDockItem[] = [
-    ...live.approvals.map((approval): InteractionDockItem => {
+    ...source.map((approval): InteractionDockItem => {
       const key = interactionKey(approval);
       const model = approvalCardModel(approval, {
         locale,
@@ -122,15 +145,23 @@ export function sessionInteractionItems<
         !!access.experimentalEnabled &&
         !!access.device?.approve &&
         (!approval.decisionOptions?.length || !!access.device.extendedApproval);
+      const [unavailable, stop] = unavailableAcpCopy[locale];
+      const canStop =
+        ready && !uncertain && context.canStop && access.experimentalEnabled && access.device?.send;
       const notice =
         elsewhere(approval.supported) ??
-        (!approval.supported || !model.choices.length
-          ? { tone: "neutral" as const, text: fillCopy(unsupported, { agent }) }
-          : !permitted
-            ? { tone: "lock" as const, text: t.noApprovePermission }
-            : uncertain
-              ? { tone: "pending" as const, text: t.uncertain }
-              : undefined);
+        (isUnavailableAcpApproval(approval)
+          ? {
+              tone: "neutral" as const,
+              text: canStop ? [unavailable, stop].join(locale === "en-US" ? " " : "") : unavailable,
+            }
+          : !approval.supported || !model.choices.length
+            ? { tone: "neutral" as const, text: fillCopy(unsupported, { agent }) }
+            : !permitted
+              ? { tone: "lock" as const, text: t.noApprovePermission }
+              : uncertain
+                ? { tone: "pending" as const, text: t.uncertain }
+                : undefined);
       return {
         kind: "approval",
         key,

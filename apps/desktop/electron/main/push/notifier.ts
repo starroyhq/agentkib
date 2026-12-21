@@ -399,6 +399,7 @@ export class PushNotifier {
           (state === "result:completed" || state === "result:failed") &&
           (previous === "running" ||
             previous === "unconfirmed" ||
+            previous === "approval-unavailable" ||
             previous?.startsWith("needs:")) &&
           (session.orchestration?.role !== "worker" || this.#options.workerResults?.() === true)
         )

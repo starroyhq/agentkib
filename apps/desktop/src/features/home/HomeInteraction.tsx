@@ -76,6 +76,7 @@ export function HomeInteraction({
           workspacePath,
           connection: sessionProviderDeclaration(session.agent)?.connection?.kind,
           // Stopping the turn stays in the session view's composer.
+          actionQueue: true,
           canStop: false,
           ready: !busy,
           uncertain: false,

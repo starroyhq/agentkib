@@ -9,6 +9,7 @@ import type {
   UserQuestionRequest,
 } from "@agentkib/web-client";
 import type { HomeListNeed } from "../../home-sessions";
+import { isUnavailableAcpApproval } from "../../interaction-items";
 import { interactionCardCopy, type InteractionLocale } from "../../interaction-model";
 import { useSessionPlatform } from "../../session-platform";
 import { interactionCopy } from "../interactions/interaction-copy";
@@ -82,10 +83,13 @@ export function PendingCenter({
       .filter(({ id, availability }) => availability === "readable" && !excludedSessionIds?.has(id))
       .map((item) => [item.id, item]),
   );
-  const interactions =
-    live?.sessionId === selected && readable.has(selected)
-      ? [...(live.approvals ?? []), ...(live.questions ?? [])]
-      : [];
+  const selectedLive = live?.sessionId === selected && readable.has(selected) ? live : undefined;
+  const interactions = selectedLive
+    ? [
+        ...(selectedLive.approvals ?? []).filter((approval) => !isUnavailableAcpApproval(approval)),
+        ...(selectedLive.questions ?? []),
+      ]
+    : [];
   const needs = new Map(
     needsYou
       ?.filter(({ need }) => need === "approval" || need === "question")
@@ -94,7 +98,20 @@ export function PendingCenter({
   const candidateIds = needsYou
     ? [...needs.keys()]
     : Object.keys(pendingSessions).filter((id) => pendingSessions[id]);
-  const pendingIds = new Set(candidateIds.filter((id) => readable.has(id)));
+  const pendingIds = new Set(
+    candidateIds.filter((id) => {
+      const row = readable.get(id);
+      if (!row) return false;
+      if (id === selected && selectedLive) {
+        if (interactions.length) return true;
+        if (selectedLive.approvals?.some(isUnavailableAcpApproval)) return false;
+      }
+      return (
+        row.continuation?.status !== "awaiting-approval" ||
+        row.continuation.reason !== "interaction-not-actionable"
+      );
+    }),
+  );
   if (!needsYou && interactions.length) pendingIds.add(selected);
   const todos = useUserTodos()?.summary;
   const todoWords = userTodoCopy(locale);

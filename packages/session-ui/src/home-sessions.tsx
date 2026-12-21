@@ -15,6 +15,7 @@ export type HomeListPlace = "agentkib" | "terminal" | "external";
 export interface HomeListGroups<S> {
   needsYou: { session: S; need: HomeListNeed }[];
   unconfirmed: S[];
+  approvalUnavailable: S[];
   review: { session: S; result: HomeListResult }[];
   running: { session: S; place: HomeListPlace; startedAt?: string }[];
   recent: S[];
@@ -39,6 +40,7 @@ const copy = {
     inProgress: "进行中",
     running: "运行中",
     verifyResult: "结果未确认",
+    approvalUnavailable: "无法处理的审批",
     delegationPaused: "委派已暂停",
     runningFor: "已运行 {duration}",
     allClear: "一切就绪",
@@ -59,6 +61,7 @@ const copy = {
     inProgress: "進行中",
     running: "執行中",
     verifyResult: "結果未確認",
+    approvalUnavailable: "無法處理的核准請求",
     delegationPaused: "委派已暫停",
     runningFor: "已執行 {duration}",
     allClear: "一切就緒",
@@ -79,6 +82,7 @@ const copy = {
     inProgress: "In progress",
     running: "Running",
     verifyResult: "Outcome unconfirmed",
+    approvalUnavailable: "Approval unavailable",
     delegationPaused: "Delegation paused",
     runningFor: "Running for {duration}",
     allClear: "All caught up",
@@ -99,6 +103,7 @@ const copy = {
     inProgress: "実行中",
     running: "実行中",
     verifyResult: "結果未確認",
+    approvalUnavailable: "承認できないリクエスト",
     delegationPaused: "委任を一時停止中",
     runningFor: "{duration} 実行中",
     allClear: "すべて対応済み",
@@ -364,7 +369,11 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
           t.running;
   const join = (parts: (string | undefined)[]) => parts.filter(Boolean).join(" · ");
   const wide = layout === "wide";
-  const hasStatus = groups.unconfirmed.length > 0;
+  const statusGroups = [
+    { title: t.verifyResult, sessions: groups.unconfirmed, icon: "verify" },
+    { title: t.approvalUnavailable, sessions: groups.approvalUnavailable, icon: "approval" },
+  ] as const;
+  const hasStatus = statusGroups.some(({ sessions }) => sessions.length > 0);
   const attention = groups.needsYou.length + groups.review.length + groups.running.length;
   const recentRows = recent ? groups.recent.slice(0, recent.limit) : [];
   const pinMark = (session: S) => session.pinned === true && <SessionPinnedMark locale={locale} />;
@@ -486,28 +495,30 @@ export function HomeSessionList<S extends { id: string; pinned?: boolean }>({
           <p className="text-xs text-muted-foreground">{t.allClearHint}</p>
         </div>
       ) : null}
-      {hasStatus && (
-        <div className={groupClass}>
-          <Group title={t.verifyResult}>
-            {groups.unconfirmed.map((session) => {
-              const text = describe(session);
-              return (
-                <Row
-                  key={session.id}
-                  layout={layout}
-                  icon="verify"
-                  tone="neutral"
-                  title={text.title}
-                  menu={rowMenu?.(session)}
-                  pinMark={pinMark(session)}
-                  meta={join([text.agent, text.workspace, text.time])}
-                  onClick={() => onOpen(session)}
-                />
-              );
-            })}
-          </Group>
-        </div>
-      )}
+      {statusGroups
+        .filter(({ sessions }) => sessions.length)
+        .map(({ title, sessions, icon }) => (
+          <div key={title} className={groupClass}>
+            <Group title={title}>
+              {sessions.map((session) => {
+                const text = describe(session);
+                return (
+                  <Row
+                    key={session.id}
+                    layout={layout}
+                    icon={icon}
+                    tone="neutral"
+                    title={text.title}
+                    menu={rowMenu?.(session)}
+                    pinMark={pinMark(session)}
+                    meta={join([text.agent, text.workspace, text.time])}
+                    onClick={() => onOpen(session)}
+                  />
+                );
+              })}
+            </Group>
+          </div>
+        ))}
       {recent && recentRows.length > 0 && (
         <section
           aria-labelledby={recentId}

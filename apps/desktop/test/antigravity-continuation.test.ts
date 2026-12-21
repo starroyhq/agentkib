@@ -318,6 +318,12 @@ describe("Antigravity sessions run by AgentKib", () => {
     const waiting = await f.row();
     expect(homeSessionGroups([waiting]).needsYou).toEqual([{ session: waiting, need: "approval" }]);
     expect(workStoppedByQuit([waiting])).toHaveLength(1);
+    f.state.reason = "interaction-not-actionable";
+    const blocked = await f.row();
+    expect(blocked.continuation?.reason).toBe("interaction-not-actionable");
+    expect(homeSessionGroups([blocked]).needsYou).toEqual([]);
+    expect(homeSessionGroups([blocked]).approvalUnavailable).toEqual([blocked]);
+    f.state.reason = null;
     f.state.status = "outcome-unknown";
     const unconfirmed = await f.row();
     const groups = homeSessionGroups([unconfirmed]);

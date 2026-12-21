@@ -18,6 +18,7 @@ import { BACKEND_INITIALIZE } from "../../../packages/backend/src/migration";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
+import { AntigravityBindingCatalog } from "../../../packages/backend/src/agents/antigravity/binding-catalog";
 import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
 import {
   claimManagedCommand,
@@ -57,6 +58,21 @@ it("reopens the committed default binding and native file after interruption bef
     new AntigravityLocalStore({ HOME: f.home }).trajectoryVersion(f.binding.nativeId)
       .cliDatabaseIdentity,
   ).toEqual(expect.any(String));
+});
+
+it("does not give the default Antigravity library authority from an in-place adoption", () => {
+  const f = antigravityBindingReconciliationFixture();
+  expect(
+    registerManagedBinding(f.dataDir, { ...f.binding, ownershipMode: "adopted-in-place" }).status,
+  ).toBe("created");
+  f.withStore((store) => {
+    const catalog = new AntigravityBindingCatalog(f.dataDir, { HOME: f.home });
+    expect(catalog.reconcile(store.sessions, f.binding.workspaceId)).toEqual([]);
+    expect(store.sessions.get(f.binding.sessionId)).toBeNull();
+    expect(() =>
+      catalog.assertReadable(store.sessions, f.binding.sessionId, f.binding.workspaceId),
+    ).toThrow("session-unavailable");
+  });
 });
 
 it.each([false, true])(

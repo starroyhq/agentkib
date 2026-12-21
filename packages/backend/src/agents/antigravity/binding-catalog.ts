@@ -19,7 +19,10 @@ const agent = "antigravity";
 const pageSize = 100;
 
 export function defaultManagedBinding(binding: ManagedBinding) {
-  return binding.storageScope === "provider-default" && binding.ownershipMode !== "imported-copy";
+  return (
+    binding.storageScope === "provider-default" &&
+    (binding.ownershipMode === "agentkib-managed" || binding.ownershipMode === "compat-default")
+  );
 }
 
 export function eligibleAntigravityBinding(binding: ManagedBinding) {

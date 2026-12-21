@@ -38,7 +38,11 @@ import { SidebarWorkerRow, type WorkerStatusDetail } from "./SidebarWorkerRow";
 import { useSessionViewStore } from "./session-view-store";
 import { useWorkerDrawerMotion, type WorkerDrawerSnapshot } from "./useWorkerDrawerMotion";
 import { workerDrawerCopy } from "./worker-drawer-copy";
-import type { DrawerProviderAccess, WorkerDrawerModel } from "./worker-drawer-dnd";
+import {
+  isDrawerProviderDisabled,
+  type DrawerProviderAccess,
+  type WorkerDrawerModel,
+} from "./worker-drawer-dnd";
 import {
   advanceWorkerDrawerDrag,
   clampWorkerDrawerHeight,
@@ -148,8 +152,10 @@ export function SidebarWorkerDrawer({
     leadId: string;
     workers: Map<string, WorkerStatusDetail>;
     recoveryScope?: object;
+    snapshot: number;
   }>();
   const [localStatusRevision, setLocalStatusRevision] = useState(0);
+  const statusRequests = useRef(0);
   const [stoppingWorkerId, setStoppingWorkerId] = useState<string>();
   const [activeDrag, setActiveDrag] = useState<WorkerDrawerDragState>();
   const activeDragRef = useRef<WorkerDrawerDragState | undefined>(undefined);
@@ -218,6 +224,7 @@ export function SidebarWorkerDrawer({
                 worker.workspace_id,
                 worker.agent,
                 !!worker.remote,
+                isDrawerProviderDisabled(access, worker),
                 worker.continuation?.status,
                 worker.externalTurn?.status,
               ]),
@@ -236,6 +243,7 @@ export function SidebarWorkerDrawer({
     access?.bootId,
     access?.status,
     access?.device?.id,
+    access?.device?.manage,
   ]);
   const recoveryScope = useMemo(() => ({ key: recoveryScopeKey }), [recoveryScopeKey]);
   const activeWorkersSignalKey =
@@ -260,6 +268,7 @@ export function SidebarWorkerDrawer({
   useEffect(() => {
     if (!expanded || !activeLeadId || activeLeadReadOnly || !hasProjectAgentControl()) return;
     let live = true;
+    const snapshot = ++statusRequests.current;
     const clearRecovery = () => {
       if (!live) return;
       setLeadStatus((status) =>
@@ -276,6 +285,7 @@ export function SidebarWorkerDrawer({
         setLeadStatus({
           leadId: activeLeadId,
           workers: workersMap,
+          snapshot,
           recoveryScope: lead.sessionId === activeLeadId ? recoveryScope : undefined,
         });
         onWorkerDetailsChange?.(activeLeadId, workersMap);
@@ -645,8 +655,10 @@ export function SidebarWorkerDrawer({
               expanded &&
               !bodyModel.readOnly &&
               !bodyModel.providerDisabled &&
+              !isDrawerProviderDisabled(access, worker) &&
               bodyModel.ownerLead.id === activeLeadId &&
               access !== null &&
+              access?.device?.manage !== false &&
               (access?.status === undefined || access.status === "approved") &&
               leadStatus?.recoveryScope === recoveryScope &&
               !worker.remote
@@ -657,7 +669,12 @@ export function SidebarWorkerDrawer({
                 ? {
                     evidence: currentRecovery.recoveryEvidence,
                     action: {
-                      scope: JSON.stringify([activeLeadId, worker.id]),
+                      scope: JSON.stringify([
+                        recoveryScopeKey,
+                        worker.id,
+                        currentRecovery.recoveryScope,
+                      ]),
+                      snapshot: leadStatus?.snapshot,
                       request: () => recheckProjectAgentWorker(bodyModel.ownerLead.id, worker.id),
                       refresh: refreshWorkerStatus,
                     },

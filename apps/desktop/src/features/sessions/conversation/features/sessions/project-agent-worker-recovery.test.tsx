@@ -34,7 +34,7 @@ it("presents only supported missing evidence and copies the host-approved reques
       locale="zh-CN"
       evidence={{
         ...blocked,
-        blocker: { ...blocked.blocker, blockingRequestId: "safe-original-request" },
+        blocker: { ...blocked.blocker, blockingRequestId: "8c90942b-0319-41df-8327-d708e8f6267f" },
         evidence: {
           waitFor: ["parent-terminal", "private-path-token", "parent-terminal"],
         },
@@ -46,7 +46,7 @@ it("presents only supported missing evidence and copies the host-approved reques
   expect(screen.getAllByText("旧任务的结束状态")).toHaveLength(1);
   expect(screen.queryByText("private-path-token")).toBeNull();
   await user.click(screen.getByRole("button", { name: "复制原请求号" }));
-  expect(await navigator.clipboard.readText()).toBe("safe-original-request");
+  expect(await navigator.clipboard.readText()).toBe("8c90942b-0319-41df-8327-d708e8f6267f");
   expect(request).not.toHaveBeenCalled();
 });
 
@@ -114,12 +114,15 @@ it("clears the previous response and hides the original request on loss of acces
   await act(() =>
     first.resolve({
       status: "blocked",
-      blocker: { reason: "ledger-unavailable", blockingRequestId: "authorized-fixture-receipt" },
+      blocker: {
+        reason: "ledger-unavailable",
+        blockingRequestId: "e868b302-ddd6-42a0-aac8-b3928784798e",
+      },
     }),
   );
   await user.click(screen.getByRole("button", { name: "复制原请求号" }));
-  expect(await navigator.clipboard.readText()).toBe("authorized-fixture-receipt");
-  expect(screen.queryByText("authorized-fixture-receipt")).toBeNull();
+  expect(await navigator.clipboard.readText()).toBe("e868b302-ddd6-42a0-aac8-b3928784798e");
+  expect(screen.queryByText("e868b302-ddd6-42a0-aac8-b3928784798e")).toBeNull();
 
   await user.click(screen.getByRole("button", { name: "重新核验" }));
   expect(screen.queryByRole("button", { name: "复制原请求号" })).toBeNull();
@@ -127,4 +130,85 @@ it("clears the previous response and hides the original request on loss of acces
   expect(refresh).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole("button", { name: "重新核验" })).toBeNull();
   expect(screen.queryByText(/旧任务的会话和原槽/)).toBeNull();
+});
+
+it("invalidates both an answered check and a pending check when the overview advances", async () => {
+  const later = deferred();
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce({ status: "verified", attachment: "resident" })
+    .mockReturnValueOnce(later.promise);
+  const refresh = vi.fn();
+  const view = render(
+    <ProjectAgentWorkerRecovery
+      locale="zh-CN"
+      evidence={blocked}
+      action={{ scope: "assignment-a", snapshot: 1, request, refresh }}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "重新核验" }));
+  expect(await screen.findByText("已确认会话连接。")).toBeVisible();
+  view.rerender(
+    <ProjectAgentWorkerRecovery
+      locale="zh-CN"
+      evidence={blocked}
+      action={{ scope: "assignment-a", snapshot: 2, request, refresh }}
+    />,
+  );
+  expect(screen.queryByText("已确认会话连接。")).toBeNull();
+  expect(screen.getByText(/旧任务的会话和原槽/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "重新核验" }));
+  view.rerender(
+    <ProjectAgentWorkerRecovery
+      locale="zh-CN"
+      evidence={blocked}
+      action={{ scope: "assignment-a", snapshot: 3, request, refresh }}
+    />,
+  );
+  await act(() => later.resolve({ status: "verified", attachment: "resident" }));
+  expect(screen.queryByText("已确认会话连接。")).toBeNull();
+  expect(screen.getByRole("button", { name: "重新核验" })).toBeEnabled();
+  expect(refresh).toHaveBeenCalledTimes(1);
+});
+
+it("does not restore an earlier receipt after a later recheck fails", async () => {
+  userEvent.setup();
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce(blocked)
+    .mockRejectedValueOnce(new Error("offline"));
+  render(
+    <ProjectAgentWorkerRecovery
+      locale="zh-CN"
+      evidence={{
+        ...blocked,
+        blocker: { ...blocked.blocker, blockingRequestId: "77e9ffd9-2fa5-4bcb-988e-351b22f101ec" },
+      }}
+      action={{ scope: "assignment-a", request, refresh: vi.fn() }}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "复制原请求号" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "重新核验" }));
+  await act(async () => {});
+  expect(screen.queryByRole("button", { name: "复制原请求号" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "重新核验" }));
+  expect(await screen.findByText("暂时无法核验工位状态。")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "复制原请求号" })).toBeNull();
+});
+
+it.each([
+  ["truncated", "仅核实了部分记录。"],
+  ["unavailable", "暂时无法读取待核实的记录。"],
+])("explains the %s coverage of the evidence list", (status, text) => {
+  render(
+    <ProjectAgentWorkerRecovery
+      locale="zh-CN"
+      evidence={{
+        ...blocked,
+        evidence: { status, waitFor: [], problem: "private-path-token" },
+      }}
+    />,
+  );
+  expect(screen.getByText(text)).toBeVisible();
+  expect(screen.queryByText("private-path-token")).toBeNull();
 });

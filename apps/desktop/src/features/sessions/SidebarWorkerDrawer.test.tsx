@@ -1573,6 +1573,60 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     expect(drawer.queryByText(/关联工作无法继续写入/)).toBeNull();
   });
 
+  it("waits for a new recovery overview after re-enabling the worker provider", async () => {
+    const lead = makeSession({
+      id: "recheck-scope-lead",
+      agent: "claude-code",
+      orchestration: { role: "lead", workers: 1, paused: true },
+    });
+    const worker = makeSession({
+      id: "recheck-scope-worker",
+      agent: "antigravity",
+      orchestration: { role: "worker", leadId: lead.id, name: "Isolated" },
+    });
+    hub.sessions = [lead, worker];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+    const reply = {
+      lead: {
+        sessionId: lead.id,
+        workers: [
+          {
+            sessionId: worker.id,
+            status: "unavailable",
+            recoveryRecheck: true,
+            recoveryEvidence: { status: "blocked", blocker: { reason: "old-binding-unverified" } },
+          },
+        ],
+      },
+    };
+    let complete!: (value: unknown) => void;
+    const deferred = new Promise((resolve) => {
+      complete = resolve;
+    });
+    claudeRequest.mockResolvedValueOnce(reply).mockReturnValue(deferred);
+    const { container, rerender } = renderDirectory();
+    const drawer = within(container.querySelector<HTMLElement>("[data-worker-drawer]")!);
+    expect(await drawer.findByRole("button", { name: "重新核验" })).toBeVisible();
+    const setAccess = (disabledSessionProviders: Record<string, string>) => {
+      vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
+        client: {} as never,
+        access: { disabledSessionProviders } as never,
+      });
+      rerender(
+        <AppDialogProvider>
+          <SessionDirectory />
+        </AppDialogProvider>,
+      );
+    };
+    setAccess({ antigravity: "antigravity-acp-disabled" });
+    expect(drawer.queryByRole("button", { name: "重新核验" })).toBeNull();
+    setAccess({});
+    expect(drawer.queryByRole("button", { name: "重新核验" })).toBeNull();
+    await act(() => complete(reply));
+    expect(drawer.getByRole("button", { name: "重新核验" })).toBeVisible();
+  });
+
   it("refreshes worker live status and stop button while drawer stays open as worker starts and stops running", async () => {
     const lead = makeSession({
       id: "lead-live-status",

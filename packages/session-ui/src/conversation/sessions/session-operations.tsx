@@ -164,10 +164,12 @@ export function SessionOperations({
                   client={projectAgentClient}
                   allowWorkerRecheck={
                     kind === "desktop" &&
+                    access?.status === "approved" &&
                     !!current &&
                     current.id === selected &&
                     !("remote" in current && current.remote)
                   }
+                  workerRecheckAccess={access ?? undefined}
                   device={access?.device}
                   providerHandlesQuota={session.online && providerHandlesQuotaRecovery(currentLive)}
                   providerDisabled={providerDisabled}

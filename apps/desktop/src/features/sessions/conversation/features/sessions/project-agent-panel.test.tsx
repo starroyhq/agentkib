@@ -78,6 +78,7 @@ function DesktopPanel({
   providerDisabled,
   providerHandlesQuota,
   compactDrawerMode,
+  recoveryAccess,
   platformComponents,
 }: {
   locale?: string;
@@ -85,6 +86,7 @@ function DesktopPanel({
   providerDisabled?: boolean;
   providerHandlesQuota?: boolean;
   compactDrawerMode?: boolean;
+  recoveryAccess?: Access;
   platformComponents?: Partial<typeof components>;
 }) {
   return (
@@ -104,6 +106,8 @@ function DesktopPanel({
         formatCatalogTime={() => "2026/12/07 13:51:04"}
         client={desktopProjectAgentClient}
         allowWorkerRecheck
+        workerRecheckAccess={recoveryAccess}
+        device={recoveryAccess?.device}
         providerDisabled={providerDisabled}
         providerHandlesQuota={providerHandlesQuota}
         compactDrawerMode={compactDrawerMode}
@@ -718,6 +722,148 @@ it("keeps recovery controls local to the full desktop management card", async ()
     screen.queryByText("The source of the original session history is unverified."),
   ).toBeNull();
 });
+
+it("discards an older overview after a newer response removes the worker", async () => {
+  vi.useFakeTimers();
+  try {
+    let resolveEarlier!: (value: unknown) => void;
+    const earlier = new Promise((resolve) => {
+      resolveEarlier = resolve;
+    });
+    const workers = [
+      {
+        sessionId: "w-recovery",
+        name: "Isolated",
+        status: "unavailable",
+        recoveryRecheck: true,
+        recoveryEvidence: { status: "blocked", blocker: { reason: "native-store-unverified" } },
+      },
+    ];
+    request
+      .mockResolvedValueOnce(agent({ workers }))
+      .mockReturnValueOnce(earlier)
+      .mockResolvedValueOnce(agent({ workers: [] }));
+    render(<DesktopPanel />);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "Check again" })).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+    await act(() => resolveEarlier(agent({ workers })));
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("honors completed removal over a poll delivered during the command", async () => {
+  vi.useFakeTimers();
+  try {
+    let finishRemoval!: (value: unknown) => void;
+    const removal = new Promise((resolve) => {
+      finishRemoval = resolve;
+    });
+    const workers = [
+      {
+        sessionId: "w-recovery",
+        name: "Isolated",
+        status: "unavailable",
+        recoveryRecheck: true,
+        recoveryEvidence: { status: "blocked", blocker: { reason: "native-store-unverified" } },
+      },
+    ];
+    request
+      .mockResolvedValueOnce(agent({ workers }))
+      .mockReturnValueOnce(removal)
+      .mockResolvedValueOnce(agent({ workers }));
+    render(<DesktopPanel />);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "Check again" })).toBeVisible();
+    openWorkerMenu("Isolated");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Remove" })));
+    expect(request.mock.lastCall?.[0]).toMatchObject({ operation: "lead-worker-remove" });
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    await act(() => finishRemoval(agent({ workers: [] })));
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("withdraws recovery after overview access is denied", async () => {
+  vi.useFakeTimers();
+  try {
+    request
+      .mockResolvedValueOnce(
+        agent({
+          workers: [
+            {
+              sessionId: "w-recovery",
+              name: "Isolated",
+              status: "unavailable",
+              recoveryRecheck: true,
+              recoveryEvidence: {
+                status: "blocked",
+                blocker: { reason: "native-store-unverified" },
+              },
+            },
+          ],
+        }),
+      )
+      .mockRejectedValueOnce(new Error("access_changed"));
+    render(<DesktopPanel />);
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "Check again" })).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["boot", "device", "worker provider"] as const)(
+  "rechecks before showing recovery after a change of %s",
+  async (changed) => {
+    let complete!: (value: unknown) => void;
+    const next = new Promise((resolve) => {
+      complete = resolve;
+    });
+    const workers = [
+      {
+        sessionId: "w-recovery",
+        name: "Isolated",
+        status: "unavailable",
+        recoveryRecheck: true,
+        recoveryEvidence: { status: "blocked", blocker: { reason: "native-store-unverified" } },
+      },
+    ];
+    request.mockResolvedValueOnce(agent({ workers })).mockReturnValue(next);
+    const device = { id: "desktop", name: "Desktop", send: true, approve: true, manage: true };
+    const original: Access = {
+      status: "approved",
+      experimentalEnabled: true,
+      csrfToken: "csrf",
+      bootId: "first",
+      device,
+    };
+    const sessions = [{ id: "w-recovery", agent: "antigravity" }];
+    const view = render(<DesktopPanel recoveryAccess={original} sessions={sessions} />);
+    expect(await screen.findByRole("button", { name: "Check again" })).toBeVisible();
+    const updated: Access = { ...original };
+    if (changed === "boot") updated.bootId = "second";
+    if (changed === "device") updated.device = { ...device, id: "new" };
+    if (changed === "worker provider")
+      updated.disabledSessionProviders = { antigravity: codes.sessionUnavailable };
+    view.rerender(<DesktopPanel recoveryAccess={updated} sessions={sessions} />);
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+    if (changed === "worker provider") {
+      view.rerender(<DesktopPanel recoveryAccess={original} sessions={sessions} />);
+      expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+    }
+    await act(() => complete(agent({ workers })));
+    expect(screen.getByRole("button", { name: "Check again" })).toBeVisible();
+  },
+);
 
 it("renders unified Worker status marks: plain muted idle, amber dot for waiting/unavailable, and spinner for running", async () => {
   request.mockResolvedValueOnce(

@@ -1,4 +1,6 @@
+import { LoaderCircle } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
+import { useDelayedBusy } from "./delayed-busy";
 import { extractProjectAgentFailure } from "./project-agent-reasons";
 import { projectAgentRecoveryCopy, projectAgentRecoveryText } from "./project-agent-recovery-copy";
 import { useClipboardFeedback } from "./message-actions";
@@ -10,15 +12,25 @@ type RecoveryView = {
 
 export type ProjectAgentWorkerRecoveryAction = {
   scope: string;
+  snapshot?: number;
   request: () => Promise<unknown>;
   refresh: () => void;
 };
 
-type CheckState =
-  | { status: "idle" | "checking" | "failed" | "unsupported" | "revoked" }
-  | { status: "answered"; evidence: unknown };
+type CheckState = {
+  snapshot: string;
+} & (
+  | { status: "checking" | "failed" | "unsupported" | "revoked" }
+  | { status: "answered"; evidence: unknown }
+);
 
-function recoveryDetails(value: unknown): { original?: string; waitFor?: unknown[] } {
+type RecoveryDetails = {
+  original?: string;
+  waitFor?: unknown[];
+  coverage?: "truncated" | "unavailable";
+};
+
+function recoveryDetails(value: unknown): RecoveryDetails {
   if (!value || typeof value !== "object" || !("status" in value) || value.status !== "blocked")
     return {};
   const blocker = "blocker" in value ? value.blocker : undefined;
@@ -27,7 +39,9 @@ function recoveryDetails(value: unknown): { original?: string; waitFor?: unknown
     typeof blocker === "object" &&
     "blockingRequestId" in blocker &&
     typeof blocker.blockingRequestId === "string" &&
-    blocker.blockingRequestId.trim()
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      blocker.blockingRequestId,
+    )
       ? blocker.blockingRequestId
       : undefined;
   const evidence = "evidence" in value ? value.evidence : undefined;
@@ -38,7 +52,14 @@ function recoveryDetails(value: unknown): { original?: string; waitFor?: unknown
     Array.isArray(evidence.waitFor)
       ? evidence.waitFor
       : undefined;
-  return { original, waitFor };
+  const coverage =
+    evidence &&
+    typeof evidence === "object" &&
+    "status" in evidence &&
+    (evidence.status === "truncated" || evidence.status === "unavailable")
+      ? evidence.status
+      : undefined;
+  return { original, waitFor, coverage };
 }
 
 export function ProjectAgentWorkerRecovery({
@@ -46,14 +67,16 @@ export function ProjectAgentWorkerRecovery({
   evidence,
   action,
 }: RecoveryView & { action?: ProjectAgentWorkerRecoveryAction }) {
-  const { original, waitFor } = recoveryDetails(evidence);
+  const details = recoveryDetails(evidence);
   return action ? (
     <LocalRecovery
-      key={JSON.stringify([
-        action.scope,
+      key={action.scope}
+      snapshot={JSON.stringify([
+        action.snapshot,
         projectAgentRecoveryText("en-US", evidence),
-        original,
-        waitFor?.filter((entry) => typeof entry === "string"),
+        details.original,
+        details.waitFor?.filter((entry) => typeof entry === "string"),
+        details.coverage,
       ])}
       locale={locale}
       evidence={evidence}
@@ -62,7 +85,7 @@ export function ProjectAgentWorkerRecovery({
   ) : (
     <>
       <RecoveryEvidence locale={locale} evidence={evidence} />
-      <RecoveryProofs locale={locale} waitFor={waitFor} />
+      <RecoveryProofs locale={locale} details={details} />
     </>
   );
 }
@@ -77,25 +100,30 @@ function RecoveryEvidence({ locale, evidence }: RecoveryView) {
   );
 }
 
-function RecoveryProofs({ locale, waitFor }: { locale: string; waitFor?: unknown[] }) {
+function RecoveryProofs({ locale, details }: { locale: string; details: RecoveryDetails }) {
   const copy = projectAgentRecoveryCopy(locale);
-  const proofs = [...new Set(waitFor)].flatMap((entry) =>
+  const proofs = [...new Set(details.waitFor)].flatMap((entry) =>
     typeof entry === "string" && Object.hasOwn(copy.proofs, entry)
       ? [copy.proofs[entry as keyof typeof copy.proofs]]
       : [],
   );
-  if (!proofs.length) return null;
+  const coverage = details.coverage && copy.coverage[details.coverage];
   return (
-    <details className="text-xs leading-4 text-muted-foreground">
-      <summary className="cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-ring">
-        {copy.waitingFor}
-      </summary>
-      <ul className="my-1 list-disc pl-4">
-        {proofs.map((proof) => (
-          <li key={proof}>{proof}</li>
-        ))}
-      </ul>
-    </details>
+    <>
+      {coverage && <p className="m-0 text-xs leading-4 text-muted-foreground">{coverage}</p>}
+      {proofs.length > 0 && (
+        <details className="text-xs leading-4 text-muted-foreground">
+          <summary className="cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-ring">
+            {copy.waitingFor}
+          </summary>
+          <ul className="my-1 list-disc pl-4">
+            {proofs.map((proof) => (
+              <li key={proof}>{proof}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </>
   );
 }
 
@@ -103,41 +131,45 @@ function LocalRecovery({
   locale,
   evidence,
   action,
-}: RecoveryView & { action: ProjectAgentWorkerRecoveryAction }) {
+  snapshot,
+}: RecoveryView & { action: ProjectAgentWorkerRecoveryAction; snapshot: string }) {
   const copy = projectAgentRecoveryCopy(locale);
-  const [check, setCheck] = useState<CheckState>({ status: "idle" });
+  const [check, setCheck] = useState<CheckState>();
   const pending = useRef(false);
-  const live = useRef(false);
+  const currentSnapshot = useRef<string | undefined>(undefined);
+  const current = check?.snapshot === snapshot ? check : undefined;
+  const checking = check?.status === "checking";
+  const showChecking = useDelayedBusy(checking);
 
   useLayoutEffect(() => {
-    live.current = true;
+    currentSnapshot.current = snapshot;
     return () => {
-      live.current = false;
+      currentSnapshot.current = undefined;
     };
-  }, []);
+  }, [snapshot]);
 
   async function recheck() {
     if (
-      !live.current ||
+      currentSnapshot.current !== snapshot ||
       pending.current ||
-      check.status === "unsupported" ||
-      check.status === "revoked"
+      current?.status === "unsupported" ||
+      current?.status === "revoked"
     )
       return;
     pending.current = true;
-    setCheck({ status: "checking" });
+    setCheck({ status: "checking", snapshot });
     try {
       const result = await action.request();
-      if (!live.current) return;
+      if (currentSnapshot.current !== snapshot) return;
       if (
         result &&
         typeof result === "object" &&
         "status" in result &&
         result.status === "unsupported"
       ) {
-        setCheck({ status: "unsupported" });
+        setCheck({ status: "unsupported", snapshot });
       } else if (projectAgentRecoveryText(locale, result)) {
-        setCheck({ status: "answered", evidence: result });
+        setCheck({ status: "answered", evidence: result, snapshot });
         if (
           result &&
           typeof result === "object" &&
@@ -146,10 +178,10 @@ function LocalRecovery({
         )
           action.refresh();
       } else {
-        setCheck({ status: "failed" });
+        setCheck({ status: "failed", snapshot });
       }
     } catch (error) {
-      if (!live.current) return;
+      if (currentSnapshot.current !== snapshot) return;
       const { code } = extractProjectAgentFailure(error, locale);
       const unsupported =
         error instanceof Error && /(?:^|:\s*)unsupported_operation$/.test(error.message);
@@ -158,49 +190,67 @@ function LocalRecovery({
         code === "workspace_not_authorized" ||
         code === "access_changed" ||
         code === "access_ended";
-      setCheck({ status: lostTarget ? "revoked" : unsupported ? "unsupported" : "failed" });
+      setCheck({
+        status: lostTarget ? "revoked" : unsupported ? "unsupported" : "failed",
+        snapshot,
+      });
       if (lostTarget) action.refresh();
     } finally {
       pending.current = false;
+      if (currentSnapshot.current !== undefined && currentSnapshot.current !== snapshot) {
+        setCheck((state) =>
+          state?.status === "checking" && state.snapshot === snapshot ? undefined : state,
+        );
+      }
     }
   }
 
-  if (check.status === "revoked") return null;
-  const displayedEvidence = check.status === "answered" ? check.evidence : evidence;
-  const { original, waitFor } = recoveryDetails(displayedEvidence);
-  const checkStatus =
-    check.status === "checking" ? copy.checking : check.status === "failed" ? copy.failed : null;
+  if (current?.status === "revoked") return null;
+  const displayedEvidence =
+    current?.status === "answered"
+      ? current.evidence
+      : current?.status === "failed"
+        ? undefined
+        : evidence;
+  const details = recoveryDetails(displayedEvidence);
+  const { original } = details;
   const actionClass =
     "rounded px-1.5 py-0.5 text-xs font-medium text-primary-text hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:text-muted-foreground";
   return (
     <div data-worker-recovery="" className="flex flex-col items-start gap-1">
       <div role="status">
-        {checkStatus && (
-          <p className="m-0 text-xs leading-4 text-muted-foreground">{checkStatus}</p>
+        {current?.status === "failed" && (
+          <p className="m-0 text-xs leading-4 text-muted-foreground">{copy.failed}</p>
         )}
         <RecoveryEvidence locale={locale} evidence={displayedEvidence} />
       </div>
-      <RecoveryProofs locale={locale} waitFor={waitFor} />
-      {check.status !== "unsupported" && (
+      <RecoveryProofs locale={locale} details={details} />
+      {current?.status !== "unsupported" && (
         <div className="flex flex-wrap items-center gap-1">
           <button
             type="button"
             className={actionClass}
-            disabled={check.status === "checking"}
+            aria-busy={checking}
+            disabled={checking}
             onClick={() => void recheck()}
           >
-            {copy.recheck}
-          </button>
-          {original &&
-            check.status !== "checking" &&
-            typeof navigator.clipboard?.writeText === "function" && (
-              <CopyOriginalReceipt
-                key={original}
-                locale={locale}
-                original={original}
-                className={actionClass}
+            {showChecking && (
+              <LoaderCircle
+                aria-label={copy.checking}
+                role="img"
+                className="mr-1 inline size-3 animate-spin motion-reduce:animate-none"
               />
             )}
+            {copy.recheck}
+          </button>
+          {original && !checking && typeof navigator.clipboard?.writeText === "function" && (
+            <CopyOriginalReceipt
+              key={original}
+              locale={locale}
+              original={original}
+              className={actionClass}
+            />
+          )}
         </div>
       )}
     </div>

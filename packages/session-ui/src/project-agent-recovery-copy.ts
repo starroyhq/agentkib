@@ -13,6 +13,10 @@ const copies = {
     resident: "已确认会话连接。",
     oldBindingOutcome: "尚未核实旧任务的会话和原槽，也未确认旧工作已结束或失去写入权限。",
     waitingFor: "待核实的证据",
+    coverage: {
+      truncated: "仅核实了部分记录。",
+      unavailable: "暂时无法读取待核实的记录。",
+    },
     proofs: {
       "execution-identity": "旧任务对应的原生会话与执行记录",
       "parent-terminal": "旧任务的结束状态",
@@ -29,6 +33,7 @@ const copies = {
       "native-store-unverified": "尚未核实原会话的历史来源。",
       "ledger-unavailable": "暂时无法读取恢复所需的记录。",
       "repair-unconfirmed": "尚未确认上次关闭或接回的结果。",
+      "settings-unverified": "接回时会话设置与保存的设置不一致。",
       "slot-startup-unverified": "尚未核实原槽的启动状态。",
       "connection-unverified": "尚未核实原槽连接仍有效。",
     },
@@ -45,6 +50,10 @@ const copies = {
     resident: "已確認對話連線。",
     oldBindingOutcome: "尚未核實舊任務的對話和原槽，也未確認舊工作已結束或失去寫入權限。",
     waitingFor: "待核實的證據",
+    coverage: {
+      truncated: "僅核實了部分記錄。",
+      unavailable: "暫時無法讀取待核實的記錄。",
+    },
     proofs: {
       "execution-identity": "舊任務對應的原生對話與執行記錄",
       "parent-terminal": "舊任務的結束狀態",
@@ -61,6 +70,7 @@ const copies = {
       "native-store-unverified": "尚未核實原對話的歷史來源。",
       "ledger-unavailable": "暫時無法讀取恢復所需的記錄。",
       "repair-unconfirmed": "尚未確認上次關閉或接回的結果。",
+      "settings-unverified": "接回時對話設定與儲存的設定不一致。",
       "slot-startup-unverified": "尚未核實原槽的啟動狀態。",
       "connection-unverified": "尚未核實原槽連線仍有效。",
     },
@@ -78,6 +88,10 @@ const copies = {
     oldBindingOutcome:
       "The original session and slot are unverified. Earlier work may still be able to write.",
     waitingFor: "Evidence still needed",
+    coverage: {
+      truncated: "Only some records could be checked.",
+      unavailable: "The records to check are currently unreadable.",
+    },
     proofs: {
       "execution-identity": "The native session and execution record for the earlier task",
       "parent-terminal": "Confirmation that the earlier task ended",
@@ -99,6 +113,8 @@ const copies = {
       "native-store-unverified": "The source of the original session history is unverified.",
       "ledger-unavailable": "The records needed for recovery are currently unreadable.",
       "repair-unconfirmed": "The previous shutdown or reconnection is unconfirmed.",
+      "settings-unverified":
+        "The session settings returned on reconnect differ from the saved settings.",
       "slot-startup-unverified": "Startup of the original slot is unverified.",
       "connection-unverified": "The original slot connection is unverified.",
     },
@@ -116,6 +132,10 @@ const copies = {
     oldBindingOutcome:
       "前のタスクのセッションと元のスロットは未確認です。前の処理がまだ書き込める可能性があります。",
     waitingFor: "確認が必要な情報",
+    coverage: {
+      truncated: "一部の記録のみ確認できました。",
+      unavailable: "確認が必要な記録を現在読み取れません。",
+    },
     proofs: {
       "execution-identity": "前のタスクのネイティブセッションと実行記録",
       "parent-terminal": "前のタスクが終了したこと",
@@ -134,6 +154,7 @@ const copies = {
       "native-store-unverified": "元のセッション履歴の取得元を確認できていません。",
       "ledger-unavailable": "復旧に必要な記録を現在読み取れません。",
       "repair-unconfirmed": "前回の終了または再接続の結果を確認できていません。",
+      "settings-unverified": "再接続したセッションの設定が保存済みの設定と一致しません。",
       "slot-startup-unverified": "元のスロットの起動状態を確認できていません。",
       "connection-unverified": "元のスロットへの接続を確認できていません。",
     },

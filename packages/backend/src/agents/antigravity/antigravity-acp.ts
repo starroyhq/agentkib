@@ -336,6 +336,7 @@ export class AntigravityAcp {
   #pending = new Map<AcpId, PendingRequest>();
   readonly #shared?: AcpSharedSessions;
   readonly #retiredPrompts = new Map<AcpId, string>();
+  readonly #unconfirmedCloses = new Map<string, AcpId | null>();
   #newUnconfirmed = false;
   readonly #localEvents: AcpEvent[] = [];
   readonly #commands = new AcpSessionCommandQueue((reason) => new AcpUndispatchedError(reason));
@@ -533,6 +534,8 @@ export class AntigravityAcp {
         throw new AcpUndispatchedError("session-unavailable");
       if (this.#hasPending(value, "session/close"))
         throw new AcpUndispatchedError("operation-busy");
+      if (this.#unconfirmedCloses.has(value))
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
       const closing = await this.#request("session/close", { sessionId: value }, value, () => {
         beforeDispatch?.();
         if (!shared) return;
@@ -915,6 +918,17 @@ export class AntigravityAcp {
         this.#retiredPrompts.delete(responseId);
         this.#shared.settledPrompt(session, responseId);
       }
+      for (const [target, closeId] of this.#unconfirmedCloses) {
+        if (closeId !== responseId) continue;
+        if (error?.code === -32002n || (!error && isRecord(value.result))) {
+          this.#unconfirmedCloses.delete(target);
+          this.#confirmSharedClose(target);
+        } else {
+          // An inconclusive reply consumes the ID without releasing the fence.
+          this.#unconfirmedCloses.set(target, null);
+        }
+        break;
+      }
       return;
     }
     this.#pending.delete(responseId);
@@ -934,9 +948,7 @@ export class AntigravityAcp {
           this.#sessions.delete(session);
           this.#active.delete(session);
           await this.#cancelPermissions(session);
-          this.#shared?.confirmedClose(session);
-          for (const [id, retired] of this.#retiredPrompts)
-            if (retired === session) this.#retiredPrompts.delete(id);
+          this.#confirmSharedClose(session);
         }
       } else if (pending.method === "session/load" || pending.method === "session/resume") {
         this.#shared?.setPhase(session, error ? "closed" : "attached");
@@ -967,6 +979,11 @@ export class AntigravityAcp {
         session !== null && { sessionId: session, generation: pending.generation }),
       ...(error ? { error } : { result }),
     };
+  }
+  #confirmSharedClose(session: string) {
+    this.#shared?.confirmedClose(session);
+    for (const [id, retired] of this.#retiredPrompts)
+      if (retired === session) this.#retiredPrompts.delete(id);
   }
   #hasPending(sessionId: string, method: string) {
     return [...this.#pending.values()].some(
@@ -1025,6 +1042,10 @@ export class AntigravityAcp {
       }
       this.#retire(id, pending, "timeout");
       if (session !== null) {
+        if (pending.method === "session/close") {
+          this.#unconfirmedCloses.set(session, id);
+          continue;
+        }
         this.#shared?.close(session);
         this.#sessions.delete(session);
         await this.#cancelPermissions(session);
@@ -1410,6 +1431,7 @@ export class AntigravityAcp {
       this.#shared.shutdown();
       this.#commands.shutdown();
       this.#retiredPrompts.clear();
+      this.#unconfirmedCloses.clear();
     } else {
       for (const pending of this.#pending.values()) pending.trace?.("unconfirmed");
     }

@@ -883,6 +883,68 @@ it("refuses settings and attach writes in the close window, keeping the peer usa
   expect(f.frames.map(({ method }) => method)).not.toContain("session/resume");
 });
 
+it.each(["closed", "already absent"])(
+  "fences a timed-out shared close until its own late reply (%s)",
+  async (outcome) => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    onTestFinished(() => now.mockRestore());
+    const f = peer();
+    await f.start("A", "B");
+    const previous = await f.client.setConfigOption("A", "mode", "fixture");
+    f.reply(previous);
+    expect(await f.client.nextEvent()).toMatchObject({ id: previous });
+    const close = await f.client.closeSession("A");
+    now.mockReturnValue(1001);
+    expect(await f.client.nextEvent()).toMatchObject({
+      type: "request-unknown",
+      id: close,
+      method: "session/close",
+      reason: "timeout",
+    });
+
+    const peerTurn = await f.client.prompt("B", "neighbor");
+    f.reply(previous);
+    f.reply(peerTurn, endTurn);
+    expect(await f.client.nextEvent()).toMatchObject({ id: peerTurn });
+    await expect(f.client.closeSession("A")).rejects.toMatchObject({
+      reason: "control-outcome-unconfirmed",
+    });
+    await expect(f.client.loadSession("A", cwd)).rejects.toThrow("session-unavailable");
+    await expect(f.client.resumeSession("A", cwd)).rejects.toThrow("session-unavailable");
+    expect(f.frames.filter(({ method }) => method === "session/close")).toHaveLength(1);
+
+    if (outcome === "closed") f.reply(close);
+    else f.refuse(close, -32002n);
+    const nextPeerTurn = await f.client.prompt("B", "neighbor again");
+    f.reply(nextPeerTurn, endTurn);
+    expect(await f.client.nextEvent()).toMatchObject({ id: nextPeerTurn });
+    const resumed = await f.client.resumeSession("A", cwd);
+    f.reply(resumed);
+    expect(await f.client.nextEvent()).toMatchObject({ id: resumed, sessionId: "A" });
+  },
+);
+
+it("keeps a timed-out shared close fenced after an inconclusive reply", async () => {
+  const now = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => now.mockRestore());
+  const f = peer();
+  await f.start("A", "B");
+  const close = await f.client.closeSession("A");
+  now.mockReturnValue(1001);
+  expect(await f.client.nextEvent()).toMatchObject({ type: "request-unknown", id: close });
+
+  f.refuse(close, -32603n);
+  f.reply(close);
+  const peerTurn = await f.client.prompt("B", "neighbor");
+  f.reply(peerTurn, endTurn);
+  expect(await f.client.nextEvent()).toMatchObject({ id: peerTurn });
+  await expect(f.client.closeSession("A")).rejects.toMatchObject({
+    reason: "control-outcome-unconfirmed",
+  });
+  await expect(f.client.resumeSession("A", cwd)).rejects.toThrow("session-unavailable");
+  expect(f.frames.filter(({ method }) => method === "session/close")).toHaveLength(1);
+});
+
 it("refuses a valid-looking approval from an old turn even after the next turn starts", async () => {
   const f = peer();
   await f.start("A", "B");

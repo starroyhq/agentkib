@@ -10,6 +10,7 @@ import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 
 const cleanups: (() => unknown | Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -232,6 +233,28 @@ describe("runtime Claude snapshot history reuse", () => {
       2,
     );
   });
+});
+
+it("delivers a verified resident history window through the runtime subscription", async () => {
+  const f = await fixture(false, "codex");
+  f.running();
+  const verify = vi.fn();
+  const observed = vi
+    .spyOn(AntigravitySessionProvider.prototype, "observedHistory")
+    .mockReturnValue({
+      items: [{ id: "live:agy-observed:fixture", kind: "agent-message", content: "Prior answer" }],
+      verify,
+    });
+  const result = await f.subscribe();
+  expect(observed).toHaveBeenCalledWith("session", expect.objectContaining({ status: "running" }));
+  expect(result.events[0].payload).toMatchObject({
+    items: [{ content: "Prior answer" }],
+    preserveItemsOutsideCoverage: true,
+    authoritativeTurnIds: [],
+  });
+  expect(f.provider.mock.calls.map(([request]) => request.operation)).toEqual(["live"]);
+  expect(verify).toHaveBeenCalled();
+  expect(result.events[0].payload).not.toHaveProperty("verifyObservedHistory");
 });
 
 describe("runtime indexed Codex snapshot history reuse", () => {

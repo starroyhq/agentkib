@@ -9,6 +9,7 @@ import {
   type ManagedBinding,
 } from "../../sessions/managed-bindings";
 import type { BackendStore } from "../../store";
+import { sharedSlotLeaseMatches, withSharedSlotReader } from "../../sessions/shared-slot-leases";
 import {
   traceAntigravityAdmission,
   traceAntigravityStoreCheck,
@@ -391,6 +392,32 @@ export class AntigravityTargets {
     // Appends do not change the owner of data held in a resident runner.
     if (
       !version?.cliDatabaseIdentity ||
+      version.cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity
+    )
+      throw new AcpUndispatchedError("session-unavailable");
+  }
+
+  verifyObservedSharedHistory(
+    id: string,
+    record: AntigravityRunnerRecord,
+    shared: AntigravitySharedBindings,
+  ) {
+    const lease = record.runner.sharedLease;
+    if (
+      !this.checks.enabled() ||
+      this.checks.runner(id) !== record ||
+      !record.runner.connected ||
+      record.launchRevision !== this.host.launchRevision?.() ||
+      !lease ||
+      lease.slotId !== record.binding?.slotId ||
+      !withSharedSlotReader(this.host.dataDir, (db) => sharedSlotLeaseMatches(db, lease))
+    )
+      throw new AcpUndispatchedError("session-unavailable");
+    this.verifyBinding(id, record, "initial-live");
+    const version = shared.source(record.binding)?.trajectoryVersion(record.nativeId);
+    if (
+      !version?.cliDatabaseIdentity ||
+      version.appIde ||
       version.cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity
     )
       throw new AcpUndispatchedError("session-unavailable");

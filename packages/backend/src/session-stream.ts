@@ -4,7 +4,6 @@ import {
   CONVERSATION_PROTOCOL_VERSION,
   conversationBlockIdentity,
   conversationBlockKey,
-  nativeIdOfClaudeFollowerTool,
   orderConversationBlocks,
   REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
@@ -23,6 +22,8 @@ import {
 import {
   isReconciling,
   mergeReconciliationPhase,
+  observePublication,
+  observedHistoryCurrent,
   reconcilingSessionSnapshot,
   type SessionStreamSnapshot as Snapshot,
 } from "./session-stream-reconciliation";
@@ -39,6 +40,13 @@ import {
   unavailableSessionSnapshot,
 } from "./session-snapshot-reads";
 import { openingInputId, readOpeningHistory } from "./session-stream-opening-history";
+import {
+  hasForeignPreviewScope,
+  nativeToolIdOfPreview,
+  reconcileRemovedRows,
+  observedHistoryItem,
+  recordRemovedObservedItems,
+} from "./sessions/stream-coverage";
 
 const MAX_SUBSCRIPTIONS = 128;
 const MAX_REPLAY_EVENTS = 256;
@@ -280,8 +288,13 @@ export class SessionStreamHub {
     if (!valid || pending?.moved || (guard && !this.#currentScope(guard)))
       return this.#terminatedSeed(sessionId);
     if (!snapshot) throw seedError;
+    if (!observedHistoryCurrent(snapshot)) throw new Error("session-unavailable");
     if (!sessionId) this.#snapshotReads.requireCurrentCatalog(snapshot);
     let source = this.#sources.get(key);
+    if (source && !observedHistoryCurrent(source.snapshot)) {
+      this.#terminateSource(source);
+      source = undefined;
+    }
     if (!source) {
       // The reconciliation may settle before the read awakened by its start installs a source.
       if (opening?.reconciliationLive)
@@ -429,7 +442,12 @@ export class SessionStreamHub {
   finalizeScopedSubscription(result: SessionSubscription): SessionSubscription {
     if (scopeTerminated(result.events[0])) return result;
     const source = this.#subscriptions.get(result.subscriptionId)?.source;
-    if (source?.scope && this.#currentScope(source.scope.guard)) return result;
+    if (
+      source?.scope &&
+      this.#currentScope(source.scope.guard) &&
+      observedHistoryCurrent(source.snapshot)
+    )
+      return result;
     this.unsubscribe(result.subscriptionId);
     const seed = result.events[0]!;
     const event = this.#terminalEvent(seed);
@@ -650,6 +668,7 @@ export class SessionStreamHub {
     live?: Record<string, unknown>,
     textItem?: Record<string, unknown>,
   ): void {
+    if (observePublication(source, type, live)) return;
     if (type === "text-delta") {
       this.#queueText(sessionId, source, payload, live, textItem);
       return;
@@ -830,6 +849,10 @@ export class SessionStreamHub {
     );
     for (const source of sources) {
       const { sessionId, scope } = source;
+      if (!observedHistoryCurrent(source.snapshot)) {
+        this.#terminateSource(source);
+        continue;
+      }
       if (scope && scope.nextCheck <= now) this.#recheckScope(source);
       if (source.polling || !this.#available(source)) continue;
       const pending = source.catalog?.take(source.snapshot.live, now, this.catalogScope?.());
@@ -891,6 +914,8 @@ export class SessionStreamHub {
         return;
       }
       if (source.historyRevision !== historyRevision) return;
+      if (!observedHistoryCurrent(read) || !observedHistoryCurrent(source.snapshot))
+        return this.#terminateSource(source);
       if (!this.#acceptPublication(source, read.live)) return;
       const previousCacheEpoch = source.historyCacheEpoch;
       const snapshot = this.#reconcileSnapshot(source, read);
@@ -1182,6 +1207,7 @@ export class SessionStreamHub {
   #broadcastLatest(source: Source, continuationOnly?: true): void {
     const event = source.replay.at(-1);
     if (!event || !this.#available(source)) return;
+    if (!observedHistoryCurrent(source.snapshot)) return this.#terminateSource(source);
     for (const subscriptionId of source.subscribers) {
       const subscription = this.#subscriptions.get(subscriptionId);
       if (!subscription || event.seq <= subscription.delivered) continue;
@@ -1225,6 +1251,7 @@ export class SessionStreamHub {
       return item;
     });
     const ids = new Set(items.map((item) => item.id));
+    recordRemovedObservedItems(previousItems, items, source.removedItemIds);
     let nativeToolIds: Set<unknown> | undefined;
     const activeTurn =
       next.live.status !== "idle" && typeof next.live.turnId === "string" ? next.live.turnId : null;
@@ -1233,11 +1260,7 @@ export class SessionStreamHub {
         ? next.live.transcriptTurnId
         : null;
     for (const item of previousItems) {
-      const previewScope =
-        item.ephemeral === true && blockScope !== undefined
-          ? conversationBlockIdentity(item.block_identity)?.scope
-          : undefined;
-      if (previewScope && previewScope !== blockScope && isString(item.id)) {
+      if (hasForeignPreviewScope(item, blockScope) && isString(item.id)) {
         source.removedItemIds.add(item.id);
         continue;
       }
@@ -1251,6 +1274,7 @@ export class SessionStreamHub {
       }
       if (
         item.ephemeral === true &&
+        !observedHistoryItem(item) &&
         typeof item.id === "string" &&
         !ids.has(item.id) &&
         !covered.has(String(item.turn_id)) &&
@@ -1261,28 +1285,8 @@ export class SessionStreamHub {
         items.push(item);
     }
     items = source.blocks.project(previousItems, items, source.removedItemIds);
-    const coveredIds = new Set(items.map((item) => item.id));
     let completeItems = next.completeItems;
-    if (next.completeItems || covered.size) {
-      const missingTurns = new Set<string>();
-      for (const item of source.snapshot.items) {
-        const authoritative = next.completeItems || covered.has(String(item.turn_id));
-        if (authoritative && isString(item.id) && !coveredIds.has(item.id))
-          source.removedItemIds.add(item.id);
-        if (
-          isString(item.turn_id) &&
-          !nativeToolIdOfPreview(item) &&
-          (next.completeItems || covered.has(item.turn_id)) &&
-          !items.some((candidate) => candidate.turn_id === item.turn_id)
-        )
-          missingTurns.add(item.turn_id);
-      }
-      for (const turnId of missingTurns) source.removedTurnIds.add(turnId);
-      for (const item of items) {
-        if (typeof item.id === "string") source.removedItemIds.delete(item.id);
-        if (typeof item.turn_id === "string") source.removedTurnIds.delete(item.turn_id);
-      }
-    }
+    reconcileRemovedRows(source, source.snapshot.items, items, next.completeItems, covered);
     if (next.completeItems || covered.size || source.removedItemIds.size !== previousRemovalCount)
       this.#boundRemoved(source);
     const retainedAll = this.#retainItems(items);
@@ -1466,11 +1470,6 @@ function outsideWorkspace(
 
 function isNativeTool(item: Record<string, unknown>): boolean {
   return item.kind === "tool-summary" && item.ephemeral !== true;
-}
-
-function nativeToolIdOfPreview(item: Record<string, unknown>): string | undefined {
-  if (item.kind === "tool-summary" && item.ephemeral === true && isString(item.id))
-    return nativeIdOfClaudeFollowerTool(item.id);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

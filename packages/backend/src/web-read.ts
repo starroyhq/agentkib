@@ -202,7 +202,7 @@ export class WebReadRequests {
     return (await providers[lease.executionMode].reconcileWorkerRestart?.(lease)) ?? false;
   }
 
-  antigravitySessionProvider(): SessionProviders["antigravity"] {
+  antigravitySessionProvider(): AntigravitySessionProvider {
     return this.#antigravity;
   }
 

@@ -162,6 +162,12 @@ export function SessionOperations({
                   }}
                   formatCatalogTime={session.formatCatalogTime}
                   client={projectAgentClient}
+                  allowWorkerRecheck={
+                    kind === "desktop" &&
+                    !!current &&
+                    current.id === selected &&
+                    !("remote" in current && current.remote)
+                  }
                   device={access?.device}
                   providerHandlesQuota={session.online && providerHandlesQuotaRecovery(currentLive)}
                   providerDisabled={providerDisabled}

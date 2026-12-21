@@ -1499,6 +1499,80 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     expect(drawer).not.toHaveAttribute("data-drop-state", "valid");
   });
 
+  it("shows host recovery evidence and checks only the explicitly enabled worker", async () => {
+    const lead = makeSession({
+      id: "recovery-lead",
+      agent: "claude-code",
+      orchestration: { role: "lead", workers: 2, paused: true },
+    });
+    const assigned = (id: string) =>
+      makeSession({
+        id,
+        agent: "antigravity",
+        orchestration: { role: "worker", leadId: lead.id, name: id },
+      });
+    const worker = assigned("isolated-worker");
+    const other = assigned("old-host-worker");
+    const rechecks: Record<string, unknown>[] = [];
+    let resolveCheck!: (result: unknown) => void;
+    const response = new Promise((resolve) => {
+      resolveCheck = resolve;
+    });
+    claudeRequest.mockImplementation(async (input: Record<string, unknown>) => {
+      if (input.operation === "lead-worker-recheck") {
+        rechecks.push(input);
+        return response;
+      }
+      return {
+        lead: {
+          sessionId: lead.id,
+          workers: [
+            {
+              sessionId: worker.id,
+              status: "unavailable",
+              recoveryRecheck: true,
+              recoveryEvidence: {
+                status: "blocked",
+                blocker: { reason: "old-binding-unverified", outcomeUnconfirmed: true },
+              },
+            },
+            { sessionId: other.id, status: "unavailable", stateReason: "worker-state-unavailable" },
+          ],
+        },
+      };
+    });
+    hub.sessions = [lead, worker, other];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+
+    const { container, rerender } = renderDirectory();
+    const drawer = within(container.querySelector<HTMLElement>("[data-worker-drawer]")!);
+    expect(await drawer.findByText(/旧任务的会话和原槽/)).toBeVisible();
+    const button = drawer.getByRole("button", { name: "重新核验" });
+    expect(rechecks).toEqual([]);
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    await act(() =>
+      resolveCheck({ status: "blocked", blocker: { reason: "derived-work-unverified" } }),
+    );
+    expect(rechecks).toEqual([
+      { operation: "lead-worker-recheck", sessionId: lead.id, worker: worker.id },
+    ]);
+    expect(drawer.getByText(/关联工作无法继续写入/)).toBeVisible();
+    expect(drawer.queryByText(/旧任务的会话和原槽/)).toBeNull();
+    vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
+      client: {} as never,
+      access: { status: "ended" } as never,
+    });
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(drawer.queryByRole("button", { name: "重新核验" })).toBeNull();
+    expect(drawer.queryByText(/关联工作无法继续写入/)).toBeNull();
+  });
+
   it("refreshes worker live status and stop button while drawer stays open as worker starts and stops running", async () => {
     const lead = makeSession({
       id: "lead-live-status",

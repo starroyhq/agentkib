@@ -37,6 +37,7 @@ import {
   type ProjectAgentRecoveryKind,
 } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
+import { ProjectAgentWorkerRecovery } from "../../project-agent-worker-recovery";
 import { quotaDelegationResumeUnavailable } from "../../session-provider";
 import { useUserTodos } from "../../user-todo/use-user-todos";
 import { userTodoCopy } from "../../user-todo/user-todo-copy";
@@ -64,6 +65,7 @@ type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
 export type ProjectAgentPanelClient = {
   projectAgent(sessionId: string): Promise<unknown>;
   manageProjectAgent(command: ProjectAgentCommand): Promise<unknown>;
+  recheckWorker?(sessionId: string, worker: string): Promise<unknown>;
   designateWithWorkspaceResume?(
     command: ProjectAgentCommand,
     tickets: WorkspaceResumeTickets,
@@ -266,6 +268,7 @@ export function ProjectAgentPanel({
   device,
   providerHandlesQuota = false,
   providerDisabled = false,
+  allowWorkerRecheck = false,
   releaseOnly = false,
   sessions,
   workerAgent,
@@ -286,6 +289,7 @@ export function ProjectAgentPanel({
   device?: Access["device"];
   providerHandlesQuota?: boolean;
   providerDisabled?: boolean;
+  allowWorkerRecheck?: boolean;
   /** Keep only the release control for an existing Lead whose provider is unsupported on this host. */
   releaseOnly?: boolean;
   /** Local catalog sessions used to resolve each Worker's Agent icon without extra protocol data. */
@@ -314,6 +318,7 @@ export function ProjectAgentPanel({
   const workerDisplayNames = useWorkerDisplayNames();
   const todosSummary = useUserTodos()?.summary;
   const [agent, setAgent] = useState<ProjectAgent | null>();
+  const [recoveryReadRevision, setRecoveryReadRevision] = useState(0);
   const [noticeClock, setNoticeClock] = useState<ProjectAgentNoticeClock>();
   const [leadEligibility, setLeadEligibility] = useState<ProjectAgentLeadEligibility>();
   // Whether the host lets this session lead; older hosts do not say, and it is offered.
@@ -449,7 +454,7 @@ export function ProjectAgentPanel({
       live = false;
       clearInterval(timer);
     };
-  }, [selected, releaseOnly, mayRelease, refreshStatus]);
+  }, [selected, releaseOnly, mayRelease, refreshStatus, recoveryReadRevision]);
 
   // Desktop only mounts this panel for a user with local manage access.
   const leadAvailable = leadEligibility ? leadEligibility.availability.available : capable;
@@ -1027,6 +1032,14 @@ export function ProjectAgentPanel({
               busy || providerDisabled || (stopAction !== undefined && stopAction !== true);
             const resolvedAgent =
               workerAgent?.(worker.sessionId) ?? agentBySessionId.get(worker.sessionId);
+            const recheck =
+              desktop &&
+              allowWorkerRecheck &&
+              !providerDisabled &&
+              agent.sessionId === selected &&
+              worker.recoveryRecheck === true
+                ? client.recheckWorker
+                : undefined;
             return (
               <ProjectAgentWorkerRow
                 key={worker.sessionId}
@@ -1036,6 +1049,19 @@ export function ProjectAgentPanel({
                 copy={text}
                 formatCatalogTime={formatCatalogTime}
                 reviewBadge={reviewBadge}
+                recovery={
+                  recheck && (
+                    <ProjectAgentWorkerRecovery
+                      locale={locale}
+                      evidence={worker.recoveryEvidence}
+                      action={{
+                        scope: JSON.stringify([selected, worker.sessionId, device?.id]),
+                        request: () => recheck(selected, worker.sessionId),
+                        refresh: () => setRecoveryReadRevision((revision) => revision + 1),
+                      }}
+                    />
+                  )
+                }
                 showStop={showStop}
                 stopDisabled={stopDisabled}
                 canEditRole={supportsRoleEditing && mayTakeOver}

@@ -12,6 +12,14 @@ const copies = {
     eligible: "原连接已核实，等待接回。",
     resident: "已确认会话连接。",
     oldBindingOutcome: "尚未核实旧任务的会话和原槽，也未确认旧工作已结束或失去写入权限。",
+    waitingFor: "待核实的证据",
+    proofs: {
+      "execution-identity": "旧任务对应的原生会话与执行记录",
+      "parent-terminal": "旧任务的结束状态",
+      "descendant-write-rights": "关联工作已失去冲突写入权限",
+      "startup-no-revival": "启动原槽不会恢复旧工作",
+      "resume-no-revival": "接回会话不会恢复旧工作",
+    },
     reasons: {
       "old-binding-unverified": "尚未核实上次任务使用的会话及其原槽。",
       "old-outcome-unconfirmed": "尚未确认上次任务没有写入，或旧工作已结束且无法继续写入。",
@@ -36,6 +44,14 @@ const copies = {
     eligible: "原連線已核實，等待接回。",
     resident: "已確認對話連線。",
     oldBindingOutcome: "尚未核實舊任務的對話和原槽，也未確認舊工作已結束或失去寫入權限。",
+    waitingFor: "待核實的證據",
+    proofs: {
+      "execution-identity": "舊任務對應的原生對話與執行記錄",
+      "parent-terminal": "舊任務的結束狀態",
+      "descendant-write-rights": "關聯工作已失去衝突寫入權限",
+      "startup-no-revival": "啟動原槽不會恢復舊工作",
+      "resume-no-revival": "接回對話不會恢復舊工作",
+    },
     reasons: {
       "old-binding-unverified": "尚未核實上次任務使用的對話及其原槽。",
       "old-outcome-unconfirmed": "尚未確認上次任務沒有寫入，或舊工作已結束且無法繼續寫入。",
@@ -61,6 +77,16 @@ const copies = {
     resident: "Session connection verified.",
     oldBindingOutcome:
       "The original session and slot are unverified. Earlier work may still be able to write.",
+    waitingFor: "Evidence still needed",
+    proofs: {
+      "execution-identity": "The native session and execution record for the earlier task",
+      "parent-terminal": "Confirmation that the earlier task ended",
+      "descendant-write-rights":
+        "Confirmation that related work can no longer make conflicting writes",
+      "startup-no-revival":
+        "Confirmation that starting the original slot cannot revive earlier work",
+      "resume-no-revival": "Confirmation that reconnecting cannot revive earlier work",
+    },
     reasons: {
       "old-binding-unverified": "The session and slot used for the previous task are unverified.",
       "old-outcome-unconfirmed":
@@ -89,6 +115,14 @@ const copies = {
     resident: "セッションの接続を確認しました。",
     oldBindingOutcome:
       "前のタスクのセッションと元のスロットは未確認です。前の処理がまだ書き込める可能性があります。",
+    waitingFor: "確認が必要な情報",
+    proofs: {
+      "execution-identity": "前のタスクのネイティブセッションと実行記録",
+      "parent-terminal": "前のタスクが終了したこと",
+      "descendant-write-rights": "関連するタスクが競合する書き込みを行えないこと",
+      "startup-no-revival": "元のスロットの起動で前の処理が再開しないこと",
+      "resume-no-revival": "再接続で前の処理が再開しないこと",
+    },
     reasons: {
       "old-binding-unverified": "前のタスクで使ったセッションと元のスロットを確認できていません。",
       "old-outcome-unconfirmed":

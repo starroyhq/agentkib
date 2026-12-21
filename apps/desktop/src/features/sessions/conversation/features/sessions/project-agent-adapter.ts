@@ -31,7 +31,12 @@ export function requestProjectAgentControl(params: Record<string, unknown>) {
   return request(params);
 }
 
+export function recheckProjectAgentWorker(sessionId: string, worker: string) {
+  return request({ operation: "lead-worker-recheck", sessionId, worker });
+}
+
 export const desktopProjectAgentClient: ProjectAgentPanelClient = {
+  recheckWorker: recheckProjectAgentWorker,
   projectAgent(sessionId) {
     return request({ operation: "lead-status", sessionId }).then((value) => {
       const eligibility = extractHostLeadEligibility(value);

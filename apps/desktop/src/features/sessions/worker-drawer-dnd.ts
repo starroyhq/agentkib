@@ -8,7 +8,11 @@ import { isWorkspaceResumeRefusal, sessionProviderControlsDisabled } from "@agen
 import type { Access } from "@agentkib/web-client";
 import type { ConversationSessionSummary, WorkspaceSummary } from "@/core/types";
 
-export type DrawerProviderAccess = Pick<Access, "disabledSessionProviders"> | null | undefined;
+export type DrawerProviderAccess =
+  | (Pick<Access, "disabledSessionProviders"> &
+      Partial<Pick<Access, "bootId" | "status" | "device">>)
+  | null
+  | undefined;
 
 /** Distinct MIME types isolate Worker Drawer drag-and-drop from sidebar reordering. */
 export const WORKER_ASSIGN_MIME = "application/x-agentkib-worker-assign";

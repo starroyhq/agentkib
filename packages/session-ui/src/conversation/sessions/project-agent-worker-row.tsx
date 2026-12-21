@@ -247,6 +247,7 @@ export function ProjectAgentWorkerRow({
   copy,
   formatCatalogTime,
   reviewBadge,
+  recovery,
   showStop,
   stopDisabled,
   canEditRole,
@@ -270,6 +271,7 @@ export function ProjectAgentWorkerRow({
   copy: ProjectAgentCopy;
   formatCatalogTime: (value: string) => string;
   reviewBadge?: WorkerReviewBadgeModel;
+  recovery?: ReactNode;
   showStop: boolean;
   stopDisabled: boolean;
   canEditRole: boolean;
@@ -628,6 +630,12 @@ export function ProjectAgentWorkerRow({
               {shortTime}
             </span>
           )}
+        </div>
+      )}
+
+      {recovery && (
+        <div className="mt-1.5 pl-[25px]" onClick={(event) => event.stopPropagation()}>
+          {recovery}
         </div>
       )}
 

@@ -103,6 +103,7 @@ function DesktopPanel({
         choose={choose}
         formatCatalogTime={() => "2026/12/07 13:51:04"}
         client={desktopProjectAgentClient}
+        allowWorkerRecheck
         providerDisabled={providerDisabled}
         providerHandlesQuota={providerHandlesQuota}
         compactDrawerMode={compactDrawerMode}
@@ -680,6 +681,43 @@ it.each(["zh-CN", "zh-Hant", "en-US", "ja-JP"] as const)(
     ).toEqual(refusals.map(({ label }) => label));
   },
 );
+
+it("keeps recovery controls local to the full desktop management card", async () => {
+  const status = agent({
+    workers: [
+      {
+        sessionId: "w-recovery",
+        name: "Isolated",
+        status: "unavailable",
+        stateReason: "worker-state-unavailable",
+        recoveryRecheck: true,
+        recoveryEvidence: { status: "blocked", blocker: { reason: "native-store-unverified" } },
+      },
+    ],
+  });
+  request.mockResolvedValueOnce(status).mockResolvedValueOnce({ status: "unsupported" });
+  const desktop = render(<DesktopPanel />);
+  expect(
+    await screen.findByText("The source of the original session history is unverified."),
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+  await screen.findByText("The source of the original session history is unverified.");
+  expect(request).toHaveBeenCalledWith({
+    operation: "lead-worker-recheck",
+    sessionId: "lead-1",
+    worker: "w-recovery",
+  });
+  expect(choose).not.toHaveBeenCalled();
+  desktop.unmount();
+
+  projectAgent.mockResolvedValueOnce(status);
+  render(<WebPanel device={{ accessMode: "full", manage: true }} />);
+  expect(await screen.findByText("Unable to read state")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  expect(
+    screen.queryByText("The source of the original session history is unverified."),
+  ).toBeNull();
+});
 
 it("renders unified Worker status marks: plain muted idle, amber dot for waiting/unavailable, and spinner for running", async () => {
   request.mockResolvedValueOnce(

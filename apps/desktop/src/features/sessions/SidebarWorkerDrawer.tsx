@@ -26,6 +26,7 @@ import { cn } from "cn";
 import { useOptionalAppDialogs } from "@/components/AppDialogProvider";
 import {
   hasProjectAgentControl,
+  recheckProjectAgentWorker,
   requestProjectAgentControl,
 } from "./conversation/features/sessions/project-agent-adapter";
 import type { ConversationSessionSummary } from "@/core/types";
@@ -146,6 +147,7 @@ export function SidebarWorkerDrawer({
   const [leadStatus, setLeadStatus] = useState<{
     leadId: string;
     workers: Map<string, WorkerStatusDetail>;
+    recoveryScope?: object;
   }>();
   const [localStatusRevision, setLocalStatusRevision] = useState(0);
   const [stoppingWorkerId, setStoppingWorkerId] = useState<string>();
@@ -204,6 +206,38 @@ export function SidebarWorkerDrawer({
     model.kind === "lead" || model.kind === "worker-team" ? model.ownerLead.id : undefined;
   const activeLeadReadOnly =
     model.kind === "lead" || model.kind === "worker-team" ? model.readOnly : true;
+  const recoveryTargets =
+    model.kind === "lead" || model.kind === "worker-team"
+      ? JSON.stringify([
+          model.ownerLead.workspace_id,
+          model.providerDisabled,
+          model.workers
+            .map((worker) =>
+              JSON.stringify([
+                worker.id,
+                worker.workspace_id,
+                worker.agent,
+                !!worker.remote,
+                worker.continuation?.status,
+                worker.externalTurn?.status,
+              ]),
+            )
+            .sort(),
+        ])
+      : "";
+  // An expanded drawer may still be painting an earlier team, or retain its cached metadata.
+  const recoveryScopeKey = JSON.stringify([
+    ready,
+    expanded,
+    activeLeadId,
+    activeLeadReadOnly,
+    recoveryTargets,
+    statusRevision,
+    access?.bootId,
+    access?.status,
+    access?.device?.id,
+  ]);
+  const recoveryScope = useMemo(() => ({ key: recoveryScopeKey }), [recoveryScopeKey]);
   const activeWorkersSignalKey =
     model.kind === "lead" || model.kind === "worker-team"
       ? [
@@ -222,24 +256,31 @@ export function SidebarWorkerDrawer({
         ].join("\n")
       : "";
 
-  // Enrich expanded lead workers with role labels, model settings, stopEnabled, and lastReportAt
-  // using the existing `lead-status` IPC (zero new backend fields or protocol changes).
+  // Normal status reads include the local recovery summary. Only the row's click runs a check.
   useEffect(() => {
     if (!expanded || !activeLeadId || activeLeadReadOnly || !hasProjectAgentControl()) return;
     let live = true;
+    const clearRecovery = () => {
+      if (!live) return;
+      setLeadStatus((status) =>
+        status?.recoveryScope === recoveryScope ? { ...status, recoveryScope: undefined } : status,
+      );
+    };
     void requestProjectAgentControl({ operation: "lead-status", sessionId: activeLeadId }).then(
       (value) => {
-        if (!live || !value || typeof value !== "object" || !("lead" in value)) return;
+        if (!live) return;
+        if (!value || typeof value !== "object" || !("lead" in value)) return clearRecovery();
         const lead = (value as { lead?: Partial<ProjectAgentState> | null }).lead;
-        if (!lead || !Array.isArray(lead.workers)) return;
+        if (!lead || !Array.isArray(lead.workers)) return clearRecovery();
         const workersMap = new Map(lead.workers.map((item) => [item.sessionId, item]));
         setLeadStatus({
           leadId: activeLeadId,
           workers: workersMap,
+          recoveryScope: lead.sessionId === activeLeadId ? recoveryScope : undefined,
         });
         onWorkerDetailsChange?.(activeLeadId, workersMap);
       },
-      () => undefined,
+      clearRecovery,
     );
     return () => {
       live = false;
@@ -252,11 +293,16 @@ export function SidebarWorkerDrawer({
     onWorkerDetailsChange,
     statusRevision,
     localStatusRevision,
+    recoveryScope,
   ]);
 
   const workerDetails = useMemo(
     () => (leadStatus && leadStatus.leadId === activeLeadId ? leadStatus.workers : undefined),
     [activeLeadId, leadStatus],
+  );
+  const refreshWorkerStatus = useCallback(
+    () => setLocalStatusRevision((version) => version + 1),
+    [setLocalStatusRevision],
   );
 
   const liveIsEmpty =
@@ -327,7 +373,7 @@ export function SidebarWorkerDrawer({
           worker: workerId,
         });
         await onChanged();
-        setLocalStatusRevision((version) => version + 1);
+        refreshWorkerStatus();
       } catch (error) {
         if (dialogs) {
           void dialogs.notify({ description: extractProjectAgentFailure(error, locale).phrase });
@@ -336,7 +382,7 @@ export function SidebarWorkerDrawer({
         setStoppingWorkerId(undefined);
       }
     },
-    [dialogs, locale, onChanged, stoppingWorkerId],
+    [dialogs, locale, onChanged, refreshWorkerStatus, stoppingWorkerId],
   );
 
   const readLayoutBounds = () =>
@@ -593,6 +639,30 @@ export function SidebarWorkerDrawer({
           revealKey={bodyExiting ? undefined : bodyModel.selectedWorker?.id}
           render={(worker) => {
             const detail = snapshot.workerDetails?.get(worker.id);
+            const currentRecovery =
+              !bodyExiting &&
+              ready &&
+              expanded &&
+              !bodyModel.readOnly &&
+              !bodyModel.providerDisabled &&
+              bodyModel.ownerLead.id === activeLeadId &&
+              access !== null &&
+              (access?.status === undefined || access.status === "approved") &&
+              leadStatus?.recoveryScope === recoveryScope &&
+              !worker.remote
+                ? leadStatus.workers.get(worker.id)
+                : undefined;
+            const recovery =
+              currentRecovery?.recoveryRecheck === true
+                ? {
+                    evidence: currentRecovery.recoveryEvidence,
+                    action: {
+                      scope: JSON.stringify([activeLeadId, worker.id]),
+                      request: () => recheckProjectAgentWorker(bodyModel.ownerLead.id, worker.id),
+                      refresh: refreshWorkerStatus,
+                    },
+                  }
+                : undefined;
             return (
               <SidebarWorkerRow
                 key={worker.id}
@@ -600,6 +670,7 @@ export function SidebarWorkerDrawer({
                 sidebar={sidebarActions(worker)}
                 onChanged={bodyExiting ? noop : onChanged}
                 detail={detail}
+                recovery={recovery}
                 selected={snapshot.selectedSessionId === worker.id}
                 readOnly={bodyModel.readOnly}
                 providerDisabled={bodyModel.providerDisabled}

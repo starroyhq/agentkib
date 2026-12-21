@@ -1,12 +1,14 @@
 import { useState, type DragEvent } from "react";
 import { Square } from "lucide-react";
 import {
+  ProjectAgentWorkerRecovery,
   projectAgentCopy,
   projectAgentWorkerUnavailableText,
   readStateCopy,
   SessionContinuationDot,
   sessionContinuationCopy,
   sessionProviderControlsDisabled,
+  type ProjectAgentWorkerRecoveryAction,
   type SessionManagementRowMenuProps,
   workerModelSummary,
 } from "@agentkib/session-ui";
@@ -49,6 +51,7 @@ export function SidebarWorkerRow({
   sidebar,
   onChanged,
   detail,
+  recovery,
   selected,
   readOnly,
   providerDisabled = false,
@@ -66,6 +69,7 @@ export function SidebarWorkerRow({
   sidebar: SessionManagementRowMenuProps["sidebar"];
   onChanged: () => void;
   detail?: WorkerStatusDetail;
+  recovery?: { evidence: unknown; action: ProjectAgentWorkerRecoveryAction };
   selected: boolean;
   readOnly: boolean;
   providerDisabled?: boolean;
@@ -149,7 +153,7 @@ export function SidebarWorkerRow({
         ? `${statusLabel} · ${unreadLabel}`
         : (statusLabel ?? unreadLabel);
 
-  return (
+  const row = (
     <div
       data-worker-row={worker.id}
       data-active={selected ? "true" : undefined}
@@ -285,5 +289,18 @@ export function SidebarWorkerRow({
         </div>
       )}
     </div>
+  );
+  if (!recovery || readOnly || exiting || workerProviderDisabled) return row;
+  return (
+    <>
+      {row}
+      <div className="px-3 pb-1.5">
+        <ProjectAgentWorkerRecovery
+          locale={locale}
+          evidence={recovery.evidence}
+          action={recovery.action}
+        />
+      </div>
+    </>
   );
 }

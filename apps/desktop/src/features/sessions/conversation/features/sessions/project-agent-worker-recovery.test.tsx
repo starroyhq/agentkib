@@ -26,6 +26,30 @@ it("shows why an isolated worker is blocked even when the surface cannot check i
   expect(screen.queryByRole("button")).toBeNull();
 });
 
+it("presents only supported missing evidence and copies the host-approved request without rechecking", async () => {
+  const user = userEvent.setup();
+  const request = vi.fn();
+  render(
+    <ProjectAgentWorkerRecovery
+      locale="zh-CN"
+      evidence={{
+        ...blocked,
+        blocker: { ...blocked.blocker, blockingRequestId: "safe-original-request" },
+        evidence: {
+          waitFor: ["parent-terminal", "private-path-token", "parent-terminal"],
+        },
+      }}
+      action={{ scope: "assignment-a", request, refresh: vi.fn() }}
+    />,
+  );
+  fireEvent.click(screen.getByText("待核实的证据"));
+  expect(screen.getAllByText("旧任务的结束状态")).toHaveLength(1);
+  expect(screen.queryByText("private-path-token")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "复制原请求号" }));
+  expect(await navigator.clipboard.readText()).toBe("safe-original-request");
+  expect(request).not.toHaveBeenCalled();
+});
+
 it("checks only on an explicit click, deduplicates pending clicks and hides an unsupported action", async () => {
   const response = deferred();
   const request = vi.fn(() => response.promise);

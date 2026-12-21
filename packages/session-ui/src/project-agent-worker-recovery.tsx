@@ -8,7 +8,7 @@ type RecoveryView = {
   evidence?: unknown;
 };
 
-type RecoveryAction = {
+export type ProjectAgentWorkerRecoveryAction = {
   scope: string;
   request: () => Promise<unknown>;
   refresh: () => void;
@@ -18,15 +18,52 @@ type CheckState =
   | { status: "idle" | "checking" | "failed" | "unsupported" | "revoked" }
   | { status: "answered"; evidence: unknown };
 
+function recoveryDetails(value: unknown): { original?: string; waitFor?: unknown[] } {
+  if (!value || typeof value !== "object" || !("status" in value) || value.status !== "blocked")
+    return {};
+  const blocker = "blocker" in value ? value.blocker : undefined;
+  const original =
+    blocker &&
+    typeof blocker === "object" &&
+    "blockingRequestId" in blocker &&
+    typeof blocker.blockingRequestId === "string" &&
+    blocker.blockingRequestId.trim()
+      ? blocker.blockingRequestId
+      : undefined;
+  const evidence = "evidence" in value ? value.evidence : undefined;
+  const waitFor =
+    evidence &&
+    typeof evidence === "object" &&
+    "waitFor" in evidence &&
+    Array.isArray(evidence.waitFor)
+      ? evidence.waitFor
+      : undefined;
+  return { original, waitFor };
+}
+
 export function ProjectAgentWorkerRecovery({
   locale,
   evidence,
   action,
-}: RecoveryView & { action?: RecoveryAction }) {
+}: RecoveryView & { action?: ProjectAgentWorkerRecoveryAction }) {
+  const { original, waitFor } = recoveryDetails(evidence);
   return action ? (
-    <LocalRecovery key={action.scope} locale={locale} evidence={evidence} action={action} />
+    <LocalRecovery
+      key={JSON.stringify([
+        action.scope,
+        projectAgentRecoveryText("en-US", evidence),
+        original,
+        waitFor?.filter((entry) => typeof entry === "string"),
+      ])}
+      locale={locale}
+      evidence={evidence}
+      action={action}
+    />
   ) : (
-    <RecoveryEvidence locale={locale} evidence={evidence} />
+    <>
+      <RecoveryEvidence locale={locale} evidence={evidence} />
+      <RecoveryProofs locale={locale} waitFor={waitFor} />
+    </>
   );
 }
 
@@ -40,7 +77,33 @@ function RecoveryEvidence({ locale, evidence }: RecoveryView) {
   );
 }
 
-function LocalRecovery({ locale, evidence, action }: RecoveryView & { action: RecoveryAction }) {
+function RecoveryProofs({ locale, waitFor }: { locale: string; waitFor?: unknown[] }) {
+  const copy = projectAgentRecoveryCopy(locale);
+  const proofs = [...new Set(waitFor)].flatMap((entry) =>
+    typeof entry === "string" && Object.hasOwn(copy.proofs, entry)
+      ? [copy.proofs[entry as keyof typeof copy.proofs]]
+      : [],
+  );
+  if (!proofs.length) return null;
+  return (
+    <details className="text-xs leading-4 text-muted-foreground">
+      <summary className="cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-ring">
+        {copy.waitingFor}
+      </summary>
+      <ul className="my-1 list-disc pl-4">
+        {proofs.map((proof) => (
+          <li key={proof}>{proof}</li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+function LocalRecovery({
+  locale,
+  evidence,
+  action,
+}: RecoveryView & { action: ProjectAgentWorkerRecoveryAction }) {
   const copy = projectAgentRecoveryCopy(locale);
   const [check, setCheck] = useState<CheckState>({ status: "idle" });
   const pending = useRef(false);
@@ -104,23 +167,7 @@ function LocalRecovery({ locale, evidence, action }: RecoveryView & { action: Re
 
   if (check.status === "revoked") return null;
   const displayedEvidence = check.status === "answered" ? check.evidence : evidence;
-  const blocker =
-    check.status === "answered" &&
-    displayedEvidence &&
-    typeof displayedEvidence === "object" &&
-    "status" in displayedEvidence &&
-    displayedEvidence.status === "blocked" &&
-    "blocker" in displayedEvidence
-      ? displayedEvidence.blocker
-      : undefined;
-  const original =
-    blocker &&
-    typeof blocker === "object" &&
-    "blockingRequestId" in blocker &&
-    typeof blocker.blockingRequestId === "string" &&
-    blocker.blockingRequestId.trim()
-      ? blocker.blockingRequestId
-      : undefined;
+  const { original, waitFor } = recoveryDetails(displayedEvidence);
   const checkStatus =
     check.status === "checking" ? copy.checking : check.status === "failed" ? copy.failed : null;
   const actionClass =
@@ -133,6 +180,7 @@ function LocalRecovery({ locale, evidence, action }: RecoveryView & { action: Re
         )}
         <RecoveryEvidence locale={locale} evidence={displayedEvidence} />
       </div>
+      <RecoveryProofs locale={locale} waitFor={waitFor} />
       {check.status !== "unsupported" && (
         <div className="flex flex-wrap items-center gap-1">
           <button
@@ -143,14 +191,16 @@ function LocalRecovery({ locale, evidence, action }: RecoveryView & { action: Re
           >
             {copy.recheck}
           </button>
-          {original && typeof navigator.clipboard?.writeText === "function" && (
-            <CopyOriginalReceipt
-              key={original}
-              locale={locale}
-              original={original}
-              className={actionClass}
-            />
-          )}
+          {original &&
+            check.status !== "checking" &&
+            typeof navigator.clipboard?.writeText === "function" && (
+              <CopyOriginalReceipt
+                key={original}
+                locale={locale}
+                original={original}
+                className={actionClass}
+              />
+            )}
         </div>
       )}
     </div>

@@ -1,0 +1,291 @@
+import type { ModelAvailability, ModelAvailabilityReason } from "@agentkib/runtime-protocol";
+import type { DevinConfig, DevinOption } from "./devin-config-evidence";
+import {
+  DEVIN_MODEL_EFFORTS,
+  DEVIN_MODEL_SPEEDS,
+  devinModelVariant,
+  devinVariantControls,
+  type DevinModelCatalog,
+  type DevinModelEffort,
+  type DevinModelSpeed,
+} from "./devin-model-catalog";
+import type { DevinTurnSettings } from "./devin-managed-runner";
+
+export function modelFamily(model: string, catalog: DevinModelCatalog): string {
+  const known = catalog.familyOf.get(model);
+  if (known) return known;
+  if (catalog.variantsByFamily.has(model)) return model;
+  const parts = model.split("-");
+  const speed = (DEVIN_MODEL_SPEEDS as readonly string[]).includes(parts.at(-1) ?? "");
+  if (speed) parts.pop();
+  if ((DEVIN_MODEL_EFFORTS as readonly string[]).includes(parts.at(-1) ?? "")) parts.pop();
+  return parts.join("-") || model;
+}
+
+export function modelOffered(option: DevinOption | undefined, model: string): boolean {
+  return option?.current === model || option?.choices.has(model) === true;
+}
+
+function advertisedAcpModel(
+  option: DevinOption | undefined,
+  model: string,
+  family: string,
+  catalog: DevinModelCatalog,
+  useFamily: boolean,
+) {
+  if (
+    catalog.variantsByFamily.has(model) &&
+    option?.current &&
+    modelFamily(option.current, catalog) === family
+  )
+    return option.current;
+  if (modelOffered(option, model)) return model;
+  if (useFamily) {
+    if (option?.current && modelFamily(option.current, catalog) === family) return option.current;
+    if (option?.completeness !== "complete") return;
+    const familyChoices = [...option.choices].filter(
+      (choice) => modelFamily(choice, catalog) === family,
+    );
+    if (option?.preferred && familyChoices.includes(option.preferred)) return option.preferred;
+    if (familyChoices.length === 1) return familyChoices[0]!;
+    // Compatibility: Devin ACP can advertise standard and priority models without a default.
+    // Only discard known tier choices. Leave ambiguous or unrecognized variants undecided.
+    const standard = familyChoices
+      .map((id) => devinModelVariant(catalog, id))
+      .filter((variant) => !variant?.serviceTierId);
+    if (standard.length === 1 && standard[0]?.effort) return standard[0].id;
+  }
+}
+
+export type DevinModelControls = {
+  model: string;
+  familyId: string;
+  efforts?: DevinModelEffort[];
+  serviceTierIds?: DevinModelSpeed[];
+};
+export function devinModelControls(
+  config: DevinConfig,
+  catalog: DevinModelCatalog,
+): DevinModelControls | undefined {
+  if (config.completeness === "invalid" || config.completeness === "truncated") return;
+  const model = config.model?.current;
+  if (!model) return;
+  return {
+    model,
+    familyId: modelFamily(model, catalog),
+    ...(config.thought_level
+      ? {
+          efforts: DEVIN_MODEL_EFFORTS.filter((effort) =>
+            config.thought_level?.choices.has(effort),
+          ),
+        }
+      : {}),
+    ...(config.speed
+      ? { serviceTierIds: DEVIN_MODEL_SPEEDS.filter((tier) => config.speed?.choices.has(tier)) }
+      : {}),
+  };
+}
+
+function selectAcpVariant(
+  config: DevinConfig,
+  model: string,
+  family: string,
+  catalog: DevinModelCatalog,
+  effort: DevinModelEffort | undefined,
+  tier: DevinModelSpeed | null | undefined,
+  allowsUnlistedExactId: boolean,
+) {
+  const option = config.model;
+  const complete =
+    !catalog.incomplete &&
+    (allowsUnlistedExactId ||
+      (config.completeness !== "partial" && option?.completeness === "complete"));
+  const candidates =
+    catalog.variantsByFamily
+      .get(family)
+      ?.filter(
+        (variant) =>
+          (!effort || variant.effort === effort) &&
+          (tier === undefined || variant.serviceTierId === (tier ?? undefined)) &&
+          (allowsUnlistedExactId || modelOffered(option, variant.id)),
+      ) ?? [];
+  const standard = candidates.filter((variant) => variant.serviceTierId === undefined);
+  const choice =
+    candidates.find(({ id }) => id === model) ??
+    candidates.find(({ id }) => id === option?.current) ??
+    (complete && candidates.length === 1 ? candidates[0] : undefined) ??
+    (complete && tier === undefined && standard.length === 1 ? standard[0] : undefined);
+  return choice?.id;
+}
+
+type ModelChoice = Pick<DevinTurnSettings, "model" | "effort" | "serviceTier">;
+type DevinModelEntry = {
+  requested: string;
+  family: string;
+  base?: string;
+  variant: ReturnType<typeof devinModelVariant>;
+  suffix: ReturnType<typeof devinVariantControls>;
+};
+
+export function devinModelEntry(
+  config: DevinConfig,
+  catalog: DevinModelCatalog,
+  settings: ModelChoice,
+): DevinModelEntry | undefined {
+  if (config.completeness === "invalid" || config.completeness === "truncated") return;
+  const requested = settings.model ?? config.model?.current;
+  if (!requested) return;
+  const family = modelFamily(requested, catalog);
+  const variant =
+    settings.model && !catalog.variantsByFamily.has(requested)
+      ? devinModelVariant(catalog, requested)
+      : undefined;
+  const offered = modelOffered(config.model, requested);
+  const suffix =
+    settings.model && !offered && family !== requested
+      ? devinVariantControls(requested, [family])
+      : {};
+  const canUseFamily =
+    requested === family || !!variant || !!suffix.effort || !!suffix.serviceTierId;
+  const base = advertisedAcpModel(
+    config.model,
+    requested,
+    family,
+    catalog,
+    canUseFamily && config.completeness !== "partial",
+  );
+  return { requested, family, base, variant, suffix };
+}
+
+type ModelRefusal = "unsupported-model" | "unsupported-effort" | "unsupported-service-tier";
+
+// Compatibility: A Devin ACP peer may omit model choices while accepting exact IDs.
+function allowsUnlistedModelChoices(config: DevinConfig) {
+  return (
+    (config.model === undefined || config.model.completeness === "missing") &&
+    (config.completeness === undefined ||
+      config.completeness === "complete" ||
+      config.completeness === "empty")
+  );
+}
+
+/** Compute the rest of setup using the declaration after the base model is applied. */
+export function devinModelAdjustment(
+  entry: DevinModelEntry,
+  config: DevinConfig,
+  catalog: DevinModelCatalog,
+  settings: ModelChoice,
+):
+  | { refusal: ModelRefusal }
+  | {
+      model?: string;
+      effort?: DevinModelEffort;
+      tier?: DevinModelSpeed | null;
+      variantEffort?: DevinModelEffort;
+      variantTier?: DevinModelSpeed | null;
+    } {
+  if (config.completeness === "invalid" || config.completeness === "truncated")
+    return { refusal: "unsupported-model" };
+  const effort =
+    settings.effort === null
+      ? undefined
+      : (settings.effort ??
+        entry.variant?.effort ??
+        (config.thought_level ? entry.suffix.effort : undefined));
+  const tier =
+    settings.serviceTier !== undefined
+      ? settings.serviceTier
+      : (entry.variant?.serviceTierId ?? (config.speed ? entry.suffix.serviceTierId : undefined));
+  const variantEffort = config.thought_level ? undefined : effort;
+  const variantTier = config.speed ? undefined : tier;
+  let model: string | undefined;
+  const allowsUnlistedExactId = allowsUnlistedModelChoices(config);
+  if (variantEffort || variantTier !== undefined) {
+    model = selectAcpVariant(
+      config,
+      entry.requested,
+      entry.family,
+      catalog,
+      variantEffort,
+      variantTier,
+      allowsUnlistedExactId,
+    );
+    if (!model)
+      return {
+        refusal: variantTier === undefined ? "unsupported-effort" : "unsupported-service-tier",
+      };
+  } else if (!entry.base) {
+    if (!allowsUnlistedExactId || catalog.variantsByFamily.has(entry.requested))
+      return { refusal: "unsupported-model" };
+    model = entry.requested;
+  }
+  return { model, effort, tier, variantEffort, variantTier };
+}
+
+const onUse: ModelAvailability = { available: true, verification: "on-use" };
+const prechecked: ModelAvailability = { available: true, verification: "prechecked" };
+const unavailable = (reason: ModelAvailabilityReason): ModelAvailability => ({
+  available: false,
+  reason,
+});
+
+function modelRefusal(config: DevinConfig, entry: DevinModelEntry, catalog: DevinModelCatalog) {
+  const completeness = config.model?.completeness;
+  if (
+    config.completeness === "partial" ||
+    (completeness !== "complete" && completeness !== "empty")
+  )
+    return unavailable("model-unverified");
+  const choices = [...(config.model?.choices ?? [])].filter(
+    (choice) => modelFamily(choice, catalog) === entry.family,
+  );
+  return unavailable(choices.length > 1 ? "model-ambiguous" : "model-not-offered");
+}
+
+/** Directory decisions are advisory. A model switch requires the new declaration before
+ * its independent controls can be verified, even when the native model ID is known. */
+export function devinModelAvailability(
+  catalog: DevinModelCatalog,
+  config: DevinConfig | undefined,
+  settings: ModelChoice,
+): ModelAvailability {
+  const requested = settings.model;
+  if (!config) {
+    return !requested ||
+      catalog.familyOf.has(requested) ||
+      (catalog.variantsByFamily.get(requested)?.length ?? 0) > 0
+      ? onUse
+      : unavailable("model-unverified");
+  }
+  if (!requested && !settings.effort && settings.serviceTier === undefined)
+    return config.model?.current && config.completeness !== "truncated" ? prechecked : onUse;
+
+  const entry = devinModelEntry(config, catalog, settings);
+  if (!entry) return unavailable("model-unverified");
+  if (entry.base && entry.base !== config.model?.current) return onUse;
+
+  const adjustment = devinModelAdjustment(entry, config, catalog, settings);
+  if ("refusal" in adjustment) {
+    if (adjustment.refusal === "unsupported-model") return modelRefusal(config, entry, catalog);
+    const choiceList = config.model?.completeness;
+    if (
+      config.completeness === "partial" ||
+      choiceList === "invalid" ||
+      choiceList === "partial" ||
+      choiceList === "truncated"
+    )
+      return unavailable("model-unverified");
+    return unavailable("combination-unsupported");
+  }
+  if (adjustment.model && adjustment.model !== config.model?.current) return onUse;
+  if (
+    (adjustment.effort &&
+      !adjustment.variantEffort &&
+      !modelOffered(config.thought_level, adjustment.effort)) ||
+    (adjustment.tier !== undefined &&
+      adjustment.variantTier === undefined &&
+      !modelOffered(config.speed, adjustment.tier ?? "standard"))
+  )
+    return unavailable("combination-unsupported");
+  return prechecked;
+}

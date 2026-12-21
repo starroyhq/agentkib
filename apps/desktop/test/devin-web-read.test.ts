@@ -207,8 +207,17 @@ const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
 let pending = null;
 const options = (id) => {
   const declared = JSON.parse(read("declared-options") ?? "null");
-  const value = { mode: "accept-edits", model: "swe-2-high", ...(declared ? { thought_level: "high" } : {}), ...saved()[id] };
-  return Object.entries(value).map(([key, currentValue]) => ({ id: key, type: "select", currentValue, options: (declared?.[key] ?? []).map(value => ({ value, name: value })) }));
+  const value = { mode: "accept-edits", model: "swe-2-high", ...(declared && !read("variant-only") ? { thought_level: "high" } : {}), ...saved()[id] };
+  const preferredModel = read("preferred-model");
+  return Object.entries(value).map(([key, currentValue]) => ({
+    id: key,
+    type: "select",
+    currentValue,
+    ...(key === "model" && preferredModel ? { defaultValue: preferredModel } : {}),
+    ...(declared?.[key] !== undefined
+      ? { options: declared[key].map(value => ({ value, name: value })) }
+      : {}),
+  }));
 };
 function finish(result) {
   if (!pending) return;
@@ -1978,6 +1987,121 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     },
   );
 
+  it("marks cold Devin model options for confirmation without loading a session", async () => {
+    const f = fixture();
+    offerSwe21(f);
+    const available = { available: true, verification: "on-use" };
+    const expected = {
+      models: expect.arrayContaining([
+        expect.objectContaining({ id: "swe-2.1", availability: available }),
+      ]),
+    };
+
+    expect(await f.web.devinOptions()).toMatchObject(expected);
+    expect(
+      await f.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.id }),
+    ).toMatchObject(expected);
+    expect(f.log("initialize.log")).toBe("");
+    expect(f.log("resume.log")).toBe("");
+    expect(f.log("models.log")).toBe("");
+    expect(f.log("prompts.log")).toBe("");
+  });
+
+  it.each([
+    { extra: "swe-2-1-priority", target: "swe-2-1-medium", preferred: false, ambiguous: false },
+    { extra: "swe-2-1-high", target: "swe-2-1-high", preferred: false, ambiguous: true },
+    { extra: "swe-2-1-high", target: "swe-2-1-high", preferred: true, ambiguous: false },
+  ])(
+    "projects observed Devin entry points for $extra with preferred=$preferred",
+    async ({ extra, target, preferred, ambiguous }) => {
+      const f = fixture();
+      offerSwe21(f, extra);
+      if (preferred) writeFileSync(path.join(f.root, "bin", "preferred-model"), target);
+      const available = { available: true, verification: "on-use" };
+      const read = () =>
+        f.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.id });
+
+      await runTurn(f, () => f.send("Observe native options"));
+      expect(await read()).toMatchObject({
+        nextTurnModelAvailability: { available: true, verification: "prechecked" },
+        models: expect.arrayContaining([
+          expect.objectContaining({
+            id: "swe-2.1",
+            availability: ambiguous ? { available: false, reason: "model-ambiguous" } : available,
+          }),
+          ...(ambiguous ? [expect.objectContaining({ id: target, availability: available })] : []),
+        ]),
+      });
+      expect(f.log("initialize.log")).toBe("initialize\n");
+      expect(f.log("resume.log")).toBe("brisk-otter\n");
+      expect(f.log("models.log")).toBe("");
+
+      const choice = ambiguous ? { model: target } : { model: "swe-2.1", effort: "max" };
+      expect(await f.control("settings", choice)).toMatchObject({ accepted: true });
+      await runTurn(f, () => f.send("Use the available entry"));
+      expect(f.log("models.log")).toBe(`${target}\n`);
+      expect(f.log("efforts.log")).toBe(ambiguous ? "" : "max\n");
+      expect(f.log("prompts.log")).toBe("Observe native options\nUse the available entry\n");
+      expect(f.log("resume.log")).toBe("brisk-otter\nbrisk-otter\n");
+    },
+  );
+
+  it("blocks only the unsupported Devin variant combination", async () => {
+    const f = fixture();
+    const choices = ["swe-2-high", "swe-2-high-fast", "swe-2-max"];
+    f.models([{ slug: "swe-2", variants: choices.map((model_uid) => ({ model_uid })) }]);
+    writeFileSync(path.join(f.root, "bin", "variant-only"), "1");
+    writeFileSync(path.join(f.root, "bin", "declared-options"), JSON.stringify({ model: choices }));
+
+    await runTurn(f, () => f.send("Observe variant choices"));
+    expect(
+      await f.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.id }),
+    ).toMatchObject({
+      models: [
+        {
+          id: "swe-2",
+          availability: { available: true, verification: "prechecked" },
+          blockedSelections: [
+            { effort: "max", serviceTierId: "fast", reason: "combination-unsupported" },
+          ],
+        },
+      ],
+    });
+    expect(
+      await f.control("settings", { model: "swe-2", effort: "high", serviceTier: "fast" }),
+    ).toMatchObject({
+      accepted: true,
+    });
+    await runTurn(f, () => f.send("Use the offered combination"));
+    expect(f.log("models.log")).toBe("swe-2-high-fast\n");
+    expect(f.log("prompts.log")).toBe("Observe variant choices\nUse the offered combination\n");
+  });
+
+  it("does not try an exact Devin model when ACP explicitly offers no choices", async () => {
+    const f = fixture();
+    const target = "fixture-thinking";
+    f.models([{ slug: "fixture-family", variants: [{ model_uid: target }] }]);
+    writeFileSync(path.join(f.root, "bin", "declared-options"), JSON.stringify({ model: [] }));
+
+    writeFileSync(
+      path.join(f.root, "devin-session-settings.json"),
+      JSON.stringify({ "brisk-otter": { model: target } }),
+    );
+    expect(await f.send("Keep this unsent")).toMatchObject({
+      accepted: false,
+      reason: "unsupported-model",
+      controlOutcome: "not-dispatched",
+    });
+    expect(
+      await f.web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.id }),
+    ).toMatchObject({
+      nextTurnModelAvailability: { available: false, reason: "model-not-offered" },
+    });
+    expect(f.log("resume.log")).toBe("brisk-otter\n");
+    expect(f.log("models.log")).toBe("");
+    expect(f.log("prompts.log")).toBe("");
+  });
+
   it.each(["new settings", "legacy file"])(
     "uses the separate ACP thought level from %s",
     async (source) => {
@@ -2089,6 +2213,7 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
           efforts: ["low", "high"],
           serviceTierIds: ["fast"],
           maxContextTokens: 1_000_000,
+          availability: { available: true, verification: "on-use" },
           variants: expect.any(Array),
         },
         expect.objectContaining({ id: "claude-opus-4-6-thinking-1m", maxContextTokens: 1_000_000 }),

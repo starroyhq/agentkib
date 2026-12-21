@@ -40,6 +40,36 @@ import { DevinRoleLogin } from "./devin-role-login";
 import { DEVIN_NATIVE_ID, devinSessionLock } from "./devin-session-lock";
 import type { DevinWorkspaceTrust } from "./devin-workspace-trust";
 
+import { devinConfigOptions, type DevinConfig, type DevinOptionId } from "./devin-config-evidence";
+import {
+  DEVIN_MODEL_EFFORTS,
+  DEVIN_MODEL_SPEEDS,
+  emptyDevinModelCatalog,
+  parseDevinModelCatalog,
+  type DevinModelCatalog,
+  type DevinModelEffort,
+  type DevinModelSpeed,
+} from "./devin-model-catalog";
+import {
+  devinModelEntry,
+  devinModelAdjustment,
+  devinModelControls,
+  type DevinModelControls,
+  modelOffered,
+} from "./devin-model-selection";
+
+export {
+  DEVIN_MODEL_EFFORTS,
+  DEVIN_MODEL_SPEEDS,
+  devinModelVariant,
+  emptyDevinModelCatalog,
+  resolveDevinModel,
+  type DevinModelCatalog,
+  type DevinModelEffort,
+  type DevinModelSpeed,
+  type DevinModelVariant,
+} from "./devin-model-catalog";
+
 export { devinChildEnvironment } from "./devin-role-login";
 
 export async function withDevinAcpProbe<T>(
@@ -184,151 +214,6 @@ export function devinRunFailure(output: string, code: number | null): string {
   return code === null ? "devin-run-stopped" : "devin-run-failed";
 }
 
-export const DEVIN_MODEL_EFFORTS = [
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-  "ultra",
-] as const;
-export const DEVIN_MODEL_SPEEDS = ["fast", "priority", "lightning"] as const;
-export type DevinModelEffort = (typeof DEVIN_MODEL_EFFORTS)[number];
-export type DevinModelSpeed = (typeof DEVIN_MODEL_SPEEDS)[number];
-
-export interface DevinModelVariant {
-  id: string;
-  familyId: string;
-  name?: string;
-  effort?: DevinModelEffort;
-  serviceTierId?: DevinModelSpeed;
-  maxContextTokens?: number;
-}
-
-/** Devin's model families and the concrete variants the account can select. */
-export interface DevinModelCatalog {
-  families: Array<{ id: string; name?: string }>;
-  familyOf: Map<string, string>;
-  variantsByFamily: Map<string, DevinModelVariant[]>;
-}
-
-const MODEL_ID = /^[A-Za-z0-9._:@/+-]{1,128}$/;
-
-export function emptyDevinModelCatalog(): DevinModelCatalog {
-  return { families: [], familyOf: new Map(), variantsByFamily: new Map() };
-}
-
-export function devinModelVariant(
-  catalog: DevinModelCatalog,
-  id: string,
-): DevinModelVariant | undefined {
-  const familyId = catalog.familyOf.get(id);
-  return familyId
-    ? catalog.variantsByFamily.get(familyId)?.find((variant) => variant.id === id)
-    : undefined;
-}
-
-/** Resolve a unique advertised variant. A bare family leaves the choice to Devin. */
-export function resolveDevinModel(
-  catalog: DevinModelCatalog,
-  {
-    modelId,
-    effort,
-    serviceTierId,
-  }: { modelId: string; effort?: string | null; serviceTierId?: string | null },
-): string | undefined {
-  if (!effort && !serviceTierId) {
-    return catalog.variantsByFamily.has(modelId) || catalog.familyOf.has(modelId)
-      ? modelId
-      : undefined;
-  }
-  const matches = (variant: DevinModelVariant) =>
-    (!effort || variant.effort === effort) &&
-    variant.serviceTierId === (serviceTierId ?? undefined);
-  const exact = devinModelVariant(catalog, modelId);
-  if (exact && matches(exact)) return exact.id;
-  const choices = catalog.variantsByFamily.get(exact?.familyId ?? modelId)?.filter(matches);
-  return choices?.length === 1 ? choices[0]?.id : undefined;
-}
-
-/** Read an exact effort/speed suffix after the native family ID (or the CLI slug).
- * Composite models, capacity variants, and unfamiliar suffixes stay selectable by their native ID. */
-function devinVariantControls(
-  id: string,
-  familyIds: string[],
-  label?: string,
-  familyLabel?: string,
-): Pick<DevinModelVariant, "effort" | "serviceTierId"> {
-  for (const family of familyIds) {
-    if (id === family && label && familyLabel && label.startsWith(`${familyLabel} `)) {
-      // Some bare variants carry the reasoning setting only in their own label, e.g. GLM-5.2 High.
-      const suffix = label.slice(familyLabel.length + 1).toLowerCase();
-      const effort = DEVIN_MODEL_EFFORTS.find((value) => value === suffix);
-      if (effort) return { effort };
-    }
-    if (!id.startsWith(`${family}-`)) continue;
-    const suffix = id.slice(family.length + 1);
-    const [level, speed, extra] = suffix.split("-");
-    if (extra !== undefined) continue;
-    const effort = DEVIN_MODEL_EFFORTS.find((value) => value === level);
-    if (effort && speed === undefined) return { effort };
-    const serviceTierId = DEVIN_MODEL_SPEEDS.find((value) => value === (effort ? speed : level));
-    if (serviceTierId && (effort || speed === undefined))
-      return effort ? { effort, serviceTierId } : { serviceTierId };
-  }
-  return {};
-}
-
-function parseDevinModelCatalog(listing: unknown): DevinModelCatalog | undefined {
-  const families = (listing as { families?: unknown } | null)?.families;
-  if (!Array.isArray(families)) return;
-  const catalog = emptyDevinModelCatalog();
-  for (const family of families.slice(0, 200)) {
-    const entry = (family ?? {}) as {
-      slug?: unknown;
-      family_uid?: unknown;
-      family_label?: unknown;
-      variants?: unknown;
-    };
-    const { slug } = entry;
-    if (typeof slug !== "string" || !MODEL_ID.test(slug) || catalog.variantsByFamily.has(slug))
-      continue;
-    const name =
-      typeof entry.family_label === "string" ? entry.family_label.trim().slice(0, 256) : "";
-    catalog.families.push({ id: slug, ...(name ? { name } : {}) });
-    const familyIds = [slug, slug.replaceAll(".", "-")];
-    if (typeof entry.family_uid === "string" && MODEL_ID.test(entry.family_uid))
-      familyIds.unshift(entry.family_uid);
-    const variants: DevinModelVariant[] = [];
-    catalog.variantsByFamily.set(slug, variants);
-    if (!Array.isArray(entry.variants)) continue;
-    for (const value of entry.variants.slice(0, 2_000)) {
-      const variant = value as {
-        model_uid?: unknown;
-        label?: unknown;
-        max_context_tokens?: unknown;
-      } | null;
-      const id = variant?.model_uid;
-      if (typeof id !== "string" || !MODEL_ID.test(id) || catalog.familyOf.has(id)) continue;
-      const label = typeof variant?.label === "string" ? variant.label.trim().slice(0, 256) : "";
-      const capacity = variant?.max_context_tokens;
-      variants.push({
-        id,
-        familyId: slug,
-        ...(label ? { name: label } : {}),
-        ...devinVariantControls(id, familyIds, label, name),
-        ...(typeof capacity === "number" && Number.isSafeInteger(capacity) && capacity > 0
-          ? { maxContextTokens: capacity }
-          : {}),
-      });
-      catalog.familyOf.set(id, slug);
-    }
-  }
-  return catalog;
-}
-
 /** Query the CLI catalog. An unavailable catalog leaves Devin's default model in effect. */
 export function devinModelCatalog(
   executable: string,
@@ -348,12 +233,11 @@ export function devinModelCatalog(
             // An incomplete or invalid listing can be retried like a failed command.
           }
         }
-        resolve({ ...emptyDevinModelCatalog(), unavailable: true });
+        resolve({ ...emptyDevinModelCatalog(), incomplete: true, unavailable: true });
       },
     ),
   );
 }
-
 export function devinItemInTurn(timestamp: unknown, startedAt: number, endedAt: number) {
   const time = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
   return time >= startedAt && time <= endedAt;
@@ -398,137 +282,16 @@ export function devinAcpFailure(error: unknown): string {
   return devinRunFailure(message, 1);
 }
 
-type DevinOptionId = "model" | "thought_level" | "speed" | "mode";
 const devinSettingRefusal: Record<DevinOptionId, string> = {
   model: "unsupported-model",
   thought_level: "unsupported-effort",
   speed: "unsupported-service-tier",
   mode: "unsupported_permission_mode",
 };
-type DevinOption = { current?: string; preferred?: string; choices: ReadonlySet<string> };
-type DevinConfig = Partial<Record<DevinOptionId, DevinOption>>;
-type DevinModelControls = {
-  model: string;
-  familyId: string;
-  efforts?: DevinModelEffort[];
-  serviceTierIds?: DevinModelSpeed[];
-};
 type AppliedDevinSettings = {
   settings: DevinTurnSettings;
   controls: DevinModelControls | undefined;
 };
-
-function configString(value: unknown): string | undefined {
-  return typeof value === "string" && MODEL_ID.test(value) ? value : undefined;
-}
-
-function configRecord(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function configOptions(result: Record<string, unknown>): DevinConfig | undefined {
-  if (!Array.isArray(result.configOptions)) return;
-  const config: DevinConfig = {};
-  for (const value of result.configOptions) {
-    const entry = configRecord(value);
-    const id = entry?.id;
-    if (!entry || (id !== "model" && id !== "thought_level" && id !== "speed" && id !== "mode"))
-      continue;
-    const choices = new Set<string>();
-    if (Array.isArray(entry.options))
-      for (const value of entry.options) {
-        const item = configRecord(value);
-        const choice = configString(item?.value);
-        if (choice) choices.add(choice);
-        if (Array.isArray(item?.options))
-          for (const member of item.options) {
-            const choice = configString(configRecord(member)?.value);
-            if (choice) choices.add(choice);
-          }
-      }
-    config[id] = {
-      current: configString(entry.currentValue),
-      preferred: configString(entry.defaultValue),
-      choices,
-    };
-  }
-  return config;
-}
-
-function modelFamily(model: string, catalog: DevinModelCatalog): string {
-  const known = catalog.familyOf.get(model);
-  if (known) return known;
-  if (catalog.variantsByFamily.has(model)) return model;
-  const parts = model.split("-");
-  const speed = (DEVIN_MODEL_SPEEDS as readonly string[]).includes(parts.at(-1) ?? "");
-  if (speed) parts.pop();
-  if ((DEVIN_MODEL_EFFORTS as readonly string[]).includes(parts.at(-1) ?? "")) parts.pop();
-  return parts.join("-") || model;
-}
-
-function modelOffered(option: DevinOption | undefined, model: string): boolean {
-  return option?.current === model || option?.choices.has(model) === true;
-}
-
-function advertisedAcpModel(
-  option: DevinOption | undefined,
-  model: string,
-  family: string,
-  catalog: DevinModelCatalog,
-  useFamily: boolean,
-) {
-  if (
-    catalog.variantsByFamily.has(model) &&
-    option?.current &&
-    modelFamily(option.current, catalog) === family
-  )
-    return option.current;
-  if (modelOffered(option, model)) return model;
-  if (useFamily) {
-    if (option?.current && modelFamily(option.current, catalog) === family) return option.current;
-    const familyChoices = [...(option?.choices ?? [])].filter(
-      (choice) => modelFamily(choice, catalog) === family,
-    );
-    if (option?.preferred && familyChoices.includes(option.preferred)) return option.preferred;
-    if (familyChoices.length === 1) return familyChoices[0]!;
-    // Compatibility: Devin ACP can advertise standard and priority models without a default.
-    // Only discard known tier choices. Leave ambiguous or unrecognized variants undecided.
-    const standard = familyChoices
-      .map((id) => devinModelVariant(catalog, id))
-      .filter((variant) => !variant?.serviceTierId);
-    if (standard.length === 1 && standard[0]?.effort) return standard[0].id;
-  }
-}
-
-function selectAcpVariant(
-  option: DevinOption | undefined,
-  model: string,
-  family: string,
-  catalog: DevinModelCatalog,
-  effort: DevinModelEffort | undefined,
-  tier: DevinModelSpeed | null | undefined,
-) {
-  const candidates =
-    catalog.variantsByFamily
-      .get(family)
-      ?.filter(
-        (variant) =>
-          (!effort || variant.effort === effort) &&
-          (tier === undefined || variant.serviceTierId === (tier ?? undefined)) &&
-          (!option?.choices.size || modelOffered(option, variant.id)),
-      ) ?? [];
-  const standard = candidates.filter((variant) => variant.serviceTierId === undefined);
-  const choice =
-    candidates.find(({ id }) => id === model) ??
-    candidates.find(({ id }) => id === option?.current) ??
-    (candidates.length === 1 ? candidates[0] : undefined) ??
-    (tier === undefined && standard.length === 1 ? standard[0] : undefined);
-  if (!choice)
-    throw new Error(tier === undefined ? "unsupported-effort" : "unsupported-service-tier");
-  return choice.id;
-}
 
 function confirmedSettings(config: DevinConfig): DevinTurnSettings {
   const model = config.model?.current;
@@ -543,28 +306,6 @@ function confirmedSettings(config: DevinConfig): DevinTurnSettings {
     ...(effort ? { effort } : {}),
     ...(serviceTier !== undefined ? { serviceTier } : {}),
     ...(permissionMode ? { permissionMode } : {}),
-  };
-}
-
-function modelControls(
-  config: DevinConfig,
-  catalog: DevinModelCatalog,
-): DevinModelControls | undefined {
-  const model = config.model?.current;
-  if (!model) return;
-  return {
-    model,
-    familyId: modelFamily(model, catalog),
-    ...(config.thought_level
-      ? {
-          efforts: DEVIN_MODEL_EFFORTS.filter((effort) =>
-            config.thought_level?.choices.has(effort),
-          ),
-        }
-      : {}),
-    ...(config.speed
-      ? { serviceTierIds: DEVIN_MODEL_SPEEDS.filter((tier) => config.speed?.choices.has(tier)) }
-      : {}),
   };
 }
 
@@ -599,6 +340,7 @@ export class DevinManagedRunner {
   #runningSettings: DevinTurnSettings | undefined;
   #lastSettings: DevinTurnSettings | undefined;
   #modelControls: DevinModelControls | undefined;
+  #modelEvidence?: { nativeId: string; config?: DevinConfig; current: () => void };
   #timer: NodeJS.Timeout | undefined;
   #published = "";
   /** The history items last read, which tell the turn's answer once it ends. */
@@ -634,6 +376,17 @@ export class DevinManagedRunner {
 
   get modelControls(): Readonly<DevinModelControls> | undefined {
     return this.#modelControls;
+  }
+
+  get modelEvidence(): DevinConfig | undefined {
+    const evidence = this.#modelEvidence;
+    if (this.#closed || !evidence || evidence.nativeId !== this.#nativeId) return;
+    try {
+      evidence.current();
+      return evidence.config;
+    } catch {
+      return;
+    }
   }
 
   #currentPromptProbe(): Promise<AcpPromptAttachmentSupport | undefined> | undefined {
@@ -835,6 +588,9 @@ export class DevinManagedRunner {
         session,
         attached,
         settings,
+        (config) => {
+          this.#modelEvidence = { nativeId: session, config, current: binding.assertCurrent };
+        },
         options.confirmPermission,
       );
       const prompt = input ?? (await prepare());
@@ -971,9 +727,12 @@ export class DevinManagedRunner {
     session: string,
     attached: Record<string, unknown>,
     settings: DevinTurnSettings,
+    observe: (config: DevinConfig | undefined) => void,
     confirmPermission = false,
   ): Promise<AppliedDevinSettings> {
-    let config = configOptions(attached) ?? {};
+    const initial = devinConfigOptions(attached);
+    observe(initial);
+    let config = initial ?? {};
     // An option change can reset other settings. Only the latest native readback confirms mode.
     let confirmedMode = config.mode?.current;
     let catalog = emptyDevinModelCatalog();
@@ -981,6 +740,7 @@ export class DevinManagedRunner {
     const contradicted = new Set<DevinOptionId>();
     const set = async (id: DevinOptionId, value: string) => {
       const verify = id === "mode" && confirmPermission;
+      const changesModel = id === "model" && config.model?.current !== value;
       selected.set(id, value);
       contradicted.delete(id);
       if ((verify ? confirmedMode : config[id]?.current) === value) return;
@@ -991,10 +751,12 @@ export class DevinManagedRunner {
         if (verify) throw new Error("create-permission-unconfirmed", { cause: error });
         throw error;
       }
-      const updated = configOptions(result);
+      const updated = devinConfigOptions(result);
+      observe(updated);
       confirmedMode = updated?.mode?.current;
       if (verify && confirmedMode !== value) throw new Error("create-permission-unconfirmed");
-      config = updated ?? config;
+      // An acknowledgement without a declaration does not carry controls from the old model.
+      config = updated ?? (changesModel ? {} : config);
       const confirmed = updated?.[id];
       // A reply can report a previous selection as well. A later omission does not resolve
       // a known conflict, and available choices do not certify which setting was applied.
@@ -1007,52 +769,21 @@ export class DevinManagedRunner {
       if (contradicted.has(id)) throw new Error(devinSettingRefusal[id]);
       // Some acknowledgements do not repeat options. Keep the acknowledged value in that case.
       if (!confirmed?.current)
-        config[id] = { choices: config[id]?.choices ?? new Set(), current: value };
+        config = {
+          ...config,
+          [id]: { choices: new Set(), completeness: "missing", ...config[id], current: value },
+        };
     };
     if (settings.model || settings.effort || settings.serviceTier !== undefined) {
       catalog = (await this.host.modelCatalog?.()) ?? catalog;
-      const requested = settings.model ?? config.model?.current;
-      if (!requested) throw new Error("unsupported-model");
-      const family = modelFamily(requested, catalog);
-      const old =
-        settings.model && !catalog.variantsByFamily.has(requested)
-          ? devinModelVariant(catalog, requested)
-          : undefined;
-      const offered = modelOffered(config.model, requested);
-      const suffix =
-        settings.model && !offered && family !== requested
-          ? devinVariantControls(requested, [family])
-          : {};
-      const base = advertisedAcpModel(
-        config.model,
-        requested,
-        family,
-        catalog,
-        requested === family || !!old || !!suffix.effort || !!suffix.serviceTierId,
-      );
-      if (base) await set("model", base);
-      // A model change can add the independent options or replace their choices.
-      const effort =
-        settings.effort === null
-          ? undefined
-          : (settings.effort ?? old?.effort ?? (config.thought_level ? suffix.effort : undefined));
-      const tier =
-        settings.serviceTier !== undefined
-          ? settings.serviceTier
-          : (old?.serviceTierId ?? (config.speed ? suffix.serviceTierId : undefined));
-      const variantEffort = config.thought_level ? undefined : effort;
-      const variantTier = config.speed ? undefined : tier;
-      if (variantEffort || variantTier !== undefined) {
-        await set(
-          "model",
-          selectAcpVariant(config.model, requested, family, catalog, variantEffort, variantTier),
-        );
-      } else if (!base) {
-        // Some older responses have no model choices. Let that CLI validate an exact ID.
-        if (config.model?.choices.size || catalog.variantsByFamily.has(requested))
-          throw new Error("unsupported-model");
-        await set("model", requested);
-      }
+      const entry = devinModelEntry(config, catalog, settings);
+      if (!entry) throw new Error("unsupported-model");
+      if (entry.base) await set("model", entry.base);
+      // Changing models can replace the independent controls. Plan from the latest readback.
+      const adjustment = devinModelAdjustment(entry, config, catalog, settings);
+      if ("refusal" in adjustment) throw new Error(adjustment.refusal);
+      if (adjustment.model) await set("model", adjustment.model);
+      const { effort, tier, variantEffort, variantTier } = adjustment;
       if (effort && (config.thought_level || !variantEffort)) {
         if (!modelOffered(config.thought_level, effort)) throw new Error("unsupported-effort");
         await set("thought_level", effort);
@@ -1066,7 +797,7 @@ export class DevinManagedRunner {
     if (settings.permissionMode) await set("mode", DEVIN_ACP_MODES[settings.permissionMode]);
     const [conflict] = contradicted;
     if (conflict) throw new Error(devinSettingRefusal[conflict]);
-    return { settings: confirmedSettings(config), controls: modelControls(config, catalog) };
+    return { settings: confirmedSettings(config), controls: devinModelControls(config, catalog) };
   }
 
   /** Sends one setup request and waits for its answer; other traffic before it is not the turn's. */

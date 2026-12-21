@@ -12,7 +12,8 @@ import {
   type AcpPromptBlock,
 } from "../../acp-prompt-attachments";
 import { windowsProcessTree, type WindowsProcessTree } from "../../native-process";
-import { isRecord } from "./antigravity-frame-value";
+import { absolute, id, isRecord, sessionId, type AcpId } from "./antigravity-frame-value";
+import { traceAntigravityApprovalEnd } from "./approval-trace";
 import { hasText } from "../../session-events";
 import { MAX_IMAGE_RECORD_BYTES, MAX_SESSION_IMAGE_BYTES } from "../../session-images";
 import { versionAtLeast } from "../../native-version";
@@ -29,7 +30,7 @@ export type { AcpPermission } from "../acp/permission-request";
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
 export const MAX_ACP_PROMPT_BYTES = 64 * 1024;
 const SHARED_PROMPT_TIMEOUT_MS = 5 * 60_000;
-export type AcpId = bigint | string;
+export type { AcpId } from "./antigravity-frame-value";
 /** An MCP server the client offers to one ACP session, for example a host's own tools. */
 export interface AcpMcpServer {
   type: "http";
@@ -82,19 +83,6 @@ export type AcpEvent =
 const closedError = () => new Error("ACP connection is closed or unusable");
 const timeoutError = () =>
   new Error("ACP operation timed out; completion is unknown and the client must be closed");
-function id(value: unknown): AcpId {
-  if (typeof value === "string") return value;
-  if (typeof value === "bigint" && value >= -9223372036854775808n && value <= 9223372036854775807n)
-    return value;
-  throw new Error("ACP protocol error: invalid RPC id");
-}
-function sessionId(value: string): void {
-  if (!value || Buffer.byteLength(value) > 4096) throw new Error("Invalid ACP session id");
-}
-function absolute(value: string): string {
-  if (!path.isAbsolute(value)) throw new Error("ACP cwd must be absolute");
-  return value;
-}
 export function acpCompatibility(value: unknown): AcpCompatibility {
   const result = acpObject(value);
   if (result.protocolVersion !== 1n)
@@ -771,7 +759,10 @@ export class AntigravityAcp {
       },
       beforeDispatch,
       onWrite,
+      undefined,
+      () => traceAntigravityApprovalEnd(permission, "timed-out"),
     );
+    traceAntigravityApprovalEnd(permission, option === null ? "cancelled" : "decision-written");
     this.#permissions.delete(value);
     // Only the last answer for this turn starts another native response window.
     const session = permission.sessionId;
@@ -1247,6 +1238,7 @@ export class AntigravityAcp {
     beforeDispatch?: () => void,
     onWrite?: (inputBoundary: number) => void,
     trace?: AcpRequestTrace,
+    onTimeout?: () => void,
   ): Promise<void> {
     let bytes: Buffer;
     let remaining: number;
@@ -1267,6 +1259,7 @@ export class AntigravityAcp {
       if (remaining <= 0) {
         if (this.#shared) throw new AcpUndispatchedError("operation-busy");
         const error = timeoutError();
+        onTimeout?.();
         this.#poison(error);
         throw error;
       }
@@ -1287,6 +1280,7 @@ export class AntigravityAcp {
         const timer = setTimeout(
           () => {
             const error = timeoutError();
+            onTimeout?.();
             this.#poison(error);
             reject(error);
           },
@@ -1441,6 +1435,7 @@ export class AntigravityAcp {
   }
   shutdown(): void {
     if (this.#closed) return;
+    const approvalPhase = this.#fatal || !this.transportOpen ? "disconnected" : "closed";
     this.#closed = true;
     if (this.#shared) {
       for (const [id, pending] of this.#pending) this.#retire(id, pending, "connection");
@@ -1452,6 +1447,8 @@ export class AntigravityAcp {
     } else {
       for (const pending of this.#pending.values()) pending.trace?.("unconfirmed");
     }
+    for (const permission of this.#permissions.values())
+      traceAntigravityApprovalEnd(permission, approvalPhase);
     this.#permissions.clear();
     this.#pending.clear();
     this.writer.destroy();

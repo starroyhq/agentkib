@@ -132,6 +132,46 @@ function rows(contents: string) {
     .map((line) => parseLocalRuntimeTraceRow(JSON.parse(line)));
 }
 
+it("writes and reads only closed approval lifecycle phases and timestamps", async () => {
+  const { files, trace } = await fixture();
+  const phases = [
+    "requested",
+    "decision-written",
+    "cancelled",
+    "timed-out",
+    "disconnected",
+    "closed",
+  ];
+  const privateFields = {
+    requestId: "fixture-secret-request",
+    sessionId: "fixture-secret-session",
+    path: "/fixture/private/path",
+    option: "fixture-secret-option",
+    tool: "fixture-secret-tool",
+    content: "fixture-secret-content",
+    error: "fixture-secret-native-error",
+  };
+  for (const phase of [...phases, privateFields.error, null, { phase: "requested" }])
+    trace.record({
+      kind: "antigravity-approval",
+      phase,
+      ...privateFields,
+    } as LocalRuntimeTraceEvent);
+  await trace.close();
+
+  const raw = await readFile(files[0]!, "utf8");
+  expect(rows(raw)).toEqual(
+    phases.map((phase) => ({ v: 1, at: expect.any(Number), kind: "antigravity-approval", phase })),
+  );
+  expect(raw).not.toMatch(/fixture-secret|fixture\/private/);
+  const row = { v: 1, at: 10, kind: "antigravity-approval" };
+  expect(parseLocalRuntimeTraceRow({ ...row, phase: "cancelled", ...privateFields })).toEqual({
+    ...row,
+    phase: "cancelled",
+  });
+  expect(parseLocalRuntimeTraceRow({ ...row, phase: privateFields.content })).toBeUndefined();
+});
+
 it("keeps only allowlisted Claude host queue refusal dimensions", () => {
   const event = {
     v: 1,

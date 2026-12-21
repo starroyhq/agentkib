@@ -1256,6 +1256,53 @@ it("records the native waiting state even when no local approval option is suppo
   await f.finishTurn(sessionId);
 });
 
+it.each(["decision-written", "cancelled"] as const)(
+  "records one approval from host registration through %s",
+  async (phase) => {
+    const f = fixture();
+    const diagnostics = startLocalRuntimeDiagnostics(f.data);
+    try {
+      const { sessionId } = await f.create();
+      await f.awaitApproval(sessionId, 901n, "reject_once", "private-approval-fixture");
+      if (phase === "decision-written") {
+        const live = await f.live(sessionId);
+        await expect(
+          f.web.managedControl({
+            operation: "approve",
+            sessionId,
+            requestId: randomUUID(),
+            deviceId,
+            runtimeBootId: live.runtimeBootId,
+            expectedRevision: live.revision,
+            experimentalEnabled: true,
+            turnId: live.turnId,
+            approvalId: "901",
+            decision: "deny",
+          }),
+        ).resolves.toMatchObject({ accepted: true });
+      }
+      // The native turn can finish without any local decision or a card ever rendering.
+      await f.finishTurn(sessionId);
+    } finally {
+      await diagnostics.close();
+    }
+
+    const approvals = readFileSync(localRuntimeTracePaths(f.data)[0]!, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter(({ kind }) => kind === "antigravity-approval");
+    expect(approvals).toEqual(
+      ["requested", phase].map((phase) => ({
+        v: 1,
+        at: expect.any(Number),
+        kind: "antigravity-approval",
+        phase,
+      })),
+    );
+  },
+);
+
 it("does not turn an unidentifiable approval tool into opening evidence", async () => {
   const f = fixture();
   const createdAt = Date.now();

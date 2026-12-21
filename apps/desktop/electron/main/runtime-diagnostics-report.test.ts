@@ -24,6 +24,30 @@ afterEach(async () => {
 });
 
 describe("local runtime diagnostics report", () => {
+  it("exports bounded approval stages without request identifiers or content", async () => {
+    const [file] = localRuntimeTracePaths(directory);
+    await mkdir(path.dirname(file!), { recursive: true });
+    const requested = row("antigravity-approval", { phase: "requested" });
+    await writeFile(
+      file!,
+      ndjson(
+        ...Array.from({ length: 50 }, (_, i) => ({ ...requested, at: AT + i })),
+        { ...requested, at: AT + 50, phase: "decision-written", requestId: "private-request" },
+        { ...requested, phase: "private-native-error" },
+      ),
+    );
+    const report = await readRuntimeDiagnostics(directory);
+    expect(report.trace.counts["antigravity-approval"]).toBe(51);
+    expect(report.trace.ignoredLines).toBe(1);
+    expect(report.recentAntigravityApprovals).toHaveLength(50);
+    expect(report.recentAntigravityApprovals[0]).toEqual({
+      ...requested,
+      at: AT + 50,
+      phase: "decision-written",
+    });
+    expect(JSON.stringify(report)).not.toMatch(/private-request|private-native-error/);
+  });
+
   it("exports bounded schedule samples and the worker refusal evidence", async () => {
     const [file] = localRuntimeTracePaths(directory);
     await mkdir(path.dirname(file!), { recursive: true });

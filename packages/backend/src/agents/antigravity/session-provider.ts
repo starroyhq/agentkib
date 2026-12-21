@@ -35,7 +35,6 @@ import {
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { observeRoleChanges } from "../../orchestration/role-changes";
 import {
-  claimManagedCommand,
   dispatchManagedCommand,
   finishManagedCommand,
   managedSessionHasUnknownCommands,
@@ -82,6 +81,7 @@ import { claimAntigravityControl, settleAntigravityControlRefusal } from "./cont
 import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
 import { settleAntigravityUpgradeRefusal } from "./upgrade-refusal";
 import { antigravityActivityWriter } from "./managed-activity";
+import { observedAntigravityInput, verifiedObservedHistory } from "./observed-history";
 import {
   AntigravityTargets,
   currentRunner,
@@ -211,9 +211,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           domains: ["capabilities", "settings"],
         }),
     );
-    this.#unobserveRoles = observeRoleChanges(host.dataDir, (id) =>
-      this.#attachments.get(id)?.runner.invalidateSettingsScope(),
-    );
+    this.#unobserveRoles = observeRoleChanges(host.dataDir, (id) => {
+      const runner = this.#attachments.get(id)?.runner;
+      runner?.clearObservedHistory();
+      runner?.invalidateSettingsScope();
+    });
   }
   close(): Promise<void> {
     this.#closed = true;
@@ -622,6 +624,23 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
   snapshotHistoryVersion(id: string, live: Record<string, unknown>, generation: bigint) {
     return this.#targets.snapshotHistoryVersion(id, live, generation, this.#shared);
+  }
+
+  observedHistory(id: string, live: Record<string, unknown>) {
+    const record = this.#attachments.get(id);
+    if (record?.binding?.storageScope !== "shared-slot") return;
+    const verify = () => {
+      if (this.#deletion.active(id) || live.workspaceId !== record.workspaceId)
+        throw new Error("session-unavailable");
+      this.#targets.verifyObservedSharedHistory(id, record, this.#shared);
+    };
+    verify();
+    if (live.runtimeBootId !== this.host.runtimeBootId) throw new Error("session-unavailable");
+    return verifiedObservedHistory(record.runner.observedHistory(live), verify);
+  }
+
+  clearObservedHistory() {
+    for (const [, record] of this.#attachments.entries()) record.runner.clearObservedHistory();
   }
   live(sessionId: string): Promise<Record<string, unknown>> {
     return this.#live(sessionId, false);
@@ -1285,6 +1304,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             requestId: request.requestId,
             accepted: sendAccepted,
             queued,
+            observedInput:
+              record.binding?.storageScope === "shared-slot"
+                ? observedAntigravityInput(
+                    this.host.dataDir,
+                    request.sessionId,
+                    request.requestId,
+                    request.text,
+                  )
+                : undefined,
             onNativeUserMessage: (id) =>
               anchorWorkerReportMessage(this.host.dataDir, request.sessionId, request.requestId, {
                 type: "native-message",

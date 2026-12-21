@@ -7,6 +7,46 @@ export interface SessionStreamSnapshot extends SnapshotHistory {
   authoritativeTurnIds?: string[];
   stateOnly?: true;
   catalogActivityRevision?: number;
+  /** The provider must still own the observed attachment at delivery. */
+  verifyObservedHistory?: () => void;
+}
+
+export function streamObservedHistory(
+  live: Live,
+  observation: { items: Live[]; verify: () => void },
+): SessionStreamSnapshot {
+  const { items, verify } = observation;
+  return {
+    live: { ...live, streamText: "" },
+    items,
+    completeItems: false,
+    verifyObservedHistory: verify,
+  };
+}
+
+export function observedHistoryCurrent(snapshot: SessionStreamSnapshot) {
+  try {
+    snapshot.verifyObservedHistory?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function observePublication(
+  source: { snapshot: SessionStreamSnapshot; historyRevision: number },
+  type: string,
+  live?: Live,
+) {
+  if (
+    !source.snapshot.verifyObservedHistory ||
+    !live ||
+    (type !== "snapshot" && type !== "text-delta")
+  )
+    return false;
+  // One provider sample merges both rounds. Raw frame continuations use different IDs.
+  source.historyRevision++;
+  return true;
 }
 
 /** History replay would detach this verified live turn. Ordinary history reads still fail busy. */

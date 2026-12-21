@@ -157,7 +157,6 @@ import { ProviderPolicy } from "./sessions/provider-policy";
 import { providerPolicyRequest } from "./sessions/provider-policy-control";
 import { initializeProviderWork, parkProviderWork } from "./sessions/provider-policy-work";
 import { antigravityAcpEnabled } from "./agents/antigravity/acp-enabled";
-import type { AntigravitySessionProvider } from "./agents/antigravity/session-provider";
 import { DEVIN_EXECUTION_MODE, devinChildEnvironment } from "./agents/devin/devin-managed-runner";
 import { BACKEND_INSPECT } from "./migration";
 import {
@@ -210,7 +209,11 @@ import {
 } from "@agentkib/runtime-protocol";
 import { readHostResourceSummary } from "./host-resource-summary";
 import { SessionStreamHub, sessionStreamNotifier } from "./session-stream";
-import { reconcilingSessionSnapshot, streamHistoryForLive } from "./session-stream-reconciliation";
+import {
+  reconcilingSessionSnapshot,
+  streamHistoryForLive,
+  streamObservedHistory,
+} from "./session-stream-reconciliation";
 import { endedSessionState, invalidatesContent } from "./session-history-invalidation";
 import { SessionNotificationObservations } from "./session-notification-observations";
 import {
@@ -1380,6 +1383,10 @@ export class TypeScriptBackend {
             delete live.subagents;
             const checking = reconcilingSessionSnapshot(live);
             if (checking) return checking;
+            const observation = this.#webRead
+              ?.antigravitySessionProvider()
+              .observedHistory(sessionId, live);
+            if (observation) return streamObservedHistory(live, observation);
             const subagents = await this.#readStreamSubagents(sessionId, live);
             signal.throwIfAborted();
             live.subagents = subagents;
@@ -1675,6 +1682,7 @@ export class TypeScriptBackend {
         return this.#sessionIndex!.refresh(params).then((rows) => this.#withIndexedPins(rows));
       case RUNTIME_METHODS.clearSessionIndex:
         this.#snapshotHistory?.invalidate();
+        this.#webRead?.antigravitySessionProvider().clearObservedHistory();
         this.#sessionIndex!.clear(params);
         this.#scope.registryChanged();
         this.#catalogChanged("source");
@@ -2667,9 +2675,7 @@ export class TypeScriptBackend {
       live,
       workerReads: {
         antigravity: (id, workspaceId, limit) =>
-          (
-            this.#webRead?.antigravitySessionProvider() as AntigravitySessionProvider | undefined
-          )?.workerReadSnapshot(id, workspaceId, limit),
+          this.#webRead?.antigravitySessionProvider().workerReadSnapshot(id, workspaceId, limit),
       },
       sessionSettings: async (value) => (await this.#requestTypedSession(value, "worker")).result,
       sessionSettingsSummary: (id, source) =>
@@ -2708,9 +2714,7 @@ export class TypeScriptBackend {
               );
         if (agent === "antigravity")
           return this.#withWebRead((owner) =>
-            (owner.antigravitySessionProvider() as AntigravitySessionProvider).workerLive(
-              sessionId,
-            ),
+            owner.antigravitySessionProvider().workerLive(sessionId),
           );
         if (agent === "claude-code")
           return this.#claudeSessionProvider!.observeWorker(sessionId, () =>

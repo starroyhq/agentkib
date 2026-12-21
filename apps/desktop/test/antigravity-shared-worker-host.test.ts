@@ -24,6 +24,7 @@ import { traceAntigravityFrame } from "../../../packages/backend/src/agents/anti
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
+import { observedAntigravityInput } from "../../../packages/backend/src/agents/antigravity/observed-history";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
@@ -66,6 +67,7 @@ import type { AntigravitySessionProvider } from "../../../packages/backend/src/a
 import {
   ActiveTurnHistoryBusy,
   streamHistoryForLive,
+  streamObservedHistory,
 } from "../../../packages/backend/src/session-stream-reconciliation";
 import {
   SessionSnapshotHistory,
@@ -1905,6 +1907,165 @@ it("reopens a waiting Worker with live controls when native history would interr
     { result: { outcome: { outcome: "selected", optionId: "deny" } } },
   ]);
   f.done(f.nativeId(sessionId));
+});
+
+it.each(["none", "serial", "parallel"])(
+  "reads the last settled turn during the next shared Worker turn (%s readers)",
+  async (readers) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const nativeId = f.nativeId(sessionId);
+    const first = await f.live(sessionId);
+    await f.observeUpdate(sessionId, () => f.echo(sessionId, "echo-a", "Synthetic first turn"));
+    await f.observeUpdate(sessionId, () => f.tool(nativeId, "previous-tool"));
+    await f.observeUpdate(sessionId, () =>
+      f.reply(nativeId, "First answer\napi_key=synthetic-observation-secret", "assistant-row"),
+    );
+    await f.finishTurn(sessionId);
+    await sendActivityPrompt(f, sessionId);
+    await f.observeUpdate(sessionId, () => f.reply(nativeId, "Still working", "assistant-row"));
+    const second = await f.live(sessionId);
+    expect(second).toMatchObject({ status: "running", stopEnabled: true });
+    expect(second.turnId).not.toBe(first.turnId);
+    const before = f.writes.slice();
+    const provider = f.web.antigravitySessionProvider();
+    const nativeRead = vi.spyOn(f.readers, "events");
+    const notify = vi.fn();
+    const hub = new SessionStreamHub(
+      "observed-history-fixture",
+      async (id) => {
+        const live = await f.live(id);
+        return streamObservedHistory(live, provider.observedHistory(id, live)!);
+      },
+      notify,
+    );
+    try {
+      const check = (view: Awaited<ReturnType<typeof hub.subscribe>>) => {
+        const payload = view.events[0]?.payload;
+        expect(payload).toMatchObject({
+          preserveItemsOutsideCoverage: true,
+          live: { status: "running", turnId: second.turnId },
+          items: [
+            { kind: "user-message", content: "Synthetic first turn", turn_id: first.turnId },
+            { kind: "tool-summary", turn_id: first.turnId },
+            {
+              kind: "agent-message",
+              content: expect.stringContaining("First answer"),
+              turn_id: first.turnId,
+            },
+            { kind: "user-message", content: "Independent new work", turn_id: second.turnId },
+            { kind: "agent-message", content: "Still working", turn_id: second.turnId },
+          ],
+        });
+        expect(JSON.stringify(payload)).not.toContain("synthetic-observation-secret");
+        hub.unsubscribe(view.subscriptionId);
+        expect(f.writes).toEqual(before);
+      };
+      if (readers === "serial")
+        for (let attempt = 0; attempt < 2; attempt++) check(await hub.subscribe(sessionId));
+      if (readers === "parallel")
+        (await Promise.all([hub.subscribe(sessionId), hub.subscribe(sessionId)])).forEach(check);
+      if (readers === "serial") {
+        const stillOpen = await hub.subscribe(sessionId);
+        f.publish.mockImplementation((key, type, payload, live) =>
+          hub.publish(key, type, payload, live),
+        );
+        f.reply(nativeId, " on B", "assistant-row");
+        await vi.waitFor(() =>
+          expect(notify.mock.calls.map(([event]) => event)).toContainEqual(
+            expect.objectContaining({
+              type: "snapshot",
+              payload: expect.objectContaining({
+                items: expect.arrayContaining([
+                  expect.objectContaining({
+                    turn_id: first.turnId,
+                    content: expect.stringContaining("First answer"),
+                  }),
+                  expect.objectContaining({
+                    turn_id: second.turnId,
+                    content: "Still working on B",
+                  }),
+                ]),
+              }),
+            }),
+          ),
+        );
+        hub.unsubscribe(stillOpen.subscriptionId);
+      }
+      expect(f.writes.filter((frame) => frame.method === "session/prompt")).toHaveLength(2);
+      expect(nativeRead).not.toHaveBeenCalled();
+      expect(await f.live(sessionId)).toMatchObject({ status: "running", turnId: second.turnId });
+      if (readers !== "none") {
+        if (readers === "parallel") f.retireSlotLease();
+        else f.replaceTrajectory(nativeId);
+        await expect(hub.subscribe(sessionId)).rejects.toThrow("session-unavailable");
+      }
+      expect(f.writes).toEqual(before);
+    } finally {
+      hub.close();
+    }
+  },
+);
+
+it("drops in-flight observed rows when source proof changes before the scoped seed is sent", async () => {
+  let current = true;
+  const hub = new SessionStreamHub(
+    "fixture",
+    async () =>
+      streamObservedHistory(
+        { sessionId: "session", workspaceId },
+        {
+          items: [{ id: "live:agy-observed:fixture", content: "synthetic old text" }],
+          verify: () => {
+            if (!current) throw new Error("session-unavailable");
+          },
+        },
+      ),
+    vi.fn(),
+  );
+  try {
+    const view = await hub.subscribe("session", undefined, {
+      workspaceId,
+      current: () => true,
+      check: async () => true,
+    });
+    current = false;
+    const refused = hub.finalizeScopedSubscription(view);
+    expect(refused.events).toMatchObject([{ type: "invalidate", payload: { terminal: true } }]);
+    expect(JSON.stringify(refused)).not.toContain("synthetic old text");
+  } finally {
+    hub.close();
+  }
+});
+
+it("projects only the verified body from a captured Worker prompt", () => {
+  const f = fixture();
+  const body = "Synthetic task";
+  const text = `Worker role: "synthetic-private-role"\nTask from your Project Agent:\n${body}`;
+  const request = randomUUID();
+  const db = openManagedLedger(f.data, true)!;
+  try {
+    db.exec(
+      "CREATE TABLE worker_dispatches (request_id TEXT, worker_id TEXT, body_start INTEGER, body_fingerprint TEXT)",
+    );
+    db.prepare("INSERT INTO worker_dispatches VALUES (?, ?, ?, ?)").run(
+      request,
+      "fixture-session",
+      text.length - body.length,
+      createHash("sha256").update(text).digest("hex"),
+    );
+    expect(observedAntigravityInput(f.data, "fixture-session", request, text)).toEqual({
+      content: body,
+    });
+    expect(observedAntigravityInput(f.data, "other-session", request, text)).toEqual({
+      content: undefined,
+    });
+    expect(observedAntigravityInput(f.data, "fixture-session", request, text + " changed")).toEqual(
+      { content: undefined },
+    );
+  } finally {
+    db.close();
+  }
 });
 
 it("reopens only this turn, retaining its input and the newest 99 rows on overflow", async () => {

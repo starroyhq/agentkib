@@ -47,6 +47,7 @@ import { sanitizeHandoffExport } from "../../session-handoff";
 import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravity-sessions";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
+import { AntigravityObservedHistory } from "./observed-history";
 
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
@@ -76,6 +77,7 @@ type ReportableSend = {
   requestId: string;
   accepted: Promise<boolean>;
   onNativeUserMessage?: (id: string) => void;
+  observedInput?: { content: string | undefined };
 };
 type AntigravityTurnObserver = {
   started?(requestId: string): void;
@@ -142,6 +144,8 @@ export class AntigravityManagedRunner {
   #streamText = "";
   #messageText = new Map<string, string>();
   #items = new Map<string, JsonRecord>();
+  #observedHistory?: AntigravityObservedHistory;
+  #observedInput?: JsonRecord;
   #lastWorkerReply?: { kind: "agent-message"; turn_id: string; content: string };
   #toolCalls = new Map<string, JsonRecord>();
   #toolStartedAt = new Map<string, number>();
@@ -335,6 +339,7 @@ export class AntigravityManagedRunner {
     });
     runner = new this(attached, attached.nativeId, workspace, publish, recoverHistory, observeTurn);
     runner.#shared = attached;
+    runner.#observedHistory = new AntigravityObservedHistory();
     runner.#cli = true;
     attached.onTurnItems((turnId) => {
       if (!runner?.connected || runner.#turnId !== turnId) return [];
@@ -351,6 +356,7 @@ export class AntigravityManagedRunner {
     });
     attached.onTransportClosed(() => {
       if (!runner || runner.#closed) return;
+      runner.clearObservedHistory();
       if (runner.#idleForWrite() && !runner.#updates.liveCompactions.size)
         runner.#closingRevision = runner.#revision;
       runner.#fail(new Error("control-outcome-unconfirmed"));
@@ -462,6 +468,7 @@ export class AntigravityManagedRunner {
   async restartShared(verify: () => void) {
     if (!this.#shared || this.#closed) throw new AcpUndispatchedError("session-unavailable");
     const previousTurn = this.#reportableTurn;
+    this.clearObservedHistory();
     const partialReply = this.#streamText || null;
     let configuration;
     try {
@@ -535,6 +542,7 @@ export class AntigravityManagedRunner {
     if (!this.#shared) return;
     const closed = () => {
       this.#closed = true;
+      this.clearObservedHistory();
       this.#releaseSharedLease?.();
     };
     if (!this.#shared.transportOpen) return closed();
@@ -595,6 +603,23 @@ export class AntigravityManagedRunner {
 
   workerHistoryComplete(): boolean {
     return this.#hasCompleteNativeHistory && this.#completeHistoryProjection();
+  }
+
+  observedHistory(live: JsonRecord) {
+    if (!this.#observedHistory || !this.connected || live.revision !== this.#revision) return;
+    const turnId = this.#turnId;
+    if (turnId === DISPATCHING_TURN_ID || live.turnId !== turnId) return;
+    return this.#observedHistory.read(turnId, this.#observedItems());
+  }
+
+  clearObservedHistory() {
+    this.#observedHistory?.clear(this.#turnId);
+    this.#observedInput = undefined;
+  }
+
+  *#observedItems() {
+    for (const item of this.#items.values()) if (item.id !== this.#observedInput?.id) yield item;
+    if (this.#observedInput) yield this.#observedInput;
   }
 
   /** The session's ACP options as Antigravity last reported them. */
@@ -844,6 +869,10 @@ export class AntigravityManagedRunner {
         ephemeral: true,
         ...(reporting ? { worker_report_request_id: reporting.requestId } : {}),
       };
+      if (this.#observedHistory)
+        this.#observedInput = reporting?.observedInput
+          ? { ...item, ...reporting.observedInput }
+          : item;
       this.#items.set(String(item.id), item);
       this.#reason = null;
       this.invalidateSettingsScope();
@@ -935,6 +964,7 @@ export class AntigravityManagedRunner {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.clearObservedHistory();
     this.#discardActivity();
     for (const pending of this.#pendingResponses.values())
       pending.reject(new Error("session-runner-unavailable"));
@@ -1079,6 +1109,9 @@ export class AntigravityManagedRunner {
         outcome = this.#reason === "antigravity-usage-limited" ? "usage-limit" : "failed";
       } else outcome = result.stopReason === "end_turn" ? "completed" : String(result.stopReason);
       if (!replay) {
+        if (!event.error && this.#turnId)
+          this.#observedHistory?.settle(this.#turnId, this.#observedItems());
+        this.#observedInput = undefined;
         this.#promptActivity?.terminal(
           outcome === "completed" ? "completed" : outcome === "cancelled" ? "stopped" : "failed",
           !event.error &&

@@ -67,7 +67,7 @@ export function readWorkerRestartWindow(
     ? (database
         .prepare(
           "SELECT attempted_at,state FROM managed_antigravity_repairs_v1 " +
-            "WHERE session_id=? AND (attempted_at>? OR state<>'settled')",
+            "WHERE session_id=? AND (attempted_at>? OR state<>'settled') AND id NOT LIKE 'cold-settings:%' ",
         )
         .all(sessionId, since) as Array<{ attempted_at: number; state: string }>)
     : [];

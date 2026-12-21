@@ -17,7 +17,7 @@ type Reader = { registry: LeadRegistry; lanes: LaneHost };
 
 const agent = (lane: Lane) => lane.agent ?? "codex";
 
-function sameWorker(left: Lane, right: Lane) {
+export function sameWorker(left: Lane, right: Lane) {
   return (
     left.id === right.id &&
     left.createdAt === right.createdAt &&

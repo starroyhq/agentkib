@@ -10,7 +10,7 @@ import { hasWorkerTasksTable } from "../../orchestration-turn-sources";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
-import { isRecord } from "./antigravity-frame-value";
+import { exactBindingLease, hasNativeWriteAnchor } from "./upgrade-command-proof";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
 
 type Host = { dataDir: string; runtimeBootId: string };
@@ -20,6 +20,7 @@ type CommandRow = {
   request_id: string;
   session_id: string;
   phase: string;
+  claim_version: number;
   evidence: string | null;
   result: string | null;
 };
@@ -56,20 +57,25 @@ function verifiedZeroWrite(
 ) {
   return (
     row.phase === "resolved" &&
+    row.claim_version === 1 &&
     isSettledWithoutWrite(result) &&
     result?.requestId === row.request_id &&
     result.sessionId === sessionId &&
     typeof evidence.runtimeBootId === "string" &&
     evidence.runtimeBootId.length > 0 &&
     result.runtimeBootId === evidence.runtimeBootId &&
-    evidence.nativeMessageId == null &&
-    evidence.nativeRequestId == null &&
-    evidence.turnId == null
+    !hasNativeWriteAnchor(evidence)
   );
 }
 
 function validBindingEvidence(evidence: JsonRecord, binding: ManagedBinding) {
-  if (evidence.operation === "create" && evidence.nativeId === undefined) return true;
+  if (
+    evidence.operation === "create" &&
+    evidence.nativeId === undefined &&
+    evidence.agyCreateSessionId === undefined &&
+    evidence.agyLease === undefined
+  )
+    return true;
   const lease = evidence.agyLease;
   if (
     evidence.nativeId !== binding.nativeId ||
@@ -107,22 +113,36 @@ function commandTargetsBinding(row: CommandRow, binding: ManagedBinding) {
 function bindingCommands(database: DatabaseSync, binding: ManagedBinding) {
   return database
     .prepare(
-      `SELECT request_id, session_id, phase, evidence, result
+      `SELECT request_id, session_id, phase, claim_version, evidence, result
          FROM managed_commands
          WHERE session_id=? OR session_id LIKE 'antigravity-create:%'`,
     )
     .iterate(binding.sessionId) as Iterable<CommandRow>;
 }
 
-function isQueueBookkeeping(row: CommandRow, evidence: JsonRecord, result: JsonRecord | undefined) {
+function isQueueBookkeeping(
+  row: CommandRow,
+  evidence: JsonRecord,
+  result: JsonRecord | undefined,
+  binding: ManagedBinding,
+) {
   // A queued draft can survive recovery. Its native dispatch has a separate send claim.
   return (
+    row.claim_version === 1 &&
     row.phase === "resolved" &&
+    row.session_id === binding.sessionId &&
     isSerialQueueControl(evidence.operation) &&
-    result?.accepted === true &&
+    typeof evidence.runtimeBootId === "string" &&
+    evidence.runtimeBootId.length > 0 &&
+    result?.requestId === row.request_id &&
+    result.runtimeBootId === evidence.runtimeBootId &&
+    result.sessionId === binding.sessionId &&
+    ((evidence.nativeId === undefined && evidence.agyLease === undefined) ||
+      exactBindingLease(evidence, binding)) &&
+    result.accepted === true &&
     result.controlOutcome !== "unknown" &&
-    evidence.nativeMessageId == null &&
-    evidence.turnId == null
+    result.controlOutcome !== "not-dispatched" &&
+    !hasNativeWriteAnchor(evidence)
   );
 }
 
@@ -210,6 +230,7 @@ function commandBlocker(
 export function antigravityUpgradeBlocker(
   host: Host,
   binding: ManagedBinding,
+  mode?: "startup",
 ): AntigravityRecoveryBlocker | null {
   if (binding.storageScope !== "shared-slot") return null;
   try {
@@ -220,15 +241,15 @@ export function antigravityUpgradeBlocker(
           const matched = commandTargetsBinding(row, binding);
           if (!matched || matched.evidence.runtimeBootId === host.runtimeBootId) continue;
           const { evidence, result, valid } = matched;
-          if (isQueueBookkeeping(row, evidence, result)) continue;
+          if (!mode && isQueueBookkeeping(row, evidence, result, binding)) continue;
           // An early upgrade refusal settles before a runner/lease can be obtained.
           // Only an exact no-write receipt with no conflicting native identity can clear it.
           if (
+            !mode &&
             !valid &&
             ["send", "settings"].includes(String(evidence.operation)) &&
             evidence.nativeId === undefined &&
             evidence.agyLease === undefined &&
-            !isRecord(evidence.agyPromptTerminal) &&
             verifiedZeroWrite(row, evidence, result, binding.sessionId)
           )
             continue;
@@ -239,7 +260,11 @@ export function antigravityUpgradeBlocker(
               ...(state && { outcomeUnconfirmed: true as const }),
             };
           }
-          if (oldCommandIsUnsettled(row, host.runtimeBootId))
+          if (
+            (hasNativeWriteAnchor(evidence) &&
+              (isSettledWithoutWrite(result) || isSerialQueueControl(evidence.operation))) ||
+            oldCommandIsUnsettled(row, host.runtimeBootId)
+          )
             return commandBlocker(row, binding, "old-outcome-unconfirmed");
         }
         return legacyCompatibilityDerivedTask(database, binding, host.runtimeBootId) ?? false;
@@ -274,17 +299,25 @@ export function antigravityResumeBlocker(
               return commandBlocker(row, binding, "old-binding-unverified");
             continue;
           }
-          const { evidence, result, valid } = matched;
-          if (isQueueBookkeeping(row, evidence, result)) continue;
+          const { evidence, result } = matched;
+          if (isQueueBookkeeping(row, evidence, result, binding)) continue;
           if (
             evidence.operation === "create" &&
             evidence.agyCreateSessionId !== binding.sessionId
           ) {
             // Another create's no-write receipt has no bearing on this session.
-            if (row.phase === "resolved" && isSettledWithoutWrite(result)) continue;
+            if (
+              verifiedZeroWrite(row, evidence, result, undefined) &&
+              evidence.nativeId === undefined &&
+              evidence.agyLease === undefined
+            )
+              continue;
             return commandBlocker(row, binding, "first-write-unverified");
           }
-          if ((evidence.nativeId !== undefined || evidence.agyLease !== undefined) && !valid)
+          if (
+            (evidence.nativeId !== undefined || evidence.agyLease !== undefined) &&
+            !exactBindingLease(evidence, binding)
+          )
             return commandBlocker(row, binding, "old-binding-unverified");
           if (
             !verifiedZeroWrite(
@@ -302,11 +335,8 @@ export function antigravityResumeBlocker(
                 : "old-outcome-unconfirmed",
             );
           if (evidence.operation === "create") {
-            const lease = isRecord(evidence.agyLease) ? evidence.agyLease : undefined;
             if (
-              !lease ||
-              !valid ||
-              lease.bindingCreatedAt !== binding.createdAt ||
+              !exactBindingLease(evidence, binding) ||
               evidence.cliDatabaseIdentity !== cliDatabaseIdentity ||
               row.session_id !== `antigravity-create:${row.request_id}` ||
               evidence.agyFirstPromptWritten !== false ||
@@ -329,9 +359,13 @@ export function antigravityResumeBlocker(
   }
 }
 
-export function assertAntigravityUpgradeAdmission(host: Host, binding: ManagedBinding): void {
+export function assertAntigravityUpgradeAdmission(
+  host: Host,
+  binding: ManagedBinding,
+  mode?: "startup",
+): void {
   const started = performance.now();
-  const blocker = antigravityUpgradeBlocker(host, binding);
+  const blocker = antigravityUpgradeBlocker(host, binding, mode);
   if (!blocker) return;
   traceAntigravityRecoveryBlocker(
     { stage: "upgrade-admission", result: blocker.reason },

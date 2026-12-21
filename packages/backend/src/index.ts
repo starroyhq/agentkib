@@ -2494,11 +2494,11 @@ export class TypeScriptBackend {
     const eligibility = await orchestration.leadEligibility(sessionId, workspaceId);
     const workspaces =
       operation === "lead-status" ? authorizedLeadWorkspaces(params) : assignmentWorkspaces;
-    const overview = await orchestration.overview(sessionId, workspaceId, workspaces);
+    const overview = () => orchestration.overview(sessionId, workspaceId, workspaces);
     const lead =
       operation === "lead-status"
         ? await projectLocalWorkerRecovery(orchestration, scope, overview)
-        : overview;
+        : await overview();
     return { lead, capable: eligibility.availability.available, eligibility };
   }
 

@@ -1,7 +1,12 @@
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { traceAntigravityAdmission, traceAntigravityRecoveryBlocker } from "./admission-trace";
 import type { AntigravityAttachmentLifecycle } from "./attachment-lifecycle";
-import { assertNoPendingAntigravityRepair } from "./resident-repair";
+import {
+  assertNoPendingAntigravityRepair,
+  coldRecoveryAttempt,
+  hasColdRecoverySettingsMismatch,
+  type ColdRecoveryAttempt,
+} from "./resident-repair";
 import type { AntigravitySessionHost } from "./session-host";
 import type { AntigravityTargets, AntigravityRunnerRecord, LookupTarget } from "./session-target";
 import type { AntigravitySharedBindings } from "./shared-binding";
@@ -21,23 +26,38 @@ type Recovery = {
   shared: AntigravitySharedBindings;
   attachments: AntigravityAttachmentLifecycle;
   enabled(): boolean;
+  savedSettings(id: string): Record<string, string>;
   connect(
     target: LookupTarget,
     revision: number,
     verify: () => void,
+    attempt: ColdRecoveryAttempt,
   ): Promise<AntigravityRunnerRecord>;
 };
+
+export function antigravityRecoveryConnectionOptions(
+  recovery: { attempt: ColdRecoveryAttempt } | undefined,
+  beforeStart: (() => void) | undefined,
+) {
+  return recovery
+    ? {
+        reuseSharedProcess: true,
+        verifySharedSettingsWithoutWrites: true,
+        coldRecovery: recovery.attempt,
+      }
+    : { beforeSharedStart: beforeStart };
+}
 
 const blocked = (reason: AntigravityRecoveryBlocker["reason"]) =>
   ({ status: "blocked", blocker: { reason } }) as const;
 
 type RecoveryEvidence =
   | AntigravityRecoveryCheck
-  | { status: "cold"; target: LookupTarget; verify(): void };
+  | { status: "cold"; target: LookupTarget; verify(): void; settingsEvidence: unknown };
 
 /** Shared evidence path for the explicit read-only check and automatic host maintenance. */
 function inspectRecovery(
-  { host, targets, shared, attachments, enabled }: Omit<Recovery, "connect">,
+  { host, targets, shared, attachments, enabled, savedSettings }: Omit<Recovery, "connect">,
   sessionId: string,
   workspaceId: string,
   assigned: () => boolean,
@@ -84,6 +104,27 @@ function inspectRecovery(
       return { status: "blocked", blocker };
     }
     assertNoPendingAntigravityRepair(host.dataDir, sessionId);
+    const settingsEvidence = !existing && [
+      binding.hostId,
+      binding.sessionId,
+      binding.nativeId,
+      binding.createdAt,
+      binding.slotId,
+      database,
+      host.launchRevision?.(),
+      savedSettings(target.nativeId),
+    ];
+    if (
+      settingsEvidence &&
+      hasColdRecoverySettingsMismatch(host.dataDir, sessionId, settingsEvidence)
+    ) {
+      if (!summary)
+        traceAntigravityAdmission(
+          { stage: "recovery-ledger", result: "settings-unverified" },
+          started,
+        );
+      return blocked("settings-unverified");
+    }
     passed("connection-unverified");
     if (attachments.pending(sessionId)) throw new AcpUndispatchedError("session-not-running");
     const owner = shared.connection(
@@ -115,7 +156,6 @@ function inspectRecovery(
       if (!enabled() || !assigned() || attachments.get(sessionId))
         throw new AcpUndispatchedError("session-unavailable");
       targets.verifyBinding(sessionId, target);
-      assertNoPendingAntigravityRepair(host.dataDir, sessionId);
       if (
         proof?.proveSharedWorkspace(target.nativeId, target.workspace).cliDatabaseIdentity !==
         database
@@ -131,7 +171,12 @@ function inspectRecovery(
         throw new AcpUndispatchedError("control-outcome-unconfirmed");
       }
     };
-    return { status: "cold", target: { ...target, attachmentVersion: initial }, verify };
+    return {
+      status: "cold",
+      target: { ...target, attachmentVersion: initial },
+      verify,
+      settingsEvidence,
+    };
   } catch {
     const { failure } = check;
     if (summary) return blocked(failure);
@@ -224,13 +269,14 @@ export async function recoverColdAntigravityWorker(
   const inspected = inspectRecovery(recovery, sessionId, workspaceId, assigned);
   if (inspected.status !== "cold") return false;
   const { attachments, connect } = recovery;
-  const { target, verify } = inspected;
+  const { target, verify, settingsEvidence } = inspected;
+  const attempt = coldRecoveryAttempt(recovery.host.dataDir, target.binding!, settingsEvidence);
   let result: "resumed" | "unverified" = "unverified";
   try {
     const flight = attachments.startReplacement(
       sessionId,
       undefined,
-      (revision) => connect(target, revision, verify),
+      (revision) => connect(target, revision, verify, attempt),
       () => {},
     );
     try {
@@ -245,4 +291,27 @@ export async function recoverColdAntigravityWorker(
   } finally {
     traceAntigravityAdmission({ stage: "cold-recovery", result }, started);
   }
+}
+
+export type ColdWorkerRecoveryArguments = [
+  id: string,
+  workspaceId: string,
+  assigned: () => boolean,
+  recheck?: AntigravityUpgradeBlockerScope,
+];
+
+export async function runAntigravityWorkerRecovery(
+  host: Recovery["host"],
+  targets: Recovery["targets"],
+  shared: Recovery["shared"],
+  attachments: Recovery["attachments"],
+  enabled: Recovery["enabled"],
+  savedSettings: Recovery["savedSettings"],
+  connect: Recovery["connect"],
+  ...[id, workspaceId, assigned, recheck]: ColdWorkerRecoveryArguments
+) {
+  const options = { host, targets, shared, attachments, enabled, savedSettings, connect };
+  return recheck
+    ? recheckColdAntigravityWorker(options, id, workspaceId, assigned, recheck)
+    : recoverColdAntigravityWorker(options, id, workspaceId, assigned);
 }

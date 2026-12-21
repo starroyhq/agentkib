@@ -90,6 +90,12 @@ type Attach = {
   beforeDispatch?: () => void;
   onEvent: (event: AcpEvent) => void;
   reuseOnly?: boolean;
+  beforeStart?: () => void;
+  beforeResumeWrite?: (
+    lease: SharedSlotLeaseHandle,
+    verify: () => void,
+    checkDeadline: () => void,
+  ) => void;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
 
@@ -264,7 +270,9 @@ export class AntigravitySharedProcess {
   }
 
   async connect(target: Attach) {
-    const connection = target.reuseOnly ? this.#current : await this.#connection(target.slotId);
+    const connection = target.reuseOnly
+      ? this.#current
+      : await this.#connection(target.slotId, target.beforeStart);
     if (!connection || (target.reuseOnly && !this.recoveryTransportAvailable))
       throw new AcpUndispatchedError("session-not-running");
     if (target.slotId !== undefined && target.slotId !== connection.lease.slotId)
@@ -287,7 +295,16 @@ export class AntigravitySharedProcess {
           target.nativeId,
           reference,
           target.reuseOnly
-            ? () => this.#withRecoveryWrite(connection, target.beforeDispatch)
+            ? (checkDeadline) =>
+                this.#withRecoveryWrite(connection, () => {
+                  const verify = () => target.beforeDispatch?.();
+                  if (target.beforeResumeWrite)
+                    target.beforeResumeWrite(connection.lease, verify, checkDeadline);
+                  else {
+                    verify();
+                    checkDeadline();
+                  }
+                })
             : target.beforeDispatch,
         );
         return this.#reference(
@@ -615,7 +632,12 @@ export class AntigravitySharedProcess {
     if (connection.refs.get(id) === reference) connection.refs.delete(id);
   }
 
-  #resume(connection: Connection, id: string, target: Reference, verify?: () => void) {
+  #resume(
+    connection: Connection,
+    id: string,
+    target: Reference,
+    verify?: (checkDeadline: () => void) => void,
+  ) {
     return this.#request(connection, () =>
       connection.client.resumeSession(id, target.workspace, target.mcpServers, verify),
     );
@@ -732,7 +754,7 @@ export class AntigravitySharedProcess {
     connection.client.shutdown();
   }
 
-  async #connection(expectedSlot?: string) {
+  async #connection(expectedSlot?: string, beforeStart?: () => void) {
     if (this.#stopping.signal.aborted) throw unavailable();
     if (this.#uncertain === "retirement")
       throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
@@ -743,7 +765,8 @@ export class AntigravitySharedProcess {
       if (!this.#current.client.transportOpen) throw unavailable();
       return this.#current;
     }
-    this.#starting = this.#start(expectedSlot);
+    beforeStart?.();
+    this.#starting = this.#start(expectedSlot, beforeStart);
     try {
       return await this.#starting;
     } finally {
@@ -751,7 +774,7 @@ export class AntigravitySharedProcess {
     }
   }
 
-  async #start(expectedSlot?: string): Promise<Connection> {
+  async #start(expectedSlot?: string, beforeStart?: () => void): Promise<Connection> {
     const { dataDir, authBase, bindingHostId, executable } = this.options;
     let unlock: (() => void) | undefined;
     let lease: SharedSlotLeaseHandle | undefined;
@@ -890,6 +913,7 @@ export class AntigravitySharedProcess {
       this.#stopping.signal.throwIfAborted();
       if (ownership.ownershipExisted && !previous?.process)
         this.host.scanOwnership(authBase, executable);
+      beforeStart?.();
       const slotId = reusable ?? randomUUID();
       const reservation = beginSharedSlotLease(
         dataDir,

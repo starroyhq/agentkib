@@ -3,12 +3,34 @@ import { readFileSync } from "node:fs";
 import {
   REMOTE_MANAGED_ACTION_OPERATIONS,
   REMOTE_WORKER_ROLE_CONTRACT,
+  RUNTIME_METHODS,
 } from "@agentkib/runtime-protocol";
 import { parseAst } from "vite";
 import { expect, it } from "vitest";
 import { sessionResultProjectors } from "../../../packages/backend/src/session-provider";
-import type { HostSessionRequest } from "../../../packages/backend/src/sessions/routing";
+import {
+  readHostSessionRequest,
+  requireHostSessionMethod,
+  type HostSessionRequest,
+} from "../../../packages/backend/src/sessions/routing";
 import { sessionScopeTarget } from "../../../packages/backend/src/sessions/session-scope";
+
+it("keeps worker recovery recheck on the canonical host session method", () => {
+  const request = { operation: "lead-worker-recheck", sessionId: "lead", worker: "worker" };
+  for (const method of [
+    RUNTIME_METHODS.claudeManaged,
+    RUNTIME_METHODS.codexManaged,
+    RUNTIME_METHODS.webRequest,
+  ]) {
+    const adapted = readHostSessionRequest(method, request)!;
+    expect(() => requireHostSessionMethod(method, adapted.request, adapted.scope)).toThrow(
+      "Method not found",
+    );
+  }
+  const method = RUNTIME_METHODS.sessionRequest;
+  const current = readHostSessionRequest(method, { host: { target: "claude-code", request } })!;
+  expect(() => requireHostSessionMethod(method, current.request, current.scope)).not.toThrow();
+});
 
 type Node = {
   type: string;

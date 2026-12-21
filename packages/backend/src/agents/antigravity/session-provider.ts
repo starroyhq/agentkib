@@ -20,6 +20,7 @@ import {
   assertResidentRepairScope,
   residentAntigravitySendVersion,
   type RepairCheck,
+  type ColdRecoveryAttempt,
 } from "./resident-repair";
 import {
   prepareAcpPrompt,
@@ -86,7 +87,11 @@ import { claimAntigravityControl, settleAntigravityControlRefusal } from "./cont
 import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
 import { settleAntigravityUpgradeRefusal } from "./upgrade-refusal";
 import { antigravityActivityWriter } from "./managed-activity";
-import { recheckColdAntigravityWorker, recoverColdAntigravityWorker } from "./cold-worker-recovery";
+import {
+  antigravityRecoveryConnectionOptions,
+  runAntigravityWorkerRecovery,
+  type ColdWorkerRecoveryArguments,
+} from "./cold-worker-recovery";
 import { recordAntigravityPromptTerminal } from "./prompt-terminal";
 import {
   AntigravityTargets,
@@ -297,12 +302,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   updateSettings(value: Record<string, unknown>) {
     return this.control(value);
   }
-
   receipt(value: unknown, deviceId: string) {
     return reconcileAntigravityReceipt(this.host.dataDir, value, deviceId);
   }
-
-  /** A session's effective ACP options, including the confirmed choices for the next load. */
   async settingsState(value: Record<string, unknown>): Promise<Record<string, unknown>> {
     const sessionId = typeof value.sessionId === "string" ? value.sessionId : "";
     let record: AntigravityRunnerRecord;
@@ -330,7 +332,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     };
   }
 
-  /** Project Agent summaries may observe a connection, but should never open one. */
   workerSettingsObservation(sessionId: string): Promise<Record<string, unknown>> {
     return this.#targets.read(sessionId, false, (target) => {
       const runner = readableRunner(
@@ -827,24 +828,19 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       },
     });
   }
-  async recoverAssignedWorker(
-    id: string,
-    workspaceId: string,
-    assigned: () => boolean,
-    recheck?: Parameters<typeof recheckColdAntigravityWorker>[4],
-  ) {
-    const recovery: Parameters<typeof recoverColdAntigravityWorker>[0] = {
-      host: this.host,
-      targets: this.#targets,
-      shared: this.#shared,
-      attachments: this.#attachments,
-      enabled: () => this.acpEnabled && !this.#deletion.active(id),
-      connect: (target, revision, verify) =>
-        this.#connectRunner(id, target, revision, null, undefined, undefined, verify),
-    };
-    return recheck
-      ? recheckColdAntigravityWorker(recovery, id, workspaceId, assigned, recheck)
-      : recoverColdAntigravityWorker(recovery, id, workspaceId, assigned);
+  recoverAssignedWorker(...args: ColdWorkerRecoveryArguments) {
+    const id = args[0];
+    return runAntigravityWorkerRecovery(
+      this.host,
+      this.#targets,
+      this.#shared,
+      this.#attachments,
+      () => this.acpEnabled && !this.#deletion.active(id),
+      (nativeId) => this.#settings.saved(nativeId),
+      (target, revision, verify, attempt) =>
+        this.#connectRunner(id, target, revision, null, undefined, undefined, { verify, attempt }),
+      ...args,
+    );
   }
   async workerEvents(sessionId: string, limit: number): Promise<Record<string, unknown>[] | null> {
     try {
@@ -928,9 +924,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           (operation === "send" && cached.launchRevision !== this.host.launchRevision?.()));
       if (current.status !== "idle" || (sameDatabase && !reloadForTurn)) return cached;
     }
-    if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
     const pending = this.#attachments.pending(sessionId);
-    if (pending) return pending;
+    if (pending && !this.#deletion.active(sessionId)) return pending;
+    if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
     const launchRevision = this.host.launchRevision?.();
     // The current dispatch proof can legitimately select a rebuilt local database.
     const source =
@@ -983,7 +979,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     leadTools: LeadToolRegistration | null,
     verifyRepair?: RepairCheck,
     attachmentAuthority?: () => void,
-    verifyColdRecovery?: () => void,
+    recovery?: { verify(): void; attempt: ColdRecoveryAttempt },
   ): Promise<AntigravityRunnerRecord> {
     const {
       nativeId,
@@ -993,6 +989,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       catalogWorkspace,
       attachmentVersion,
     } = target;
+    const verifyColdRecovery = recovery?.verify;
     const launchRevision = this.host.launchRevision?.();
     const { binding } = target;
     const shared = binding?.storageScope === "shared-slot";
@@ -1025,7 +1022,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (verifyRepair) {
         attachmentAuthority?.();
         verifyRepair(operation);
-      } else if (shared) assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
+      } else if (shared && (!recovery || operation === "attach"))
+        assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
     };
     let record: AntigravityRunnerRecord | undefined;
     const { runner, lease } = await connectAntigravityWithLease(
@@ -1051,8 +1049,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         leadTools: leadTools ?? undefined,
         config: this.#settings.saved(nativeId),
         confirmSettings: true,
-        reuseSharedProcess: verifyColdRecovery !== undefined,
-        verifySharedSettingsWithoutWrites: verifyColdRecovery !== undefined,
+        ...antigravityRecoveryConnectionOptions(
+          recovery,
+          shared
+            ? () => assertAntigravityUpgradeAdmission(this.host, binding, "startup")
+            : undefined,
+        ),
         verifyManagedWrite: target.binding ? verifyManagedWrite : undefined,
         canRetireForLogin: () =>
           this.#attachments.get(sessionId) === record &&
@@ -1093,7 +1095,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         settingsScope: randomUUID(),
         launchRevision,
       };
-      if (!verifyColdRecovery) this.#settings.save(nativeId, runner.confirmedSettings);
+      if (recovery) recovery.attempt.complete();
+      else this.#settings.save(nativeId, runner.confirmedSettings);
       this.#attachments.register(sessionId, record);
       this.#observeActivity(record);
       if (verifyColdRecovery)

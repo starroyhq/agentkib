@@ -12,6 +12,7 @@ import {
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
 import { isRecord } from "./antigravity-frame-value";
+import { exactBindingLease, hasNativeWriteAnchor } from "./upgrade-command-proof";
 import { ANTIGRAVITY_EXECUTION_MODE as executionMode } from "./recovery-ledger";
 import {
   assignedAntigravityBlockerTarget,
@@ -128,30 +129,6 @@ function rowsForBinding(
       rowLimit + 1,
       target?.requestId ?? null,
     ) as Row[];
-}
-
-function hasNativeWriteAnchor(evidence: JsonRecord | undefined) {
-  return (
-    evidence?.nativeMessageId != null ||
-    evidence?.nativeRequestId != null ||
-    evidence?.turnId != null ||
-    evidence?.agyPromptTerminal != null ||
-    evidence?.agyFirstPromptWritten === true
-  );
-}
-
-function exactBindingLease(evidence: JsonRecord | undefined, binding: ManagedBinding) {
-  const lease = evidence?.agyLease;
-  return (
-    isRecord(lease) &&
-    evidence?.nativeId === binding.nativeId &&
-    lease.bindingHostId === binding.hostId &&
-    lease.slotId === binding.slotId &&
-    lease.bindingCreatedAt === binding.createdAt &&
-    nonempty(lease.hostInstanceId) &&
-    Number.isSafeInteger(lease.leaseEpoch) &&
-    Number(lease.leaseEpoch) > 0
-  );
 }
 
 function contradictsBinding(evidence: JsonRecord | undefined, binding: ManagedBinding) {

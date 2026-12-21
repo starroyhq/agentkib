@@ -111,12 +111,16 @@ export async function scanWorkers(
     );
     if (scan.closed()) return;
     const leads = scan.registry.list();
-    await scan.coldRecovery.run(scan, leads, now);
-    if (scan.closed()) return;
     const missing = leads.filter(({ sessionId }) => scan.lanes.session(sessionId) === null);
     const deleted = missing.length
       ? withManagedLedgerReader(scan.registry.dataDir, (db) => resolvedLeadDeletions(db, missing))
       : null;
+    await scan.coldRecovery.run(
+      scan,
+      leads.filter(({ sessionId }) => !deleted?.has(sessionId)),
+      now,
+    );
+    if (scan.closed()) return;
     const assigned = new Set(leads.flatMap((lead) => lead.lanes.map((lane) => lane.id)));
     scan.quota.prune(assigned);
     for (const id of scan.watch.keys()) if (!assigned.has(id)) scan.watch.delete(id);

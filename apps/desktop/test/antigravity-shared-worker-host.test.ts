@@ -157,6 +157,7 @@ function fixture(
   let launches = 0;
   let slotDir = "";
   let duringResume: ((id: string) => void) | undefined;
+  let suppressResume: string | undefined;
   let holdClose: ((release: () => void) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
   let storedReplyId: string | undefined;
@@ -326,6 +327,7 @@ function fixture(
                   break;
                 case "session/resume":
                   duringResume?.(params.sessionId);
+                  if (params.sessionId === suppressResume) break;
                   respond({
                     id,
                     result: {
@@ -455,6 +457,9 @@ function fixture(
     restartHost,
     data,
     store,
+    suppressResume(id: string | undefined) {
+      suppressResume = id;
+    },
     duringResume(callback: (id: string) => void) {
       duringResume = callback;
     },
@@ -5060,10 +5065,39 @@ it("counts a prior explicit restart against automatic repair in the same window"
   expect(f.writes.slice(start)).toEqual([]);
 });
 
-it.each(["verified", "legacy send", "replaced database", "revoked lease"] as const)(
+const coldRecoveryContradictions = [
+  "create terminal",
+  "queue terminal",
+  "missing native",
+  "wrong slot and missing native",
+  "missing epoch",
+  "missing instance",
+  "unversioned claim",
+  "completed parent still has descendants",
+] as const;
+
+const ordinaryColdEntries = [
+  "cold settings read",
+  "cold settings write",
+  "cold send",
+  "cold legacy settings read",
+  "cold replaced database settings read",
+] as const;
+
+const coldRecoveryAttempts = ["lost resume", "settings mismatch"] as const;
+
+it.each([
+  "verified",
+  "legacy send",
+  "replaced database",
+  "revoked lease",
+  ...coldRecoveryContradictions,
+  ...coldRecoveryAttempts,
+  ...ordinaryColdEntries,
+] as const)(
   "checks the original binding before resuming an assigned session without a prompt (%s)",
   async (state) => {
-    const f = fixture();
+    const f = fixture(false, state === "settings mismatch");
     const nativeId = randomUUID();
     f.reuseNextNativeId(nativeId);
     const refusal = vi
@@ -5183,6 +5217,70 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
       };
       const check = (owner = "agentkib-local-owner", worker = sessionId) =>
         recheckLocalWorker(cold, { deviceId: owner, sessionId: leadId }, worker);
+      if (state === "cold replaced database settings read") f.replaceTrajectory(nativeId);
+      if (state === "cold legacy settings read") {
+        const db = openManagedLedger(f.data)!;
+        try {
+          db.prepare(`UPDATE managed_commands SET evidence=json_remove(evidence,
+            '$.agyCreateSessionId','$.agyLease','$.cliDatabaseIdentity','$.agyFirstPromptWritten','$.nativeId')
+            WHERE json_extract(evidence,'$.agyCreateSessionId')=?`).run(sessionId);
+        } finally {
+          db.close();
+        }
+      }
+      if (state.startsWith("cold ")) {
+        const beforeOperations = persistedRows();
+        const frames = [...f.writes];
+        const launches = f.launches();
+        for (const outcome of await Promise.all([check(), check(), check()]))
+          expect(outcome).toMatchObject({
+            status: "blocked",
+            blocker: {
+              reason:
+                state === "cold legacy settings read" ||
+                state === "cold replaced database settings read"
+                  ? "first-write-unverified"
+                  : "slot-startup-unverified",
+            },
+          });
+        expect(f.writes).toEqual(frames);
+        expect(f.launches()).toBe(launches);
+        expect(persistedRows()).toEqual(beforeOperations);
+        const live = (await web.request({
+          operation: "live",
+          sessionId,
+          experimentalEnabled: true,
+        })) as {
+          revision: number;
+          runtimeBootId: string;
+        };
+        if (state === "cold settings write" || state === "cold send") {
+          const changes =
+            state === "cold settings write"
+              ? { operation: "settings", model: "second" }
+              : { operation: "send", text: "Must wait for startup evidence" };
+          expect(
+            await provider.control({
+              ...changes,
+              sessionId,
+              deviceId,
+              requestId: randomUUID(),
+              runtimeBootId: live.runtimeBootId,
+              expectedRevision: live.revision,
+              experimentalEnabled: true,
+            }),
+          ).toMatchObject({ accepted: false, reason: "control-outcome-unconfirmed" });
+        } else {
+          expect(
+            await web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
+          ).toMatchObject({ available: false, reason: "control-outcome-unconfirmed" });
+          expect(persistedRows()).toEqual(beforeOperations);
+        }
+        expect(f.writes).toEqual(frames);
+        expect(f.launches()).toBe(launches);
+        expect(f.binding(sessionId)).toEqual(binding);
+        return;
+      }
       const diagnosticFrames = [...f.writes];
       const beforeCheck = persistedRows();
       await expect(check("paired-device")).rejects.toThrow("workspace_not_authorized");
@@ -5322,9 +5420,83 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
       const queued = queueContents();
       if (state === "replaced database") f.replaceTrajectory(nativeId);
       if (state === "revoked lease") f.retireSlotLease();
+      if (state === "completed parent still has descendants") {
+        const db = openManagedLedger(f.data)!;
+        try {
+          const original = db
+            .prepare(
+              "SELECT evidence FROM managed_commands WHERE json_extract(evidence,'$.agyCreateSessionId')=?",
+            )
+            .get(sessionId)!;
+          const evidence = JSON.parse(String(original.evidence));
+          delete evidence.agyCreateSessionId;
+          delete evidence.agyFirstPromptWritten;
+          Object.assign(evidence, {
+            operation: "send",
+            agyPromptTerminal: { rpcId: "42", outcome: "completed", at: Date.now() },
+          });
+          expect(
+            claimManagedCommand(f.data, oldRequestId, sessionId, oldRequestId, deviceId, evidence),
+          ).toBeNull();
+          dispatchManagedCommand(f.data, oldRequestId);
+          finishManagedCommand(f.data, oldRequestId, {
+            requestId: oldRequestId,
+            sessionId,
+            runtimeBootId: evidence.runtimeBootId,
+            accepted: true,
+            completed: false,
+          });
+        } finally {
+          db.close();
+        }
+      }
+      if (
+        state !== "verified" &&
+        state !== "legacy send" &&
+        state !== "replaced database" &&
+        state !== "revoked lease" &&
+        state !== "lost resume" &&
+        state !== "settings mismatch" &&
+        state !== "completed parent still has descendants"
+      ) {
+        const db = openManagedLedger(f.data)!;
+        try {
+          const op = state === "queue terminal" ? "queue-add" : "create";
+          const row = db
+            .prepare(`SELECT request_id, evidence, result FROM managed_commands
+            WHERE json_extract(evidence,'$.operation')=? AND
+              (session_id=? OR json_extract(evidence,'$.agyCreateSessionId')=?)`)
+            .get(op, sessionId, sessionId)!;
+          const evidence = JSON.parse(String(row.evidence));
+          const terminal = { rpcId: "42", outcome: "completed", at: Date.now() };
+          if (state === "create terminal" || state === "queue terminal")
+            evidence.agyPromptTerminal = terminal;
+          if (state === "missing native" || state === "wrong slot and missing native")
+            delete evidence.nativeId;
+          if (state === "wrong slot and missing native") evidence.agyLease.slotId = "other";
+          if (state === "missing epoch") delete evidence.agyLease.leaseEpoch;
+          if (state === "missing instance") delete evidence.agyLease.hostInstanceId;
+          db.prepare(
+            "UPDATE managed_commands SET evidence=?,claim_version=? WHERE request_id=?",
+          ).run(JSON.stringify(evidence), state === "unversioned claim" ? 0 : 1, row.request_id);
+        } finally {
+          db.close();
+        }
+      }
       const residentFrames = [...f.writes];
       const checked = persistedRows();
-      if (state === "verified") {
+      if (state === "completed parent still has descendants") {
+        const rechecked = await check();
+        await cold.catchUp(Date.now() + 5_000);
+        // A completed parent does not prove that reconnecting cannot wake a descendant.
+        expect(f.writes).toEqual(residentFrames);
+        expect(persistedRows()).toEqual(checked);
+        expect(rechecked).toMatchObject({ status: "blocked" });
+        await f.finishTurn(String(peer.sessionId));
+        expect(queueContents()).toEqual(queued);
+        return;
+      }
+      if (state === "verified" || state === "lost resume" || state === "settings mismatch") {
         expect(await check()).toEqual({ status: "verified", attachment: "eligible-for-recovery" });
       } else {
         const reason =
@@ -5333,11 +5505,56 @@ it.each(["verified", "legacy send", "replaced database", "revoked lease"] as con
             : state === "revoked lease"
               ? "connection-unverified"
               : expected.reason;
-        expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
+        if (state === "legacy send" || state === "replaced database" || state === "revoked lease")
+          expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
+        else expect(await check()).toMatchObject({ status: "blocked" });
       }
       expect(f.writes).toEqual(residentFrames);
       expect(persistedRows()).toEqual(checked);
+      if (state === "lost resume") f.suppressResume(nativeId);
       await cold.catchUp(Date.now() + 5_000);
+      if (state === "lost resume" || state === "settings mismatch") {
+        const reason = state === "lost resume" ? "repair-unconfirmed" : "settings-unverified";
+        const writes = () =>
+          f.writes.filter(
+            ({ params, method }) =>
+              params?.sessionId === nativeId &&
+              ["session/resume", "session/close", "session/prompt"].includes(method),
+          );
+        const after = writes().slice(
+          residentFrames.filter(
+            ({ params, method }) =>
+              params?.sessionId === nativeId &&
+              ["session/resume", "session/close", "session/prompt"].includes(method),
+          ).length,
+        );
+        expect(after.map(({ method }) => method)).toEqual(
+          state === "lost resume" ? ["session/resume"] : ["session/resume", "session/close"],
+        );
+        expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
+        const count = writes().length;
+        await cold.catchUp(Date.now() + 90_000);
+        expect(writes()).toHaveLength(count);
+        if (state === "lost resume") {
+          f.suppressResume(undefined);
+          await f.finishTurn(String(peer.sessionId));
+          expect(f.confirmExit()).toBe(true);
+          const next = await web.sessionProviderCreate("antigravity", {
+            operation: "antigravity-create",
+            requestId: randomUUID(),
+            deviceId,
+            workspaceId,
+            prompt: "Next synthetic lease",
+          });
+          expect(next).toMatchObject({ accepted: true });
+          await cold.catchUp(Date.now() + 180_000);
+          expect(writes()).toHaveLength(count);
+          expect(await check()).toMatchObject({ status: "blocked", blocker: { reason } });
+          await f.finishTurn(String(next.sessionId));
+        } else await f.finishTurn(String(peer.sessionId));
+        expect(queueContents()).toEqual(queued);
+        return;
+      }
       if (state !== "verified") {
         expect(f.writes).toEqual(residentFrames);
         expect(await read()).toMatchObject({

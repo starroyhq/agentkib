@@ -60,6 +60,7 @@ export function requireHostSessionMethod(
       operation === "notification-lead-report-wait" ||
       operation === "user-todo" ||
       operation === "observe-worker" ||
+      operation === "lead-worker-recheck" ||
       operation === "codex-workspace-resume-preview")
   )
     throw new RpcFault(REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode, "Method not found");

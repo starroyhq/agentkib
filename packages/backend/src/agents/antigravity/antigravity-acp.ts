@@ -586,7 +586,7 @@ export class AntigravityAcp {
     value: string,
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
-    beforeDispatch?: () => void,
+    beforeDispatch?: (checkDeadline: () => void) => void,
   ): Promise<AcpId> {
     return this.#attach("session/resume", value, cwd, mcpServers, beforeDispatch);
   }
@@ -595,7 +595,7 @@ export class AntigravityAcp {
     value: string,
     cwd: string,
     mcpServers: AcpMcpServer[] = [],
-    beforeDispatch?: () => void,
+    beforeDispatch?: (checkDeadline: () => void) => void,
   ): Promise<AcpId> {
     return this.#serialize(() => {
       const compatibility = this.#ready();
@@ -611,8 +611,8 @@ export class AntigravityAcp {
         method,
         { sessionId: value, cwd: absolute(cwd), mcpServers },
         value,
-        () => {
-          beforeDispatch?.();
+        (checkDeadline) => {
+          beforeDispatch?.(checkDeadline);
           this.#shared?.setPhase(value, "attaching");
         },
       );
@@ -1136,7 +1136,7 @@ export class AntigravityAcp {
     method: string,
     params: unknown,
     session: string | null,
-    beforeDispatch?: () => void,
+    beforeDispatch?: (checkDeadline: () => void) => void,
   ): Promise<AcpId> {
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
     const request = this.#nextId;
@@ -1151,8 +1151,8 @@ export class AntigravityAcp {
     });
     await this.#write(
       { jsonrpc: "2.0", id: request, method, params },
-      () => {
-        beforeDispatch?.();
+      (checkDeadline) => {
+        beforeDispatch?.(checkDeadline);
         this.#nextId++;
         this.#pending.set(request, pending());
         this.#wakeRead?.();
@@ -1235,7 +1235,7 @@ export class AntigravityAcp {
   }
   async #write(
     value: unknown,
-    beforeDispatch?: () => void,
+    beforeDispatch?: (checkDeadline: () => void) => void,
     onWrite?: (inputBoundary: number) => void,
     trace?: AcpRequestTrace,
     onTimeout?: () => void,
@@ -1265,7 +1265,10 @@ export class AntigravityAcp {
       }
       const permit = beforeDispatch
         ? issueAntigravityWritePermit(
-            beforeDispatch,
+            () =>
+              beforeDispatch(() => {
+                if (performance.now() >= deadline) throw new AcpUndispatchedError("operation-busy");
+              }),
             deadline,
             (reason) => new AcpUndispatchedError(reason),
           )

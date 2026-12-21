@@ -1,10 +1,17 @@
 import type { AntigravityDispatchStore } from "./dispatch-store";
 import { traceAntigravityStoreCheck } from "./admission-trace";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { beginManagedLedgerWrite, openManagedLedger } from "../../managed-ledger";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+  withManagedLedgerReader,
+} from "../../managed-ledger";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
-import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
+import {
+  sharedSlotLeaseMatches,
+  type SharedSlotLeaseHandle,
+} from "../../sessions/shared-slot-leases";
 import {
   AGY_REPAIR_TABLE,
   hasPendingAntigravityRepair,
@@ -53,6 +60,126 @@ function transaction<T>(dataDir: string, write: (db: DatabaseSync) => T) {
     if (error instanceof AcpUndispatchedError) throw error;
     throw unconfirmed();
   }
+}
+
+export type ColdRecoveryAttempt = {
+  begin(lease: SharedSlotLeaseHandle, verify: () => void, checkDeadline: () => void): void;
+  settingsMismatch(): void;
+  complete(): void;
+};
+
+const mismatchPrefix = "cold-settings:";
+const pendingPrefix = "cold-recovery:";
+
+function coldRecoveryId(evidence: unknown) {
+  return mismatchPrefix + createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
+}
+
+export function hasColdRecoverySettingsMismatch(dataDir: string, id: string, evidence: unknown) {
+  return (
+    withManagedLedgerReader(
+      dataDir,
+      (db) => {
+        if (
+          !db
+            .prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_antigravity_repairs_v1'")
+            .get()
+        )
+          return false;
+        return !!db
+          .prepare(
+            "SELECT 1 FROM managed_antigravity_repairs_v1 WHERE id=? AND session_id=? AND state='settled'",
+          )
+          .get(coldRecoveryId(evidence), id);
+      },
+      "no-wait",
+    ) === true
+  );
+}
+
+/** Uses the existing repair ledger. Unconfirmed writes remain fenced across lease and host changes. */
+export function coldRecoveryAttempt(
+  dataDir: string,
+  binding: NonNullable<AntigravityRunnerRecord["binding"]>,
+  settingsEvidence: unknown,
+): ColdRecoveryAttempt {
+  const id = pendingPrefix + randomUUID();
+  let lease: SharedSlotLeaseHandle | undefined;
+  const matches =
+    "id=? AND session_id=? AND native_id=? AND binding_host_id=? AND binding_created_at=? " +
+    "AND slot_id=? AND lease_epoch=? AND host_instance_id=? AND state='attaching'";
+  const identity = (expected: SharedSlotLeaseHandle) =>
+    [
+      id,
+      binding.sessionId,
+      binding.nativeId,
+      binding.hostId,
+      binding.createdAt,
+      expected.slotId,
+      expected.leaseEpoch,
+      expected.hostInstanceId,
+    ] as const;
+  const verify = (db: DatabaseSync, expected: SharedSlotLeaseHandle) => {
+    const row = readManagedBindingFrom(db, binding);
+    if (
+      row.status !== "active" ||
+      !sameManagedBinding(row.binding, binding) ||
+      !sharedSlotLeaseMatches(db, expected)
+    )
+      throw unconfirmed();
+  };
+  const settle = (mismatch?: string) => {
+    if (!lease) throw unconfirmed();
+    const expected = lease;
+    transaction(dataDir, (db) => {
+      verify(db, expected);
+      if (mismatch)
+        db.prepare(
+          "DELETE FROM managed_antigravity_repairs_v1 WHERE session_id=? AND binding_created_at=? AND state='settled' AND id LIKE 'cold-settings:%'",
+        ).run(binding.sessionId, binding.createdAt);
+      const changed = mismatch
+        ? db
+            .prepare(
+              `UPDATE managed_antigravity_repairs_v1 SET state='settled',id=? WHERE ${matches}`,
+            )
+            .run(mismatch, ...identity(expected)).changes
+        : db
+            .prepare(`DELETE FROM managed_antigravity_repairs_v1 WHERE ${matches}`)
+            .run(...identity(expected)).changes;
+      if (changed !== 1) throw unconfirmed();
+    });
+  };
+  return {
+    begin(expected, recheck, checkDeadline) {
+      if (lease) throw unconfirmed();
+      transaction(dataDir, (db) => {
+        verify(db, expected);
+        db.exec(AGY_REPAIR_TABLE);
+        const window = readWorkerRestartWindow(db, binding.sessionId, Date.now());
+        if (window.pending || window.repairPending) throw unconfirmed();
+        recheck();
+        checkDeadline();
+        db.prepare(
+          "INSERT INTO managed_antigravity_repairs_v1 VALUES(?,?,?,?,?,?,?,?,?,'attaching')",
+        ).run(...identity(expected), Date.now());
+        checkDeadline();
+      });
+      try {
+        checkDeadline();
+      } catch (error) {
+        // The original reservation is still ours and no frame has been handed to the stream.
+        transaction(dataDir, (db) => {
+          db.prepare(`DELETE FROM managed_antigravity_repairs_v1 WHERE ${matches}`).run(
+            ...identity(expected),
+          );
+        });
+        throw error;
+      }
+      lease = expected;
+    },
+    complete: () => settle(),
+    settingsMismatch: () => settle(coldRecoveryId(settingsEvidence)),
+  };
 }
 
 export type RepairCheck = (phase: "attach" | "settings") => void;
@@ -127,7 +254,7 @@ export async function replaceAntigravityResident<T>(
         if (window.pending || window.repairPending) throw unconfirmed();
         if (window.retryAt !== null) throw new AcpUndispatchedError("worker-restart-rate-limit");
         db.prepare(
-          "DELETE FROM managed_antigravity_repairs_v1 WHERE attempted_at<=? AND state='settled'",
+          "DELETE FROM managed_antigravity_repairs_v1 WHERE attempted_at<=? AND state='settled' AND id NOT LIKE 'cold-settings:%'",
         ).run(now - WORKER_RESTART_WINDOW_MS);
         db.prepare(
           "INSERT INTO managed_antigravity_repairs_v1 VALUES(?,?,?,?,?,?,?,?,?,'closing')",

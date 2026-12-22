@@ -1,10 +1,14 @@
+import {
+  assertSerialQueueCandidate,
+  serialCandidateAvailable,
+} from "../../sessions/serial-queue-dispatch";
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import { claudeScheduleCandidateIds } from "./claude-schedule-candidates";
 import {
   claudeTransferQueuedReports,
   claudeTransferReportState,
-  peekClaudeHostState,
   readManagedClaudeReportReplay,
+  observeClaudeHostState,
 } from "./claude-lead-report-transfer";
 import {
   type LeadReportBatch,
@@ -399,6 +403,7 @@ export class ClaudeHostStateStore {
     readonly bootId: string,
     private readonly scheduling: {
       requireQueueConfirmation?: true;
+      fenceSerialAcp?: true;
       turnMayHitLimit?: (sessionId: string) => boolean;
       quitContinuationPending?: (sessionId: string) => boolean;
       userDelegationPaused?: (sessionId: string) => boolean;
@@ -502,6 +507,7 @@ export class ClaudeHostStateStore {
         this.bootId,
         () => this.scheduling.quitContinuationPending?.(sessionId) === true,
         this.scheduling.requireQueueConfirmation,
+        this.scheduling.requireQueueConfirmation && this.scheduling.fenceSerialAcp === true,
       );
       state.settledRequests ??= [];
       recoverGoalUsage(state);
@@ -578,21 +584,8 @@ export class ClaudeHostStateStore {
     }
   }
 
-  /** Catalog readers must not take over another process's recovery generation. */
-  peek(sessionId: string, mode?: "no-wait"): ClaudeHostState | null {
-    const read = (database: DatabaseSync) => {
-      const state = peekClaudeHostState(database, sessionId);
-      if (state) {
-        retireLegacyArchive(state);
-        normalizeClaudeScheduleStop(
-          state,
-          this.scheduling.requireQueueConfirmation,
-          this.scheduling.turnMayHitLimit?.(sessionId),
-        );
-      }
-      return state;
-    };
-    return withManagedLedgerReader(this.dataDir, read, mode);
+  peek(sessionId: string, mode?: "no-wait") {
+    return observeClaudeHostState(this.dataDir, sessionId, this.scheduling, mode);
   }
 
   observeTaskStart(sessionId: string, requestId: string, notify?: TaskStartObserver): void {
@@ -759,7 +752,7 @@ export class ClaudeHostStateStore {
       const queued = !claudeScheduleBlocksWork(state, "queue", now)
         ? this.#firstQueue(database, sessionId, state)
         : undefined;
-      if (queued) return structuredClone(queued);
+      if (queued) return serialCandidateAvailable(database, queued, this.scheduling.fenceSerialAcp);
       let item = pending("report") ?? pending("continue");
       const goal =
         state.goal?.status === "active" && !claudeScheduleBlocksWork(state, "goal", now)
@@ -1055,6 +1048,7 @@ export class ClaudeHostStateStore {
         (first && first.id !== item.id && (recovery || !claudeScheduleBlocksWork(state, "queue")))
       )
         throw new Error("stale-queue-order");
+      assertSerialQueueCandidate(database, item, this.scheduling.fenceSerialAcp);
       item.status = "claimed";
       return structuredClone(item);
     });

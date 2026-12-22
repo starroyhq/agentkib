@@ -1,40 +1,40 @@
 import {
+  controlAttemptResult,
   hasControlRefusalCounterevidence,
-  hasUnconfirmedControlOutcome,
-} from "../../sessions/control-receipts";
+  type ControlAttemptScope,
+} from "../../sessions/control-attempt-facts";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isRecord } from "./antigravity-frame-value";
 
+export { hasNativeWriteAnchor } from "../../sessions/control-attempt-facts";
+
 type JsonRecord = Record<string, unknown>;
 
-export function hasNativeWriteAnchor(evidence: JsonRecord | undefined) {
-  const usesControlTarget = evidence?.operation === "stop" || evidence?.operation === "approve";
-  return (
-    evidence?.nativeMessageId != null ||
-    (!usesControlTarget && (evidence?.nativeRequestId != null || evidence?.turnId != null)) ||
-    evidence?.agyPromptTerminal != null ||
-    evidence?.agyFirstPromptWritten === true
-  );
+export function antigravityAttemptScope(
+  evidence: JsonRecord | undefined,
+  deviceId: string | null,
+): ControlAttemptScope {
+  return {
+    operation: evidence?.operation,
+    deviceId,
+    workspaceId: evidence?.workspaceId,
+    expectedRevision: evidence?.expectedRevision,
+    executionMode: evidence?.executionMode,
+  };
 }
 
-/** A refusal cannot stand when it also attributes a native write or another operation. */
 export function hasAntigravityRefusalCounterevidence(
   result: JsonRecord,
   evidence: JsonRecord,
   deviceId: string | null,
 ) {
+  const scope = antigravityAttemptScope(evidence, deviceId);
   return (
-    hasNativeWriteAnchor({ ...result, operation: evidence.operation }) ||
-    hasControlRefusalCounterevidence(result, {
-      operation: evidence.operation,
-      deviceId,
-      workspaceId: evidence.workspaceId,
-      expectedRevision: evidence.expectedRevision,
-    })
+    hasControlRefusalCounterevidence(result, scope) ||
+    hasControlRefusalCounterevidence(evidence, scope)
   );
 }
 
-/** A successful receipt can corroborate an execution only when its outcome and scope agree. */
 export function hasAntigravityAcceptanceCounterevidence(
   result: JsonRecord,
   evidence: JsonRecord | undefined,
@@ -42,16 +42,8 @@ export function hasAntigravityAcceptanceCounterevidence(
   queueControl = false,
 ) {
   return (
-    hasUnconfirmedControlOutcome(result) ||
-    (result.status !== undefined &&
-      result.status !== "accepted" &&
-      (!queueControl || result.status !== "queued")) ||
-    (!queueControl && result.queuedSubmission !== undefined) ||
-    (result.operation !== undefined && result.operation !== evidence?.operation) ||
-    (result.deviceId !== undefined && result.deviceId !== deviceId) ||
-    (result.workspaceId !== undefined && result.workspaceId !== evidence?.workspaceId) ||
-    (result.expectedRevision !== undefined &&
-      result.expectedRevision !== evidence?.expectedRevision)
+    controlAttemptResult(result, antigravityAttemptScope(evidence, deviceId), queueControl) ===
+    "unresolved"
   );
 }
 

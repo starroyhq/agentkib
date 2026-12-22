@@ -476,11 +476,20 @@ export function recoverClaudeScheduleBoot(
   bootId: string,
   quitContinuationPending: () => boolean,
   requireQueueConfirmation = false,
+  preserveUnprovenClaims = false,
 ): void {
   if (state.bootId === bootId) return;
   const unfinished = state.work.some(active) || state.goal?.status === "active";
   for (const item of state.work) {
-    if (item.status === "claimed") item.status = "pending";
+    if (item.status === "claimed") {
+      // A serial ACP queue has no durable distinction between a permit and in-flight preflight.
+      item.status = preserveUnprovenClaims ? "unknown" : "pending";
+      if (preserveUnprovenClaims) {
+        if (!state.paused) state.reason = unconfirmedQueuePause;
+        state.paused = true;
+        state.queueResumeRequired = true;
+      }
+    }
     if (item.status === "dispatched") item.status = "unknown";
   }
   if (requireQueueConfirmation) {

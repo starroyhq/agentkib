@@ -230,6 +230,8 @@ it.each([
   { workspaceId: "another-workspace" },
   { expectedRevision: 99 },
   { nativeRequestId: "claimed-native-request" },
+  { executionMode: "devin-print" },
+  { completionObserved: true },
 ])("does not promote a contradicted zero-write receipt into upgrade permission (%j)", (fields) => {
   const f = fixture();
   const requestId = command(f, {

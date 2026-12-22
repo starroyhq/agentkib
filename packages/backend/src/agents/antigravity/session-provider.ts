@@ -1,3 +1,4 @@
+import { scheduledControlAuthority } from "../../sessions/control-claim-observation";
 import type { AntigravityControl, AntigravitySessionHost } from "./session-host";
 import { readAntigravityWorkerQueue, readAntigravityWorkerSnapshot } from "./worker-read-snapshot";
 import {
@@ -249,7 +250,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   queue(request: Parameters<NonNullable<AntigravityExecutor["queue"]>>[0]) {
     return this.host.queue(request);
   }
-
   #runnerBusyForDeletion(id: string): boolean {
     const runner = this.#attachments.get(id)?.runner;
     return !!runner?.connected && runner.snapshot().sendEnabled !== true;
@@ -258,7 +258,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   managedDelete(value: unknown) {
     return this.#deletion.delete(value);
   }
-
   blocksQueueAdd(id: string): boolean {
     return this.#deletion.blocksQueueAdd(id);
   }
@@ -1062,7 +1061,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               if (attachmentAuthority) assertAntigravityBeforeWrite(attachmentAuthority);
             }
           : undefined,
-        verifyManagedWrite: target.binding ? verifyManagedWrite : undefined,
+        verifyManagedWrite: binding || attachmentAuthority ? verifyManagedWrite : undefined,
         canRetireForLogin: () =>
           this.#attachments.get(sessionId) === record &&
           record !== undefined &&
@@ -1150,6 +1149,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new Error("stale-or-disabled-control");
     if (writesIdleSession)
       assertAntigravityIdleControl(this.host, request.sessionId, target.binding);
+    if (!runner && scheduledControlAuthority(request.requestId))
+      throw new Error("control-outcome-unconfirmed");
     if (!before && !writesIdleSession) throw new Error("session-not-running");
     if (
       !before &&
@@ -1201,7 +1202,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     try {
       prepared = await this.#prepareControl(request, () => {
         queued?.verify(request.input ?? []);
-        beforeNativeDispatch?.();
+        (scheduledControlAuthority(request.requestId) ?? beforeNativeDispatch)?.();
       });
     } catch (error) {
       const settled = settleAntigravityUpgradeRefusal(

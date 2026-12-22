@@ -1895,7 +1895,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         expect(updated).toMatchObject({ accepted: true });
         if (delivery === "retry") {
           const first = await f.prepare();
-          f.send.mockRejectedValueOnce(new Error("synthetic pre-dispatch rejection"));
+          f.send.mockResolvedValueOnce({ accepted: false, controlOutcome: "not-dispatched" });
           expect(await f.queue.schedule(first)).toMatchObject({ controlOutcome: "not-dispatched" });
           expect(status()).toBe("queued");
           await control("queue-resume");
@@ -2451,9 +2451,10 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     await f.control()("queue-add", { text: "first" });
     await f.control()("queue-add", { text: "second" });
     const first = await f.prepare();
-    f.send.mockImplementationOnce(async (_request, beforeNativeDispatch) => {
-      beforeNativeDispatch();
-      return { accepted: false, controlOutcome: "not-dispatched", reason: "dsh-idle-prompt-busy" };
+    f.send.mockResolvedValueOnce({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "dsh-idle-prompt-busy",
     });
     await expect(f.queue.schedule(first)).resolves.toMatchObject({
       reason: "worker-busy",
@@ -2602,7 +2603,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     store.update(key!, (state) => {
       state.work[0]!.status = "dispatched";
       state.work[1]!.status = "unknown";
-      state.work[3]!.status = "claimed";
+      state.work[3]!.status = "pending";
       state.work[4]!.status = "dispatched";
       state.work[5]!.status = "dispatched";
       state.work[6]!.status = "unknown";
@@ -2791,6 +2792,82 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         expect(await restarted.scheduleList()).toMatchObject([{ next: null, paused: true }]);
     },
   );
+
+  it("does not publish or claim a pending ID that already has a command receipt", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Blocked head" });
+    await f.control()("queue-add", { text: "Healthy later item" });
+    const [row] = await f.queue.scheduleList();
+    const head = row!.next!;
+    const request = {
+      operation: "send",
+      sessionId: f.sessionId,
+      requestId: head.requestId,
+      deviceId: head.deviceId,
+      runtimeBootId: f.queue.bootId,
+      expectedRevision: row!.revision,
+      experimentalEnabled: true,
+      text: "Blocked head",
+    };
+    recordScheduledSendClaim(f, request, "antigravity-acp-managed");
+    expect(await f.queue.scheduleList()).toMatchObject([{ next: null }]);
+    await expect(
+      f.queue.schedule({
+        operation: "schedule-prepare",
+        sessionId: f.sessionId,
+        requestId: head.requestId,
+        deviceId: head.deviceId,
+        runtimeBootId: f.queue.bootId,
+        expectedRevision: row!.revision,
+        itemId: head.itemId,
+      }),
+    ).rejects.toThrow("control-outcome-unconfirmed");
+    expect(f.queue.list(f.sessionId).data[0]).toMatchObject({
+      requestId: head.requestId,
+      status: "pending",
+    });
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it("preserves the original attempt when a previously registered refusal row disappears", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "No proof after registration" });
+    const permit = await f.prepare();
+    f.send.mockImplementationOnce(async (request) => {
+      recordScheduledSendClaim(f, request, "antigravity-acp-managed");
+      const db = openManagedLedger(f.directory, true)!;
+      try {
+        expect(
+          db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(permit.requestId)
+            .changes,
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+      return { accepted: false, controlOutcome: "not-dispatched" };
+    });
+    expect(await f.queue.schedule(permit)).toMatchObject({ controlOutcome: "unknown" });
+    expect(f.queue.list(f.sessionId).data).toMatchObject([
+      { requestId: permit.requestId, status: "unknown" },
+    ]);
+    expect(await f.queue.scheduleList()).toMatchObject([{ next: null, paused: true }]);
+    expect(f.requests).toEqual([]);
+  });
+
+  it("keeps an interrupted serial preflight on the same number after host restart", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Interrupted" });
+    const permit = await f.prepare();
+    const reopened = f.open("new-host");
+    expect(await reopened.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+    expect(reopened.list(f.sessionId).data).toMatchObject([
+      { id: permit.itemId, requestId: permit.requestId, status: "unknown" },
+    ]);
+    await expect(f.control(reopened)("queue-resume")).rejects.toThrow(
+      "control-outcome-unconfirmed",
+    );
+    expect(f.send).not.toHaveBeenCalled();
+  });
 
   it("keeps an unresolved claim when the sending permit is revoked before the write", async () => {
     const f = await fixture("antigravity");
@@ -3153,7 +3230,12 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       paused: true,
       reason: "user-paused",
       data: [
-        { id: permit.itemId, requestId: permit.requestId, text: "Keep waiting", status: "pending" },
+        {
+          id: permit.itemId,
+          requestId: expect.not.stringMatching(permit.requestId),
+          text: "Keep waiting",
+          status: "pending",
+        },
       ],
     });
     expect(f.requests).toEqual([]);
@@ -3570,10 +3652,18 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(store.peek(stateKey!)?.revision).toBe(revision);
     expect(f.changed).toHaveBeenCalledTimes(changes);
 
+    // End the held permit cleanly so this receipt-replay test does not model a crash in preflight.
+    const permitDeadline = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 15_001);
+    try {
+      await f.queue.scheduleList();
+    } finally {
+      permitDeadline.mockRestore();
+    }
+    const afterRelease = f.changed.mock.calls.length;
     const restarted = f.open("replacement-boot");
     const after = restarted.list(f.sessionId);
     const restartedRevision = store.peek(stateKey!)!.revision;
-    expect(f.changed).toHaveBeenCalledTimes(changes + 1);
+    expect(f.changed).toHaveBeenCalledTimes(afterRelease + 1);
     expect(after.data).toMatchObject([
       { id: first!.id, status: "pending", text: "First" },
       { id: second!.id, status: "pending", text: "Second" },
@@ -3599,7 +3689,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     }
     expect(restarted.list(f.sessionId)).toEqual(after);
     expect(store.peek(stateKey!)?.revision).toBe(restartedRevision);
-    expect(f.changed).toHaveBeenCalledTimes(changes + 1);
+    expect(f.changed).toHaveBeenCalledTimes(afterRelease + 1);
 
     for (const { operation, fields } of refusals)
       expect(await replay(operation, fields)).toMatchObject({ accepted: true });
@@ -3656,9 +3746,10 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     await control("queue-resume");
     const initial = await f.prepare();
     expect(await control("queue-pause", { requestId: pauseRequest })).toEqual(paused);
-    f.send.mockImplementationOnce(async (_request, beforeNativeDispatch) => {
-      beforeNativeDispatch();
-      return { accepted: false, controlOutcome: "not-dispatched", reason: "unsupported-model" };
+    f.send.mockResolvedValueOnce({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "unsupported-model",
     });
     expect(await f.queue.schedule(initial)).toMatchObject({
       accepted: false,

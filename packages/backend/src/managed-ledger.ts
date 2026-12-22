@@ -1,3 +1,4 @@
+import { observeControlClaimPreparation } from "./sessions/control-claim-observation";
 import { DatabaseSync } from "node:sqlite";
 import {
   accessSync,
@@ -610,6 +611,7 @@ export function readManagedCommandReplay(
       | ManagedCommandReplayRow
       | undefined;
     if (!row) return null;
+    observeControlClaimPreparation(requestId);
     if (row.fingerprint !== fingerprint) throw new Error("request-id-reused-with-different-input");
     if (settledFor) {
       if (
@@ -661,6 +663,7 @@ export function prepareManagedCommandInTransaction(
   deviceId: string | null,
   evidence: Record<string, unknown>,
 ): void {
+  observeControlClaimPreparation(requestId);
   const leadCreatedAt =
     evidence.operation === "delete" ? leadGenerationAtDelete(database, sessionId) : undefined;
   database
@@ -697,6 +700,7 @@ export function claimManagedCommand(
       | ManagedCommandReplayRow
       | undefined;
     if (prior) {
+      observeControlClaimPreparation(requestId);
       if (prior.fingerprint !== fingerprint)
         throw new Error("request-id-reused-with-different-input");
       database.exec("COMMIT");

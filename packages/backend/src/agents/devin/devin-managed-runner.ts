@@ -1,3 +1,4 @@
+import { scheduledControlAuthority } from "../../sessions/control-claim-observation";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
@@ -760,6 +761,7 @@ export class DevinManagedRunner {
     prepareInput?: (support: AcpPromptAttachmentSupport | undefined) => Promise<AcpPromptBlock[]>,
     options: {
       confirmPermission?: boolean;
+      requestId?: string;
       queued?: QueuedAcpDispatch;
       onNativeUserMessage?: (id: string) => boolean;
       onTaskStarted?: (turnId: string) => void;
@@ -797,6 +799,8 @@ export class DevinManagedRunner {
     const lead = await this.host.leadTools?.().catch(() => null);
     const mcpServers: AcpMcpServer[] = [];
     if (lead) mcpServers.push({ type: "http", name: lead.serverName, url: lead.url, headers: [] });
+    const authorize = options.requestId ? scheduledControlAuthority(options.requestId) : undefined;
+    authorize?.();
     let acp: AntigravityAcp;
     try {
       acp = AntigravityAcp.spawn(binding.ticket(), args, this.workspace, this.host.environment, {
@@ -815,7 +819,7 @@ export class DevinManagedRunner {
     let startedAt = 0;
     let inputRejected = false;
     try {
-      await this.#step(acp, acp.initialize());
+      await this.#step(acp, acp.initialize(authorize));
       const support = acp.compatibility?.promptAttachments;
       this.#rememberPromptAttachments(support);
       // Direct sends retain their pre-load rejection. A queued file may change during load.
@@ -826,8 +830,11 @@ export class DevinManagedRunner {
         }) ?? text;
       const input = !prepareInput ? text : options.queued && support ? undefined : await prepare();
       const attached = this.#nativeId
-        ? await this.#step(acp, acp.loadSession(this.#nativeId, this.workspace, mcpServers))
-        : await this.#step(acp, acp.newSession(this.workspace, mcpServers));
+        ? await this.#step(
+            acp,
+            acp.loadSession(this.#nativeId, this.workspace, mcpServers, authorize),
+          )
+        : await this.#step(acp, acp.newSession(this.workspace, mcpServers, authorize));
       session = this.#nativeId ?? String(attached.sessionId ?? "");
       if (!DEVIN_NATIVE_ID.test(session)) throw new Error("devin-session-not-found");
       applied = await this.#applySettings(
@@ -836,6 +843,7 @@ export class DevinManagedRunner {
         attached,
         settings,
         options.confirmPermission,
+        authorize,
       );
       const prompt = input ?? (await prepare());
       if (this.#closed || expectedRevision !== this.#revision)
@@ -972,6 +980,7 @@ export class DevinManagedRunner {
     attached: Record<string, unknown>,
     settings: DevinTurnSettings,
     confirmPermission = false,
+    authorize?: () => void,
   ): Promise<AppliedDevinSettings> {
     let config = configOptions(attached) ?? {};
     // An option change can reset other settings. Only the latest native readback confirms mode.
@@ -986,7 +995,7 @@ export class DevinManagedRunner {
       if ((verify ? confirmedMode : config[id]?.current) === value) return;
       let result: Record<string, unknown>;
       try {
-        result = await this.#step(acp, acp.setConfigOption(session, id, value));
+        result = await this.#step(acp, acp.setConfigOption(session, id, value, authorize));
       } catch (error) {
         if (verify) throw new Error("create-permission-unconfirmed", { cause: error });
         throw error;

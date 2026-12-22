@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { controlAttemptResult, hasControlRefusalCounterevidence } from "./control-attempt-facts";
+import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import type { DatabaseSync } from "node:sqlite";
 import type { ProviderDisableImpact } from "@agentkib/runtime-protocol";
 import { antigravityAcpEnabled } from "../agents/antigravity/acp-enabled";
@@ -226,19 +228,41 @@ function retireActivationQueue(
       evidence.executionMode === "antigravity-acp-managed"
         ? receiptObject(row.result)
         : null;
-    const definitelyUnsent =
-      result?.accepted === false && result.controlOutcome === "not-dispatched";
-    if (definitelyUnsent || (!row && (item.status === "pending" || item.status === "claimed"))) {
-      item.status = "pending";
+    const scope = {
+      operation: "send",
+      deviceId: item.deviceId,
+      executionMode: "antigravity-acp-managed",
+      workspaceId: evidence?.workspaceId,
+      expectedRevision: evidence?.expectedRevision,
+    };
+    const outcome = controlAttemptResult(result ?? undefined, scope);
+    const consistent =
+      result &&
+      (result.requestId === undefined || result.requestId === item.requestId) &&
+      (result.sessionId === undefined || result.sessionId === id) &&
+      (result.runtimeBootId === undefined || result.runtimeBootId === evidence?.runtimeBootId);
+    // Compatibility: pre-activation receipts can omit the current request envelope.
+    // Their associated receipt still needs a resolved, matching claim and no native counterevidence.
+    const unwritten =
+      consistent &&
+      evidence &&
+      !hasControlRefusalCounterevidence(evidence, scope) &&
+      outcome === "unwritten" &&
+      item.dispatchedAt === undefined &&
+      item.outcomeUnconfirmed !== true;
+    if (
+      unwritten ||
+      (!row &&
+        item.status === "pending" &&
+        item.dispatchedAt === undefined &&
+        !item.outcomeUnconfirmed)
+    ) {
+      requeueUnwrittenAttempt(item, !!unwritten);
       item.requiresUpgradeResume = true;
-      if (definitelyUnsent) item.requestId = randomUUID();
-      delete item.dispatchedAt;
       continue;
     }
-    const delivered =
-      result?.accepted === true &&
-      (result.controlOutcome === undefined || result.controlOutcome === "accepted");
-    retireScheduleWork(queue, item, delivered);
+    const delivered = consistent && outcome === "accepted";
+    retireScheduleWork(queue, item, !!delivered);
   }
 }
 

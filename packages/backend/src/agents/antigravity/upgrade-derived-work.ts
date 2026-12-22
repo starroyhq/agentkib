@@ -34,8 +34,14 @@ export function antigravityQueueEvidenceKey(
   return `${serialQueuePrefix}${binding.sessionId}:${identity}`;
 }
 
+export type QueuedOrigin = {
+  item: Record<string, unknown>;
+  conflicts: boolean;
+};
+
 export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedBinding) {
   const derived = new Map<string, DerivedCandidate>();
+  const queueOrigins = new Map<string, QueuedOrigin>();
   const add = (candidate: DerivedCandidate) => {
     const prior = derived.get(candidate.requestId);
     if (!prior) derived.set(candidate.requestId, candidate);
@@ -90,6 +96,8 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
         const execution = identifier(item.requestId);
         const origin = identifier(item.originRequestId);
         const deviceId = identifier(item.deviceId);
+        const itemId = identifier(item.id);
+        if (itemId) queueOrigins.set(itemId, { item, conflicts: queueOrigins.has(itemId) });
         // A claimed item can still be preparing. Its native attempt is checked at the write point.
         const inFlight =
           ["pending", "claimed", "cancelled"].includes(String(item.status)) &&
@@ -164,7 +172,7 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
       else if (row.turn_id !== null) previous.attempt = "started";
     }
   }
-  return derived;
+  return { derived, queueOrigins };
 }
 
 export function currentUnsentAntigravityTask(candidate: DerivedCandidate) {

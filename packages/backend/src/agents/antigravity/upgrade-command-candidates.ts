@@ -10,7 +10,11 @@ import {
   hasNativeWriteAnchor,
   matchesBindingOrigin,
 } from "./upgrade-command-proof";
-import { antigravityDerivedCandidates, type DerivedCandidate } from "./upgrade-derived-work";
+import {
+  antigravityDerivedCandidates,
+  type DerivedCandidate,
+  type QueuedOrigin,
+} from "./upgrade-derived-work";
 
 type JsonRecord = Record<string, unknown>;
 export type UpgradeCommandRow = {
@@ -97,6 +101,7 @@ export type AntigravityCommandCandidate = {
   conflict: boolean;
   missingCommand: boolean;
   derived?: DerivedCandidate;
+  queueOrigin?: QueuedOrigin;
 };
 
 function hasOtherPhysicalOrigin(evidence: JsonRecord, binding: ManagedBinding) {
@@ -194,7 +199,7 @@ const json = (field: string) => `CASE WHEN json_valid(${field}) THEN ${field} EL
  * are checked only after this union is complete, for both admission and diagnosis.
  */
 export function* antigravityCommandCandidates(database: DatabaseSync, binding: ManagedBinding) {
-  const derived = antigravityDerivedCandidates(database, binding);
+  const { derived, queueOrigins } = antigravityDerivedCandidates(database, binding);
   const rows = database
     .prepare(`
     SELECT request_id, fingerprint, session_id, device_id, phase, claim_version, evidence, result
@@ -226,7 +231,8 @@ export function* antigravityCommandCandidates(database: DatabaseSync, binding: M
     const candidate = commandBindingCandidate(row, binding, derived.get(row.request_id));
     derived.delete(row.request_id);
     if (!candidate) continue;
-    if (!candidate.linkedCreate) yield candidate;
+    if (!candidate.linkedCreate)
+      yield { ...candidate, queueOrigin: queueOrigins.get(row.request_id) };
     else if (!firstCreate) firstCreate = candidate;
     else {
       duplicateCreate = true;

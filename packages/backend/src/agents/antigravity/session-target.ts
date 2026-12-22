@@ -116,6 +116,7 @@ export class AntigravityTargets {
         nativeId: string,
         binding?: ManagedBinding,
         check?: AntigravityAdmissionCheck,
+        requireUniqueCli?: boolean,
       ): AntigravityTrajectoryVersion;
     },
   ) {}
@@ -604,7 +605,7 @@ export class AntigravityTargets {
     const version = checkedHint ?? physical?.get(nativeId.toLowerCase());
     if ((hint !== undefined && hint !== nativeId) || !version?.cliDatabaseIdentity)
       throw new AcpUndispatchedError("session-unavailable");
-    const attachmentVersion = this.checks.checkTrajectory(nativeId, undefined, check);
+    const attachmentVersion = this.checks.checkTrajectory(nativeId, undefined, check, true);
     traceAntigravityStoreCheck({ ...version, appIde: null }, attachmentVersion, check);
     if (
       attachmentVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity ||

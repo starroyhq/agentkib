@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { prepareAntigravityControlLaunch } from "../../../packages/backend/src/agents/acp/native-launch";
 import { EventEmitter } from "node:events";
-import { copyFileSync, lstatSync, opendirSync, renameSync } from "node:fs";
+import { copyFileSync, lstatSync, opendirSync, renameSync, writeFileSync } from "node:fs";
 import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3025,6 +3025,107 @@ describe("Antigravity A3 over isolated ACP", () => {
       const frames = f.wire.length;
       expect(await settings(f.workerId)).toEqual(result);
       expect(f.wire).toHaveLength(frames);
+    },
+  );
+
+  it.each([
+    ["indexed hint", uppercaseId],
+    ["during native listing", mixedId],
+    ["during launch preparation", uppercaseId],
+    ["after target spawn", uppercaseId],
+    ["after target handshake", mixedId],
+  ] as const)(
+    "refuses a same-ID physical conflict %s even with one native directory row",
+    async (stage, conflictingStem) => {
+      const { f, nativeId, root, directory, file } = await settingsSourceFixture(
+        false,
+        lowercaseId,
+      );
+      const conflictingName = conflictingStem + ".db";
+      const conflictPath = join(root, conflictingName);
+      let fixturePath = conflictPath;
+      if (lstatSync(conflictPath, { throwIfNoEntry: false })) {
+        // On a folding filesystem, expose the second inode under the colliding name via fs mocks.
+        fixturePath = join(root, "other-library-fixture");
+        const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+        vi.mocked(lstatSync).mockImplementation(((name, options) =>
+          fs.lstatSync(name === conflictPath ? fixturePath : name, options)) as typeof lstatSync);
+        vi.mocked(opendirSync).mockImplementation((name, options) => {
+          const dir = fs.opendirSync(name, options);
+          if (name === root) {
+            const read = dir.readSync.bind(dir);
+            vi.spyOn(dir, "readSync").mockImplementation(() => {
+              const entry = read();
+              if (entry?.name === "other-library-fixture") entry.name = conflictingName;
+              return entry;
+            });
+          }
+          return dir;
+        });
+        cleanups.push(() => {
+          vi.mocked(lstatSync).mockImplementation(fs.lstatSync);
+          vi.mocked(opendirSync).mockImplementation(fs.opendirSync);
+        });
+      }
+      const addConflict = () => {
+        writeFileSync(fixturePath, "independent fixture trajectory", { flag: "wx" });
+        expect(lstatSync(conflictPath).ino).not.toBe(lstatSync(file).ino);
+      };
+      const run = reopenSettingsRuntime(f);
+      if (stage === "indexed hint") {
+        run.store.sessions.sync(workspaceId, "antigravity", [f.natives[1]!]);
+        expect(run.store.sessions.nativeRefHint(f.workerId)).toBe(nativeId);
+        addConflict();
+      } else {
+        expect(run.store.sessions.nativeRefHint(f.workerId)).toBeUndefined();
+      }
+      if (stage === "during native listing")
+        directory.setListing((cwd) => {
+          addConflict();
+          return [{ sessionId: nativeId, cwd }];
+        });
+      if (stage === "during launch preparation")
+        vi.mocked(prepareAntigravityControlLaunch).mockImplementationOnce(async () => {
+          addConflict();
+          return {} as Awaited<ReturnType<typeof prepareAntigravityControlLaunch>>;
+        });
+      if (stage === "after target spawn" || stage === "after target handshake") {
+        const spawn = vi.mocked(AntigravityAcp.spawn);
+        const original = spawn.getMockImplementation()!;
+        spawn.mockImplementation((...args) => {
+          const client = original(...args);
+          if (args[4]?.deadline === undefined && stage === "after target spawn") addConflict();
+          if (args[4]?.deadline === undefined && stage === "after target handshake") {
+            const initialize = client.initialize.bind(client);
+            vi.spyOn(client, "initialize").mockImplementationOnce(async (...input) => {
+              const reply = await initialize(...input);
+              addConflict();
+              return reply;
+            });
+          }
+          return client;
+        });
+      }
+
+      const prepare = vi.mocked(prepareAntigravityControlLaunch);
+      const preparationsBefore = prepare.mock.calls.length;
+      const result = await run.settings(f.workerId);
+      expect.soft(result).toMatchObject({ available: false, reason: "session-unavailable" });
+      if (stage === "indexed hint" || stage === "during native listing")
+        expect.soft(prepare).toHaveBeenCalledTimes(preparationsBefore);
+      const lastSafeFrames =
+        stage === "after target handshake"
+          ? ["start:target", "target:initialize"]
+          : stage === "after target spawn"
+            ? ["start:target"]
+            : [];
+      expect(f.wire).toEqual([...queryFrames, ...lastSafeFrames]);
+      if (stage === "indexed hint") {
+        await rm(fixturePath);
+        f.wire.length = 0;
+        expect(await run.settings(f.workerId)).toMatchObject({ available: true });
+        expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      }
     },
   );
 

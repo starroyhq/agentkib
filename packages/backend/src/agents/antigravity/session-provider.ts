@@ -210,8 +210,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       runner: (id) => this.#attachments.get(id),
       checkWritable: (binding, check) =>
         this.#checkWritable(false, binding?.storageScope === "shared-slot", check),
-      checkTrajectory: (nativeId, binding, check) =>
-        this.#dispatchStore.version(nativeId, false, binding, check),
+      checkTrajectory: (nativeId, binding, check, unique) =>
+        this.#dispatchStore.version(nativeId, false, binding, check, unique),
     });
     this.#listRecovery = new AntigravityListRecovery(
       host.store,
@@ -1003,7 +1003,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (binding) assertAntigravityUpgradeAdmission(this.host, binding);
       if (this.host.launchRevision?.() !== launchRevision)
         throw new AcpUndispatchedError("stale-or-disabled-control");
-      const current = this.#dispatchStore.version(nativeId, false, binding, "dispatch-check");
+      const current = this.#dispatchStore.version(
+        nativeId,
+        false,
+        binding,
+        "dispatch-check",
+        verifyVersion && !binding,
+      );
       if (
         current.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
         (verifyVersion && current.cli !== version.cli)

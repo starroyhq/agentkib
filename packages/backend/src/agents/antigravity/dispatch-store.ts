@@ -5,7 +5,10 @@ import {
   type AntigravityAdmissionCheck,
 } from "./admission-trace";
 import { AcpUndispatchedError } from "./antigravity-acp";
-import type { AntigravityLocalStore } from "./antigravity-local-store";
+import {
+  AntigravityTrajectoryScanLimit,
+  type AntigravityLocalStore,
+} from "./antigravity-local-store";
 
 export class AntigravityDispatchStore {
   constructor(
@@ -19,20 +22,27 @@ export class AntigravityDispatchStore {
     creating = false,
     binding?: ManagedBinding,
     check?: AntigravityAdmissionCheck,
+    requireUniqueCli = false,
   ) {
-    const unavailable = () => {
+    const unavailable = (error?: unknown) => {
       if (check)
         traceAntigravityAdmission(
           { stage: "store-evidence", result: "unverified", check },
           performance.now(),
         );
-      return new AcpUndispatchedError("session-unavailable");
+      return new AcpUndispatchedError(
+        error instanceof AntigravityTrajectoryScanLimit ? error.message : "session-unavailable",
+      );
     };
     let version;
     try {
-      version = (this.shared(binding) ?? this.local).trajectoryVersion(nativeId);
-    } catch {
-      throw unavailable();
+      version = (this.shared(binding) ?? this.local).trajectoryVersion(
+        nativeId,
+        true,
+        requireUniqueCli,
+      );
+    } catch (error) {
+      throw unavailable(error);
     }
     if (version.appIde !== null) {
       if (check)

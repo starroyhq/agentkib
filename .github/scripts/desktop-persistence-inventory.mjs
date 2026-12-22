@@ -6,6 +6,8 @@ const registry = new URL("../../docs/development/persistence-registry.md", impor
 const uuid = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
 const placeholders = {
   uuid,
+  dev: "[0-9]+",
+  ino: "[0-9]+",
   "session-id": `(?:[a-f0-9]{64}|${uuid})`,
   "attachment-id": uuid,
   "relay-key": "[a-f0-9]{24}",

@@ -1,5 +1,4 @@
 // @vitest-environment node
-import { AntigravityLocalStore } from "../../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { createHash, randomUUID } from "node:crypto";
@@ -162,11 +161,6 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   beforeEach(async () => {
     vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
-    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
-      cli: "fixture",
-      cliDatabaseIdentity: "fixture-cli-db",
-      appIde: null,
-    });
     root = await realpath(await mkdtemp(join(tmpdir(), "ak-baseline-acp-")));
     workspace = join(root, "workspace");
     const data = join(root, "backend");
@@ -1149,6 +1143,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         timeout: 15_000,
         version: "0.15.1",
         beforeLoginRetirement: expect.any(Function),
+        afterExit: expect.any(Function),
         traceRequest: expect.any(Function),
       },
     );

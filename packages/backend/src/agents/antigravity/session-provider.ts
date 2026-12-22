@@ -981,6 +981,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     originalDatabase: string | null = null,
   ): Promise<AntigravityRunnerRecord> {
     const { nativeId, workspaceId, workspace, attachmentVersion, binding } = target;
+    const unbound = !binding;
     const launchRevision = this.host.launchRevision?.();
     const shared = binding?.storageScope === "shared-slot";
     const executable = this.host.sessions.antigravityControlExecutable();
@@ -998,26 +999,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       assertAntigravityOrdinaryAttachment(this.host, binding, identity, send && !passiveRead);
     };
     authorizeAttachment();
-    const verifyAttachment = (verifyVersion = false) => {
+    const verifyAttachment = (phase: "attach" | "attached" = "attached") => {
       this.#targets.verifyBinding(sessionId, target);
       if (binding) assertAntigravityUpgradeAdmission(this.host, binding);
       if (this.host.launchRevision?.() !== launchRevision)
         throw new AcpUndispatchedError("stale-or-disabled-control");
-      const current = this.#dispatchStore.version(
-        nativeId,
-        false,
-        binding,
-        "dispatch-check",
-        verifyVersion && !binding,
-      );
-      if (
-        current.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
-        (verifyVersion && current.cli !== version.cli)
-      ) {
-        traceAntigravityStoreCheck(version, current, "dispatch-check");
-        throw new AcpUndispatchedError("session-open-elsewhere");
-      }
-      return current;
+      return this.#dispatchStore.verifyAttachmentSource(nativeId, binding, version, phase);
     };
     const verifyManagedWrite: RepairCheck = (operation) => {
       verifyAttachment();
@@ -1053,6 +1040,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         leadTools: leadTools ?? undefined,
         config: this.#settings.saved(nativeId),
         confirmSettings: true,
+        // Unbound replay is tentative until source verification and registration finish.
+        deferAttachmentEvents: unbound,
         beforeSharedStart: shared
           ? () => {
               authorizeAttachment();
@@ -1060,10 +1049,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               if (attachmentAuthority) assertAntigravityBeforeWrite(attachmentAuthority);
             }
           : undefined,
-        beforeNativeStart: !binding && attachmentVersion ? () => verifyAttachment(true) : undefined,
+        beforeNativeStart: unbound ? () => verifyAttachment("attach") : undefined,
         verifyManagedWrite: binding
           ? verifyManagedWrite
-          : attachmentVersion && ((phase) => verifyAttachment(phase === "attach")),
+          : (phase) => verifyAttachment(phase === "attach" ? "attach" : "attached"),
         canRetireForLogin: () =>
           this.#attachments.get(sessionId) === record &&
           record !== undefined &&
@@ -1076,7 +1065,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         },
         beforeAttach: async () => {
           await this.#checkWritable(true, shared);
-          verifyAttachment();
+          verifyAttachment(binding ? "attached" : "attach");
           verify();
         },
         beforeConfigure: async () => {
@@ -1088,6 +1077,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     try {
       await this.#checkWritable(true, shared);
       const idleCliVersion = verifyAttachment();
+      if (unbound && !runner.client.transportOpen)
+        throw new AcpUndispatchedError("session-unavailable");
       record = {
         nativeId,
         workspaceId,
@@ -1104,6 +1095,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       };
       this.#settings.save(nativeId, runner.confirmedSettings);
       this.#attachments.register(sessionId, record);
+      if (unbound) runner.publishDeferredAttachment();
       this.#observeActivity(record);
       return record;
     } catch (error) {

@@ -22,6 +22,7 @@ import {
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
+import { AntigravitySessionSettings } from "../../../packages/backend/src/agents/antigravity/session-settings-store";
 import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 import { AntigravityTargets } from "../../../packages/backend/src/agents/antigravity/session-target";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
@@ -119,6 +120,7 @@ function acpPeer(
   resumeError?: () => Frame["error"],
   capabilities?: { loadSession: boolean; resume: boolean },
   onFrame?: (frame: Frame) => void,
+  reply?: (request: Frame, sendResponse: () => void) => void,
 ) {
   const config = { ...nativeConfig };
   const configOptions = () =>
@@ -140,6 +142,10 @@ function acpPeer(
   const events = new EventEmitter();
   const send = (frame: Frame) =>
     incoming.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  const respond = (request: Frame, response: Frame) => {
+    if (reply) reply(request, () => send(response));
+    else send(response);
+  };
   let buffered = "";
   outgoing.on("data", (data: string) => {
     buffered += data;
@@ -151,7 +157,7 @@ function acpPeer(
       onFrame?.(frame);
       events.emit("message", frame);
       if (frame.method === "initialize")
-        send({
+        respond(frame, {
           id: frame.id,
           result: {
             protocolVersion: 1,
@@ -169,9 +175,9 @@ function acpPeer(
         const reply = listSessions(frame.params?.cwd, frame.params?.cursor);
         send({ id: frame.id, ...(Array.isArray(reply) ? { result: { sessions: reply } } : reply) });
       }
-      if (frame.method === "session/resume") {
+      if (frame.method === "session/resume" || frame.method === "session/load") {
         const error = resumeError?.();
-        send({
+        respond(frame, {
           id: frame.id,
           ...(error
             ? { error }
@@ -184,14 +190,17 @@ function acpPeer(
         const id = String(frame.params?.configId);
         config[id] = String(frame.params?.value);
         const afterReply = afterConfigure?.(id, config);
-        send({ id: frame.id, result: { configOptions: configOptions() } });
+        respond(frame, { id: frame.id, result: { configOptions: configOptions() } });
         afterReply?.();
       }
     }
   });
   const prompts = () => frames.filter(({ method }) => method === "session/prompt");
   const sessionId = () =>
-    String(frames.find(({ method }) => method === "session/resume")?.params?.sessionId);
+    String(
+      frames.find(({ method }) => method === "session/resume" || method === "session/load")?.params
+        ?.sessionId,
+    );
   const update = (update: View) =>
     send({ method: "session/update", params: { sessionId: sessionId(), update } });
   return {
@@ -342,6 +351,7 @@ async function fixture(
   let controlCapabilities: Parameters<typeof acpPeer>[6];
   const nativeConfig: Record<string, string> = { model: "native-model", mode: "request-review" };
   let afterConfigure: Parameters<typeof acpPeer>[2];
+  let holdTargetResponse: Parameters<typeof acpPeer>[8];
   let resumeFailure: Frame["error"];
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
     const role = options?.deadline === undefined ? "target" : "directory";
@@ -357,13 +367,14 @@ async function fixture(
       ({ method }) => {
         if (method) wire.push(`${role}:${method}`);
       },
+      role === "target" ? holdTargetResponse : undefined,
     );
     peers.push(peer);
     return peer.client;
   });
 
   const makeRuntime = (boot: string, beforeWorkerControl?: (request: View) => Promise<void>) => {
-    const views: Array<{ id: string; live: View }> = [];
+    const views: Array<{ id: string; type: string; live: View }> = [];
     const events = new EventEmitter();
     const invalidations: Array<{ id: string; domains: unknown }> = [];
     const web = new WebReadRequests(
@@ -375,7 +386,7 @@ async function fixture(
       (id, type, payload, live) => {
         if (type === "invalidate") invalidations.push({ id, domains: payload.domains });
         if (!live) return;
-        const item = { id, live };
+        const item = { id, type, live };
         views.push(item);
         events.emit("message", item);
       },
@@ -453,6 +464,7 @@ async function fixture(
       orchestration,
       invalidations,
       close,
+      snapshots: (id: string) => views.filter((item) => item.id === id && item.type === "snapshot"),
       waitLive: (id: string, predicate: (live: View) => boolean) =>
         matching(views, events, (item) => item.id === id && predicate(item.live)).then(
           (item) => item.live,
@@ -488,6 +500,14 @@ async function fixture(
     };
   };
   return {
+    holdTargetReply(match: (frame: Frame) => boolean) {
+      const held = Promise.withResolvers<() => void>();
+      holdTargetResponse = (frame, send) => {
+        if (match(frame)) held.resolve(send);
+        else send();
+      };
+      return held.promise;
+    },
     setNativeConfig: (config: Record<string, string>) => {
       Object.assign(nativeConfig, config);
     },
@@ -2991,6 +3011,42 @@ describe("Antigravity A3 over isolated ACP", () => {
   const uppercaseId = lowercaseId.toUpperCase();
   const mixedId = "A6D1b011-b14e-4ac2-8fcb-fa09bdaaf110";
 
+  async function sameIdConflict(root: string, file: string, stem: string) {
+    const conflictingName = stem + ".db";
+    const conflictPath = join(root, conflictingName);
+    let fixturePath = conflictPath;
+    if (lstatSync(conflictPath, { throwIfNoEntry: false })) {
+      // On a folding filesystem, expose the second inode under the colliding name via fs mocks.
+      fixturePath = join(root, "other-library-fixture");
+      const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+      vi.mocked(lstatSync).mockImplementation(((name, options) =>
+        fs.lstatSync(name === conflictPath ? fixturePath : name, options)) as typeof lstatSync);
+      vi.mocked(opendirSync).mockImplementation((name, options) => {
+        const dir = fs.opendirSync(name, options);
+        if (name === root) {
+          const read = dir.readSync.bind(dir);
+          vi.spyOn(dir, "readSync").mockImplementation(() => {
+            const entry = read();
+            if (entry?.name === "other-library-fixture") entry.name = conflictingName;
+            return entry;
+          });
+        }
+        return dir;
+      });
+      cleanups.push(() => {
+        vi.mocked(lstatSync).mockImplementation(fs.lstatSync);
+        vi.mocked(opendirSync).mockImplementation(fs.opendirSync);
+      });
+    }
+    return {
+      fixturePath,
+      addConflict: () => {
+        writeFileSync(fixturePath, "independent fixture trajectory", { flag: "wx" });
+        expect(lstatSync(conflictPath).ino).not.toBe(lstatSync(file).ino);
+      },
+    };
+  }
+
   it.each([
     ["lowercase exact", lowercaseId, lowercaseId],
     ["uppercase alias", uppercaseId, lowercaseId],
@@ -3041,36 +3097,7 @@ describe("Antigravity A3 over isolated ACP", () => {
         false,
         lowercaseId,
       );
-      const conflictingName = conflictingStem + ".db";
-      const conflictPath = join(root, conflictingName);
-      let fixturePath = conflictPath;
-      if (lstatSync(conflictPath, { throwIfNoEntry: false })) {
-        // On a folding filesystem, expose the second inode under the colliding name via fs mocks.
-        fixturePath = join(root, "other-library-fixture");
-        const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
-        vi.mocked(lstatSync).mockImplementation(((name, options) =>
-          fs.lstatSync(name === conflictPath ? fixturePath : name, options)) as typeof lstatSync);
-        vi.mocked(opendirSync).mockImplementation((name, options) => {
-          const dir = fs.opendirSync(name, options);
-          if (name === root) {
-            const read = dir.readSync.bind(dir);
-            vi.spyOn(dir, "readSync").mockImplementation(() => {
-              const entry = read();
-              if (entry?.name === "other-library-fixture") entry.name = conflictingName;
-              return entry;
-            });
-          }
-          return dir;
-        });
-        cleanups.push(() => {
-          vi.mocked(lstatSync).mockImplementation(fs.lstatSync);
-          vi.mocked(opendirSync).mockImplementation(fs.opendirSync);
-        });
-      }
-      const addConflict = () => {
-        writeFileSync(fixturePath, "independent fixture trajectory", { flag: "wx" });
-        expect(lstatSync(conflictPath).ino).not.toBe(lstatSync(file).ino);
-      };
+      const { addConflict, fixturePath } = await sameIdConflict(root, file, conflictingStem);
       const run = reopenSettingsRuntime(f);
       if (stage === "indexed hint") {
         run.store.sessions.sync(workspaceId, "antigravity", [f.natives[1]!]);
@@ -3527,6 +3554,151 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(result).toMatchObject({ available: false, reason: "session-open-elsewhere" });
     expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 4)]);
   });
+
+  it.each(
+    (["resume", "load"] as const).flatMap((method) =>
+      (
+        [
+          "handshake",
+          "attachment",
+          "model",
+          "mode",
+          "first attachment",
+          "publication",
+          "same-file append",
+        ] as const
+      ).flatMap((stage) =>
+        (stage === "same-file append" ? [false] : [true, false]).map((conflict) => ({
+          method,
+          stage,
+          conflict,
+        })),
+      ),
+    ),
+  )(
+    "rechecks a held $method reply at $stage (same ID: $conflict)",
+    async ({ method, stage, conflict }) => {
+      const cold = stage === "first attachment";
+      const { f, run, settings, directory, replace, root, file } = await settingsSourceFixture(
+        !cold,
+        lowercaseId,
+      );
+      if (!cold) await replace();
+      directory.setCapabilities(
+        { loadSession: true, resume: true },
+        { loadSession: true, resume: method === "resume" },
+      );
+      f.setNativeConfig({ model: "replacement-default", mode: "plan" });
+      const { addConflict, fixturePath } = await sameIdConflict(root, file, mixedId);
+      const source = new AntigravityLocalStore(f.environment);
+      const previous = source.trajectoryVersion(lowercaseId);
+      const priorSnapshots = run.snapshots(f.workerId).length;
+      const settingsPath = join(f.root, "antigravity-session-settings.json");
+      const readSettingsFile = () =>
+        readFile(settingsPath, "utf8").catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return null;
+        });
+      const previousSettings = await readSettingsFile();
+      const save = vi.spyOn(AntigravitySessionSettings.prototype, "save");
+      const attachMethod = `session/${method}`;
+      const held =
+        stage === "publication"
+          ? (() => {
+              const ready = Promise.withResolvers<() => void>();
+              const proceed = Promise.withResolvers<void>();
+              f.afterNextAttachment(() => {
+                ready.resolve(proceed.resolve);
+                return proceed.promise;
+              });
+              return ready.promise;
+            })()
+          : f.holdTargetReply((frame) => {
+              if (stage === "handshake") return frame.method === "initialize";
+              if (stage === "attachment" || cold || stage === "same-file append")
+                return frame.method === attachMethod;
+              return (
+                frame.method === "session/set_config_option" && frame.params?.configId === stage
+              );
+            });
+      const pending = settings();
+      const sendReply = await Promise.race([
+        held,
+        pending.then(() => {
+          throw new Error(`Fixture never reached ${stage}`);
+        }),
+      ]);
+      const startFrames = [...queryFrames, "start:target", "target:initialize"];
+      const afterAttach = [...startFrames, `target:${attachMethod}`];
+      const configurationFrame = "target:session/set_config_option";
+      const expectedSettings = ["model", "mode"];
+      const writtenSettings = () =>
+        f.peers
+          .at(-1)!
+          .frames.filter(({ method }) => method === "session/set_config_option")
+          .map(({ params }) => params?.configId);
+      const acknowledgedSettings =
+        stage === "model" ? 1 : stage === "mode" || stage === "publication" ? 2 : 0;
+      const beforeReply =
+        stage === "handshake"
+          ? startFrames
+          : [
+              ...afterAttach,
+              ...expectedSettings.slice(0, acknowledgedSettings).map(() => configurationFrame),
+            ];
+      try {
+        expect(f.wire).toEqual(beforeReply);
+        expect.soft(run.snapshots(f.workerId)).toHaveLength(priorSnapshots);
+        if (conflict) addConflict();
+        else if (stage === "same-file append") {
+          const db = new DatabaseSync(file);
+          try {
+            db.exec("INSERT INTO fixture VALUES (1)");
+          } finally {
+            db.close();
+          }
+        } else writeFileSync(join(root, `${randomUUID()}.db`), "unrelated fixture");
+        const current = source.trajectoryVersion(lowercaseId);
+        if (stage === "same-file append") {
+          expect(current.cliDatabaseIdentity).toBe(previous.cliDatabaseIdentity);
+          expect(current.cli).not.toBe(previous.cli);
+        } else expect(current).toEqual(previous);
+      } finally {
+        sendReply();
+      }
+      const result = await pending;
+      if (conflict) {
+        expect.soft(f.wire).toEqual(beforeReply);
+        expect.soft(writtenSettings()).toEqual(expectedSettings.slice(0, acknowledgedSettings));
+        expect.soft(result).toMatchObject({ available: false, reason: "session-unavailable" });
+        expect.soft(run.snapshots(f.workerId)).toHaveLength(priorSnapshots);
+        expect.soft(save).not.toHaveBeenCalled();
+        expect.soft(await readSettingsFile()).toEqual(previousSettings);
+        expect(await run.web.workerSettingsObservation(f.workerId, "antigravity")).toMatchObject({
+          available: false,
+        });
+        expect(f.wire).toEqual(beforeReply);
+        expect(f.peers.at(-1)?.client.transportOpen).toBe(false);
+        if (stage === "mode") {
+          await rm(fixturePath);
+          f.wire.length = 0;
+          expect(await settings()).toMatchObject({ available: true });
+          expect(f.wire).toEqual([...afterAttach, configurationFrame, configurationFrame]);
+        }
+      } else {
+        expect(result).toMatchObject({ available: true });
+        expect(writtenSettings()).toEqual(cold ? [] : expectedSettings);
+        expect(save).toHaveBeenCalledOnce();
+        expect(run.snapshots(f.workerId).slice(priorSnapshots)).toHaveLength(1);
+        expect(f.wire).toEqual(
+          cold ? afterAttach : [...afterAttach, configurationFrame, configurationFrame],
+        );
+        const finalFrames = [...f.wire];
+        expect(await settings()).toEqual(result);
+        expect(f.wire).toEqual(finalFrames);
+      }
+    },
+  );
 
   it.each(["warm", "cold with target", "cold with empty directory", "cold without hint"] as const)(
     "observes worker settings without starting ACP: %s",
@@ -4309,15 +4481,15 @@ describe("Antigravity A3 over isolated ACP", () => {
       }
       const before = await run.live(f.workerId);
       const advanced = Number(before.revision) + (warm ? 5 : 4);
-      f.afterNextAttachment(async () => {
-        const updated = run.waitLive(f.workerId, (live) => live.revision === advanced);
+      const updated = run.waitLive(f.workerId, (live) => live.revision === advanced);
+      f.afterNextAttachment(() => {
         const attached = f.peer("test-worker");
         for (let index = 0; index < 4; index++)
           attached.update({ sessionUpdate: "available_commands_update", availableCommands: [] });
-        await updated;
       });
       const result = await run.invoke("worker_send", { ...worker, text: "Run after loading" });
       expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      await updated;
       expect(receipt(f.root, result.requestId)).toMatchObject({
         status: "accepted",
         expectedRevision: before.revision,
@@ -4350,18 +4522,13 @@ describe("Antigravity A3 over isolated ACP", () => {
       const waiting = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       if (phase === "attaching") {
-        f.afterNextAttachment(async () => {
-          const advanced = run.waitLive(
-            f.workerId,
-            (view) => view.revision === Number(live.revision) + 1,
-          );
+        f.afterNextAttachment(() => {
           f.peer("test-worker").update({
             sessionUpdate: "available_commands_update",
             availableCommands: [],
           });
-          await advanced;
           waiting.resolve();
-          await release.promise;
+          return release.promise;
         });
       } else {
         const nativePrompt = AntigravityAcp.prototype.prompt;

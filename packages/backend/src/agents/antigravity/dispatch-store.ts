@@ -8,6 +8,7 @@ import { AcpUndispatchedError } from "./antigravity-acp";
 import {
   AntigravityTrajectoryScanLimit,
   type AntigravityLocalStore,
+  type AntigravityTrajectoryVersion,
 } from "./antigravity-local-store";
 
 export class AntigravityDispatchStore {
@@ -76,6 +77,25 @@ export class AntigravityDispatchStore {
         }
       },
     };
+  }
+
+  verifyAttachmentSource(
+    nativeId: string,
+    binding: ManagedBinding | undefined,
+    baseline: AntigravityTrajectoryVersion,
+    phase: "attach" | "attached",
+  ) {
+    // ACP may update the verified database once it attaches. At every action, the
+    // default library must still have one physical owner for this native ID.
+    const current = this.version(nativeId, false, binding, "dispatch-check", !binding);
+    if (
+      current.cliDatabaseIdentity !== baseline.cliDatabaseIdentity ||
+      (phase === "attach" && current.cli !== baseline.cli)
+    ) {
+      traceAntigravityStoreCheck(baseline, current, "dispatch-check");
+      throw new AcpUndispatchedError("session-open-elsewhere");
+    }
+    return current;
   }
 
   appIdePresent(nativeId: string) {

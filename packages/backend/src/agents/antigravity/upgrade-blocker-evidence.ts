@@ -86,9 +86,10 @@ function inspect(
   }> = [];
   let truncated = false;
   for (const fact of facts) {
+    if (target && fact.candidate.row.request_id !== target.requestId) continue;
     if (
-      fact.state !== "unresolved" ||
-      (target && fact.candidate.row.request_id !== target.requestId)
+      fact.state !== "unresolved" &&
+      !(target && fact.state === "resident" && fact.operation === "send")
     )
       continue;
     if (candidates.length === rowLimit) {

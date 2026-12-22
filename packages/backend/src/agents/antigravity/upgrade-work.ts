@@ -7,6 +7,7 @@ import {
   commandBlocker,
   withAntigravityUpgradeFacts,
   type ActiveControl,
+  type AntigravityUpgradeSnapshot,
   type Host,
 } from "./upgrade-facts";
 
@@ -19,8 +20,16 @@ export function antigravityUpgradeBlocker(
   return withAntigravityUpgradeFacts(
     host,
     binding,
-    ({ facts }) => facts.find((fact) => fact.state === "unresolved")?.blocker ?? null,
+    ({ facts }) => firstUnresolved(facts),
     activeControl,
+  );
+}
+
+function firstUnresolved(facts: AntigravityUpgradeSnapshot["facts"]) {
+  return (
+    facts.find((fact) => fact.blocker?.reason === "first-write-unverified")?.blocker ??
+    facts.find((fact) => fact.state === "unresolved")?.blocker ??
+    null
   );
 }
 
@@ -55,8 +64,10 @@ export function antigravityResumeBlocker(
   ordinary?: "read" | "send",
 ): AntigravityRecoveryBlocker | null {
   return withAntigravityUpgradeFacts(host, binding, ({ facts }) => {
-    const blocker = facts.find((fact) => fact.state === "unresolved")?.blocker;
+    const blocker = firstUnresolved(facts);
     if (blocker) return blocker;
+    const inFlight = facts.find((fact) => fact.state === "resident" && fact.operation === "send");
+    if (inFlight) return commandBlocker(inFlight.candidate, binding, "old-outcome-unconfirmed");
     const create = facts.find((fact) => fact.candidate.linkedCreate);
     const currentBoot = (fact: (typeof facts)[number]) =>
       host.runtimeBootId !== undefined &&

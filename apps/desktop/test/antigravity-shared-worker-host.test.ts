@@ -7296,6 +7296,7 @@ it.each(
     "other-binding",
     "send-unknown",
     "send-wrong",
+    "send-without-terminal",
     "cleared",
   ].flatMap((kind) => ["hot", "cold", "history"].map((route) => ({ kind, route }))),
 )("R2 identity $kind $route", async ({ kind, route }) => {
@@ -7361,7 +7362,7 @@ it.each(
   if (kind === "other-workspace") extra(synth, { ...plain, workspaceId: "other" });
   if (kind === "other-binding") extra(synth, { ...unrelated, agyCreateSessionId: undefined });
   if (kind === "unrelated") extra(synth, unrelated);
-  if (kind === "send-wrong" || kind === "send-unknown") {
+  if (kind === "send-wrong" || kind === "send-unknown" || kind === "send-without-terminal") {
     const sent = await sendSharedFixture(f.web, sessionId);
     expect(sent.accepted).toBe(true);
     await f.finishTurn(sessionId);
@@ -7371,7 +7372,17 @@ it.each(
     const updated =
       kind === "send-wrong"
         ? { ...receipt, requestId: randomUUID() }
-        : { ...receipt, accepted: false, completed: false, controlOutcome: "unknown" };
+        : kind === "send-unknown"
+          ? { ...receipt, accepted: false, completed: false, controlOutcome: "unknown" }
+          : receipt;
+    if (kind === "send-without-terminal")
+      expect(
+        db
+          .prepare(
+            "UPDATE managed_commands SET evidence=json_remove(evidence,'$.agyPromptTerminal') WHERE request_id=?",
+          )
+          .run(sent.requestId).changes,
+      ).toBe(1);
     expect(
       db
         .prepare("UPDATE managed_commands SET result=? WHERE request_id=?")
@@ -7403,7 +7414,10 @@ it.each(
     route === "history" ? "read" : "send",
   );
   const strict = antigravityResumeBlocker(host, b, e.cliDatabaseIdentity);
-  expect(strict?.reason).toBe(block?.reason ?? "first-write-unverified");
+  expect(strict?.reason).toBe(
+    block?.reason ??
+      (kind === "send-without-terminal" ? "old-outcome-unconfirmed" : "first-write-unverified"),
+  );
   expect(f.writes).toHaveLength(start);
   expect(f.launches()).toBe(n);
   const ok =
@@ -7418,12 +7432,36 @@ it.each(
   const healthy = ["normal", "unrelated", "other-workspace", "other-binding", "cleared"].includes(
     kind,
   );
-  expect.soft(ok).toBe(healthy);
+  const residentAllowed = kind === "send-without-terminal" && route === "hot";
+  if (kind === "send-without-terminal") {
+    expect(block).toBeNull();
+    expect(gate).toMatchObject({
+      reason: "old-outcome-unconfirmed",
+      blockingRequestId: expect.any(String),
+    });
+    expect(diag.blockers).toEqual([]);
+    expect(
+      readAntigravityUpgradeBlockers(
+        host,
+        b,
+        { receiptDeviceId: deviceId },
+        { requestId: gate?.blockingRequestId },
+      ),
+    ).toMatchObject({
+      status: "readable",
+      blockers: [{ acceptance: "accepted", missing: expect.arrayContaining(["parent-terminal"]) }],
+    });
+  }
+  expect.soft(ok).toBe(healthy || residentAllowed);
   expect.soft(f.launches() - n).toBe(healthy && route !== "hot" ? 1 : 0);
-  expect.soft(frames).toBe(healthy ? (route === "hot" ? 1 : route === "cold" ? 5 : 3) : 0);
-  expect.soft(Boolean(block)).toBe(!healthy);
-  expect.soft(Boolean(gate)).toBe(!healthy);
-  expect(diag.blockers.length > 0).toBe(!healthy);
+  expect
+    .soft(frames)
+    .toBe(healthy || residentAllowed ? (route === "hot" ? 1 : route === "cold" ? 5 : 3) : 0);
+  if (kind !== "send-without-terminal") {
+    expect.soft(Boolean(block)).toBe(!healthy);
+    expect.soft(Boolean(gate)).toBe(!healthy);
+    expect(diag.blockers.length > 0).toBe(!healthy);
+  }
 });
 
 it.each(["single-zero", "second-origin", "other-origin", "two-zeros", "other-workspace"] as const)(
@@ -7807,6 +7845,12 @@ it.each(["allow_once", "reject_once", "retired lease"] as const)(
     if (kind === "retired lease") f.retireSlotLease();
     const start = f.writes.length,
       launches = f.launches();
+    if (kind === "reject_once") {
+      await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toBeInstanceOf(
+        ActiveTurnHistoryBusy,
+      );
+      expect(f.writes).toHaveLength(start);
+    }
     const result = await f.web.managedControl(request, false);
     if (kind === "reject_once") {
       expect(result).toMatchObject({ accepted: true });

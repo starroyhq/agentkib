@@ -730,7 +730,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       );
       if (this.#dispatchStore.appIdePresent(record.nativeId)) record.reloadBeforeNextTurn = true;
     } catch {
-      // Input already went out. Keep its receipt and reload native history before another turn.
       record.reloadBeforeNextTurn = true;
     }
   }
@@ -865,7 +864,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let target = settingsReadTarget;
     let residentVersion: AntigravityTrajectoryVersion | undefined;
     if (operation === "send") {
-      // Recheck resident authority after awaiting lead tools.
       target = attachment?.target;
       const resident = attachment?.target.residentSend;
       if (resident) {

@@ -44,6 +44,22 @@ export function hasPendingAntigravityRepair(dataDir: string, sessionId: string):
   );
 }
 
+export function antigravitySlotRepairsSettled(dataDir: string, slotId: string): boolean {
+  return (
+    withManagedLedgerReader(
+      dataDir,
+      (db) =>
+        !hasTable(db, "managed_antigravity_repairs_v1") ||
+        !db
+          .prepare(
+            "SELECT 1 FROM managed_antigravity_repairs_v1 WHERE slot_id=? AND state<>'settled' LIMIT 1",
+          )
+          .get(slotId),
+      "no-wait",
+    ) === true
+  );
+}
+
 export function readWorkerRestartWindow(
   database: DatabaseSync,
   sessionId: string,

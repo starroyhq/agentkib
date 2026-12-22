@@ -1059,7 +1059,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         beforeSharedStart: shared
           ? () => {
               authorizeAttachment();
-              this.#shared.assertSharedStartup(executable, binding, this.#dispatchStore);
+              this.#shared.assertSharedStartup(binding, this.#dispatchStore);
               if (attachmentAuthority) assertAntigravityBeforeWrite(attachmentAuthority);
             }
           : undefined,

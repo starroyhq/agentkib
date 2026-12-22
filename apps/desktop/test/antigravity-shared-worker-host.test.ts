@@ -5860,6 +5860,7 @@ it.each([
   "warm dispatch",
   "withdrawn during admission",
   "withdrawn before spawn",
+  "withdrawn before initialize",
   "close after first",
   "append after first",
   "replace after first",
@@ -5938,6 +5939,17 @@ it.each([
     const initialLeases = leases();
     if (scenario === "withdrawn before spawn")
       f.duringSpawn(() => worker.service.removeWorker(lead, sessionId));
+    if (scenario === "withdrawn before initialize") {
+      const initialize = AntigravityAcp.prototype.initialize;
+      const launches = f.launches();
+      const frames = f.writes.length;
+      vi.spyOn(AntigravityAcp.prototype, "initialize").mockImplementationOnce(function (...args) {
+        expect(f.launches() - launches).toBe(1);
+        expect(f.writes.slice(frames)).toEqual([]);
+        worker.service.removeWorker(lead, sessionId);
+        return initialize.apply(this, args);
+      });
+    }
     if (scenario === "other pending task") {
       const lane = worker.service.status(lead).lanes[0]!;
       worker.service.registry.rememberWorkerTask(lead, lane.id, randomUUID());
@@ -5967,6 +5979,7 @@ it.each([
         [
           "withdrawn during admission",
           "withdrawn before spawn",
+          "withdrawn before initialize",
           "replace after first",
           "other pending task",
         ].includes(scenario);
@@ -5980,7 +5993,7 @@ it.each([
         expect(reply).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
         if (scenario.startsWith("withdrawn")) {
           expect(reply.reason).toBe("worker-not-assigned");
-          expect(leases()).toEqual(initialLeases);
+          if (scenario !== "withdrawn before initialize") expect(leases()).toEqual(initialLeases);
         }
       }
     }
@@ -5996,6 +6009,235 @@ it.each([
       expect(f.launches()).toBe(launches);
       expect(f.writes.slice(start)).toEqual([]);
     }
+    if (scenario === "withdrawn before initialize") {
+      expect(f.launches() - launches).toBe(1);
+      expect(f.writes.slice(start)).toEqual([]);
+      expect(f.confirmExit()).toBe(true);
+      expect(leases()).toMatchObject([{ state: "retired" }]);
+    }
     if (peer) await f.finishTurn(peer);
+  },
+);
+
+function sharedSlotRows(f: ReturnType<typeof fixture>) {
+  const db = openManagedLedger(f.data)!;
+  try {
+    return {
+      leases: db.prepare("SELECT * FROM managed_shared_slot_leases").all(),
+      repairs: db.prepare("SELECT * FROM managed_antigravity_repairs_v1 ORDER BY id").all(),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+async function sendSharedFixture(web: WebReadRequests, sessionId: string) {
+  const live = await web.request({ operation: "live", sessionId, experimentalEnabled: true });
+  return web.managedControl({
+    operation: "send",
+    sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "Independent synthetic turn",
+  });
+}
+
+const sharedSlotColdCases = (["history", "send", "worker send"] as const).flatMap((operation) =>
+  (["closing", "attaching", "settled"] as const).map((repair) => ({ operation, repair })),
+);
+
+it.each([
+  ...sharedSlotColdCases,
+  { operation: "create", repair: "closing" },
+  { operation: "other slot history", repair: "settled" },
+  { operation: "warm history", repair: "closing" },
+  { operation: "warm send", repair: "closing" },
+  { operation: "warm worker send", repair: "closing" },
+  { operation: "repair appears before reservation", repair: "settled" },
+  { operation: "repair appears after spawn", repair: "settled" },
+] as const)(
+  "applies the physical slot repair fence only before reopening ($operation / $repair)",
+  async ({ operation, repair }) => {
+    const f = fixture();
+    const leadSend = operation.endsWith("worker send");
+    const aNative = randomUUID();
+    f.reuseNextNativeId(aNative);
+    if (leadSend) {
+      const send = AntigravityManagedRunner.prototype.send;
+      vi.spyOn(AntigravityManagedRunner.prototype, "send").mockImplementationOnce(function (
+        ...args
+      ) {
+        f.appendTrajectory(aNative);
+        return send.apply(this, args);
+      });
+    }
+    const created = await f.create();
+    const a = f.sessionForNative(aNative);
+    expect(created.accepted).toBe(!leadSend);
+    if (!leadSend) await f.finishTurn(a);
+    let web = f.web;
+    if (leadSend) {
+      await web.closeAsync();
+      expect(f.confirmExit()).toBe(true);
+      web = f.restartHost();
+      onTestFinished(() => web.closeAsync());
+    }
+    const create = () =>
+      web.sessionProviderCreate("antigravity", {
+        operation: "antigravity-create",
+        workspaceId,
+        deviceId,
+        requestId: randomUUID(),
+        prompt: "Synthetic neighbor",
+        model: "synthetic",
+        effort: "low",
+      });
+    const neighbor = await create();
+    expect(neighbor.accepted).toBe(true);
+    const b = String(neighbor.sessionId);
+    await f.finishTurn(b);
+    const worker = leadSend
+      ? await assignedWorker(f, a, new AsyncLocalStorage(), undefined, undefined, web)
+      : undefined;
+    if (worker)
+      worker.service.setWorkerRole("fixture-lead", a, {
+        label: "Synthetic",
+        description: "Fixture role",
+      });
+    f.appendTrajectory(f.nativeId(b));
+    const warm = operation.startsWith("warm ");
+    if (repair === "attaching")
+      f.duringResume((id) => {
+        if (id === f.nativeId(b)) {
+          expect(sharedSlotRows(f).repairs).toMatchObject([{ session_id: b, state: "attaching" }]);
+          expect(f.confirmExit()).toBe(true);
+        }
+      });
+    const closing = f.holdNextClose();
+    const pending = sendSharedFixture(web, b);
+    const release = await closing;
+    expect(sharedSlotRows(f).repairs).toMatchObject([{ session_id: b, state: "closing" }]);
+    try {
+      if (!warm) {
+        if (repair === "closing") expect(f.confirmExit()).toBe(true);
+        else release();
+        expect(await pending).toMatchObject({ accepted: repair === "settled" });
+        if (repair === "settled") {
+          await f.finishTurn(b);
+          expect(f.confirmExit()).toBe(true);
+        }
+      }
+      if (operation === "other slot history") {
+        const db = openManagedLedger(f.data)!;
+        try {
+          expect(
+            db
+              .prepare(
+                "INSERT INTO managed_antigravity_repairs_v1 " +
+                  "SELECT ?,?, ?, binding_host_id,binding_created_at,?,lease_epoch," +
+                  "host_instance_id,attempted_at,'closing' FROM managed_antigravity_repairs_v1 WHERE session_id=?",
+              )
+              .run(randomUUID(), randomUUID(), randomUUID(), randomUUID(), b).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+      }
+      const before = sharedSlotRows(f);
+      expect(before.repairs).toContainEqual(
+        expect.objectContaining({ session_id: b, state: repair }),
+      );
+      const start = f.writes.length;
+      const launches = f.launches();
+      const history = operation.endsWith("history");
+      const afterSpawn = operation === "repair appears after spawn";
+      const beforeReservation = operation === "repair appears before reservation";
+      const exposePendingRepair = () => {
+        const db = openManagedLedger(f.data)!;
+        try {
+          expect(
+            db
+              .prepare(
+                "UPDATE managed_antigravity_repairs_v1 SET state='attaching' WHERE session_id=?",
+              )
+              .run(b).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+      };
+      if (beforeReservation) f.duringSpawn(exposePendingRepair);
+      if (afterSpawn) {
+        const initialize = AntigravityAcp.prototype.initialize;
+        vi.spyOn(AntigravityAcp.prototype, "initialize").mockImplementationOnce(function (...args) {
+          expect(f.launches() - launches).toBe(1);
+          expect(f.writes.slice(start)).toEqual([]);
+          exposePendingRepair();
+          return initialize.apply(this, args);
+        });
+      }
+      const blocked = !warm && (repair !== "settled" || beforeReservation || afterSpawn);
+      if (history) {
+        const result = f.readers.events({ sessionId: a, limit: 10 });
+        if (blocked) await expect(result).rejects.toThrow("control-outcome-unconfirmed");
+        else
+          await expect(result).resolves.toMatchObject({
+            events: [{ content: "Stored shared reply" }],
+          });
+      } else {
+        const result = await (worker
+          ? worker.send()
+          : operation === "create"
+            ? create()
+            : sendSharedFixture(web, a));
+        if (blocked)
+          expect(result).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "control-outcome-unconfirmed",
+          });
+        else {
+          expect(result).toMatchObject({ accepted: true });
+          await f.finishTurn(a);
+        }
+      }
+      expect(f.launches() - launches).toBe(warm || (blocked && !afterSpawn) ? 0 : 1);
+      const methods = f.writes.slice(start).map(({ method }) => method);
+      if (blocked) expect(methods).toEqual([]);
+      else if (history)
+        expect(methods).toEqual(
+          warm
+            ? ["session/close", "session/load", "session/close", "session/resume"]
+            : ["initialize", "session/load", "session/close"],
+        );
+      else
+        expect(methods).toEqual(
+          warm && !leadSend
+            ? ["session/prompt"]
+            : [
+                ...(!warm ? ["initialize"] : []),
+                "session/resume",
+                "session/set_config_option",
+                "session/set_config_option",
+                "session/prompt",
+              ],
+        );
+      if (beforeReservation || afterSpawn)
+        expect(sharedSlotRows(f).repairs).toMatchObject([{ session_id: b, state: "attaching" }]);
+      else expect(sharedSlotRows(f).repairs).toEqual(before.repairs);
+      if (warm || (blocked && !afterSpawn)) expect(sharedSlotRows(f).leases).toEqual(before.leases);
+      if (afterSpawn) {
+        expect(f.confirmExit()).toBe(true);
+        expect(sharedSlotRows(f).leases).toMatchObject([{ state: "retired" }]);
+      }
+    } finally {
+      if (warm) {
+        release();
+        if ((await pending).accepted) await f.finishTurn(b);
+      }
+    }
   },
 );

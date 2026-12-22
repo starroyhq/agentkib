@@ -17,6 +17,7 @@ import {
   reusableSharedSlot,
   type SharedSlotLeaseHandle,
 } from "../../sessions/shared-slot-leases";
+import { antigravitySlotRepairsSettled } from "../../sessions/worker-restart-budget";
 import {
   AcpUndispatchedError,
   type AcpEvent,
@@ -125,6 +126,7 @@ type Connection = {
   earlyReplies: Map<AcpId, AcpEvent>;
   operations: number;
   onClosed: Set<() => void>;
+  ready: boolean;
   closing: boolean;
 };
 
@@ -293,11 +295,11 @@ export class AntigravitySharedProcess {
     });
   }
 
-  /** The current transport must still hold its exact persisted lease. */
+  /** Only a completed handshake with the exact persisted lease proves a hot connection. */
   hasVerifiedTransport(slotId: string | null): boolean {
     const current = this.#current;
     return (
-      !!current &&
+      !!current?.ready &&
       current.lease.slotId === slotId &&
       !current.closing &&
       current.client.transportOpen &&
@@ -731,10 +733,15 @@ export class AntigravitySharedProcess {
     if (this.#uncertain === "retirement")
       throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
     if (this.#uncertain === "cleanup") throw unavailable();
-    if (this.#starting) return this.#starting;
+    if (this.#starting) {
+      const connection = await this.#starting;
+      this.#assertAttachmentLease(connection);
+      return connection;
+    }
     if (this.#current) {
       if (this.#current.closing) throw new AntigravityDispatchRefusal("connection-closing");
       if (!this.#current.client.transportOpen) throw unavailable();
+      this.#assertAttachmentLease(this.#current);
       return this.#current;
     }
     beforeStart?.();
@@ -843,7 +850,22 @@ export class AntigravitySharedProcess {
       }
       const reusable = reusableSharedSlot(dataDir, authBase, bindingHostId);
       if (expectedSlot !== undefined && reusable !== expectedSlot) throw unavailable();
-      beforeStart?.();
+      const verifySlotRepairs = () => {
+        if (!reusable) return;
+        // Opening the old slot can affect its other sessions before any target frame.
+        try {
+          if (antigravitySlotRepairsSettled(dataDir, reusable)) return;
+        } catch {
+          // Unreadable repair evidence cannot establish a clean slot.
+        }
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
+      };
+      const verifyStart = () => {
+        assertCurrent?.();
+        verifySlotRepairs();
+        beforeStart?.();
+      };
+      verifyStart();
       if (previous?.state === "intent")
         throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
       if (previous?.process) {
@@ -890,8 +912,7 @@ export class AntigravitySharedProcess {
       const attemptStarted = performance.now();
       const reserveBeforeSpawn = () => {
         this.#stopping.signal.throwIfAborted();
-        assertCurrent?.();
-        beforeStart?.();
+        verifyStart();
         const reservation = beginSharedSlotLease(
           dataDir,
           { authBase, bindingHostId, slotId, hostInstanceId },
@@ -937,6 +958,7 @@ export class AntigravitySharedProcess {
         earlyReplies: new Map(),
         operations: 0,
         onClosed: new Set(),
+        ready: false,
         closing: false,
       };
       this.#current = connection;
@@ -963,7 +985,7 @@ export class AntigravitySharedProcess {
       leaseProcess = { pid, pgid: observed.pgid, startTime: observed.startTime };
       state = "active";
       this.#stopping.signal.throwIfAborted();
-      const ready = await client.initialize(beforeStart);
+      const ready = await client.initialize(verifyStart);
       const event = await client.nextEvent();
       if (event?.type !== "response" || event.id !== ready || event.error) throw unavailable();
       cliVersion = verifyAcpControlIdentity(event.result);
@@ -974,6 +996,7 @@ export class AntigravitySharedProcess {
         cliVersion,
       );
       if (!client.supportsSharedLifecycle()) throw unavailable();
+      connection.ready = true;
       void this.#readEvents(connection);
       return connection;
     } catch (error) {

@@ -89,13 +89,7 @@ export class AntigravitySharedBindings {
   }
 
   /** Starting an existing physical slot requires every bound neighbor to be settled. */
-  assertSharedStartup(
-    executable: string,
-    binding: ManagedBinding,
-    dispatchStore: AntigravityDispatchStore,
-  ) {
-    const owner = this.connection(executable, binding, "existing")?.owner;
-    if (owner?.hasVerifiedTransport(binding.slotId)) return;
+  assertSharedStartup(binding: ManagedBinding, dispatchStore: AntigravityDispatchStore) {
     const neighbors = readActiveAntigravitySlotBindings(this.host.dataDir, binding);
     for (const neighbor of neighbors) {
       assertAntigravityUpgradeAdmission(this.host, neighbor);

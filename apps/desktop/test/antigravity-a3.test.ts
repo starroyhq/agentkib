@@ -1,9 +1,10 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -105,6 +106,8 @@ function acpPeer(
   loadHistory = false,
   listSessions?: (cwd: unknown) => View[] | { error: NonNullable<Frame["error"]> },
   resumeError?: () => Frame["error"],
+  capabilities?: { loadSession: boolean; resume: boolean },
+  onFrame?: (frame: Frame) => void,
 ) {
   const config = { ...nativeConfig };
   const configOptions = () =>
@@ -134,6 +137,7 @@ function acpPeer(
       const frame = JSON.parse(buffered.slice(0, end)) as Frame;
       buffered = buffered.slice(end + 1);
       frames.push(frame);
+      onFrame?.(frame);
       events.emit("message", frame);
       if (frame.method === "initialize")
         send({
@@ -142,8 +146,11 @@ function acpPeer(
             protocolVersion: 1,
             agentInfo: { name: "Antigravity ACP Server", version: "1.5.14" },
             agentCapabilities: {
-              sessionCapabilities: { resume: {}, ...(listSessions && { list: {} }) },
-              loadSession: loadHistory || !!listSessions,
+              sessionCapabilities: {
+                ...(capabilities?.resume !== false && { resume: {} }),
+                ...(listSessions && { list: {} }),
+              },
+              loadSession: capabilities?.loadSession ?? (loadHistory || !!listSessions),
             },
           },
         });
@@ -310,18 +317,23 @@ async function fixture(
   let useNativeResolution = false;
   let listSessions: Parameters<typeof acpPeer>[4];
   const resolveNative = readers.resolve.bind(readers);
-  vi.spyOn(readers, "resolve").mockImplementation(async (id) => {
-    if (useNativeResolution) return resolveNative(id);
+  vi.spyOn(readers, "resolve").mockImplementation(async (id, completeSource) => {
+    if (useNativeResolution) return resolveNative(id, completeSource);
     const native = natives[ids.indexOf(id)];
     const summary = store.sessions.get(id);
     if (!native || !summary) throw new Error("unknown fixture session");
     return { summary, native, workspace };
   });
   const peers: Peer[] = [];
+  const wire: string[] = [];
+  let directoryCapabilities: Parameters<typeof acpPeer>[6];
+  let controlCapabilities: Parameters<typeof acpPeer>[6];
   const nativeConfig: Record<string, string> = { model: "native-model", mode: "request-review" };
   let afterConfigure: Parameters<typeof acpPeer>[2];
   let resumeFailure: Frame["error"];
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
+    const role = options?.deadline === undefined ? "target" : "directory";
+    wire.push(`start:${role}`);
     const peer = acpPeer(
       options,
       nativeConfig,
@@ -329,6 +341,10 @@ async function fixture(
       loadHistory,
       options?.deadline === undefined ? undefined : listSessions,
       () => resumeFailure,
+      role === "directory" ? directoryCapabilities : controlCapabilities,
+      ({ method }) => {
+        if (method) wire.push(`${role}:${method}`);
+      },
     );
     peers.push(peer);
     return peer.client;
@@ -491,8 +507,15 @@ async function fixture(
         executable,
         args: ["acp"],
       });
-      listSessions = (cwd) => (cwd === workspace ? [{ sessionId: "test-worker", cwd }] : []);
+      listSessions = (cwd) => (cwd === workspace ? [{ sessionId: workerRef, cwd }] : []);
       return {
+        setCapabilities: (
+          list: typeof directoryCapabilities,
+          target?: typeof controlCapabilities,
+        ) => {
+          directoryCapabilities = list;
+          controlCapabilities = target;
+        },
         setListing: (list: typeof listSessions) => {
           listSessions = list;
         },
@@ -517,6 +540,7 @@ async function fixture(
     workerId,
     makeRuntime,
     peers,
+    wire,
     outsideWriter,
     peer: (native: string) => peers.findLast((item) => item.sessionId() === native)!,
   };
@@ -2751,36 +2775,199 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(list).toHaveBeenCalledOnce();
   });
 
-  it.each(["empty", "partial", "neighbor", "error", "App with the same ID"] as const)(
-    "does not reattach an unbound settings target after a database change with %s directory evidence",
-    async (scenario) => {
-      const f = await fixture();
-      const directory = await f.useDirectoryPeer();
-      const run = f.makeRuntime("settings-database-source");
-      const settings = () =>
-        run.web.sessionProviderSettingsState({
-          operation: "settings-state",
-          sessionId: f.workerId,
-        });
-      expect(await settings()).toMatchObject({ available: true });
-      const written = () => f.peers.flatMap(({ frames }) => frames.map(({ method }) => method));
-      const before = written().length;
-      expect(await settings()).toMatchObject({ available: true });
-      expect(written().slice(before)).toEqual([]);
+  const queryFrames = ["start:directory", "directory:initialize", "directory:session/list"];
+  const attachFrames = [
+    "start:target",
+    "target:initialize",
+    "target:session/resume",
+    "target:session/set_config_option",
+    "target:session/set_config_option",
+  ];
 
-      f.updateCliVersion("new-file-stat", "different-database");
+  async function settingsSourceFixture() {
+    const nativeId = randomUUID();
+    const f = await fixture({ offlineLead: true, workerRef: nativeId });
+    f.trajectory.mockRestore();
+    const directory = await f.useDirectoryPeer();
+    const root = join(f.root, ".gemini", "antigravity-cli", "conversations");
+    const file = join(root, nativeId + ".db");
+    await mkdir(root, { recursive: true });
+    let replacements = 0;
+    const replace = async () => {
+      if (replacements) await rename(file, join(root, `previous-${replacements}.db`));
+      replacements++;
+      const db = new DatabaseSync(file);
+      try {
+        db.exec("CREATE TABLE fixture(id INTEGER)");
+      } finally {
+        db.close();
+      }
+      return new AntigravityLocalStore({ HOME: f.root }).trajectoryVersion(nativeId);
+    };
+    const firstSource = await replace();
+    const sibling = async (source: "app" | "ide") => {
+      const folder = join(
+        f.root,
+        ".gemini",
+        source === "app" ? "antigravity" : "antigravity-ide",
+        "conversations",
+      );
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, nativeId + ".pb"), "fixture read-only trajectory");
+    };
+    const run = f.makeRuntime("settings-database-source");
+    const settings = (runtime = run) =>
+      runtime.web.sessionProviderSettingsState({
+        operation: "settings-state",
+        sessionId: f.workerId,
+      });
+    const first = await settings();
+    expect(first.available).toBe(true);
+    expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+    f.wire.length = 0;
+    expect(await settings()).toEqual(first);
+    expect(f.wire).toEqual([]);
+    return { f, run, settings, first, directory, nativeId, firstSource, replace, sibling };
+  }
+
+  it.each([
+    "empty",
+    "partial with target",
+    "neighbor",
+    "error",
+    "App",
+    "IDE",
+    "metadata",
+    "metadata without resume",
+  ] as const)(
+    "refuses unbound reattachment before target startup with %s directory evidence",
+    async (scenario) => {
+      const { f, settings, directory, nativeId, firstSource, replace, sibling } =
+        await settingsSourceFixture();
+      const replacement = await replace();
+      expect(replacement.cliDatabaseIdentity).not.toBe(firstSource.cliDatabaseIdentity);
+      if (scenario === "App" || scenario === "IDE")
+        await sibling(scenario === "App" ? "app" : "ide");
+      if (scenario.startsWith("metadata"))
+        directory.setCapabilities(
+          { loadSession: false, resume: true },
+          { loadSession: false, resume: scenario === "metadata" },
+        );
+      const listed = vi.spyOn(AntigravitySessions.prototype, "list");
       directory.setListing((cwd) => {
         if (scenario === "error") return { error: { code: -32603, message: "Fixture error" } };
-        if (scenario === "partial") return [{ sessionId: "test-worker", cwd: null }];
-        if (scenario === "neighbor") return [{ sessionId: "another-cli-session", cwd }];
-        if (scenario === "App with the same ID")
-          return [{ sessionId: "antigravity-local-v1-app-test-worker", cwd }];
+        if (scenario === "partial with target") return [{ sessionId: nativeId, cwd }, { cwd }];
+        if (scenario === "neighbor") return [{ sessionId: randomUUID(), cwd }];
+        if (scenario.startsWith("metadata")) return [{ sessionId: nativeId, cwd }];
         return [];
       });
 
-      expect(await settings()).toMatchObject({ available: false });
-      expect(written().slice(before)).toEqual(["initialize", "session/list"]);
-      expect(f.peers.filter(({ sessionId }) => sessionId() === "test-worker")).toHaveLength(1);
+      const starts = f.peers.length;
+      const result = await settings();
+      if (scenario === "partial with target")
+        await expect(listed.mock.results[0]?.value).resolves.toMatchObject({
+          incomplete: true,
+          sessions: [{ native_ref: nativeId, availability: "readable" }],
+          issues: [{ scope: "workspace" }],
+        });
+      if (scenario.startsWith("metadata"))
+        await expect(listed.mock.results[0]?.value).resolves.toMatchObject({
+          incomplete: false,
+          sessions: [{ native_ref: nativeId, availability: "metadata-only" }],
+        });
+      expect.soft(result.available).toBe(false);
+      if (scenario === "App" || scenario === "IDE") {
+        expect(result.reason).toBe("session-read-only");
+        expect(f.wire).toEqual([]);
+        expect(f.peers).toHaveLength(starts);
+      } else {
+        expect.soft(f.wire).toEqual(queryFrames);
+        expect(f.peers).toHaveLength(starts + 1);
+      }
+    },
+  );
+
+  it.each(["healthy", "swapped", "swapped without hint", "App appeared"] as const)(
+    "holds startup until the original unbound directory proof is delivered: %s",
+    async (scenario) => {
+      const { f, settings, directory, nativeId, first, firstSource, replace, sibling } =
+        await settingsSourceFixture();
+      const replacement = await replace();
+      expect(replacement.cliDatabaseIdentity).not.toBe(firstSource.cliDatabaseIdentity);
+      if (scenario.endsWith("without hint"))
+        vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      const probeStarted = Promise.withResolvers<void>();
+      const writable = Promise.withResolvers<null>();
+      f.outsideWriter.mockImplementationOnce(() => {
+        probeStarted.resolve();
+        return writable.promise;
+      });
+      const listed = Promise.withResolvers<void>();
+      const deliver = Promise.withResolvers<void>();
+      const list = AntigravitySessions.prototype.list;
+      vi.spyOn(AntigravitySessions.prototype, "list").mockImplementationOnce(async function (
+        ...args
+      ) {
+        const response = await list.apply(this, args);
+        expect(response).toMatchObject({ incomplete: false, sessions: [{ native_ref: nativeId }] });
+        listed.resolve();
+        await deliver.promise;
+        return response;
+      });
+      const starts = f.peers.length;
+      const pending = settings();
+      try {
+        await probeStarted.promise;
+        expect(f.wire).toEqual([]);
+        expect(f.peers).toHaveLength(starts);
+        writable.resolve(null);
+        await listed.promise;
+        expect(f.wire).toEqual(queryFrames);
+        expect(f.peers).toHaveLength(starts + 1);
+        if (scenario.startsWith("swapped")) {
+          const latest = await replace();
+          expect(latest.cliDatabaseIdentity).not.toBe(replacement.cliDatabaseIdentity);
+          directory.setListing(() => []);
+        } else if (scenario === "App appeared") await sibling("app");
+      } finally {
+        writable.resolve(null);
+        deliver.resolve();
+      }
+      const result = await pending;
+      if (scenario === "healthy") {
+        expect(result.available).toBe(true);
+        expect(result.settingsScope).not.toBe(first.settingsScope);
+        expect(f.wire).toEqual([...queryFrames, ...attachFrames]);
+        expect(f.peers).toHaveLength(starts + 2);
+      } else {
+        expect.soft(result.available).toBe(false);
+        expect.soft(f.wire).toEqual(queryFrames);
+        expect(f.peers).toHaveLength(starts + 1);
+      }
+    },
+  );
+
+  it.each(["warm", "cold with target", "cold with empty directory", "cold without hint"] as const)(
+    "observes worker settings without starting ACP: %s",
+    async (scenario) => {
+      const { f, run, nativeId, directory, replace } = await settingsSourceFixture();
+      let runtime = run;
+      if (scenario.startsWith("cold")) {
+        await run.close();
+        await replace();
+        runtime = f.makeRuntime("cold-settings-observation");
+      }
+      if (scenario.endsWith("without hint"))
+        vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      directory.setListing((cwd) =>
+        scenario.endsWith("empty directory") ? [] : [{ sessionId: nativeId, cwd }],
+      );
+      const starts = f.peers.length;
+      const result = await runtime.web.workerSettingsObservation(f.workerId, "antigravity");
+      if (scenario === "warm") expect(result).toMatchObject({ current: { model: "native-model" } });
+      else expect(result).toMatchObject({ available: false });
+      expect(f.wire).toEqual([]);
+      expect(f.peers).toHaveLength(starts);
     },
   );
 
@@ -2796,7 +2983,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(await run.direct(f.workerId, "settings", { permissionMode: "plan" })).toMatchObject({
       accepted: true,
     });
-    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledOnce();
     list.mockClear();
     expect(await run.direct(f.workerId, "send", { text: "proven write" })).toMatchObject({
       accepted: true,

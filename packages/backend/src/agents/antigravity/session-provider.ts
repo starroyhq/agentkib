@@ -332,16 +332,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     };
   }
 
-  workerSettingsObservation(sessionId: string): Promise<Record<string, unknown>> {
-    return this.#targets.read(sessionId, false, (target) => {
-      const runner = readableRunner(
-        target.residentRead ?? this.#attachments.get(sessionId),
-        target,
-      );
-      if (runner) return projectAntigravitySettings(runner);
-      const saved = this.#settings.saved(target.nativeId);
-      return { available: false, selected: { model: saved.model, effort: saved.thought_level } };
-    });
+  async workerSettingsObservation(sessionId: string): Promise<Record<string, unknown>> {
+    const observed = await this.#targets.observeSettings(sessionId).catch(() => undefined);
+    if (observed?.runner) return projectAntigravitySettings(observed.runner);
+    const saved = observed && this.#settings.saved(observed.nativeId);
+    return { available: false, selected: { model: saved?.model, effort: saved?.thought_level } };
   }
 
   /**
@@ -858,7 +853,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     sessionId: string,
     operation: AntigravityControl["operation"],
     attachment?: ControlAttachment,
-    settingsReadTarget?: AntigravityTarget,
+    settingsReadTarget?: LookupTarget,
     passiveRead = false,
   ): Promise<AntigravityRunnerRecord> {
     const leadTools = this.leadCapable(sessionId)
@@ -866,7 +861,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       : null;
     const leadUrl = leadTools?.url ?? null;
     if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
-    let target = settingsReadTarget;
+    let target = settingsReadTarget ?? (operation === "settings" ? attachment?.target : undefined);
     let residentVersion: AntigravityTrajectoryVersion | undefined;
     if (operation === "send") {
       target = attachment?.target;
@@ -1061,7 +1056,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               if (attachmentAuthority) assertAntigravityBeforeWrite(attachmentAuthority);
             }
           : undefined,
-        verifyManagedWrite: target.binding ? verifyManagedWrite : undefined,
+        beforeNativeStart: !binding && attachmentVersion ? verifyAttachment : undefined,
+        verifyManagedWrite: binding ? verifyManagedWrite : attachmentVersion && verifyAttachment,
         canRetireForLogin: () =>
           this.#attachments.get(sessionId) === record &&
           record !== undefined &&

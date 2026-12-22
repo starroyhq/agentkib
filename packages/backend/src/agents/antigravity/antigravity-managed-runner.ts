@@ -92,6 +92,7 @@ function acpIdText(value: AcpId): string {
 
 export type AntigravityAttachOptions = {
   launchRevision?(): number | undefined;
+  beforeNativeStart?(): void;
   beforeAttach?(): Promise<void>;
   beforeConfigure?(sessionId: string): Promise<void>;
   verifyManagedWrite?(operation: "attach" | "settings"): void;
@@ -207,19 +208,15 @@ export class AntigravityManagedRunner {
       );
     const deadline = performance.now() + ATTACH_TIMEOUT_MS;
     let retire: (() => (() => void) | undefined) | undefined;
-    const client = AcpClient.spawn(
-      await prepareAntigravityControlLaunch(executable, options.launchRevision, env),
-      antigravityAcpArgs(executable),
-      workspace,
-      env,
-      {
-        timeout: ATTACH_TIMEOUT_MS,
-        traceRequest: traceAntigravityFrame,
-        version: "0.15.1",
-        beforeLoginRetirement: () => retire?.(),
-        afterExit: options.lease?.release,
-      },
-    );
+    const ticket = await prepareAntigravityControlLaunch(executable, options.launchRevision, env);
+    options.beforeNativeStart?.();
+    const client = AcpClient.spawn(ticket, antigravityAcpArgs(executable), workspace, env, {
+      timeout: ATTACH_TIMEOUT_MS,
+      traceRequest: traceAntigravityFrame,
+      version: "0.15.1",
+      beforeLoginRetirement: () => retire?.(),
+      afterExit: options.lease?.release,
+    });
     options.lease?.transfer();
     const runner = new AntigravityManagedRunner(
       client,
@@ -232,7 +229,7 @@ export class AntigravityManagedRunner {
     // Replacing a retired transport must not make an old control revision current again.
     runner.#revision = initialRevision;
     try {
-      const initialize = await client.initialize();
+      const initialize = await client.initialize(options.beforeNativeStart);
       const initialized = await runner.#waitForResponse(initialize, "initialize", deadline);
       verifyAcpControlIdentity(initialized);
       runner.#cli =

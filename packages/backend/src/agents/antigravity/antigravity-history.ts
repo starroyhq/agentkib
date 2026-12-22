@@ -264,6 +264,10 @@ export class AntigravityHistory {
       [record.id, current, antigravityLocalRef(previousSurface, record.id)].find(matches) ?? current
     );
   }
+  cliTrajectoryRef(matches: (nativeRef: string) => boolean) {
+    return this.#local.cliTrajectoryRef(matches);
+  }
+
   isAppIdeReference(ref: string): boolean {
     return (
       ref.startsWith(PREFIX) ||

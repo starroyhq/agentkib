@@ -895,7 +895,13 @@ export class SessionReaders {
       }
     }
   }
-  async resolve(id: string) {
+  antigravityCliTrajectoryRef(id: string) {
+    const salt = this.store.identitySalt();
+    return this.#antigravity.cliTrajectoryRef(
+      (nativeRef) => sessionIdentity(salt, "antigravity", nativeRef) === id,
+    );
+  }
+  async resolve(id: string, requireCompleteSource = false) {
     const summary = this.store.get(id);
     if (!summary) throw new Error("Conversation metadata is no longer available");
     const agent = summary.agent;
@@ -948,6 +954,8 @@ export class SessionReaders {
     }
     verifyIndexedBinding(workspace);
     const native = listing.sessions.find((candidate) => matches(candidate.native_ref));
+    if (requireCompleteSource && listing.incomplete)
+      throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
     if (!native) {
       if (!antigravity) throw new Error("Conversation transcript is no longer available");
       if (!("localOnly" in listing) && !this.#antigravity.canReadAcp)

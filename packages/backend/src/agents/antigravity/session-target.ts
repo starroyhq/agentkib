@@ -452,9 +452,17 @@ export class AntigravityTargets {
   async lookup(
     sessionId: string,
     allowActiveRunner = false,
-    purpose: "read" | "read-refresh" | "send" | "send-reload" | "control" = "control",
+    purpose:
+      | "read"
+      | "read-refresh"
+      | "settings"
+      | "settings-refresh"
+      | "send"
+      | "send-reload"
+      | "control" = "control",
   ): Promise<LookupTarget> {
-    const read = purpose === "read" || purpose === "read-refresh";
+    const observing = purpose === "read" || purpose === "read-refresh";
+    const read = observing || purpose === "settings" || purpose === "settings-refresh";
     if (!this.checks.enabled()) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (
       process.platform !== "darwin" &&
@@ -511,14 +519,17 @@ export class AntigravityTargets {
     )
       return read ? { ...resident, residentRead: resident, activeRead: true } : resident;
     await this.checks.checkWritable(binding, check);
-    const hintedVersion =
-      hint && !bound ? this.checks.checkTrajectory(hint, undefined, check) : undefined;
+    const candidate = bound
+      ? undefined
+      : (hint ??
+        (observing ? undefined : this.host.sessions.antigravityCliTrajectoryRef(sessionId)));
+    const version = candidate && this.checks.checkTrajectory(candidate, undefined, check);
     if (purpose === "send" && resident && this.canReuseForSend(sessionId, resident)) {
       traceAntigravityAdmission({ stage: "runner-path", result: "resident", check }, started);
       return { ...resident, residentSend: resident };
     }
     if (
-      purpose === "read" &&
+      (purpose === "read" || purpose === "settings") &&
       resident?.runner.connected &&
       resident.runner.client.transportOpen &&
       resident.runner.snapshot().status !== "failed" &&
@@ -546,7 +557,7 @@ export class AntigravityTargets {
       return { ...bound, attachmentVersion };
     }
     // Compatibility: unbound default sessions still require the native directory.
-    const resolved = await this.host.sessions.resolve(sessionId);
+    const resolved = await this.host.sessions.resolve(sessionId, !observing);
     if (resolved.native.agent !== "antigravity") throw new Error("session-not-antigravity");
     if (resolved.native.native_ref.startsWith("antigravity-local-v1-"))
       throw new Error("session-read-only");
@@ -563,18 +574,18 @@ export class AntigravityTargets {
       catalogWorkspace: this.catalogWorkspace(sessionId),
     };
     this.verifyBinding(sessionId, target, check);
-    if (purpose !== "send" && purpose !== "send-reload") {
-      if (nativeId !== hint) this.checks.checkTrajectory(nativeId, undefined, check);
+    if (observing) {
+      if (!version) this.checks.checkTrajectory(nativeId, undefined, check);
       return target;
     }
+    if (resolved.native.availability !== "readable") throw new Error("session-read-only");
+    if (!candidate || candidate !== nativeId || !version)
+      throw new AcpUndispatchedError("session-unavailable");
     const attachmentVersion = this.checks.checkTrajectory(nativeId, undefined, check);
-    if (nativeId === hint && hintedVersion)
-      traceAntigravityStoreCheck(hintedVersion, attachmentVersion, check);
+    traceAntigravityStoreCheck(version, attachmentVersion, check);
     if (
-      nativeId === hint &&
-      hintedVersion &&
-      (attachmentVersion.cliDatabaseIdentity !== hintedVersion.cliDatabaseIdentity ||
-        attachmentVersion.cli !== hintedVersion.cli)
+      attachmentVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
+      attachmentVersion.cli !== version.cli
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
     return { ...target, attachmentVersion };
@@ -636,6 +647,48 @@ export class AntigravityTargets {
     }
   }
 
+  async observeSettings(sessionId: string) {
+    const check = "initial-live";
+    const summary = this.host.store.sessions.get(sessionId);
+    if (
+      !this.checks.enabled() ||
+      summary?.agent !== "antigravity" ||
+      summary.availability !== "readable"
+    )
+      return;
+    const binding = this.#managedBinding(sessionId, check);
+    const resident = this.checks.runner(sessionId);
+    const hint = this.host.store.sessions.nativeRefHint(sessionId);
+    const nativeId = binding?.nativeId ?? hint ?? resident?.nativeId;
+    if (!nativeId || this.host.sessions.antigravityIsAppIdeReference(nativeId)) return;
+    const registeredWorkspace = this.#registeredWorkspace(summary.workspace_id, check);
+    const target = binding
+      ? this.#boundTarget(binding, check)
+      : (resident ?? {
+          nativeId,
+          workspaceId: summary.workspace_id,
+          workspace: this.catalogWorkspace(sessionId) ?? registeredWorkspace,
+          registeredWorkspace,
+          catalogWorkspace: this.catalogWorkspace(sessionId),
+        });
+    await this.checks.checkWritable(binding, check);
+    if (!this.checks.enabled()) return;
+    this.verifyBinding(sessionId, target, check);
+    const version = this.checks.checkTrajectory(nativeId, binding, check);
+    if (
+      resident &&
+      this.checks.runner(sessionId) === resident &&
+      resident.launchRevision === this.host.launchRevision?.() &&
+      version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity
+    ) {
+      const runner = readableRunner(resident, target);
+      if (runner) return { nativeId, runner };
+    }
+    // Saved values alone do not carry a physical source through a cold attach.
+    if (resident?.idleCliVersion.cliDatabaseIdentity === version.cliDatabaseIdentity)
+      return { nativeId };
+  }
+
   async readSettings(
     sessionId: string,
     connect: (target?: LookupTarget) => Promise<AntigravityRunnerRecord>,
@@ -652,10 +705,10 @@ export class AntigravityTargets {
       // A stale resident cannot provide fresh source authority for an independent ACP reconnect.
       if (target.binding?.storageScope === "shared-slot")
         throw new AcpUndispatchedError("session-open-elsewhere");
-      return connect();
+      return this.lookup(sessionId, false, "settings-refresh").then(connect);
     };
     try {
-      return await this.read(sessionId, false, read);
+      return await this.read(sessionId, false, read, "settings");
     } catch (error) {
       if (!(error instanceof AntigravityHistoryBusy)) throw error;
       // History borrows the native session until close or restoration. Revalidate once afterwards.
@@ -666,7 +719,7 @@ export class AntigravityTargets {
         // after the same fresh target checks as a completed history reload.
         if (!(failure instanceof ActiveTurnHistoryBusy)) throw failure;
       }
-      return this.read(sessionId, false, read);
+      return this.read(sessionId, false, read, "settings");
     }
   }
 
@@ -686,8 +739,9 @@ export class AntigravityTargets {
     sessionId: string,
     allowActiveRunner: boolean,
     use: (target: LookupTarget) => T | Promise<T>,
+    purpose: "read" | "settings" = "read",
   ): Promise<T> {
-    let target = await this.lookup(sessionId, allowActiveRunner, "read");
+    let target = await this.lookup(sessionId, allowActiveRunner, purpose);
     const resident = target.residentRead;
     if (resident) {
       const current = this.#readInitialCatalogRow(sessionId, false);
@@ -704,7 +758,11 @@ export class AntigravityTargets {
         !this.#residentWithinRegisteredWorkspace(target)
       ) {
         // Use fresh directory evidence after invalidating a resident read.
-        target = await this.lookup(sessionId, false, "read-refresh");
+        target = await this.lookup(
+          sessionId,
+          false,
+          purpose === "settings" ? "settings-refresh" : "read-refresh",
+        );
       }
     }
     if (target.binding) this.verifyBinding(sessionId, target, "initial-live");

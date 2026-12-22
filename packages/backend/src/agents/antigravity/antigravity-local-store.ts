@@ -10,6 +10,7 @@ import {
   constants,
   fstatSync,
   lstatSync,
+  opendirSync,
   openSync,
   readSync,
   realpathSync,
@@ -369,6 +370,34 @@ export class AntigravityLocalStore {
       return version;
     } finally {
       source.db.close();
+    }
+  }
+
+  /** Recover a cold target's identifier without trusting the contents of its trajectory. */
+  cliTrajectoryRef(matches: (nativeRef: string) => boolean): string | undefined {
+    const root = this.#cliRoot();
+    const directory = root && path.join(root, "conversations");
+    if (!directory) return;
+    let entries;
+    try {
+      const info = lstatSync(directory);
+      if (info.isSymbolicLink() || !info.isDirectory())
+        throw new Error("Unsafe Antigravity trajectory directory");
+      entries = opendirSync(directory);
+    } catch (error) {
+      if (!absent(error)) throw error;
+      return;
+    }
+    try {
+      for (let seen = 0; seen < MAX_RECORDS; seen++) {
+        const entry = entries.readSync();
+        if (!entry) return;
+        if (!entry.isFile() || !entry.name.endsWith(".db")) continue;
+        const nativeRef = entry.name.slice(0, -3);
+        if (UUID.test(nativeRef) && matches(nativeRef)) return nativeRef;
+      }
+    } finally {
+      entries.closeSync();
     }
   }
 

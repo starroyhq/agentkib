@@ -25,6 +25,11 @@ import {
   type HistorySearchStatus,
   type ResolvedHistoryReference,
 } from "@agentkib/web-client";
+import { useQueueReadBoundary } from "../../../packages/session-ui/src/conversation/sessions/queue-read-access";
+import {
+  bindQueueAction,
+  queueWriteGrant,
+} from "../../../packages/session-ui/src/conversation/sessions/queue-write-grant";
 import { EmbeddedConversation } from "@/features/conversation/web-embedded-conversation";
 import { agentName } from "@agentkib/agent-identity";
 import { dictionaries } from "@/features/conversation/i18n";
@@ -633,7 +638,21 @@ describe("active control receipt ownership", () => {
       await waitFor(() =>
         expect(view.result.current.capabilities?.features[action]?.available).toBe(true),
       );
-      await act(async () => view.result.current.runSessionAction(action, fields));
+      if (action === "queue-update") {
+        await act(async () => view.result.current.runSessionAction(action, fields));
+        expect(perform).not.toHaveBeenCalled();
+        const { result } = renderHook(() => useQueueReadBoundary(view.result.current));
+        const signal = new AbortController().signal;
+        vi.spyOn(client, "sessionQueue").mockResolvedValue({
+          sessionId,
+          data: [{ id: fields.queuedSubmissionId, status: "pending", text: "Original" }],
+        });
+        const page = await client.sessionQueue(sessionId, "codex", signal);
+        const grant = queueWriteGrant(result.current, sessionId, 0, 1, signal, page);
+        await act(async () =>
+          view.result.current.runSessionAction(action, bindQueueAction(action, grant, fields)),
+        );
+      } else await act(async () => view.result.current.runSessionAction(action, fields));
       expect(perform).toHaveBeenCalledExactlyOnceWith(
         action,
         expect.objectContaining({

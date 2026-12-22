@@ -13,7 +13,9 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -5512,6 +5514,93 @@ describe("Codex indexed native execution policy", () => {
       available: true,
       settings: { current: { policyId: "full-access-on-request" }, writable: { policy: true } },
     });
+  });
+});
+
+describe("Codex local in-place registration", () => {
+  const timestamp = new Date("2026-10-08T09:10:00Z");
+  const createdAt = new Date("2026-10-07T09:10:00Z");
+  const addNativeTimes = (f: ReturnType<typeof fixture>) => {
+    const nativeDb = new DatabaseSync(path.join(f.home, "state_5.sqlite"));
+    try {
+      nativeDb.exec("ALTER TABLE threads ADD COLUMN created_at_ms INTEGER");
+      nativeDb.exec("ALTER TABLE threads ADD COLUMN updated_at_ms INTEGER");
+      nativeDb
+        .prepare("UPDATE threads SET created_at_ms=?, updated_at_ms=?")
+        .run(createdAt.getTime(), timestamp.getTime());
+    } finally {
+      nativeDb.close();
+    }
+  };
+
+  it("registers the native identity once with no process, changed transcript or L1 activity", async () => {
+    const f = fixture(true);
+    const transcript = f.compressedTranscript;
+    utimesSync(transcript, timestamp, timestamp);
+    addNativeTimes(f);
+    const original = readFileSync(transcript);
+    const initialTime = (await f.readers.resolve(f.summary.id)).native.updated_at;
+    expect(Date.parse(initialTime!)).toBe(timestamp.getTime());
+    const provider = f.web.codexSessionProvider();
+    const [first, again] = await Promise.all([
+      provider.registerInPlace(f.summary.id, "workspace"),
+      provider.registerInPlace(f.summary.id, "workspace"),
+    ]);
+    expect(first).toEqual({ sessionId: f.summary.id, updatedAt: initialTime });
+    expect(again).toEqual(first);
+    expect(readManagedRecord(f.root, f.summary.id)).toMatchObject({
+      id: f.summary.id,
+      native_id: nativeId,
+      adopted: true,
+      released: false,
+      created_at: expect.stringMatching(/^2026-10-07T09:10:00/),
+    });
+    expect(readFileSync(transcript)).toEqual(original);
+    expect(statSync(transcript).mtimeMs).toBe(timestamp.getTime());
+    expect(
+      withManagedLedgerReader(f.root, (database) =>
+        database
+          .prepare("SELECT 1 FROM sqlite_master WHERE name='managed_session_activity_v1'")
+          .get(),
+      ),
+    ).toBeUndefined();
+    expect(f.version).not.toHaveBeenCalled();
+    expect(f.servers).toEqual([]);
+    expect(f.follower).not.toHaveBeenCalled();
+  });
+
+  it("refuses a different workspace and a proven external writer without registering", async () => {
+    const f = fixture(true);
+    addNativeTimes(f);
+    const provider = f.web.codexSessionProvider();
+    await expect(provider.registerInPlace(f.summary.id, "different")).rejects.toThrow(
+      "session-workspace-mismatch",
+    );
+    const writerLocks = path.join(f.home, "thread-writer-locks");
+    mkdirSync(writerLocks);
+    const release = acquirePortableFileLease(path.join(writerLocks, nativeId + ".lock"));
+    try {
+      await expect(provider.registerInPlace(f.summary.id, "workspace")).rejects.toThrow(
+        "codex-owner-busy",
+      );
+    } finally {
+      release();
+    }
+    expect(readManagedRecord(f.root, f.summary.id)).toBeNull();
+    expect(f.servers).toEqual([]);
+    expect(f.follower).not.toHaveBeenCalled();
+  });
+
+  it("leaves an existing owner of the same native ID intact", async () => {
+    const f = fixture(true);
+    addNativeTimes(f);
+    saveManagedRecord(f.root, { id: "other-owner", native_id: nativeId, released: false });
+    await expect(
+      f.web.codexSessionProvider().registerInPlace(f.summary.id, "workspace"),
+    ).rejects.toThrow("session-not-adoptable");
+    expect(readManagedRecord(f.root, f.summary.id)).toBeNull();
+    expect(readManagedRecord(f.root, "other-owner")?.native_id).toBe(nativeId);
+    expect(f.servers).toEqual([]);
   });
 });
 

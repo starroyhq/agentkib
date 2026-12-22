@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -43,6 +44,79 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+});
+
+describe("Claude local in-place registration", () => {
+  it("registers once with no process, changed transcript or L1 activity", async () => {
+    const f = await fixture();
+    const bytes = readFileSync(f.file);
+    const mtime = statSync(f.file).mtimeMs;
+    const run = vi.mocked(f.commands.run);
+    run.mockClear();
+    const first = await f.owner.registerInPlace(f.id, "workspace");
+    const again = await f.owner.registerInPlace(f.id, "workspace");
+    expect(first).toEqual({ sessionId: f.id, updatedAt: f.originalAt });
+    expect(again).toEqual(first);
+    expect(f.owner.catalog().find(({ id }) => id === f.id)).toMatchObject({
+      updated_at: f.originalAt,
+      executionMode: "claude-managed",
+    });
+    expect(readFileSync(f.file)).toEqual(bytes);
+    expect(statSync(f.file).mtimeMs).toBe(mtime);
+    expect(existsSync(path.join(f.root, "codex-managed", "executions.sqlite"))).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("uses native creation time for the record and for the catalog without verified history", async () => {
+    const f = await fixture();
+    const createdAt = "2026-10-01T00:00:00Z";
+    const recordFile = path.join(f.root, "claude-managed", `${f.id}.json`);
+    await f.owner.registerInPlace(f.id, "workspace");
+    expect(JSON.parse(readFileSync(recordFile, "utf8"))).toMatchObject({ createdAt });
+
+    renameSync(f.file, `${f.file}.unavailable`);
+    expect(
+      f
+        .makeOwner()
+        .catalog()
+        .find(({ id }) => id === f.id),
+    ).toMatchObject({
+      created_at: createdAt,
+      updated_at: createdAt,
+    });
+  });
+
+  it("refuses registration when another managed record owns the native ID", async () => {
+    const f = await fixture();
+    const directory = path.join(f.root, "claude-managed");
+    const targetFile = path.join(directory, `${f.id}.json`);
+    const otherId = randomUUID();
+    const otherFile = path.join(directory, `${otherId}.json`);
+    await f.owner.registerInPlace(f.id, "workspace");
+    const record: ClaudeRecord = JSON.parse(readFileSync(targetFile, "utf8"));
+    const otherRecord = JSON.stringify({ ...record, id: otherId });
+    renameSync(targetFile, otherFile);
+    writeFileSync(otherFile, otherRecord);
+    const owner = f.makeOwner();
+    expect(owner.managedNativeIds()).toContain(f.nativeId);
+
+    await expect(owner.registerInPlace(f.id, "workspace")).rejects.toThrow("session-not-adoptable");
+    expect(existsSync(targetFile)).toBe(false);
+    expect(readFileSync(otherFile, "utf8")).toBe(otherRecord);
+  });
+
+  it("refuses a known bridge writer and a different workspace without registration", async () => {
+    const f = await fixture();
+    const run = vi.mocked(f.commands.run);
+    run.mockClear();
+    await expect(f.owner.registerInPlace(f.id, "other")).rejects.toThrow(
+      "session-workspace-mismatch",
+    );
+    f.owner.continuation.isSessionBridged = (id) => id === f.id;
+    await expect(f.owner.registerInPlace(f.id, "workspace")).rejects.toThrow("claude-owner-busy");
+    expect(f.owner.catalog()).toEqual([]);
+    expect(run).not.toHaveBeenCalled();
+  });
 });
 
 function managedRuntime(

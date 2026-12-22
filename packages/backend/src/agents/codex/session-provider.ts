@@ -89,6 +89,7 @@ import {
 } from "./codex-runner-credentials";
 import { CodexFollowerRename } from "./follower-rename";
 import { codexLeadAdoptionReason, type CodexLeadReadiness } from "./lead-adoption";
+import { indexedCodexSource, registerCodexInPlace } from "./in-place-adoption";
 import {
   assertCodexSessionName,
   boundedText,
@@ -1214,6 +1215,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       .catch((error) => {
         throw new Error(codexLeadAdoptionReason(error));
       });
+  }
+
+  registerInPlace(sessionId: string, workspaceId: string) {
+    return this.host.runOperation(() =>
+      registerCodexInPlace(this.host, sessionId, workspaceId, (record) => {
+        this.#managedCwd(record);
+        this.#checkCodexLead(record);
+      }),
+    );
   }
 
   #checkCodexLead(record: ManagedRecord): void {
@@ -6741,26 +6751,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     };
   }
 
-  async #indexedCodexSource(sessionId: string) {
-    const summary = this.host.store.sessions.get(sessionId);
-    if (!summary || summary.agent !== "codex" || summary.sidechain)
-      throw new Error("session-not-adoptable");
-    const resolved = await this.host.sessions.resolve(sessionId);
-    const nativeId = resolved.native.native_ref;
-    if (
-      resolved.summary.agent !== "codex" ||
-      resolved.native.agent !== "codex" ||
-      !this.host.sessions.verifiedCodexControlIds([nativeId]).has(nativeId.toLowerCase())
-    )
-      throw new Error("unverified-session-identity");
-    const workspace = canonicalize(resolved.workspace);
-    if (
-      pathIdentity(canonicalize(this.host.store.workspacePath(summary.workspace_id))) !==
-      pathIdentity(workspace)
-    )
-      throw new Error("session-workspace-mismatch");
-    const transcript = "transcript" in resolved ? resolved.transcript : undefined;
-    return { summary, nativeId, workspace, transcript };
+  #indexedCodexSource(sessionId: string) {
+    return indexedCodexSource(this.host, sessionId);
   }
 
   #nativeCodexPolicy(record: ManagedRecord, inherit = false): CodexNativePolicy | undefined {

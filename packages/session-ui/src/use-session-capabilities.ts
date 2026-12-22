@@ -58,12 +58,14 @@ export function useSessionCapabilities({
           agent,
           workspaceId,
           capabilityAccessBinding(access),
+          access.historySearchScope,
           access.accountLogin?.accountId,
           access.accountLogin?.bound,
           live?.sessionId === selected,
           live?.runtimeBootId,
           live?.executionMode,
           live?.connectionGeneration,
+          live?.sessionId === selected ? live.sendScope?.bindingId : undefined,
           owner,
         ])
       : "";

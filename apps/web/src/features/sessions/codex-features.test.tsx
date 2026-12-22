@@ -88,6 +88,44 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
 });
+it("keeps a same-binding queue read-only after handback and clears it on a workspace change", async () => {
+  state.current = { id: "s", agent: "codex", workspace_id: "w" } as typeof state.current;
+  state.access!.experimentalEnabled = true;
+  state.capabilities = {
+    ...state.capabilities!,
+    features: { "queue-list": { available: true }, "queue-delete": { available: true } },
+  };
+  const read = vi.mocked(state.client.codexQueue);
+  read.mockResolvedValue({
+    sessionId: "s",
+    paused: true,
+    data: [{ id: "q", text: "Visible before handback" }],
+  });
+  const view = render(<SessionTools open />);
+  await screen.findByText("Visible before handback");
+
+  state.capabilities = {
+    ...state.capabilities!,
+    features: {
+      ...state.capabilities!.features,
+      "queue-list": { available: false, reason: "session-released" },
+    },
+  };
+  view.rerender(<SessionTools open />);
+  expect(screen.getByText(/已交还，当前无法查看完整队列/)).toBeVisible();
+  expect(screen.getByText("Visible before handback")).toBeVisible();
+  expect(screen.getByText("排队已暂停")).toBeVisible();
+  expect(screen.getByRole("button", { name: "移除" })).toBeDisabled();
+  act(() => publishSessionInvalidation(state.client, "s", ["queue", "receipts", "ownership"]));
+  expect(read).toHaveBeenCalledOnce();
+
+  state.current = { ...state.current!, workspace_id: "other" };
+  view.rerender(<SessionTools open />);
+  expect(screen.queryByText("Visible before handback")).not.toBeInTheDocument();
+  expect(screen.queryByText("队列为空")).not.toBeInTheDocument();
+  expect(read).toHaveBeenCalledOnce();
+});
+
 describe("Codex composer", () => {
   it("keeps limited-device model changes in operations and Plan out of the panel", async () => {
     state.current = { id: "s", agent: "codex" } as typeof state.current;

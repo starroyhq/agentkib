@@ -10903,6 +10903,7 @@ const queueOriginSuccessors = [
   { first: "reject and replace", source: "unrecognized v7" },
   { first: "reject and replace", source: "unlinked v8" },
   { first: "reject and replace", source: "historical v4" },
+  { first: "reject twice", source: "historical fork" },
   { first: "reject twice", source: "user v7" },
   { first: "edit", source: "healthy" },
   { first: "edit", source: "missing edit" },
@@ -11038,6 +11039,7 @@ it.each(
     "unrecognized v7": "7",
     "unlinked v8": "8",
     "historical v4": "4",
+    "historical fork": "4",
   } as const;
   if (hasCompetitor) {
     const peer = (await control("queue-add", competitor, { text: "Independent input" }))

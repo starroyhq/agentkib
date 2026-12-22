@@ -91,8 +91,23 @@ export function walkDispatchLineage(
     if (seen.has(attempt)) return false;
     seen.add(attempt);
     if (!unwrittenQueueClaim(db, attempt, scope, deviceId)) return false;
-    // Old random v4 successors can only be linked to their independently stored anchor.
-    const successor = current?.[14] === "4" ? current : replacementDispatchId(itemId, attempt);
+    const derived = replacementDispatchId(itemId, attempt);
+    // An old random v4 link cannot coexist with a recorded deterministic successor.
+    if (current?.[14] === "4") {
+      const stored = personalQueueClaim(db, derived);
+      const receipt = stored && readRecord(stored.evidence);
+      if (
+        stored?.session_id === scope.sessionId &&
+        stored.device_id === deviceId &&
+        receipt?.operation === "send" &&
+        receipt.workspaceId === scope.workspaceId &&
+        receipt.executionMode === scope.executionMode
+      ) {
+        connect(attempt, derived);
+        return false;
+      }
+    }
+    const successor = current?.[14] === "4" ? current : derived;
     if (!inferPendingSuccessor && !current && !personalQueueClaim(db, successor)) return false;
     connect(attempt, successor);
     attempt = successor;

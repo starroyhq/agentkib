@@ -310,7 +310,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
         : undefined;
     // A v4 link is known only when its terminal is anchored by a current item or withdrawal.
     // Otherwise a retired attempt can grow a v8 edge only by consuming a stored refusal.
-    walkDispatchLineage(
+    const complete = walkDispatchLineage(
       db,
       item,
       attempt,
@@ -325,6 +325,8 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
       undefined,
       !!ends,
     );
+    if (target?.[14] === "4" && !complete)
+      connect(item, [target], undefined, undefined, "M", anchorScope.sessionId);
   }
 
   function ownership(

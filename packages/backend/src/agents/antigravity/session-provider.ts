@@ -869,7 +869,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let target = settingsReadTarget;
     let residentVersion: AntigravityTrajectoryVersion | undefined;
     if (operation === "send") {
-      // Recheck resident authority after awaiting lead tools.
       target = attachment?.target;
       const resident = attachment?.target.residentSend;
       if (resident) {

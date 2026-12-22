@@ -79,7 +79,7 @@ it.each([true, false])(
   async (full) => {
     prepare({ settings: { available: true } }, "codex", full);
     render(<SessionTools open />);
-    await screen.findByText(copy.queueEmpty);
+    await screen.findByText(copy.queueCompletenessUnknown);
     expect(screen.queryByRole("heading", { name: copy.settings })).not.toBeInTheDocument();
     expect(state.client.request).not.toHaveBeenCalled();
   },

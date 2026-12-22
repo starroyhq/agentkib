@@ -34,6 +34,7 @@ export type QueuePanelDescriptor = {
   strictItemActions?: true;
   hideDispatchedInline?: true;
   runningSteer?: boolean;
+  preferInlineQueue?: true;
   partialReads?: true;
   readBindingRefusals?: readonly string[];
   itemStatusReasons?: readonly string[];
@@ -113,12 +114,16 @@ export function sessionQueuePlacement(
   },
   provider: SessionProviderDeclaration | undefined,
   hasComposer: boolean,
+  preserveLegacyOperations = false,
 ) {
   if (current?.id !== selected) return;
   const mode = hasComposer && live?.sessionId === selected ? live.executionMode : undefined;
   const personalOnly =
     client?.connection?.type === "lan-http" && provider?.connection?.kind === "native-app";
-  return registeredSessionQueue(current.agent, provider, personalOnly ? undefined : mode);
+  const panel = registeredSessionQueue(current.agent, provider, personalOnly ? undefined : mode);
+  return mode && preserveLegacyOperations && !panel?.preferInlineQueue
+    ? registeredSessionQueue(current.agent, provider)
+    : panel;
 }
 
 export function queueAccessGranted(access?: Access | null) {

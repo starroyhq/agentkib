@@ -12,6 +12,7 @@ export const codexQueuePanel = {
   runningSteer: true,
   // Codex starts queued messages automatically. The old host still advertises queue-start.
   automatic: true,
+  preferInlineQueue: true,
   partialReads: true,
   readBindingRefusals: [
     REMOTE_ERROR_CODES.codexHomeChanged,

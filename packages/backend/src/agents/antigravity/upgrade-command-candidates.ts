@@ -1,11 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
-import { hasUnconfirmedControlOutcome } from "../../sessions/control-receipts";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isRecord } from "./antigravity-frame-value";
 import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
 import {
   conflictsWithBindingOrigin,
   exactBindingLease,
+  hasAntigravityAcceptanceCounterevidence,
   hasAntigravityRefusalCounterevidence,
   hasNativeWriteAnchor,
   matchesBindingOrigin,
@@ -77,13 +77,13 @@ export function confirmedCreateReceipt(
     row.phase === "resolved" &&
     row.claim_version === 1 &&
     identifier(evidence?.runtimeBootId) &&
-    !hasUnconfirmedControlOutcome(result) &&
     result?.requestId === row.request_id &&
     result.runtimeBootId === evidence?.runtimeBootId &&
     result.sessionId === sessionId &&
     evidence?.agyFirstPromptWritten !== false &&
     result.accepted === true &&
     result.completed === true &&
+    !hasAntigravityAcceptanceCounterevidence(result, evidence, row.device_id) &&
     (result.controlOutcome === undefined || result.controlOutcome === "accepted")
   );
 }

@@ -21,6 +21,7 @@ import {
 } from "./upgrade-command-candidates";
 import {
   exactBindingLease,
+  hasAntigravityAcceptanceCounterevidence,
   hasAntigravityRefusalCounterevidence,
   hasNativeWriteAnchor,
 } from "./upgrade-command-proof";
@@ -108,11 +109,15 @@ function classify(
     evidence &&
     result?.controlOutcome === "not-dispatched" &&
     hasAntigravityRefusalCounterevidence(result, evidence, row.device_id);
+  const queueControl = isSerialQueueControl(evidence?.operation);
+  const acceptedConflict =
+    result?.accepted === true &&
+    hasAntigravityAcceptanceCounterevidence(result, evidence, row.device_id, queueControl);
   const accepted = !!(
     exactReceipt &&
     result?.accepted === true &&
     typeof result.completed === "boolean" &&
-    !unconfirmed &&
+    !acceptedConflict &&
     (result.controlOutcome === undefined || result.controlOutcome === "accepted")
   );
   const businessCompleted = accepted && result?.completed === true;
@@ -137,7 +142,7 @@ function classify(
   const attribution = conflict ? "unverified" : workspaceCreate ? "workspace-candidate" : "binding";
   const acceptance = accepted
     ? "accepted"
-    : row.phase === "dispatched" || anchor || unconfirmed || refusalConflict
+    : row.phase === "dispatched" || anchor || unconfirmed || refusalConflict || acceptedConflict
       ? "possibly-dispatched"
       : "unverified";
   const base = {
@@ -199,7 +204,6 @@ function classify(
   )
     return fact("registered");
 
-  const queueControl = isSerialQueueControl(evidence.operation);
   const originalControl = evidence.operation === "stop" || evidence.operation === "approve";
   const restart = evidence.operation === "worker-restart";
   if (
@@ -239,16 +243,18 @@ function withSourceConflicts(facts: Fact[], binding: ManagedBinding): Fact[] {
     (fact) =>
       fact.candidate.linkedCreate && (fact.state === "zero-write" || fact.state === "settled"),
   );
+  // A same-binding send can carry an explicit source before a parent terminal is recorded.
+  const sourcedSend = (fact: Fact) =>
+    fact.operation === "send" && fact.exactOrigin && fact.attribution === "binding";
   const sources = new Set<string>();
   if (create?.source) sources.add(create.source);
   for (const fact of facts) {
-    if (fact.operation === "send" && fact.nativeExecution && fact.source) sources.add(fact.source);
+    if (sourcedSend(fact) && fact.source) sources.add(fact.source);
   }
   if (sources.size < 2) return facts;
   return facts.map((fact) => {
     if (
-      fact.operation !== "send" ||
-      !fact.nativeExecution ||
+      !sourcedSend(fact) ||
       fact.state === "unresolved" ||
       !fact.source ||
       fact.source === create?.source

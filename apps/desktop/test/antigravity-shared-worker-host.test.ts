@@ -7603,6 +7603,10 @@ it.each(
     "send-without-terminal",
     "cleared",
     "create-unknown",
+    "create-unknown-status",
+    "send-unknown-status",
+    "send-in-flight-other-store",
+    "send-in-flight-same-store",
     "restart-lost",
     "restart-confirmed",
     "claim-current",
@@ -7708,13 +7712,13 @@ it.each(
         .run(JSON.stringify(updated), sent.requestId).changes,
     ).toBe(1);
   }
-  if (kind === "create-unknown")
+  if (kind === "create-unknown" || kind === "create-unknown-status")
     expect(
       db
         .prepare(
-          "UPDATE managed_commands SET result=json_set(result,'$.outcome','unknown') WHERE request_id=?",
+          "UPDATE managed_commands SET result=json_set(result,?,'unknown') WHERE request_id=?",
         )
-        .run(original).changes,
+        .run(kind === "create-unknown" ? "$.outcome" : "$.status", original).changes,
     ).toBe(1);
   if (kind.startsWith("restart-")) {
     const { runtimeBootId, revision, turnId } = await f.live(sessionId);
@@ -7766,7 +7770,13 @@ it.each(
     }
   }
   let terminalRequestId: string | undefined;
-  if (kind === "send-previous-host" || kind === "send-other-store" || kind === "send-same-store") {
+  const unfinishedSource = kind.startsWith("send-in-flight-");
+  if (
+    unfinishedSource ||
+    ["send-previous-host", "send-other-store", "send-same-store", "send-unknown-status"].includes(
+      kind,
+    )
+  ) {
     const witnessed = Promise.withResolvers<void>();
     const persistTerminal = promptTerminal.recordAntigravityPromptTerminal;
     const terminalSpy = vi
@@ -7778,20 +7788,38 @@ it.each(
       });
     const sent = await sendSharedFixture(f.web, sessionId);
     expect(sent.accepted).toBe(true);
+    terminalRequestId = sent.requestId;
+    if (unfinishedSource) {
+      const evidence = JSON.parse(String(get(sent.requestId).evidence));
+      expect(evidence.agyPromptTerminal).toBeUndefined();
+      expect(evidence.cliDatabaseIdentity).toBeUndefined();
+      const identity =
+        kind === "send-in-flight-same-store" ? e.cliDatabaseIdentity : "different-fixture-database";
+      expect(
+        db
+          .prepare(
+            "UPDATE managed_commands SET evidence=json_set(evidence,'$.cliDatabaseIdentity',?) WHERE request_id=?",
+          )
+          .run(identity, sent.requestId).changes,
+      ).toBe(1);
+    }
     await f.finishTurn(sessionId);
     await witnessed.promise;
     terminalSpy.mockRestore();
-    terminalRequestId = sent.requestId;
     const r = get(sent.requestId);
     const evidence = JSON.parse(String(r.evidence));
     const receipt = JSON.parse(String(r.result));
     expect(receipt).toMatchObject({ accepted: true, completed: false });
-    expect(evidence.agyPromptTerminal).toMatchObject({ outcome: "completed" });
-    expect(evidence.cliDatabaseIdentity).toBe(e.cliDatabaseIdentity);
+    if (unfinishedSource) expect(evidence.agyPromptTerminal).toBeUndefined();
+    else {
+      expect(evidence.agyPromptTerminal).toMatchObject({ outcome: "completed" });
+      expect(evidence.cliDatabaseIdentity).toBe(e.cliDatabaseIdentity);
+    }
+    if (kind === "send-unknown-status") receipt.status = "unknown";
     if (kind === "send-previous-host" && route !== "reopened")
       evidence.runtimeBootId = receipt.runtimeBootId = "previous";
     if (kind === "send-other-store") evidence.cliDatabaseIdentity = "different-fixture-database";
-    if (kind !== "send-same-store" && route !== "reopened") {
+    if (!unfinishedSource && kind !== "send-same-store" && route !== "reopened") {
       expect(
         db
           .prepare("UPDATE managed_commands SET evidence=?, result=? WHERE request_id=?")
@@ -7833,7 +7861,7 @@ it.each(
   );
   const strict = antigravityResumeBlocker(host, b, e.cliDatabaseIdentity);
   const expectedReason =
-    kind === "send-other-store"
+    kind === "send-other-store" || kind === "send-in-flight-other-store"
       ? "native-store-unverified"
       : [
             "restart-lost",
@@ -7841,6 +7869,7 @@ it.each(
             "claim-fingerprint",
             "claim-released",
             "send-previous-host",
+            "send-unknown-status",
           ].includes(kind)
         ? "old-outcome-unconfirmed"
         : kind === "send-wrong" || kind === "send-unknown"
@@ -7848,7 +7877,11 @@ it.each(
           : "first-write-unverified";
   expect
     .soft(strict?.reason)
-    .toBe(kind === "send-without-terminal" ? "old-outcome-unconfirmed" : expectedReason);
+    .toBe(
+      kind === "send-without-terminal" || kind === "send-in-flight-same-store"
+        ? "old-outcome-unconfirmed"
+        : expectedReason,
+    );
   expect(f.writes).toHaveLength(start);
   expect(f.launches()).toBe(n);
   const ok =
@@ -7875,6 +7908,9 @@ it.each(
       "claim-fingerprint",
       "claim-released",
       "create-unknown",
+      "create-unknown-status",
+      "send-unknown-status",
+      "send-in-flight-other-store",
       "send-previous-host",
       "send-other-store",
     ].includes(kind)
@@ -7886,21 +7922,24 @@ it.each(
       host,
       b,
       { receiptDeviceId: deviceId },
-      { requestId: terminalRequestId ?? (kind === "create-unknown" ? original : id) },
+      { requestId: terminalRequestId ?? (kind.startsWith("create-unknown") ? original : id) },
     );
     expect.soft(report.blockers).toEqual(diag.blockers);
     if (terminalRequestId) {
       expect.soft(report.blockers[0]).toMatchObject({
-        acceptance: "accepted",
+        acceptance: kind === "send-unknown-status" ? "possibly-dispatched" : "accepted",
         missing: expect.arrayContaining(["descendant-write-rights"]),
       });
-      expect.soft(report.blockers[0]?.missing).not.toContain("parent-terminal");
+      if (unfinishedSource || kind === "send-unknown-status")
+        expect.soft(report.blockers[0]?.missing).toContain("parent-terminal");
+      else expect.soft(report.blockers[0]?.missing).not.toContain("parent-terminal");
     }
     if (kind === "restart-lost")
       expect.soft(report.blockers[0]?.acceptance).toBe("possibly-dispatched");
   }
-  const residentAllowed = kind === "send-without-terminal" && route === "hot";
-  if (kind === "send-without-terminal") {
+  const resident = kind === "send-without-terminal" || kind === "send-in-flight-same-store";
+  const residentAllowed = resident && route === "hot";
+  if (resident) {
     expect(block).toBeNull();
     expect(gate).toMatchObject({
       reason: "old-outcome-unconfirmed",
@@ -7932,7 +7971,7 @@ it.each(
             : ["initialize", "session/load", "session/close"]
         : [],
     );
-  if (kind !== "send-without-terminal") {
+  if (!resident) {
     expect.soft(Boolean(block)).toBe(!healthy);
     expect.soft(Boolean(gate)).toBe(!healthy);
     expect(diag.blockers.length > 0).toBe(!healthy);

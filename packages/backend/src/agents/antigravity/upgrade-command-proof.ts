@@ -1,4 +1,7 @@
-import { hasControlRefusalCounterevidence } from "../../sessions/control-receipts";
+import {
+  hasControlRefusalCounterevidence,
+  hasUnconfirmedControlOutcome,
+} from "../../sessions/control-receipts";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isRecord } from "./antigravity-frame-value";
 
@@ -28,6 +31,27 @@ export function hasAntigravityRefusalCounterevidence(
       workspaceId: evidence.workspaceId,
       expectedRevision: evidence.expectedRevision,
     })
+  );
+}
+
+/** A successful receipt can corroborate an execution only when its outcome and scope agree. */
+export function hasAntigravityAcceptanceCounterevidence(
+  result: JsonRecord,
+  evidence: JsonRecord | undefined,
+  deviceId: string | null,
+  queueControl = false,
+) {
+  return (
+    hasUnconfirmedControlOutcome(result) ||
+    (result.status !== undefined &&
+      result.status !== "accepted" &&
+      (!queueControl || result.status !== "queued")) ||
+    (!queueControl && result.queuedSubmission !== undefined) ||
+    (result.operation !== undefined && result.operation !== evidence?.operation) ||
+    (result.deviceId !== undefined && result.deviceId !== deviceId) ||
+    (result.workspaceId !== undefined && result.workspaceId !== evidence?.workspaceId) ||
+    (result.expectedRevision !== undefined &&
+      result.expectedRevision !== evidence?.expectedRevision)
   );
 }
 

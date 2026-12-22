@@ -75,6 +75,7 @@ export type AntigravitySharedProcessHost = {
       onExit: () => boolean;
       signature: (outcome: "ready" | "failed" | "timeout", started: number) => void;
       ownLoginRelease: (release: () => void) => void;
+      beforeSpawn(): void;
     },
     beforeLoginRetirement: () => (() => void) | undefined,
   ): Promise<AntigravityAcp>;
@@ -842,6 +843,7 @@ export class AntigravitySharedProcess {
       }
       const reusable = reusableSharedSlot(dataDir, authBase, bindingHostId);
       if (expectedSlot !== undefined && reusable !== expectedSlot) throw unavailable();
+      beforeStart?.();
       if (previous?.state === "intent")
         throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
       if (previous?.process) {
@@ -884,21 +886,21 @@ export class AntigravitySharedProcess {
       this.#stopping.signal.throwIfAborted();
       if (ownership.ownershipExisted && !previous?.process)
         this.host.scanOwnership(authBase, executable);
-      beforeStart?.();
       const slotId = reusable ?? randomUUID();
-      const reservation = beginSharedSlotLease(
-        dataDir,
-        {
-          authBase,
-          bindingHostId,
-          slotId,
-          hostInstanceId,
-        },
-        this.host.now(),
-      );
-      if (reservation.status !== "reserved") throw unavailable();
-      lease = reservation.lease;
-      this.#lastStart = this.host.now();
+      const attemptStarted = performance.now();
+      const reserveBeforeSpawn = () => {
+        this.#stopping.signal.throwIfAborted();
+        assertCurrent?.();
+        beforeStart?.();
+        const reservation = beginSharedSlotLease(
+          dataDir,
+          { authBase, bindingHostId, slotId, hostInstanceId },
+          this.host.now(),
+        );
+        if (reservation.status !== "reserved") throw unavailable();
+        lease = reservation.lease;
+        this.#lastStart = this.host.now();
+      };
       const client = await this.host.spawn(
         this.options,
         antigravitySharedSlotPath(dataDir, slotId),
@@ -907,26 +909,28 @@ export class AntigravitySharedProcess {
           signature: (outcome, started) =>
             traceAntigravitySharedProcess(
               { stage: "signature", outcome },
-              lease!.leaseEpoch,
+              (lastLease?.leaseEpoch ?? 0) + 1,
               started,
               cliVersion,
             ),
           ownLoginRelease: (release) => {
             releaseLogin = release;
           },
+          beforeSpawn: reserveBeforeSpawn,
         },
         this.beforeLoginRetirement,
       );
       childStarted = true;
+      const startedLease = lease as SharedSlotLeaseHandle | undefined;
+      if (exited || !startedLease) throw unavailable();
       traceAntigravitySharedProcess(
         { stage: "spawn", outcome: "ready" },
-        lease.leaseEpoch,
-        this.#lastStart,
+        startedLease.leaseEpoch,
+        attemptStarted,
         cliVersion,
       );
-      if (exited) throw unavailable();
       connection = {
-        lease,
+        lease: startedLease,
         client,
         refs: new Map(),
         waiting: new Map(),
@@ -946,7 +950,7 @@ export class AntigravitySharedProcess {
         observed.executable !== executable ||
         !activateSharedSlotLease(
           dataDir,
-          lease,
+          startedLease,
           {
             pid,
             pgid: observed.pgid,
@@ -959,14 +963,14 @@ export class AntigravitySharedProcess {
       leaseProcess = { pid, pgid: observed.pgid, startTime: observed.startTime };
       state = "active";
       this.#stopping.signal.throwIfAborted();
-      const ready = await client.initialize();
+      const ready = await client.initialize(beforeStart);
       const event = await client.nextEvent();
       if (event?.type !== "response" || event.id !== ready || event.error) throw unavailable();
       cliVersion = verifyAcpControlIdentity(event.result);
       traceAntigravitySharedProcess(
         { stage: "handshake", outcome: "ready" },
-        lease.leaseEpoch,
-        this.#lastStart,
+        startedLease.leaseEpoch,
+        attemptStarted,
         cliVersion,
       );
       if (!client.supportsSharedLifecycle()) throw unavailable();
@@ -977,7 +981,7 @@ export class AntigravitySharedProcess {
       else if (!childStarted) settleExit();
       // Without positive exit evidence, this host keeps the root locked.
       else if (!exited) this.#uncertain = "retirement";
-      if (error instanceof AntigravityDispatchRefusal) throw error;
+      if (error instanceof AcpUndispatchedError) throw error;
       if (
         !unlock &&
         error instanceof Error &&

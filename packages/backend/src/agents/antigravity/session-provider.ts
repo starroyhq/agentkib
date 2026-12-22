@@ -1027,15 +1027,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     };
     const verifyManagedWrite: RepairCheck = (operation) => {
       verifyAttachment();
-      if (operation === "attach" || (shared && send)) {
-        authorizeAttachment();
-        attachmentAuthority?.();
-        if (operation === "attach") verify();
-      }
-      if (verifyRepair) {
-        if (!send) attachmentAuthority?.();
-        verifyRepair(operation);
-      } else if (shared) assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
+      if (operation === "attach" || (shared && send)) authorizeAttachment();
+      if (operation === "attach") verify();
+      attachmentAuthority?.();
+      if (verifyRepair) verifyRepair(operation);
+      else if (shared) assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
     };
     let record: AntigravityRunnerRecord | undefined;
     const { runner, lease } = await connectAntigravityWithLease(
@@ -1064,6 +1060,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           ? () => {
               authorizeAttachment();
               this.#shared.assertSharedStartup(executable, binding, this.#dispatchStore);
+              if (attachmentAuthority) assertAntigravityBeforeWrite(attachmentAuthority);
             }
           : undefined,
         verifyManagedWrite: target.binding ? verifyManagedWrite : undefined,

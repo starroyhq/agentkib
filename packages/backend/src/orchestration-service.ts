@@ -2571,7 +2571,7 @@ export class OrchestrationService {
         : undefined;
     const receiptRequest = sendReceiptScope(request, lead, assigned, live, !!review);
     const { raw, result } = await workerControl(this.registry.dataDir, receiptRequest, async () => {
-      const remember = this.#dispatches.registerTask(
+      const registration = this.#dispatches.registerTask(
         lead,
         assigned,
         request,
@@ -2580,7 +2580,8 @@ export class OrchestrationService {
         delivery,
         review ? revalidate : undefined,
       );
-      if (!remember) return workerTaskRegistrationFailure;
+      if (!registration) return workerTaskRegistrationFailure;
+      const { remember } = registration;
       if (!resumeWait) remember();
       if (defer)
         return defer.call(
@@ -2594,7 +2595,9 @@ export class OrchestrationService {
         );
       if (intent) return this.lanes.control(request, intent);
       if (operation === "send" && queuesFollowupsOnly)
-        return this.lanes.control(request, undefined, undefined, revalidate);
+        return registration.dispatch(() =>
+          this.lanes.control(request, undefined, undefined, revalidate),
+        );
       return this.lanes.control(request);
     });
     if (result.controlOutcome === "not-dispatched")

@@ -6,7 +6,7 @@ import { traceAntigravityRecoveryBlocker } from "./admission-trace";
 import type { AntigravityRecoveryBlocker } from "../../sessions/antigravity-recovery-evidence";
 import type { DatabaseSync } from "node:sqlite";
 import { withManagedLedgerReader } from "../../managed-ledger";
-import { hasWorkerTasksTable } from "../../orchestration-turn-sources";
+import { hasWorkerTasksTable, isCurrentUnsentWorkerTask } from "../../orchestration-turn-sources";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
@@ -79,6 +79,7 @@ function verifiedSettledSend(
   result: JsonRecord | undefined,
   binding: ManagedBinding,
   database?: string,
+  currentBoot?: string,
 ) {
   const terminal = evidence.agyPromptTerminal;
   return (
@@ -97,7 +98,10 @@ function verifiedSettledSend(
     result.sessionId === binding.sessionId &&
     result.runtimeBootId === evidence.runtimeBootId &&
     result.accepted === true &&
-    result.completed === true &&
+    (result.completed === true ||
+      (currentBoot !== undefined &&
+        evidence.runtimeBootId === currentBoot &&
+        result.completed === false)) &&
     (result.controlOutcome === undefined || result.controlOutcome === "accepted") &&
     terminal !== null &&
     typeof terminal === "object" &&
@@ -272,12 +276,13 @@ function legacyCompatibilityDerivedTask(
   database: DatabaseSync,
   binding: ManagedBinding,
   runtimeBootId?: string,
+  strict = false,
 ) {
   if (!hasWorkerTasksTable(database)) return;
   const rows = database
     .prepare(
-      `SELECT task.request_id AS requestId, task.turn_id AS turnId, command.phase,
-          command.evidence, command.result
+      `SELECT task.request_id AS requestId, task.turn_id AS turnId, task.source, task.lead_id AS leadId,
+          task.lane_id AS laneId, command.phase, command.evidence, command.result
        FROM orchestration_worker_tasks task
        JOIN orchestration_leads lead ON lead.session_id=task.lead_id
        JOIN json_each(lead.record,'$.lanes') lane
@@ -289,15 +294,28 @@ function legacyCompatibilityDerivedTask(
     )
     .all(binding.sessionId, binding.sessionId, binding.workspaceId) as Array<{
     requestId: string;
-    phase?: string;
+    leadId: string;
+    laneId: string;
+    source: Parameters<typeof isCurrentUnsentWorkerTask>[0]["source"];
+    phase?: string | null;
     evidence?: string | null;
     result?: string | null;
     turnId?: string | null;
   }>;
   const derived = rows.find((row) => {
     const evidence = record(row.evidence ?? null);
-    if (runtimeBootId === undefined && (!evidence || row.turnId)) return true;
-    if (!evidence || evidence.executionMode !== EXECUTION_MODE) return false;
+    if (
+      strict &&
+      !row.phase &&
+      !row.turnId &&
+      isCurrentUnsentWorkerTask({
+        ...row,
+        sessionId: binding.sessionId,
+        workspaceId: binding.workspaceId,
+      })
+    )
+      return false;
+    if (!evidence || evidence.executionMode !== EXECUTION_MODE) return strict;
     if (runtimeBootId !== undefined && evidence.runtimeBootId === runtimeBootId) return false;
     if (row.phase === "dispatched" || row.turnId) return true;
     return !isSettledWithoutWrite(record(row.result ?? null));
@@ -432,8 +450,9 @@ export function antigravityResumeBlocker(
     const verdict = withManagedLedgerReader(
       host.dataDir,
       (database) => {
+        let createdInThisBoot = false;
+        let crossBootWork = false;
         if (ordinary) {
-          let oldWork = false;
           for (const row of bindingCommands(database, binding)) {
             const candidate = commandBindingCandidate(row, binding);
             if (!candidate) continue;
@@ -446,19 +465,24 @@ export function antigravityResumeBlocker(
             )
               return commandBlocker(row, binding, "first-write-unverified");
             if (
-              (evidence?.runtimeBootId !== undefined &&
-                evidence.runtimeBootId === host.runtimeBootId) ||
-              (!linkedCreate &&
-                evidence &&
-                (isUnlocatedCreateRefusal(row, evidence, result) ||
-                  isUnattributedControlRefusal(row, evidence, result, binding)))
+              evidence?.runtimeBootId !== undefined &&
+              evidence.runtimeBootId === host.runtimeBootId
+            ) {
+              if (linkedCreate && exactBindingLease(evidence, binding)) createdInThisBoot = true;
+              continue;
+            }
+            if (
+              !linkedCreate &&
+              evidence &&
+              (isUnlocatedCreateRefusal(row, evidence, result) ||
+                isUnattributedControlRefusal(row, evidence, result, binding))
             )
               continue;
             if (ordinary === "read") return commandBlocker(row, binding, "first-write-unverified");
-            oldWork = true;
-            break;
+            crossBootWork = true;
           }
-          if (!oldWork) return true;
+          if (createdInThisBoot && !crossBootWork) return true;
+          if (ordinary === "read") return { reason: "first-write-unverified" as const };
         }
         let originalSourceVerified = false;
         for (const row of bindingCommands(database, binding)) {
@@ -473,7 +497,14 @@ export function antigravityResumeBlocker(
             );
           if (isQueueBookkeeping(row, evidence, result, binding)) continue;
           if (
-            verifiedSettledSend(row, evidence, result, binding, cliDatabaseIdentity) ||
+            verifiedSettledSend(
+              row,
+              evidence,
+              result,
+              binding,
+              cliDatabaseIdentity,
+              ordinary === "send" ? host.runtimeBootId : undefined,
+            ) ||
             verifiedSettingsCompletion(row, evidence, result, binding)
           )
             continue;
@@ -517,7 +548,12 @@ export function antigravityResumeBlocker(
           }
         }
         return (
-          legacyCompatibilityDerivedTask(database, binding) ??
+          legacyCompatibilityDerivedTask(
+            database,
+            binding,
+            ordinary === "send" ? host.runtimeBootId : undefined,
+            true,
+          ) ??
           (originalSourceVerified || { reason: "first-write-unverified" as const })
         );
       },

@@ -15,8 +15,8 @@ import {
   assertAntigravityOrdinaryAttachment,
   assertAntigravityUpgradeAdmission,
 } from "./upgrade-work";
-import { withManagedLedgerReader } from "../../managed-ledger";
-import { readManagedBindingsFrom } from "../../sessions/managed-bindings";
+import { managedSessionHasUnknownCommands } from "../../managed-ledger";
+import { readActiveAntigravitySlotBindings } from "./shared-binding";
 
 export function sharedAntigravityHistory(
   { store, providerEnvironment, antigravity }: SessionHistoryContext,
@@ -85,21 +85,24 @@ export function sharedAntigravityHistory(
         beforeDispatch: verify,
         beforeStart: () => {
           verify();
-          const canStart = withManagedLedgerReader(
-            dataDir,
-            (database) => {
-              const ids = database
-                .prepare(
-                  "SELECT session_id FROM managed_bindings WHERE slot_id=? AND retired_at IS NULL",
-                )
-                .all(initial.binding.slotId)
-                .map(({ session_id }) => String(session_id));
-              const rows = readManagedBindingsFrom(database, initial.binding, ids);
-              return ids.length === 1 && rows.get(initial.binding.sessionId)?.status === "active";
-            },
-            "no-wait",
-          );
-          if (canStart !== true) throw new AcpUndispatchedError("control-outcome-unconfirmed");
+          for (const neighbor of readActiveAntigravitySlotBindings(dataDir, initial.binding)) {
+            const candidate = source(neighbor.nativeId, neighbor.verifiedCwd);
+            if (
+              candidate.binding.sessionId !== neighbor.sessionId ||
+              candidate.binding.createdAt !== neighbor.createdAt ||
+              candidate.binding.slotId !== neighbor.slotId ||
+              managedSessionHasUnknownCommands(dataDir, neighbor.sessionId)
+            )
+              throw new AcpUndispatchedError("control-outcome-unconfirmed");
+            const host = { dataDir, runtimeBootId: boot };
+            assertAntigravityUpgradeAdmission(host, neighbor);
+            assertAntigravityOrdinaryAttachment(
+              host,
+              neighbor,
+              candidate.version.cliDatabaseIdentity,
+              false,
+            );
+          }
         },
       })
       .catch((error: unknown) => {

@@ -92,6 +92,7 @@ const host: AntigravitySharedProcessHost = {
       environment,
       lifecycle.signature,
     );
+    lifecycle.beforeSpawn();
     let childIdentity: ReturnType<typeof macProcessExecutableIdentity>;
     return AntigravityAcp.spawn(
       ticket,

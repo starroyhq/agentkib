@@ -156,6 +156,7 @@ function fixture(
   let respond!: (value: unknown) => void;
   let launches = 0;
   let slotDir = "";
+  let beforeSpawn: (() => void) | undefined;
   let duringResume: ((id: string) => void) | undefined;
   let refuseNew = false;
   let holdClose: ((release: () => void) => void) | undefined;
@@ -215,6 +216,8 @@ function fixture(
         now: () => 1_797_000_000_000,
         wait: async () => {},
         async spawn(_options, slot, lifecycle) {
+          beforeSpawn?.();
+          lifecycle.beforeSpawn();
           launches++;
           closeOwner = lifecycle.onExit;
           slotDir = slot;
@@ -599,6 +602,9 @@ function fixture(
       retire?.();
     },
     confirmExit: () => closeOwner?.(),
+    duringSpawn: (run: () => void) => {
+      beforeSpawn = run;
+    },
     retireSlotLease() {
       const lease = readSharedSlotLease(data, path.join(home, ".gemini"));
       if (lease?.state !== "active") throw new Error("expected an active shared lease");
@@ -3424,6 +3430,7 @@ async function assignedWorker(
   phase: AsyncLocalStorage<"initial-live" | "eligibility" | "control">,
   beforeControl?: () => void,
   authorId?: string,
+  web = f.web,
 ) {
   const lead = "fixture-lead";
   const session = (id: string) =>
@@ -3435,14 +3442,14 @@ async function assignedWorker(
   const role = projectAgentRoleAdapters({
     session,
     antigravityEnabled: true,
-    web: async (read) => read(f.web),
+    web: async (read) => read(web),
   });
   let traceId: string | undefined;
   const control = vi.fn<OrchestrationService["lanes"]["control"]>(
     (request, _intent, _interaction, beforeWorkerDispatch) => {
       beforeControl?.();
       return phase.run("control", () =>
-        f.web.managedControl(request, false, { delegated: true, beforeWorkerDispatch }),
+        web.managedControl(request, false, { delegated: true, beforeWorkerDispatch }),
       );
     },
   );
@@ -3458,9 +3465,10 @@ async function assignedWorker(
       events: async () => [],
       live: async (id, intent) => {
         if (id !== sessionId && id !== authorId) return { status: "idle", workspaceId };
-        if (intent !== "send") return f.live(id);
+        if (intent !== "send")
+          return web.request({ operation: "live", sessionId: id, experimentalEnabled: true });
         if (id === sessionId) traceId = currentWorkerSendRequestId() ?? traceId;
-        return phase.run("initial-live", () => f.web.projectAgentWorkerSendLive(id));
+        return phase.run("initial-live", () => web.projectAgentWorkerSendLive(id));
       },
       projectAgentRole: (id, who, snapshot, purpose) =>
         id === lead
@@ -5814,3 +5822,180 @@ it("records an observed shared prompt terminal without rewriting the create or s
   });
   expect(await provider.control(request)).toEqual(accepted);
 });
+
+it.each([
+  "single cold",
+  "first cold",
+  "second cold",
+  "second warm",
+  "first after warm read",
+] as const)("keeps healthy shared history equivalent to main (%s)", async (scenario) => {
+  const f = fixture();
+  const first = await f.create();
+  expect(first.accepted).toBe(true);
+  const a = String(first.sessionId);
+  await f.finishTurn(a);
+  const b = scenario === "single cold" ? a : String((await f.create()).sessionId);
+  if (b !== a) await f.finishTurn(b);
+  const target = scenario.startsWith("second") ? b : a;
+  if (scenario === "first after warm read")
+    await f.readers.events({ sessionId: target, limit: 10 });
+  const cold = scenario !== "second warm";
+  if (cold) expect(f.confirmExit()).toBe(true);
+  const start = f.writes.length;
+  const launches = f.launches();
+  await expect(f.readers.events({ sessionId: target, limit: 10 })).resolves.toMatchObject({
+    events: [{ kind: "agent-message", content: "Stored shared reply" }],
+  });
+  expect(f.launches() - launches).toBe(cold ? 1 : 0);
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual(
+    cold
+      ? ["initialize", "session/load", "session/close"]
+      : ["session/close", "session/load", "session/close", "session/resume"],
+  );
+});
+
+it.each([
+  "cold dispatch",
+  "warm dispatch",
+  "withdrawn during admission",
+  "withdrawn before spawn",
+  "close after first",
+  "append after first",
+  "replace after first",
+  "unlocated history",
+  "unlocated settings",
+  "unlocated dispatch",
+  "unlocated after replacement",
+  "other pending task",
+] as const)(
+  "checks proof and current authorization independently on a shared slot (%s)",
+  async (scenario) => {
+    const f = fixture();
+    const native = randomUUID();
+    const sessionId = f.store.sessions.id("antigravity", native);
+    f.reuseNextNativeId(native);
+    const writer = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+    const unlocated = scenario.startsWith("unlocated");
+    if (unlocated) {
+      writer.mockImplementation(async () =>
+        f.binding(sessionId).status === "active" ? "session-open-elsewhere" : null,
+      );
+    } else {
+      const send = AntigravityManagedRunner.prototype.send;
+      vi.spyOn(AntigravityManagedRunner.prototype, "send").mockImplementationOnce(function (
+        ...args
+      ) {
+        f.appendTrajectory(native);
+        return send.apply(this, args);
+      });
+    }
+    expect(await f.create()).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(f.writes.map(({ method }) => method)).not.toContain("session/prompt");
+    expect(f.binding(sessionId).status).toBe("active");
+    writer.mockResolvedValue(null);
+    await f.web.closeAsync();
+    f.confirmExit();
+    const web = f.restartHost();
+    onTestFinished(() => web.closeAsync());
+    const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
+    const worker = await assignedWorker(f, sessionId, phase, undefined, undefined, web);
+    const lead = "fixture-lead";
+    worker.service.setWorkerRole(lead, sessionId, {
+      label: "Synthetic",
+      description: "Fixture role",
+    });
+    let peer: string | undefined;
+    if (scenario === "warm dispatch") {
+      const created = await web.sessionProviderCreate("antigravity", {
+        operation: "antigravity-create",
+        requestId: randomUUID(),
+        deviceId,
+        workspaceId,
+        prompt: "Neighbor",
+      });
+      expect(created.accepted).toBe(true);
+      peer = String(created.sessionId);
+    }
+    if (scenario === "withdrawn during admission") {
+      writer.mockImplementation(async () => {
+        if (
+          phase.getStore() === "control" &&
+          worker.service.registry.observeLead(lead)?.lanes.length
+        )
+          worker.service.removeWorker(lead, sessionId);
+        return null;
+      });
+    }
+    const leases = () => {
+      const db = openManagedLedger(f.data)!;
+      try {
+        return db.prepare("SELECT * FROM managed_shared_slot_leases").all();
+      } finally {
+        db.close();
+      }
+    };
+    const initialLeases = leases();
+    if (scenario === "withdrawn before spawn")
+      f.duringSpawn(() => worker.service.removeWorker(lead, sessionId));
+    if (scenario === "other pending task") {
+      const lane = worker.service.status(lead).lanes[0]!;
+      worker.service.registry.rememberWorkerTask(lead, lane.id, randomUUID());
+    }
+    if (scenario === "unlocated after replacement") f.replaceTrajectory(native);
+    if (scenario.endsWith("after first")) {
+      expect(await worker.send()).toMatchObject({ accepted: true });
+      await f.finishTurn(sessionId);
+      if (scenario.startsWith("close")) expect(f.confirmExit()).toBe(true);
+      else if (scenario.startsWith("append")) f.appendTrajectory(native);
+      else f.replaceTrajectory(native);
+    }
+    const start = f.writes.length;
+    const launches = f.launches();
+    if (scenario === "unlocated history") {
+      await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+        "control-outcome-unconfirmed",
+      );
+    } else if (scenario === "unlocated settings") {
+      expect(
+        await web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
+      ).toMatchObject({ available: false, reason: "control-outcome-unconfirmed" });
+    } else {
+      const reply = await worker.send();
+      const refused =
+        unlocated ||
+        [
+          "withdrawn during admission",
+          "withdrawn before spawn",
+          "replace after first",
+          "other pending task",
+        ].includes(scenario);
+      if (!refused) {
+        expect(reply).toMatchObject({ accepted: true });
+        expect(
+          f.writes.slice(start).filter(({ method }) => method === "session/prompt"),
+        ).toHaveLength(1);
+        await f.finishTurn(sessionId);
+      } else {
+        expect(reply).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        if (scenario.startsWith("withdrawn")) {
+          expect(reply.reason).toBe("worker-not-assigned");
+          expect(leases()).toEqual(initialLeases);
+        }
+      }
+    }
+    if (
+      unlocated ||
+      [
+        "withdrawn during admission",
+        "withdrawn before spawn",
+        "replace after first",
+        "other pending task",
+      ].includes(scenario)
+    ) {
+      expect(f.launches()).toBe(launches);
+      expect(f.writes.slice(start)).toEqual([]);
+    }
+    if (peer) await f.finishTurn(peer);
+  },
+);

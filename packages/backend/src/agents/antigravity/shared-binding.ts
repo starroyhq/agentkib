@@ -39,6 +39,31 @@ export function sharedAntigravityStore(
   });
 }
 
+/** Consider every active row in the physical slot, including invalid or foreign rows. */
+export function readActiveAntigravitySlotBindings(dataDir: string, binding: ManagedBinding) {
+  const neighbors = withManagedLedgerReader(
+    dataDir,
+    (database) => {
+      const ids = database
+        .prepare("SELECT session_id FROM managed_bindings WHERE slot_id=? AND retired_at IS NULL")
+        .all(binding.slotId)
+        .map(({ session_id }) => String(session_id));
+      const rows = readManagedBindingsFrom(database, binding, ids);
+      if (!rows.has(binding.sessionId))
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
+      return ids.map((id) => {
+        const row = rows.get(id);
+        if (row?.status !== "active" || row.binding.storageScope !== "shared-slot")
+          throw new AcpUndispatchedError("control-outcome-unconfirmed");
+        return row.binding;
+      });
+    },
+    "no-wait",
+  );
+  if (!neighbors) throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  return neighbors;
+}
+
 export class AntigravitySharedBindings {
   constructor(
     private readonly host: {
@@ -71,26 +96,7 @@ export class AntigravitySharedBindings {
   ) {
     const owner = this.connection(executable, binding, "existing")?.owner;
     if (owner?.hasVerifiedTransport(binding.slotId)) return;
-    const neighbors = withManagedLedgerReader(
-      this.host.dataDir,
-      (database) => {
-        const ids = database
-          .prepare("SELECT session_id FROM managed_bindings WHERE slot_id=? AND retired_at IS NULL")
-          .all(binding.slotId)
-          .map(({ session_id }) => String(session_id));
-        const rows = readManagedBindingsFrom(database, binding, ids);
-        if (!rows.has(binding.sessionId))
-          throw new AcpUndispatchedError("control-outcome-unconfirmed");
-        return ids.map((id) => {
-          const row = rows.get(id);
-          if (row?.status !== "active" || row.binding.storageScope !== "shared-slot")
-            throw new AcpUndispatchedError("control-outcome-unconfirmed");
-          return row.binding;
-        });
-      },
-      "no-wait",
-    );
-    if (!neighbors) throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    const neighbors = readActiveAntigravitySlotBindings(this.host.dataDir, binding);
     for (const neighbor of neighbors) {
       assertAntigravityUpgradeAdmission(this.host, neighbor);
       if (managedSessionHasUnknownCommands(this.host.dataDir, neighbor.sessionId))

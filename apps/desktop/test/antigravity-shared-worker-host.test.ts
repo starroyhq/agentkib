@@ -7125,6 +7125,7 @@ it.each(
         "withdraw after runner refusal",
         "withdraw with contradictory original",
         "withdraw with wrong attempt",
+        "withdraw with wrong reverse origin",
       ] as const
     ).map((terminal) => ({
       operation,
@@ -7304,12 +7305,21 @@ it.each(
         )
         .run(randomUUID(), requestId).changes,
     ).toBe(1);
+  if (terminal === "withdraw with wrong reverse origin")
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedWithdrawal.originRequestId',?) WHERE request_id=?",
+        )
+        .run(randomUUID(), marker.withdrawalRequestId).changes,
+    ).toBe(1);
   const position = f.writes.length;
   const outcome = await sendSharedFixture(f.web, sessionId);
   const unsafe =
     terminal === "wrong turn" ||
     terminal === "withdraw with contradictory original" ||
-    terminal === "withdraw with wrong attempt";
+    terminal === "withdraw with wrong attempt" ||
+    terminal === "withdraw with wrong reverse origin";
   expect(outcome.accepted).toBe(!unsafe);
   expect(f.writes.slice(position).map(({ method }) => method)).toEqual(
     unsafe ? [] : ["session/prompt"],

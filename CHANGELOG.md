@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.40.3
+
+### English
+
+- Fixed periodic background freezes while refreshing the Project Agent sidebar. This could briefly stall conversation and Worker status updates, especially on hosts affected by the December 21 Antigravity upgrade incident.
+- Removed the desktop performance warning based on Worker count. The session directory and Worker drawer still show the count.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0403).
+
+### 简体中文
+
+- 修复刷新项目 Agent 侧栏时后台周期性卡住的问题。受 12 月 21 日 Antigravity 升级事故影响的宿主更容易遇到这种卡顿，会话和 Worker 状态会短时间停止更新。
+- 移除桌面端按 Worker 人数触发的性能提醒。会话目录和 Worker 抽屉继续显示人数。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0403)。
+
+### 繁體中文
+
+- 修正重新整理專案 Agent 側邊欄時，背景程序週期性卡住的問題。受 12 月 21 日 Antigravity 升級事件影響的主機較容易遇到這種停頓，對話和 Worker 狀態會短時間停止更新。
+- 移除桌面版依 Worker 人數顯示的效能提醒。對話目錄和 Worker 抽屜仍會顯示人數。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0403)。
+
+### 日本語
+
+- プロジェクト Agent のサイドバーを更新する際に、バックグラウンド処理が周期的に止まる問題を修正しました。12 月 21 日の Antigravity アップグレード障害の影響を受けたホストでは、会話や Worker の状態更新が一時的に止まりやすくなっていました。
+- デスクトップ版で Worker の人数に応じて表示していたパフォーマンス警告を削除しました。会話一覧と Worker ドロワーには引き続き人数が表示されます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0403)をご覧ください。
+
 ## 0.40.2
 
 ### English

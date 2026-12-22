@@ -6,6 +6,7 @@ import {
   REMOTE_CAPABILITIES,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
+  SESSION_SEND_SCOPE_CAPABILITY,
 } from "@agentkib/runtime-protocol";
 import {
   BACKEND_INITIALIZE,
@@ -117,6 +118,62 @@ const historyRequests = [
     params: { requestId: "00000000-0000-4000-8000-000000000001" },
   },
 ];
+
+describe("RuntimeRouter pinned session sends", () => {
+  const pinned = {
+    host: {
+      request: {
+        operation: "send",
+        expectedSendScope: { workspaceId: "workspace", runtimeBootId: "provider", bindingId: "id" },
+      },
+      scope: { workspaces: "registered", expect: { workspaceId: "workspace" } },
+    },
+  };
+  const supports = {
+    ...handshake,
+    boot: "original",
+    capabilities: [SESSION_SEND_SCOPE_CAPABILITY],
+  };
+
+  it.each([{ capabilities: [] }, { capabilities: [SESSION_SEND_SCOPE_CAPABILITY] }])(
+    "does not forward a pinned message after its selected backend goes away ($capabilities)",
+    async ({ capabilities }) => {
+      const host = new Host();
+      host.start.mockImplementationOnce(async () => {
+        host.ready(supports);
+        return supports;
+      });
+      const router = new RuntimeRouter(host);
+      await router.start();
+      const sent = router.request(RUNTIME_METHODS.sessionRequest, pinned);
+      host.crash();
+      host.ready({ ...supports, boot: "replacement", capabilities });
+
+      await expect(sent).rejects.toMatchObject({
+        data: { detail: "runtime-restarted", stage: "not-dispatched" },
+      });
+      expect(host.calls).not.toContain(RUNTIME_METHODS.sessionRequest);
+      await router.stop();
+    },
+  );
+
+  it("keeps legacy unpinned sends on an unnegotiated runtime", async () => {
+    const host = new Host();
+    const router = new RuntimeRouter(host);
+    await router.start();
+    await expect(router.request(RUNTIME_METHODS.sessionRequest, pinned)).rejects.toMatchObject({
+      data: { detail: "runtime_unavailable", stage: "not-dispatched" },
+    });
+    expect(host.calls).not.toContain(RUNTIME_METHODS.sessionRequest);
+    await router.request(RUNTIME_METHODS.sessionRequest, {
+      host: { request: { operation: "send" } },
+    });
+    expect(host.calls.filter((method) => method === RUNTIME_METHODS.sessionRequest)).toHaveLength(
+      1,
+    );
+    await router.stop();
+  });
+});
 
 describe("RuntimeRouter independent quota and local estimates", () => {
   it.each([

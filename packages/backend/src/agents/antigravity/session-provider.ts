@@ -875,12 +875,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       sessionId,
       operation === "stop" || operation === "approve",
     );
-    const { nativeId } = target;
-    if (target.binding?.storageScope === "shared-slot")
+    const { nativeId, binding } = target;
+    if (binding?.storageScope === "shared-slot")
       assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
     const cached = this.#attachments.get(sessionId);
-    const database = () =>
-      this.#dispatchStore.version(nativeId, false, target.binding).cliDatabaseIdentity;
+    const database = () => this.#dispatchStore.version(nativeId, false, binding);
     const runner = settingsReadTarget
       ? readableRunner(cached, target)
       : currentRunner(cached, target);
@@ -917,17 +916,18 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (pending && !this.#deletion.active(sessionId))
       return this.#targets.joinAttachment(sessionId, target, pending);
     if (
-      target.binding?.storageScope === "shared-slot" &&
+      binding?.storageScope === "shared-slot" &&
       passiveRead &&
       cached &&
-      database() !== cached.idleCliVersion.cliDatabaseIdentity
+      database().cliDatabaseIdentity !== cached.idleCliVersion.cliDatabaseIdentity
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
     const launchRevision = this.host.launchRevision?.();
     const source = cached?.idleCliVersion.cliDatabaseIdentity ?? null;
-    if (target.binding?.storageScope === "shared-slot" && source !== null) {
-      if (database() !== source) throw new AcpUndispatchedError("session-open-elsewhere");
-      assertAntigravityOrdinaryAttachment(this.host, target.binding, source, operation === "send");
+    if (binding?.storageScope === "shared-slot" && source !== null) {
+      if (database().cliDatabaseIdentity !== source)
+        throw new AcpUndispatchedError("session-open-elsewhere");
+      assertAntigravityOrdinaryAttachment(this.host, binding, source, operation === "send");
     }
     const flight = this.#attachments.startReplacement(
       sessionId,
@@ -956,8 +956,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         this.#targets.verifyBinding(sessionId, target);
         attachment?.authorize?.();
         assertAntigravityUpgradeAdmission(this.host, original.binding!);
-        if (database() !== source) throw new AcpUndispatchedError("session-open-elsewhere");
+        if (database().cliDatabaseIdentity !== source)
+          throw new AcpUndispatchedError("session-open-elsewhere");
       },
+      target.attachmentVersion?.cliDatabaseIdentity ?? residentVersion?.cliDatabaseIdentity,
     );
     try {
       const record = await flight;
@@ -978,16 +980,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     passiveRead = false,
     originalDatabase: string | null = null,
   ): Promise<AntigravityRunnerRecord> {
-    const {
-      nativeId,
-      workspaceId,
-      workspace,
-      registeredWorkspace,
-      catalogWorkspace,
-      attachmentVersion,
-    } = target;
+    const { nativeId, workspaceId, workspace, attachmentVersion, binding } = target;
     const launchRevision = this.host.launchRevision?.();
-    const { binding } = target;
     const shared = binding?.storageScope === "shared-slot";
     const executable = this.host.sessions.antigravityControlExecutable();
     const { version, verify } = await this.#dispatchStore.admitPrompt(nativeId, false, binding);
@@ -1092,9 +1086,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         nativeId,
         workspaceId,
         workspace,
-        registeredWorkspace,
-        catalogWorkspace,
-        binding: target.binding,
+        registeredWorkspace: target.registeredWorkspace,
+        catalogWorkspace: target.catalogWorkspace,
+        binding,
         lease,
         runner,
         leadUrl: leadTools?.url ?? null,

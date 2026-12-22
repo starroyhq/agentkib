@@ -3050,9 +3050,11 @@ describe("Antigravity A3 over isolated ACP", () => {
     const secondNative = distinct || hardLink ? randomUUID() : uppercaseId;
     if (hardLink) await link(join(root, lowercaseId + ".db"), join(root, secondNative + ".db"));
     if (distinctCase) {
-      // A differently cased lookup that resolves to the same file is not a second file.
       const alias = lstatSync(join(root, uppercaseId + ".db"), { throwIfNoEntry: false });
-      if (alias) return;
+      if (alias) {
+        expect(alias.ino).toBe(lstatSync(join(root, lowercaseId + ".db")).ino);
+        return;
+      }
     }
     if (distinct || distinctCase) {
       const db = new DatabaseSync(join(root, secondNative + ".db"));

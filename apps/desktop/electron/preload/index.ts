@@ -17,7 +17,7 @@ import type {
   DesktopConversationApi,
   QuitRequest,
   WebLinkPreviewRequest,
-  WebLinkPreviewState,
+  WebLinkPreviewUpdate,
 } from "../api";
 import type {
   AgentKind,
@@ -106,7 +106,7 @@ const desktopApi = Object.freeze({
       subscribe("agentkib:account:status", listener),
   }),
   events: Object.freeze({
-    onWebLinkPreviewChanged: (listener: (state: WebLinkPreviewState | undefined) => void) =>
+    onWebLinkPreviewChanged: (listener: (update: WebLinkPreviewUpdate) => void) =>
       subscribe("agentkib:shell:web-link-preview-changed", listener),
     onWindowActivity: (listener: (active: boolean) => void) => {
       const unsubscribe = subscribe(windowActivityChannel, listener);

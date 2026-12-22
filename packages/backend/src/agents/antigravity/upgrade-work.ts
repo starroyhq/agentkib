@@ -468,7 +468,11 @@ export function antigravityResumeBlocker(
               evidence?.runtimeBootId !== undefined &&
               evidence.runtimeBootId === host.runtimeBootId
             ) {
-              if (linkedCreate && exactBindingLease(evidence, binding)) createdInThisBoot = true;
+              if (linkedCreate && exactBindingLease(evidence, binding)) {
+                if (evidence.cliDatabaseIdentity !== cliDatabaseIdentity || createdInThisBoot)
+                  return commandBlocker(row, binding, "native-store-unverified");
+                createdInThisBoot = true;
+              }
               continue;
             }
             if (

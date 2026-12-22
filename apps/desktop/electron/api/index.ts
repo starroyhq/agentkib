@@ -152,22 +152,39 @@ import type {
 
 export type DesktopEventUnsubscribe = () => void;
 
-export type WebLinkPreviewRequest =
+export type WebLinkPreviewRequest = { requestId: string } & (
   | { kind: "open"; url: string }
+  | { kind: "retry"; previousRequestId: string }
   | { kind: "back" | "forward" | "reload" | "close" | "focus" }
   | {
       kind: "bounds";
       bounds: { x: number; y: number; width: number; height: number } | null;
       url?: string;
-    };
+      revision?: number;
+    }
+);
+
+export type WebLinkPreviewFailure =
+  | "address-blocked"
+  | "authentication-required"
+  | "load-failed"
+  | "no-document"
+  | "process-exited"
+  | "retry-unavailable"
+  | "timed-out";
 
 export interface WebLinkPreviewState {
+  requestId: string;
+  revision: number;
   url?: string;
   loading: boolean;
-  failed: boolean;
+  failure?: WebLinkPreviewFailure;
+  retryAvailable?: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
 }
+
+export type WebLinkPreviewUpdate = WebLinkPreviewState | { requestId: string; closed: true };
 
 export interface DesktopConversationApi {
   request(
@@ -264,7 +281,7 @@ export interface DesktopApi {
   platform: NodeJS.Platform;
   events: {
     onWebLinkPreviewChanged(
-      listener: (state: WebLinkPreviewState | undefined) => void,
+      listener: (update: WebLinkPreviewUpdate) => void,
     ): DesktopEventUnsubscribe;
     onWindowActivity(listener: (active: boolean) => void): DesktopEventUnsubscribe;
     onQuitRequested(listener: (request: QuitRequest) => void): DesktopEventUnsubscribe;

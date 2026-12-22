@@ -10,6 +10,7 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
+| `apps/desktop/src/features/sessions/conversation/desktop-web-link-preview.tsx` | `Fallback when native preview status does not reach the renderer.` | 原生预览终态可能延迟或未抵达渲染器。16 秒后结束等待，重试由主进程确认当前预览目标。 | 0.41.0 起，使用现有原生预览 IPC 的桌面版本。 | 渲染器能通过可核对代次的确定性终态结束等待后，在 macOS、Windows 和 Linux 的真包中注入终态通知延迟及丢失，确认无此定时器仍能结束加载并重试当前地址，再删除。 |
 | `packages/backend/src/sessions/activity-storage.ts` | `Compatibility: Empty and older ledgers may lack directory activity.` | 只读缺表时使用已核实原生时间或创建时间。旧宿主忽略并保留独立活动表，回升时重核归属。 | 支持的桌面升级与降级版本，以及尚未记录过活动的新库。 | 只要建表仍按需，就保留缺表分支。移除旧版适配前核对往返、无证 AGY 旧行和 Codex 交还后再接回的夹具。 |
 | `packages/backend/src/sessions/managed-bindings.ts` | `Compatibility: Existing binding tables stay readable without migrating on a read.` | P42 以前的绑定缺少 `origin_request_id`，读取按空关联处理，至首次登记才事务内增列。旧宿主忽略列并安全跳过无法识别的 `adopted-in-place`。 | 仍可升级的旧绑定账本及从 P42 降级再回升的宿主。 | 支持的升级起点都已有此列且缺列往返用例仍覆盖读取边界后评估移除。 |
 | `packages/backend/src/agents/devin/devin-managed-runner.ts` | `Compatibility: Devin ACP can advertise standard and priority models without a default.` | 从另一模型切到 SWE-2.1 时，按 CLI 目录识别唯一标准入口，推理强度单独设置。 | Devin 3000.17.16 及返回同类选项的版本。 | 支持的 CLI 都为多入口模型提供明确默认值后，重跑跨家族切换和歧义拒发用例再删除。 |

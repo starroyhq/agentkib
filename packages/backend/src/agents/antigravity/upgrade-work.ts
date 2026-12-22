@@ -390,8 +390,11 @@ export function antigravityResumeBlocker(
               evidence?.runtimeBootId !== undefined &&
               evidence.runtimeBootId === host.runtimeBootId
             ) {
-              if (confirmedCreateInCurrentBoot(candidate, host.runtimeBootId, binding.sessionId))
-                createdInThisBoot = true;
+              createdInThisBoot ||= confirmedCreateInCurrentBoot(
+                candidate,
+                host.runtimeBootId,
+                binding.sessionId,
+              );
               continue;
             }
             if (

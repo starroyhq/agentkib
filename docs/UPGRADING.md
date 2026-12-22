@@ -47,6 +47,14 @@ Worker task-to-turn matching and report deduplication across the terminal and Ag
 
 Devin sends its usage-limit continuation directly. A scheduled continuation can still send while Devin’s outgoing message queue is paused.
 
+<a id="updating-to-0402"></a>
+
+### Updating to 0.40.2
+
+Use the normal desktop update path and let important Antigravity turns finish before quitting. From this version onward, AgentKib records verified turn outcomes so later upgrades can recognize work that has already settled. Requests confirmed as unsent keep that result and no longer block later dispatches on their own. When you dispatch a new task to a verified Worker with no unresolved earlier work, AgentKib can use its original conversation.
+
+Workers with missing evidence from earlier tasks can remain blocked after this update. Open the Worker card in the desktop Worker drawer or Project Agent panel to see what still needs verification. If **Check again** is available, select it for a read-only check. If a send result is still unconfirmed, check the original conversation before sending again.
+
 <a id="updating-to-0401"></a>
 
 ### Updating to 0.40.1
@@ -329,6 +337,14 @@ Codex 的本地登录文件变更后，AgentKib 会在当前轮次结束、原�
 4. 新版托管已送出 A，却在清理终端副本前中断。随后降级，0.37.2 把 B 合到这份 A 里，再升级接管。B 仍可发送一次，A 可能随 B 再出现一次。A 尚未发送时，接管改用完整批次，交还也认定被完整覆盖的汇报已经入箱。降级期间也可能是终端把 A 或 A+B 送出，再升级后 A 可能再出现一次。两种都不卡死，B 不丢。
 
 Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍会发送。
+
+<a id="更新至-0402"></a>
+
+### 更新至 0.40.2
+
+按常规桌面升级路径更新。退出安装前，先等 Antigravity 的重要轮次结束。从此版本起，AgentKib 会记录已核实的轮次结果，以便后续升级识别已经结清的任务。已明确拒绝且确认未发出的请求会保留原结果，不再被当作未决任务阻塞后续派工。工位通过核验且没有未决旧任务时，派发新任务可以沿用原会话。
+
+旧任务证据不足的工位升级后仍可能受限。在桌面的 Worker 抽屉或项目 Agent 面板打开工位卡片，可以查看还需核实什么。按钮可用时，点击「重新核验」做只读检查。若发送结果仍未确认，请先查看原会话再决定是否发送。
 
 <a id="更新至-0401"></a>
 

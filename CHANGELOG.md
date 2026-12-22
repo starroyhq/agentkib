@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.40.2
+
+### English
+
+- AgentKib records verified Antigravity turn outcomes so later upgrades can recognize work that has already settled. A request confirmed as unsent no longer blocks later dispatches on its own.
+- Dispatching a new task to an Antigravity Worker with no unresolved earlier work can reconnect it to its original conversation. For Workers that remain blocked, the desktop card explains what still needs verification and offers a read-only **Check again** action when available.
+- When an Antigravity directory read is deferred, desktop and paired Web keep the existing conversations and mark the directory as out of date. A successful refresh clears the notice. Read failures still show their own warning.
+- When an Antigravity conversation is busy, you can retry loading its history. Previously loaded messages and available turn controls remain accessible.
+- Unconfirmed results and Antigravity approvals with no available decision appear in the information section. You can still open the original conversation.
+- AgentKib keeps the repair limit for shared Antigravity conversations across restarts. A repair stays pending while AgentKib checks its outcome.
+- Diagnostic reports now show the stages of an Antigravity approval, including when it was requested, when a decision was sent, and whether it timed out or was interrupted.
+- Selecting text on desktop and paired Web preserves the colors of links, inline code, and syntax highlighting.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0402).
+
+### 简体中文
+
+- AgentKib 会记录已核实的 Antigravity 轮次结果，后续升级时可识别已经结清的任务。已明确拒绝且确认未发出的请求，不再被当作未决任务阻塞后续派工。
+- 向没有未决旧任务的 Antigravity 工位派发新任务时，可以按原会话恢复派工。仍受限的工位会在桌面卡片上说明待核实的原因，按钮可用时可点「重新核验」做只读检查。
+- Antigravity 目录读取延后时，桌面和配对 Web 会保留已有会话并显示「目录未更新」。刷新成功后提示消失，读取失败仍会显示相应告警。
+- Antigravity 会话忙碌时，可以重试读取历史。已加载的消息与当前仍可用的轮次操作会保留。
+- 「结果未确认」和没有可用选项的 Antigravity 审批移入信息区，仍可打开原会话。
+- AgentKib 重启后会保留 Antigravity 共享会话的修复次数限制。需要核实结果的修复保持待确认。
+- 诊断报告会记录 Antigravity 审批的各个阶段，包括发起请求、提交决定、超时或中断。
+- 在桌面和配对 Web 划选正文时，保留链接、行内代码和语法高亮的原字色。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0402)。
+
+### 繁體中文
+
+- AgentKib 會記錄已核實的 Antigravity 輪次結果，讓後續升級辨識已結清的任務。已明確拒絕且確認未送出的請求，不會再被當成未決任務而阻擋後續派工。
+- 向沒有未決舊任務的 Antigravity 工位派發新任務時，可以沿用原對話恢復派工。仍受限的工位會在桌面版卡片上說明待核實的原因，按鈕可用時可選取「重新核驗」執行唯讀檢查。
+- Antigravity 目錄讀取延後時，桌面版和配對 Web 會保留既有對話並顯示「目錄未更新」。重新整理成功後會清除提示，讀取失敗仍會顯示相應警告。
+- Antigravity 對話忙碌時，可以重試讀取歷史。已載入的訊息和目前可用的輪次操作會保留。
+- 「結果未確認」和沒有可用選項的 Antigravity 審批會移到資訊區，仍可開啟原對話。
+- AgentKib 重新啟動後會保留 Antigravity 共享對話的修復次數限制。需要核驗結果的修復會維持待確認。
+- 診斷報告會記錄 Antigravity 審批的各個階段，包括發起請求、送出決定、逾時或中斷。
+- 在桌面版和配對 Web 選取文字時，連結、行內程式碼和語法醒目提示會保留原本的文字顏色。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0402)。
+
+### 日本語
+
+- Antigravity の確認済みのターン結果を記録し、今後のアップグレード時に処理済みのタスクを識別できるようにしました。拒否され、未送信と確認されたリクエストだけを理由に、後続のタスク送信が止まることはありません。
+- 未確認の過去の処理がない Antigravity Worker に新しいタスクを割り当てると、元の会話で処理を続けられます。制限が残る場合は、デスクトップ版のカードに確認が必要な理由が表示されます。「再確認」が利用できる場合は、読み取り専用の確認を実行できます。
+- Antigravity の会話一覧の読み込みが延期された場合、デスクトップ版とペアリング済み Web では既存の会話を残し、一覧が未更新であることを表示します。更新が成功すると表示が消え、読み込みが失敗した場合は対応する警告が表示されます。
+- Antigravity の会話が処理中でも、読み込み済みのメッセージと利用可能な操作を維持したまま、履歴の読み込みを再試行できます。
+- 結果が未確認の項目と、選択可能な操作がない Antigravity の承認は情報欄に移動します。元の会話は引き続き開けます。
+- AgentKib を再起動しても、Antigravity の共有会話の修復回数の上限が引き継がれます。結果の確認が必要な修復は保留されます。
+- 診断レポートに Antigravity の承認の各段階が記録されます。承認の要求、判断の送信、タイムアウトや中断を確認できます。
+- デスクトップ版とペアリング済み Web でテキストを選択しても、リンク、インラインコード、構文ハイライトの文字色が保たれます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0402)をご覧ください。
+
 ## 0.40.1
 
 ### English

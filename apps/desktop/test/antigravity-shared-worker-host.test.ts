@@ -103,6 +103,8 @@ import { projectSettings } from "../electron/main/web/session-projection";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 
 type Frame = { id: bigint; method: string; params: { cwd: string; sessionId: string } };
+type PermissionOption = { optionId: string; name: string; kind: string };
+type FixturePermissionOptions = { optionId: string; alternatives?: PermissionOption[] };
 const workspaceId = "work";
 const deviceId = "desktop-local";
 
@@ -475,6 +477,7 @@ function fixture(
     id: bigint,
     toolCall: Record<string, unknown>,
     kind: string,
+    options?: FixturePermissionOptions,
   ) =>
     respond({
       method: "session/request_permission",
@@ -482,7 +485,12 @@ function fixture(
       params: {
         sessionId,
         toolCall,
-        options: [{ optionId: "deny", name: "Deny", kind }],
+        options: options
+          ? [
+              { optionId: options.optionId, name: "Synthetic decision", kind },
+              ...(options.alternatives ?? []),
+            ]
+          : [{ optionId: "deny", name: "Deny", kind }],
       },
     });
   return {
@@ -592,6 +600,7 @@ function fixture(
       kind = "reject_once",
       toolCallId = "fixture-tool",
       described = true,
+      options?: FixturePermissionOptions,
     ) => {
       const toolCall = {
         sessionUpdate: "tool_call",
@@ -606,7 +615,7 @@ function fixture(
         }),
       };
       respond({ method: "session/update", params: { sessionId, update: toolCall } });
-      requestPermission(sessionId, id, toolCall, kind);
+      requestPermission(sessionId, id, toolCall, kind, options);
     },
     async awaitApproval(
       sessionId: string,
@@ -614,6 +623,7 @@ function fixture(
       kind?: string,
       toolCallId?: string,
       described?: boolean,
+      options?: FixturePermissionOptions,
     ) {
       const waiting = Promise.withResolvers<void>();
       publish.mockImplementation((target, _type, _payload, live) => {
@@ -624,7 +634,7 @@ function fixture(
         )
           waiting.resolve();
       });
-      this.permission(nativeId(sessionId), id, kind, toolCallId, described);
+      this.permission(nativeId(sessionId), id, kind, toolCallId, described, options);
       await waiting.promise;
     },
     badPromptReply: (sessionId: string) =>
@@ -6579,3 +6589,259 @@ it.each([
     }
   },
 );
+
+async function originalWorkerTurn(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  queue: boolean,
+) {
+  await f.finishTurn(sessionId);
+  const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+  worker.service.lanes.workerReads = {
+    antigravity: (...args) => f.web.antigravitySessionProvider().workerReadSnapshot(...args),
+  };
+  const first = f.writes.length;
+  expect(await worker.send()).toMatchObject({ accepted: true, operation: "send" });
+  expect(f.writes.slice(first).map(({ method }) => method)).toEqual(["session/prompt"]);
+  if (!queue) return { worker };
+
+  const queued = await worker.send();
+  expect(queued).toMatchObject({ accepted: true, operation: "queue-add" });
+  expect(f.writes).toHaveLength(first + 1);
+  await f.finishTurn(sessionId);
+  const start = f.writes.length;
+  const schedule = (await f.web.serialScheduleList()).find(({ next }) => next);
+  if (!schedule?.next) throw new Error("expected queued Worker send");
+  const fields = {
+    sessionId,
+    requestId: schedule.next.requestId,
+    deviceId: schedule.next.deviceId,
+    runtimeBootId: schedule.runtimeBootId,
+    expectedRevision: schedule.revision,
+    itemId: schedule.next.itemId,
+  };
+  expect(fields.requestId).not.toBe(queued.requestId);
+  const prepared = await f.web.serialSchedule({ ...fields, operation: "schedule-prepare" });
+  expect(prepared).toMatchObject({ accepted: true });
+  const dispatched = await f.web.serialSchedule({
+    ...fields,
+    operation: "schedule-dispatch",
+    permitId: prepared.permitId,
+    restrictNativePolicy: false,
+  });
+  expect(dispatched).toMatchObject({ accepted: true });
+  expect(f.writes.slice(start)).toMatchObject([
+    { method: "session/prompt", params: { sessionId: f.nativeId(sessionId) } },
+  ]);
+  return { worker, queued };
+}
+
+async function originalControlRequest(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  action: "stop" | "reject",
+  wrongTarget = false,
+) {
+  const live = await f.live(sessionId);
+  if (!live.turnId) throw new Error("expected an active original turn");
+  return {
+    sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    turnId: action === "stop" && wrongTarget ? randomUUID() : live.turnId,
+    ...(action === "stop"
+      ? { operation: "stop" }
+      : { operation: "approve", approvalId: wrongTarget ? "888" : "900", decision: "decline" }),
+  };
+}
+
+it.each(
+  (
+    [
+      "create",
+      "lost create receipt",
+      "wrong target then control",
+      "direct Worker send",
+      "active queue head",
+      "new turn after queue head",
+      "wrong target then new turn",
+      "controlled queue head then new turn",
+    ] as const
+  ).flatMap((scenario) => (["stop", "reject"] as const).map((action) => ({ scenario, action }))),
+)("AGY original turn: $scenario ($action)", async ({ scenario, action }) => {
+  const f = fixture();
+  const createId = randomUUID();
+  const ledger = openManagedLedger(f.data, true)!;
+  onTestFinished(() => ledger.close());
+  const command = (requestId: string) =>
+    ledger
+      .prepare("SELECT phase,evidence,result FROM managed_commands WHERE request_id=?")
+      .get(requestId);
+
+  const lost = scenario === "lost create receipt";
+  if (lost)
+    ledger.exec(`
+      CREATE TRIGGER fail_original_result BEFORE UPDATE OF result ON managed_commands
+      WHEN NEW.request_id='${createId}'
+      BEGIN SELECT RAISE(ABORT, 'fixture failed to record create result'); END
+    `);
+  const created = await f.create(createId);
+  const initialPrompt = f.writes.find(({ method }) => method === "session/prompt");
+  if (!initialPrompt) throw new Error("expected an original create prompt");
+  const sessionId = f.sessionForNative(initialPrompt.params.sessionId);
+  if (lost) {
+    expect(created).toMatchObject({ controlOutcome: "unknown" });
+    expect(command(createId)).toMatchObject({ phase: "dispatched", result: null });
+  } else {
+    expect(created).toMatchObject({ accepted: true, sessionId });
+  }
+
+  let scheduled: Awaited<ReturnType<typeof originalWorkerTurn>> | undefined;
+  switch (scenario) {
+    case "direct Worker send":
+      await originalWorkerTurn(f, sessionId, false);
+      break;
+    case "active queue head":
+    case "controlled queue head then new turn":
+    case "new turn after queue head":
+      scheduled = await originalWorkerTurn(f, sessionId, true);
+      if (scenario === "new turn after queue head") {
+        await f.finishTurn(sessionId);
+        expect(await scheduled.worker.send()).toMatchObject({ accepted: true, operation: "send" });
+      }
+      break;
+  }
+  if (action === "reject")
+    await f.awaitApproval(sessionId, 900n, "reject_once", "fixture-tool", true, {
+      optionId: "decline",
+    });
+
+  const launches = f.launches();
+  const start = f.writes.length;
+  const initialReceipt = f.receipt(createId);
+  const queueReceipt = scheduled?.queued && f.receipt(scheduled.queued.requestId);
+  if (scenario.startsWith("wrong target")) {
+    const request = await originalControlRequest(f, sessionId, action, true);
+    const result = await f.web.managedControl(request, false);
+    expect(result).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      requestId: request.requestId,
+    });
+    expect(f.receipt(request.requestId)).toMatchObject({
+      found: true,
+      status: "not-dispatched",
+      requestId: request.requestId,
+    });
+    expect(await f.web.managedControl(request, false)).toEqual(result);
+    expect(f.writes).toHaveLength(start);
+  }
+
+  if (scenario === "wrong target then new turn") {
+    await f.finishTurn(sessionId);
+  } else {
+    const request = await originalControlRequest(f, sessionId, action);
+    const idle =
+      action === "stop" ? f.observeUpdate(sessionId, () => undefined, "idle") : undefined;
+    const result = await f.web.managedControl(request, false);
+    expect(result).toMatchObject({ accepted: true, sessionId, requestId: request.requestId });
+    expect(f.writes.slice(start)).toMatchObject(
+      action === "stop"
+        ? [{ method: "session/cancel", params: { sessionId: f.nativeId(sessionId) } }]
+        : [{ id: 900n, result: { outcome: { outcome: "selected", optionId: "decline" } } }],
+    );
+    expect(f.receipt(request.requestId)).toMatchObject({
+      found: true,
+      status: "accepted",
+      requestId: request.requestId,
+    });
+    expect(await f.web.managedControl(request, false)).toEqual(result);
+    expect(f.writes).toHaveLength(start + 1);
+    expect(f.receipt(createId)).toEqual(initialReceipt);
+    if (lost) expect(command(createId)).toMatchObject({ phase: "dispatched", result: null });
+    if (scheduled?.queued) expect(f.receipt(scheduled.queued.requestId)).toEqual(queueReceipt);
+    if (idle) await idle;
+    else await f.finishTurn(sessionId);
+  }
+
+  if (scenario.endsWith("then new turn")) {
+    const next = f.writes.length;
+    expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({ accepted: true });
+    expect(f.writes.slice(next)).toMatchObject([
+      { method: "session/prompt", params: { sessionId: f.nativeId(sessionId) } },
+    ]);
+    await f.finishTurn(sessionId);
+  }
+  expect(f.launches()).toBe(launches);
+});
+
+it.each(
+  (["stop", "reject"] as const).flatMap((action) =>
+    (["authority revoked", "turn ended", "connection replaced"] as const).map((scenario) => ({
+      action,
+      scenario,
+    })),
+  ),
+)("AGY original turn: $action writes nothing when $scenario", async ({ action, scenario }) => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  if (action === "reject")
+    await f.awaitApproval(sessionId, 900n, "reject_once", "fixture-tool", true, {
+      optionId: "decline",
+    });
+  const request = await originalControlRequest(f, sessionId, action);
+  const authority = vi.fn(() => {
+    throw new AcpUndispatchedError("permission-denied");
+  });
+  if (scenario !== "authority revoked") await f.finishTurn(sessionId);
+  if (scenario === "connection replaced") {
+    expect(f.confirmExit()).toBe(true);
+    expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({ accepted: true });
+    if (action === "reject")
+      await f.awaitApproval(sessionId, 900n, "reject_once", "new-tool", true, {
+        optionId: "decline",
+      });
+  }
+  const live = await f.live(sessionId);
+  if (scenario === "connection replaced") expect(live.turnId).not.toBe(request.turnId);
+  const launches = f.launches();
+  const start = f.writes.length;
+  const result = await f.web.managedControl(
+    { ...request, expectedRevision: live.revision },
+    false,
+    scenario === "authority revoked" ? { delegated: true, beforeWorkerDispatch: authority } : {},
+  );
+  expect(result).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    requestId: request.requestId,
+  });
+  expect(f.writes).toHaveLength(start);
+  expect(f.launches()).toBe(launches);
+  if (scenario === "authority revoked") expect(authority).toHaveBeenCalledOnce();
+  if (scenario !== "turn ended") await f.finishTurn(sessionId);
+});
+
+it("AGY original turn: a reject option requires unambiguous native semantics", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.awaitApproval(sessionId, 900n, "reject_once", "fixture-tool", true, {
+    optionId: "decline",
+    alternatives: [{ optionId: "other-decline", name: "Other decline", kind: "reject_once" }],
+  });
+  const request = await originalControlRequest(f, sessionId, "reject");
+  const launches = f.launches();
+  const start = f.writes.length;
+  const result = await f.web.managedControl(request, false);
+  expect(result).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    requestId: request.requestId,
+  });
+  expect(f.writes).toHaveLength(start);
+  expect(f.launches()).toBe(launches);
+  await f.finishTurn(sessionId);
+});

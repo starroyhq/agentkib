@@ -759,6 +759,18 @@ export class SerialSessionQueue {
           if (state.work.some(({ status }) => status === "unknown" || status === "dispatched"))
             throw new Error("control-outcome-unconfirmed");
           this.#assertNoSerialPreflight(scope);
+          if (!codex) {
+            const target = serialQueueReceiptScope(scope);
+            const facts = queueEvidenceSnapshot(database, state.work, target);
+            if (
+              state.work.some(
+                (item) =>
+                  item.status === "pending" &&
+                  !serialPersonalQueueIsVerified(database, state.work, item, target, facts),
+              )
+            )
+              return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+          }
           state.paused = false;
           state.reason = null;
           delete state.queueResumeRequired;

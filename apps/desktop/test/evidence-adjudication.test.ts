@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import { queueEvidenceSnapshot } from "../../../packages/backend/src/sessions/queue-evidence-snapshot";
 import { describe, expect, it } from "vitest";
 import {
   adjudicateAttempt,
@@ -105,4 +107,50 @@ describe("evidence adjudication", () => {
       }
     },
   );
+});
+
+it("keeps competing owners connected through different retired attempts after all items leave", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE managed_commands (
+      request_id TEXT PRIMARY KEY, session_id TEXT, device_id TEXT, fingerprint TEXT,
+      claim_version INTEGER, phase TEXT, result TEXT, evidence TEXT
+    )`);
+    const write = db.prepare(
+      "INSERT INTO managed_commands VALUES (?, ?, 'device', 'hash', 1, 'resolved', ?, ?)",
+    );
+    const origin = (requestId: string, item: string, attempt: string, session = "session") =>
+      write.run(
+        requestId,
+        session,
+        JSON.stringify({ accepted: true, queuedSubmission: { id: item, requestId: attempt } }),
+        JSON.stringify({ operation: "queue-add", workspaceId: "workspace" }),
+      );
+    origin("first", "item-a", "attempt-a");
+    origin("second", "item-b", "attempt-a");
+    // A successful edit references the same stable item after the first attempt was retired.
+    write.run(
+      "edit",
+      "session",
+      JSON.stringify({
+        accepted: true,
+        queuedSubmission: {
+          id: "item-b",
+          requestId: "attempt-b",
+        },
+      }),
+      JSON.stringify({ operation: "queue-update", workspaceId: "workspace" }),
+    );
+    origin("third", "item-c", "attempt-b");
+    origin("unaffected", "item-d", "attempt-d");
+    origin("unrelated scope", "item-x", "attempt-x", "other");
+    const scope = { sessionId: "session", workspaceId: "workspace" };
+    const snapshot = queueEvidenceSnapshot(db, [], scope);
+    for (const id of ["first", "second", "third", "edit", "item-b", "attempt-b"])
+      expect(snapshot.ownership([id])).toBe("X");
+    expect(snapshot.ownership(["unaffected"])).toBe("P");
+    expect(snapshot.ownership(["attempt-x"])).toBe("P");
+  } finally {
+    db.close();
+  }
 });

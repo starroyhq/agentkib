@@ -1,3 +1,4 @@
+import { queueEvidenceSnapshot } from "./queue-evidence-snapshot";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
@@ -46,7 +47,8 @@ export function withdrawWorkerQueue(
   const origins = database
     .prepare(`SELECT task.request_id AS requestId, command.device_id AS deviceId,
       json_extract(command.result,'$.queuedSubmission.id') AS itemId,
-      json_extract(command.evidence,'$.executionMode')='claude-managed' AS managed
+      json_extract(command.evidence,'$.executionMode')='claude-managed' AS managed,
+      json_extract(command.evidence,'$.workspaceId') AS workspaceId
     FROM orchestration_worker_tasks task JOIN managed_commands command ON command.request_id=task.request_id
     WHERE task.lead_id=? AND task.lane_id=? AND task.turn_id IS NULL
       AND (? IS NULL OR task.request_id=?)
@@ -71,6 +73,7 @@ export function withdrawWorkerQueue(
     deviceId: string;
     itemId: string | null;
     managed: 0 | 1;
+    workspaceId?: string;
   }[];
   const byItem = new Map(origins.map((origin) => [origin.itemId, origin]));
   const nativeOrigin = review
@@ -98,12 +101,13 @@ export function withdrawWorkerQueue(
   for (const row of states) {
     const state = readWithdrawalState(row.record);
     const before = withdrawn.length;
+    const snapshots = new Map<string, ReturnType<typeof queueEvidenceSnapshot>>();
     for (const item of state.work) {
       const migrated = readNativeQueueOrigin(item);
       if (migrated && !migrated.confirmed) continue;
       const origin = migrated
         ? (nativeOrigin?.get(leadId, lane.id, migrated.requestId, session) as
-            | Pick<(typeof origins)[number], "requestId" | "deviceId" | "managed">
+            | Pick<(typeof origins)[number], "requestId" | "deviceId" | "managed" | "workspaceId">
             | undefined)
         : byItem.get(item.id);
       if (
@@ -113,6 +117,17 @@ export function withdrawWorkerQueue(
         !canWithdraw(item)
       )
         continue;
+      if (row.session_id !== session && !migrated && typeof origin.workspaceId === "string") {
+        let facts = snapshots.get(origin.workspaceId);
+        if (!facts) {
+          facts = queueEvidenceSnapshot(database, state.work, {
+            sessionId: session,
+            workspaceId: origin.workspaceId,
+          });
+          snapshots.set(origin.workspaceId, facts);
+        }
+        if (facts.ownership([origin.requestId, item.id, item.requestId]) !== "P") continue;
+      }
       const attempt = attemptEvidence.get(item.requestId);
       const prepared = attempt?.phase === "prepared" && attempt.result === null;
       const refused =

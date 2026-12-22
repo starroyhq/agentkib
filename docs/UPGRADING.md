@@ -51,7 +51,7 @@ Devin sends its usage-limit continuation directly. A scheduled continuation can 
 
 ### Updating to 0.40.2
 
-Use the normal desktop update path and let important Antigravity turns finish before quitting. From this version onward, AgentKib records verified turn outcomes so later upgrades can recognize work that has already settled. Requests confirmed as unsent keep that result and no longer block later dispatches on their own. Workers with no unresolved earlier work regain normal dispatch automatically.
+Use the normal desktop update path and let important Antigravity turns finish before quitting. From this version onward, AgentKib records verified turn outcomes so later upgrades can recognize work that has already settled. Requests confirmed as unsent keep that result and no longer block later dispatches on their own. When you dispatch a new task to a verified Worker with no unresolved earlier work, AgentKib can use its original conversation.
 
 Workers with missing evidence from earlier tasks can remain blocked after this update. Open the Worker card in the desktop Worker drawer or Project Agent panel to see what still needs verification. If **Check again** is available, select it for a read-only check. If a send result is still unconfirmed, check the original conversation before sending again.
 
@@ -342,7 +342,7 @@ Devin 的额度续跑走直接发送，用户暂停 Devin 的待发队列时仍�
 
 ### 更新至 0.40.2
 
-按常规桌面升级路径更新。退出安装前，先等 Antigravity 的重要轮次结束。从此版本起，AgentKib 会记录已核实的轮次结果，以便后续升级识别已经结清的任务。已明确拒绝且确认未发出的请求会保留原结果，不再被当作未决任务阻塞后续派工。没有未决旧任务的工位会自动恢复正常派工。
+按常规桌面升级路径更新。退出安装前，先等 Antigravity 的重要轮次结束。从此版本起，AgentKib 会记录已核实的轮次结果，以便后续升级识别已经结清的任务。已明确拒绝且确认未发出的请求会保留原结果，不再被当作未决任务阻塞后续派工。工位通过核验且没有未决旧任务时，派发新任务可以沿用原会话。
 
 旧任务证据不足的工位升级后仍可能受限。在桌面的 Worker 抽屉或项目 Agent 面板打开工位卡片，可以查看还需核实什么。按钮可用时，点击「重新核验」做只读检查。若发送结果仍未确认，请先查看原会话再决定是否发送。
 

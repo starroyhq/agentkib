@@ -2,7 +2,12 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeHostWork } from "../agents/claude/claude-host-state";
-import { controlReceiptFingerprint, stableDshWireValue, stableJson } from "./control-receipts";
+import {
+  controlReceiptFingerprint,
+  hasUnconfirmedControlOutcome,
+  stableDshWireValue,
+  stableJson,
+} from "./control-receipts";
 
 export function sameQueuedDispatchAttempt(item: ClaudeHostWork, expected: ClaudeHostWork) {
   return (
@@ -79,6 +84,7 @@ function zeroWrite(
   receipt: boolean,
 ) {
   return (
+    !hasUnconfirmedControlOutcome(result) &&
     result.accepted === false &&
     result.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched &&
     (result.completed === false || (!receipt && result.completed === undefined)) &&

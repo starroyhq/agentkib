@@ -10,6 +10,13 @@ import {
   replayManagedCommand,
 } from "../managed-ledger";
 
+/** A legacy outcome is evidence of uncertainty even when a newer field claims success or refusal. */
+export function hasUnconfirmedControlOutcome(result: Record<string, unknown> | undefined) {
+  return (
+    result?.outcome !== undefined || result?.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown
+  );
+}
+
 export function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
   if (typeof value === "object" && value !== null) {

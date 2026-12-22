@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { hasUnconfirmedControlOutcome } from "../../sessions/control-receipts";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isRecord } from "./antigravity-frame-value";
 import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
@@ -48,6 +49,7 @@ export function verifiedCreateWithoutPrompt(
     row.claim_version === 1 &&
     evidence.operation === "create" &&
     identifier(evidence.runtimeBootId) !== undefined &&
+    !hasUnconfirmedControlOutcome(result) &&
     result?.requestId === row.request_id &&
     result.runtimeBootId === evidence.runtimeBootId &&
     result.controlOutcome === "not-dispatched" &&
@@ -74,6 +76,7 @@ export function confirmedCreateReceipt(
     row.phase === "resolved" &&
     row.claim_version === 1 &&
     identifier(evidence?.runtimeBootId) &&
+    !hasUnconfirmedControlOutcome(result) &&
     result?.requestId === row.request_id &&
     result.runtimeBootId === evidence?.runtimeBootId &&
     result.sessionId === sessionId &&

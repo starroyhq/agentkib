@@ -94,7 +94,7 @@ export function antigravityResumeBlocker(
       if (
         fact.state === "settled" &&
         fact.source === cliDatabaseIdentity &&
-        (fact.candidate.result?.completed === true || (ordinary === "send" && currentBoot(fact)))
+        (fact.businessCompleted || (ordinary === "send" && currentBoot(fact)))
       )
         continue;
       if (fact.state === "settled" && fact.candidate.evidence?.operation === "settings") continue;

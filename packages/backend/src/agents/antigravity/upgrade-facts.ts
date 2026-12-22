@@ -5,6 +5,7 @@ import {
 } from "../../control-delivery-trace";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import type { AntigravityRecoveryBlocker } from "../../sessions/antigravity-recovery-evidence";
+import { hasUnconfirmedControlOutcome } from "../../sessions/control-receipts";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
@@ -33,6 +34,7 @@ type Fact = {
   acceptance: "accepted" | "possibly-dispatched" | "unverified";
   nativeExecution: boolean;
   parentTerminal: boolean;
+  businessCompleted: boolean;
   exactOrigin: boolean;
   source?: string;
   portable: boolean;
@@ -92,18 +94,20 @@ function classify(
     result?.requestId === row.request_id &&
     result.runtimeBootId === boot &&
     receiptTarget;
-  // Older internal review refusals omit `completed`. Their execution receipt still supplies the
-  // same original request, host, target, and explicit pre-write outcome.
+  // Compatibility: Older internal review refusals can omit completed.
+  // Still require the original request, host, target, and explicit pre-write outcome.
   const noCompletion =
     result?.completed === false ||
     (workerReviewRequestFingerprint(row.request_id) && result?.completed === undefined);
+  const unconfirmed = hasUnconfirmedControlOutcome(result);
   const accepted = !!(
     exactReceipt &&
     result?.accepted === true &&
     typeof result.completed === "boolean" &&
-    result.outcome === undefined &&
+    !unconfirmed &&
     (result.controlOutcome === undefined || result.controlOutcome === "accepted")
   );
+  const businessCompleted = accepted && result?.completed === true;
   const terminal = evidence?.agyPromptTerminal;
   const nativeExecution =
     accepted &&
@@ -125,7 +129,7 @@ function classify(
   const attribution = conflict ? "unverified" : workspaceCreate ? "workspace-candidate" : "binding";
   const acceptance = accepted
     ? "accepted"
-    : row.phase === "dispatched" || anchor || result?.controlOutcome === "unknown"
+    : row.phase === "dispatched" || anchor || unconfirmed
       ? "possibly-dispatched"
       : "unverified";
   const base = {
@@ -137,6 +141,7 @@ function classify(
     acceptance,
     nativeExecution,
     parentTerminal,
+    businessCompleted,
     source,
   } as const;
   const fact = (state: State, portable = false): Fact => ({ ...base, state, portable });
@@ -159,14 +164,7 @@ function classify(
           : "old-binding-unverified",
     );
   if (workspaceCreate) {
-    if (
-      sameBoot &&
-      row.claim_version === 1 &&
-      row.phase === "prepared" &&
-      row.result === null &&
-      antigravityCreateInProgress(host.dataDir, row.request_id, row.evidence)
-    )
-      return fact("registered", true);
+    if (sameBoot && antigravityCreateInProgress(host.dataDir, row)) return fact("registered", true);
     return verifiedCreateWithoutPrompt(row, evidence, result, false)
       ? fact("zero-write", true)
       : blocked("old-outcome-unconfirmed");
@@ -201,35 +199,59 @@ function classify(
     result?.controlOutcome === "not-dispatched" &&
     result.accepted === false &&
     noCompletion &&
-    result.outcome === undefined &&
+    !unconfirmed &&
     !anchor &&
     (exactOrigin || noLease)
   )
     return fact("zero-write", noLease);
   if (queueControl && accepted && !anchor && (exactOrigin || noLease)) return fact("settled", true);
-  if (
-    evidence.operation === "settings" &&
-    accepted &&
-    result?.completed === true &&
-    exactOrigin &&
-    !anchor
-  )
+  if (evidence.operation === "settings" && businessCompleted && exactOrigin && !anchor)
     return fact("settled");
-  if (evidence.operation === "send" && accepted && exactOrigin && source && parentTerminal)
+  // The live generation still owns its normal completion path. An older parent terminal
+  // corroborates the execution, but cannot replace a missing business completion receipt.
+  if (
+    operation === "send" &&
+    source &&
+    parentTerminal &&
+    (sameBoot || (businessCompleted && terminal.outcome === "completed"))
+  )
     return fact("settled");
   if (sameBoot && accepted && exactOrigin && originalControl) return fact("settled");
   if (sameBoot && accepted && exactOrigin && evidence.operation === "send" && terminal == null)
     return fact("resident");
-  if (
-    sameBoot &&
-    restart &&
-    noLease &&
-    (accepted || (row.phase === "dispatched" && row.result === null))
-  )
-    return fact("resident");
+  if (sameBoot && restart && noLease && businessCompleted) return fact("settled");
   if (!exactOrigin && (!noLease || (accepted && !sameBoot)))
     return blocked("old-binding-unverified", accepted || acceptance === "possibly-dispatched");
   return blocked("old-outcome-unconfirmed");
+}
+
+/** Compare physical sources inside this binding's snapshot before any consumer can allow it. */
+function withSourceConflicts(facts: Fact[], binding: ManagedBinding): Fact[] {
+  const create = facts.find(
+    (fact) =>
+      fact.candidate.linkedCreate && (fact.state === "zero-write" || fact.state === "settled"),
+  );
+  const sources = new Set<string>();
+  if (create?.source) sources.add(create.source);
+  for (const fact of facts) {
+    if (fact.operation === "send" && fact.nativeExecution && fact.source) sources.add(fact.source);
+  }
+  if (sources.size < 2) return facts;
+  return facts.map((fact) => {
+    if (
+      fact.operation !== "send" ||
+      !fact.nativeExecution ||
+      fact.state === "unresolved" ||
+      !fact.source ||
+      fact.source === create?.source
+    )
+      return fact;
+    return {
+      ...fact,
+      state: "unresolved",
+      blocker: commandBlocker(fact.candidate, binding, "native-store-unverified"),
+    };
+  });
 }
 
 export type AntigravityUpgradeSnapshot = { database: DatabaseSync; facts: Fact[] };
@@ -255,7 +277,7 @@ export function withAntigravityUpgradeFacts<T>(
           const facts = [...antigravityCommandCandidates(database, current.binding)].map(
             (candidate) => classify(candidate, current.binding, host, active),
           );
-          return { value: consume({ database, facts }) };
+          return { value: consume({ database, facts: withSourceConflicts(facts, binding) }) };
         } finally {
           if (ownSnapshot) database.exec("ROLLBACK");
         }

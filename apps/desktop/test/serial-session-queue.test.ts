@@ -2876,6 +2876,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     "different input",
     "native terminal",
     "outstanding claim",
+    "legacy unknown",
   ] as const)("preserves the original attempt when its receipt has %s", async (conflict) => {
     const f = await fixture("antigravity");
     const key = f.queue.scope(f.sessionId)!.key;
@@ -2906,7 +2907,10 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         "antigravity-acp-managed",
       );
       if (conflict !== "outstanding claim")
-        finishManagedCommand(f.directory, permit.requestId, refusal);
+        finishManagedCommand(f.directory, permit.requestId, {
+          ...refusal,
+          ...(conflict === "legacy unknown" && { outcome: "unknown" }),
+        });
       if (conflict === "native terminal") {
         database
           .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.agyPromptTerminal',json(?))

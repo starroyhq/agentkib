@@ -31,6 +31,7 @@ import {
 } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
+import { claimAntigravityCreate } from "../../../packages/backend/src/agents/antigravity/create-first-write";
 import * as promptTerminal from "../../../packages/backend/src/agents/antigravity/prompt-terminal";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
@@ -7074,6 +7075,14 @@ it.each(
   }
 });
 
+const coldSendFrames = [
+  "initialize",
+  "session/resume",
+  "session/set_config_option",
+  "session/set_config_option",
+  "session/prompt",
+];
+
 async function r2StartQueue(cold: "warm" | "beforeList" | "afterPermit" = "warm") {
   const f = fixture(),
     { sessionId } = await f.create();
@@ -7111,16 +7120,13 @@ async function r2StartQueue(cold: "warm" | "beforeList" | "afterPermit" = "warm"
     permitId: prepared.permitId,
     restrictNativePolicy: false,
   };
+  const launches = f.launches();
   const r = await f.web.serialSchedule(dispatch);
-  if (cold === "warm") {
-    expect(r.accepted).toBe(true);
-    expect(f.writes.slice(before).map((row) => row.method)).toEqual(["session/prompt"]);
-  }
-  return { f, sessionId, worker, attempt: { before, fields, q, r, dispatch } };
+  return { f, sessionId, worker, attempt: { before, launches, fields, q, r, dispatch } };
 }
 it.each(["warm", "beforeList", "afterPermit"] as const)("R2 queued %s", async (kind) => {
   const { f, sessionId, attempt } = await r2StartQueue(kind);
-  const { before, fields, r, q, dispatch } = attempt;
+  const { before, launches, fields, r, q, dispatch } = attempt;
   const host = { dataDir: f.data, runtimeBootId: fields.runtimeBootId };
   const active = f.binding(sessionId);
   if (active.status !== "active") throw Error("not active");
@@ -7142,34 +7148,47 @@ it.each(["warm", "beforeList", "afterPermit"] as const)("R2 queued %s", async (k
   const firstFrames = f.writes.slice(before).map((row) => row.method);
   const diag = readAntigravityUpgradeBlockers(host, active.binding, { receiptDeviceId: deviceId });
   expect(diag).toMatchObject({ status: "readable", blockers: [] });
-  if (r.accepted) {
-    expect(firstFrames.filter((m) => m === "session/prompt")).toHaveLength(1);
+  const receipt = (requestId: string) =>
+    readControlReceipt(f.data, { requestId, deviceId: fields.deviceId });
+  expect(f.launches()).toBe(launches);
+  if (kind === "warm") {
+    expect(r).toMatchObject({ accepted: true });
+    expect(firstFrames).toEqual(["session/prompt"]);
     await f.finishTurn(sessionId);
-    const replay = f.writes.length;
-    await f.web.serialSchedule(dispatch).catch(() => undefined);
-    expect(f.writes).toHaveLength(replay);
   } else {
-    expect(firstFrames.filter((m) => m === "session/prompt")).toHaveLength(0);
+    expect(r).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: kind === "beforeList" ? "control-outcome-unconfirmed" : "stale-or-disabled-control",
+    });
+    expect(firstFrames).toEqual([]);
     expect(item?.status).toBe("pending");
     expect(item).not.toHaveProperty("dispatchedAt");
+    expect(phase(item.requestId)).toBe("-");
     if (kind === "beforeList") {
       expect(item.requestId).not.toBe(fields.requestId);
-      expect(phase(item.requestId)).toBe("-");
       expect(phase(fields.requestId)).toBe("resolved");
-      expect(
-        readControlReceipt(f.data, { requestId: fields.requestId, deviceId: fields.deviceId }),
-      ).toMatchObject({
-        status: "not-dispatched",
-      });
+      expect(receipt(fields.requestId)).toMatchObject({ status: "not-dispatched" });
+    } else {
+      expect(item.requestId).toBe(fields.requestId);
+      expect(receipt(fields.requestId)).toMatchObject({ found: false });
     }
   }
-  const blocked = antigravityUpgradeBlocker(host, active.binding);
+  const beforeReplay = receipt(fields.requestId);
+  const replay = f.writes.length;
+  await f.web.serialSchedule(dispatch).catch(() => undefined);
+  expect(f.writes).toHaveLength(replay);
+  expect(f.launches()).toBe(launches);
+  expect(receipt(fields.requestId)).toEqual(beforeReplay);
+  expect(antigravityUpgradeBlocker(host, active.binding)).toBeNull();
   const pos = f.writes.length;
   const after = await sendSharedFixture(f.web, sessionId);
-  if (after.accepted) await f.finishTurn(sessionId);
-  expect.soft(blocked).toBeNull();
-  expect.soft(after.accepted).toBe(true);
-  expect(f.writes.slice(pos).filter((x) => x.method === "session/prompt")).toHaveLength(1);
+  expect(after.accepted).toBe(true);
+  await f.finishTurn(sessionId);
+  expect(f.launches() - launches).toBe(kind === "warm" ? 0 : 1);
+  expect(f.writes.slice(pos).map((frame) => frame.method)).toEqual(
+    kind === "warm" ? ["session/prompt"] : coldSendFrames,
+  );
 });
 it.each([
   "same",
@@ -7305,6 +7324,16 @@ it.each(
     "send-wrong",
     "send-without-terminal",
     "cleared",
+    "create-unknown",
+    "restart-lost",
+    "restart-confirmed",
+    "claim-current",
+    "claim-device",
+    "claim-fingerprint",
+    "claim-released",
+    "send-previous-host",
+    "send-other-store",
+    "send-same-store",
   ].flatMap((kind) => ["hot", "cold", "history"].map((route) => ({ kind, route }))),
 )("R2 identity $kind $route", async ({ kind, route }) => {
   const f = fixture(),
@@ -7396,6 +7425,94 @@ it.each(
         .run(JSON.stringify(updated), sent.requestId).changes,
     ).toBe(1);
   }
+  if (kind === "create-unknown")
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET result=json_set(result,'$.outcome','unknown') WHERE request_id=?",
+        )
+        .run(original).changes,
+    ).toBe(1);
+  if (kind.startsWith("restart-")) {
+    const { runtimeBootId, revision, turnId } = await f.live(sessionId);
+    if (kind === "restart-lost") {
+      // Only this fixture's restart completion loses its commit.
+      db.exec(`CREATE TRIGGER lose_restart BEFORE UPDATE OF result ON managed_commands
+        WHEN NEW.request_id='${id}' BEGIN SELECT RAISE(ABORT,'synthetic lost final write'); END`);
+    }
+    const restart = f.web.sessionProviders.restartWorker(
+      "antigravity",
+      {
+        sessionId,
+        workspaceId,
+        requestId: id,
+        deviceId,
+        runtimeBootId,
+        expectedRevision: revision,
+        turnId,
+        experimentalEnabled: true,
+      },
+      vi.fn(),
+    );
+    if (kind === "restart-lost") {
+      await expect(restart).rejects.toThrow("synthetic lost final write");
+      db.exec("DROP TRIGGER lose_restart");
+      expect(get(id)).toMatchObject({ phase: "dispatched", result: null });
+    } else {
+      expect(await restart).toMatchObject({ accepted: true });
+      expect(get(id).phase).toBe("resolved");
+    }
+  }
+  if (kind.startsWith("claim-")) {
+    const claim = claimAntigravityCreate(
+      host,
+      { requestId: id, deviceId, workspaceId },
+      "create-proof",
+    );
+    expect(claim.previous).toBeNull();
+    onTestFinished(() => {
+      claim.release();
+    });
+    if (kind === "claim-released") claim.release();
+    if (kind === "claim-device" || kind === "claim-fingerprint") {
+      const field = kind === "claim-device" ? "device_id" : "fingerprint";
+      expect(
+        db.prepare(`UPDATE managed_commands SET ${field}='different' WHERE request_id=?`).run(id)
+          .changes,
+      ).toBe(1);
+    }
+  }
+  let terminalRequestId: string | undefined;
+  if (kind === "send-previous-host" || kind === "send-other-store" || kind === "send-same-store") {
+    const witnessed = Promise.withResolvers<void>();
+    const persistTerminal = promptTerminal.recordAntigravityPromptTerminal;
+    const terminalSpy = vi
+      .spyOn(promptTerminal, "recordAntigravityPromptTerminal")
+      .mockImplementation((...args) => {
+        const recorded = persistTerminal(...args);
+        witnessed.resolve();
+        return recorded;
+      });
+    const sent = await sendSharedFixture(f.web, sessionId);
+    expect(sent.accepted).toBe(true);
+    await f.finishTurn(sessionId);
+    await witnessed.promise;
+    terminalSpy.mockRestore();
+    terminalRequestId = sent.requestId;
+    const r = get(sent.requestId);
+    const evidence = JSON.parse(String(r.evidence));
+    const receipt = JSON.parse(String(r.result));
+    expect(receipt).toMatchObject({ accepted: true, completed: false });
+    expect(evidence.agyPromptTerminal).toMatchObject({ outcome: "completed" });
+    expect(evidence.cliDatabaseIdentity).toBe(e.cliDatabaseIdentity);
+    if (kind === "send-previous-host") evidence.runtimeBootId = receipt.runtimeBootId = "previous";
+    if (kind === "send-other-store") evidence.cliDatabaseIdentity = "different-fixture-database";
+    expect(
+      db
+        .prepare("UPDATE managed_commands SET evidence=?, result=? WHERE request_id=?")
+        .run(JSON.stringify(evidence), JSON.stringify(receipt), sent.requestId).changes,
+    ).toBe(1);
+  }
   if (kind === "cleared")
     extra(
       synth,
@@ -7421,10 +7538,23 @@ it.each(
     route === "history" ? "read" : "send",
   );
   const strict = antigravityResumeBlocker(host, b, e.cliDatabaseIdentity);
-  expect(strict?.reason).toBe(
-    block?.reason ??
-      (kind === "send-without-terminal" ? "old-outcome-unconfirmed" : "first-write-unverified"),
-  );
+  const expectedReason =
+    kind === "send-other-store"
+      ? "native-store-unverified"
+      : [
+            "restart-lost",
+            "claim-device",
+            "claim-fingerprint",
+            "claim-released",
+            "send-previous-host",
+          ].includes(kind)
+        ? "old-outcome-unconfirmed"
+        : kind === "send-wrong" || kind === "send-unknown"
+          ? "old-outcome-unconfirmed"
+          : "first-write-unverified";
+  expect
+    .soft(strict?.reason)
+    .toBe(kind === "send-without-terminal" ? "old-outcome-unconfirmed" : expectedReason);
   expect(f.writes).toHaveLength(start);
   expect(f.launches()).toBe(n);
   const ok =
@@ -7434,11 +7564,41 @@ it.each(
           () => false,
         )
       : (await sendSharedFixture(f.web, sessionId)).accepted === true;
-  const frames = f.writes.length - start;
   if (ok && route !== "history") await f.finishTurn(sessionId);
-  const healthy = ["normal", "unrelated", "other-workspace", "other-binding", "cleared"].includes(
-    kind,
-  );
+  const healthy =
+    ["normal", "unrelated", "other-workspace", "other-binding", "cleared"].includes(kind) ||
+    ["restart-confirmed", "claim-current", "send-same-store"].includes(kind);
+  if (
+    [
+      "restart-lost",
+      "claim-device",
+      "claim-fingerprint",
+      "claim-released",
+      "create-unknown",
+      "send-previous-host",
+      "send-other-store",
+    ].includes(kind)
+  ) {
+    expect.soft(block?.reason).toBe(expectedReason);
+    expect.soft(gate?.reason).toBe(expectedReason);
+    expect.soft(diag).toMatchObject({ status: "readable", blockers: [expect.any(Object)] });
+    const report = readAntigravityUpgradeBlockers(
+      host,
+      b,
+      { receiptDeviceId: deviceId },
+      { requestId: terminalRequestId ?? (kind === "create-unknown" ? original : id) },
+    );
+    expect.soft(report.blockers).toEqual(diag.blockers);
+    if (terminalRequestId) {
+      expect.soft(report.blockers[0]).toMatchObject({
+        acceptance: "accepted",
+        missing: expect.arrayContaining(["descendant-write-rights"]),
+      });
+      expect.soft(report.blockers[0]?.missing).not.toContain("parent-terminal");
+    }
+    if (kind === "restart-lost")
+      expect.soft(report.blockers[0]?.acceptance).toBe("possibly-dispatched");
+  }
   const residentAllowed = kind === "send-without-terminal" && route === "hot";
   if (kind === "send-without-terminal") {
     expect(block).toBeNull();
@@ -7462,8 +7622,16 @@ it.each(
   expect.soft(ok).toBe(healthy || residentAllowed);
   expect.soft(f.launches() - n).toBe(healthy && route !== "hot" ? 1 : 0);
   expect
-    .soft(frames)
-    .toBe(healthy || residentAllowed ? (route === "hot" ? 1 : route === "cold" ? 5 : 3) : 0);
+    .soft(f.writes.slice(start).map((frame) => frame.method))
+    .toEqual(
+      healthy || residentAllowed
+        ? route === "hot"
+          ? ["session/prompt"]
+          : route === "cold"
+            ? coldSendFrames
+            : ["initialize", "session/load", "session/close"]
+        : [],
+    );
   if (kind !== "send-without-terminal") {
     expect.soft(Boolean(block)).toBe(!healthy);
     expect.soft(Boolean(gate)).toBe(!healthy);
@@ -7471,98 +7639,127 @@ it.each(
   }
 });
 
-it.each(["single-zero", "second-origin", "other-origin", "two-zeros", "other-workspace"] as const)(
-  "R2 strict %s",
-  async (kind) => {
-    const f = fixture(),
-      nativeId = randomUUID(),
-      original = randomUUID();
-    f.reuseNextNativeId(nativeId);
-    const refusal = vi
-      .spyOn(AntigravityManagedRunner.prototype, "send")
-      .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
-    expect(await f.create(original)).toMatchObject({
-      accepted: false,
-      controlOutcome: "not-dispatched",
-    });
-    expect(refusal).toHaveBeenCalledOnce();
-    refusal.mockRestore();
-    const sessionId = f.store.sessions.id("antigravity", nativeId);
-    const b = f.binding(sessionId);
-    if (b.status !== "active") throw Error("missing");
-    const db = openManagedLedger(f.data, true)!;
-    onTestFinished(() => db.close());
-    const row = db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(original)!;
-    const e = JSON.parse(String(row.evidence)),
-      ack = JSON.parse(String(row.result));
-    expect(e.agyFirstPromptWritten).toBe(false);
-    expect(e.cliDatabaseIdentity).toBeTruthy();
-    const id = randomUUID();
-    if (kind === "two-zeros") {
-      expect(
-        claimManagedCommand(f.data, id, "antigravity-create:" + id, id, deviceId, e),
-      ).toBeNull();
-      dispatchManagedCommand(f.data, id);
-      finishManagedCommand(f.data, id, { ...ack, requestId: id });
-    } else if (kind !== "single-zero") {
-      const evidence = {
-        workspaceId: kind === "other-workspace" ? "elsewhere" : workspaceId,
-        executionMode: e.executionMode,
-        runtimeBootId: e.runtimeBootId,
-        operation: "create",
-        agyCreateSessionId: kind === "second-origin" ? sessionId : "other-session",
-      };
-      expect(claimManagedCommand(f.data, id, "other-session", id, deviceId, evidence)).toBeNull();
-      dispatchManagedCommand(f.data, id);
-    }
-    await f.web.closeAsync();
-    f.confirmExit();
-    const web = f.restartHost();
-    onTestFinished(() => web.closeAsync());
-    const worker = await assignedWorker(
-      f,
-      sessionId,
-      new AsyncLocalStorage(),
-      undefined,
-      undefined,
-      web,
-    );
-    worker.service.setWorkerRole("fixture-lead", sessionId, {
-      label: "Fixture",
-      description: "Synthetic",
-    });
-    const before = f.writes.length,
-      host = {
-        dataDir: f.data,
-        runtimeBootId: web.antigravitySessionProvider().host.runtimeBootId,
-      };
-    expect(host.runtimeBootId).not.toBe(e.runtimeBootId);
-    const direct = antigravityUpgradeBlocker(host, b.binding);
-    const strict = antigravityResumeBlocker(host, b.binding, e.cliDatabaseIdentity);
-    const diag = readAntigravityUpgradeBlockers(host, b.binding, { receiptDeviceId: deviceId });
-    expect(f.writes.length).toBe(before);
-    const detail = readAntigravityUpgradeBlockers(
-      host,
-      b.binding,
-      { receiptDeviceId: deviceId },
-      { requestId: id },
-    );
-    expect(f.writes.length).toBe(before);
-    const response = await worker.send();
-    if (response.accepted) await f.finishTurn(sessionId);
-    expect.soft(response.accepted).toBe(!["second-origin", "two-zeros"].includes(kind));
-    const blocked = ["second-origin", "two-zeros"].includes(kind);
-    expect
-      .soft(f.writes.slice(before).filter((x) => x.method === "session/prompt"))
-      .toHaveLength(blocked ? 0 : 1);
-    if (blocked) {
-      expect.soft(f.writes.slice(before)).toEqual([]);
-      expect.soft(detail.blockers.length).toBeGreaterThan(0);
-      expect.soft(JSON.stringify(detail)).not.toContain(id);
-    }
-    expect(Boolean(strict)).toBe(["second-origin", "two-zeros"].includes(kind));
-  },
-);
+it.each([
+  { kind: "single-zero", blockers: 0 },
+  { kind: "second-origin", blockers: 2 },
+  { kind: "other-origin", blockers: 0 },
+  { kind: "two-zeros", blockers: 2 },
+  { kind: "other-workspace", blockers: 0 },
+  { kind: "legacy-unknown", blockers: 1 },
+  { kind: "control-unknown", blockers: 1 },
+  { kind: "completed-conflict", blockers: 1 },
+] as const)("R2 strict $kind", async ({ kind, blockers }) => {
+  const f = fixture(),
+    nativeId = randomUUID(),
+    original = randomUUID();
+  f.reuseNextNativeId(nativeId);
+  const refusal = vi
+    .spyOn(AntigravityManagedRunner.prototype, "send")
+    .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
+  expect(await f.create(original)).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  expect(refusal).toHaveBeenCalledOnce();
+  refusal.mockRestore();
+  const sessionId = f.store.sessions.id("antigravity", nativeId);
+  const b = f.binding(sessionId);
+  if (b.status !== "active") throw Error("missing");
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  const row = db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(original)!;
+  const e = JSON.parse(String(row.evidence)),
+    ack = JSON.parse(String(row.result));
+  expect(e.agyFirstPromptWritten).toBe(false);
+  expect(e.cliDatabaseIdentity).toBeTruthy();
+  const id = randomUUID();
+  if (kind === "two-zeros") {
+    expect(claimManagedCommand(f.data, id, "antigravity-create:" + id, id, deviceId, e)).toBeNull();
+    dispatchManagedCommand(f.data, id);
+    finishManagedCommand(f.data, id, { ...ack, requestId: id });
+  } else if (
+    kind === "legacy-unknown" ||
+    kind === "control-unknown" ||
+    kind === "completed-conflict"
+  ) {
+    const contradictingReceipt = {
+      ...ack,
+      ...(kind === "legacy-unknown" && { outcome: "unknown" }),
+      ...(kind === "control-unknown" && { controlOutcome: "unknown" }),
+      ...(kind === "completed-conflict" && { completed: true }),
+    };
+    expect(
+      db
+        .prepare("UPDATE managed_commands SET result=? WHERE request_id=?")
+        .run(JSON.stringify(contradictingReceipt), original).changes,
+    ).toBe(1);
+  } else if (kind !== "single-zero") {
+    const evidence = {
+      workspaceId: kind === "other-workspace" ? "elsewhere" : workspaceId,
+      executionMode: e.executionMode,
+      runtimeBootId: e.runtimeBootId,
+      operation: "create",
+      agyCreateSessionId: kind === "second-origin" ? sessionId : "other-session",
+    };
+    expect(claimManagedCommand(f.data, id, "other-session", id, deviceId, evidence)).toBeNull();
+    dispatchManagedCommand(f.data, id);
+  }
+  await f.web.closeAsync();
+  f.confirmExit();
+  const web = f.restartHost();
+  onTestFinished(() => web.closeAsync());
+  const worker = await assignedWorker(
+    f,
+    sessionId,
+    new AsyncLocalStorage(),
+    undefined,
+    undefined,
+    web,
+  );
+  worker.service.setWorkerRole("fixture-lead", sessionId, {
+    label: "Fixture",
+    description: "Synthetic",
+  });
+  const before = f.writes.length,
+    host = {
+      dataDir: f.data,
+      runtimeBootId: web.antigravitySessionProvider().host.runtimeBootId,
+    };
+  expect(host.runtimeBootId).not.toBe(e.runtimeBootId);
+  const processes = f.launches();
+  const direct = antigravityUpgradeBlocker(host, b.binding);
+  const strict = antigravityResumeBlocker(host, b.binding, e.cliDatabaseIdentity);
+  const ordinaryRead = antigravityResumeBlocker(host, b.binding, e.cliDatabaseIdentity, "read");
+  const ordinarySend = antigravityResumeBlocker(host, b.binding, e.cliDatabaseIdentity, "send");
+  const diag = readAntigravityUpgradeBlockers(host, b.binding, { receiptDeviceId: deviceId });
+  const scope = { receiptDeviceId: deviceId };
+  const detail = readAntigravityUpgradeBlockers(host, b.binding, scope, { requestId: id });
+  const originalDetail = readAntigravityUpgradeBlockers(host, b.binding, scope, {
+    requestId: original,
+  });
+  const reason = blockers ? "first-write-unverified" : undefined;
+  expect.soft(direct?.reason).toBe(reason);
+  expect.soft(strict?.reason).toBe(reason);
+  expect.soft(ordinaryRead?.reason).toBe("first-write-unverified");
+  expect.soft(ordinarySend?.reason).toBe(reason);
+  expect.soft(diag.status).toBe("readable");
+  expect.soft(diag.blockers).toHaveLength(blockers);
+  expect.soft(detail.blockers).toHaveLength(blockers === 2 ? 1 : 0);
+  expect.soft(originalDetail.blockers).toHaveLength(blockers ? 1 : 0);
+  if (blockers === 2) {
+    expect.soft(JSON.stringify(detail)).not.toContain(id);
+    expect.soft(JSON.stringify(originalDetail)).not.toContain(original);
+  }
+  expect(f.writes).toHaveLength(before);
+  expect(f.launches()).toBe(processes);
+  const response = await worker.send();
+  if (response.accepted) await f.finishTurn(sessionId);
+  expect.soft(response.accepted).toBe(blockers === 0);
+  expect
+    .soft(f.writes.slice(before).map((frame) => frame.method))
+    .toEqual(blockers ? [] : coldSendFrames);
+  expect.soft(f.launches() - processes).toBe(blockers ? 0 : 1);
+});
 
 async function originalWorkerTurn(
   f: ReturnType<typeof fixture>,

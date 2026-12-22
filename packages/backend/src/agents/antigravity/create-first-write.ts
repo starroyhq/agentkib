@@ -11,17 +11,22 @@ import { isRecord } from "./antigravity-frame-value";
 import { ANTIGRAVITY_EXECUTION_MODE } from "./recovery-ledger";
 import { recordAntigravityPromptTerminal, type AntigravityPromptTerminal } from "./prompt-terminal";
 import { sameManagedBinding, type AntigravityRunnerRecord } from "./session-target";
+import type { UpgradeCommandRow } from "./upgrade-command-candidates";
 
 const activeCreates = new Map<CreateClaimKey, string>();
 
 /** A creating session may coexist with an operation on an independently bound neighbor. */
-export function antigravityCreateInProgress(
-  dataDir: string,
-  requestId: string,
-  evidence: string | null,
-) {
+export function antigravityCreateInProgress(dataDir: string, row: UpgradeCommandRow) {
+  if (row.claim_version !== 1 || row.phase !== "prepared" || row.result !== null) return false;
   for (const [claim, scope] of activeCreates)
-    if (scope === dataDir && claim.requestId === requestId && claim.evidence === evidence)
+    if (
+      scope === dataDir &&
+      claim.requestId === row.request_id &&
+      claim.claimId === row.session_id &&
+      claim.fingerprint === row.fingerprint &&
+      claim.deviceId === row.device_id &&
+      claim.evidence === row.evidence
+    )
       return true;
   return false;
 }

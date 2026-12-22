@@ -4,18 +4,23 @@ import {
 } from "../../control-delivery-trace";
 import { traceAntigravityRecoveryBlocker } from "./admission-trace";
 import type { AntigravityRecoveryBlocker } from "../../sessions/antigravity-recovery-evidence";
-import type { DatabaseSync } from "node:sqlite";
 import { withManagedLedgerReader } from "../../managed-ledger";
-import { hasWorkerTasksTable, isCurrentUnsentWorkerTask } from "../../orchestration-turn-sources";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
 import { exactBindingLease, hasNativeWriteAnchor } from "./upgrade-command-proof";
 import {
   antigravityCommandCandidates,
+  confirmedCreateInCurrentBoot,
+  confirmedCreateReceipt,
+  confirmedCurrentControl,
+  verifiedCreateWithoutPrompt,
   readUpgradeCommandRecord as record,
   type UpgradeCommandRow as CommandRow,
+  type AntigravityCommandCandidate,
 } from "./upgrade-command-candidates";
+import { antigravityCreateInProgress } from "./create-first-write";
+import { currentUnsentAntigravityTask } from "./upgrade-derived-work";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
 
 type Host = { dataDir: string; runtimeBootId: string | undefined };
@@ -160,22 +165,6 @@ function isUnattributedControlRefusal(
   );
 }
 
-function isUnlocatedCreateRefusal(
-  row: CommandRow,
-  evidence: JsonRecord,
-  result: JsonRecord | undefined,
-) {
-  return (
-    evidence.operation === "create" &&
-    row.session_id === `antigravity-create:${row.request_id}` &&
-    evidence.agyCreateSessionId === undefined &&
-    evidence.nativeId === undefined &&
-    evidence.agyLease === undefined &&
-    evidence.cliDatabaseIdentity === undefined &&
-    verifiedZeroWrite(row, evidence, result, undefined)
-  );
-}
-
 function isQueueBookkeeping(
   row: CommandRow,
   evidence: JsonRecord,
@@ -215,69 +204,11 @@ function oldCommandIsUnsettled(
   return result?.controlOutcome === "unknown" || result?.accepted === true;
 }
 
-/** Legacy ledger derived tasks remain isolated until terminal evidence exists. */
-function legacyCompatibilityDerivedTask(
-  database: DatabaseSync,
-  binding: ManagedBinding,
-  runtimeBootId?: string,
-  strict = false,
-) {
-  if (!hasWorkerTasksTable(database)) return;
-  const rows = database
-    .prepare(
-      `SELECT task.request_id AS requestId, task.turn_id AS turnId, task.source, task.lead_id AS leadId,
-          task.lane_id AS laneId, command.phase, command.evidence, command.result
-       FROM orchestration_worker_tasks task
-       JOIN orchestration_leads lead ON lead.session_id=task.lead_id
-       JOIN json_each(lead.record,'$.lanes') lane
-         ON json_extract(lane.value,'$.id')=task.lane_id
-       LEFT JOIN managed_commands command
-         ON command.request_id=task.request_id AND command.session_id=?
-       WHERE json_extract(lane.value,'$.sessionId')=?
-         AND json_extract(lane.value,'$.workspaceId')=?`,
-    )
-    .all(binding.sessionId, binding.sessionId, binding.workspaceId) as Array<{
-    requestId: string;
-    leadId: string;
-    laneId: string;
-    source: Parameters<typeof isCurrentUnsentWorkerTask>[0]["source"];
-    phase?: string | null;
-    evidence?: string | null;
-    result?: string | null;
-    turnId?: string | null;
-  }>;
-  const derived = rows.find((row) => {
-    const evidence = record(row.evidence ?? null);
-    if (
-      strict &&
-      !row.phase &&
-      !row.turnId &&
-      isCurrentUnsentWorkerTask({
-        ...row,
-        sessionId: binding.sessionId,
-        workspaceId: binding.workspaceId,
-      })
-    )
-      return false;
-    if (!evidence || evidence.executionMode !== EXECUTION_MODE) return strict;
-    if (runtimeBootId !== undefined && evidence.runtimeBootId === runtimeBootId) return false;
-    if (row.phase === "dispatched" || row.turnId) return true;
-    return !isSettledWithoutWrite(record(row.result ?? null));
-  });
-  if (!derived) return;
-  const id = derived.requestId;
-  return {
-    reason: "derived-work-unverified" as const,
-    ...((controlRequestFingerprint(id) || workerReviewRequestFingerprint(id)) && {
-      blockingRequestId: id,
-    }),
-  };
-}
-
 function commandBlocker(
   row: CommandRow,
   binding: ManagedBinding,
   reason: AntigravityRecoveryBlocker["reason"],
+  expose = true,
 ): AntigravityRecoveryBlocker {
   const evidence = record(row.evidence);
   const result = record(row.result);
@@ -290,7 +221,95 @@ function commandBlocker(
         evidence?.agyCreateSessionId === binding.sessionId));
   const numbered =
     controlRequestFingerprint(row.request_id) ?? workerReviewRequestFingerprint(row.request_id);
-  return { reason, ...(owned && numbered && { blockingRequestId: row.request_id }) };
+  return { reason, ...(expose && owned && numbered && { blockingRequestId: row.request_id }) };
+}
+
+function unresolvedCandidate(
+  candidate: AntigravityCommandCandidate,
+  binding: ManagedBinding,
+  host: Host,
+  activeControl?: string,
+): AntigravityRecoveryBlocker | null {
+  const {
+    row,
+    evidence,
+    result,
+    linkedCreate,
+    workspaceCreate,
+    derived,
+    missingCommand,
+    conflict,
+  } = candidate;
+  const boot = host.runtimeBootId;
+  if (missingCommand && derived && currentUnsentAntigravityTask(derived)) return null;
+  if (conflict)
+    return commandBlocker(
+      row,
+      binding,
+      linkedCreate || workspaceCreate
+        ? "first-write-unverified"
+        : missingCommand || derived
+          ? "derived-work-unverified"
+          : "old-binding-unverified",
+      false,
+    );
+  if (!evidence) return { reason: "old-binding-unverified" };
+  if (workspaceCreate) {
+    if (
+      boot &&
+      evidence.runtimeBootId === boot &&
+      row.phase === "prepared" &&
+      row.claim_version === 1 &&
+      row.result === null &&
+      antigravityCreateInProgress(host.dataDir, row.request_id, row.evidence)
+    )
+      return null;
+    return verifiedCreateWithoutPrompt(row, evidence, result, false)
+      ? null
+      : { reason: "old-outcome-unconfirmed" };
+  }
+  if (linkedCreate) {
+    if (
+      confirmedCreateReceipt(row, evidence, result, binding.sessionId) ||
+      verifiedCreateWithoutPrompt(row, evidence, result, true)
+    )
+      return null;
+    return commandBlocker(row, binding, "first-write-unverified");
+  }
+  if (
+    isQueueBookkeeping(row, evidence, result, binding) ||
+    verifiedSettledSend(row, evidence, result, binding, undefined, boot) ||
+    verifiedSettingsCompletion(row, evidence, result, binding)
+  )
+    return null;
+  if (boot && evidence.runtimeBootId === boot) {
+    if (!derived && row.phase === "prepared" && !hasNativeWriteAnchor(evidence)) return null;
+    if (
+      activeControl === row.request_id &&
+      (row.phase === "prepared" || row.phase === "dispatched") &&
+      row.result === null &&
+      row.claim_version === 1
+    )
+      return null;
+    if (confirmedCurrentControl(candidate, binding, boot)) return null;
+    // Same-host restart is already serialized by the shared connection. A history
+    // probe must reach that gate to report a busy read rather than a lost source.
+    if (!derived && evidence.operation === "worker-restart") return null;
+  }
+  if (derived && !verifiedZeroWrite(row, evidence, result, binding.sessionId))
+    return commandBlocker(row, binding, "old-outcome-unconfirmed");
+  const valid = validBindingEvidence(evidence, binding);
+  if (!valid && isUnattributedControlRefusal(row, evidence, result, binding)) return null;
+  if (!valid)
+    return {
+      ...commandBlocker(row, binding, "old-binding-unverified"),
+      ...(oldCommandIsUnsettled(row, boot) && { outcomeUnconfirmed: true as const }),
+    };
+  return (hasNativeWriteAnchor(evidence) &&
+    (isSettledWithoutWrite(result) || isSerialQueueControl(evidence.operation))) ||
+    oldCommandIsUnsettled(row, boot)
+    ? commandBlocker(row, binding, "old-outcome-unconfirmed")
+    : null;
 }
 
 /**
@@ -300,54 +319,18 @@ function commandBlocker(
 export function antigravityUpgradeBlocker(
   host: Host,
   binding: ManagedBinding,
+  activeControl?: string,
 ): AntigravityRecoveryBlocker | null {
   if (binding.storageScope !== "shared-slot") return null;
   try {
     const result = withManagedLedgerReader(
       host.dataDir,
       (database) => {
-        for (const {
-          row,
-          evidence,
-          result,
-          linkedCreate,
-          contradictoryCreate,
-        } of antigravityCommandCandidates(database, binding)) {
-          // A native-identity link with conflicting textual identity must also block in this boot.
-          if (contradictoryCreate) return commandBlocker(row, binding, "first-write-unverified");
-          if (
-            evidence?.runtimeBootId !== undefined &&
-            evidence.runtimeBootId === host.runtimeBootId
-          )
-            continue;
-          if (!evidence)
-            return commandBlocker(
-              row,
-              binding,
-              linkedCreate ? "first-write-unverified" : "old-binding-unverified",
-            );
-          if (!linkedCreate && isUnlocatedCreateRefusal(row, evidence, result)) continue;
-          const valid = validBindingEvidence(evidence, binding);
-          if (isQueueBookkeeping(row, evidence, result, binding)) continue;
-          if (verifiedSettledSend(row, evidence, result, binding)) continue;
-          // An early upgrade refusal settles before a runner/lease can be obtained.
-          // Only an exact no-write receipt with no conflicting native identity can clear it.
-          if (!valid && isUnattributedControlRefusal(row, evidence, result, binding)) continue;
-          if (!valid) {
-            const state = oldCommandIsUnsettled(row, host.runtimeBootId);
-            return {
-              ...commandBlocker(row, binding, "old-binding-unverified"),
-              ...(state && { outcomeUnconfirmed: true as const }),
-            };
-          }
-          if (
-            (hasNativeWriteAnchor(evidence) &&
-              (isSettledWithoutWrite(result) || isSerialQueueControl(evidence.operation))) ||
-            oldCommandIsUnsettled(row, host.runtimeBootId)
-          )
-            return commandBlocker(row, binding, "old-outcome-unconfirmed");
+        for (const candidate of antigravityCommandCandidates(database, binding)) {
+          const blocker = unresolvedCandidate(candidate, binding, host, activeControl);
+          if (blocker) return blocker;
         }
-        return legacyCompatibilityDerivedTask(database, binding, host.runtimeBootId) ?? false;
+        return false;
       },
       "no-wait",
     );
@@ -391,28 +374,29 @@ export function antigravityResumeBlocker(
     const verdict = withManagedLedgerReader(
       host.dataDir,
       (database) => {
+        const candidates = [...antigravityCommandCandidates(database, binding)];
+        for (const candidate of candidates) {
+          const blocker = unresolvedCandidate(candidate, binding, host);
+          if (blocker) return blocker;
+        }
         let createdInThisBoot = false;
         let crossBootWork = false;
         if (ordinary) {
-          for (const {
-            row,
-            evidence,
-            result,
-            linkedCreate,
-            contradictoryCreate,
-          } of antigravityCommandCandidates(database, binding)) {
-            if (contradictoryCreate) return commandBlocker(row, binding, "first-write-unverified");
+          for (const candidate of candidates) {
+            const { row, evidence, result, linkedCreate, missingCommand, workspaceCreate } =
+              candidate;
+            if (missingCommand || (workspaceCreate && row.phase === "prepared")) continue;
             if (
               evidence?.runtimeBootId !== undefined &&
               evidence.runtimeBootId === host.runtimeBootId
             ) {
-              if (linkedCreate && exactBindingLease(evidence, binding)) createdInThisBoot = true;
+              if (confirmedCreateInCurrentBoot(candidate, host.runtimeBootId, binding.sessionId))
+                createdInThisBoot = true;
               continue;
             }
             if (
-              !linkedCreate &&
               evidence &&
-              (isUnlocatedCreateRefusal(row, evidence, result) ||
+              ((!linkedCreate && verifiedCreateWithoutPrompt(row, evidence, result, false)) ||
                 isUnattributedControlRefusal(row, evidence, result, binding))
             )
               continue;
@@ -423,14 +407,8 @@ export function antigravityResumeBlocker(
           if (ordinary === "read") return { reason: "first-write-unverified" as const };
         }
         let originalSourceVerified = false;
-        for (const {
-          row,
-          evidence,
-          result,
-          linkedCreate,
-          contradictoryCreate,
-        } of antigravityCommandCandidates(database, binding)) {
-          if (contradictoryCreate) return commandBlocker(row, binding, "first-write-unverified");
+        for (const { row, evidence, result, linkedCreate, missingCommand } of candidates) {
+          if (missingCommand) continue;
           if (!evidence)
             return commandBlocker(
               row,
@@ -454,7 +432,8 @@ export function antigravityResumeBlocker(
             evidence.operation === "create" &&
             evidence.agyCreateSessionId !== binding.sessionId
           ) {
-            if (!linkedCreate && isUnlocatedCreateRefusal(row, evidence, result)) continue;
+            if (!linkedCreate && verifiedCreateWithoutPrompt(row, evidence, result, false))
+              continue;
             return commandBlocker(row, binding, "first-write-unverified");
           }
           if (
@@ -489,15 +468,7 @@ export function antigravityResumeBlocker(
             originalSourceVerified = true;
           }
         }
-        return (
-          legacyCompatibilityDerivedTask(
-            database,
-            binding,
-            ordinary === "send" ? host.runtimeBootId : undefined,
-            true,
-          ) ??
-          (originalSourceVerified || { reason: "first-write-unverified" as const })
-        );
+        return originalSourceVerified || { reason: "first-write-unverified" as const };
       },
       "no-wait",
     );
@@ -507,9 +478,13 @@ export function antigravityResumeBlocker(
   }
 }
 
-export function assertAntigravityUpgradeAdmission(host: Host, binding: ManagedBinding): void {
+export function assertAntigravityUpgradeAdmission(
+  host: Host,
+  binding: ManagedBinding,
+  activeControl?: string,
+): void {
   const started = performance.now();
-  const blocker = antigravityUpgradeBlocker(host, binding);
+  const blocker = antigravityUpgradeBlocker(host, binding, activeControl);
   if (!blocker) return;
   traceAntigravityRecoveryBlocker(
     { stage: "upgrade-admission", result: blocker.reason },

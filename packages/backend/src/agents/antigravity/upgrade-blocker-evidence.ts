@@ -13,9 +13,13 @@ import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
 import {
   antigravityCommandCandidates,
+  confirmedCreateInCurrentBoot,
+  confirmedCurrentControl,
+  verifiedCreateWithoutPrompt,
   readUpgradeCommandRecord,
   type UpgradeCommandRow,
 } from "./upgrade-command-candidates";
+import { antigravityCreateInProgress } from "./create-first-write";
 import { isRecord } from "./antigravity-frame-value";
 import { exactBindingLease, hasNativeWriteAnchor } from "./upgrade-command-proof";
 import { ANTIGRAVITY_EXECUTION_MODE as executionMode } from "./recovery-ledger";
@@ -239,18 +243,34 @@ function inspect(
   let truncated = false;
   if (!target || target.requestId) {
     let seen = 0;
-    for (const { row, evidence, contradictoryCreate } of antigravityCommandCandidates(
-      database,
-      current.binding,
-      target?.requestId,
-    )) {
-      if (!target && !contradictoryCreate && evidence?.runtimeBootId === host.runtimeBootId)
+    for (const candidate of antigravityCommandCandidates(database, current.binding)) {
+      const { row, evidence, conflict, result, linkedCreate, workspaceCreate, missingCommand } =
+        candidate;
+      if (target && row.request_id !== target.requestId) continue;
+      if (
+        !target &&
+        !conflict &&
+        evidence &&
+        ((workspaceCreate &&
+          (verifiedCreateWithoutPrompt(row, evidence, result, false) ||
+            (row.phase === "prepared" &&
+              row.result === null &&
+              antigravityCreateInProgress(host.dataDir, row.request_id, row.evidence)))) ||
+          confirmedCreateInCurrentBoot(candidate, host.runtimeBootId, current.binding.sessionId) ||
+          confirmedCurrentControl(candidate, current.binding, host.runtimeBootId) ||
+          (!linkedCreate &&
+            !workspaceCreate &&
+            !candidate.derived &&
+            row.phase === "prepared" &&
+            evidence.runtimeBootId === host.runtimeBootId))
+      )
         continue;
       if (++seen > rowLimit) {
         truncated = true;
         break;
       }
-      const detail = classify(row, current.binding, scope, contradictoryCreate);
+      const detail = classify(row, current.binding, scope, conflict);
+      if (detail && missingCommand) detail.operation = "send";
       if (detail) candidates.push({ row, detail });
     }
   }

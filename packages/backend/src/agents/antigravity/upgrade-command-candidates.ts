@@ -2,7 +2,12 @@ import type { DatabaseSync } from "node:sqlite";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isRecord } from "./antigravity-frame-value";
 import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
-import { exactBindingLease, matchesBindingOrigin } from "./upgrade-command-proof";
+import {
+  exactBindingLease,
+  hasNativeWriteAnchor,
+  matchesBindingOrigin,
+} from "./upgrade-command-proof";
+import { antigravityDerivedCandidates, type DerivedCandidate } from "./upgrade-derived-work";
 
 type JsonRecord = Record<string, unknown>;
 export type UpgradeCommandRow = {
@@ -25,65 +30,239 @@ export function readUpgradeCommandRecord(value: string | null): JsonRecord | und
   }
 }
 
-function commandBindingCandidate(row: UpgradeCommandRow, binding: ManagedBinding) {
+function identifier(value: unknown) {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+export function verifiedCreateWithoutPrompt(
+  row: UpgradeCommandRow,
+  evidence: JsonRecord,
+  result: JsonRecord | undefined,
+  linked: boolean,
+) {
+  return (
+    row.session_id === `antigravity-create:${row.request_id}` &&
+    row.phase === "resolved" &&
+    row.claim_version === 1 &&
+    evidence.operation === "create" &&
+    identifier(evidence.runtimeBootId) !== undefined &&
+    result?.requestId === row.request_id &&
+    result.runtimeBootId === evidence.runtimeBootId &&
+    result.controlOutcome === "not-dispatched" &&
+    result.accepted === false &&
+    result.completed === false &&
+    result.sessionId == null &&
+    !hasNativeWriteAnchor(evidence) &&
+    (linked
+      ? evidence.agyFirstPromptWritten === false
+      : evidence.agyCreateSessionId == null &&
+        evidence.nativeId === undefined &&
+        evidence.agyLease === undefined &&
+        evidence.cliDatabaseIdentity === undefined)
+  );
+}
+
+export function confirmedCurrentControl(
+  { row, evidence, result, conflict, linkedCreate, workspaceCreate }: AntigravityCommandCandidate,
+  binding: ManagedBinding,
+  boot: string | undefined,
+) {
+  return !!(
+    !conflict &&
+    !linkedCreate &&
+    !workspaceCreate &&
+    boot &&
+    evidence?.runtimeBootId === boot &&
+    row.phase === "resolved" &&
+    row.claim_version === 1 &&
+    result?.requestId === row.request_id &&
+    result.runtimeBootId === boot &&
+    result.sessionId === binding.sessionId &&
+    ((result.accepted === true &&
+      (result.controlOutcome === undefined || result.controlOutcome === "accepted")) ||
+      (result.accepted === false &&
+        result.controlOutcome === "not-dispatched" &&
+        result.outcome === undefined &&
+        !hasNativeWriteAnchor(evidence)))
+  );
+}
+
+export function confirmedCreateReceipt(
+  row: UpgradeCommandRow,
+  evidence: JsonRecord | undefined,
+  result: JsonRecord | undefined,
+  sessionId: string,
+) {
+  return !!(
+    row.phase === "resolved" &&
+    row.claim_version === 1 &&
+    identifier(evidence?.runtimeBootId) &&
+    result?.requestId === row.request_id &&
+    result.runtimeBootId === evidence?.runtimeBootId &&
+    result.sessionId === sessionId &&
+    result.accepted === true &&
+    result.completed === true &&
+    (result.controlOutcome === undefined || result.controlOutcome === "accepted")
+  );
+}
+
+export function confirmedCreateInCurrentBoot(
+  candidate: AntigravityCommandCandidate,
+  runtimeBootId: string | undefined,
+  sessionId: string,
+) {
+  const { row, linkedCreate, conflict, evidence, result } = candidate;
+  return !!(
+    linkedCreate &&
+    !conflict &&
+    evidence &&
+    runtimeBootId &&
+    evidence.runtimeBootId === runtimeBootId &&
+    (verifiedCreateWithoutPrompt(row, evidence, result, true) ||
+      confirmedCreateReceipt(row, evidence, result, sessionId))
+  );
+}
+
+export type AntigravityCommandCandidate = {
+  row: UpgradeCommandRow;
+  evidence: JsonRecord | undefined;
+  result: JsonRecord | undefined;
+  linkedCreate: boolean;
+  workspaceCreate: boolean;
+  conflict: boolean;
+  missingCommand: boolean;
+  derived?: DerivedCandidate;
+};
+
+function hasOtherPhysicalOrigin(evidence: JsonRecord, binding: ManagedBinding) {
+  const lease = evidence.agyLease;
+  return (
+    identifier(evidence.nativeId) !== undefined &&
+    isRecord(lease) &&
+    identifier(lease.slotId) !== undefined &&
+    identifier(lease.bindingHostId) !== undefined &&
+    Number.isSafeInteger(lease.bindingCreatedAt) &&
+    !matchesBindingOrigin(evidence, binding)
+  );
+}
+
+function commandBindingCandidate(
+  row: UpgradeCommandRow,
+  binding: ManagedBinding,
+  derived?: DerivedCandidate,
+  missingCommand = false,
+): AntigravityCommandCandidate | undefined {
   const evidence = readUpgradeCommandRecord(row.evidence);
   const result = readUpgradeCommandRecord(row.result);
   const syntheticCreate = row.session_id.startsWith("antigravity-create:");
+  const receiptTarget = identifier(result?.sessionId);
+  const originTarget = identifier(evidence?.agyCreateSessionId);
+  const physicalMatch = matchesBindingOrigin(evidence, binding);
   const linkedCreate =
     syntheticCreate &&
-    (evidence?.agyCreateSessionId === binding.sessionId ||
-      result?.sessionId === binding.sessionId ||
-      matchesBindingOrigin(evidence, binding));
+    (originTarget === binding.sessionId || receiptTarget === binding.sessionId || physicalMatch);
   const workspaceCreate =
     syntheticCreate &&
-    evidence?.operation === "create" &&
-    evidence.workspaceId === binding.workspaceId &&
-    evidence.agyCreateSessionId === undefined &&
-    result?.sessionId === undefined;
-  if (row.session_id !== binding.sessionId && !linkedCreate && !workspaceCreate) return;
-  const validScope =
-    evidence?.executionMode === EXECUTION_MODE &&
-    evidence.workspaceId === binding.workspaceId &&
-    (!linkedCreate || evidence.operation === "create");
+    evidence?.workspaceId === binding.workspaceId &&
+    !originTarget &&
+    !receiptTarget &&
+    !physicalMatch &&
+    !hasOtherPhysicalOrigin(evidence, binding) &&
+    (evidence.operation === "create" || evidence.operation === undefined);
+  const direct = row.session_id === binding.sessionId;
+  if (
+    !direct &&
+    !linkedCreate &&
+    !workspaceCreate &&
+    !derived &&
+    receiptTarget !== binding.sessionId &&
+    !physicalMatch
+  )
+    return;
+  const scoped =
+    evidence?.executionMode === EXECUTION_MODE && evidence.workspaceId === binding.workspaceId;
+  const conflict = !!(
+    derived?.invalid ||
+    missingCommand ||
+    !scoped ||
+    (receiptTarget && receiptTarget !== binding.sessionId) ||
+    (originTarget && originTarget !== binding.sessionId) ||
+    (evidence?.nativeId != null && evidence.nativeId !== binding.nativeId) ||
+    (derived && !direct) ||
+    (!direct && !syntheticCreate) ||
+    (linkedCreate &&
+      (row.session_id !== `antigravity-create:${row.request_id}` ||
+        evidence?.operation !== "create" ||
+        originTarget !== binding.sessionId ||
+        !exactBindingLease(evidence, binding)))
+  );
   return {
-    evidence: validScope ? evidence : undefined,
+    row,
+    evidence: scoped ? evidence : undefined,
     result,
     linkedCreate,
-    contradictoryCreate:
-      linkedCreate &&
-      (!validScope ||
-        !exactBindingLease(evidence, binding) ||
-        evidence.agyCreateSessionId !== binding.sessionId ||
-        (result?.sessionId !== undefined && result.sessionId !== binding.sessionId)),
+    workspaceCreate,
+    conflict,
+    missingCommand,
+    derived,
   };
 }
 
-/** Select possible relationships before checking whether the evidence is complete. */
-export function* antigravityCommandCandidates(
-  database: DatabaseSync,
-  binding: ManagedBinding,
-  requestId?: string,
-) {
-  // The original create is unique for a binding, independent of boot or receipt state.
-  let seenCreate = false;
+const json = (field: string) => `CASE WHEN json_valid(${field}) THEN ${field} ELSE '{}' END`;
+
+/**
+ * Any positive link keeps a candidate. Scope, settlement, and receipt visibility
+ * are checked only after this union is complete, for both admission and diagnosis.
+ */
+export function* antigravityCommandCandidates(database: DatabaseSync, binding: ManagedBinding) {
+  const derived = antigravityDerivedCandidates(database, binding);
   const rows = database
-    .prepare(
-      `SELECT request_id, session_id, device_id, phase, claim_version, evidence, result
-         FROM managed_commands
-         WHERE (session_id=?1 OR session_id LIKE 'antigravity-create:%')
-         ORDER BY rowid`,
-    )
-    .iterate(binding.sessionId) as Iterable<UpgradeCommandRow>;
+    .prepare(`
+    SELECT request_id, session_id, device_id, phase, claim_version, evidence, result
+    FROM managed_commands
+    WHERE session_id=$sessionId OR session_id LIKE 'antigravity-create:%'
+      OR request_id IN (SELECT value FROM json_each($derived))
+      OR json_extract(${json("result")},'$.sessionId')=$sessionId
+      OR (json_extract(${json("evidence")},'$.nativeId')=$nativeId
+        AND json_extract(${json("evidence")},'$.agyLease.slotId')=$slotId
+        AND json_extract(${json("evidence")},'$.agyLease.bindingHostId')=$hostId
+        AND json_extract(${json("evidence")},'$.agyLease.bindingCreatedAt')=$createdAt)
+    ORDER BY rowid
+  `)
+    .iterate({
+      sessionId: binding.sessionId,
+      nativeId: binding.nativeId,
+      slotId: binding.slotId,
+      hostId: binding.hostId,
+      createdAt: binding.createdAt,
+      derived: JSON.stringify([...derived.keys()]),
+    }) as Iterable<UpgradeCommandRow>;
+  const creates: AntigravityCommandCandidate[] = [];
   for (const row of rows) {
-    const relation = commandBindingCandidate(row, binding);
-    if (!relation) continue;
-    const duplicateCreate = relation.linkedCreate && seenCreate;
-    seenCreate ||= relation.linkedCreate;
-    if (requestId === undefined || row.request_id === requestId)
-      yield {
-        row,
-        ...relation,
-        contradictoryCreate: relation.contradictoryCreate || duplicateCreate,
-      };
+    const candidate = commandBindingCandidate(row, binding, derived.get(row.request_id));
+    derived.delete(row.request_id);
+    if (!candidate) continue;
+    if (candidate.linkedCreate) creates.push(candidate);
+    else yield candidate;
+  }
+  if (creates.length > 1) {
+    for (const create of creates) yield { ...create, conflict: true };
+  } else if (creates[0]) yield creates[0];
+  for (const [id, reference] of derived) {
+    const candidate = commandBindingCandidate(
+      {
+        request_id: id,
+        session_id: binding.sessionId,
+        device_id: null,
+        phase: "",
+        claim_version: 0,
+        evidence: null,
+        result: null,
+      },
+      binding,
+      reference,
+      true,
+    );
+    if (candidate) yield candidate;
   }
 }

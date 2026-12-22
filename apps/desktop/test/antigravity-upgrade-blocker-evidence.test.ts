@@ -183,6 +183,7 @@ it("distinguishes resolved queue bookkeeping and exact zero-write from possible 
   expect(
     report.blockers.map(({ receiptRequestId, acceptance }) => ({ receiptRequestId, acceptance })),
   ).toEqual([
+    { receiptRequestId: undefined, acceptance: "possibly-dispatched" },
     { receiptRequestId: contradiction, acceptance: "possibly-dispatched" },
     { receiptRequestId: undefined, acceptance: "unverified" },
     { receiptRequestId: undefined, acceptance: "possibly-dispatched" },
@@ -303,10 +304,10 @@ it.each(["leaseEpoch", "hostInstanceId", "duplicate"] as const)(
     );
     expect(antigravityUpgradeBlocker(host, binding)).toMatchObject({
       reason: "first-write-unverified",
-      blockingRequestId: second,
     });
     const report = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: device });
-    expect(report.blockers).toMatchObject([{ attribution: "unverified" }]);
+    expect(report.blockers).toHaveLength(2);
+    expect(report.blockers.every(({ attribution }) => attribution === "unverified")).toBe(true);
     expect(JSON.stringify(report)).not.toContain(second);
     expect(
       antigravityUpgradeBlocker(host, {

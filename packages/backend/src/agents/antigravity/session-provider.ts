@@ -514,7 +514,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             throw new AcpUndispatchedError("session-unavailable");
           if (binding) {
             this.#targets.verifyBinding(binding.sessionId, record!);
-            assertAntigravityUpgradeAdmission(this.host, binding);
+            assertAntigravityUpgradeAdmission(this.host, binding, request.requestId);
           }
           claim.dispatch(record!);
           dispatched = true;
@@ -775,14 +775,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         throw new AcpUndispatchedError("stale-or-disabled-control");
       this.#targets.verifyBinding(sessionId, record);
       assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
-      assertAntigravityUpgradeAdmission(this.host, binding);
+      assertAntigravityUpgradeAdmission(this.host, binding, request.requestId);
       if (
         this.#dispatchStore.version(record.nativeId, false, binding).cliDatabaseIdentity !==
         record.idleCliVersion.cliDatabaseIdentity
       )
         throw new AcpUndispatchedError("session-open-elsewhere");
       beforeDispatch();
-      assertAntigravityUpgradeAdmission(this.host, binding);
+      assertAntigravityUpgradeAdmission(this.host, binding, request.requestId);
     });
   }
   workerAssignment(id: string) {
@@ -1287,7 +1287,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           this.#settings.saved(record.nativeId);
         queued?.verify(request.input ?? []);
         beforeNativeDispatch?.();
-        if (record.binding) assertAntigravityUpgradeAdmission(this.host, record.binding);
+        if (record.binding)
+          assertAntigravityUpgradeAdmission(this.host, record.binding, request.requestId);
       });
       record.controlStarted = true;
       if (!dispatched) dispatchManagedCommand(this.host.dataDir, request.requestId);

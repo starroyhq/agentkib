@@ -31,7 +31,12 @@ import { AntigravityHistory } from "../../../packages/backend/src/agents/antigra
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
-import { hasAntigravityUpgradeWork } from "../../../packages/backend/src/agents/antigravity/upgrade-work";
+import {
+  antigravityUpgradeBlocker,
+  antigravityResumeBlocker,
+  hasAntigravityUpgradeWork,
+} from "../../../packages/backend/src/agents/antigravity/upgrade-work";
+import { readAntigravityUpgradeBlockers } from "../../../packages/backend/src/agents/antigravity/upgrade-blocker-evidence";
 import {
   activateSharedSlotLease,
   beginSharedSlotLease,
@@ -2111,12 +2116,20 @@ it("observes verified AGY history and only clears a stale read after all old com
     replies: [expect.objectContaining({ content: "Previously seen reply" })],
   });
   managedLedger.finishManagedCommand(data, pending[0]!, {
+    requestId: pending[0],
+    sessionId,
+    runtimeBootId: evidence.runtimeBootId,
     accepted: false,
+    completed: false,
     controlOutcome: "not-dispatched",
   });
   expect(read(sessionId)?.live).toMatchObject({ status: "outcome-unknown" });
   managedLedger.finishManagedCommand(data, pending[1]!, {
+    requestId: pending[1],
+    sessionId,
+    runtimeBootId: evidence.runtimeBootId,
     accepted: false,
+    completed: false,
     controlOutcome: "not-dispatched",
   });
   const recovered = read(sessionId)?.live;
@@ -6238,6 +6251,347 @@ it.each([
         release();
         if ((await pending).accepted) await f.finishTurn(b);
       }
+    }
+  },
+);
+
+const review1184Cases = [
+  "healthy",
+  "duplicate",
+  "leaseEpoch",
+  "hostInstanceId",
+  "origin-gap",
+  "foreign",
+  "only-receipt",
+  "only-origin",
+  "other",
+  "workspace-null",
+  "workspace-omitted",
+  "F13-good",
+  "F13-wrong",
+  "F13-boot",
+  "F13-store",
+  "lost",
+] as const;
+it.each(
+  review1184Cases.flatMap((kind) =>
+    ["resident", "reopen", "history"].map((route) => ({ kind, route })),
+  ),
+)("fences unresolved shared candidates ($kind / $route)", async ({ kind, route }) => {
+  const f = fixture(),
+    original = randomUUID();
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  if (kind === "lost")
+    db.exec(`CREATE TRIGGER fail_create_result BEFORE UPDATE OF result ON managed_commands
+    WHEN NEW.request_id='${original}' BEGIN SELECT RAISE(ABORT,'fixture lost create result'); END`);
+  const c = await f.create(original);
+  const initial = f.writes.filter((t) => t.method === "session/prompt");
+  expect(initial).toHaveLength(1);
+  const sessionId = f.sessionForNative(initial[0]!.params.sessionId);
+  if (kind === "lost") expect(c).toMatchObject({ controlOutcome: "unknown" });
+  else expect(c).toMatchObject({ accepted: true, sessionId });
+  if (kind !== "lost" || route !== "history") await f.finishTurn(sessionId);
+  const getRow = () =>
+    db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(original)!;
+  const row = getRow(),
+    e = JSON.parse(String(row.evidence)),
+    record = f.binding(sessionId);
+  if (record.status !== "active") throw Error("expected active binding");
+  const binding = record.binding;
+  const host = { dataDir: f.data, runtimeBootId: e.runtimeBootId };
+  if (kind === "lost") {
+    expect(row).toMatchObject({ phase: "dispatched", result: null });
+    expect(e.agyPromptTerminal).toBeUndefined();
+    const count = f.writes.length;
+    expect(await f.create(original)).toMatchObject({ controlOutcome: "unknown" });
+    expect(f.writes).toHaveLength(count);
+  }
+  const id = randomUUID(),
+    synth = "antigravity-create:" + id;
+  const old = { executionMode: "antigravity-acp-managed", runtimeBootId: "prior", workspaceId };
+  const ack = {
+    requestId: id,
+    runtimeBootId: "prior",
+    accepted: true,
+    completed: false,
+    sessionId,
+  };
+  const zero = {
+    ...ack,
+    sessionId: undefined,
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+  };
+  function insert(
+    key: string,
+    evidence: Record<string, unknown>,
+    receipt?: Record<string, unknown>,
+  ) {
+    expect(claimManagedCommand(f.data, id, key, id, deviceId, evidence)).toBeNull();
+    dispatchManagedCommand(f.data, id);
+    if (receipt) finishManagedCommand(f.data, id, receipt);
+  }
+  const foreign = { ...old, operation: "send", nativeId: e.nativeId, agyLease: e.agyLease };
+  switch (kind) {
+    case "duplicate":
+      insert(synth, { ...e, agyPromptTerminal: undefined });
+      break;
+    case "origin-gap":
+      insert(synth, {
+        ...e,
+        agyCreateSessionId: "other",
+        agyLease: { ...e.agyLease, leaseEpoch: undefined },
+        agyPromptTerminal: undefined,
+      });
+      break;
+    case "leaseEpoch":
+    case "hostInstanceId":
+      expect(e.agyLease[kind]).toBeTruthy();
+      delete e.agyLease[kind];
+      expect(
+        db
+          .prepare("UPDATE managed_commands SET evidence=? WHERE request_id=?")
+          .run(JSON.stringify(e), original).changes,
+      ).toBe(1);
+      break;
+    case "foreign":
+      insert("another-session", foreign, ack);
+      break;
+    case "only-origin":
+      insert("another-session", foreign);
+      break;
+    case "only-receipt":
+      insert("another-session", { ...old, operation: "send" }, ack);
+      break;
+    case "other":
+      insert(
+        "another-session",
+        { ...foreign, nativeId: "elsewhere" },
+        { ...ack, sessionId: "another-session" },
+      );
+      break;
+    case "workspace-null":
+      insert(synth, { ...old, operation: "create", agyCreateSessionId: null });
+      break;
+    case "workspace-omitted":
+      insert(synth, { ...old, operation: "create" });
+      break;
+    case "F13-good":
+      insert(synth, { ...old, operation: "create" }, zero);
+      break;
+    case "F13-wrong":
+      insert(synth, { ...old, operation: "create" }, { ...zero, requestId: "wrong" });
+      break;
+    case "F13-boot":
+      insert(synth, { ...old, operation: "create" }, { ...zero, runtimeBootId: "mismatch" });
+      break;
+    case "F13-store":
+      insert(synth, { ...old, operation: "create", cliDatabaseIdentity: "prior-source" }, zero);
+      break;
+  }
+  if (route !== "resident") expect(f.confirmExit()).toBe(true);
+  const frames = f.writes.length,
+    launches = f.launches();
+  const rows = () => db.prepare("SELECT * FROM managed_commands ORDER BY rowid").all();
+  const before = rows();
+  const block = antigravityUpgradeBlocker(host, binding);
+  const diag = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: deviceId });
+  const gate = antigravityResumeBlocker(
+    host,
+    binding,
+    e.cliDatabaseIdentity,
+    route === "history" ? "read" : "send",
+  );
+  expect(rows()).toEqual(before);
+  expect(f.launches()).toBe(launches);
+  expect(f.writes).toHaveLength(frames);
+  const ok =
+    route === "history"
+      ? await f.readers.events({ sessionId, limit: 10 }).then(
+          () => true,
+          () => false,
+        )
+      : (await sendSharedFixture(f.web, sessionId)).accepted === true;
+  const delta = f.writes.slice(frames).map((x) => x.method);
+  expect(JSON.stringify(diag)).not.toContain(id);
+  if (kind === "lost") expect(getRow()).toMatchObject({ phase: "dispatched", result: null });
+  if (ok && route !== "history") await f.finishTurn(sessionId);
+  if (["healthy", "other", "F13-good"].includes(kind)) {
+    expect(ok).toBe(true);
+    expect(delta).toEqual(
+      route === "resident"
+        ? ["session/prompt"]
+        : route === "history"
+          ? ["initialize", "session/load", "session/close"]
+          : [
+              "initialize",
+              "session/resume",
+              "session/set_config_option",
+              "session/set_config_option",
+              "session/prompt",
+            ],
+    );
+  } else {
+    expect.soft(delta).toEqual([]);
+    expect.soft(ok).toBe(false);
+    expect.soft(f.launches()).toBe(launches);
+    expect.soft(block).not.toBeNull();
+    expect.soft(gate).not.toBeNull();
+    expect.soft(diag.blockers.length).toBeGreaterThan(0);
+    if (["duplicate", "leaseEpoch", "hostInstanceId", "origin-gap"].includes(kind)) {
+      expect(diag.blockers.length).toBeGreaterThan(0);
+      expect(diag.blockers.every(({ attribution }) => attribution === "unverified")).toBe(true);
+      expect(JSON.stringify(diag)).not.toContain(original);
+      const requestId = kind === "duplicate" || kind === "origin-gap" ? id : original;
+      const summary = readAntigravityUpgradeBlockers(
+        host,
+        binding,
+        { receiptDeviceId: deviceId },
+        { requestId },
+      );
+      expect(summary.blockers).toMatchObject([{ attribution: "unverified" }]);
+      expect(JSON.stringify(summary)).not.toContain(requestId);
+    }
+  }
+});
+it.each(["fresh", "prior-unclaimed", "prior-started", "prior-detached"])(
+  "fences other Worker registrations (%s)",
+  async (kind) => {
+    const f = fixture(),
+      { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+    const lead = "fixture-lead";
+    worker.service.setWorkerRole(lead, sessionId, { label: "Fixture", description: "Synthetic" });
+    const lane = worker.service.status(lead).lanes[0]!;
+    const old = randomUUID(),
+      actual = randomUUID();
+    const db = openManagedLedger(f.data, true)!;
+    onTestFinished(() => db.close());
+    if (kind !== "fresh")
+      expect(worker.service.registry.rememberWorkerTask(lead, lane.id, old)).toBe(true);
+    if (kind === "prior-started" || kind === "prior-detached")
+      expect(
+        db
+          .prepare("UPDATE orchestration_worker_tasks SET turn_id=? WHERE request_id=?")
+          .run(actual, old).changes,
+      ).toBe(1);
+    if (kind === "prior-detached") {
+      claimManagedCommand(f.data, actual, sessionId, actual, deviceId, {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        workspaceId,
+        runtimeBootId: "prior",
+      });
+      dispatchManagedCommand(f.data, actual);
+      await worker.service.removeWorker(lead, sessionId);
+      expect(
+        db
+          .prepare("SELECT count(*) AS n FROM orchestration_worker_tasks WHERE request_id=?")
+          .get(old)?.n,
+      ).toBe(0);
+    }
+    const frames = f.writes.length;
+    const reply =
+      kind === "prior-detached" ? await sendSharedFixture(f.web, sessionId) : await worker.send();
+    const methods = f.writes.slice(frames).map((x) => x.method);
+    if (reply.accepted) await f.finishTurn(sessionId);
+    if (kind === "fresh") expect(methods).toEqual(["session/prompt"]);
+    else expect(methods).toEqual([]);
+  },
+);
+
+it.each(["known", "removed", "alien", "no-command", "no-command-removed"] as const)(
+  "retains the queue execution candidate (%s)",
+  async (kind) => {
+    const f = fixture(),
+      { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+    worker.service.lanes.workerReads = {
+      antigravity: (...args) => f.web.antigravitySessionProvider().workerReadSnapshot(...args),
+    };
+    const first = await worker.send();
+    expect(first).toMatchObject({ accepted: true, operation: "send" });
+    const queued = await worker.send();
+    expect(queued).toMatchObject({ accepted: true, operation: "queue-add" });
+    const db = openManagedLedger(f.data, true)!;
+    onTestFinished(() => db.close());
+    const lane = worker.service.status("fixture-lead").lanes[0]!;
+    const scope = { leadId: "fixture-lead", laneId: lane.id };
+    const get = (id: string) =>
+      db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(id)!;
+    const queue = JSON.parse(String(get(queued.requestId).result));
+    const { requestId: actual, id: workId } = queue.queuedSubmission;
+    expect(actual).not.toBe(queued.requestId);
+    const workrow = db
+      .prepare("SELECT session_id,record FROM claude_host_states WHERE record LIKE ?")
+      .get("%" + workId + "%")!;
+    const state = JSON.parse(String(workrow.record));
+    const item = state.work.find((i: { id: string }) => i.id === workId);
+    expect(item).toMatchObject({
+      originRequestId: queued.requestId,
+      requestId: actual,
+      status: "pending",
+    });
+    const host = { dataDir: f.data, runtimeBootId: (await f.live(sessionId)).runtimeBootId };
+
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw Error("binding");
+    const b = binding.binding;
+    const e = {
+      operation: "send",
+      runtimeBootId: "previous",
+      workspaceId,
+      executionMode: "antigravity-acp-managed",
+    };
+    item.status = "succeeded";
+    db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+      JSON.stringify(state),
+      workrow.session_id,
+    );
+    if (!kind.startsWith("no-command")) {
+      const claimTarget = kind === "alien" ? "another-session" : sessionId;
+      claimManagedCommand(f.data, actual, claimTarget, actual, item.deviceId, e);
+      dispatchManagedCommand(f.data, actual);
+      finishManagedCommand(f.data, actual, {
+        requestId: actual,
+        runtimeBootId: e.runtimeBootId,
+        sessionId: claimTarget,
+        accepted: true,
+        completed: false,
+      });
+    }
+    db.prepare("UPDATE orchestration_worker_tasks SET turn_id=? WHERE request_id=?").run(
+      actual,
+      queued.requestId,
+    );
+    expect(
+      db
+        .prepare("SELECT turn_id FROM orchestration_worker_tasks WHERE request_id=?")
+        .get(queued.requestId)?.turn_id,
+    ).toBe(actual);
+    if (kind.endsWith("removed")) await worker.service.removeWorker(scope.leadId, sessionId);
+    const before = f.writes.length;
+    const report = readAntigravityUpgradeBlockers(host, b, {
+      receiptDeviceId: item.deviceId,
+      assignment: scope,
+    });
+    const all = readAntigravityUpgradeBlockers(host, b, { receiptDeviceId: item.deviceId });
+    const gate = antigravityUpgradeBlocker(host, b);
+    expect(f.writes).toHaveLength(before);
+    expect(JSON.stringify(all)).not.toContain(queued.requestId);
+    if (kind === "known" || kind === "removed") {
+      expect(gate?.blockingRequestId).toEqual(actual);
+      expect(all.blockers).toHaveLength(1);
+      if (kind === "known") expect(report.blockers[0]?.source).toBe("queued-execution");
+      else expect(report.status).toBe("unavailable");
+    } else {
+      expect(gate).not.toBeNull();
+      expect(all.blockers).toHaveLength(1);
+      expect(JSON.stringify(all)).not.toContain(actual);
     }
   },
 );

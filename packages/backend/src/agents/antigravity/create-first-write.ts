@@ -12,6 +12,20 @@ import { ANTIGRAVITY_EXECUTION_MODE } from "./recovery-ledger";
 import { recordAntigravityPromptTerminal, type AntigravityPromptTerminal } from "./prompt-terminal";
 import { sameManagedBinding, type AntigravityRunnerRecord } from "./session-target";
 
+const activeCreates = new Map<CreateClaimKey, string>();
+
+/** A creating session may coexist with an operation on an independently bound neighbor. */
+export function antigravityCreateInProgress(
+  dataDir: string,
+  requestId: string,
+  evidence: string | null,
+) {
+  for (const [claim, scope] of activeCreates)
+    if (scope === dataDir && claim.requestId === requestId && claim.evidence === evidence)
+      return true;
+  return false;
+}
+
 type CreateClaimKey = {
   requestId: string;
   claimId: string;
@@ -46,9 +60,11 @@ export function claimAntigravityCreate(
     evidence,
   );
   const key = { requestId, claimId, deviceId, fingerprint, evidence: JSON.stringify(evidence) };
+  if (!previous) activeCreates.set(key, host.dataDir);
   let dispatchedKey: CreateClaimKey | undefined;
   return {
     previous,
+    release: () => activeCreates.delete(key),
     dispatch(record: AntigravityRunnerRecord) {
       // The first-write transaction adds the association used to reconcile this prompt.
       const dispatchedEvidence = dispatchAntigravityFirstWrite(

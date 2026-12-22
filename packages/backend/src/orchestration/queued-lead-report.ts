@@ -1,4 +1,3 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
@@ -43,7 +42,7 @@ export type QueuedLeadReport = {
 
 export interface QueuedLeadReportAuthority {
   check(database: DatabaseSync, report: QueuedLeadReport): "send" | "return" | "drop";
-  return(report: QueuedLeadReport): (() => void) | void;
+  return(report: QueuedLeadReport, database: DatabaseSync): (() => void) | void;
 }
 
 /** Independent briefings and quit reports keep their own queue rows. */
@@ -76,36 +75,36 @@ export function queuedLeadReportAuthority(options: {
         ? "send"
         : "return";
     },
-    return(report) {
+    return(report, database) {
       const registry = options.registry(report.sessionId);
       if (!registry) throw new Error("report-pump-unavailable");
-      retainReturnedLeadReport(registry, report);
+      retainReturnedLeadReport(registry, report, database);
       return () => options.wake(report.sessionId);
     },
   };
 }
 
-export function retainReturnedLeadReport(registry: LeadRegistry, report: QueuedLeadReport): void {
+export function retainReturnedLeadReport(
+  registry: LeadRegistry,
+  report: QueuedLeadReport,
+  database: DatabaseSync,
+): void {
   const reportId = returnedLeadReportId(report.itemId);
-  try {
-    registry.updateReports(report.sessionId, (lead) => {
-      if (lead.createdAt !== report.generation || lead.reason === "authorization-changed") return;
-      const deliveries = (lead.reportDeliveries ??= []);
-      if (deliveries.some((entry) => entry.reportId === reportId)) return;
-      // Returned items are already due. Preserve their serial order without holding them
-      // behind an open batch. The pump still gives briefings and quit reports priority.
-      const open = openReportBatch(lead);
-      deliveries.splice(open ? deliveries.indexOf(open) : deliveries.length, 0, {
-        ...report.routing,
-        reportId,
-        text: report.text,
-      });
+  registry.editReturnedReports(database, report.sessionId, (lead) => {
+    if (lead.createdAt !== report.generation || lead.reason === "authorization-changed")
+      return false;
+    const deliveries = (lead.reportDeliveries ??= []);
+    if (deliveries.some((entry) => entry.reportId === reportId)) return false;
+    // Returned items are already due. Preserve their serial order without holding them
+    // behind an open batch. The pump still gives briefings and quit reports priority.
+    const open = openReportBatch(lead);
+    deliveries.splice(open ? deliveries.indexOf(open) : deliveries.length, 0, {
+      ...report.routing,
+      reportId,
+      text: report.text,
     });
-  } catch (error) {
-    // Role release can finish while the provider settles the refusal.
-    if (error instanceof Error && error.message === REMOTE_ERROR_CODES.leadUnavailable) return;
-    throw error;
-  }
+    return true;
+  });
 }
 
 function parseRouting(value: unknown): QueuedReportRouting {

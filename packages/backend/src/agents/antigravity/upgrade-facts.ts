@@ -109,9 +109,13 @@ function classify(
   const unconfirmed =
     hasUnconfirmedControlOutcome(result) || hasUnconfirmedControlOutcome(evidence);
   const refusalConflict =
+    exactReceipt &&
     evidence &&
     result?.controlOutcome === "not-dispatched" &&
-    hasAntigravityRefusalCounterevidence(result, evidence, row.device_id);
+    hasAntigravityRefusalCounterevidence(result, evidence, row.device_id, {
+      requestId: row.request_id,
+      sessionId: workspaceCreate ? undefined : binding.sessionId,
+    });
   const queueControl = isSerialQueueControl(evidence?.operation);
   const acceptedConflict =
     result?.accepted === true &&
@@ -188,12 +192,13 @@ function classify(
     );
   if (workspaceCreate) {
     if (sameBoot && antigravityCreateInProgress(host.dataDir, row)) return fact("registered", true);
-    return verifiedCreateWithoutPrompt(row, evidence, result, false)
+    return verifiedCreateWithoutPrompt(row, evidence, result)
       ? fact("zero-write", true)
       : blocked("old-outcome-unconfirmed");
   }
   if (linkedCreate) {
-    if (verifiedCreateWithoutPrompt(row, evidence, result, true)) return fact("zero-write");
+    if (verifiedCreateWithoutPrompt(row, evidence, result, binding.sessionId))
+      return fact("zero-write");
     return confirmedCreateReceipt(row, evidence, result, binding.sessionId)
       ? fact("settled")
       : blocked("first-write-unverified");

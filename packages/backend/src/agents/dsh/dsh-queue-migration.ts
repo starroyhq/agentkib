@@ -8,6 +8,7 @@ import {
   type ClaudeHostState,
 } from "../claude/claude-host-state";
 import { unconfirmedQueuePause } from "../claude/claude-schedule-recovery";
+import { queueIdsAvailable } from "../../sessions/queue-evidence-snapshot";
 import { dshNativeQueueContent } from "../../sessions/serial-queue-input";
 import { notifyManagedCommandResolution, withManagedLedgerReader } from "../../managed-ledger";
 
@@ -109,7 +110,7 @@ async function reconcileCopies(
   pending?: ReadonlySet<string>,
 ) {
   for (const row of journal.copies(target)) {
-    if (!row.copy || pending?.has(row.requestId)) continue;
+    if (!row.copy || row.cutCursor !== null || pending?.has(row.requestId)) continue;
     const status = z
       .enum(["queued", "consumed", "absent", "unknown"])
       .safeParse(await connection.presence(row.requestId, row.copy.cursor));
@@ -132,7 +133,12 @@ export async function migrateDshQueue(
   await reconcileCopies(journal, target, connection, nativeIds);
   // Finish a missing cut before moving the earlier native prefix.
   if (
-    journal.copies(target).some((row) => row.phase === "cutting" && !nativeIds.has(row.requestId))
+    journal
+      .copies(target)
+      .some(
+        (row) =>
+          row.phase === "cutting" && (row.cutCursor !== null || !nativeIds.has(row.requestId)),
+      )
   )
     return false;
   const names = journal.owned(target, pending).reverse();
@@ -224,12 +230,16 @@ export class DshQueueMigration {
       const row = journalRow(db, target.key, copy.requestId);
       if (row?.phase === "reclaimed")
         return row.nativeItemId === copy.id && row.signature === copy.signature ? "recut" : null;
-      if (row?.phase === "consumed" || row?.phase === "discarded") return null;
+      if (row?.phase === "consumed" || row?.phase === "discarded" || row?.cutCursor != null)
+        return null;
       const deviceId = originalOwner(db, target, copy.requestId);
       if (!deviceId || (row && row.deviceId !== deviceId)) return null;
+      const queueId = row?.queueId ?? randomUUID();
+      if (!queueIdsAvailable(db, [queueId], { scope: target.key, requestId: copy.requestId }))
+        return null;
       save(db, target.key, {
         requestId: copy.requestId,
-        queueId: row?.queueId ?? randomUUID(),
+        queueId,
         nativeItemId: copy.id,
         signature: copy.signature,
         deviceId,
@@ -246,29 +256,41 @@ export class DshQueueMigration {
     return this.store.update(target.key, (_state, db) => {
       const row = hasJournal(db) ? journalRow(db, target.key, copy.requestId) : null;
       if (!row || row.nativeItemId !== copy.id || row.signature !== copy.signature) return false;
-      if (row.phase === "reclaimed" || row.phase === "cutting") return true;
-      if (row.phase !== "copied") return false;
+      if (row.phase === "reclaimed") return true;
+      if (row.cutCursor !== null || (row.phase !== "copied" && row.phase !== "cutting"))
+        return false;
+      if (
+        originalOwner(db, target, copy.requestId) !== row.deviceId ||
+        !queueIdsAvailable(db, [row.queueId], { scope: target.key, requestId: copy.requestId })
+      )
+        return false;
+      if (row.phase === "cutting") return true;
       save(db, target.key, { ...row, phase: "cutting" });
       return true;
     });
   }
 
   finishCut(target: DshQueueMigrationScope, copy: DshQueueMigrationCopy, cutCursor: number) {
-    let withdrawn = false;
-    const finished = this.store.update(target.key, (state, db) => {
+    const outcome = this.store.update(target.key, (state, db) => {
       const row = hasJournal(db) ? journalRow(db, target.key, copy.requestId) : null;
-      if (!row || row.nativeItemId !== copy.id || row.signature !== copy.signature) return false;
-      if (!Number.isSafeInteger(cutCursor) || cutCursor <= copy.cursor) return false;
+      if (!row || row.nativeItemId !== copy.id || row.signature !== copy.signature)
+        return "blocked";
+      if (!Number.isSafeInteger(cutCursor) || cutCursor <= (row.copy?.cursor ?? copy.cursor))
+        return "blocked";
       if (row.phase === "reclaimed") {
-        save(db, target.key, { ...row, cutCursor });
-        return true;
+        if (row.cutCursor !== null && cutCursor < row.cutCursor) return "blocked";
+        if (row.cutCursor !== cutCursor) save(db, target.key, { ...row, cutCursor });
+        return "published";
       }
-      if (row.phase !== "cutting" || !row.copy) return false;
-      withdrawn = this.#promote(state, db, target, row, cutCursor);
-      return true;
+      if (row.phase !== "cutting" || !row.copy || row.cutCursor !== null) return "blocked";
+      const confirmed = { ...row, cutCursor };
+      const promotion = this.#promote(state, db, target, confirmed);
+      // The native cut already happened. Keep its proof and the full copy while publication is blocked.
+      if (promotion === "blocked") save(db, target.key, confirmed);
+      return promotion;
     });
-    if (withdrawn) notifyManagedCommandResolution(this.store.dataDir, copy.requestId);
-    return finished;
+    if (outcome === "withdrawn") notifyManagedCommandResolution(this.store.dataDir, copy.requestId);
+    return outcome !== "blocked";
   }
 
   notePresence(
@@ -278,12 +300,13 @@ export class DshQueueMigration {
   ) {
     return this.store.update(target.key, (state, db) => {
       const row = hasJournal(db) ? journalRow(db, target.key, requestId) : null;
-      if (!row?.copy) return;
+      // Presence cannot resolve why a confirmed cut could not be published.
+      if (!row?.copy || row.cutCursor !== null) return;
       const at = this.now();
       if (presence === "unknown" && row.phase === "cutting") {
         const since = row.unknownSince;
         if (typeof since === "number" && at - since >= UNKNOWN_CUT_LIMIT_MS)
-          this.#promote(state, db, target, row, null);
+          return this.#promote(state, db, target, row);
         else if (since == null || since > at || row.absentSince !== null)
           save(db, target.key, {
             ...row,
@@ -309,19 +332,23 @@ export class DshQueueMigration {
       if (row.absentSince === null || row.absentSince > at)
         save(db, target.key, { ...row, absentSince: at, unknownSince: null });
       else if (at - row.absentSince >= ABSENCE_CONFIRMATION_MS)
-        this.#promote(state, db, target, row, null);
+        return this.#promote(state, db, target, row);
     });
   }
 
   #promote(
     state: ClaudeHostState,
     db: DatabaseSync,
-    { key, sessionId }: DshQueueMigrationScope,
+    target: DshQueueMigrationScope,
     row: JournalRow,
-    cutCursor: number | null,
-  ) {
+  ): "blocked" | "published" | "withdrawn" {
+    const { key, sessionId } = target;
+    const { cutCursor } = row;
+    if (originalOwner(db, target, row.requestId) !== row.deviceId) return "blocked";
+    const owner = { scope: key, requestId: row.requestId };
     if (
       cutCursor !== null &&
+      queueIdsAvailable(db, [row.queueId], owner) &&
       withdrawReleasedQueueSubmission(db, sessionId, row.requestId, row.deviceId)
     ) {
       save(db, key, {
@@ -332,12 +359,14 @@ export class DshQueueMigration {
         unknownSince: null,
         cutCursor,
       });
-      return true;
+      return "withdrawn";
     }
+    const attemptId = randomUUID();
+    if (!queueIdsAvailable(db, [row.queueId, attemptId], owner)) return "blocked";
     const copy = row.copy!;
     state.work.unshift({
       id: row.queueId,
-      requestId: randomUUID(),
+      requestId: attemptId,
       originRequestId: row.requestId,
       deviceId: row.deviceId,
       originDeviceId: row.deviceId,
@@ -364,6 +393,6 @@ export class DshQueueMigration {
       unknownSince: null,
       cutCursor,
     });
-    return false;
+    return "published";
   }
 }

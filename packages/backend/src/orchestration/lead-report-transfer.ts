@@ -273,7 +273,8 @@ export class LeadReportTransfers {
             (report) =>
               report.reportId === reportId &&
               report.verifyTarget?.sessionId === target.sessionId &&
-              report.verifyTarget.requestId === target.requestId,
+              report.verifyTarget.requestId === target.requestId &&
+              leadReportBatchMatches(expected, reportBatch(report)),
           );
           if (index < 0) return false;
           if (state === "delivered") reports.splice(index, 1);

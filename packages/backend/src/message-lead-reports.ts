@@ -15,12 +15,21 @@ import {
 } from "./orchestration/lead-report-identities";
 import type { LeadReportCanSend, LeadReportOptions, QueuedReportRouting } from "./report-delivery";
 import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { readControlReceipt } from "./control-receipt";
 import { withManagedLedgerReader } from "./managed-ledger";
+import { adjudicateAttempt, observeAttempt, permits } from "./sessions/evidence-adjudication";
+import {
+  queueFact,
+  readQueueFact,
+  type QueueEvidenceRow,
+} from "./sessions/queue-evidence-snapshot";
 import {
   appendWorkerReportMessage,
   bindWorkerReportMessage,
+  hasWorkerReportRequest,
   readWorkerReportMessageIds,
+  workerReportAttemptProof,
 } from "./worker-report-ledger";
 
 export type LeadReportDispatch = {
@@ -29,6 +38,10 @@ export type LeadReportDispatch = {
   expectedQueuedText?: string;
   /** Recheck permission at the final synchronous write boundary and throw to prevent the write. */
   beforeDispatch(): void;
+  beforeQueueWithdrawal?(
+    database: DatabaseSync,
+    item: Readonly<{ id: string; originRequestId?: string; requestId: string; input: unknown }>,
+  ): void;
 };
 
 type LeadMessageQueue = {
@@ -117,6 +130,84 @@ export function leadReportTransferReceiptReader(dataDirectory: () => string | un
     if (!receipt) throw new Error("report-receipt-unavailable");
     return receipt;
   };
+}
+
+type TransferFact = {
+  state: "clear" | "delivered" | "queued" | "unknown";
+  itemId?: string;
+  requestId?: string;
+  attemptId?: string;
+};
+
+function readAcpReportTransfer(
+  database: DatabaseSync,
+  target: LeadReportTarget,
+  deviceId: string,
+  batch: LeadReportBatch,
+): TransferFact {
+  const get = database.prepare(
+    "SELECT request_id,session_id,device_id,fingerprint,claim_version,phase,result,evidence FROM managed_commands WHERE request_id=?",
+  );
+  if (get.get(leadReportWithdrawalId(target.requestId))) return { state: "unknown" };
+  for (let attempt = 0; ; attempt++) {
+    const requestId = leadReportAttemptId(target.requestId, attempt);
+    const row = get.get(requestId) as QueueEvidenceRow | undefined;
+    if (!row)
+      return {
+        state:
+          attempt === 0 || hasWorkerReportRequest(database, target.sessionId, requestId)
+            ? "unknown"
+            : "clear",
+      };
+    const evidence = readQueueFact(row.evidence);
+    const result = readQueueFact(row.result);
+    const operation = evidence?.operation;
+    const runtimeBootId = evidence?.runtimeBootId;
+    const mode = evidence?.executionMode;
+    const scoped =
+      row.phase === "resolved" &&
+      row.claim_version === 1 &&
+      row.session_id === target.sessionId &&
+      row.device_id === deviceId &&
+      (operation === "send" || operation === "queue-add" || operation === "queue-update") &&
+      (mode === undefined || mode === "antigravity-acp-managed") &&
+      (result?.runtimeBootId === undefined ||
+        (typeof runtimeBootId === "string" &&
+          runtimeBootId &&
+          runtimeBootId === result.runtimeBootId));
+    if (!scoped) return { state: "unknown" };
+    const proof = workerReportAttemptProof(database, target.sessionId, requestId, {
+      reportId: batch.id,
+      text: batch.text,
+      verifyTarget: { ...target, reportIds: [batch.id, ...(batch.mergedIds ?? [])] },
+    });
+    const reportIdentity = proof === "matches" ? "P" : proof === "conflict" ? "X" : "M";
+    const scope = {
+      requestId,
+      deviceId,
+      sessionId: target.sessionId,
+      operation,
+      runtimeBootId,
+    };
+    const submission = queueFact(result?.queuedSubmission);
+    const local = operation !== "send" && result?.queuedSubmission !== undefined;
+    // Admission's local queue reference is not acceptance of the actual native dispatch.
+    const { queuedSubmission: _queued, ...ack } = result ?? {};
+    const verdict = adjudicateAttempt([observeAttempt(local ? ack : result, evidence, scope)], {
+      ...permits,
+      H: reportIdentity,
+    });
+    if (verdict === "replace" && !local) continue;
+    if (verdict !== "accepted") return { state: "unknown" };
+    if (operation === "send") return { state: "delivered", requestId };
+    const itemId = submission?.id;
+    const attemptId = submission?.requestId;
+    return typeof itemId === "string" &&
+      typeof attemptId === "string" &&
+      submission?.clientUserMessageId === requestId
+      ? { state: "queued", itemId, requestId, attemptId }
+      : { state: "unknown" };
+  }
 }
 
 /** A native usage hold was observed before sending any controls. */
@@ -260,24 +351,75 @@ export class MessageLeadReports {
     deviceId: string,
     withdraw: boolean,
     expected: LeadReportBatch,
+    verifyAcp = false,
   ): Promise<LeadReportTransferState> {
     const { sessionId, requestId } = target;
     try {
+      const readAcp = (): TransferFact => {
+        const dataDir = this.controls.dataDir?.();
+        return (
+          (dataDir &&
+            withManagedLedgerReader(dataDir, (database) =>
+              readAcpReportTransfer(database, target, deviceId, expected),
+            )) || { state: "unknown" }
+        );
+      };
+      let acp = verifyAcp ? readAcp() : undefined;
+      let proofTarget = target;
+      if (acp?.state === "delivered" || acp?.state === "unknown") return acp.state;
       const receiptReader = this.controls.transferReceipt ?? this.controls.receipt;
-      const removal = await this.#delivery(sessionId, deviceId, leadReportWithdrawalId(requestId), {
-        receiptReader,
-        deleting: true,
-      });
-      if (removal.operation === "queue-delete") return "clear";
-      const delivery = await this.#delivery(sessionId, deviceId, requestId, { receiptReader });
+      const removal = acp
+        ? { requestId: leadReportWithdrawalId(requestId) }
+        : await this.#delivery(sessionId, deviceId, leadReportWithdrawalId(requestId), {
+            receiptReader,
+            deleting: true,
+          });
+      if ("operation" in removal && removal.operation === "queue-delete") return "clear";
+      const delivery = acp
+        ? { requestId }
+        : await this.#delivery(sessionId, deviceId, requestId, { receiptReader });
       if (delivery.operation === "send") return "delivered";
       const live = withdraw ? await this.controls.live(sessionId) : undefined;
       const queue = await this.controls.queue(sessionId);
-      const row = queue?.data?.find((entry) => {
+      const matchesBatch = (entry: Record<string, unknown>) => {
         const batch = this.#batch(sessionId, entry);
         return batch && (batch.id === reportId || batch.mergedIds?.includes(reportId));
-      });
+      };
+      const matches = acp ? queue?.data?.filter(matchesBatch) : undefined;
+      if (matches && matches.length > 1) return "unknown";
+      const row = matches ? matches[0] : queue?.data?.find(matchesBatch);
+      if (acp) {
+        const current = readAcp();
+        if (
+          current.state !== acp.state ||
+          current.itemId !== acp.itemId ||
+          current.requestId !== acp.requestId ||
+          current.attemptId !== acp.attemptId
+        )
+          return "unknown";
+        if (!completeQueue(queue)) return "unknown";
+        // A merge atomically moves the old queue row to the latest edit's request.
+        if (
+          current.state === "queued" &&
+          row &&
+          row.id === current.itemId &&
+          typeof row.clientUserMessageId === "string" &&
+          row.clientUserMessageId !== current.requestId
+        ) {
+          proofTarget = { sessionId, requestId: row.clientUserMessageId };
+          const updated = this.controls.dataDir?.();
+          const moved =
+            updated &&
+            withManagedLedgerReader(updated, (database) =>
+              readAcpReportTransfer(database, proofTarget, deviceId, expected),
+            );
+          if (!moved || moved.state !== "queued" || moved.itemId !== current.itemId)
+            return "unknown";
+          acp = moved;
+        }
+      }
       if (!row) {
+        if (acp?.state === "queued") return "unknown";
         if (queue?.data?.some((entry) => entry.clientUserMessageId === delivery.requestId))
           return "unknown";
         if (delivery.operation) return queue?.data && !queue.nextCursor ? "delivered" : "unknown";
@@ -286,22 +428,64 @@ export class MessageLeadReports {
       const batch = this.#batch(sessionId, row);
       if (
         !batch ||
+        (acp &&
+          (acp.state !== "queued" ||
+            row.id !== acp.itemId ||
+            row.clientUserMessageId !== acp.requestId ||
+            row.requestId !== acp.attemptId)) ||
         !leadReportBatchMatches({ ...expected, independent: undefined }, batch) ||
         (row.status !== "pending" && row.status !== undefined)
       )
         return "unknown";
       if (!withdraw) return "withdrawable";
       if (typeof row.id !== "string" || !live) return "unknown";
-      const reply = await this.controls.control({
-        operation: "queue-delete",
-        sessionId,
-        deviceId,
-        requestId: removal.requestId,
-        queuedSubmissionId: row.id,
-        expectedRevision: live.revision,
-        runtimeBootId: live.runtimeBootId,
-        experimentalEnabled: true,
-      });
+      const observed = acp;
+      let applied = false;
+      const reply = await this.controls.control(
+        {
+          operation: "queue-delete",
+          sessionId,
+          deviceId,
+          requestId: removal.requestId,
+          queuedSubmissionId: row.id,
+          expectedRevision: live.revision,
+          runtimeBootId: live.runtimeBootId,
+          experimentalEnabled: true,
+        },
+        observed && {
+          beforeDispatch: () => undefined,
+          beforeQueueWithdrawal(database, item) {
+            const current = readAcpReportTransfer(database, target, deviceId, expected);
+            const source =
+              proofTarget === target
+                ? current
+                : readAcpReportTransfer(database, proofTarget, deviceId, expected);
+            if (
+              current.state !== "queued" ||
+              current.itemId !== item.id ||
+              source.state !== "queued" ||
+              source.itemId !== item.id ||
+              source.requestId !== item.originRequestId ||
+              source.attemptId !== item.requestId ||
+              item.id !== observed.itemId ||
+              item.originRequestId !== observed.requestId ||
+              item.requestId !== observed.attemptId ||
+              messageText(item.input) !== expected.text
+            )
+              throw new Error("control-outcome-unconfirmed");
+            applied = true;
+          },
+        },
+      );
+      if (
+        acp &&
+        (!applied ||
+          reply.requestId !== removal.requestId ||
+          reply.sessionId !== sessionId ||
+          reply.runtimeBootId !== live.runtimeBootId ||
+          reply.controlOutcome !== "accepted")
+      )
+        return "unknown";
       return reply.accepted === true ? "clear" : "unknown";
     } catch {
       return "unknown";

@@ -36,7 +36,6 @@ import {
 import {
   bindWorkerDispatchQueueItem,
   notifyWorkerDispatchHistory,
-  settleWorkerDispatchQueueItem,
 } from "../orchestration/worker-dispatch-ledger";
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
@@ -88,6 +87,8 @@ import {
   queuedSendRequest,
   scheduledSendFingerprint,
   sameQueuedDispatchAttempt,
+  serialPendingOriginsVerified,
+  settleRefusedQueueWork,
   settleSerialQueue,
 } from "./serial-queue-dispatch";
 import {
@@ -603,6 +604,8 @@ export class SerialSessionQueue {
     nativeReorderPrefix?: readonly string[] | null,
   ): Promise<Record<string, unknown>> {
     const request = controlRequest.parse(value);
+    const beforeQueueWithdrawal =
+      request.operation === "queue-delete" ? report?.beforeQueueWithdrawal : undefined;
     if (request.operation !== "queue-add" && request.operation !== "queue-update")
       report = undefined;
     const scope = this.#requireScope(request.sessionId);
@@ -700,7 +703,7 @@ export class SerialSessionQueue {
               : serialQueueInput(request.input, request.text, structured);
           this.#admitEnqueue(scope.sessionId, request, input, acpAdd, assertEnqueue);
           const ids = [randomUUID(), randomUUID()];
-          if (!codex && !queueIdsAvailable(database, ids))
+          if (!codex && !queueIdsAvailable(database, [request.requestId, ...ids]))
             return refusal(REMOTE_ERROR_CODES.invalidInput);
           const item: ClaudeHostWork = {
             id: ids[0]!,
@@ -745,18 +748,11 @@ export class SerialSessionQueue {
           if (state.work.some(({ status }) => status === "unknown" || status === "dispatched"))
             throw new Error("control-outcome-unconfirmed");
           this.#assertNoSerialPreflight(scope);
-          if (!codex) {
-            const target = serialQueueReceiptScope(scope);
-            const facts = queueEvidenceSnapshot(database, state.work, target);
-            if (
-              state.work.some(
-                (item) =>
-                  item.status === "pending" &&
-                  !serialPersonalQueueIsVerified(database, state.work, item, target, facts),
-              )
-            )
-              return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
-          }
+          if (
+            !codex &&
+            !serialPendingOriginsVerified(database, state, serialQueueReceiptScope(scope))
+          )
+            return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
           state.paused = false;
           state.reason = null;
           delete state.queueResumeRequired;
@@ -810,6 +806,11 @@ export class SerialSessionQueue {
         // Unconfirmed attempts still need the host row for native or upload settlement.
         if (access.unconfirmed || !verified(item))
           return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+        if (beforeQueueWithdrawal) {
+          if (item.status !== "pending" || access.protectedUpload)
+            return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+          beforeQueueWithdrawal(database, item);
+        }
         if (request.operation === "queue-update" && access.protectedUpload)
           return refusal(REMOTE_ERROR_CODES.queueAttachmentsEditUnsupported);
         const canTrackReport =
@@ -1038,8 +1039,14 @@ export class SerialSessionQueue {
       reply.accepted === true &&
       isActionPause(this.#state(scope) ?? { paused: false, reason: null })
     )
-      this.#store.update(scope.key, (state) => {
-        if (!isActionPause(state) || state.queueResumeRequired) return;
+      this.#store.update(scope.key, (state, database) => {
+        if (
+          !isActionPause(state) ||
+          state.queueResumeRequired ||
+          (!this.codex &&
+            !serialPendingOriginsVerified(database, state, serialQueueReceiptScope(scope)))
+        )
+          return;
         clearResolvedPause(state);
       });
     return reply;
@@ -1192,8 +1199,7 @@ export class SerialSessionQueue {
       reportRefused = true;
       throw new Error(REMOTE_ERROR_CODES.accessChanged);
     };
-    const assertCurrent = () => {
-      if (codex && this.#state(scope)?.paused) throw new Error("schedule-paused");
+    const assertPermit = () => {
       permit.revoked ||= permit.expiresAt < Date.now();
       if (
         permit.revoked ||
@@ -1201,6 +1207,10 @@ export class SerialSessionQueue {
         this.scope(scope.sessionId)?.key !== scope.key
       )
         throw new Error("schedule-permit-unavailable");
+    };
+    const assertCurrent = () => {
+      if (codex && this.#state(scope)?.paused) throw new Error("schedule-paused");
+      assertPermit();
       if (
         !withManagedLedgerReader(this.#store.dataDir, (database) => {
           if (this.#store.isWorkerItemHeld(database, scope.key, permit.item)) {
@@ -1219,6 +1229,9 @@ export class SerialSessionQueue {
     let attachment: ReturnType<typeof queuedUploadDispatch> | undefined;
     let localUnwritten = true;
     let registrationObserved = false;
+    const recordLocalRefusal = () => {
+      localUnwritten = dispatchedAt === undefined;
+    };
     const beforeNativeDispatch = () => {
       try {
         markDispatch();
@@ -1304,11 +1317,7 @@ export class SerialSessionQueue {
             assertCurrent,
             attachment,
           ),
-        codex
-          ? undefined
-          : beforeScheduledControlWrite(assertCurrent, () => {
-              localUnwritten = dispatchedAt === undefined;
-            }),
+        codex ? undefined : beforeScheduledControlWrite(assertCurrent, recordLocalRefusal),
         codex
           ? undefined
           : {
@@ -1318,6 +1327,7 @@ export class SerialSessionQueue {
               fingerprint: scheduledSendFingerprint(sendRequest, mode),
               workspaceId: scope.workspaceId,
               executionMode: mode,
+              assertPermit: beforeScheduledControlWrite(assertPermit, recordLocalRefusal),
             },
       );
       adapterReturned = true;
@@ -1365,42 +1375,49 @@ export class SerialSessionQueue {
       return refusal(REMOTE_ERROR_CODES.workerRemoved);
     // The local flags survive an adapter dropping the refusal reason. After a
     // native add, settle only when the adapter can prove it withdrew the input.
-    if (
+    const refusedDuringWork =
       (workerTaskRefused || reportRefused) &&
-      (codex
-        ? dispatchedAt === undefined || result.controlOutcome === "not-dispatched"
-        : dispatchedAt === undefined)
-    ) {
-      let wake: (() => void) | void = undefined;
-      if (reportToReturn) {
-        try {
-          const authority = this.queuedReports?.();
-          if (!authority) throw new Error("report-pump-unavailable");
-          wake = authority.return(reportToReturn);
-        } catch {
-          if (dispatchedAt !== undefined)
-            this.#settleCodexDispatch(scope, permit.item, "not-dispatched", "dispatched");
-          else this.#store.releaseClaim(scope.key, permit.item.id);
-          return refusal(REMOTE_ERROR_CODES.workerBusy);
-        }
+      (dispatchedAt === undefined || (codex && result.controlOutcome === "not-dispatched"));
+    const observation = {
+      dispatchedAt,
+      registrationObserved,
+      revoked,
+      noRegistrationProof: adapterReturned || localUnwritten,
+    };
+    if (refusedDuringWork) {
+      let reportReturnFailed = false;
+      let settled: ReturnType<typeof settleRefusedQueueWork>;
+      try {
+        settled = this.#store.update(scope.key, (state, database) =>
+          settleRefusedQueueWork(state, database, permit.item, serialQueueReceiptScope(scope), {
+            worker: workerTaskRefused,
+            canRemove: isPendingWork,
+            report: reportToReturn,
+            ...(!codex && { serial: { request: sendRequest, result, attempt: observation } }),
+            returnReport: (report, db) => {
+              try {
+                const authority = this.queuedReports?.();
+                if (!authority) throw new Error("report-pump-unavailable");
+                return authority.return(report, db);
+              } catch (error) {
+                reportReturnFailed = true;
+                throw error;
+              }
+            },
+          }),
+        );
+      } catch (error) {
+        if (!reportReturnFailed) throw error;
+        if (dispatchedAt !== undefined)
+          this.#settleCodexDispatch(scope, permit.item, "not-dispatched", "dispatched");
+        else this.#store.releaseClaim(scope.key, permit.item.id);
+        return refusal(REMOTE_ERROR_CODES.workerBusy);
       }
-      const settledLead = this.#store.update(scope.key, (state, database) => {
-        const item = state.work.find((work) => sameQueuedDispatchAttempt(work, permit.item));
-        if (!item || (workerTaskRefused && !isPendingWork(item))) return;
-        state.work = state.work.filter(({ id }) => id !== permit.item.id);
-        if (permit.item.originRequestId)
-          state.settledRequests = [...state.settledRequests, permit.item.originRequestId].slice(
-            -200,
-          );
-        if (workerTaskRefused)
-          return settleWorkerDispatchQueueItem(database, scope.sessionId, permit.item.id, {
-            status: "not-dispatched",
-            reason: REMOTE_ERROR_CODES.accessChanged,
-          })?.lead_id;
-      });
-      if (settledLead) notifyWorkerDispatchHistory(this.#store.dataDir, settledLead);
-      wake?.();
-      return { ...refusal(REMOTE_ERROR_CODES.accessChanged), completed: true };
+      if (settled) {
+        if (settled.lead) notifyWorkerDispatchHistory(this.#store.dataDir, settled.lead);
+        settled.wake?.();
+        return { ...refusal(REMOTE_ERROR_CODES.accessChanged), completed: true };
+      }
     }
     if (quotaRetry && this.#quotaRetries.get(scope.key) === quotaRetry)
       this.#quotaRetries.delete(scope.key);
@@ -1418,12 +1435,7 @@ export class SerialSessionQueue {
         sendRequest,
         serialQueueReceiptScope(scope),
         result,
-        {
-          dispatchedAt,
-          registrationObserved,
-          revoked,
-          noRegistrationProof: adapterReturned || localUnwritten,
-        },
+        observation,
         rejection,
         reason,
         heldByLead,

@@ -27,10 +27,12 @@ export function hasAntigravityRefusalCounterevidence(
   result: JsonRecord,
   evidence: JsonRecord,
   deviceId: string | null,
+  target: { requestId: string; sessionId?: string },
 ) {
-  const scope = antigravityAttemptScope(evidence, deviceId);
+  const scope = { ...antigravityAttemptScope(evidence, deviceId), ...target };
+  const resultScope = scope.operation === "create" ? { ...scope, sessionId: null } : scope;
   return (
-    hasControlRefusalCounterevidence(result, scope) ||
+    hasControlRefusalCounterevidence(result, resultScope) ||
     hasControlRefusalCounterevidence(evidence, scope)
   );
 }

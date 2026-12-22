@@ -9,7 +9,7 @@ import {
 
 type Route =
   | { kind: "claude"; bridge: ClaudeBridge | undefined; managed: ClaudeManagedReadOwner }
-  | { kind: "message"; reports: MessageLeadReports };
+  | { kind: "message"; reports: MessageLeadReports; acp?: boolean };
 
 export function leadReportTransferAdapter(
   resolve: (sessionId: string) => Route | undefined,
@@ -44,6 +44,7 @@ export function leadReportTransferAdapter(
             deviceId,
             withdraw,
             expected,
+            route.acp,
           );
         const terminal = route.bridge?.reportTransferBinding(target.sessionId);
         const managed = route.managed.reportTransferBinding(target.sessionId);

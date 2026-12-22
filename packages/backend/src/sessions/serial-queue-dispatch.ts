@@ -6,11 +6,20 @@ import {
   queueDeliveryTransition,
   permits,
 } from "./evidence-adjudication";
-import { queueIdsAvailable, queueAttemptOwned } from "./queue-evidence-snapshot";
+import {
+  queueIdsAvailable,
+  queueAttemptOwned,
+  queueEvidenceSnapshot,
+} from "./queue-evidence-snapshot";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
 import { withManagedLedgerReader } from "../managed-ledger";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
+import { settleWorkerDispatchQueueItem } from "../orchestration/worker-dispatch-ledger";
+import type {
+  QueuedLeadReport,
+  QueuedLeadReportAuthority,
+} from "../orchestration/queued-lead-report";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import {
@@ -67,6 +76,19 @@ export function clearResolvedPause(state: ClaudeHostState): void {
   // Resolving a setting or an uncertain native attempt still leaves the person's stop in force.
   state.paused = state.userScheduleStopped === true;
   state.reason = state.paused ? "cancelled" : null;
+}
+
+export function serialPendingOriginsVerified(
+  database: DatabaseSync,
+  state: ClaudeHostState,
+  scope: PersonalQueueScope,
+): boolean {
+  const pending = state.work.filter(({ status }) => status === "pending");
+  if (!pending.length) return true;
+  const facts = queueEvidenceSnapshot(database, state.work, scope);
+  return pending.every((item) =>
+    serialPersonalQueueIsVerified(database, state.work, item, scope, facts),
+  );
 }
 
 export function workerQueuePause(state: ClaudeHostState | null) {
@@ -288,7 +310,7 @@ function scheduledSettlement(
   target: PersonalQueueScope,
   result: Record<string, unknown>,
   attempt: SettlementObservation,
-  nextId: string,
+  replacement?: string,
 ) {
   const { operation, deviceId, expectedRevision, requestId, sessionId, runtimeBootId } = request;
   const scope = {
@@ -304,8 +326,8 @@ function scheduledSettlement(
   const evidence = row && parseObject(row.evidence);
   const registrationRequired =
     attempt.registrationObserved ||
-    (result.accepted !== true &&
-      (attempt.dispatchedAt !== undefined || !attempt.noRegistrationProof));
+    attempt.dispatchedAt !== undefined ||
+    !attempt.noRegistrationProof;
   const match = (value: Record<string, unknown> | undefined, mandatory: boolean) =>
     value &&
     (value.requestId === requestId || (!mandatory && value.requestId === undefined)) &&
@@ -340,8 +362,9 @@ function scheduledSettlement(
         H: serialPersonalQueueIsVerified(database, state.work, item, target) ? "P" : "X",
         G: !row && registrationRequired ? "M" : "P",
       },
-      !observations.some((observation) => observation.result === "unwritten") ||
-        queueIdsAvailable(database, [nextId]),
+      replacement === undefined ||
+        !observations.some((observation) => observation.result === "unwritten") ||
+        queueIdsAvailable(database, [replacement]),
     ),
   };
 }
@@ -425,6 +448,52 @@ type SettlementObservation = {
   revoked: boolean;
   noRegistrationProof: boolean;
 };
+
+/** A local authorization denial proves no write only with the full surviving attempt evidence. */
+export function settleRefusedQueueWork(
+  state: ClaudeHostState,
+  database: DatabaseSync,
+  original: ClaudeHostWork,
+  target: PersonalQueueScope,
+  refusal: {
+    serial?: {
+      request: ScheduledSend;
+      result: Record<string, unknown>;
+      attempt: SettlementObservation;
+    };
+    worker: boolean;
+    canRemove(item: ClaudeHostWork): boolean;
+    report?: QueuedLeadReport;
+    returnReport(
+      report: QueuedLeadReport,
+      database: DatabaseSync,
+    ): ReturnType<QueuedLeadReportAuthority["return"]>;
+  },
+) {
+  const item = state.work.find((work) => sameQueuedDispatchAttempt(work, original));
+  if (!item || !refusal.canRemove(item)) return;
+  if (refusal.serial) {
+    const { request, result, attempt } = refusal.serial;
+    if (
+      item.dispatchedAt !== undefined ||
+      item.outcomeUnconfirmed ||
+      scheduledSettlement(database, state, item, request, target, result, attempt).verdict !==
+        "replace"
+    )
+      return;
+  }
+  const wake = refusal.report && refusal.returnReport(refusal.report, database);
+  state.work = state.work.filter(({ id }) => id !== item.id);
+  if (item.originRequestId)
+    state.settledRequests = [...state.settledRequests, item.originRequestId].slice(-200);
+  const lead = refusal.worker
+    ? settleWorkerDispatchQueueItem(database, target.sessionId, item.id, {
+        status: "not-dispatched",
+        reason: REMOTE_ERROR_CODES.accessChanged,
+      })?.lead_id
+    : undefined;
+  return { lead, wake };
+}
 
 function settleCurrentSerialAttempt(
   state: ClaudeHostState,

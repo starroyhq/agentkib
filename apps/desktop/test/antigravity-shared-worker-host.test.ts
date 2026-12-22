@@ -6421,7 +6421,9 @@ it.each(["preflight", "claimed"] as const)(
     expect(queue().state).toMatchObject({ paused: true, queueResumeRequired: true });
     expect(await attempts()).toMatchObject({ paused: true, next: null });
     expect(await attempts()).toMatchObject({ paused: true, next: null });
-    expect(await permit.submit()).toMatchObject({ accepted: false });
+    if (stage === "preflight")
+      await expect(permit.submit()).rejects.toThrow("schedule-permit-unavailable");
+    else expect(await permit.submit()).toMatchObject({ accepted: false });
     expect(methods()).toEqual([]);
     expect(await control("queue-resume")).toMatchObject({ accepted: true });
     const next = await prepare((await attempts())!);
@@ -9077,6 +9079,12 @@ it.each([
   { kind: "completion-not-observed", blockers: 0 },
   { kind: "other result mode", blockers: 1 },
   { kind: "omitted result mode", blockers: 0 },
+  { kind: "private null-compatible scope", blockers: 0 },
+  { kind: "private wrong request", blockers: 1 },
+  { kind: "private wrong session", blockers: 1 },
+  { kind: "private refusal conflict", blockers: 1 },
+  { kind: "private unknown outcome", blockers: 1 },
+  { kind: "private completion observed", blockers: 1 },
 ] as const)("R2 strict $kind", async ({ kind, blockers }) => {
   const f = fixture(),
     nativeId = randomUUID(),
@@ -9129,6 +9137,21 @@ it.each([
       db
         .prepare("UPDATE managed_commands SET result=? WHERE request_id=?")
         .run(JSON.stringify(contradictingReceipt), original).changes,
+    ).toBe(1);
+  } else if (kind.startsWith("private ")) {
+    const evidence = {
+      ...e,
+      requestId: kind === "private wrong request" ? id : original,
+      sessionId: kind === "private wrong session" ? randomUUID() : sessionId,
+      ...(kind === "private refusal conflict" && { controlOutcome: "accepted" }),
+      ...(kind === "private unknown outcome" && { outcome: "unknown" }),
+      ...(kind === "private completion observed" && { completionObserved: true }),
+    };
+    expect(
+      db
+        .prepare("UPDATE managed_commands SET evidence=?,result=? WHERE request_id=?")
+        .run(JSON.stringify(evidence), JSON.stringify({ ...ack, sessionId: null }), original)
+        .changes,
     ).toBe(1);
   } else if (kind !== "single-zero") {
     const evidence = {
@@ -10509,3 +10532,302 @@ it.each(
   expect.soft(marker().turnId).toBe(source);
   if (checks) expect.soft(checks).toEqual(target === "same" ? [0, 0] : [1, 1]);
 });
+
+it.each(["requestId", "sessionId", "matching"] as const)(
+  "requires same-attempt evidence at the shared slot zero-write boundary (%s)",
+  async (declaration) => {
+    const f = fixture();
+    const create = randomUUID();
+    const { sessionId } = await f.create(create);
+    await f.finishTurn(sessionId);
+    const record = f.binding(sessionId);
+    if (record.status !== "active") throw new Error("Expected a fixture binding");
+    const { binding } = record;
+    const host = {
+      dataDir: f.data,
+      runtimeBootId: f.web.antigravitySessionProvider().host.runtimeBootId,
+    };
+    const requestId = randomUUID();
+    const evidence = {
+      operation: "send",
+      workspaceId,
+      executionMode: "antigravity-acp-managed",
+      runtimeBootId: host.runtimeBootId,
+      sessionId: declaration === "sessionId" ? randomUUID() : sessionId,
+      requestId: declaration === "requestId" ? randomUUID() : requestId,
+    };
+    expect(
+      claimManagedCommand(f.data, requestId, sessionId, "fixture", deviceId, evidence),
+    ).toBeNull();
+    finishManagedCommand(f.data, requestId, {
+      requestId,
+      sessionId,
+      runtimeBootId: host.runtimeBootId,
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+    });
+    const before = f.writes.length;
+    const launches = f.launches();
+    const diagnostic = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: deviceId });
+    expect(f.writes).toHaveLength(before);
+    expect(f.launches()).toBe(launches);
+    const allowed = declaration === "matching";
+    expect.soft(diagnostic.blockers).toHaveLength(allowed ? 0 : 1);
+    const outcome = await sendSharedFixture(f.web, sessionId);
+    if (outcome.accepted) await f.finishTurn(sessionId);
+    expect.soft(outcome.accepted).toBe(allowed);
+    expect(f.writes.slice(before).map(({ method }) => method)).toEqual(
+      allowed ? ["session/prompt"] : [],
+    );
+  },
+);
+
+const admissionSourceCells = (
+  ["resident", "parent-terminal", "business-completed"] as const
+).flatMap((phase) =>
+  (["current", "previous"] as const).flatMap((generation) =>
+    (["bound", "other"] as const).flatMap((source) =>
+      (["resident-send", "cold-send", "cold-history"] as const).map((action) => ({
+        action,
+        generation,
+        phase,
+        source,
+      })),
+    ),
+  ),
+);
+
+const sameSourceAdmissionEffects = {
+  resident: {
+    current: { entries: 0, targeted: 1, effects: ["resident-send"] },
+    previous: { entries: 1, targeted: 1, effects: [] },
+  },
+  "parent-terminal": {
+    current: { entries: 0, targeted: 0, effects: ["resident-send", "cold-send", "cold-history"] },
+    previous: { entries: 1, targeted: 1, effects: [] },
+  },
+  "business-completed": {
+    current: { entries: 0, targeted: 0, effects: ["resident-send", "cold-send", "cold-history"] },
+    previous: { entries: 0, targeted: 0, effects: ["resident-send"] },
+  },
+} satisfies Record<
+  (typeof admissionSourceCells)[number]["phase"],
+  Record<
+    (typeof admissionSourceCells)[number]["generation"],
+    {
+      entries: number;
+      targeted: number;
+      effects: (typeof admissionSourceCells)[number]["action"][];
+    }
+  >
+>;
+
+it.each(admissionSourceCells)(
+  "admission closure for $action with $source source, $generation generation and $phase",
+  async ({ action, generation, phase, source }) => {
+    const f = fixture();
+    const origin = randomUUID();
+    const { sessionId } = await f.create(origin);
+    await f.finishTurn(sessionId);
+    const active = f.binding(sessionId);
+    if (active.status !== "active") throw new Error("expected a fixture binding");
+    const { binding } = active;
+    const db = openManagedLedger(f.data, true)!;
+    onTestFinished(() => db.close());
+    const command = (id: string) =>
+      db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(id)!;
+    const create = command(origin);
+    const original = JSON.parse(String(create.evidence));
+    const { agyLease, nativeId, cliDatabaseIdentity, runtimeBootId } = original;
+    expect(agyLease).toBeTruthy();
+    expect(cliDatabaseIdentity).toBeTruthy();
+    const host = { dataDir: f.data, runtimeBootId };
+    const requestId = randomUUID();
+    const recordedBoot = generation === "current" ? runtimeBootId : randomUUID();
+    const evidence = {
+      operation: "send",
+      workspaceId,
+      executionMode: "antigravity-acp-managed",
+      runtimeBootId: recordedBoot,
+      agyLease,
+      nativeId,
+      cliDatabaseIdentity: source === "bound" ? cliDatabaseIdentity : "another-physical-source",
+      ...(phase === "resident"
+        ? {}
+        : {
+            agyPromptTerminal: { rpcId: "81", outcome: "completed", at: binding.createdAt + 1 },
+          }),
+    };
+    expect(
+      claimManagedCommand(
+        f.data,
+        requestId,
+        sessionId,
+        "synthetic previous dispatch",
+        deviceId,
+        evidence,
+      ),
+    ).toBeNull();
+    dispatchManagedCommand(f.data, requestId);
+    finishManagedCommand(f.data, requestId, {
+      requestId,
+      sessionId,
+      runtimeBootId: recordedBoot,
+      accepted: true,
+      completed: phase === "business-completed",
+      controlOutcome: "accepted",
+    });
+    if (action !== "resident-send") expect(f.confirmExit()).toBe(true);
+
+    const frames = f.writes.length;
+    const starts = f.launches();
+    const originalRows = [command(origin), command(requestId)];
+    const scope = { receiptDeviceId: deviceId };
+    const proposed = sameSourceAdmissionEffects[phase][generation];
+    const allowed = source === "bound" && proposed.effects.includes(action);
+    const entryCount = source === "other" ? 1 : proposed.entries;
+    const targetCount = source === "other" ? 1 : proposed.targeted;
+    const targeted = () => readAntigravityUpgradeBlockers(host, binding, scope, { requestId });
+    const report = () => readAntigravityUpgradeBlockers(host, binding, scope);
+    const gate = () => antigravityUpgradeBlocker(host, binding);
+    const [firstReport, firstTarget, firstGate] = [report(), targeted(), gate()];
+    // Targeted diagnoses are projections of completed evidence, even when read first.
+    expect([targeted(), gate(), report()]).toEqual([firstTarget, firstGate, firstReport]);
+    expect(firstReport.status).toBe("readable");
+    expect(firstTarget.status).toBe("readable");
+    expect(firstReport.blockers).toHaveLength(entryCount);
+    expect(firstTarget.blockers).toHaveLength(targetCount);
+    expect(Boolean(firstGate)).toBe(entryCount !== 0);
+    expect(f.writes).toHaveLength(frames);
+    expect(f.launches()).toBe(starts);
+    expect([command(origin), command(requestId)]).toEqual(originalRows);
+    // A successful prior create cannot be reused as a zero-first-write strict receipt.
+    expect(antigravityResumeBlocker(host, binding, cliDatabaseIdentity)).not.toBeNull();
+
+    if (action === "cold-history") {
+      const read = f.readers.events({ sessionId, limit: 10 });
+      if (allowed) await expect(read).resolves.toMatchObject({ events: expect.any(Array) });
+      else await expect(read).rejects.toThrow("control-outcome-unconfirmed");
+    } else {
+      const outcome = await sendSharedFixture(f.web, sessionId);
+      expect(outcome.accepted).toBe(allowed);
+      if (outcome.accepted) await f.finishTurn(sessionId);
+    }
+    const expectedMethods = !allowed
+      ? []
+      : action === "resident-send"
+        ? ["session/prompt"]
+        : action === "cold-send"
+          ? coldSendFrames
+          : ["initialize", "session/load", "session/close"];
+    expect(f.writes.slice(frames).map(({ method }) => method)).toEqual(expectedMethods);
+    expect(f.launches() - starts).toBe(allowed && action !== "resident-send" ? 1 : 0);
+    expect([command(origin), command(requestId)]).toEqual(originalRows);
+    expect(f.binding(sessionId)).toEqual(active);
+  },
+);
+
+it.each(["aligned", "other-source"] as const)(
+  "admission closure preserves an already written prompt before a late terminal (%s)",
+  async (source) => {
+    const f = fixture();
+    const original = randomUUID();
+    const { sessionId } = await f.create(original);
+    await f.finishTurn(sessionId);
+    const active = f.binding(sessionId);
+    if (active.status !== "active") throw new Error("expected fixture binding");
+    const { binding } = active;
+    const provider = f.web.antigravitySessionProvider();
+    const host = { dataDir: f.data, runtimeBootId: provider.host.runtimeBootId };
+    const db = openManagedLedger(f.data, true)!;
+    onTestFinished(() => db.close());
+    const command = (key: string) =>
+      db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(key)!;
+    const originalRow = command(original);
+    const firstFrame = f.writes.length;
+    const prior = await sendSharedFixture(f.web, sessionId);
+    expect(prior.accepted).toBe(true);
+    const supported = ["session/prompt"];
+    expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(supported);
+    const activeRow = command(prior.requestId);
+    const createRecord = JSON.parse(String(originalRow.evidence));
+    const existingEvidence = JSON.parse(String(activeRow.evidence));
+    expect(existingEvidence.agyPromptTerminal).toBeUndefined();
+    const observe = () =>
+      readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: deviceId });
+    const check = () => provider.recheckAssignedWorker(sessionId, workspaceId, () => true, {});
+    const baseline = f.launches();
+    expect(await check()).toMatchObject({ status: "verified", attachment: "resident" });
+    expect(observe().blockers).toHaveLength(0);
+    const counter = randomUUID();
+    const otherEvidence = {
+      operation: "send",
+      workspaceId,
+      executionMode: "antigravity-acp-managed",
+      runtimeBootId: host.runtimeBootId,
+      agyLease: existingEvidence.agyLease,
+      nativeId: binding.nativeId,
+      cliDatabaseIdentity:
+        source === "other-source" ? "another-physical-source" : createRecord.cliDatabaseIdentity,
+      agyPromptTerminal: { rpcId: "121", at: binding.createdAt + 1, outcome: "completed" },
+    };
+    expect(
+      claimManagedCommand(
+        f.data,
+        counter,
+        sessionId,
+        "additional receipt",
+        deviceId,
+        otherEvidence,
+      ),
+    ).toBeNull();
+    dispatchManagedCommand(f.data, counter);
+    finishManagedCommand(f.data, counter, {
+      requestId: counter,
+      sessionId,
+      runtimeBootId: host.runtimeBootId,
+      accepted: true,
+      completed: true,
+      controlOutcome: "accepted",
+    });
+    const otherRow = command(counter);
+    const healthy = source === "aligned";
+    const observeBeforeTerminal = observe();
+    expect(observeBeforeTerminal.blockers).toHaveLength(healthy ? 0 : 1);
+    expect((await check()).status).toBe(healthy ? "verified" : "blocked");
+    expect(observe()).toEqual(observeBeforeTerminal);
+    expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(supported);
+    expect(command(prior.requestId)).toEqual(activeRow);
+
+    await f.finishTurn(sessionId);
+    const terminalRow = command(prior.requestId);
+    expect(terminalRow.result).toBe(activeRow.result);
+    expect(JSON.parse(String(terminalRow.evidence)).agyPromptTerminal).toMatchObject({
+      rpcId: String(f.writes[firstFrame]!.id),
+      outcome: "completed",
+    });
+    expect(observe()).toEqual(observeBeforeTerminal);
+    expect((await check()).status).toBe(healthy ? "verified" : "blocked");
+    expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(supported);
+    expect([command(original), command(counter), command(prior.requestId)]).toEqual([
+      originalRow,
+      otherRow,
+      terminalRow,
+    ]);
+
+    const next = await sendSharedFixture(f.web, sessionId);
+    if (next.accepted) await f.finishTurn(sessionId);
+    expect(next.accepted).toBe(healthy);
+    expect(f.writes.slice(firstFrame).map(({ method }) => method)).toEqual(
+      healthy ? ["session/prompt", "session/prompt"] : supported,
+    );
+    expect([command(original), command(counter), command(prior.requestId)]).toEqual([
+      originalRow,
+      otherRow,
+      terminalRow,
+    ]);
+    expect(f.launches()).toBe(baseline);
+    expect(f.binding(sessionId)).toEqual(active);
+  },
+);

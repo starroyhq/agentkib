@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -19,8 +20,27 @@ import {
   parkProviderWork,
   restoreParkedProviderReports,
 } from "../../../packages/backend/src/sessions/provider-policy-work";
-import type { Lead } from "../../../packages/backend/src/orchestration-registry";
+import {
+  defaultLeadScope,
+  LeadRegistry,
+  type Lead,
+} from "../../../packages/backend/src/orchestration-registry";
+import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { leadReportTransferAdapter } from "../../../packages/backend/src/agents/lead-report-transfer-adapter";
+import { LeadReportTransfers } from "../../../packages/backend/src/orchestration/lead-report-transfer";
+import {
+  MessageLeadReports,
+  leadReportReceiptReader,
+  leadReportTransferReceiptReader,
+} from "../../../packages/backend/src/message-lead-reports";
+import { leadReportRequestId } from "../../../packages/backend/src/orchestration/lead-report-identities";
+import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
+import {
+  bindWorkerReportMessage,
+  rememberWorkerReport,
+} from "../../../packages/backend/src/worker-report-ledger";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
+import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import {
   SessionProviderRegistry,
   type SessionProviders,
@@ -614,5 +634,573 @@ it.each(["a-ok", "z-ok", "a-denied", "a-unknown", "z-completed", "a-wrong-id"])(
     const replay = twice.reportDeliveries?.some((i) => i.reportId === "accepted");
     expect.soft(replay).toBe(kind === "z-ok");
     expect.soft(preserved?.text === reports[0].text).toBe(!kind.endsWith("-ok"));
+  },
+);
+
+it.each([
+  { differentLead: false, matchingReceipt: "send" },
+  { differentLead: true, matchingReceipt: "send" },
+  { differentLead: null, matchingReceipt: "queue-add" },
+  { differentLead: null, matchingReceipt: "queue-update" },
+])(
+  "keeps reports with incomplete transfer evidence ($differentLead, $matchingReceipt)",
+  ({ differentLead, matchingReceipt }) => {
+    const root = dataDir();
+    const registry = new LeadRegistry(root, "previous");
+    const target = { requestId: randomUUID(), sessionId: "previous-lead" };
+    const bodies =
+      differentLead === null ? ["Original report"] : ["Original report", "Unrelated report"];
+    const reports: ReportDelivery[] = bodies.map((text, index) => ({
+      text,
+      reportId: index === 0 ? target.requestId : randomUUID(),
+      attempted: true,
+      verifyTarget: target,
+    }));
+    for (const [sessionId, deliveries] of differentLead
+      ? ([
+          ["lead-a", reports.slice(0, 1)],
+          ["lead-b", reports.slice(1)],
+        ] as const)
+      : ([["lead-a", reports]] as const)) {
+      registry.create({
+        sessionId,
+        deviceId: "device-a",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        paused: true,
+        reason: "user-paused",
+        scope: defaultLeadScope(["ws"]),
+        reportDeliveries: deliveries,
+      });
+    }
+    claimManagedCommand(root, target.requestId, target.sessionId, "legacy-report", "device-a", {
+      operation: matchingReceipt,
+    });
+    finishManagedCommand(root, target.requestId, { ...target, accepted: true });
+    parkAntigravityActivationWork(root, () => ({
+      agent: "antigravity",
+      title: null,
+      workspace_id: "ws",
+    }));
+    const parked = registry.list().flatMap((lead) => lead.providerParkedReports ?? []);
+    expect(parked).toEqual(
+      expect.arrayContaining(
+        reports.map((report) =>
+          expect.objectContaining({
+            ...report,
+            failure: { phase: "confirmation", code: "legacy-outcome-unknown" },
+          }),
+        ),
+      ),
+    );
+  },
+);
+
+describe("Antigravity report activation evidence", () => {
+  const origins = ["current", "moved", "merged", "stale-generation", "same-number"] as const;
+  const receipts = ["none", "prepared", "accepted", "unwritten", "unknown"] as const;
+  const claimStates = [
+    "matching",
+    "wrong-device",
+    "unknown",
+    "accepted",
+    "not-dispatched",
+    "completion",
+  ] as const;
+  const cases = origins.flatMap((origin) =>
+    receipts.flatMap((receipt) =>
+      (receipt === "none" ? (["matching"] as const) : claimStates).map((claim) => ({
+        origin,
+        receipt,
+        claim,
+      })),
+    ),
+  );
+
+  it.each(cases)("$origin report with $receipt receipt and $claim claim", async (test) => {
+    const root = dataDir();
+    const leadId = "fixture-lead";
+    const deviceId = "fixture-device";
+    const createdAt = "2026-12-01T00:00:00.000Z";
+    const transferred = test.origin === "moved" || test.origin === "merged";
+    const sourceId = transferred ? "previous-lead" : leadId;
+    const report: ReportDelivery = {
+      reportId: randomUUID(),
+      text: "Fixture report body",
+      ...(test.receipt !== "none" && { attempted: true }),
+    };
+    const siblings: ReportDelivery[] = [];
+    if (test.origin === "same-number") {
+      siblings.push({ ...report, text: "Another report body" });
+    }
+    const oldLead = new LeadRegistry(root, "before-boot");
+    const lead = oldLead.create({
+      sessionId: leadId,
+      deviceId,
+      createdAt,
+      paused: false,
+      reason: null,
+      scope: defaultLeadScope(["ws"]),
+      ...(transferred && { transferredAt: createdAt, previousLeadSessionId: sourceId }),
+      reportDeliveries: [],
+    });
+    const requestId = transferred ? report.reportId : leadReportRequestId(report.reportId, lead);
+    if (transferred) {
+      report.verifyTarget = {
+        sessionId: sourceId,
+        requestId,
+        ...(test.origin === "merged" && { reportIds: [report.reportId, randomUUID()] }),
+      };
+    }
+    if (report.verifyTarget?.reportIds) {
+      for (const id of report.verifyTarget.reportIds)
+        rememberWorkerReport(root, sourceId, { reportId: id, text: "Fixture part" });
+      expect(
+        bindWorkerReportMessage(
+          root,
+          sourceId,
+          { type: "request", id: requestId },
+          report.verifyTarget.reportIds,
+          report.text,
+        ),
+      ).toBe(true);
+    }
+    oldLead.update(leadId, (current) => {
+      current.reportDeliveries = [report];
+      current.providerParkedReports = siblings;
+    });
+    if (test.receipt !== "none") {
+      const evidence = {
+        operation: "send",
+        ...(test.origin === "stale-generation" && { projectAgentLeadCreatedAt: "previous-gen" }),
+        ...(test.claim === "unknown" && { controlOutcome: "unknown" }),
+        ...(test.claim === "accepted" && { controlOutcome: "accepted" }),
+        ...(test.claim === "not-dispatched" && { controlOutcome: "not-dispatched" }),
+        ...(test.claim === "completion" && { completionObserved: true }),
+      };
+      claimManagedCommand(
+        root,
+        requestId,
+        sourceId,
+        "legacy-fingerprint",
+        test.claim === "wrong-device" ? "other-device" : deviceId,
+        evidence,
+      );
+      if (test.receipt !== "prepared") {
+        const outcome =
+          test.receipt === "accepted"
+            ? { accepted: true }
+            : {
+                accepted: false,
+                controlOutcome: test.receipt === "unwritten" ? "not-dispatched" : "unknown",
+              };
+        finishManagedCommand(root, requestId, { ...outcome, requestId, sessionId: sourceId });
+      }
+    }
+
+    const policyStore = {
+      sessions: { get: () => ({ agent: "antigravity", title: null, workspace_id: "ws" }) },
+      close: vi.fn(),
+    };
+    const readCommands = () => {
+      const db = openManagedLedger(root)!;
+      try {
+        return db.prepare("SELECT * FROM managed_commands ORDER BY request_id").all();
+      } finally {
+        db.close();
+      }
+    };
+    const initialCommands = readCommands();
+    const environment = { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" };
+    initializeProviderWork(root, policyStore, environment);
+    const first = oldLead.get(leadId)!;
+    initializeProviderWork(root, policyStore, environment);
+    expect(oldLead.get(leadId)).toEqual(first);
+    expect(readCommands()).toEqual(initialCommands);
+    expect(policyStore.close).not.toHaveBeenCalled();
+
+    const verifiedOrigin = test.origin !== "stale-generation" && test.origin !== "same-number";
+    const accepted =
+      verifiedOrigin &&
+      test.receipt === "accepted" &&
+      ["matching", "accepted", "completion"].includes(test.claim);
+    const eligible =
+      test.origin !== "same-number" &&
+      ((test.receipt === "none" && !transferred) ||
+        (verifiedOrigin &&
+          test.receipt === "unwritten" &&
+          ["matching", "not-dispatched"].includes(test.claim)));
+    const parked = first.providerParkedReports ?? [];
+    expect(first.reportDeliveries).toEqual([]);
+    expect(first.paused).toBe(true);
+    expect(
+      parked.map(({ reportId, text, verifyTarget, failure }) => [
+        reportId,
+        text,
+        verifyTarget,
+        failure?.code,
+      ]),
+    ).toEqual(
+      accepted
+        ? []
+        : [...siblings, report].map((item) => [
+            item.reportId,
+            item.text,
+            item.verifyTarget,
+            eligible ? undefined : "legacy-outcome-unknown",
+          ]),
+    );
+
+    const send = vi.fn<OrchestrationService["sendReport"]>(() => true);
+    const service = new OrchestrationService(
+      root,
+      "after-boot",
+      {
+        projectAgentPlatform: "darwin",
+        antigravityAcpEnabled: true,
+        control: vi.fn(async () => ({ accepted: true })),
+        session: () => ({ agent: "antigravity", title: null, workspaceId: "ws" }),
+        live: async () => ({ status: "idle", revision: 1, runtimeBootId: "after-boot" }),
+        events: async () => [],
+        workspaces: () => [{ id: "ws", name: "Workspace" }],
+      },
+      () => true,
+      send,
+    );
+    try {
+      await service.catchUp();
+      expect(send).not.toHaveBeenCalled();
+      service.resume(leadId, deviceId, ["ws"]);
+      await service.catchUp();
+      const offer = eligible && !report.verifyTarget;
+      expect(send.mock.calls.map(([, , text, , id]) => [text, id])).toEqual(
+        offer ? [[report.text, report.reportId]] : [],
+      );
+      const afterResume = service.registry.get(leadId)!;
+      expect(afterResume.providerParkedReports ?? []).toEqual(eligible ? [] : parked);
+      expect(afterResume.reportDeliveries ?? []).toEqual(
+        eligible && report.verifyTarget ? parked : [],
+      );
+      service.resume(leadId, deviceId, ["ws"]);
+      await service.catchUp();
+      expect(send).toHaveBeenCalledTimes(offer ? 1 : 0);
+      expect(readCommands()).toEqual(initialCommands);
+    } finally {
+      await service.close();
+    }
+  });
+});
+
+it.each(["exact", "appended", "wrong-body", "wrong-member", "malformed-proof", "no-proof"])(
+  "settles a transferred batch only with matching archived report proof ($0)",
+  (proof) => {
+    const root = dataDir();
+    const registry = new LeadRegistry(root, "previous");
+    const reportId = randomUUID();
+    const target = { requestId: randomUUID(), sessionId: "previous-lead" };
+    const ids = [reportId, randomUUID()];
+    const report: ReportDelivery = {
+      text: "First part\n\nSecond part",
+      reportId,
+      attempted: true,
+      verifyTarget: { ...target, reportIds: ids },
+    };
+    const lead = registry.create({
+      sessionId: "fixture-lead",
+      deviceId: "device-a",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      paused: true,
+      reason: "user-paused",
+      scope: defaultLeadScope(["ws"]),
+      reportDeliveries: [report],
+    });
+    if (proof !== "no-proof") {
+      const members = proof === "wrong-member" ? [reportId, randomUUID()] : ids;
+      for (const id of members)
+        rememberWorkerReport(root, target.sessionId, { reportId: id, text: "Fixture part" });
+      const bind = (body: string, reportIds: string[]) =>
+        bindWorkerReportMessage(
+          root,
+          target.sessionId,
+          { type: "request", id: target.requestId },
+          reportIds,
+          body,
+        );
+      if (proof === "appended") expect(bind("First part", [reportId])).toBe(true);
+      expect(bind(proof === "wrong-body" ? "An unrelated body" : report.text, members)).toBe(true);
+      if (proof === "malformed-proof") {
+        const db = openManagedLedger(root)!;
+        try {
+          db.prepare("UPDATE worker_report_messages SET report_ids='[' WHERE proof_id=?").run(
+            target.requestId,
+          );
+        } finally {
+          db.close();
+        }
+      }
+    }
+    claimManagedCommand(root, target.requestId, target.sessionId, "legacy-report", "device-a", {
+      operation: "send",
+    });
+    finishManagedCommand(root, target.requestId, { ...target, accepted: true });
+    parkAntigravityActivationWork(root, () => ({
+      agent: "antigravity",
+      title: null,
+      workspace_id: "ws",
+    }));
+    const parked = registry.get(lead.sessionId)?.providerParkedReports ?? [];
+    if (proof === "exact" || proof === "appended") expect(parked).toEqual([]);
+    else
+      expect(parked).toEqual([
+        { ...report, failure: { phase: "confirmation", code: "legacy-outcome-unknown" } },
+      ]);
+  },
+);
+
+it.each([
+  { operation: "send", evidence: "accepted", queueStatus: "empty", expectedState: "delivered" },
+  { operation: "send", evidence: "not-dispatched", queueStatus: "empty", expectedState: "unknown" },
+  { operation: "send", evidence: "wrong-body", queueStatus: "empty", expectedState: "unknown" },
+  { operation: "send", evidence: "missing-both", queueStatus: "empty", expectedState: "unknown" },
+  { operation: "send", evidence: "refusal", queueStatus: "empty", expectedState: "clear" },
+  { operation: "queue-add", evidence: "accepted", queueStatus: "empty", expectedState: "unknown" },
+  {
+    operation: "queue-add",
+    evidence: "accepted",
+    queueStatus: "partial",
+    expectedState: "unknown",
+  },
+  {
+    operation: "queue-add",
+    evidence: "accepted",
+    queueStatus: "present",
+    expectedState: "withdrawable",
+  },
+  {
+    operation: "queue-add",
+    evidence: "accepted",
+    queueStatus: "two owners",
+    expectedState: "unknown",
+  },
+  {
+    operation: "queue-add",
+    evidence: "not-dispatched",
+    queueStatus: "present",
+    expectedState: "unknown",
+  },
+])("AGY report transfer checks $operation with $evidence and $queueStatus queue", async (test) => {
+  const root = dataDir();
+  const requestId = randomUUID();
+  const sessionId = "previous-lead";
+  const deviceId = "fixture-device";
+  const text = "Fixture batch to retain during transfer";
+  const id = randomUUID();
+  const attemptId = randomUUID();
+  const device = { requestId, sessionId, runtimeBootId: "old-boot" };
+  if (test.evidence === "missing-both") openManagedLedger(root, true)!.close();
+  else {
+    rememberWorkerReport(root, sessionId, { reportId: requestId, text });
+    expect(
+      bindWorkerReportMessage(
+        root,
+        sessionId,
+        { type: "request", id: requestId },
+        [requestId],
+        test.evidence === "wrong-body" ? "Wrong version of the report" : text,
+      ),
+    ).toBe(true);
+    claimManagedCommand(root, requestId, sessionId, "report-receipt", deviceId, {
+      operation: test.operation,
+      executionMode: "antigravity-acp-managed",
+      runtimeBootId: device.runtimeBootId,
+      ...(test.evidence === "not-dispatched" && { controlOutcome: "not-dispatched" }),
+    });
+    finishManagedCommand(root, requestId, {
+      ...device,
+      accepted: test.evidence !== "refusal",
+      controlOutcome: test.evidence === "refusal" ? "not-dispatched" : "accepted",
+      ...(test.operation === "queue-add" && {
+        queuedSubmission: {
+          id,
+          requestId: attemptId,
+          clientUserMessageId: requestId,
+          status: "pending",
+        },
+      }),
+    });
+  }
+  const control = vi.fn(async () => ({ accepted: true, controlOutcome: "accepted" }));
+  const queued = {
+    id,
+    requestId: attemptId,
+    input: text,
+    clientUserMessageId: requestId,
+    status: "pending",
+  };
+  const queue = vi.fn(async () => ({
+    data:
+      test.queueStatus === "two owners"
+        ? [queued, { ...queued, id: randomUUID() }]
+        : test.queueStatus === "present"
+          ? [queued]
+          : [],
+    ...(test.queueStatus === "partial" && { complete: false }),
+  }));
+  const reports = new MessageLeadReports({
+    dataDir: () => root,
+    transferReceipt: leadReportTransferReceiptReader(() => root),
+    live: async () => ({ revision: 1, runtimeBootId: "new-boot" }),
+    control,
+    queue,
+  });
+  const target = { sessionId, requestId };
+  const batch = { id: requestId, text };
+  const adapter = leadReportTransferAdapter(() => ({ kind: "message", reports, acp: true }));
+  expect(await adapter.check(target, requestId, deviceId, false, batch)).toBe(test.expectedState);
+  expect(control).not.toHaveBeenCalled();
+  if (test.expectedState === "withdrawable")
+    expect(await adapter.check(target, requestId, deviceId, true, batch)).toBe("unknown");
+});
+
+it.each(["clear", "delivered"] as const)(
+  "keeps a changed report when an old transfer recheck returns %s",
+  async (result) => {
+    const root = dataDir();
+    const registry = new LeadRegistry(root, "previous");
+    const reportId = randomUUID();
+    const target = { requestId: reportId, sessionId: "previous-lead" };
+    const lead = registry.create({
+      sessionId: "next-lead",
+      deviceId: "device-a",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      paused: true,
+      reason: "user-paused",
+      scope: defaultLeadScope(["ws"]),
+      reportDeliveries: [{ reportId, text: "Before checking", verifyTarget: target }],
+    });
+    const checked = Promise.withResolvers<typeof result>();
+    const ready = vi.fn();
+    const transfer = new LeadReportTransfers(
+      registry,
+      {
+        queued: async () => [],
+        check: vi.fn(() => checked.promise),
+      },
+      ready,
+    );
+    const recheck = transfer.recheck(lead);
+    registry.update(lead.sessionId, (current) => {
+      current.reportDeliveries![0]!.text = "A newer body under one report identity";
+    });
+    checked.resolve(result);
+    await recheck;
+    expect(registry.get(lead.sessionId)?.reportDeliveries).toEqual([
+      { reportId, text: "A newer body under one report identity", verifyTarget: target },
+    ]);
+    expect(ready).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["unchanged", "edited-at-control", "proof-lost-at-control", "ack-lost"])(
+  "rechecks $0 merged AGY report in the host's serial queue withdrawal transaction",
+  async (scenario) => {
+    const root = dataDir();
+    const sessionId = "source-lead";
+    const workspaceId = "ws";
+    const deviceId = "device-a";
+    const live = vi.fn(async () => ({
+      sessionId,
+      workspaceId,
+      status: "running",
+      revision: 4,
+      runtimeBootId: "boot",
+    }));
+    const dispatch = vi.fn(async () => ({ accepted: true }));
+    const queue = new SerialSessionQueue(
+      root,
+      "boot",
+      () => ({
+        agent: "antigravity",
+        workspaceId,
+        nativeId: "fixture-native",
+      }),
+      live,
+      dispatch,
+    );
+    const registry = new LeadRegistry(root, "boot");
+    registry.create({
+      sessionId,
+      deviceId,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      scope: defaultLeadScope([workspaceId]),
+      paused: false,
+      reason: null,
+    });
+    const control = async (
+      request: Record<string, unknown>,
+      report?: Parameters<SerialSessionQueue["control"]>[2],
+    ) => {
+      if (request.operation === "queue-delete" && scenario !== "unchanged") {
+        if (scenario === "edited-at-control") {
+          const row = queue.list(sessionId).data[0]!;
+          expect(
+            await queue.control({
+              ...request,
+              operation: "queue-update",
+              requestId: randomUUID(),
+              text: "An edited report",
+            }),
+          ).toMatchObject({ accepted: true });
+          expect(queue.list(sessionId).data[0]!.id).toBe(row.id);
+        }
+        if (scenario === "proof-lost-at-control") {
+          const db = openManagedLedger(root)!;
+          try {
+            db.prepare("DELETE FROM worker_report_messages WHERE proof_id=?").run(firstId);
+          } finally {
+            db.close();
+          }
+        }
+      }
+      const result = await queue.control(request, false, report);
+      if (request.operation === "queue-delete" && scenario === "ack-lost")
+        throw new Error("synthetic reply loss after queue control committed");
+      return result;
+    };
+    const reports = new MessageLeadReports({
+      dataDir: () => root,
+      live,
+      queue: async () => queue.list(sessionId),
+      control,
+      receipt: leadReportReceiptReader(() => root),
+      transferReceipt: leadReportTransferReceiptReader(() => root),
+    });
+    const adapter = leadReportTransferAdapter(() => ({ kind: "message", reports, acp: true }));
+    const firstId = randomUUID();
+    const secondId = randomUUID();
+    for (const [reportId, text] of [
+      [firstId, "First"],
+      [secondId, "Second"],
+    ] as const) {
+      rememberWorkerReport(root, sessionId, { reportId, text });
+      await reports.send(sessionId, deviceId, text, () => true, reportId);
+    }
+    const [batch] = await adapter.queued(sessionId);
+    expect(batch).toEqual({ id: firstId, mergedIds: [secondId], text: "First\n\nSecond" });
+    const item = queue.list(sessionId).data[0]!;
+    expect(item.clientUserMessageId).toBe(secondId);
+    const target = { sessionId, requestId: firstId };
+    expect(await adapter.check(target, batch!.id, deviceId, false, batch!)).toBe("withdrawable");
+    expect(await adapter.check(target, batch!.id, deviceId, true, batch!)).toBe(
+      scenario === "unchanged" ? "clear" : "unknown",
+    );
+    if (scenario === "unchanged" || scenario === "ack-lost")
+      expect(queue.list(sessionId).data).toEqual([]);
+    else
+      expect(queue.list(sessionId).data).toMatchObject([
+        { id: item.id, text: scenario === "edited-at-control" ? "An edited report" : batch!.text },
+      ]);
+    if (scenario === "ack-lost")
+      expect(await adapter.check(target, batch!.id, deviceId, true, batch!)).toBe("unknown");
+    expect(dispatch).not.toHaveBeenCalled();
   },
 );

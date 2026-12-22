@@ -17,8 +17,10 @@ import {
 } from "../agents/claude/claude-schedule-recovery";
 import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
 import { addLeadRecord, retainReportTexts, type Lead } from "../orchestration-registry";
+import { leadReportRequestId } from "../orchestration/lead-report-identities";
 import { awaitsProviderResume, takeHeldReports, type ReportDelivery } from "../report-delivery";
 import type { UsageLimit } from "../usage-limit";
+import { workerReportAttemptProof } from "../worker-report-ledger";
 import {
   activationQueueKey,
   activationReportKey,
@@ -185,13 +187,62 @@ export function initializeProviderWork(
   }
 }
 
-function settleActivationReport(db: DatabaseSync, lead: Lead, report: ReportDelivery) {
-  const row = personalQueueClaim(db, report.verifyTarget?.requestId ?? report.reportId);
-  if (!row && !report.verifyTarget && !report.attempted && !report.failure && !report.attempts)
+function activationReportIds(lead: Lead, report: ReportDelivery): ReadonlySet<string> {
+  const ids = new Set([report.reportId, leadReportRequestId(report.reportId, lead)]);
+  if (report.verifyTarget) {
+    ids.add(report.verifyTarget.requestId);
+    if (Array.isArray(report.verifyTarget.reportIds))
+      for (const id of report.verifyTarget.reportIds) if (typeof id === "string") ids.add(id);
+  }
+  return ids;
+}
+
+function activationReportConflicts(leads: Lead[]): ReadonlySet<string> {
+  const owned = new Set<string>();
+  const conflicts = new Set<string>();
+  for (const lead of leads) {
+    for (const report of [
+      ...(lead.reportDeliveries ?? []),
+      ...(lead.providerParkedReports ?? []),
+    ]) {
+      for (const id of activationReportIds(lead, report)) {
+        if (owned.has(id)) conflicts.add(id);
+        else owned.add(id);
+      }
+    }
+  }
+  return conflicts;
+}
+
+function settleActivationReport(
+  db: DatabaseSync,
+  lead: Lead,
+  report: ReportDelivery,
+  conflicts: ReadonlySet<string>,
+) {
+  const ownId = leadReportRequestId(report.reportId, lead);
+  const target = report.verifyTarget ?? { sessionId: lead.sessionId, requestId: ownId };
+  const exclusive = ![...activationReportIds(lead, report)].some((id) => conflicts.has(id));
+  const targetValid = typeof target.requestId === "string" && typeof target.sessionId === "string";
+  const members = report.verifyTarget?.reportIds;
+  const validMembers =
+    members === undefined ||
+    (Array.isArray(members) &&
+      members[0] === report.reportId &&
+      members.every((id) => typeof id === "string" && id.length > 0) &&
+      new Set(members).size === members.length);
+  const row = targetValid ? personalQueueClaim(db, target.requestId) : undefined;
+  if (
+    exclusive &&
+    !row &&
+    !report.verifyTarget &&
+    !report.attempted &&
+    !report.failure &&
+    !report.attempts
+  )
     return true;
   const evidence = receiptObject(row?.evidence ?? null);
   const result = receiptObject(row?.result ?? null);
-  const target = report.verifyTarget ?? { sessionId: lead.sessionId, requestId: report.reportId };
   const sameLead = target.sessionId === lead.sessionId;
   const scope: ControlAttemptScope = {
     requestId: target.requestId,
@@ -210,11 +261,29 @@ function settleActivationReport(db: DatabaseSync, lead: Lead, report: ReportDeli
     (result?.runtimeBootId === undefined || result.runtimeBootId === evidence.runtimeBootId) &&
     (evidence.projectAgentLeadCreatedAt === undefined ||
       (sameLead && evidence.projectAgentLeadCreatedAt === lead.createdAt));
+  const proof =
+    targetValid && validMembers && row
+      ? workerReportAttemptProof(db, target.sessionId, target.requestId, report)
+      : "missing";
+  // A merged/renumbered transfer requires its original request-to-body relationship.
+  const hasSingleReportIdentity =
+    !report.verifyTarget || (target.requestId === report.reportId && members === undefined);
   const verdict = adjudicateAttempt(
     [observeAttempt(result ?? undefined, evidence ?? undefined, scope, validEnvelope ? "P" : "M")],
-    permits,
+    {
+      ...permits,
+      H:
+        !exclusive || !validMembers || proof === "conflict"
+          ? "X"
+          : proof === "matches" || hasSingleReportIdentity
+            ? "P"
+            : "M",
+    },
   );
-  if (verdict === "accepted") return false;
+  // An old lead's queue admission can still own this batch. Only the transfer
+  // verifier can reconcile that queue; its acceptance alone does not settle delivery.
+  if (verdict === "accepted" && (!report.verifyTarget || evidence?.operation === "send"))
+    return false;
   if (verdict === "replace" && !report.attempts) return true;
   report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
   return true;
@@ -345,7 +414,11 @@ export function parkProviderWork(
   activation = false,
 ) {
   const assigned = new Set<string>();
-  for (const lead of leads(db)) {
+  const storedLeads = leads(db);
+  // Claims refer to deliverable work. A transferred report's archived views are evidence,
+  // and only its live ownership participates. Check before moving or settling any report.
+  const reportConflicts = activation ? activationReportConflicts(storedLeads) : new Set<string>();
+  for (const lead of storedLeads) {
     const unconfirmedPending = lead.reason === "report-undelivered" && !lead.reportRetryable;
     const owner = session(lead.sessionId)?.agent === agent;
     const lanes = new Set(
@@ -391,7 +464,7 @@ export function parkProviderWork(
         .map(({ requestId }) => requestId),
     );
     const settle = (report: ReportDelivery) => {
-      const keep = settleActivationReport(db, lead, report);
+      const keep = settleActivationReport(db, lead, report, reportConflicts);
       if (!keep) return false;
       if (awaitsProviderResume(report)) needsReportResume = true;
       else if (!retainedIds.has(report.reportId)) {

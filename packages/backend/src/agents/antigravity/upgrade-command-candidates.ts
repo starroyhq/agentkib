@@ -48,7 +48,7 @@ export function verifiedCreateWithoutPrompt(
   row: UpgradeCommandRow,
   evidence: JsonRecord,
   result: JsonRecord | undefined,
-  linked: boolean,
+  sessionId?: string,
 ) {
   return (
     row.session_id === `antigravity-create:${row.request_id}` &&
@@ -62,9 +62,12 @@ export function verifiedCreateWithoutPrompt(
     result.accepted === false &&
     result.completed === false &&
     result.sessionId == null &&
-    !hasAntigravityRefusalCounterevidence(result, evidence, row.device_id) &&
+    !hasAntigravityRefusalCounterevidence(result, evidence, row.device_id, {
+      requestId: row.request_id,
+      sessionId,
+    }) &&
     !hasNativeWriteAnchor(evidence) &&
-    (linked
+    (sessionId
       ? evidence.agyFirstPromptWritten === false
       : evidence.agyCreateSessionId == null &&
         evidence.nativeId === undefined &&

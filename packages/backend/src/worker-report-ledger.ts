@@ -253,6 +253,37 @@ export function hasWorkerReportRequest(
     .get(sessionId, editedQueueItemId);
 }
 
+/** Compare an activation attempt to its original report body inside the same ledger snapshot. */
+export function workerReportAttemptProof(
+  database: DatabaseSync,
+  sessionId: string,
+  requestId: string,
+  report: ReportDelivery,
+): "missing" | "matches" | "conflict" {
+  if (!hasWorkerReportRequest(database, sessionId, requestId)) return "missing";
+  const row = database
+    .prepare(
+      "SELECT report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?",
+    )
+    .get(sessionId, requestId, fingerprint(report.text));
+  try {
+    const ids: unknown = typeof row?.report_ids === "string" && JSON.parse(row.report_ids);
+    if (Array.isArray(ids)) {
+      const expected = report.verifyTarget?.reportIds ?? [report.reportId];
+      // An empty view can prove an unaliased body, but cannot identify a transferred alias.
+      const plain = !report.verifyTarget || report.verifyTarget.requestId === report.reportId;
+      if (
+        (!ids.length && expected.length === 1 && plain) ||
+        (ids.length === expected.length && ids.every((id, index) => id === expected[index]))
+      )
+        return "matches";
+    }
+  } catch {
+    // Damaged existing proof cannot be substituted with the older missing-proof format.
+  }
+  return "conflict";
+}
+
 export function readWorkerReportMessageIds(
   dataDir: string,
   sessionId: string,

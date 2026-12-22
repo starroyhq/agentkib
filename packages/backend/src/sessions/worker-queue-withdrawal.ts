@@ -1,8 +1,14 @@
-import { queueEvidenceSnapshot } from "./queue-evidence-snapshot";
+import { queueEvidenceSnapshot, readQueueFact } from "./queue-evidence-snapshot";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
 import { readNativeQueueOrigin } from "../agents/dsh/queue-migration-origin";
+import {
+  personalQueueClaim,
+  serialPersonalQueueIsVerified,
+  unwrittenQueueClaim,
+} from "./personal-queue-attempt-facts";
+import { hasControlRefusalCounterevidence } from "./control-attempt-facts";
 import { hasWorkerTasksTable } from "../orchestration-turn-sources";
 
 import { serialQueuePrefix } from "../orchestration/worker-queue-receipt-evidence";
@@ -48,7 +54,8 @@ export function withdrawWorkerQueue(
     .prepare(`SELECT task.request_id AS requestId, command.device_id AS deviceId,
       json_extract(command.result,'$.queuedSubmission.id') AS itemId,
       json_extract(command.evidence,'$.executionMode')='claude-managed' AS managed,
-      json_extract(command.evidence,'$.workspaceId') AS workspaceId
+      json_extract(command.evidence,'$.workspaceId') AS workspaceId,
+      json_extract(command.evidence,'$.executionMode') AS executionMode
     FROM orchestration_worker_tasks task JOIN managed_commands command ON command.request_id=task.request_id
     WHERE task.lead_id=? AND task.lane_id=? AND task.turn_id IS NULL
       AND (? IS NULL OR task.request_id=?)
@@ -74,6 +81,7 @@ export function withdrawWorkerQueue(
     itemId: string | null;
     managed: 0 | 1;
     workspaceId?: string;
+    executionMode?: string;
   }[];
   const byItem = new Map(origins.map((origin) => [origin.itemId, origin]));
   const nativeOrigin = review
@@ -89,10 +97,6 @@ export function withdrawWorkerQueue(
     WHERE session_id=? OR (session_id>=? AND session_id<? AND length(session_id)=length(?)+64)
     ORDER BY session_id`)
     .all(session, prefix, `${prefix}\uffff`, prefix) as { session_id: string; record: string }[];
-  const attemptEvidence = database.prepare(`SELECT session_id,device_id,phase,result,
-    CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.operation') END AS operation,
-    CASE WHEN json_valid(result) THEN json_extract(result,'$.controlOutcome') END AS outcome
-    FROM managed_commands WHERE request_id=?`);
   const settle =
     database.prepare(`UPDATE managed_commands SET phase='resolved',result=json_patch(COALESCE(result,'{}'),?)
     WHERE request_id=?`);
@@ -107,7 +111,10 @@ export function withdrawWorkerQueue(
       if (migrated && !migrated.confirmed) continue;
       const origin = migrated
         ? (nativeOrigin?.get(leadId, lane.id, migrated.requestId, session) as
-            | Pick<(typeof origins)[number], "requestId" | "deviceId" | "managed" | "workspaceId">
+            | Pick<
+                (typeof origins)[number],
+                "requestId" | "deviceId" | "managed" | "workspaceId" | "executionMode"
+              >
             | undefined)
         : byItem.get(item.id);
       if (
@@ -117,27 +124,54 @@ export function withdrawWorkerQueue(
         !canWithdraw(item)
       )
         continue;
-      if (row.session_id !== session && !migrated && typeof origin.workspaceId === "string") {
+      if (row.session_id !== session && !migrated) {
+        if (!origin.workspaceId || !origin.executionMode) continue;
+        const scope = {
+          key: row.session_id,
+          sessionId: session,
+          workspaceId: origin.workspaceId,
+          executionMode: origin.executionMode,
+        };
         let facts = snapshots.get(origin.workspaceId);
         if (!facts) {
-          facts = queueEvidenceSnapshot(database, state.work, {
-            key: row.session_id,
-            sessionId: session,
-            workspaceId: origin.workspaceId,
-          });
+          facts = queueEvidenceSnapshot(database, state.work, scope);
           snapshots.set(origin.workspaceId, facts);
         }
-        if (facts.ownership([origin.requestId, item.id, item.requestId]) !== "P") continue;
+        if (!serialPersonalQueueIsVerified(database, state.work, item, scope, facts)) continue;
       }
-      const attempt = attemptEvidence.get(item.requestId);
-      const prepared = attempt?.phase === "prepared" && attempt.result === null;
+      const attempt = personalQueueClaim(database, item.requestId);
+      const privateEvidence = attempt && readQueueFact(attempt.evidence);
+      const typedScope =
+        origin.workspaceId && origin.executionMode
+          ? {
+              sessionId: session,
+              workspaceId: origin.workspaceId,
+              executionMode: origin.executionMode,
+            }
+          : undefined;
+      const scope = {
+        ...typedScope,
+        operation: "send",
+        requestId: item.requestId,
+        sessionId: session,
+        deviceId: item.deviceId,
+        runtimeBootId: state.bootId,
+      };
+      const prepared =
+        attempt?.phase === "prepared" &&
+        attempt.result === null &&
+        privateEvidence?.operation === "send" &&
+        (typedScope !== undefined || row.session_id === session) &&
+        (row.session_id === session ||
+          (item.status === "claimed" && privateEvidence.runtimeBootId === state.bootId)) &&
+        !hasControlRefusalCounterevidence(privateEvidence, scope);
       const refused =
-        attempt?.phase === "resolved" && attempt.outcome === REMOTE_CONTROL_OUTCOMES.notDispatched;
+        typedScope && unwrittenQueueClaim(database, item.requestId, typedScope, item.deviceId);
       if (
         attempt &&
         (attempt.session_id !== session ||
           attempt.device_id !== item.deviceId ||
-          attempt.operation !== "send" ||
+          attempt.claim_version !== 1 ||
           (!prepared && !refused))
       )
         continue;
@@ -182,6 +216,7 @@ function canWithdraw(item: ClaudeHostWork): boolean {
   return (
     item.kind === "queue" &&
     (item.status === "pending" || item.status === "claimed") &&
-    item.dispatchedAt === undefined
+    item.dispatchedAt === undefined &&
+    item.outcomeUnconfirmed !== true
   );
 }

@@ -397,13 +397,12 @@ export function serialPersonalQueueIsVerified(
   history = queueEvidenceSnapshot(db, work, scope),
 ) {
   if (typeof item.id !== "string") return false;
-  if (
-    adjudicateEvidence(
-      { ...permits, H: history.ownership([item.id, item.requestId, item.originRequestId]) },
-      "ordinary",
-    ) !== "allow"
-  )
-    return false;
+  // A current item by itself cannot replace its original local admission.
+  // Reclaimed DSH items are instead anchored by the native migration journal.
+  const H = history.ownership([item.id, item.requestId, item.originRequestId], {
+    requireOrigin: true,
+  });
+  if (adjudicateEvidence({ ...permits, H }, "ordinary") !== "allow") return false;
   for (const id of new Set([item.id, item.originRequestId])) {
     if (typeof id !== "string") continue;
     const origin = personalQueueClaim(db, id);

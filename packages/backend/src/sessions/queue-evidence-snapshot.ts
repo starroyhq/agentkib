@@ -28,6 +28,7 @@ export function readQueueFact(value: string | null) {
 }
 
 const asId = (value: unknown) => (typeof value === "string" && value ? value : undefined);
+type QueueMigrationOwner = { scope: string; requestId: string };
 
 type Association = {
   item?: string;
@@ -40,6 +41,8 @@ type Association = {
 type Withdrawal = { requestId: string };
 const jsonObject = (name: "result" | "evidence" | "record") =>
   `CASE WHEN json_valid(${name}) THEN ${name} ELSE '{}' END`;
+const hasQueueMigrationJournal = (db: DatabaseSync) =>
+  db.prepare("SELECT 1 FROM sqlite_schema WHERE name='dsh_queue_migrations'").get() !== undefined;
 
 /** Admission and edit receipts outlive the current queue and its bounded settled-ID cache. */
 export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], scope: Scope) {
@@ -115,6 +118,28 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
           session === scope.sessionId ? "X" : asId(item.id) && asId(item.requestId) ? "P" : "M";
         connect(item.id, [item.originRequestId], undefined, item.requestId, binding, session);
       }
+    }
+  }
+  if (hasQueueMigrationJournal(db)) {
+    const copies = db
+      .prepare(`SELECT scope,request_id,
+      json_extract(${jsonObject("record")},'$.queueId') AS item,
+      json_extract(${jsonObject("record")},'$.requestId') AS origin,
+      json_extract(${jsonObject("record")},'$.phase') AS phase
+      FROM dsh_queue_migrations`)
+      .iterate();
+    for (const copy of copies) {
+      const key = String(copy.scope);
+      const session = key.slice(serialQueuePrefix.length, key.lastIndexOf(":"));
+      const origin = String(copy.request_id);
+      const item = asId(copy.item);
+      const binding =
+        copy.origin !== origin || !item || copy.phase !== "reclaimed"
+          ? "M"
+          : session === scope.sessionId && scope.key && scope.key !== key
+            ? "X"
+            : "P";
+      connect(item, [origin], origin, undefined, binding, session);
     }
   }
   for (const row of rows) {
@@ -195,7 +220,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
 
   function ownership(
     references: readonly unknown[],
-    { checkClaimRoles = true } = {},
+    { checkClaimRoles = true, requireOrigin = false } = {},
   ): EvidenceAxis {
     const pending = references.flatMap((value) => asId(value) ?? []);
     const visited = new Set<string>();
@@ -233,7 +258,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
       )
         return "X";
     }
-    return missing ? "M" : "P";
+    return missing || (requireOrigin && owners.size === 0) ? "M" : "P";
   }
 
   return {
@@ -322,21 +347,47 @@ export function queueClaimOwnership(
   if (items.length !== state.work.length) return "M";
   const item = items.find((entry) => entry.id === identity.itemId);
   if (item?.requestId !== identity.requestId || item.status !== "claimed") return "F";
-  return queueEvidenceSnapshot(db, items, identity).ownership([
-    item.id,
-    item.requestId,
-    item.originRequestId,
-  ]);
+  return queueEvidenceSnapshot(db, items, identity).ownership(
+    [item.id, item.requestId, item.originRequestId],
+    { requireOrigin: true },
+  );
+}
+
+function queueMigrationNumberReserved(
+  db: DatabaseSync,
+  id: string,
+  excluding?: QueueMigrationOwner,
+): boolean {
+  if (!hasQueueMigrationJournal(db)) return false;
+  return !!db
+    .prepare(`SELECT 1 FROM dsh_queue_migrations
+      WHERE json_extract(${jsonObject("record")}, '$.queueId')=?
+        AND (? IS NULL OR NOT (scope=? AND request_id=?)) LIMIT 1`)
+    .get(id, excluding?.scope ?? null, excluding?.scope ?? null, excluding?.requestId ?? null);
 }
 
 /** A removed serial item can still own a number. Claude's native schedule has its own claim path. */
 export function queueAttemptOwned(db: DatabaseSync, requestId: string): boolean {
-  return queueAttemptReserved(db, requestId) || queueCommandNumberReferenced(db, requestId);
+  return (
+    queueAttemptReserved(db, requestId) ||
+    queueCommandNumberReferenced(db, requestId) ||
+    queueMigrationNumberReserved(db, requestId)
+  );
 }
 
 /** Validate the complete proposed set before claiming any of these IDs. */
-export function queueIdsAvailable(db: DatabaseSync, ids: readonly string[]): boolean {
+export function queueIdsAvailable(
+  db: DatabaseSync,
+  ids: readonly string[],
+  excluding?: QueueMigrationOwner,
+): boolean {
   if (new Set(ids).size !== ids.length) return false;
   const commands = db.prepare("SELECT 1 FROM managed_commands WHERE request_id=?");
-  return ids.every((id) => !commands.get(id) && !queueAttemptOwned(db, id));
+  return ids.every(
+    (id) =>
+      !commands.get(id) &&
+      !queueAttemptReserved(db, id) &&
+      !queueCommandNumberReferenced(db, id) &&
+      !queueMigrationNumberReserved(db, id, excluding),
+  );
 }

@@ -833,6 +833,26 @@ export class LeadRegistry {
     });
   }
 
+  /** A local queue return must acquire the report and release the queue row atomically. */
+  editReturnedReports(
+    database: DatabaseSync,
+    sessionId: string,
+    update: (lead: Lead) => boolean,
+  ): void {
+    const row = database
+      .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+      .get(sessionId);
+    if (typeof row?.record !== "string") return;
+    const { lead, unsupportedLanes } = this.#readRecord(row.record);
+    const previous = this.recordsActivationWork ? activationReportKeys(lead) : undefined;
+    if (!update(lead)) return;
+    if (this.recordsActivationWork) recordActivationReports(database, lead, previous);
+    lead.revision++;
+    database
+      .prepare("UPDATE orchestration_leads SET record=? WHERE session_id=?")
+      .run(JSON.stringify({ ...lead, lanes: [...lead.lanes, ...unsupportedLanes] }), sessionId);
+  }
+
   reportedKeys(lead: Lead, lane: Lane, candidates: readonly string[]): Set<string> {
     if (!candidates.length) return new Set();
     return (

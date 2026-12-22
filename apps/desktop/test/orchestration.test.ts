@@ -17,6 +17,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { turnReport } from "../../../packages/backend/src/orchestration-report-content";
 import { bindWorkerDispatchQueueItem } from "../../../packages/backend/src/orchestration/worker-dispatch-ledger";
+import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
 
 // Time the computer slept, as the runtime's heartbeat would report it; zero unless a test sets it.
 const sleep = vi.hoisted(() => ({
@@ -11298,9 +11299,15 @@ describe("orchestration service", () => {
             sending.resolve();
             await resume.promise;
           }
-          beforeDispatch();
-          inputs.push(request.text);
-          return { accepted: true };
+          if (request.text === delegatedText) beforeDispatch();
+          return acceptScheduledFixture(
+            root,
+            request,
+            fields.workspaceId,
+            { devin: "devin-print", antigravity: "antigravity-acp-managed" }[agent],
+            beforeDispatch,
+            () => inputs.push(request.text),
+          );
         },
       );
       const add = (requestId: string, text: string, delegated = false) =>

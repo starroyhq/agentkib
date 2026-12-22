@@ -19,6 +19,7 @@ type ScheduledClaimIdentity = {
   expectedRevision: number;
   fingerprint: string;
   executionMode: string;
+  assertPermit: () => void;
 };
 
 /** A removed or rolled-back claim must never look like a refusal before registration. */
@@ -54,6 +55,7 @@ function ownsScheduledControlClaim(
 ) {
   const current = claimObservation.getStore();
   const dispatch = current?.dispatch;
+  if (current?.requestId === requestId) dispatch?.assertPermit();
   return (
     current?.requestId === requestId &&
     dispatch !== undefined &&

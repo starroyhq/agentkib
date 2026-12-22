@@ -115,6 +115,8 @@ AGY 共享槽在首条 `session/prompt` 提交前，将真实会话 ID（`agyCre
 
 `claude_host_states` 中的串行队列把明确未派发、需用户处理的拒因写入原有的 `paused` 和字符串 `reason`。旧版按暂停读取，可手动恢复。
 
+DSH 从原生迁移后编辑的 v1 队项保留可选的 `dshQueueMigration.edit`。它记录本次编辑号和绑定原命令、稳定项、实际派送号、设备、运行代、修订及完整规范化输入的指纹。同事务将对应指纹和原修订写入该编辑的私有 `managed_commands.evidence`。不复制正文，不改变表、行版本或公开回执。旧版仍按已有队项格式读写。再次升级时，受支持的旧未编辑项可用原迁移签名核对，缺本次编辑证明的已编辑项保号保稿待核。
+
 从 0.39.3 起，Devin 和 Antigravity 的串行队列继续使用 `runtime/codex-managed/executions.sqlite` 的 `claude_host_states` v1，未新增表或列。纯文字项仍为字符串。带附件时 `work[].requiresAttachments` 为真，`input` 只允许开头一段可选正文及一至十个有序且唯一的 `acpQueuedAttachmentV1` 引用。每个引用仅含类型、UUID `id`、不含路径的 `name`、`mime`、字节数 `size` 和 SHA-256 `version`。引用不存文件内容或路径，直发组装器不接受这种类型。
 
 沿用 `profile/web/attachments/` 的原文件、`index.json` 和 `requests.json`。以原设备、会话、入队请求号及有序内容指纹固定，入队、派发、写出前复核关联及文件。只在原入队 `managed_commands.evidence` 中记录 `queuedSubmission` 的项 ID、实际尝试请求号、状态及开轮时的轮次 ID，原受理结果不变。确定撤回记 `cancelled`，写出前记 `dispatched`，匹配原生终帧才记 `completed`。启动及无订阅时按原请求复查。已发文件先标入历史再解占，撤回的未发孤件沿用 24 小时草稿清扫。暂停、断连、凭据不足、结果未知及缺失回执都保留固定，不自动重发。整会话清理复查仍未结清或已被其他请求复用的文件。

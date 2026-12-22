@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { hasWorkerTasksTable, isCurrentUnsentWorkerTask } from "../../orchestration-turn-sources";
+import {
+  hasWorkerTasksTable,
+  isCurrentUnsentWorkerTask,
+  isCurrentUnsentWorkerTaskTarget,
+} from "../../orchestration-turn-sources";
 import { hasReleasedWorkerTasks } from "../../orchestration/released-worker-tasks";
 import { serialQueuePrefix } from "../../orchestration/worker-queue-receipt-evidence";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
@@ -15,6 +19,7 @@ export type DerivedCandidate = {
   task?: Task;
   queue: boolean;
   invalid?: true;
+  currentReleasedTask?: true;
 };
 
 export function antigravityQueueEvidenceKey(
@@ -113,6 +118,11 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
           requestId: execution,
           originId: execution === origin ? undefined : origin,
           queue: false,
+          // Release retains the original request but no longer retains its lead or lane.
+          ...(row.turn_id === null &&
+            isCurrentUnsentWorkerTaskTarget({ requestId: origin, sessionId, workspaceId }) && {
+              currentReleasedTask: true,
+            }),
         });
     }
   }
@@ -123,8 +133,9 @@ export function currentUnsentAntigravityTask(candidate: DerivedCandidate) {
   return Boolean(
     !candidate.invalid &&
     !candidate.queue &&
-    candidate.task &&
-    candidate.task.turnId === null &&
-    isCurrentUnsentWorkerTask(candidate.task),
+    (candidate.currentReleasedTask ||
+      (candidate.task &&
+        candidate.task.turnId === null &&
+        isCurrentUnsentWorkerTask(candidate.task))),
   );
 }

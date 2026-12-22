@@ -64,6 +64,18 @@ export function isCurrentUnsentWorkerTask(task: UnsentWorkerTask) {
   );
 }
 
+export function isCurrentUnsentWorkerTaskTarget(
+  target: Pick<UnsentWorkerTask, "requestId" | "sessionId" | "workspaceId">,
+) {
+  const current = unsentWorkerTask.getStore();
+  return (
+    current?.active === true &&
+    current.requestId === target.requestId &&
+    current.sessionId === target.sessionId &&
+    current.workspaceId === target.workspaceId
+  );
+}
+
 export function rememberWorkerTask(
   database: DatabaseSync,
   leadId: string,

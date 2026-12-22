@@ -870,7 +870,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let target = settingsReadTarget;
     let residentVersion: AntigravityTrajectoryVersion | undefined;
     if (operation === "send") {
-      // Recheck the resident after awaiting lead tools.
+      // Reuse the result of preflight. A resident invalidated while awaiting lead tools
+      // needs a fresh directory proof before we can reconnect or send.
       target = attachment?.target;
       const resident = attachment?.target.residentSend;
       if (resident) {
@@ -1006,14 +1007,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
     const authorizeAttachment = () => {
-      if (attachmentAuthority) assertAntigravityBeforeWrite(attachmentAuthority);
       if (!shared) return;
       const identity = originalDatabase ?? version.cliDatabaseIdentity;
       assertAntigravityOrdinaryAttachment(this.host, binding, identity, send && !passiveRead);
     };
     authorizeAttachment();
     const verifyAttachment = () => {
-      if (attachmentAuthority) assertAntigravityBeforeWrite(attachmentAuthority);
       this.#targets.verifyBinding(sessionId, target);
       if (binding) assertAntigravityUpgradeAdmission(this.host, binding);
       if (this.host.launchRevision?.() !== launchRevision)
@@ -1029,6 +1028,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       verifyAttachment();
       if (operation === "attach" || (shared && send)) authorizeAttachment();
       if (operation === "attach") verify();
+      attachmentAuthority?.();
       if (verifyRepair) verifyRepair(operation);
       else if (shared) assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
     };
@@ -1059,6 +1059,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           ? () => {
               authorizeAttachment();
               this.#shared.assertSharedStartup(binding, this.#dispatchStore);
+              if (attachmentAuthority) assertAntigravityBeforeWrite(attachmentAuthority);
             }
           : undefined,
         verifyManagedWrite: target.binding ? verifyManagedWrite : undefined,
@@ -1149,10 +1150,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     )
       throw new Error("stale-or-disabled-control");
     const writesIdleSession = request.operation === "send" || request.operation === "settings";
-    if (writesIdleSession && target.binding) {
-      authorize?.();
+    if (writesIdleSession && target.binding)
       assertAntigravityUpgradeAdmission(this.host, target.binding);
-    }
     if (!before) {
       if (!writesIdleSession) throw new Error("session-not-running");
       if (

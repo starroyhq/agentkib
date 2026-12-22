@@ -6266,6 +6266,7 @@ const review1184Cases = [
   "only-origin",
   "other",
   "workspace-null",
+  "workspace-receipt-null",
   "workspace-omitted",
   "F13-good",
   "F13-wrong",
@@ -6374,6 +6375,9 @@ it.each(
       break;
     case "workspace-null":
       insert(synth, { ...old, operation: "create", agyCreateSessionId: null });
+      break;
+    case "workspace-receipt-null":
+      insert(synth, { ...old, operation: "create" }, { ...ack, sessionId: null });
       break;
     case "workspace-omitted":
       insert(synth, { ...old, operation: "create" });

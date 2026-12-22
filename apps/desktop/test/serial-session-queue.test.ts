@@ -2900,6 +2900,31 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
+  it("rejects a foreign command using a reserved attempt without recording a receipt", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Keep reserved" });
+    const permit = await f.prepare();
+    const before = f.queue.list(f.sessionId);
+    expect(() =>
+      claimManagedCommand(
+        f.directory,
+        permit.requestId,
+        "another-session",
+        "foreign-claim",
+        "device-a",
+        {
+          operation: "settings",
+        },
+      ),
+    ).toThrow("request-id-reused-with-different-input");
+    expect(
+      readControlReceipt(f.directory, { requestId: permit.requestId, deviceId: "device-a" }),
+    ).toMatchObject({ found: false });
+    expect(f.queue.list(f.sessionId)).toEqual(before);
+    expect(await f.queue.schedule(permit)).toMatchObject({ accepted: true });
+    expect(f.requests.map(({ text }) => text)).toEqual(["Keep reserved"]);
+  });
+
   it("preserves the original attempt when a previously registered refusal row disappears", async () => {
     const f = await fixture("antigravity");
     await f.control()("queue-add", { text: "No proof after registration" });

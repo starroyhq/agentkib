@@ -10054,6 +10054,14 @@ it.each(
     expect.soft(data.claim).toBeUndefined();
     expect.soft(data.accepted).toBe(true);
     expect.soft(data.frames).toEqual(["session/prompt"]);
+    const legitimate = await control({
+      operation: "queue-delete",
+      queuedSubmissionId: item.id,
+      requestId: randomUUID(),
+    });
+    expect(legitimate).toMatchObject({ accepted: true });
+    expect(readWork()).toBeUndefined();
+    expect(f.writes.slice(position).map((frame) => frame.method)).toEqual(["session/prompt"]);
   } else {
     expect(drop.accepted).toBe(true);
     expect(linked).toBe(true);

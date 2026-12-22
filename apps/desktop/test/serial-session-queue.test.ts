@@ -2905,7 +2905,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     await f.control()("queue-add", { text: "No proof after registration" });
     const permit = await f.prepare();
     f.send.mockImplementationOnce(async (request) => {
-      recordScheduledSendClaim(f, request, "antigravity-acp-managed", true);
+      recordScheduledSendClaim(f, request, "antigravity-acp-managed");
       const db = openManagedLedger(f.directory, true)!;
       try {
         expect(
@@ -2930,7 +2930,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     await f.control()("queue-add", { text: "No claim at the final write" });
     const permit = await f.prepare();
     f.send.mockImplementationOnce(async (request, beforeWrite) => {
-      recordScheduledSendClaim(f, request, "antigravity-acp-managed", true);
+      recordScheduledSendClaim(f, request, "antigravity-acp-managed");
       const db = openManagedLedger(f.directory, true)!;
       try {
         expect(

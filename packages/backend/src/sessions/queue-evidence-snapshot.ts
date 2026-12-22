@@ -96,6 +96,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
       continue;
     // Ownership comes from the admission. An edited input has a different receipt
     // but still references the exact same stable item.
+    if (edit && row.session_id !== scope.sessionId) continue;
     const origin = !edit ? row.request_id : undefined;
     const custody = queueFact(evidence?.queuedSubmission);
     connect(
@@ -113,7 +114,10 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     );
   }
 
-  function ownership(...references: readonly unknown[]): EvidenceAxis {
+  function ownership(
+    references: readonly unknown[],
+    { checkClaimRoles = true } = {},
+  ): EvidenceAxis {
     const pending = references.flatMap((value) => asId(value) ?? []);
     const visited = new Set<string>();
     const seen = new Set<Association>();
@@ -141,6 +145,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
       if (owners.has(attempt) || items.has(attempt)) return "X";
       const claim = readClaim.get(attempt);
       if (
+        checkClaimRoles &&
         claim &&
         (claim.session_id !== scope.sessionId ||
           readQueueFact(typeof claim.evidence === "string" ? claim.evidence : null)?.operation !==

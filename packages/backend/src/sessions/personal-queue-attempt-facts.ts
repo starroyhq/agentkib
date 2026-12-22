@@ -193,7 +193,9 @@ export function personalQueueAttemptFacts(
     const submission = record(result?.queuedSubmission);
     const current = work.find((item) => item.id === submission?.id);
     const custody = record(evidence.queuedSubmission);
-    const H = history.ownership(row.request_id, submission?.id, submission?.requestId);
+    const H = history.ownership([row.request_id, submission?.id, submission?.requestId], {
+      checkClaimRoles: false,
+    });
     const W = withdrawalFact(db, row, scope, submission, custody, !!current, history);
     if (
       adjudicateEvidence({ ...permits, H, W }, "ordinary") !== "allow" ||
@@ -264,11 +266,8 @@ export function personalQueueAttemptFacts(
 
   const custody = record(marker);
   const H = history.ownership(
-    origin,
-    initial,
-    current?.originRequestId,
-    current?.requestId,
-    custody?.requestId,
+    [origin, initial, current?.originRequestId, current?.requestId, custody?.requestId],
+    { checkClaimRoles: false },
   );
   const W = withdrawalFact(db, row, scope, submission, custody, !!current, history);
   if (adjudicateEvidence({ ...permits, H, W }, "ordinary") !== "allow") return "unverified";
@@ -340,7 +339,7 @@ export function serialPersonalQueueIsVerified(
   if (typeof item.id !== "string") return false;
   if (
     adjudicateEvidence(
-      { ...permits, H: history.ownership(item.id, item.requestId, item.originRequestId) },
+      { ...permits, H: history.ownership([item.id, item.requestId, item.originRequestId]) },
       "ordinary",
     ) !== "allow"
   )

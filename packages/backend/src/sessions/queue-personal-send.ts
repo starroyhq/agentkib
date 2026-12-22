@@ -1,4 +1,4 @@
-import { queueAttemptReserved, queueIdsAvailable } from "./queue-evidence-snapshot";
+import { queueAttemptOwned, queueIdsAvailable } from "./queue-evidence-snapshot";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -152,7 +152,7 @@ export function enqueuePersonalSend(
   } = admission;
   const previous = replayControlReceiptInTransaction(database, requestId, fingerprint, false);
   if (previous) return { ack: previous, appended: false };
-  if (queueAttemptReserved(database, requestId)) throw new Error(REMOTE_ERROR_CODES.invalidInput);
+  if (queueAttemptOwned(database, requestId)) throw new Error(REMOTE_ERROR_CODES.invalidInput);
 
   const wasPaused = state.paused && policy.allowsWhilePaused?.(state) === true;
   const unpaused = { ...state, paused: false };

@@ -184,6 +184,21 @@ export function queueAttemptReserved(db: DatabaseSync, requestId: string): boole
     .get(requestId);
 }
 
+/** A withdrawn item can lose its live reservation while its admission still owns the number. */
+export function queueAttemptOwned(db: DatabaseSync, requestId: string): boolean {
+  return (
+    queueAttemptReserved(db, requestId) ||
+    !!db
+      .prepare(`SELECT 1 FROM managed_commands
+    WHERE json_extract(${jsonObject("result")},'$.queuedSubmission.id')=?
+      OR json_extract(${jsonObject("result")},'$.queuedSubmission.requestId')=?
+      OR json_extract(${jsonObject("evidence")},'$.queuedSubmission.requestId')=?
+      OR json_extract(${jsonObject("evidence")},'$.queuedWithdrawal.attemptRequestId')=?
+    LIMIT 1`)
+      .get(requestId, requestId, requestId, requestId)
+  );
+}
+
 /** Validate the complete proposed set before claiming any of these IDs. */
 export function queueIdsAvailable(db: DatabaseSync, ids: readonly string[]): boolean {
   if (new Set(ids).size !== ids.length) return false;

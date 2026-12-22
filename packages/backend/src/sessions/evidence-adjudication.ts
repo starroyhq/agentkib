@@ -80,6 +80,29 @@ export function adjudicateAttempt(
   return verdict === "allow" ? "accepted" : verdict;
 }
 
+type DeliveryStage = "not-started" | "preflight-closed" | "dispatched" | "uncertain";
+type DeliveryTransition = "preserve" | "wait-for-resume" | "retire-attempt" | "settle-delivery";
+
+/** A positive outcome opens only the transition supported by the attempt's stage. */
+const deliveryTransitions: Record<
+  DeliveryStage,
+  Partial<Record<AttemptTransition, DeliveryTransition>>
+> = {
+  "not-started": {},
+  "preflight-closed": { replace: "retire-attempt" },
+  dispatched: { accepted: "settle-delivery", replace: "retire-attempt" },
+  uncertain: {},
+};
+
+export function queueDeliveryTransition(
+  stage: DeliveryStage,
+  verdict: AttemptTransition,
+  revoked: boolean,
+): DeliveryTransition {
+  const transition = deliveryTransitions[stage][verdict] ?? "preserve";
+  return transition === "retire-attempt" && revoked ? "wait-for-resume" : transition;
+}
+
 type Fact = Record<string, unknown>;
 export function observeAttempt(
   result: Fact | undefined,

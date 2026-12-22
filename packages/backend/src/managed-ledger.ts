@@ -1,4 +1,4 @@
-import { queueAttemptReserved } from "./sessions/queue-evidence-snapshot";
+import { queueAttemptOwned } from "./sessions/queue-evidence-snapshot";
 import {
   observeControlClaimPreparation,
   ownsScheduledControlClaim,
@@ -668,7 +668,7 @@ export function prepareManagedCommandInTransaction(
   evidence: Record<string, unknown>,
 ): void {
   if (
-    queueAttemptReserved(database, requestId) &&
+    queueAttemptOwned(database, requestId) &&
     !ownsScheduledControlClaim(requestId, sessionId, deviceId, evidence)
   )
     throw new Error("request-id-reused-with-different-input");

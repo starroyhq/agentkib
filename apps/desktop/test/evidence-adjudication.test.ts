@@ -5,6 +5,7 @@ import {
   adjudicateAttempt,
   adjudicateEvidence,
   observeAttempt,
+  queueDeliveryTransition,
   type EvidenceAxis,
   type EvidenceVector,
 } from "../../../packages/backend/src/sessions/evidence-adjudication";
@@ -91,6 +92,23 @@ describe("evidence adjudication", () => {
     expect(adjudicateAttempt([omitted, old], subjects)).toBe("accepted");
     const alias = observeAttempt(refusal, { ...refusal, executionMode: "acp-managed" }, scope);
     expect(adjudicateAttempt([alias], subjects)).toBe("replace");
+  });
+
+  it("conserves the original on incomplete transitions and requires resume after revocation", () => {
+    const stages = ["not-started", "preflight-closed", "dispatched", "uncertain"] as const;
+    const events = ["accepted", "replace", "retain", "reject"] as const;
+    for (const stage of stages) {
+      for (const event of events) {
+        for (const revoked of [false, true]) {
+          const safelyUnwritten =
+            event === "replace" && (stage === "preflight-closed" || stage === "dispatched");
+          let expected = "preserve";
+          if (safelyUnwritten) expected = revoked ? "wait-for-resume" : "retire-attempt";
+          else if (stage === "dispatched" && event === "accepted") expected = "settle-delivery";
+          expect(queueDeliveryTransition(stage, event, revoked)).toBe(expected);
+        }
+      }
+    }
   });
 
   it("joins immediate and durable result in either order and after duplication", () => {

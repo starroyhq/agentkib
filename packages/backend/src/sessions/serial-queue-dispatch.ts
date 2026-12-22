@@ -3,9 +3,10 @@ import {
   adjudicateAttempt,
   adjudicateEvidence,
   observeAttempt,
+  queueDeliveryTransition,
   permits,
 } from "./evidence-adjudication";
-import { queueIdsAvailable, queueAttemptReserved } from "./queue-evidence-snapshot";
+import { queueIdsAvailable, queueAttemptOwned } from "./queue-evidence-snapshot";
 import { z } from "zod";
 import { serialQueueInput, serialQueuePreview } from "./serial-queue-input";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
@@ -375,7 +376,7 @@ export function reservedQueueCommandRefusal(
   sessionId: string,
   runtimeBootId: string,
 ) {
-  if (!queueAttemptReserved(database, requestId)) return;
+  if (!queueAttemptOwned(database, requestId)) return;
   return {
     accepted: false,
     completed: false,
@@ -478,21 +479,18 @@ function settleCurrentSerialAttempt(
     attempt,
     nextId,
   );
-  const exactDispatch = item.dispatchedAt === attempt.dispatchedAt;
-  if (
-    verdict === "accepted" &&
-    exactDispatch &&
-    item.status === "dispatched" &&
-    attempt.dispatchedAt !== undefined
-  )
-    return "accepted";
-  if (
-    verdict !== "replace" ||
-    !exactDispatch ||
-    item.outcomeUnconfirmed ||
-    original.dispatchedAt !== undefined ||
-    (row === undefined && !attempt.noRegistrationProof)
-  ) {
+  const currentDispatch = item.dispatchedAt === attempt.dispatchedAt;
+  const stage =
+    !currentDispatch || original.dispatchedAt !== undefined || item.outcomeUnconfirmed
+      ? "uncertain"
+      : item.status === "dispatched" && attempt.dispatchedAt !== undefined
+        ? "dispatched"
+        : attempt.noRegistrationProof || row
+          ? "preflight-closed"
+          : "not-started";
+  const transition = queueDeliveryTransition(stage, verdict, attempt.revoked);
+  if (transition === "settle-delivery") return "accepted";
+  if (transition === "preserve") {
     item.status = "unknown";
     requireQueueResume(state, REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
     return "unresolved";
@@ -521,7 +519,8 @@ function settleCurrentSerialAttempt(
     );
   }
   requeueUnwrittenAttempt(item, nextId);
-  if (attempt.revoked) requireQueueResume(state, REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+  if (transition === "wait-for-resume")
+    requireQueueResume(state, REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
   return "rotated";
 }
 

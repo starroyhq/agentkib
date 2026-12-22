@@ -2925,6 +2925,24 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.requests.map(({ text }) => text)).toEqual(["Keep reserved"]);
   });
 
+  it("keeps a removed item's actual number owned by its admission", async () => {
+    const f = await fixture("antigravity");
+    const control = f.control();
+    const added = await control("queue-add", { text: "Remove pending" });
+    const item = added.queuedSubmission as { id: string; requestId: string };
+    expect(await control("queue-delete", { queuedSubmissionId: item.id })).toMatchObject({
+      accepted: true,
+    });
+    expect(await control("queue-pause", { requestId: item.requestId })).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(
+      readControlReceipt(f.directory, { requestId: item.requestId, deviceId: "device-a" }),
+    ).toMatchObject({ found: false });
+    expect(f.queue.list(f.sessionId)).toMatchObject({ data: [], paused: false });
+  });
+
   it("preserves the original attempt when a previously registered refusal row disappears", async () => {
     const f = await fixture("antigravity");
     await f.control()("queue-add", { text: "No proof after registration" });

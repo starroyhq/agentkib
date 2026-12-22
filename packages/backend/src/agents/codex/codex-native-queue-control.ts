@@ -9,7 +9,12 @@ import type { BackendStore } from "../../store";
 import { CodexAppServerSession } from "./codex-app-server";
 import { readManagedQueue } from "./codex-quit-work";
 import { readManagedRecords, type ManagedRecord } from "./managed-records";
-import { OWNER_WAIT_PAUSED, OWNER_WAIT_REASON, type CodexOwnerWait } from "./owner-wait";
+import {
+  OWNER_WAIT_PAUSED,
+  OWNER_WAIT_REASON,
+  ownerWaitBindingReason,
+  type CodexOwnerWait,
+} from "./owner-wait";
 
 type NativeQueueRunner = {
   session: CodexAppServerSession;
@@ -154,8 +159,8 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
   const waiting = options.ownerWait.read(request.sessionId);
   if (waiting && !waiting.worker) {
     const source = await options.inactiveRecord(request.sessionId);
-    if (source.native_id !== waiting.nativeId || source.workspace_id !== waiting.workspaceId)
-      throw new Error("session-unavailable");
+    const reason = ownerWaitBindingReason(waiting, source, options.assertHome);
+    if (reason) throw new Error(reason);
     const paused = options.ownerWait.paused(waiting);
     const runner = options.runner(request.sessionId);
     const native =
@@ -198,7 +203,6 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
     (item) => item.id === request.sessionId,
   );
   if (!record) throw new Error("session-unavailable");
-  if (record.released) throw new Error("session-released");
   if (record.archived) throw new Error("session-archived");
   const workspace = canonicalize(host.store.workspacePath(record.workspace_id));
   if (pathIdentity(workspace) !== pathIdentity(canonicalize(record.workspace)))
@@ -207,6 +211,7 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
   const cwd = options.cwd(record);
   const nativeId = record.native_id;
   if (!nativeId) throw new Error("native-session-unconfirmed");
+  if (record.released) throw new Error(REMOTE_ERROR_CODES.sessionReleased);
   let runner = options.runner(request.sessionId);
   if (runner && !runner.session.connected) {
     await options.closeRunner(request.sessionId, runner);

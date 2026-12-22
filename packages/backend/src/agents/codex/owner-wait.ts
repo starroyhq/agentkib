@@ -8,6 +8,8 @@ import {
   openManagedLedger,
 } from "../../managed-ledger";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
+import { pathIdentity } from "../../paths";
+import type { ManagedRecord } from "./managed-records";
 import type { DeferredCodexSendOwner, DeferredCodexSendResult } from "../../orchestration-service";
 import { stableJson, type managedControlSchema } from "../../sessions/control-admission";
 import { finishControlReceiptInTransaction } from "../../sessions/control-receipts";
@@ -28,6 +30,22 @@ export type OwnerWaitEntry = {
   restrictNativePolicy: boolean;
   worker?: DeferredCodexSendOwner;
 };
+
+export function ownerWaitBindingReason(
+  waiting: OwnerWaitEntry,
+  record: ManagedRecord,
+  assertHome: (record: ManagedRecord) => string,
+): string | undefined {
+  if (record.archived) return "session-archived";
+  if (waiting.nativeId !== record.native_id || waiting.workspaceId !== record.workspace_id)
+    return "session-unavailable";
+  try {
+    if (pathIdentity(waiting.home) !== pathIdentity(assertHome(record)))
+      return "codex-home-changed";
+  } catch (error) {
+    return error instanceof Error ? error.message : "codex-home-unavailable";
+  }
+}
 
 type StoredWait = OwnerWaitEntry & { bootId: string; delivering: boolean };
 type Delivery = DeferredCodexSendResult | { status: "retry" | "paused" };

@@ -387,12 +387,16 @@ export function matchSessionRead(
       const workspaceId = await queueScope(svc, sessionId, hash, legacyCodex);
       if (svc.grant(hash, permission).id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-      const verifyQueueAccess = async (codexOnly = legacyCodex) => {
+      const verifyQueueWorkspace = async (codexOnly = legacyCodex) => {
         if ((await queueScope(svc, sessionId, hash, codexOnly)) !== workspaceId)
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+      };
+      const currentQueueGrant = () => {
         const current = svc.grant(hash, permission);
         if (current.id !== device.id)
           throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+        if (grantStamp !== svc.grantStamp(hash))
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
         return current;
       };
       const result = lan
@@ -405,16 +409,16 @@ export function matchSessionRead(
             .runtime({ operation: "queue-list", sessionId })
             .catch(async (error: unknown) => {
               if (runtimeReadDetail(error) !== REMOTE_ERROR_CODES.sessionReleased) throw error;
-              await verifyQueueAccess(true);
-              if (grantStamp !== svc.grantStamp(hash))
-                throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+              await verifyQueueWorkspace(true);
+              currentQueueGrant();
               throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionReleased);
             })) as {
             data?: QueueEntry[];
             reason?: string;
             unconfirmedItemIds?: string[];
           });
-      const current = await verifyQueueAccess();
+      await verifyQueueWorkspace();
+      const current = currentQueueGrant();
       if ("reason" in result && result.reason === "queue-too-large")
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueTooLarge);
       const entries = result.data ?? [];

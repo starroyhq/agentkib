@@ -1,3 +1,5 @@
+import { claudeSessionTitle } from "./claude-host-title";
+import { queueReadFactsChanged } from "../../sessions/queue-read-world";
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import { claudeScheduleCandidateIds } from "./claude-schedule-candidates";
 import {
@@ -128,16 +130,7 @@ export type ClaudeLocalTitleScope = {
   executionMode: "claude-follower" | "claude-managed";
 };
 
-export function claudeSessionTitle(name: unknown): string {
-  if (
-    typeof name !== "string" ||
-    !name.trim() ||
-    Buffer.byteLength(name) > 512 ||
-    [...name].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)
-  )
-    throw new Error("invalid-session-name");
-  return name;
-}
+export { claudeSessionTitle } from "./claude-host-title";
 
 function isClaudeCatalogRow(row: unknown): row is Record<string, unknown> & { id: string } {
   return (
@@ -533,6 +526,9 @@ export class ClaudeHostStateStore {
           !!before && record !== row?.record && changedClaudeSchedule(before, state);
       }
       database.exec("COMMIT");
+      queueReadFactsChanged(this.dataDir, "queue", [
+        this.scheduling.workerSessionId?.(sessionId) ?? sessionId,
+      ]);
     } catch (error) {
       try {
         database.exec("ROLLBACK");
@@ -573,6 +569,9 @@ export class ClaudeHostStateStore {
         "CREATE TABLE IF NOT EXISTS claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
       );
       database.prepare("DELETE FROM claude_host_states WHERE session_id=?").run(sessionId);
+      queueReadFactsChanged(this.dataDir, "queue", [
+        this.scheduling.workerSessionId?.(sessionId) ?? sessionId,
+      ]);
     } finally {
       database.close();
     }

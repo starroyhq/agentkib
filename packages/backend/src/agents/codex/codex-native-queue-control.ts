@@ -5,6 +5,7 @@ import { within } from "../../files";
 import { acquireManagedSessionLease } from "../../managed-session-lock";
 import { canonicalize } from "../../paths";
 import type { managedControlSchema } from "../../sessions/control-admission";
+import type { QueueReadWitness } from "../../sessions/queue-read-world";
 import type { BackendStore } from "../../store";
 import { CodexAppServerSession } from "./codex-app-server";
 import { readManagedQueue } from "./codex-quit-work";
@@ -12,6 +13,7 @@ import { managedRecordInWorkspace, type ManagedRecord } from "./managed-records"
 import {
   captureCodexQueueRead,
   codexQueueHome,
+  indexedCodexQueueSource,
   type CodexQueueReadBinding,
   type QueueDirectoryChecks,
 } from "./codex-queue-read-binding";
@@ -23,6 +25,7 @@ import {
 } from "./owner-wait";
 
 type NativeQueueRunner = {
+  homeIdentity: string;
   session: CodexAppServerSession;
   queueVerified: boolean | null;
   state: { nativeId: string | null };
@@ -38,7 +41,7 @@ type NativeQueueHost = {
 };
 
 type NativeQueueOptions<Runner extends NativeQueueRunner> = QueueDirectoryChecks & {
-  ownerWait: Pick<CodexOwnerWait, "read" | "paused">;
+  ownerWait: Pick<CodexOwnerWait, "observe" | "paused">;
   inactiveRecord(sessionId: string, stored: ManagedRecord | null): Promise<ManagedRecord>;
   runner(sessionId: string): Runner | undefined;
   closeRunner(sessionId: string, runner: Runner): Promise<void>;
@@ -167,9 +170,10 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
   request: { sessionId: string; limit?: number; ownerWaitOnly?: true },
   host: NativeQueueHost,
   options: NativeQueueOptions<Runner>,
+  witness: QueueReadWitness,
   hosted?: HostedCodexQueueRead,
 ): Promise<QueueReadResult> {
-  const waiting = options.ownerWait.read(request.sessionId);
+  const waiting = options.ownerWait.observe(request.sessionId);
   const personalWait = waiting && !waiting.worker ? waiting : undefined;
   if (request.ownerWaitOnly && !personalWait) return { data: [], complete: true, nextCursor: null };
 
@@ -178,7 +182,8 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
   const originalHome = personalWait && codexQueueHome(personalWait, options).homeIdentity;
   const record =
     stored ?? (personalWait && (await options.inactiveRecord(request.sessionId, null)));
-  if (!record) throw new Error("session-unavailable");
+  if (!record || (!stored && !indexedCodexQueueSource(host.store, request.sessionId)))
+    throw new Error("session-unavailable");
   if (record.archived) throw new Error("session-archived");
   const binding = captureCodexQueueRead(host, record, options, indexedGeneration);
   if (originalHome && binding.homeIdentity !== originalHome)
@@ -190,16 +195,22 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
     throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
 
   // The hosted plan applies the display limit after merging both queues.
+  const resident = options.runner(request.sessionId);
+  if (resident?.session.connected && resident.homeIdentity !== binding.homeIdentity)
+    throw new Error(REMOTE_ERROR_CODES.codexHomeChanged);
   const nativeRequest = hosted ? { ...request, limit: undefined } : request;
   const read = () =>
     personalWait
       ? readCodexOwnerWaitQueue(nativeRequest, host, options, record, binding, personalWait)
       : readBoundCodexNativeQueue(nativeRequest, host, options, record, binding);
+  let page: QueueReadResult;
   try {
-    return await (hosted ? hosted.list(read) : read());
+    page = await (hosted ? hosted.list(read) : read());
   } finally {
     binding.assertCurrent();
   }
+  if (!witness.current()) throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
+  return page;
 }
 
 async function readCodexOwnerWaitQueue<Runner extends NativeQueueRunner>(
@@ -208,7 +219,7 @@ async function readCodexOwnerWaitQueue<Runner extends NativeQueueRunner>(
   options: NativeQueueOptions<Runner>,
   source: ManagedRecord,
   binding: CodexQueueReadBinding,
-  waiting: NonNullable<ReturnType<CodexOwnerWait["read"]>>,
+  waiting: NonNullable<ReturnType<CodexOwnerWait["observe"]>>,
 ): Promise<NativeQueuePage> {
   const reason = ownerWaitBindingReason(waiting, source, options.assertHome);
   if (reason) throw new Error(reason);
@@ -227,7 +238,7 @@ async function readCodexOwnerWaitQueue<Runner extends NativeQueueRunner>(
           options,
         )
       : undefined;
-  const current = options.ownerWait.read(request.sessionId);
+  const current = options.ownerWait.observe(request.sessionId);
   if (
     !current ||
     current.request.requestId !== waiting.request.requestId ||
@@ -297,6 +308,8 @@ async function readBoundCodexNativeQueue<Runner extends NativeQueueRunner>(
     runner = undefined;
   }
   if (runner?.session.connected) {
+    if (runner.homeIdentity !== binding.homeIdentity)
+      throw new Error(REMOTE_ERROR_CODES.codexHomeChanged);
     if (nativeId !== runner.state.nativeId) throw new Error("native-session-unconfirmed");
     if (runner.queueVerified === false) throw new Error("unsupported-codex-cli-version");
     return readResidentQueue(request.sessionId, nativeId, request.limit ?? 100, runner, options);

@@ -6,7 +6,9 @@ import {
   beginManagedLedgerWrite,
   notifyManagedCommandResolution,
   openManagedLedger,
+  withManagedLedgerReader,
 } from "../../managed-ledger";
+import { queueReadFactsChanged } from "../../sessions/queue-read-world";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
 import { pathIdentity } from "../../paths";
 import type { ManagedRecord } from "./managed-records";
@@ -114,18 +116,30 @@ export class CodexOwnerWait {
     this.#permits.clear();
   }
 
+  observe(sessionId: string): StoredWait | undefined {
+    return (
+      withManagedLedgerReader(
+        this.deps.dataDir,
+        (db) => {
+          if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='codex_owner_wait'").get())
+            return;
+          const row = db
+            .prepare("SELECT entry, boot_id, delivering FROM codex_owner_wait WHERE session_id=?")
+            .get(sessionId) as { entry: string; boot_id: string; delivering: number } | undefined;
+          if (!row) return;
+          return {
+            ...(JSON.parse(row.entry) as OwnerWaitEntry),
+            bootId: row.boot_id,
+            delivering: row.delivering === 1,
+          };
+        },
+        "no-wait",
+      ) ?? undefined
+    );
+  }
+
   read(sessionId: string): StoredWait | undefined {
-    const entry = this.#withTable(false, (db) => {
-      const row = db
-        .prepare("SELECT entry, boot_id, delivering FROM codex_owner_wait WHERE session_id=?")
-        .get(sessionId) as { entry: string; boot_id: string; delivering: number } | undefined;
-      if (!row) return;
-      return {
-        ...(JSON.parse(row.entry) as OwnerWaitEntry),
-        bootId: row.boot_id,
-        delivering: row.delivering === 1,
-      };
-    });
+    const entry = this.observe(sessionId);
     if (
       entry?.worker &&
       entry.bootId !== this.deps.bootId &&
@@ -212,7 +226,7 @@ export class CodexOwnerWait {
     });
     if (!stored) return;
     this.#arm(entry, POLL_MS);
-    this.deps.changed(request.sessionId);
+    this.#changed(request.sessionId);
     return result;
   }
 
@@ -229,7 +243,7 @@ export class CodexOwnerWait {
     );
     if (!removed) return false;
     this.#clear(request.sessionId);
-    this.deps.changed(request.sessionId);
+    this.#changed(request.sessionId);
     return true;
   }
 
@@ -245,7 +259,7 @@ export class CodexOwnerWait {
       },
       "dismiss",
     );
-    if (removed) this.deps.changed(entry.request.sessionId);
+    if (removed) this.#changed(entry.request.sessionId);
     return removed;
   }
 
@@ -274,7 +288,7 @@ export class CodexOwnerWait {
     );
     if (!saved) return false;
     this.#arm(resumed, POLL_MS);
-    this.deps.changed(request.sessionId);
+    this.#changed(request.sessionId);
     return true;
   }
 
@@ -301,7 +315,7 @@ export class CodexOwnerWait {
     );
     for (const { session_id } of sessions ?? []) {
       this.#clear(session_id);
-      this.deps.changed(session_id);
+      this.#changed(session_id);
     }
   }
 
@@ -454,7 +468,7 @@ export class CodexOwnerWait {
     const remote = !entry.worker && !isLocalCodexSender(entry.request.deviceId);
     if (remote && !authorizedByHost) {
       this.#ready.set(request.sessionId, entry);
-      this.deps.changed(request.sessionId);
+      this.#changed(request.sessionId);
       return;
     }
     const beforeDispatch = () => {
@@ -480,6 +494,7 @@ export class CodexOwnerWait {
             .run(request.sessionId, request.requestId, this.deps.bootId).changes === 1,
       );
       if (!started) throw new Error("codex-owner-wait-cancelled");
+      queueReadFactsChanged(this.deps.dataDir, "queue", [request.sessionId]);
     };
     const result = await this.deps.deliver(entry, beforeDispatch);
     // Another authenticated action may have replaced or removed this row during preflight.
@@ -513,7 +528,7 @@ export class CodexOwnerWait {
           },
     );
     if (!removed) return;
-    this.deps.changed(request.sessionId);
+    this.#changed(request.sessionId);
     if (result.status === "sent" || result.status === "refused") this.deps.report(entry, result);
   }
 
@@ -558,6 +573,11 @@ export class CodexOwnerWait {
       }) === true;
     if (settled) notifyManagedCommandResolution(this.deps.dataDir, request.requestId);
     return settled;
+  }
+
+  #changed(sessionId: string): void {
+    queueReadFactsChanged(this.deps.dataDir, "queue", [sessionId]);
+    this.deps.changed(sessionId);
   }
 
   #withTable<T>(create: boolean, run: (db: DatabaseSync) => T): T | undefined {

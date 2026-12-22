@@ -13,6 +13,7 @@ import { timestamp as parseTimestamp } from "./timestamps";
 import { migrateSharedSchema } from "./store-migrations";
 import { newlyIndexedCodexChangesScope } from "./agents/codex/indexed-scope-change";
 import { isDirectory } from "./paths";
+import { queueReadFactsChanged } from "./sessions/queue-read-world";
 
 export const SHARED_SCHEMA_VERSION = 15;
 type Row = Record<string, unknown>;
@@ -67,7 +68,11 @@ export class BackendStore {
           `TypeScript backend requires shared database schema ${SHARED_SCHEMA_VERSION}; received ${String(row?.value)}`,
         );
       }
-      this.workspaces = new WorkspaceStore(this.#database, onWorkspaceRegistryChanged);
+      const dataDir = path.dirname(databasePath);
+      this.workspaces = new WorkspaceStore(this.#database, (removed) => {
+        if (databasePath !== ":memory:") queueReadFactsChanged(dataDir, "registry");
+        onWorkspaceRegistryChanged?.(removed);
+      });
       this.sql = new Sql(this.#database);
       this.catalog = new Catalog(this.sql);
       this.insights = new Insights(this.sql);
@@ -78,6 +83,9 @@ export class BackendStore {
         onSessionAttributionChanged && databasePath !== ":memory:"
           ? (workspace, candidates) =>
               newlyIndexedCodexChangesScope(path.dirname(databasePath), this, workspace, candidates)
+          : undefined,
+        databasePath !== ":memory:"
+          ? (ids) => queueReadFactsChanged(dataDir, "index", ids)
           : undefined,
       );
     } catch (error) {

@@ -50,10 +50,14 @@ import {
   type HostedCodexQueueRead,
   prepareManagedCodexQueueMutation,
 } from "./codex-native-queue-control";
+import { codexPhysicalHome, observeCodexQueueTarget } from "./codex-queue-read-binding";
+import { managedControlState } from "./codex-resume-state";
+import { openQueueReadWorld, type QueueReadWitness } from "../../sessions/queue-read-world";
 import { CodexHostQueue, hostQueueMode, readCodexHostQueueRecord } from "./codex-host-queue";
 import {
   captureCodexQueueCapabilities,
   captureIndexedCodexWait,
+  revokeCodexQueueCapabilities,
   coldCodexFeatures,
   followerUnavailableFeatures,
   restrictCodexQueueFeatures,
@@ -88,6 +92,9 @@ import {
   codexSettingsMutation,
   validateManagedModelSelection,
   verifiedCollaborationModes,
+  changesCodexModel,
+  codexPolicyOnly,
+  hasStagedCodexModelSettings,
   type CollaborationModeOption,
 } from "./codex-model-settings";
 import {
@@ -394,6 +401,7 @@ type SettingsRead = z.infer<typeof sessionSettingsStateSchema>;
 type SettingsControl = z.infer<typeof managedControlSchema>;
 
 type ManagedRunner = {
+  homeIdentity: string;
   credentials: CodexRunnerCredentials;
   session: CodexAppServerSession;
   state: ManagedCodexState;
@@ -558,7 +566,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   readonly #followerRename: CodexFollowerRename;
   readonly #ownerWait: CodexOwnerWait;
   readonly #hostQueue: CodexHostQueue;
+  readonly #queueWorld;
   readonly #queueDirectories = {
+    homeEntry: () => this.host.sessions.codexHome(),
     assertHome: (record: Pick<ManagedRecord, "home">) => this.#assertManagedHome(record),
     cwd: (record: ManagedRecord) => this.#managedCwd(record),
   };
@@ -570,6 +580,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       ...context,
       runOperation: (run) => trackAccountMutation(this, () => context.runOperation(run)),
     });
+    this.#queueWorld = openQueueReadWorld(host.dataDir);
     retirePreviousCodexFollowerRenames(host.dataDir, host.runtimeBootId);
     this.#codex = new CodexAppServerReader(host.environment);
     this.#preflight = new CodexRuntimePreflight(host.environment);
@@ -987,6 +998,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   stopTimers(): void {
+    this.#queueWorld.close();
     clearInterval(this.#retirementTimer);
     this.#usageLimits.stopTimers();
     this.#ownerWait.stop();
@@ -2478,35 +2490,54 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
   }
 
-  async queue(value: unknown) {
-    const request = managedQueueSchema.parse(value);
-    const hosted = request.ownerWaitOnly
-      ? undefined
-      : this.#hostQueue.readPlan(
-          request.sessionId,
-          request.limit,
-          this.#managedRunners.get(request.sessionId),
-          () => this.#usageLimits.blocksHostQueue(request.sessionId),
-        );
-    return this.#nativeQueue(request, hosted);
+  queue(value: unknown) {
+    return this.#nativeQueue(managedQueueSchema.parse(value), true);
   }
 
-  async #nativeQueue(request: z.infer<typeof managedQueueSchema>, hosted?: HostedCodexQueueRead) {
-    return listManagedCodexNativeQueue(
-      request,
-      this.host,
-      {
-        ownerWait: this.#ownerWait,
-        inactiveRecord: (id, stored) => this.#inactiveRecord(id, stored),
-        runner: (id) => this.#managedRunners.get(id),
-        closeRunner: (id, runner) => this.#closeManagedRunner(id, runner),
-        ...this.#queueDirectories,
-        executable: () => this.#codexReader(),
-        trackSession: (session, release) => this.#trackTransientSession(session, release),
-        coldReads: this.#coldQueueReads,
-      },
-      hosted,
+  async #nativeQueue(request: z.infer<typeof managedQueueSchema>, allowHosted = false) {
+    const witness = this.#observeQueue(request.sessionId);
+    try {
+      const hosted =
+        !allowHosted || request.ownerWaitOnly
+          ? undefined
+          : this.#hostQueue.readPlan(
+              request.sessionId,
+              request.limit,
+              this.#managedRunners.get(request.sessionId),
+              () => this.#usageLimits.observeHostQueueHold(request.sessionId),
+            );
+      return await listManagedCodexNativeQueue(
+        request,
+        this.host,
+        {
+          ownerWait: this.#ownerWait,
+          inactiveRecord: (id, stored) => this.#inactiveRecord(id, stored),
+          runner: (id) => this.#managedRunners.get(id),
+          closeRunner: (id, runner) => this.#closeManagedRunner(id, runner),
+          ...this.#queueDirectories,
+          executable: () => this.#codexReader(),
+          trackSession: (session, release) => this.#trackTransientSession(session, release),
+          coldReads: this.#coldQueueReads,
+        },
+        witness,
+        hosted,
+      );
+    } finally {
+      witness.close();
+    }
+  }
+
+  #observeQueue(id: string): QueueReadWitness {
+    const witness = this.#queueWorld.read(id);
+    observeCodexQueueTarget(this.host, id, witness);
+    witness.observe("queue", () =>
+      JSON.stringify([
+        this.#ownerWait.observe(id),
+        this.#hostQueue.observe(id),
+        this.#usageLimits.observeHostQueueHold(id),
+      ]),
     );
+    return witness;
   }
 
   managedUnarchive(value: unknown) {
@@ -3233,6 +3264,19 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   }
 
   async query(request: SessionQuery) {
+    if (request.operation !== "capabilities") return this.#query(request);
+    const witness = this.#observeQueue(request.sessionId);
+    try {
+      const result = await this.#query(request);
+      return witness.current() || !isObject(result.features)
+        ? result
+        : revokeCodexQueueCapabilities({ ...result, features: result.features });
+    } finally {
+      witness.close();
+    }
+  }
+
+  async #query(request: SessionQuery) {
     const record = readManagedRecords(this.host.dataDir, this.host.store).find(
       (item) => item.id === request.sessionId,
     );
@@ -3240,7 +3284,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const runner = this.#managedRunners.get(request.sessionId);
       const indexedWait = record
         ? undefined
-        : captureIndexedCodexWait(this.#ownerWait.read(request.sessionId), this.#queueDirectories);
+        : captureIndexedCodexWait(
+            this.#ownerWait.observe(request.sessionId),
+            this.#queueDirectories,
+          );
       const source = record ?? (await this.#inactiveRecord(request.sessionId, null));
       const queues = captureCodexQueueCapabilities(
         this.host,
@@ -3250,7 +3297,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       );
       if (!record || !runner?.session.connected) {
         const controls = request.experimentalEnabled === true;
-        const live = await this.#coldLive(source, controls);
+        const live = await this.#inactiveLive(source, controls);
         const checked = await this.#preflight.check();
         const followed = await this.#desktopFollower.live(source, live, controls);
         if (followed) {
@@ -3336,7 +3383,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             ],
             ["delete", { available: false, reason: deleteReason }],
           ]);
-          const waiting = this.#ownerWait.read(source.id);
+          const waiting = this.#ownerWait.observe(source.id);
           const personalWait = queues.ownerWait(waiting, Boolean(record));
           if (personalWait) {
             features["queue-list"] = { available: true };
@@ -3441,7 +3488,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           features.send = { available: true };
           features.attachments = { available: true };
         }
-        const waiting = this.#ownerWait.read(source.id);
+        const waiting = this.#ownerWait.observe(source.id);
         const personalWait = queues.ownerWait(waiting, Boolean(record));
         if (personalWait) {
           features["queue-list"] = { available: true };
@@ -3482,8 +3529,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           features,
         };
       }
-      const live = await this.#managedLive(request.sessionId, request.experimentalEnabled === true);
-      if (!isObject(live)) throw new Error("session-state-unavailable");
+      const live = runner.state.snapshot(this.host.runtimeBootId, true);
       const controls = request.experimentalEnabled === true;
       const healthy = live.reason === null && controls;
       const idle = live.status === "idle";
@@ -5953,6 +5999,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (active && stamped) active.confirmedTurnPolicy = undefined;
     };
     const credentials = new CodexRunnerCredentials(home);
+    const homeIdentity = codexPhysicalHome(home);
     const captureRunner = (session: CodexAppServerSession) => {
       if (startingRunner) return;
       // A Project Agent's turns without the person count toward its limit, and one that leads
@@ -6099,6 +6146,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         ),
       );
       startingRunner = {
+        homeIdentity,
         credentials,
         session,
         state,
@@ -8450,40 +8498,4 @@ function isDesktopUnavailable(reason: unknown): boolean {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** A resume-local guard; public revisions and native settings ACKs stay intact. */
-function managedControlState(state: ManagedCodexState): string {
-  const live = state.snapshot("", true);
-  delete live.revision;
-  delete live.tokenUsage;
-  delete live.usage;
-  delete live.streamText;
-  delete live.apiRetry;
-  delete live.turnStartError;
-  const record = { ...state.record };
-  delete record.snapshot;
-  delete record.token_usage;
-  return stableJson({ live, record, mutationRevision: state.mutationRevision });
-}
-
-function changesCodexModel(request: SettingsControl): boolean {
-  return (
-    request.model !== undefined ||
-    request.effort !== undefined ||
-    request.serviceTier !== undefined ||
-    request.resetDefaults === true
-  );
-}
-
-function codexPolicyOnly(request: SettingsControl): SettingsControl["policyId"] {
-  return request.operation === "settings" &&
-    request.mode === undefined &&
-    !changesCodexModel(request)
-    ? request.policyId
-    : undefined;
-}
-
-function hasStagedCodexModelSettings(record: ManagedRecord): boolean {
-  return record.snapshot?.settingsStaged === true && record.snapshot.policyOnlyStaged !== true;
 }

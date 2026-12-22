@@ -5,8 +5,10 @@ import {
   claimManagedCommand,
   finishManagedCommand,
   listManagedUsageLimits,
+  readManagedUsageLimit,
   saveManagedUsageLimit,
 } from "../../managed-ledger";
+import { queueReadFactsChanged } from "../../sessions/queue-read-world";
 import { PROJECT_AGENT_LOCAL_OWNER } from "../../orchestration-request";
 import type { managedControlSchema } from "../../sessions/control-admission";
 import {
@@ -259,14 +261,25 @@ export class CodexUsageLimits {
     return usageLimitView(held?.pendingRead ? null : held?.limit, this.dependencies.runtimeBootId);
   }
 
+  #observableLimit(sessionId: string): UsageLimit | undefined {
+    if (this.#restored || this.#limits.has(sessionId)) return this.#limits.get(sessionId)?.limit;
+    const stored = readManagedUsageLimit(this.dependencies.dataDir, sessionId);
+    if (!stored || this.#targetGone(sessionId)) return;
+    const limit = parseUsageLimit(stored.limit, "codex");
+    return limit &&
+      limit.bootId !== this.dependencies.runtimeBootId &&
+      !localUsageLimitOwner(limit.deviceId) &&
+      limit.continueAt !== null
+      ? { ...limit, continueAt: null, manual: "restarted" }
+      : (limit ?? undefined);
+  }
+
   canCancel(sessionId: string): boolean {
-    this.#restore();
-    return typeof this.#limits.get(sessionId)?.limit.continueAt === "number";
+    return typeof this.#observableLimit(sessionId)?.continueAt === "number";
   }
 
   canContinue(sessionId: string): boolean {
-    this.#restore();
-    return usageLimitArmable(this.#limits.get(sessionId)?.limit, this.dependencies.runtimeBootId);
+    return usageLimitArmable(this.#observableLimit(sessionId), this.dependencies.runtimeBootId);
   }
 
   beforeControl(request: UsageLimitRequest, restrictNativePolicy: boolean): void {
@@ -376,6 +389,10 @@ export class CodexUsageLimits {
     this.#restore();
     const held = this.#limits.get(sessionId);
     return !!held && !held.continuing;
+  }
+
+  observeHostQueueHold(sessionId: string): boolean {
+    return this.#observableLimit(sessionId) !== undefined;
   }
 
   blocksHostQueue(sessionId: string): boolean {
@@ -759,6 +776,7 @@ export class CodexUsageLimits {
         hostedRestricted,
       });
     }
+    queueReadFactsChanged(this.dependencies.dataDir, "queue", [sessionId]);
     if (options.publish !== false)
       this.dependencies.publishLimit(
         sessionId,

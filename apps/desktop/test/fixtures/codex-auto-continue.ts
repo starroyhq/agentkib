@@ -71,6 +71,7 @@ export function fixture(
     title: "Original",
     sidechain: false,
     archived: false,
+    availability: "readable" as const,
   };
   const transcript = path.join(home, "sessions", `rollout-${nativeId}.jsonl`);
   const history =

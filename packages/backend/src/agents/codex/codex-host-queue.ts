@@ -110,6 +110,25 @@ export class CodexHostQueue {
     );
   }
 
+  observe(id: string) {
+    const scope = this.serial.scope(id);
+    if (!scope) return;
+    const state = this.serial.stateStore.peek(scope.key, "no-wait");
+    return {
+      scope,
+      boot: state?.bootId,
+      paused: state?.paused,
+      reason: state?.reason,
+      work: state?.work.filter(
+        ({ status }) =>
+          status === "pending" ||
+          status === "claimed" ||
+          status === "dispatched" ||
+          status === "unknown",
+      ),
+    };
+  }
+
   addCapabilities(
     features: Record<string, unknown>,
     id: string,
@@ -118,7 +137,7 @@ export class CodexHostQueue {
   ): void {
     if (live.ownershipReason !== "codex-owner-busy" && this.serial.scope(id))
       Object.assign(features, this.serial.features(id, live, controls));
-    if (this.serial.hasWork(id))
+    if (this.observe(id)?.work?.length)
       features.release = { available: false, reason: REMOTE_ERROR_CODES.hostQueuePending };
   }
 

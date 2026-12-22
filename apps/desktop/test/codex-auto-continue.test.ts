@@ -4434,6 +4434,41 @@ describe("Codex queued messages", () => {
     return { f, sessionId, server, itemId: queued.queuedSubmission.id };
   }
 
+  it.each(["queue text", "managed archive"] as const)(
+    "discards a paused queue after a committed %s change even when the value was restored",
+    async (change) => {
+      const { f, sessionId, itemId } = await pausedHostQueue();
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<unknown>();
+      f.intercept((method) => {
+        if (method !== "thread/queue/list") return;
+        entered.resolve();
+        return reply.promise;
+      });
+      const read = () => f.web.managedQueueList({ operation: "queue-list", sessionId });
+      const pending = read();
+      try {
+        await entered.promise;
+        if (change === "queue text") {
+          const edit = (text: string) =>
+            f.send({ operation: "queue-update", queuedSubmissionId: itemId, text });
+          expect(await edit("Edited while reading")).toMatchObject({ accepted: true });
+          expect(await edit("Retained input")).toMatchObject({ accepted: true });
+        } else {
+          const record = readManagedRecord(f.root, sessionId)!;
+          saveManagedRecord(f.root, { ...record, archived: true });
+          saveManagedRecord(f.root, record);
+        }
+      } finally {
+        reply.resolve({ data: [], nextCursor: null });
+      }
+      await expect(pending).rejects.toThrow("session-unavailable");
+      f.intercept(() => undefined);
+      expect(await read()).toMatchObject({ paused: true, data: [{ id: itemId }] });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    },
+  );
+
   it.each(["reply", "native failure", "replaced directory", "missing directory"] as const)(
     "discards a paused host queue across an in-flight HOME change (%s)",
     async (outcome) => {
@@ -9025,14 +9060,17 @@ describe("Codex automatic CLI continuation", () => {
           allowClose.resolve();
         }
         await expect(send).resolves.toMatchObject({ accepted: true });
-        await expect(second).resolves.toMatchObject({
-          complete: true,
-          data: [{ id: "after-write" }],
-        });
-        await expect(later).resolves.toMatchObject({
-          complete: true,
-          data: [{ id: "after-write" }],
-        });
+        const afterWrite = { complete: true, data: [{ id: "after-write" }] };
+        if (userAgent) {
+          // The hosted queue changes eligibility during dispatch. A read already
+          // in progress must not claim the post-write result under its old witness.
+          await expect(second).rejects.toThrow("session-unavailable");
+          await expect(later).rejects.toThrow("session-unavailable");
+        } else {
+          await expect(second).resolves.toMatchObject(afterWrite);
+          await expect(later).resolves.toMatchObject(afterWrite);
+        }
+        await expect(f.web.managedQueueList(request)).resolves.toMatchObject(afterWrite);
         expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(2);
         expect(f.servers).toHaveLength(3);
       } finally {
@@ -10241,6 +10279,79 @@ describe("Codex automatic CLI continuation", () => {
         operation === "queue" ? { data: [{ id: requestId }] } : { ownerWaitQueue: true },
       );
       expect(f.methods).toEqual(methods);
+    },
+  );
+
+  it.each(
+    (["queue", "owner-only queue", "capabilities"] as const).flatMap((operation) =>
+      (["archive", "remove", "archive and restore", "identical scan"] as const).map((change) => ({
+        operation,
+        change,
+      })),
+    ),
+  )(
+    "checks the indexed owner observation during $operation after $change",
+    async ({ operation, change }) => {
+      const f = fixture(true);
+      const sessionId = f.summary.id;
+      const summary = f.store.sessions.get(sessionId);
+      expect(summary).toBeTruthy();
+      const indexed = { ...summary!, native_ref: nativeId };
+      holdWriterLock(f);
+      const requestId = randomUUID();
+      expect(await f.send({ deviceId: "desktop-local", requestId })).toMatchObject({
+        accepted: true,
+        status: "waiting-for-owner",
+      });
+      expect(readManagedRecord(f.root, sessionId)).toBeNull();
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<void>();
+      const resolve = f.readers.resolve.bind(f.readers);
+      vi.spyOn(f.readers, "resolve").mockImplementationOnce(async (id) => {
+        try {
+          return await resolve(id);
+        } finally {
+          entered.resolve();
+          await reply.promise;
+        }
+      });
+      const read = () =>
+        operation === "capabilities"
+          ? f.web.managedQuery({ operation, sessionId, experimentalEnabled: true })
+          : f.web.managedQueueList({
+              operation: "queue-list",
+              sessionId,
+              ...(operation === "owner-only queue" && { ownerWaitOnly: true }),
+            });
+      const methods = [...f.methods];
+      const pending = read();
+      try {
+        await entered.promise;
+        if (change === "remove") f.store.sessions.sync("workspace", "codex", []);
+        else if (change !== "identical scan")
+          f.store.sessions.sync("workspace", "codex", [{ ...indexed, archived: true }]);
+        if (change === "identical scan" || change === "archive and restore")
+          f.store.sessions.sync("workspace", "codex", [indexed]);
+      } finally {
+        reply.resolve();
+      }
+      if (change === "identical scan") {
+        expect(await pending).toMatchObject(
+          operation === "capabilities" ? { ownerWaitQueue: true } : { data: [{ id: requestId }] },
+        );
+      } else if (operation === "capabilities") {
+        const result = await pending;
+        expect(result).not.toHaveProperty("ownerWaitQueue");
+        expect(result).toMatchObject({
+          features: { "queue-list": { available: false }, "queue-delete": { available: false } },
+        });
+      } else await expect(pending).rejects.toThrow(/session-(unavailable|archived)/);
+      expect(f.methods).toEqual(methods);
+      expect(hasOwnerWait(f.root, sessionId)).toBe(true);
+      f.store.sessions.sync("workspace", "codex", [indexed]);
+      expect(await read()).toMatchObject(
+        operation === "capabilities" ? { ownerWaitQueue: true } : { data: [{ id: requestId }] },
+      );
     },
   );
 

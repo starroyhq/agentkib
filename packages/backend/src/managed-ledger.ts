@@ -11,6 +11,7 @@ import {
 import path from "node:path";
 import { restrictRemotePath } from "./remote-tls";
 import { codexAttributionChanged } from "./scope-versions";
+import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { beginSqliteWrite, sqliteLockFailure } from "./sqlite-lock-timing";
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
 import { capturePersonStop } from "./sessions/person-stop";
@@ -47,6 +48,7 @@ export function observeManagedCommandResolutions(
 }
 
 export function notifyManagedCommandResolution(dataDir: string, requestId: string): void {
+  queueReadFactsChanged(dataDir, "ledger");
   if (!resolutionListeners.has(dataDir)) return;
   // Reconciliation reads the committed receipt outside of the command's write stack.
   queueMicrotask(() => {
@@ -464,6 +466,7 @@ export function saveManagedRecord(dataDir: string, record: Record<string, unknow
       retireCodexActivity(database, dataDir, previous, record);
       database.exec("COMMIT");
     }
+    queueReadFactsChanged(dataDir, "ledger", [id]);
     if (managedAttributionChanged(previous, record))
       changedManagedScope(dataDir, id, nativeIdFromStoredRecord(previous), record.native_id);
   } catch (error) {
@@ -492,7 +495,10 @@ export function deleteManagedSessionRecord(dataDir: string, sessionId: string): 
       .get(sessionId);
     retireCodexActivity(database, dataDir, deleted?.record);
     database.exec("COMMIT");
-    if (deleted) changedManagedScope(dataDir, sessionId, nativeIdFromStoredRecord(deleted.record));
+    if (deleted) {
+      queueReadFactsChanged(dataDir, "ledger", [sessionId]);
+      changedManagedScope(dataDir, sessionId, nativeIdFromStoredRecord(deleted.record));
+    }
   } catch (error) {
     if (database.isTransaction) database.exec("ROLLBACK");
     throw error;
@@ -760,7 +766,10 @@ export function deleteManagedSessions(dataDir: string, ids: readonly string[]): 
       deleteBindings?.run(id);
     }
     database.exec("COMMIT");
-    if (sessions.length) codexAttributionChanged(dataDir, { sessions, nativeIds });
+    if (sessions.length) {
+      queueReadFactsChanged(dataDir, "ledger", sessions);
+      codexAttributionChanged(dataDir, { sessions, nativeIds });
+    }
   } catch (error) {
     try {
       database.exec("ROLLBACK");
@@ -800,6 +809,11 @@ export function dispatchManagedCommand(dataDir: string, requestId: string): void
   if (!database) throw new Error("session-unavailable");
   try {
     dispatchManagedCommandInTransaction(database, requestId);
+    const session = database
+      .prepare("SELECT session_id FROM managed_commands WHERE request_id=?")
+      .get(requestId);
+    if (typeof session?.session_id === "string")
+      queueReadFactsChanged(dataDir, "ledger", [session.session_id]);
   } finally {
     database.close();
   }
@@ -948,6 +962,7 @@ export function saveManagedSettingsReceipt(
     if (record.released === true) retireCodexActivity(database, dataDir, previous, record);
     resolvePreparedManagedCommand(database, record.id, { requestId, result });
     database.exec("COMMIT");
+    queueReadFactsChanged(dataDir, "ledger", [record.id]);
     if (managedAttributionChanged(previous, record))
       changedManagedScope(dataDir, record.id, nativeIdFromStoredRecord(previous), record.native_id);
   } catch (error) {
@@ -1000,6 +1015,7 @@ export function observeManagedCommandCompletion(
         .run(JSON.stringify(completed), row.request_id);
     }
     database.exec("COMMIT");
+    queueReadFactsChanged(dataDir, "ledger", [sessionId]);
   } catch (error) {
     try {
       database.exec("ROLLBACK");
@@ -1363,6 +1379,7 @@ export function persistManagedSnapshot(
       activity && writeCodexSnapshotActivity(database, dataDir, record, activity, inputSequence);
     if (receipt) resolvePreparedManagedCommand(database, expected.id, receipt);
     database.exec("COMMIT");
+    queueReadFactsChanged(dataDir, "ledger", [expected.id]);
     if (activityChanged) {
       try {
         activity.notify?.();

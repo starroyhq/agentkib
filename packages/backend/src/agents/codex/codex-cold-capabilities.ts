@@ -1,9 +1,11 @@
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_CAPABILITIES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { managedSessionHasUnknownCommands } from "../../managed-ledger";
 import type { BackendStore } from "../../store";
 import {
+  codexPhysicalHome,
   codexQueueHome,
   codexQueueLocation,
+  indexedCodexQueueSource,
   type QueueDirectoryChecks,
 } from "./codex-queue-read-binding";
 import { managedRecordInWorkspace, type ManagedRecord } from "./managed-records";
@@ -98,8 +100,15 @@ function queueLocationChange(
   if (!before.location) return before.reason;
   const after = observeCodexQueueLocation(host, source, checks);
   if (!after.location) return after.reason;
-  if (before.location.homeIdentity !== after.location.homeIdentity)
-    return REMOTE_ERROR_CODES.codexHomeChanged;
+  try {
+    if (
+      before.location.homeIdentity !== after.location.homeIdentity ||
+      codexPhysicalHome(before.location.homeEntry) !== before.location.homeIdentity
+    )
+      return REMOTE_ERROR_CODES.codexHomeChanged;
+  } catch {
+    return REMOTE_ERROR_CODES.codexHomeUnavailable;
+  }
   if (before.location.key !== after.location.key) return REMOTE_ERROR_CODES.sessionUnavailable;
 }
 
@@ -161,7 +170,9 @@ function verifiedPersonalCodexWait(
   if (
     (persisted
       ? !latest
-      : !indexedWait ||
+      : latest !== null ||
+        !indexedCodexQueueSource(host.store, source.id) ||
+        !indexedWait ||
         indexedWait.requestId !== waiting.request.requestId ||
         indexedWait.homeIdentity !== before.location?.homeIdentity) ||
     ownerWaitBindingReason(waiting, source, checks.assertHome) ||
@@ -222,4 +233,25 @@ export function followerUnavailableFeatures() {
     (operation) =>
       [operation, { available: false, reason: "follower-operation-unverified" }] as const,
   );
+}
+
+export function revokeCodexQueueCapabilities<T extends { features: Record<string, unknown> }>(
+  result: T & { ownerWaitQueue?: boolean },
+): T {
+  const ownerWaitQueue = result.ownerWaitQueue;
+  delete result.ownerWaitQueue;
+  for (const [name, feature] of Object.entries(result.features))
+    if (
+      (name === "queue" ||
+        name.startsWith("queue-") ||
+        name === REMOTE_CAPABILITIES.session.stopPausesQueue) &&
+      typeof feature === "object" &&
+      feature !== null &&
+      "available" in feature &&
+      feature.available === true
+    )
+      result.features[name] = { available: false, reason: REMOTE_ERROR_CODES.sessionUnavailable };
+  if (ownerWaitQueue)
+    result.features.send = { available: false, reason: REMOTE_ERROR_CODES.sessionUnavailable };
+  return result;
 }

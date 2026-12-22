@@ -8,7 +8,7 @@ import { TASK_TERMINAL_PREFIX } from "../orchestration-worker-task-recovery";
 
 const MAX_RELEASED_TASKS_PER_SESSION = 200;
 
-function hasReleasedTasks(db: DatabaseSync): boolean {
+export function hasReleasedWorkerTasks(db: DatabaseSync): boolean {
   return !!db
     .prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_released_worker_tasks'")
     .get();
@@ -69,7 +69,7 @@ export function retainReleasedWorkerTasks(
 }
 
 export function forgetReleasedWorkerSession(db: DatabaseSync, sessionId: string): void {
-  if (hasReleasedTasks(db))
+  if (hasReleasedWorkerTasks(db))
     db.prepare("DELETE FROM orchestration_released_worker_tasks WHERE session_id=?").run(sessionId);
 }
 
@@ -81,7 +81,7 @@ export function bindReleasedWorkerTurn(
   turnId: string,
 ) {
   const previous = withManagedLedgerReader(dataDir, (db) =>
-    hasReleasedTasks(db)
+    hasReleasedWorkerTasks(db)
       ? db
           .prepare(
             "SELECT turn_id FROM orchestration_released_worker_tasks WHERE session_id=? AND request_id=?",
@@ -112,7 +112,7 @@ export function withdrawReleasedQueueSubmission(
   deviceId: string,
 ) {
   if (
-    !hasReleasedTasks(db) ||
+    !hasReleasedWorkerTasks(db) ||
     !db
       .prepare(
         "SELECT 1 FROM orchestration_released_worker_tasks WHERE session_id=? AND request_id=? AND turn_id IS NULL",
@@ -142,7 +142,7 @@ export function withdrawReleasedQueueSubmission(
 
 /** Match verified keys only. A provisional timestamp match can refer to another turn. */
 export function isReleasedWorkerTurn(db: DatabaseSync, sessionId: string, keys: readonly string[]) {
-  if (!keys.length || !hasReleasedTasks(db)) return false;
+  if (!keys.length || !hasReleasedWorkerTasks(db)) return false;
   const ids = JSON.stringify(keys);
   return !!db
     .prepare(`WITH observed(id) AS (SELECT value FROM json_each(?))

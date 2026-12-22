@@ -3,8 +3,14 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, it, onTestFinished } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { expect, it, onTestFinished, vi } from "vitest";
+import {
+  antigravityResumeBlocker,
+  antigravityUpgradeBlocker,
+} from "../../../packages/backend/src/agents/antigravity/upgrade-work";
 import { readAntigravityUpgradeBlockers } from "../../../packages/backend/src/agents/antigravity/upgrade-blocker-evidence";
+import { antigravityQueueEvidenceKey } from "../../../packages/backend/src/agents/antigravity/upgrade-derived-work";
 import {
   claimManagedCommand,
   openManagedLedger,
@@ -174,7 +180,6 @@ it("distinguishes resolved queue bookkeeping and exact zero-write from possible 
   const noWrite = { accepted: false, completed: false, controlOutcome: "not-dispatched" };
   insert({}, noWrite);
   insert({ runtimeBootId: host.runtimeBootId }, null);
-  insert({ workspaceId: "other-workspace" });
   insert({}, {}, "other");
   const contradiction = insert({ turnId: "possible-native-write" }, noWrite);
   const wrongReceipt = insert({}, { ...noWrite, requestId: "wrong-request" });
@@ -183,6 +188,7 @@ it("distinguishes resolved queue bookkeeping and exact zero-write from possible 
   expect(
     report.blockers.map(({ receiptRequestId, acceptance }) => ({ receiptRequestId, acceptance })),
   ).toEqual([
+    { receiptRequestId: undefined, acceptance: "possibly-dispatched" },
     { receiptRequestId: contradiction, acceptance: "possibly-dispatched" },
     { receiptRequestId: undefined, acceptance: "unverified" },
     { receiptRequestId: undefined, acceptance: "possibly-dispatched" },
@@ -252,3 +258,172 @@ it("distinguishes a bounded report from an empty and complete command inspection
   expect(report).toMatchObject({ status: "truncated", waitFor: allGaps });
   expect(report.blockers).toHaveLength(256);
 });
+
+it.each(["workspace", "mode", "same boot linked create"] as const)(
+  "reports a guard candidate with conflicting scope without disclosing its original number (%s)",
+  (kind) => {
+    const { host, binding, agyLease, insert } = fixture();
+    const id =
+      kind === "same boot linked create"
+        ? insert(
+            {
+              operation: "create",
+              runtimeBootId: host.runtimeBootId,
+              nativeId: binding.nativeId,
+              agyCreateSessionId: "another-session",
+              agyLease: { ...agyLease, leaseEpoch: undefined },
+            },
+            null,
+            "create",
+          )
+        : insert(
+            kind === "workspace"
+              ? { workspaceId: "another-workspace" }
+              : { executionMode: "other-mode" },
+          );
+    expect(antigravityUpgradeBlocker(host, binding)).not.toBeNull();
+    const details = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: device });
+    expect(details.blockers).toMatchObject([{ attribution: "unverified", missing: allGaps }]);
+    expect(JSON.stringify(details)).not.toContain(id);
+  },
+);
+
+it.each(["leaseEpoch", "hostInstanceId", "duplicate"] as const)(
+  "keeps a second bound create fenced in the same boot (%s)",
+  (missing) => {
+    const { host, binding, agyLease, insert } = fixture();
+    const evidence = {
+      operation: "create",
+      runtimeBootId: host.runtimeBootId,
+      nativeId: binding.nativeId,
+      agyCreateSessionId: binding.sessionId,
+    };
+    insert({ ...evidence, agyLease }, {}, "create");
+    const second = insert(
+      {
+        ...evidence,
+        agyLease: missing === "duplicate" ? agyLease : { ...agyLease, [missing]: undefined },
+      },
+      null,
+      "create",
+    );
+    expect(antigravityUpgradeBlocker(host, binding)).toMatchObject({
+      reason: "first-write-unverified",
+    });
+    const report = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: device });
+    expect(report.blockers).toHaveLength(2);
+    expect(report.blockers.every(({ attribution }) => attribution === "unverified")).toBe(true);
+    expect(JSON.stringify(report)).not.toContain(second);
+    expect(antigravityUpgradeBlocker(host, { ...binding, nativeId: "unregistered" })).toEqual({
+      reason: "old-binding-unverified",
+    });
+  },
+);
+
+it("keeps a conflicting create fenced beyond the report limit without exposing either original number", () => {
+  const { host, binding, agyLease, insert } = fixture();
+  const origin = {
+    operation: "create",
+    runtimeBootId: host.runtimeBootId,
+    agyCreateSessionId: binding.sessionId,
+    nativeId: binding.nativeId,
+    agyLease,
+  };
+  const accepted = {
+    sessionId: binding.sessionId,
+    runtimeBootId: host.runtimeBootId,
+    completed: true,
+  };
+  const original = insert(origin, accepted, "create");
+  for (let n = 0; n < 256; n++) insert();
+  const conflict = insert(origin, null, "create");
+  expect(antigravityUpgradeBlocker(host, binding)).not.toBeNull();
+  const scope = { receiptDeviceId: device };
+  expect(readAntigravityUpgradeBlockers(host, binding)).toMatchObject({
+    status: "truncated",
+    waitFor: allGaps,
+  });
+  for (const requestId of [original, conflict]) {
+    const report = readAntigravityUpgradeBlockers(host, binding, scope, { requestId });
+    expect(report.blockers).toMatchObject([{ attribution: "unverified", missing: allGaps }]);
+    expect(JSON.stringify(report)).not.toContain(requestId);
+  }
+});
+
+it.each(["admission", "diagnosis", "ordinary resume", "strict resume"] as const)(
+  "uses one ledger snapshot if a queue attempt changes between reads (%s)",
+  (consumer) => {
+    const { host, binding, insert } = fixture();
+    const refused = { accepted: false, completed: false, controlOutcome: "not-dispatched" };
+    const old = insert({}, refused);
+    const replacement = insert({}, refused);
+    const attempt = (requestId: string, status: string) =>
+      JSON.stringify({
+        version: 1,
+        work: [
+          { kind: "queue", requestId, originRequestId: "queue-origin", deviceId: device, status },
+        ],
+      });
+    const writer = openManagedLedger(host.dataDir, true)!;
+    onTestFinished(() => writer.close());
+    writer.exec(
+      "CREATE TABLE claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
+    );
+    writer
+      .prepare("INSERT INTO claude_host_states VALUES (?,?)")
+      .run(antigravityQueueEvidenceKey(binding), attempt(old, "succeeded"));
+    const before = DatabaseSync.prototype.prepare;
+    const change = vi.fn(() => {
+      writer.exec("BEGIN IMMEDIATE");
+      try {
+        writer.prepare("DELETE FROM managed_commands WHERE request_id=?").run(old);
+        writer
+          .prepare("UPDATE claude_host_states SET record=? WHERE session_id=?")
+          .run(attempt(replacement, "pending"), antigravityQueueEvidenceKey(binding));
+        writer.exec("COMMIT");
+      } finally {
+        if (writer.isTransaction) writer.exec("ROLLBACK");
+      }
+    });
+    let sawOpenSnapshot: boolean | undefined;
+    const spy = vi
+      .spyOn(DatabaseSync.prototype, "prepare")
+      .mockImplementation(function (this: DatabaseSync, sql) {
+        if (sql.includes("FROM managed_commands") && sql.includes("json_each($derived)")) {
+          sawOpenSnapshot = this.isTransaction;
+          spy.mockRestore();
+          change();
+        }
+        return before.call(this, sql);
+      });
+    onTestFinished(() => spy.mockRestore());
+    const read = () =>
+      consumer === "diagnosis"
+        ? readAntigravityUpgradeBlockers(host, binding)
+        : consumer === "admission"
+          ? antigravityUpgradeBlocker(host, binding)
+          : antigravityResumeBlocker(
+              host,
+              binding,
+              "fixture-db",
+              consumer === "ordinary resume" ? "send" : undefined,
+            );
+    // Both a missing command and a conflicting present command block. Their diagnostic evidence differs.
+    const initial = read();
+    expect(change).toHaveBeenCalledOnce();
+    expect(sawOpenSnapshot).toBe(true);
+    if (consumer === "diagnosis")
+      expect(initial).toMatchObject({
+        status: "readable",
+        blockers: [{ attribution: "unverified", acceptance: "possibly-dispatched" }],
+      });
+    else expect(initial).toMatchObject({ reason: "derived-work-unverified" });
+    expect(read()).toEqual(
+      consumer === "admission"
+        ? null
+        : consumer === "diagnosis"
+          ? { status: "readable", blockers: [], waitFor: [] }
+          : { reason: "first-write-unverified" },
+    );
+  },
+);

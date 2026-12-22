@@ -13,6 +13,7 @@ import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestrat
 import { controlReceiptFingerprint, stableJson } from "../../sessions/control-receipts";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityRunnerRecord } from "./session-target";
+import { assertAntigravityUpgradeAdmission } from "./upgrade-work";
 
 export async function reconcileSharedAntigravityRestart(
   dataDir: string,
@@ -44,19 +45,21 @@ export async function restartSharedAntigravityWorker(
     requestId,
     ...(reason && { reason }),
   });
+  const fingerprint = controlReceiptFingerprint(stableJson(request));
+  const evidence = {
+    operation: "worker-restart",
+    workspaceId,
+    runtimeBootId,
+    expectedRevision,
+    executionMode: "antigravity-acp-managed",
+  };
   const previous = claimManagedCommand(
     dataDir,
     requestId,
     sessionId,
-    controlReceiptFingerprint(stableJson(request)),
+    fingerprint,
     deviceId,
-    {
-      operation: "worker-restart",
-      workspaceId,
-      runtimeBootId,
-      expectedRevision,
-      executionMode: "antigravity-acp-managed",
-    },
+    evidence,
   );
   if (previous) {
     const outcome = previous.controlOutcome;
@@ -69,6 +72,13 @@ export async function restartSharedAntigravityWorker(
   try {
     await record.runner.restartShared(() => {
       verify();
+      if (record.binding)
+        assertAntigravityUpgradeAdmission({ dataDir, runtimeBootId }, record.binding, {
+          requestId,
+          deviceId,
+          fingerprint,
+          evidence,
+        });
       if (dispatched) return;
       const snapshot = record.runner.snapshot();
       if (snapshot.revision !== expectedRevision || snapshot.turnId !== request.turnId)

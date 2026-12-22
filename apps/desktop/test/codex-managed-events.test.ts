@@ -473,11 +473,11 @@ describe("Codex manual compaction", () => {
 });
 
 describe("Codex queued messages", () => {
-  async function mixedQueue() {
+  async function mixedQueue(hosted = ["First hosted", "Second hosted"]) {
     const f = fixture();
     f.setServerUserAgent("agentkib/0.167.0");
     expect(await f.send()).toMatchObject({ accepted: true });
-    for (const text of ["First hosted", "Second hosted"])
+    for (const text of hosted)
       expect(await f.send({ operation: "queue-add", text })).toMatchObject({ accepted: true });
     const native = [{ id: "legacy-native-item" }];
     f.intercept((method) => {
@@ -579,6 +579,47 @@ describe("Codex queued messages", () => {
       complete: false,
       data: [{ id: ids[0] }],
     });
+  });
+
+  it.each([
+    { paging: "single page", withHosted: true },
+    { paging: "split pages", withHosted: true },
+    { paging: "single page", withHosted: false },
+    { paging: "split pages", withHosted: false },
+  ] as const)(
+    "keeps the native front from $paging before the display limit (hosted rows: $withHosted)",
+    async ({ paging, withHosted }) => {
+      const { f, queue } = await mixedQueue(withHosted ? ["Hosted"] : []);
+      const native = [{ id: "native-first" }, { id: "native-second" }, { id: "native-third" }];
+      const cursors: unknown[] = [];
+      f.intercept((method, params) => {
+        if (method !== "thread/queue/list") return;
+        cursors.push(params.cursor);
+        if (paging === "single page") return { data: native, nextCursor: null };
+        return params.cursor === null
+          ? { data: native.slice(0, 1), nextCursor: "second-page" }
+          : { data: native.slice(1), nextCursor: null };
+      });
+      expect(await queue(2)).toMatchObject({ data: native.slice(0, 2), complete: false });
+      expect(cursors).toEqual(paging === "single page" ? [null] : [null, "second-page"]);
+    },
+  );
+
+  it("keeps native pagination bounded separately from the merged display limit", async () => {
+    const { f, queue, ids } = await mixedQueue(["Hosted"]);
+    const cursors: unknown[] = [];
+    f.intercept((method, params) => {
+      if (method !== "thread/queue/list") return;
+      cursors.push(params.cursor);
+      if (params.cursor === null)
+        return {
+          data: Array.from({ length: 100 }, (_, index) => ({ id: `legacy-${index}` })),
+          nextCursor: "overflow-page",
+        };
+      return { data: [{ id: "overflow" }], nextCursor: "unread-page" };
+    });
+    expect(await queue(1)).toMatchObject({ data: [{ id: ids[1] }], complete: false });
+    expect(cursors).toEqual([null, "overflow-page"]);
   });
 
   it.each(["cross-source move", "truncated desired", "duplicate", "incomplete evidence"])(

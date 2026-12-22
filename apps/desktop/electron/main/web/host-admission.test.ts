@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook } from "@testing-library/react";
+import { useEffect } from "react";
 import {
   decodeApiError,
   WebClient,
@@ -690,6 +691,7 @@ describe("send recovery through the host admission routes", () => {
     const selectedLiveRead = deferred();
     const selectedCapabilitiesRead = deferred();
     const releaseCapabilities = deferred();
+    const selectedCapabilitiesCommitted = deferred();
     const bridge: ConversationClientBridge = {
       async request<T>(path: string, body?: unknown) {
         const route = path.split("?")[0]!;
@@ -800,7 +802,15 @@ describe("send recovery through the host admission routes", () => {
       uploadAttachment: vi.fn(),
     };
     const client = new WebClient(undefined, { type: "same-origin" }, bridge);
-    const view = renderHook(() => useSessionController({ client, embedded: true }));
+    const view = renderHook(() => {
+      const controller = useSessionController({ client, embedded: true });
+      const capabilities = controller.capabilities;
+      useEffect(() => {
+        if (capabilities?.sessionId === sessionId && capabilities.features.attachments?.available)
+          selectedCapabilitiesCommitted.resolve();
+      }, [capabilities]);
+      return controller;
+    });
     await act(async () => catalogRead.promise);
     act(() => {
       view.result.current.choose(sessionId);
@@ -811,12 +821,11 @@ describe("send recovery through the host admission routes", () => {
         await selectedCapabilitiesRead.promise;
         releaseCapabilities.resolve();
       });
-      await waitFor(() =>
-        expect(view.result.current.capabilities).toMatchObject({
-          sessionId,
-          features: { attachments: { available: true } },
-        }),
-      );
+      await selectedCapabilitiesCommitted.promise;
+      expect(view.result.current.capabilities).toMatchObject({
+        sessionId,
+        features: { attachments: { available: true } },
+      });
     }
     expect(view.result.current.controlReady).toBe(true);
     act(() => view.result.current.setMessage(text));

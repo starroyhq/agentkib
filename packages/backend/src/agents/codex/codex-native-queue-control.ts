@@ -189,10 +189,12 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
   )
     throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
 
+  // The hosted plan applies the display limit after merging both queues.
+  const nativeRequest = hosted ? { ...request, limit: undefined } : request;
   const read = () =>
     personalWait
-      ? readCodexOwnerWaitQueue(request, host, options, record, binding, personalWait)
-      : readBoundCodexNativeQueue(request, host, options, record, binding);
+      ? readCodexOwnerWaitQueue(nativeRequest, host, options, record, binding, personalWait)
+      : readBoundCodexNativeQueue(nativeRequest, host, options, record, binding);
   try {
     return await (hosted ? hosted.list(read) : read());
   } finally {

@@ -295,7 +295,10 @@ function codexReports(
   );
   return {
     serial: queue.serial,
-    list: (quotaHeld: boolean) => queue.list(f.sessionId, 100, true, () => quotaHeld),
+    list: (quotaHeld: boolean) =>
+      queue
+        .readPlan(f.sessionId, 100, undefined, () => quotaHeld)!
+        .list(async () => ({ data: [], complete: true, nextCursor: null })),
     queue: (text: string, report?: { beforeDispatch(): void }) =>
       queue.control(
         {

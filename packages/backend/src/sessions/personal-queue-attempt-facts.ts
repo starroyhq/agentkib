@@ -508,7 +508,7 @@ export function personalQueueAttemptFacts(
           scope,
           history.submissionsFor(String(current.id)),
         )) ||
-      (((verifiesAcpLineage(scope) && evidence.operation === "queue-add") ||
+      (((submission && verifiesAcpLineage(scope) && evidence.operation === "queue-add") ||
         evidence.queuedSubmission !== undefined) &&
         (submission?.clientUserMessageId !== row.request_id ||
           !attachmentCustodyVerified(

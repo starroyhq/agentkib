@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import {
   decodeApiError,
   WebClient,
@@ -750,11 +750,18 @@ describe("send recovery through the host admission routes", () => {
       view.result.current.choose(sessionId);
     });
     await act(async () => selectedLiveRead.promise);
-    if (image)
+    if (image) {
       await act(async () => {
         await selectedCapabilitiesRead.promise;
         releaseCapabilities.resolve();
       });
+      await waitFor(() =>
+        expect(view.result.current.capabilities).toMatchObject({
+          sessionId,
+          features: { attachments: { available: true } },
+        }),
+      );
+    }
     expect(view.result.current.controlReady).toBe(true);
     act(() => view.result.current.setMessage(text));
     await act(async () => {

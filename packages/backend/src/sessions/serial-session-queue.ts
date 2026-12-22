@@ -68,10 +68,11 @@ import { messageText } from "../session-events";
 import { requeueUnwrittenAttempt, resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
 import {
   assertQueuedDispatchAttempt,
-  queuedSendHasClaim,
+  releaseSerialQueueItem,
   queuedSendProvesUnwritten,
   queuedSendRequest,
   sameQueuedDispatchAttempt,
+  settleReleasedQueuedAttempt,
 } from "./serial-queue-dispatch";
 import {
   SCHEDULE_DISPATCH_REFUSED,
@@ -1008,18 +1009,9 @@ export class SerialSessionQueue {
   }
 
   #releasePermit(id: string, permit: Permit): void {
-    this.#store.update(permit.scope.key, (state, database) => {
-      const item = state.work.find((work) => sameQueuedDispatchAttempt(work, permit.item));
-      if (item?.status !== "claimed" && !(permit.sending && item?.status === "pending")) return;
-      item.status = "pending";
-      if (!permit.sending || item.dispatchedAt !== undefined) return;
-      if (!queuedSendHasClaim(database, item.requestId)) requeueUnwrittenAttempt(item, true);
-      else {
-        item.status = "unknown";
-        state.paused = true;
-        state.reason ??= REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
-      }
-    });
+    this.#store.update(permit.scope.key, (state, database) =>
+      releaseSerialQueueItem(state, database, permit.item, permit.sending),
+    );
     this.#permits.delete(id);
   }
 
@@ -1364,12 +1356,18 @@ export class SerialSessionQueue {
           result = { accepted: true, controlOutcome: "accepted" };
       }
     }
-    if (dispatchedAt === undefined && this.#permits.get(request.permitId) !== permit)
+    if (dispatchedAt === undefined && this.#permits.get(request.permitId) !== permit) {
+      if (!codex && this.scope(scope.sessionId)?.key === scope.key)
+        this.#store.update(
+          scope.key,
+          settleReleasedQueuedAttempt(permit.item, sendRequest, scope.workspaceId, mode, result),
+        );
       return {
         accepted: false,
         controlOutcome: "not-dispatched",
         reason: "schedule-permit-unavailable",
       };
+    }
     this.#permits.delete(request.permitId);
     if (
       dispatchedAt === undefined &&

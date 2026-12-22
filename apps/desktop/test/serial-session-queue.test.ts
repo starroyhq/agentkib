@@ -2931,6 +2931,45 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
   });
 
   it.each([
+    { queuedSubmission: { status: "pending" } },
+    { status: "queued" },
+    { status: "unknown" },
+    { outcome: "unknown" },
+    { operation: "queue-add" },
+    { deviceId: "wrong-device" },
+  ])(
+    "holds a contradictory live refusal even without a durable claim (%j)",
+    async (counterevidence) => {
+      const f = await fixture("antigravity");
+      await f.control()("queue-add", { text: "Keep the original attempt" });
+      const permit = await f.prepare();
+      f.send.mockResolvedValueOnce({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-busy",
+        ...counterevidence,
+      });
+      expect(await f.queue.schedule(permit)).toMatchObject({
+        accepted: false,
+        controlOutcome: "unknown",
+      });
+      const key = f.queue.scope(f.sessionId)!.key;
+      expect(f.queue.stateStore.peek(key)!.work[0]).toMatchObject({
+        status: "unknown",
+        requestId: permit.requestId,
+      });
+      expect(await f.queue.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+      expect(
+        readControlReceipt(f.directory, {
+          requestId: permit.requestId,
+          deviceId: permit.deviceId,
+        }),
+      ).toMatchObject({ found: false });
+      expect(f.requests).toEqual([]);
+    },
+  );
+
+  it.each([
     ["antigravity", "antigravity-acp-managed"],
     ["devin", "devin-print"],
     ["deepseek-harness", "dsh-follower"],

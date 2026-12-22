@@ -1,8 +1,14 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import type { ClaudeHostWork } from "../agents/claude/claude-host-state";
-import { controlReceiptFingerprint, stableDshWireValue, stableJson } from "./control-receipts";
+import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
+import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+import {
+  controlReceiptFingerprint,
+  hasControlRefusalCounterevidence,
+  stableDshWireValue,
+  stableJson,
+} from "./control-receipts";
 
 export function sameQueuedDispatchAttempt(item: ClaudeHostWork, expected: ClaudeHostWork) {
   return (
@@ -58,8 +64,29 @@ type ReceiptClaim = {
   evidence: string | null;
 };
 
-export function queuedSendHasClaim(database: DatabaseSync, requestId: string) {
-  return !!database.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(requestId);
+function readScheduledClaim(database: DatabaseSync, requestId: string) {
+  return database
+    .prepare(`SELECT session_id,device_id,fingerprint,claim_version,phase,result,evidence
+      FROM managed_commands WHERE request_id=?`)
+    .get(requestId) as ReceiptClaim | undefined;
+}
+
+export function releaseSerialQueueItem(
+  state: ClaudeHostState,
+  database: DatabaseSync,
+  original: ClaudeHostWork,
+  sending?: boolean,
+) {
+  const item = state.work.find((work) => sameQueuedDispatchAttempt(work, original));
+  if (item?.status !== "claimed" && !(sending && item?.status === "pending")) return;
+  item.status = "pending";
+  if (!sending || item.dispatchedAt !== undefined) return;
+  if (!readScheduledClaim(database, item.requestId)) requeueUnwrittenAttempt(item, true);
+  else {
+    item.status = "unknown";
+    state.paused = true;
+    state.reason ??= REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
+  }
 }
 
 function parseObject(value: string | null): Record<string, unknown> | undefined {
@@ -75,36 +102,36 @@ function parseObject(value: string | null): Record<string, unknown> | undefined 
 
 function zeroWrite(
   result: Record<string, unknown>,
-  { requestId, sessionId, runtimeBootId }: ScheduledSend,
+  request: ScheduledSend,
+  workspaceId: string,
   receipt: boolean,
 ) {
+  const { requestId, sessionId, runtimeBootId, operation, deviceId, expectedRevision } = request;
   return (
     result.accepted === false &&
     result.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched &&
     (result.completed === false || (!receipt && result.completed === undefined)) &&
-    (result.completionObserved === false || result.completionObserved === undefined) &&
     (result.requestId === requestId || (!receipt && result.requestId === undefined)) &&
     (result.sessionId === sessionId || (!receipt && result.sessionId === undefined)) &&
     (result.runtimeBootId === runtimeBootId || (!receipt && result.runtimeBootId === undefined)) &&
     result.turnId == null &&
     result.nativeMessageId == null &&
-    result.nativeRequestId == null
+    result.nativeRequestId == null &&
+    !hasControlRefusalCounterevidence(result, {
+      operation,
+      deviceId,
+      workspaceId,
+      expectedRevision,
+    })
   );
 }
 
-/** Called in the queue state transaction. A replay can contradict the live refusal. */
-export function queuedSendProvesUnwritten(
-  database: DatabaseSync,
+function persistedUnwritten(
+  row: ReceiptClaim,
   request: ScheduledSend,
   workspaceId: string,
   mode: string,
-  result: Record<string, unknown>,
 ) {
-  if (!zeroWrite(result, request, false)) return false;
-  const row = database
-    .prepare("SELECT * FROM managed_commands WHERE request_id=?")
-    .get(request.requestId) as ReceiptClaim | undefined;
-  if (!row) return true;
   const evidence = parseObject(row.evidence);
   const receipt = parseObject(row.result);
   const encoded =
@@ -128,8 +155,45 @@ export function queuedSendProvesUnwritten(
     evidence.agyPromptTerminal == null &&
     evidence.agyFirstPromptWritten !== true &&
     receipt !== undefined &&
-    zeroWrite(receipt, request, true)
+    zeroWrite(receipt, request, workspaceId, true)
   );
+}
+
+/** Called in the queue state transaction. A replay can contradict the live refusal. */
+export function queuedSendProvesUnwritten(
+  database: DatabaseSync,
+  request: ScheduledSend,
+  workspaceId: string,
+  mode: string,
+  result: Record<string, unknown>,
+) {
+  if (!zeroWrite(result, request, workspaceId, false)) return false;
+  const row = readScheduledClaim(database, request.requestId);
+  return !row || persistedUnwritten(row, request, workspaceId, mode);
+}
+
+/** A revoked permit stays unusable even if the adapter later proves its attempt never wrote. */
+export function settleReleasedQueuedAttempt(
+  original: ClaudeHostWork,
+  request: ScheduledSend,
+  workspaceId: string,
+  mode: string,
+  result: Record<string, unknown>,
+) {
+  return (state: ClaudeHostState, database: DatabaseSync) => {
+    const item = state.work.find((work) => sameQueuedDispatchAttempt(work, original));
+    if (
+      item?.status !== "unknown" ||
+      item.outcomeUnconfirmed ||
+      original.dispatchedAt !== undefined ||
+      item.dispatchedAt !== undefined ||
+      !zeroWrite(result, request, workspaceId, false)
+    )
+      return;
+    const row = readScheduledClaim(database, request.requestId);
+    if (row && persistedUnwritten(row, request, workspaceId, mode))
+      requeueUnwrittenAttempt(item, true);
+  };
 }
 
 export function assertQueuedDispatchAttempt(item: ClaudeHostWork, expected: ClaudeHostWork) {

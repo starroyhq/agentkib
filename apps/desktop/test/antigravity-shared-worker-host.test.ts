@@ -29,6 +29,7 @@ import {
   AcpUndispatchedError,
   AntigravityAcp,
 } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityDispatchStore } from "../../../packages/backend/src/agents/antigravity/dispatch-store";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
 import * as promptTerminal from "../../../packages/backend/src/agents/antigravity/prompt-terminal";
@@ -69,6 +70,10 @@ import { LeadRegistry } from "../../../packages/backend/src/orchestration-regist
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { workerCatalogSession } from "../../../packages/backend/src/orchestration/lane-host";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import {
+  controlReceiptFingerprint as scheduledRequestFingerprint,
+  stableJson,
+} from "../../../packages/backend/src/sessions/control-receipts";
 import { antigravityActivityOwner } from "../../../packages/backend/src/sessions/activity-identities";
 import { readManagedActivity } from "../../../packages/backend/src/sessions/activity-ledger";
 import { WorkerReviewLedger } from "../../../packages/backend/src/worker-review/ledger";
@@ -6126,6 +6131,252 @@ it.each([
       await cold.close();
       await web.closeAsync();
     }
+  },
+);
+
+async function preparedSharedQueue() {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+  worker.service.lanes.workerReads = {
+    antigravity: (...args) => f.web.antigravitySessionProvider().workerReadSnapshot(...args),
+  };
+  expect(await worker.send()).toMatchObject({ accepted: true, operation: "send" });
+  const origin = await worker.send();
+  expect(origin).toMatchObject({ accepted: true, operation: "queue-add" });
+  await f.finishTurn(sessionId);
+  const start = f.writes.length;
+  const attempts = async () =>
+    (await f.web.serialScheduleList()).find((row) => row.sessionId === sessionId);
+  const prepare = async (row: NonNullable<Awaited<ReturnType<typeof attempts>>>) => {
+    const next = row.next;
+    if (!next) throw new Error("expected the queued attempt");
+    const { requestId, itemId, deviceId } = next;
+    const scope = {
+      sessionId,
+      requestId,
+      itemId,
+      deviceId,
+      runtimeBootId: row.runtimeBootId,
+      expectedRevision: row.revision,
+    };
+    const permit = await f.web.serialSchedule({ ...scope, operation: "schedule-prepare" });
+    expect(permit).toMatchObject({ accepted: true });
+    return {
+      ...scope,
+      submit: () =>
+        f.web.serialSchedule({
+          ...scope,
+          operation: "schedule-dispatch",
+          permitId: permit.permitId,
+          restrictNativePolicy: false,
+        }),
+    };
+  };
+  const schedule = (await attempts())!;
+  const permit = await prepare(schedule);
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  const queue = () => {
+    const row = db
+      .prepare(`SELECT session_id,record FROM claude_host_states
+      WHERE json_extract(record,'$.work[0].id')=?`)
+      .get(permit.itemId)!;
+    return { key: row.session_id, state: JSON.parse(String(row.record)) };
+  };
+  const receipt = () =>
+    db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(permit.requestId);
+  const methods = () => f.writes.slice(start).map(({ method }) => method);
+  const control = async (operation: "queue-pause" | "queue-resume") =>
+    f.web.managedControl({
+      sessionId,
+      operation,
+      deviceId: permit.deviceId,
+      runtimeBootId: permit.runtimeBootId,
+      expectedRevision: (await f.live(sessionId)).revision,
+      requestId: randomUUID(),
+      experimentalEnabled: true,
+    });
+  expect(queue().state.work[0]).toMatchObject({
+    status: "claimed",
+    originRequestId: origin.requestId,
+  });
+  return { f, db, queue, receipt, permit, methods, attempts, control, prepare };
+}
+
+it.each(["session pause", "item pause", "expiry", "unresolved", "replacement"] as const)(
+  "reconciles an exact late queue refusal after %s",
+  async (scenario) => {
+    const { f, db, queue, receipt, permit, methods, attempts, control, prepare } =
+      await preparedSharedQueue();
+    const original = structuredClone(queue().state.work[0]);
+    const ready = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    const originalAdmit = AntigravityDispatchStore.prototype.admitPrompt;
+    const gate = vi
+      .spyOn(AntigravityDispatchStore.prototype, "admitPrompt")
+      .mockImplementation(async function (this: AntigravityDispatchStore, ...args) {
+        if (receipt()?.phase === "prepared") {
+          ready.resolve();
+          await release.promise;
+        }
+        return originalAdmit.apply(this, args);
+      });
+    const send = permit.submit();
+    let replaced;
+    try {
+      expect(
+        await Promise.race([ready.promise.then(() => "claimed"), send.then(() => "done")]),
+      ).toBe("claimed");
+      expect(receipt()).toMatchObject({ phase: "prepared", result: null });
+      if (scenario === "item pause")
+        expect(
+          await f.web.serialSchedule({
+            operation: "schedule-pause",
+            sessionId: permit.sessionId,
+            deviceId: permit.deviceId,
+            runtimeBootId: permit.runtimeBootId,
+            requestId: randomUUID(),
+            itemId: permit.itemId,
+            scheduledRequestId: permit.requestId,
+          }),
+        ).toMatchObject({ accepted: true, schedulePaused: true });
+      else if (scenario === "expiry") {
+        const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16_001);
+        try {
+          await f.web.serialScheduleList();
+        } finally {
+          clock.mockRestore();
+        }
+      } else {
+        expect(await control("queue-pause")).toMatchObject({ accepted: true });
+      }
+      expect(queue().state.work[0]).toEqual({ ...original, status: "unknown" });
+      expect(await attempts()).toMatchObject({ paused: true, next: null });
+      expect(methods()).toEqual([]);
+      if (scenario === "unresolved") {
+        // Simulate storage losing the refusal, without inventing a new terminal state.
+        db.exec(`CREATE TRIGGER leave_pending BEFORE UPDATE OF result ON managed_commands
+        WHEN OLD.request_id='${permit.requestId}' BEGIN SELECT RAISE(IGNORE); END`);
+        await expect(control("queue-resume")).rejects.toThrow("control-outcome-unconfirmed");
+      }
+      if (scenario === "replacement") {
+        const { key, state } = queue();
+        state.work[0].originRequestId = randomUUID();
+        replaced = state.work[0];
+        db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+          JSON.stringify(state),
+          key,
+        );
+      }
+    } finally {
+      release.resolve();
+    }
+    expect(await send).toMatchObject({ accepted: false, reason: "schedule-permit-unavailable" });
+    gate.mockRestore();
+    expect(methods()).toEqual([]);
+    const before = receipt()!;
+    const resume = () => control("queue-resume");
+    if (scenario === "unresolved" || scenario === "replacement") {
+      expect(before.phase).toBe(scenario === "unresolved" ? "prepared" : "resolved");
+      expect(queue().state.work[0]).toEqual(replaced ?? { ...original, status: "unknown" });
+      await expect(resume()).rejects.toThrow("control-outcome-unconfirmed");
+      expect(await attempts()).toMatchObject({ paused: true, next: null });
+      expect(methods()).toEqual([]);
+      return;
+    }
+    expect(before.phase).toBe("resolved");
+    expect(JSON.parse(String(before.result))).toMatchObject({
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      sessionId: permit.sessionId,
+      requestId: permit.requestId,
+      runtimeBootId: permit.runtimeBootId,
+    });
+    const paused = queue().state;
+    expect(paused.paused).toBe(true);
+    const next = paused.work[0];
+    expect(next.requestId).not.toBe(permit.requestId);
+    expect(next).toEqual({ ...original, requestId: next.requestId, status: "pending" });
+    expect(await permit.submit()).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(methods()).toEqual([]);
+    expect(receipt()).toEqual(before);
+    expect(await attempts()).toMatchObject({ paused: true, next: null });
+    expect(await resume()).toMatchObject({ accepted: true });
+    const nextPermit = await prepare((await attempts())!);
+    expect(nextPermit.requestId).toBe(next.requestId);
+    expect(await nextPermit.submit()).toMatchObject({ accepted: true });
+    expect(methods()).toEqual(["session/prompt"]);
+    expect(receipt()).toEqual(before);
+    await f.finishTurn(permit.sessionId);
+  },
+);
+
+const conflictingQueueReceipts = [
+  ["accepted queue item", { queuedSubmission: { status: "pending" } }],
+  ["queued status", { status: "queued" }],
+  ["unknown status", { status: "unknown" }],
+  ["old accepted outcome", { outcome: "accepted" }],
+  ["old completed outcome", { outcome: "completed" }],
+  ["other device", { deviceId: "different-device" }],
+  ["other operation", { operation: "queue-add" }],
+  ["other revision", { expectedRevision: -1 }],
+  ["other workspace", { workspaceId: "different-workspace" }],
+] as const;
+
+it.each(conflictingQueueReceipts)(
+  "keeps the original queued attempt with a %s receipt",
+  async (_label, contradiction) => {
+    const { f, queue, receipt, permit, methods, attempts } = await preparedSharedQueue();
+    const { sessionId, requestId, deviceId, runtimeBootId, expectedRevision } = permit;
+    const previous = structuredClone(queue().state.work[0]);
+    const request = {
+      operation: "send",
+      sessionId,
+      requestId,
+      deviceId,
+      runtimeBootId,
+      expectedRevision,
+      experimentalEnabled: true,
+      text: previous.input,
+    };
+    expect(
+      claimManagedCommand(
+        f.data,
+        requestId,
+        sessionId,
+        scheduledRequestFingerprint(stableJson(request)),
+        deviceId,
+        {
+          operation: "send",
+          runtimeBootId,
+          workspaceId,
+          expectedRevision,
+          executionMode: "antigravity-acp-managed",
+        },
+      ),
+    ).toBeNull();
+    finishManagedCommand(f.data, requestId, {
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-busy",
+      sessionId,
+      requestId,
+      runtimeBootId,
+      ...contradiction,
+    });
+    const before = receipt();
+    expect(await permit.submit()).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+    expect(queue().state.work[0]).toEqual({ ...previous, status: "unknown" });
+    expect(await attempts()).toMatchObject({ paused: true, next: null });
+    expect(receipt()).toEqual(before);
+    expect(methods()).toEqual([]);
   },
 );
 

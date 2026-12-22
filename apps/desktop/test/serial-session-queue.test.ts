@@ -31,9 +31,9 @@ import {
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import {
   controlReceiptFingerprint,
+  stableDshWireValue,
   stableJson,
 } from "../../../packages/backend/src/sessions/control-receipts";
-import { stableDshWireValue } from "../../../packages/backend/src/agents/dsh/dsh-send-admission";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { acpPromptInput } from "../../../packages/backend/src/acp-prompt-attachments";
 import { AttachmentStore } from "../electron/main/web/attachments";
@@ -2929,9 +2929,13 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.requests).toEqual([]);
   });
 
-  it.each(["antigravity", "devin", "deepseek-harness"] as const)(
+  it.each([
+    ["antigravity", "antigravity-acp-managed"],
+    ["devin", "devin-print"],
+    ["deepseek-harness", "dsh-follower"],
+  ] as const)(
     "rotates only a settled %s queue attempt and retains its receipt",
-    async (agent) => {
+    async (agent, mode) => {
       const f = await fixture(agent);
       const originRequestId = randomUUID();
       await f.control()("queue-add", { requestId: originRequestId, text: "Keep queue order" });
@@ -2949,12 +2953,6 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         reason: "schedule-permit-unavailable",
       };
       f.send.mockImplementationOnce(async (request, markDispatched) => {
-        const mode =
-          agent === "antigravity"
-            ? "antigravity-acp-managed"
-            : agent === "devin"
-              ? "devin-print"
-              : "dsh-follower";
         recordScheduledSendClaim(f, request, mode);
         markDispatched();
         expect(persisted()[0]).toMatchObject({

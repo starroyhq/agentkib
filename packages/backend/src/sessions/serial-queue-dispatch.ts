@@ -2,8 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeHostWork } from "../agents/claude/claude-host-state";
-import { stableDshWireValue } from "../agents/dsh/dsh-send-admission";
-import { controlReceiptFingerprint, stableJson } from "./control-receipts";
+import { controlReceiptFingerprint, stableDshWireValue, stableJson } from "./control-receipts";
 
 export function sameQueuedDispatchAttempt(item: ClaudeHostWork, expected: ClaudeHostWork) {
   return (

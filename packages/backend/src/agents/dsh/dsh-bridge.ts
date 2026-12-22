@@ -62,12 +62,7 @@ import {
 } from "./dsh-idle-admission";
 import { nativeTurn, turnIdOf } from "./dsh-turn-id";
 import { dshActivityCatalog, dshSubagentCatalog } from "./dsh-catalog";
-import {
-  dshRefusal,
-  queueDshPlainSend,
-  stableDshWireValue as stable,
-  type DshPersonalSendQueue,
-} from "./dsh-send-admission";
+import { dshRefusal, queueDshPlainSend, type DshPersonalSendQueue } from "./dsh-send-admission";
 import { controlView, dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
 import { dshNativeQueueContent, dshPromptContentSchema } from "../../sessions/serial-queue-input";
 import { queueMigrationWire } from "./dsh-queue-migration-wire";
@@ -79,7 +74,7 @@ import {
   observeManagedCommandCompletion,
   readUnknownManagedCommands,
 } from "../../managed-ledger";
-import { admitControlReceipt } from "../../sessions/control-receipts";
+import { admitControlReceipt, stableDshWireValue as stable } from "../../sessions/control-receipts";
 import {
   documentPageSchema,
   dshSessionDocument,

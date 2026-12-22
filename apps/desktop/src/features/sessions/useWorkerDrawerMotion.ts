@@ -16,7 +16,6 @@ export interface WorkerDrawerSnapshot {
   expandedHeight: number;
   workerDetails?: Map<string, WorkerStatusDetail>;
   selectedSessionId?: string;
-  showOverTenBanner: boolean;
 }
 
 interface TransitionMeta {
@@ -126,15 +125,13 @@ function snapshotsEqual(a: WorkerDrawerSnapshot | null, b: WorkerDrawerSnapshot 
     a.expanded === b.expanded &&
     a.expandedHeight === b.expandedHeight &&
     a.workerDetails === b.workerDetails &&
-    a.selectedSessionId === b.selectedSessionId &&
-    a.showOverTenBanner === b.showOverTenBanner
+    a.selectedSessionId === b.selectedSessionId
   );
 }
 
 function buildTransitionKey(
   model: WorkerDrawerModel,
   expanded: boolean,
-  showOverTenBanner: boolean,
   showDropBanner: boolean,
 ): string {
   if (model.kind === "hidden") return "hidden";
@@ -145,7 +142,6 @@ function buildTransitionKey(
     model.ownerLead.id,
     expanded ? "open" : "closed",
     isEmpty ? "empty" : "list",
-    showOverTenBanner ? "over10" : "",
     showDropBanner ? "drop" : "",
   ].join(":");
 }
@@ -185,7 +181,6 @@ export function useWorkerDrawerMotion({
   shellRef,
   surfaceRef,
   headerRef,
-  overTenBannerRef,
   dropBannerRef,
   bodyRef,
   model,
@@ -195,7 +190,6 @@ export function useWorkerDrawerMotion({
   savedHeight,
   workerDetails,
   selectedSessionId,
-  showOverTenBanner,
   showDropBanner,
   isDragging,
   ready = true,
@@ -203,7 +197,6 @@ export function useWorkerDrawerMotion({
   shellRef: RefObject<HTMLElement | null>;
   surfaceRef: RefObject<HTMLDivElement | null>;
   headerRef: RefObject<HTMLDivElement | null>;
-  overTenBannerRef: RefObject<HTMLDivElement | null>;
   dropBannerRef: RefObject<HTMLDivElement | null>;
   bodyRef: RefObject<HTMLDivElement | null>;
   model: WorkerDrawerModel;
@@ -213,7 +206,6 @@ export function useWorkerDrawerMotion({
   savedHeight?: number;
   workerDetails?: Map<string, WorkerStatusDetail>;
   selectedSessionId?: string;
-  showOverTenBanner: boolean;
   showDropBanner: boolean;
   isDragging: boolean;
   ready?: boolean;
@@ -227,7 +219,6 @@ export function useWorkerDrawerMotion({
           expandedHeight,
           workerDetails,
           selectedSessionId,
-          showOverTenBanner,
         };
 
   const reducedMotion = usePrefersReducedMotion();
@@ -282,9 +273,7 @@ export function useWorkerDrawerMotion({
   const displaySnapshot = currentSnapshot ?? exitingDrawer;
 
   const wasReadyRef = useRef(false);
-  const prevTransitionKeyRef = useRef<string>(
-    buildTransitionKey(model, expanded, showOverTenBanner, showDropBanner),
-  );
+  const prevTransitionKeyRef = useRef<string>(buildTransitionKey(model, expanded, showDropBanner));
   const prevTransitionMetaRef = useRef<TransitionMeta>(buildTransitionMeta(model, expanded));
   const prevSavedHeightRef = useRef<number | undefined>(savedHeight);
   const settledHeightRef = useRef<number>(0);
@@ -338,7 +327,7 @@ export function useWorkerDrawerMotion({
     };
   };
 
-  const transitionKey = buildTransitionKey(model, expanded, showOverTenBanner, showDropBanner);
+  const transitionKey = buildTransitionKey(model, expanded, showDropBanner);
   const transitionMeta = buildTransitionMeta(model, expanded);
 
   // Blur any element that kept focus inside an exiting drawer or exiting body before paint.
@@ -369,17 +358,8 @@ export function useWorkerDrawerMotion({
       if (measuredHeader <= 0) {
         return clampToMaxHeight(COLLAPSED_DRAWER_HEIGHT, maxHeight);
       }
-      const overTenNode = overTenBannerRef.current;
-      const overTenHeight = overTenNode
-        ? overTenNode.getBoundingClientRect().height +
-          (parseFloat(getComputedStyle(overTenNode).marginTop) || 0) +
-          (parseFloat(getComputedStyle(overTenNode).marginBottom) || 0)
-        : 0;
       const dropBannerHeight = dropBannerRef.current?.getBoundingClientRect().height ?? 0;
-      return clampToMaxHeight(
-        borderTop + measuredHeader + overTenHeight + dropBannerHeight,
-        maxHeight,
-      );
+      return clampToMaxHeight(borderTop + measuredHeader + dropBannerHeight, maxHeight);
     };
 
     const startHeightAnimation = ({
@@ -727,7 +707,6 @@ export function useWorkerDrawerMotion({
     maxHeight,
     model.kind,
     motionEnabled,
-    overTenBannerRef,
     ready,
     savedHeight,
     shellRef,

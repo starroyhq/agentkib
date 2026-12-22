@@ -627,7 +627,7 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     });
   });
 
-  it("A8 / U290 & U294: shows amber pill above 10 workers, exposes keyboard-focus hint, keeps + openable at 32-worker cap and when paused, and disables + when provider is disabled", async () => {
+  it("keeps counts for large teams and preserves assignment controls at capacity, when paused, and when disabled", async () => {
     const user = userEvent.setup();
     const lead = makeSession({
       id: "lead-big",
@@ -647,19 +647,16 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
 
     const { container, rerender } = renderDirectory();
     const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
-    const amberBadge = drawer.querySelector("[data-worker-over-threshold='true']")!;
-    expect(amberBadge).not.toBeNull();
-    expect(amberBadge).toHaveAttribute("title", workerDrawerCopy["zh-CN"].overTenNotice);
-
-    // Keyboard focus on drawer entry exposes the same U290 notice via accessible description & visible banner.
-    const toggleBtn = within(drawer).getByRole("button", { name: /Worker \(11\)/ });
+    const toggleBtn = within(drawer).getByRole("button", { name: "Worker (11)" });
+    expect(within(toggleBtn).getByText("Worker (11)", { exact: true })).toBeVisible();
+    expect(toggleBtn).not.toHaveAttribute("title");
     fireEvent.focus(toggleBtn);
-    expect(toggleBtn).toHaveAccessibleDescription(workerDrawerCopy["zh-CN"].overTenNotice);
-    expect(drawer.querySelector("[data-worker-over-ten-notice]")).toHaveTextContent(
-      workerDrawerCopy["zh-CN"].overTenNotice,
-    );
-    fireEvent.blur(toggleBtn);
-    expect(drawer.querySelector("[data-worker-over-ten-notice]")).toBeNull();
+    expect(toggleBtn).not.toHaveAccessibleDescription();
+    expect(within(drawer).queryByText("超过 10 个 Worker 可能影响电脑性能")).toBeNull();
+
+    const leadCount = container.querySelector('[data-lead-worker-count="11"]')!;
+    expect(leadCount).toBeVisible();
+    expect(leadCount).toHaveAttribute("title", workerDrawerCopy["zh-CN"].leadWorkersCountLabel(11));
 
     // 32 workers -> + stays enabled and opens the existing full-capacity assignment dialog (P29 ⑧).
     claudeRequest.mockImplementation(async (params: Record<string, unknown>) => {
@@ -1413,11 +1410,10 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
   });
 
   it.each(["zh-CN", "zh-Hant", "ja-JP", "en-US"] as const)(
-    "renders localized drawer titles and over-10 U290 notice without trailing period in %s",
+    "renders the localized heading with the whole worker count in %s",
     (locale) => {
       initializeI18n(locale);
       const copy = workerDrawerCopy[locale];
-      expect(copy.overTenNotice).not.toMatch(/[。.!！]$/);
       expect(copy.dropPlaceholder).not.toMatch(/[。.!！]$/);
       const lead = makeSession({
         id: "lead-i18n",
@@ -1436,12 +1432,9 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
       hub.selected = lead;
       const { container } = renderDirectory();
       const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
-      expect(within(drawer).getByRole("button", { name: copy.title(11) })).toBeVisible();
-      expect(within(drawer).getByText(copy.titlePrefix)).toBeVisible();
-      expect(drawer.querySelector('[data-worker-over-threshold="true"]')).toHaveAttribute(
-        "title",
-        copy.overTenNotice,
-      );
+      const button = within(drawer).getByRole("button", { name: copy.title(11) });
+      expect(within(button).getByText(copy.title(11), { exact: true })).toBeVisible();
+      expect(button).not.toHaveAccessibleDescription();
     },
   );
 

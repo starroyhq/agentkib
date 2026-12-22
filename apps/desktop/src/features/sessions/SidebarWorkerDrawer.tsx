@@ -1,7 +1,6 @@
 import {
   useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -12,7 +11,6 @@ import {
   type PointerEvent,
 } from "react";
 import { AlertTriangle, ArrowDown, ArrowLeft, ChevronUp, Plus, Settings } from "lucide-react";
-import { PROJECT_AGENT_WORKER_NOTICE_THRESHOLD } from "@agentkib/runtime-protocol";
 import {
   extractProjectAgentFailure,
   SessionContinuationDot,
@@ -23,7 +21,6 @@ import {
 } from "@agentkib/session-ui";
 import type { ProjectAgentState } from "@agentkib/web-client";
 import { Button } from "@agentkib/ui/button";
-import { cn } from "cn";
 import { useOptionalAppDialogs } from "@/components/AppDialogProvider";
 import {
   hasProjectAgentControl,
@@ -75,7 +72,6 @@ export function SidebarWorkerDrawer({
   dropState,
   dropRefusal,
   operationBusy,
-  transientOverTenNotice,
   statusRevision,
   onSelectSession,
   onOpenSettings,
@@ -102,7 +98,6 @@ export function SidebarWorkerDrawer({
   dropState: "idle" | "valid" | "invalid";
   dropRefusal?: string;
   operationBusy: boolean;
-  transientOverTenNotice: boolean;
   statusRevision: number;
   onSelectSession: (sessionId: string) => void;
   onOpenSettings: (leadSessionId: string) => void;
@@ -132,13 +127,9 @@ export function SidebarWorkerDrawer({
   const setExpanded = useSessionViewStore((state) => state.setWorkerDrawerOpen);
   const setSavedHeight = useSessionViewStore((state) => state.setWorkerDrawerHeight);
 
-  const overTenHintId = useId();
-  const pointerFocusRef = useRef(false);
-  const [keyboardFocusHint, setKeyboardFocusHint] = useState(false);
   const shellRef = useRef<HTMLElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLDivElement>(null);
-  const overTenBannerRef = useRef<HTMLDivElement>(null);
   const dropBannerRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const listViewportRef = useRef<HTMLDivElement>(null);
@@ -176,7 +167,6 @@ export function SidebarWorkerDrawer({
     setTrackedOwnerLeadId(liveOwnerLeadId);
     if (assignOpen) setAssignOpen(false);
     if (editingRole !== null) setEditingRole(null);
-    if (keyboardFocusHint) setKeyboardFocusHint(false);
   }
 
   useLayoutEffect(() => {
@@ -345,14 +335,6 @@ export function SidebarWorkerDrawer({
     : activeDrag !== undefined
       ? resolveWorkerDrawerDragHeight(activeDrag, { savedHeight, bounds: layoutBounds })
       : resolveWorkerDrawerHeight(savedHeight, layoutBounds);
-  const liveOverTen =
-    model.kind !== "hidden" &&
-    model.kind !== "disabled" &&
-    model.workers.length > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD;
-  const liveShowOverTenBanner =
-    model.kind !== "hidden" &&
-    model.kind !== "disabled" &&
-    (transientOverTenNotice || (liveOverTen && keyboardFocusHint));
   const liveShowDropBanner =
     model.kind !== "hidden" &&
     model.kind !== "disabled" &&
@@ -364,7 +346,6 @@ export function SidebarWorkerDrawer({
     shellRef,
     surfaceRef,
     headerRef,
-    overTenBannerRef,
     dropBannerRef,
     bodyRef,
     model,
@@ -374,7 +355,6 @@ export function SidebarWorkerDrawer({
     savedHeight,
     workerDetails,
     selectedSessionId,
-    showOverTenBanner: liveShowOverTenBanner,
     showDropBanner: liveShowDropBanner,
     isDragging: isResizing,
     ready,
@@ -591,12 +571,10 @@ export function SidebarWorkerDrawer({
   const isDisabled = displayModel.kind === "disabled";
   const displayExpanded = !isDisabled && displaySnapshot.expanded;
   const count = isDisabled ? 0 : displayModel.workers.length;
-  const overTen = !isDisabled && count > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD;
   const isEmpty = count === 0;
   const activity =
     !isDisabled && count > 0 ? sessionGroupActivity(displayModel.workers, locale) : undefined;
   const assignDisabled = isDisabled ? true : !displayModel.canOpenAssign || operationBusy;
-  const displayShowOverTenBanner = !isDisabled && displaySnapshot.showOverTenBanner;
   const dropBannerText =
     !isDisabled && displayModel.kind === "candidate" ? copy.makeLeadAndAdd : copy.addAsWorker;
   const locateLead =
@@ -784,21 +762,6 @@ export function SidebarWorkerDrawer({
               tabIndex={isExitingDrawer ? -1 : undefined}
               aria-expanded={isDisabled ? false : displayExpanded}
               aria-label={copy.title(count)}
-              aria-describedby={!isDisabled && overTen ? overTenHintId : undefined}
-              title={!isDisabled && overTen ? copy.overTenNotice : undefined}
-              onPointerDown={() => {
-                if (!isExitingDrawer && !isDisabled) pointerFocusRef.current = true;
-              }}
-              onFocus={() => {
-                if (!isExitingDrawer && !isDisabled && !pointerFocusRef.current && overTen) {
-                  setKeyboardFocusHint(true);
-                }
-                pointerFocusRef.current = false;
-              }}
-              onBlur={() => setKeyboardFocusHint(false)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape") setKeyboardFocusHint(false);
-              }}
               onClick={() => {
                 if (isExitingDrawer || isDisabled) return;
                 setExpanded(!expanded);
@@ -810,26 +773,8 @@ export function SidebarWorkerDrawer({
                 data-expanded={!isDisabled && displayExpanded ? "true" : "false"}
                 aria-hidden="true"
               />
-              <span className="truncate">
-                {!isDisabled && overTen ? copy.titlePrefix : copy.title(count)}
-              </span>
-              {!isDisabled && overTen && (
-                <span
-                  data-worker-over-threshold="true"
-                  title={copy.overTenNotice}
-                  aria-hidden="true"
-                  className="worker-drawer-amber-pill inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums leading-3"
-                >
-                  <AlertTriangle className="size-2.5 shrink-0" aria-hidden="true" />
-                  <span>{count}</span>
-                </span>
-              )}
+              <span className="truncate">{copy.title(count)}</span>
             </Button>
-            {!isDisabled && overTen && (
-              <span id={overTenHintId} className="sr-only">
-                {copy.overTenNotice}
-              </span>
-            )}
 
             {!isDisabled &&
               !displayExpanded &&
@@ -910,21 +855,6 @@ export function SidebarWorkerDrawer({
               </Button>
             )}
           </div>
-
-          {displayShowOverTenBanner && (
-            <div
-              ref={overTenBannerRef}
-              role={isExitingDrawer ? undefined : "status"}
-              data-worker-over-ten-notice=""
-              className={cn(
-                "worker-drawer-amber-pill mx-2 flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium",
-                displayExpanded ? "mt-1" : "mb-1.5",
-              )}
-            >
-              <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
-              <span className="min-w-0 truncate">{copy.overTenNotice}</span>
-            </div>
-          )}
 
           {bodySnapshot !== null && bodySnapshot.model.kind !== "disabled" && (
             <div

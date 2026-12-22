@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent } from "react";
-import { PROJECT_AGENT_WORKER_NOTICE_THRESHOLD } from "@agentkib/runtime-protocol";
 import {
   extractProjectAgentFailure,
   isWorkspaceResumeRefusal,
@@ -62,7 +61,6 @@ type CachedAssignCheck = {
 };
 
 const COLLAPSED_HOVER_EXPAND_MS = 350;
-const OVER_TEN_NOTICE_MS = 5000;
 
 function candidateReasonOf(candidate: AssignmentOptionCandidate | undefined): string | null {
   if (!candidate || candidate.assigned) return null;
@@ -146,10 +144,6 @@ export function useWorkerDrawerDrop({
   const [drawerDropState, setDrawerDropState] = useState<"idle" | "valid" | "invalid">("idle");
   const [dropRefusal, setDropRefusal] = useState<string>();
   const [upperRemoveActive, setUpperRemoveActive] = useState(false);
-  const [transientOverTen, setTransientOverTen] = useState<{
-    scopeKey: string;
-    seenOverTen: boolean;
-  } | null>(null);
   const [inFlightWorkerId, setInFlightWorkerId] = useState<string>();
 
   const lockRef = useRef(false);
@@ -157,7 +151,6 @@ export function useWorkerDrawerDrop({
   const dragSeqRef = useRef(0);
   const assignCheckRef = useRef<CachedAssignCheck | null>(null);
   const hoverExpandTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mountedRef = useRef(true);
   const modelKindRef = useRef(model.kind);
   const drawerOpenRef = useRef(drawerOpen);
@@ -170,8 +163,6 @@ export function useWorkerDrawerDrop({
       : model.workers.map((worker) => worker.id);
   const liveWorkerIdsKey = liveWorkerIds.join("\n");
   const liveWorkerIdsRef = useRef<Set<string>>(new Set(liveWorkerIds));
-  const liveWorkerCount = liveWorkerIds.length;
-  const liveOverTen = liveWorkerCount > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD;
   const dropScopeKey = ownerLeadId ?? model.kind;
   const [trackedScopeKey, setTrackedScopeKey] = useState(dropScopeKey);
   const removeSourceStillLive =
@@ -186,7 +177,6 @@ export function useWorkerDrawerDrop({
     setTrackedScopeKey(dropScopeKey);
     if (drawerDropState !== "idle") setDrawerDropState("idle");
     if (dropRefusal !== undefined) setDropRefusal(undefined);
-    if (transientOverTen !== null) setTransientOverTen(null);
     if (activeDrag?.kind === "remove" && !removeSourceStillLive) {
       setActiveDrag(null);
       setUpperRemoveActive(false);
@@ -196,39 +186,19 @@ export function useWorkerDrawerDrop({
       setActiveDrag(null);
       if (upperRemoveActive) setUpperRemoveActive(false);
     }
-    if (transientOverTen !== null) {
-      if (transientOverTen.scopeKey !== dropScopeKey) {
-        setTransientOverTen(null);
-      } else if (liveOverTen && !transientOverTen.seenOverTen) {
-        setTransientOverTen({ scopeKey: dropScopeKey, seenOverTen: true });
-      } else if (!liveOverTen && transientOverTen.seenOverTen) {
-        setTransientOverTen(null);
-      }
-    }
   }
-  const transientOverTenNotice = transientOverTen !== null;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       clearTimeout(hoverExpandTimerRef.current);
-      clearTimeout(noticeTimerRef.current);
     };
   }, []);
 
   const clearHoverExpand = useCallback(() => {
     clearTimeout(hoverExpandTimerRef.current);
     hoverExpandTimerRef.current = undefined;
-  }, []);
-
-  const showTransientOverTen = useCallback((leadId: string, seenOverTen: boolean) => {
-    clearTimeout(noticeTimerRef.current);
-    setTransientOverTen({ scopeKey: leadId, seenOverTen });
-    noticeTimerRef.current = setTimeout(() => {
-      noticeTimerRef.current = undefined;
-      if (mountedRef.current) setTransientOverTen(null);
-    }, OVER_TEN_NOTICE_MS);
   }, []);
 
   const finishWorkerDrag = useCallback(() => {
@@ -240,15 +210,6 @@ export function useWorkerDrawerDrop({
     setDrawerDropState("idle");
     setUpperRemoveActive(false);
   }, [clearHoverExpand]);
-
-  // Clear the transient over-10 timer strictly with the same scope / visibility that owns the
-  // notice, so switching between a lead and its own workers keeps the 5s auto-dismiss timer intact.
-  useEffect(() => {
-    if (transientOverTen === null) {
-      clearTimeout(noticeTimerRef.current);
-      noticeTimerRef.current = undefined;
-    }
-  }, [dropScopeKey, transientOverTen]);
 
   // Cancel stale hover-expand timers and cached assignment checks when the drawer hides, disables,
   // or switches to another team so exiting drawers never trigger side effects.
@@ -505,7 +466,6 @@ export function useWorkerDrawerDrop({
       }
 
       const targetLead = model.ownerLead;
-      const previousCount = model.workers.length;
       const draggedSession = drag.session;
       const wasLead = targetLead.orchestration?.role === "lead";
       finishWorkerDrag();
@@ -589,16 +549,6 @@ export function useWorkerDrawerDrop({
         });
         await onChanged();
         onStatusChanged?.();
-        if (
-          previousCount + 1 > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD &&
-          mountedRef.current &&
-          ownerLeadIdRef.current === targetLead.id
-        ) {
-          showTransientOverTen(
-            targetLead.id,
-            previousCount > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD,
-          );
-        }
       } catch (error) {
         if (dialogs && mountedRef.current) {
           const parsed = extractProjectAgentFailure(error, locale);
@@ -621,7 +571,6 @@ export function useWorkerDrawerDrop({
       model,
       onChanged,
       onStatusChanged,
-      showTransientOverTen,
       tr,
     ],
   );
@@ -762,7 +711,6 @@ export function useWorkerDrawerDrop({
     upperRemoveActive,
     operationBusy,
     inFlightWorkerId,
-    transientOverTenNotice,
     startAssignDrag,
     startRemoveDrag,
     finishWorkerDrag,

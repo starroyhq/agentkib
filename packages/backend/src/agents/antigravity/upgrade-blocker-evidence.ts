@@ -71,7 +71,6 @@ export type AntigravityUpgradeBlockerScope = {
 };
 
 type Host = { dataDir: string; runtimeBootId: string };
-type JsonRecord = Record<string, unknown>;
 function nonempty(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }

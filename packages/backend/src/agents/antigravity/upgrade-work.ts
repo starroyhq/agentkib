@@ -7,7 +7,6 @@ import type { AntigravityRecoveryBlocker } from "../../sessions/antigravity-reco
 import { withManagedLedgerReader } from "../../managed-ledger";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { AcpUndispatchedError } from "./antigravity-acp";
-import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
 import { exactBindingLease, hasNativeWriteAnchor } from "./upgrade-command-proof";
 import {
   antigravityCommandCandidates,

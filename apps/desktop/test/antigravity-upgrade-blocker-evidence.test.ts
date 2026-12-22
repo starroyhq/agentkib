@@ -282,8 +282,8 @@ it.each(["workspace", "mode", "same boot linked create"] as const)(
   },
 );
 
-it.each(["leaseEpoch", "hostInstanceId"] as const)(
-  "keeps a second bound create with missing %s fenced in the same boot",
+it.each(["leaseEpoch", "hostInstanceId", "duplicate"] as const)(
+  "keeps a second bound create fenced in the same boot (%s)",
   (missing) => {
     const { host, binding, agyLease, insert } = fixture();
     const evidence = {
@@ -294,7 +294,10 @@ it.each(["leaseEpoch", "hostInstanceId"] as const)(
     };
     insert({ ...evidence, agyLease }, {}, "create");
     const second = insert(
-      { ...evidence, agyLease: { ...agyLease, [missing]: undefined } },
+      {
+        ...evidence,
+        agyLease: missing === "duplicate" ? agyLease : { ...agyLease, [missing]: undefined },
+      },
       null,
       "create",
     );

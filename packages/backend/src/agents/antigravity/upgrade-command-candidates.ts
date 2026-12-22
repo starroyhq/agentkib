@@ -64,17 +64,26 @@ export function* antigravityCommandCandidates(
   binding: ManagedBinding,
   requestId?: string,
 ) {
+  // The original create is unique for a binding, independent of boot or receipt state.
+  let seenCreate = false;
   const rows = database
     .prepare(
       `SELECT request_id, session_id, device_id, phase, claim_version, evidence, result
          FROM managed_commands
          WHERE (session_id=?1 OR session_id LIKE 'antigravity-create:%')
-           AND (?2 IS NULL OR request_id=?2)
          ORDER BY rowid`,
     )
-    .iterate(binding.sessionId, requestId ?? null) as Iterable<UpgradeCommandRow>;
+    .iterate(binding.sessionId) as Iterable<UpgradeCommandRow>;
   for (const row of rows) {
     const relation = commandBindingCandidate(row, binding);
-    if (relation) yield { row, ...relation };
+    if (!relation) continue;
+    const duplicateCreate = relation.linkedCreate && seenCreate;
+    seenCreate ||= relation.linkedCreate;
+    if (requestId === undefined || row.request_id === requestId)
+      yield {
+        row,
+        ...relation,
+        contradictoryCreate: relation.contradictoryCreate || duplicateCreate,
+      };
   }
 }

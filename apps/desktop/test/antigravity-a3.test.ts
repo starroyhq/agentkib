@@ -355,6 +355,8 @@ async function fixture(
   let resumeFailure: Frame["error"];
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
     const role = options?.deadline === undefined ? "target" : "directory";
+    const reply = role === "target" ? holdTargetResponse : undefined;
+    if (reply) holdTargetResponse = undefined;
     wire.push(`start:${role}`);
     const peer = acpPeer(
       options,
@@ -367,7 +369,7 @@ async function fixture(
       ({ method }) => {
         if (method) wire.push(`${role}:${method}`);
       },
-      role === "target" ? holdTargetResponse : undefined,
+      reply,
     );
     peers.push(peer);
     return peer.client;
@@ -502,9 +504,12 @@ async function fixture(
   return {
     holdTargetReply(match: (frame: Frame) => boolean) {
       const held = Promise.withResolvers<() => void>();
+      let captured = false;
       holdTargetResponse = (frame, send) => {
-        if (match(frame)) held.resolve(send);
-        else send();
+        if (!captured && match(frame)) {
+          captured = true;
+          held.resolve(send);
+        } else send();
       };
       return held.promise;
     },

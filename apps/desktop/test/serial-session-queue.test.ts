@@ -4665,3 +4665,227 @@ it.each(
     });
   }
 });
+
+// Check the persisted effects of the action, not a second call to the evidence reducer.
+describe("queue action transitions at the stored item", () => {
+  it.each(["unchanged", "peer-conflict", "lost-admission"] as const)(
+    "checks candidate, take-table, resume, and receipt replay on a %s snapshot",
+    async (snapshot) => {
+      const f = await fixture("antigravity");
+      const first = { requestId: randomUUID(), text: "First" };
+      const second = await f.control()("queue-add", first);
+      const item = second.queuedSubmission;
+      const { key } = f.queue.scope(f.sessionId)!;
+      const state = () => f.queue.stateStore.peek(key)!;
+      const db = openManagedLedger(f.directory, true)!;
+      onTestFinished(() => db.close());
+      const command = (requestId: string) =>
+        db
+          .prepare(
+            "SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?",
+          )
+          .get(requestId);
+      const admission = command(first.requestId);
+      const initial = structuredClone(state().work[0]);
+      const pause = async () => f.control()("queue-pause");
+      const resume = async () => f.control()("queue-resume");
+      await pause();
+      expect(await f.queue.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+
+      if (snapshot === "peer-conflict") {
+        persistScheduledClaimFixture(
+          f.directory,
+          "peer-admission",
+          "other-session",
+          "peer",
+          "other-device",
+          {
+            operation: "queue-add",
+            executionMode: "antigravity-acp-managed",
+            workspaceId: "other-workspace",
+          },
+        );
+        finishManagedCommand(f.directory, "peer-admission", {
+          accepted: true,
+          queuedSubmission: { id: randomUUID(), requestId: item.requestId },
+        });
+      } else if (snapshot === "lost-admission") {
+        db.prepare("UPDATE managed_commands SET claim_version=2 WHERE request_id=?").run(
+          first.requestId,
+        );
+      }
+      const storedAdmission = command(first.requestId);
+      const stable = structuredClone(state());
+      expect((await f.control()("queue-add", first)).queuedSubmission).toEqual(item);
+      expect(state()).toEqual(stable);
+      expect(command(first.requestId)).toEqual(storedAdmission);
+      expect(command(item.requestId)).toBeUndefined();
+
+      const healthy = snapshot === "unchanged";
+      expect(await resume()).toMatchObject({ accepted: healthy });
+      expect(await f.queue.scheduleList()).toMatchObject([
+        { paused: !healthy, next: healthy ? { itemId: item.id, requestId: item.requestId } : null },
+      ]);
+      if (!healthy) {
+        expect(state().work[0]).toEqual(initial);
+        expect(state().settledRequests).toEqual(stable.settledRequests);
+        expect(
+          (await f.control()("queue-update", { queuedSubmissionId: item.id, text: "Different" }))
+            .accepted,
+        ).toBe(false);
+        expect((await f.control()("queue-delete", { queuedSubmissionId: item.id })).accepted).toBe(
+          false,
+        );
+        expect(state().work[0]).toEqual(initial);
+        expect(command(item.requestId)).toBeUndefined();
+        expect(f.send).not.toHaveBeenCalled();
+        return;
+      }
+
+      const expired = await f.prepare();
+      expect(state().work[0]).toMatchObject({
+        id: item.id,
+        requestId: item.requestId,
+        status: "claimed",
+      });
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 15_001);
+      try {
+        expect(await f.queue.scheduleList()).toMatchObject([
+          { next: { itemId: item.id, requestId: item.requestId } },
+        ]);
+      } finally {
+        clock.mockRestore();
+      }
+      expect(state().work[0]).toEqual(initial);
+      expect(command(item.requestId)).toBeUndefined();
+      const permit = await f.prepare();
+      expect(permit.permitId).not.toBe(expired.permitId);
+      await expect(f.queue.schedule(expired)).rejects.toThrow("schedule-permit-unavailable");
+      expect(state().work[0]?.status).toBe("claimed");
+
+      const receipt = await f.queue.schedule(permit);
+      expect(receipt.accepted).toBe(true);
+      expect(state().work[0]).toMatchObject({
+        id: item.id,
+        requestId: item.requestId,
+        status: "succeeded",
+        input: "",
+      });
+      expect(state().settledRequests).toEqual([first.requestId]);
+      const delivered = structuredClone(state());
+      await expect(f.queue.schedule(permit)).rejects.toThrow("schedule-permit-unavailable");
+      expect(state()).toEqual(delivered);
+      expect(command(first.requestId)).toEqual(admission);
+      expect(f.requests).toMatchObject([{ requestId: item.requestId, text: first.text }]);
+    },
+  );
+
+  it.each(["positive", "refused", "unknown", "conflict", "revoked", "interrupted"] as const)(
+    "settles the %s preflight through a real permit and command transaction",
+    async (event) => {
+      const f = await fixture("antigravity");
+      const origin = randomUUID();
+      await f.control()("queue-add", { requestId: origin, text: "Retain until confirmed" });
+      const permit = await f.prepare();
+      const { key } = f.queue.scope(f.sessionId)!;
+      const state = () => f.queue.stateStore.peek(key)!;
+      const db = openManagedLedger(f.directory, true)!;
+      onTestFinished(() => db.close());
+      const withheldWrite = event === "refused" || event === "revoked" || event === "interrupted";
+      const durable = {
+        sessionId: f.sessionId,
+        requestId: permit.requestId,
+        runtimeBootId: f.queue.bootId,
+      };
+      const originRow = () =>
+        db.prepare("SELECT result,evidence FROM managed_commands WHERE request_id=?").get(origin);
+      const before = originRow();
+      f.send.mockImplementationOnce(async (request, write) => {
+        claimManagedCommand(
+          f.directory,
+          permit.requestId,
+          f.sessionId,
+          controlReceiptFingerprint(stableJson(request)),
+          permit.deviceId,
+          {
+            operation: "send",
+            workspaceId: "workspace",
+            executionMode: "antigravity-acp-managed",
+            runtimeBootId: request.runtimeBootId,
+            expectedRevision: request.expectedRevision,
+          },
+        );
+        expect(state().work[0]?.status).toBe("claimed");
+        if (!withheldWrite) {
+          write();
+          dispatchManagedCommand(f.directory, permit.requestId);
+          f.requests.push(request);
+          expect(state().work[0]?.status).toBe("dispatched");
+        }
+        if (event === "revoked") {
+          await f.control()("queue-pause");
+          expect(() => write()).toThrow();
+        }
+        const accepted = !withheldWrite && event !== "unknown";
+        const reply = {
+          ...durable,
+          accepted,
+          controlOutcome: accepted ? "accepted" : withheldWrite ? "not-dispatched" : "unknown",
+        };
+        finishManagedCommand(f.directory, permit.requestId, reply);
+        if (event === "interrupted")
+          db.exec(`CREATE TRIGGER interrupt_scheduled_transition BEFORE UPDATE ON claude_host_states
+            WHEN json_extract(new.record, '$.work[0].status')='pending'
+            BEGIN SELECT RAISE(ABORT, 'fixture abort before commit'); END;`);
+        return event === "conflict"
+          ? { ...reply, accepted: false, controlOutcome: "not-dispatched" }
+          : reply;
+      });
+
+      if (event === "interrupted") {
+        await expect(f.queue.schedule(permit)).rejects.toThrow("fixture abort before commit");
+        expect(state().work[0]).toMatchObject({
+          requestId: permit.requestId,
+          status: "claimed",
+          input: "Retain until confirmed",
+        });
+        expect(state().settledRequests).toEqual([]);
+        expect(originRow()).toEqual(before);
+        expect(f.requests).toHaveLength(0);
+        db.exec("DROP TRIGGER interrupt_scheduled_transition");
+        const reopened = f.open("after-interruption");
+        expect(await reopened.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+        expect(reopened.list(f.sessionId).data[0]).toMatchObject({
+          requestId: permit.requestId,
+          status: "unknown",
+        });
+        return;
+      }
+      await f.queue.schedule(permit);
+      const item = state().work[0]!;
+      const success = event === "positive";
+      const replaced = event === "refused" || event === "revoked";
+      expect(item.id).toBe(permit.itemId);
+      expect(item.requestId !== permit.requestId).toBe(replaced);
+      expect(item.input).toBe(success ? "" : "Retain until confirmed");
+      expect(item.status).toBe(success ? "succeeded" : replaced ? "pending" : "unknown");
+      expect(state().settledRequests).toEqual(success ? [origin] : []);
+      expect(originRow()).toEqual(before);
+      expect(f.requests).toHaveLength(withheldWrite ? 0 : 1);
+      const settled = structuredClone(state());
+      await f.queue.schedule(permit).catch(() => undefined);
+      expect(state()).toEqual(settled);
+      expect(f.requests).toHaveLength(withheldWrite ? 0 : 1);
+      if (event === "revoked") {
+        expect(await f.queue.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+        expect(await f.control()("queue-resume")).toMatchObject({ accepted: true });
+        const next = await f.prepare();
+        expect(next).toMatchObject({ itemId: permit.itemId, requestId: item.requestId });
+        expect(await f.queue.schedule(next)).toMatchObject({ accepted: true });
+        expect(f.requests).toMatchObject([
+          { requestId: item.requestId, text: "Retain until confirmed" },
+        ]);
+      }
+    },
+  );
+});

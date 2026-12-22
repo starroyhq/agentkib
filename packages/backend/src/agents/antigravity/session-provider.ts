@@ -935,9 +935,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       throw new AcpUndispatchedError("session-open-elsewhere");
     if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
     const launchRevision = this.host.launchRevision?.();
-    const source = cached?.binding?.storageScope === "shared-slot" ? database() : null;
-    if (target.binding?.storageScope === "shared-slot" && source !== null)
+    const source = cached?.idleCliVersion.cliDatabaseIdentity ?? null;
+    if (target.binding?.storageScope === "shared-slot" && source !== null) {
+      if (database() !== source) throw new AcpUndispatchedError("session-open-elsewhere");
       assertAntigravityOrdinaryAttachment(this.host, target.binding, source, operation === "send");
+    }
     const flight = this.#attachments.startReplacement(
       sessionId,
       cached,
@@ -1027,7 +1029,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     };
     const verifyManagedWrite: RepairCheck = (operation) => {
       verifyAttachment();
-      if (operation === "attach" || (shared && send)) authorizeAttachment();
+      authorizeAttachment();
       if (operation === "attach") verify();
       attachmentAuthority?.();
       if (verifyRepair) verifyRepair(operation);

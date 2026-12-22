@@ -4239,14 +4239,14 @@ it.each(["unchanged", "identity-changed", "version-changed"] as const)(
     try {
       const reply = await worker.send();
       expect(reply).toMatchObject({
-        accepted: true,
-        controlOutcome: "accepted",
+        accepted: change !== "identity-changed",
+        controlOutcome: change === "identity-changed" ? "not-dispatched" : "accepted",
         requestId: worker.traceId(),
       });
       await expect(worker.read(reply.requestId)).resolves.toMatchObject({
-        receipt: { requestId: reply.requestId, controlOutcome: "accepted" },
+        receipt: { requestId: reply.requestId, controlOutcome: reply.controlOutcome },
       });
-      await f.finishTurn(sessionId);
+      if (reply.accepted) await f.finishTurn(sessionId);
     } finally {
       await diagnostics.close();
     }
@@ -4254,13 +4254,15 @@ it.each(["unchanged", "identity-changed", "version-changed"] as const)(
     expect(frames.map(({ method }) => method)).toEqual(
       change === "unchanged"
         ? ["session/prompt"]
-        : [
-            "session/close",
-            "session/resume",
-            "session/set_config_option",
-            "session/set_config_option",
-            "session/prompt",
-          ],
+        : change === "identity-changed"
+          ? []
+          : [
+              "session/close",
+              "session/resume",
+              "session/set_config_option",
+              "session/set_config_option",
+              "session/prompt",
+            ],
     );
     expect(frames.every(({ params }) => params.sessionId === nativeId)).toBe(true);
     const trace = readAdmissionTrace(f.data, worker.traceId());
@@ -4268,14 +4270,19 @@ it.each(["unchanged", "identity-changed", "version-changed"] as const)(
     expect(evidence.map(({ check, result }) => [check, result])).toEqual(
       change === "unchanged"
         ? [["dispatch-check", "unchanged"]]
-        : [
-            ["dispatch-check", change],
-            ["reattach-check", change],
-            ["dispatch-check", "unchanged"],
-            ["dispatch-check", "unchanged"],
-          ],
+        : change === "identity-changed"
+          ? [
+              ["dispatch-check", change],
+              ["reattach-check", change],
+            ]
+          : [
+              ["dispatch-check", change],
+              ["reattach-check", change],
+              ["dispatch-check", "unchanged"],
+              ["dispatch-check", "unchanged"],
+            ],
     );
-    if (change !== "unchanged") {
+    if (change === "version-changed") {
       expect(evidence[0]).toMatchObject({ check: "dispatch-check" });
       expect(trace.indexOf(evidence[0]!)).toBeLessThan(
         trace.findIndex(
@@ -4283,6 +4290,65 @@ it.each(["unchanged", "identity-changed", "version-changed"] as const)(
         ),
       );
     }
+  },
+);
+
+it.each(["send", "settings", "neighbor holds connection", "cold slot"] as const)(
+  "keeps the original physical store across ordinary reattachment (%s)",
+  async (operation) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const nativeId = f.nativeId(sessionId);
+    await f.finishTurn(sessionId);
+
+    f.appendTrajectory(nativeId);
+    const beforeRepair = f.writes.length;
+    expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({ accepted: true });
+    expect(f.writes.slice(beforeRepair).map(({ method }) => method)).toEqual([
+      "session/close",
+      "session/resume",
+      "session/set_config_option",
+      "session/set_config_option",
+      "session/prompt",
+    ]);
+    await f.finishTurn(sessionId);
+    let peer: string | undefined;
+    if (operation === "neighbor holds connection" || operation === "cold slot") {
+      expect(f.confirmExit()).toBe(true);
+      if (operation === "neighbor holds connection") {
+        peer = (await f.create()).sessionId;
+        expect(peer).not.toBe(sessionId);
+      }
+    }
+    f.replaceTrajectory(nativeId);
+
+    const start = f.writes.length;
+    const launches = f.launches();
+    const repairs = sharedSlotRows(f).repairs;
+    if (operation === "settings") {
+      const live = await f.live(sessionId);
+      expect(
+        await f.web.managedControl({
+          operation: "settings",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          model: "b",
+        }),
+      ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    } else {
+      expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+    }
+    expect(f.writes.slice(start)).toEqual([]);
+    expect(f.launches()).toBe(launches);
+    expect(sharedSlotRows(f).repairs).toEqual(repairs);
+    if (peer) await f.finishTurn(peer);
   },
 );
 
@@ -4356,6 +4422,7 @@ it.each([
     await f.finishTurn(sessionId);
     const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
     const losesSource = scenario.endsWith("after target lookup");
+    const replaced = evidence === "identity-changed";
     const worker = await assignedWorker(f, sessionId, phase, () => {
       if (scenario.startsWith("launch revision")) {
         vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockReturnValue(42);
@@ -4386,19 +4453,25 @@ it.each([
               reason:
                 evidence === "unverified" ? "session-unavailable" : "antigravity-acp-disabled",
             }
-          : { accepted: true, controlOutcome: "accepted" },
+          : replaced
+            ? {
+                accepted: false,
+                controlOutcome: "not-dispatched",
+                reason: "session-open-elsewhere",
+              }
+            : { accepted: true, controlOutcome: "accepted" },
       );
       expect(result.requestId).toBe(worker.traceId());
       await expect(worker.read(result.requestId)).resolves.toMatchObject({
         receipt: { requestId: result.requestId, controlOutcome: result.controlOutcome },
       });
-      if (!losesSource) await f.finishTurn(sessionId);
+      if (result.accepted) await f.finishTurn(sessionId);
     } finally {
       await diagnostics.close();
     }
     const frames = f.writes.slice(start);
     expect(frames.map(({ method }) => method)).toEqual(
-      losesSource
+      losesSource || replaced
         ? []
         : [
             "session/close",
@@ -4415,6 +4488,14 @@ it.each([
         stage === "store-evidence" && check === "reattach-check" && result === evidence,
     );
     expect(observed).toBeGreaterThanOrEqual(0);
+    if (replaced) {
+      expect(
+        trace.some(
+          ({ stage, result }) => stage === "management-frame" && result === "possibly-written",
+        ),
+      ).toBe(false);
+      return;
+    }
     const boundary = trace.findIndex(({ stage, result }) =>
       losesSource
         ? stage === "dispatch-check" && result === "refused"

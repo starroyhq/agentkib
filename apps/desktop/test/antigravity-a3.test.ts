@@ -2786,7 +2786,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     "target:session/set_config_option",
   ];
 
-  async function settingsSourceFixture() {
+  async function settingsSourceFixture(mount = true) {
     const nativeId = randomUUID();
     const f = await fixture({ offlineLead: true, workerRef: nativeId });
     f.trajectory.mockRestore();
@@ -2823,12 +2823,14 @@ describe("Antigravity A3 over isolated ACP", () => {
         operation: "settings-state",
         sessionId: f.workerId,
       });
-    const first = await settings();
-    expect(first.available).toBe(true);
-    expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
-    f.wire.length = 0;
-    expect(await settings()).toEqual(first);
-    expect(f.wire).toEqual([]);
+    const first = mount ? await settings() : undefined;
+    if (first) {
+      expect(first.available).toBe(true);
+      expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      f.wire.length = 0;
+      expect(await settings()).toEqual(first);
+      expect(f.wire).toEqual([]);
+    }
     return { f, run, settings, first, directory, nativeId, firstSource, replace, sibling };
   }
 
@@ -2938,13 +2940,40 @@ describe("Antigravity A3 over isolated ACP", () => {
       const result = await pending;
       if (scenario === "healthy") {
         expect(result.available).toBe(true);
-        expect(result.settingsScope).not.toBe(first.settingsScope);
+        expect(result.settingsScope).not.toBe(first!.settingsScope);
         expect(f.wire).toEqual([...queryFrames, ...attachFrames]);
         expect(f.peers).toHaveLength(starts + 2);
       } else {
         expect.soft(result.available).toBe(false);
         expect.soft(f.wire).toEqual(queryFrames);
         expect(f.peers).toHaveLength(starts + 1);
+      }
+    },
+  );
+
+  it.each(["same file", "replaced while listing"] as const)(
+    "verifies the cold physical store without a resident or catalog hint: %s",
+    async (scenario) => {
+      const { f, settings, nativeId, replace } = await settingsSourceFixture(false);
+      vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      const list = AntigravitySessions.prototype.list;
+      vi.spyOn(AntigravitySessions.prototype, "list").mockImplementationOnce(async function (
+        ...args
+      ) {
+        const response = await list.apply(this, args);
+        expect(response.sessions).toMatchObject([
+          { native_ref: nativeId, availability: "readable" },
+        ]);
+        if (scenario === "replaced while listing") await replace();
+        return response;
+      });
+      const result = await settings();
+      if (scenario === "same file") {
+        expect(result.available).toBe(true);
+        expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      } else {
+        expect(result).toMatchObject({ available: false, reason: "session-open-elsewhere" });
+        expect(f.wire).toEqual(queryFrames);
       }
     },
   );

@@ -901,7 +901,7 @@ export class SessionReaders {
       (nativeRef) => sessionIdentity(salt, "antigravity", nativeRef) === id,
     );
   }
-  async resolve(id: string, requireCompleteSource = false) {
+  async resolve(id: string, options?: { requireCompleteSource?: boolean }) {
     const summary = this.store.get(id);
     if (!summary) throw new Error("Conversation metadata is no longer available");
     const agent = summary.agent;
@@ -954,8 +954,6 @@ export class SessionReaders {
     }
     verifyIndexedBinding(workspace);
     const native = listing.sessions.find((candidate) => matches(candidate.native_ref));
-    if (requireCompleteSource && listing.incomplete)
-      throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
     if (!native) {
       if (!antigravity) throw new Error("Conversation transcript is no longer available");
       if (!("localOnly" in listing) && !this.#antigravity.canReadAcp)
@@ -964,6 +962,11 @@ export class SessionReaders {
         throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
       throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
     }
+    if (
+      options?.requireCompleteSource &&
+      (listing.sourceState ? listing.sourceState !== "complete" : listing.incomplete)
+    )
+      throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
     return { summary, native, workspace };
   }
   /** Read a verified local transcript without retaining a client history cursor. */

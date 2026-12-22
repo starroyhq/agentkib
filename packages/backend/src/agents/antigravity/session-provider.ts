@@ -1004,7 +1004,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       assertAntigravityOrdinaryAttachment(this.host, binding, identity, send && !passiveRead);
     };
     authorizeAttachment();
-    const verifyAttachment = (verifyVersion?: true) => {
+    const verifyAttachment = (verifyVersion = false) => {
       this.#targets.verifyBinding(sessionId, target);
       if (binding) assertAntigravityUpgradeAdmission(this.host, binding);
       if (this.host.launchRevision?.() !== launchRevision)
@@ -1060,7 +1060,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         beforeNativeStart: !binding && attachmentVersion ? () => verifyAttachment(true) : undefined,
         verifyManagedWrite: binding
           ? verifyManagedWrite
-          : attachmentVersion && (() => verifyAttachment()),
+          : attachmentVersion && ((phase) => verifyAttachment(phase === "attach")),
         canRetireForLogin: () =>
           this.#attachments.get(sessionId) === record &&
           record !== undefined &&

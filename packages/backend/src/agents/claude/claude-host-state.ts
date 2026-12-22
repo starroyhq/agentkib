@@ -10,6 +10,7 @@ import { queueReadFactsChanged } from "../../sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import type { PersonalQueueScope } from "../../sessions/personal-queue-attempt-facts";
+import { recordDshQueueEdit, type DshQueueMigrationAnchor } from "../../sessions/dsh-queue-origin";
 import { claudeScheduleCandidateIds } from "./claude-schedule-candidates";
 import {
   claudeTransferQueuedReports,
@@ -200,7 +201,7 @@ export type ClaudeHostWork = {
   status: "pending" | "claimed" | "dispatched" | "succeeded" | "failed" | "cancelled" | "unknown";
   input: unknown;
   requiresAttachments: boolean;
-  dshQueueMigration?: { requestId: string; cursor: number | null };
+  dshQueueMigration?: DshQueueMigrationAnchor;
   createdAt: string;
   requiresUpgradeResume?: true;
   dispatchedAt?: number;
@@ -703,6 +704,7 @@ export class ClaudeHostStateStore {
           ...(receipt?.expectedRevision !== undefined && {
             expectedRevision: receipt.expectedRevision,
           }),
+          ...recordDshQueueEdit(state.work, value, fingerprint, result, receipt?.executionMode),
           ...(receipt?.queuedWithdrawal && { queuedWithdrawal: receipt.queuedWithdrawal }),
           ...(receipt?.projectAgentLeadCreatedAt !== undefined && {
             projectAgentLeadCreatedAt: receipt.projectAgentLeadCreatedAt,

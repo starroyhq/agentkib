@@ -14,6 +14,10 @@ import { SerialSessionQueue } from "../../../packages/backend/src/sessions/seria
 import { serialQueueKey } from "../../../packages/backend/src/sessions/serial-queue-requests";
 import { dshQueueDispatchAnchor } from "../../../packages/backend/src/sessions/dsh-queue-origin";
 import { DshIdleAdmission } from "../../../packages/backend/src/agents/dsh/dsh-idle-admission";
+import {
+  claudeCommandFingerprintInput,
+  controlReceiptFingerprint,
+} from "../../../packages/backend/src/sessions/control-fingerprint";
 import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
 import { queuedSendRequest } from "../../../packages/backend/src/sessions/serial-queue-dispatch";
 import { serialPersonalQueueIsVerified } from "../../../packages/backend/src/sessions/personal-queue-attempt-facts";
@@ -33,6 +37,7 @@ import {
   dispatchManagedCommand,
   finishManagedCommand,
   observeManagedCommandResolutions,
+  openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
 import {
   checkQueueMigration,
@@ -855,6 +860,249 @@ describe("DSH queue migration journal", () => {
       }
     },
   );
+
+  it.each([
+    { edits: 0, change: "none" },
+    { edits: 1, change: "none" },
+    { edits: 2, change: "none" },
+    { edits: 2, change: "new editor" },
+    { edits: 2, change: "structured input" },
+    { edits: 1, change: "lose sole receipt" },
+    { edits: 2, change: "lose latest before reopen" },
+    { edits: 2, change: "lose latest after listing" },
+    { edits: 2, change: "lose latest before write" },
+    { edits: 2, change: "lose latest after write" },
+    { edits: 2, change: "lose identical latest edit" },
+    { edits: 1, change: "substitute body" },
+    { edits: 2, change: "contradict edit scope" },
+    { edits: 2, change: "substitute receipt fingerprint" },
+    { edits: 2, change: "substitute receipt revision" },
+    { edits: 2, change: "remove receipt input proof" },
+    { edits: 2, change: "remove current edit identity" },
+    { edits: 2, change: "downgrade to past input proof" },
+  ])("binds migrated custody to the current edit ($edits, $change)", async ({ edits, change }) => {
+    const f = journal();
+    const target = f.target;
+    const origin = f.copy.requestId;
+    const write = vi.fn();
+    const queue = (boot: string) =>
+      new SerialSessionQueue(
+        f.root,
+        boot,
+        () => ({ ...target, agent: "deepseek-harness" }),
+        async () => ({
+          sessionId: target.sessionId,
+          workspaceId: target.workspaceId,
+          runtimeBootId: boot,
+          revision: 4,
+          queuedCount: 0,
+          status: "idle",
+          sendEnabled: true,
+        }),
+        async (request, beforeWrite, restrictNativePolicy) =>
+          acceptScheduledFixture(
+            f.root,
+            queuedSendRequest(
+              {
+                sessionId: String(request.sessionId),
+                requestId: String(request.requestId),
+                deviceId: String(request.deviceId),
+                runtimeBootId: String(request.runtimeBootId),
+                expectedRevision: Number(request.expectedRevision),
+              },
+              request.input ?? request.text,
+            ),
+            target.workspaceId,
+            "dsh-follower",
+            () => {
+              if (change === "lose latest before write") dropEdit();
+              const permit = {
+                id: randomUUID(),
+                generation: randomUUID(),
+                expiresAt: Date.now() + 10_000,
+              };
+              const admission = new DshIdleAdmission(
+                "device-a",
+                {
+                  type: "idle-prompt",
+                  commandId: randomUUID(),
+                  sessionId: target.nativeId,
+                  requestId: String(request.requestId),
+                  content: [{ type: "text", text: "Fixture" }],
+                  permit,
+                },
+                beforeWrite,
+              );
+              if (!admission.authorize(permit)) throw new Error("not-dispatched");
+            },
+            () => {
+              write(request.input ?? request.text, restrictNativePolicy);
+              if (change === "lose latest after write") dropEdit();
+            },
+          ),
+      );
+    f.admit();
+    expect(f.migration.prepare(target, f.copy)).toBe("copied");
+    expect(finishCut(f.migration, target, f.copy, 4)()).toBe(true);
+    const journalBefore = f.migration.read(target, origin);
+    const stored = () => f.store.peek(target.key)!;
+    const item = stored().work[0]!;
+    const first = queue("first-boot");
+    const control = (operation: string, fields = {}) =>
+      first.control({
+        operation,
+        sessionId: target.sessionId,
+        deviceId: "device-a",
+        runtimeBootId: first.bootId,
+        expectedRevision: 4,
+        requestId: randomUUID(),
+        experimentalEnabled: true,
+        ...fields,
+      });
+    expect((await control("queue-resume")).accepted).toBe(true);
+    let editId: string | undefined;
+    for (let index = 0; index < edits; index++) {
+      editId = randomUUID();
+      const deviceId = index > 0 && change === "new editor" ? "device-b" : "device-a";
+      const text = index === 0 || change === "lose identical latest edit" ? "First" : "Second";
+      const content =
+        index > 0 && change === "structured input"
+          ? {
+              input: [
+                { type: "text", text },
+                { type: "text", text: "Additional text" },
+              ],
+            }
+          : { text };
+      const edit = {
+        operation: "queue-update",
+        sessionId: target.sessionId,
+        deviceId,
+        runtimeBootId: first.bootId,
+        expectedRevision: 4,
+        requestId: editId,
+        experimentalEnabled: true,
+        queuedSubmissionId: item.id,
+        ...content,
+      };
+      expect((await control(edit.operation, edit)).accepted).toBe(true);
+      first.stateStore.update(target.key, (_state, db) => {
+        expect(
+          db.prepare("SELECT fingerprint FROM managed_commands WHERE request_id=?").get(editId!),
+        ).toMatchObject({
+          fingerprint: controlReceiptFingerprint(
+            claudeCommandFingerprintInput({ ...edit, serialQueueTarget: target.key }),
+          ),
+        });
+      });
+    }
+    const dropEdit = () => {
+      const db = openManagedLedger(f.root, true);
+      if (!db) throw new Error("Expected the fixture ledger");
+      try {
+        expect(
+          db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(editId!).changes,
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+    };
+    const blockedBeforeListing = [
+      "lose sole receipt",
+      "lose latest before reopen",
+      "lose identical latest edit",
+      "substitute body",
+      "contradict edit scope",
+      "substitute receipt fingerprint",
+      "substitute receipt revision",
+      "remove receipt input proof",
+      "remove current edit identity",
+      "downgrade to past input proof",
+    ].includes(change);
+    if (change.startsWith("lose") && blockedBeforeListing) dropEdit();
+    if (change === "substitute body")
+      f.store.update(target.key, (state) => {
+        state.work[0]!.input = "Replacement";
+      });
+    const editReceiptChanges = new Map([
+      ["contradict edit scope", "evidence=json_set(evidence,'$.operation','queue-add')"],
+      ["substitute receipt fingerprint", `fingerprint='${"f".repeat(64)}'`],
+      ["substitute receipt revision", "evidence=json_set(evidence,'$.expectedRevision',5)"],
+      ["remove receipt input proof", "evidence=json_remove(evidence,'$.dshQueueEditInput')"],
+    ]);
+    const column = editReceiptChanges.get(change);
+    if (column)
+      first.stateStore.update(target.key, (_state, db) => {
+        expect(
+          db.prepare(`UPDATE managed_commands SET ${column} WHERE request_id=?`).run(editId!)
+            .changes,
+        ).toBe(1);
+      });
+    if (change === "remove current edit identity" || change === "downgrade to past input proof")
+      first.stateStore.update(target.key, (state) => {
+        const current = state.work[0]!;
+        if (change === "remove current edit identity") delete current.dshQueueMigration!.edit;
+        else current.input = "First";
+      });
+    const expectedInput = stored().work[0]!.input;
+    const reopened = queue("reopened-boot");
+    const migration = new DshQueueMigration(reopened.stateStore);
+    expect.soft(migration.reclaimed(target)).toBe(!blockedBeforeListing);
+    const resume = await reopened.control({
+      operation: "queue-resume",
+      sessionId: target.sessionId,
+      deviceId: "device-a",
+      runtimeBootId: reopened.bootId,
+      expectedRevision: 4,
+      requestId: randomUUID(),
+      experimentalEnabled: true,
+    });
+    expect.soft(resume.accepted).toBe(!blockedBeforeListing);
+    expect
+      .soft((await reopened.scheduleList()).some((row) => row.next?.itemId === item.id))
+      .toBe(!blockedBeforeListing);
+    if (change === "lose latest after listing") dropEdit();
+    const fields = {
+      sessionId: target.sessionId,
+      requestId: item.requestId,
+      itemId: item.id,
+      deviceId: "device-a",
+      runtimeBootId: reopened.bootId,
+      expectedRevision: 4,
+    };
+    const ticket = await reopened
+      .schedule({ ...fields, operation: "schedule-prepare" })
+      .catch(() => null);
+    expect
+      .soft(Boolean(ticket?.permitId))
+      .toBe(!blockedBeforeListing && change !== "lose latest after listing");
+    if (ticket?.permitId) {
+      await reopened
+        .schedule({
+          ...fields,
+          operation: "schedule-dispatch",
+          permitId: ticket.permitId,
+          restrictNativePolicy: false,
+        })
+        .catch(() => null);
+    }
+    const clean = ["none", "new editor", "structured input"].includes(change);
+    expect
+      .soft(write.mock.calls)
+      .toEqual(
+        clean || change === "lose latest after write"
+          ? [[expectedInput, change === "new editor"]]
+          : [],
+      );
+    expect.soft(stored().settledRequests.includes(origin)).toBe(clean);
+    expect.soft(stored().work[0]).toMatchObject({
+      input: clean ? "" : expectedInput,
+      originRequestId: origin,
+      requestId: item.requestId,
+      status: clean ? "succeeded" : change.endsWith("write") ? "unknown" : "pending",
+    });
+    expect(migration.read(target, origin)).toEqual(journalBefore);
+  });
 
   it.each(["same", "same-cursor body change", "new-cursor admission change"] as const)(
     "rechecks reclaimed custody at the confirmation boundary (%s)",

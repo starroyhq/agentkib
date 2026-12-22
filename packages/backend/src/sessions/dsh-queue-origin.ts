@@ -7,6 +7,7 @@ import { serialQueueKey } from "./serial-queue-requests";
 import { replacementDispatchId } from "./scheduled-send-proof";
 import { dispatchLineageVerified, unwrittenQueueClaim } from "./queue-dispatch-lineage";
 import { queueFact, readQueueFact } from "./queue-evidence-row";
+import { controlReceiptFingerprint, stableJson } from "./control-fingerprint";
 import {
   controlAttemptResult,
   hasControlAcceptanceCounterevidence,
@@ -145,58 +146,157 @@ type QueueScope = Omit<DshQueueMigrationScope, "key" | "nativeId"> & {
 
 type QueueFact = Record<string, unknown>;
 const uuid = z.uuid();
-const migrationAnchor = z.strictObject({ requestId: uuid, cursor: cursor.nullable() });
+const editAnchor = z.strictObject({ requestId: uuid, inputFingerprint: signature });
+const migrationAnchor = z.strictObject({
+  requestId: uuid,
+  cursor: cursor.nullable(),
+  edit: editAnchor.optional(),
+});
+export type DshQueueMigrationAnchor = z.infer<typeof migrationAnchor>;
 
-function currentDshEditAnchors(
+type DshQueueEditBinding = {
+  key: string;
+  origin: string;
+  queueId: string;
+  dispatch: string;
+  requestId: string;
+  deviceId: string;
+  runtimeBootId: string;
+  expectedRevision: number;
+  commandFingerprint: string;
+};
+
+type DshEditableQueueItem = {
+  id: string;
+  requestId: string;
+  input: unknown;
+  requiresAttachments: boolean;
+  dshQueueMigration?: DshQueueMigrationAnchor;
+};
+
+function editInputFingerprint(binding: DshQueueEditBinding, input: unknown, attachments: unknown) {
+  return controlReceiptFingerprint(stableJson({ ...binding, input, attachments }));
+}
+
+/** The current edition and its private control receipt commit in the same transaction. */
+export function recordDshQueueEdit(
+  items: readonly DshEditableQueueItem[],
+  command: QueueFact,
+  commandFingerprint: string,
+  result: QueueFact,
+  executionMode: string | undefined,
+) {
+  if (
+    executionMode !== "dsh-follower" ||
+    command.operation !== "queue-update" ||
+    result.controlOutcome !== "accepted" ||
+    result.accepted !== true
+  )
+    return;
+  const item = items.find(({ id }) => id === command.queuedSubmissionId);
+  const migration = item?.dshQueueMigration;
+  if (!migration) return;
+  const { deviceId, runtimeBootId, serialQueueTarget: key } = command;
+  const requestId = uuid.safeParse(command.requestId);
+  const revision = cursor.safeParse(command.expectedRevision);
+  if (
+    !requestId.success ||
+    !validClaudeDeviceId(deviceId) ||
+    typeof runtimeBootId !== "string" ||
+    !runtimeBootId ||
+    !revision.success ||
+    typeof key !== "string"
+  )
+    throw new Error("invalid-managed-control");
+  const dshQueueEditInput = editInputFingerprint(
+    {
+      key,
+      origin: migration.requestId,
+      queueId: item.id,
+      dispatch: item.requestId,
+      requestId: requestId.data,
+      deviceId,
+      runtimeBootId,
+      expectedRevision: revision.data,
+      commandFingerprint,
+    },
+    item.input,
+    item.requiresAttachments,
+  );
+  migration.edit = { requestId: requestId.data, inputFingerprint: dshQueueEditInput };
+  return { dshQueueEditInput, expectedRevision: revision.data };
+}
+
+function currentDshEditAnchor(
   db: DatabaseSync,
   item: QueueFact,
   row: JournalRow,
   target: DshQueueMigrationScope,
+  proof: z.infer<typeof editAnchor> | undefined,
 ) {
-  if (!validClaudeDeviceId(item.editedByDeviceId)) return;
-  const rows = db
-    .prepare(`SELECT request_id,fingerprint,phase,claim_version,evidence,result
+  if (!proof || !validClaudeDeviceId(item.editedByDeviceId)) return;
+  const { requestId, inputFingerprint } = proof;
+  const edit = db
+    .prepare(`SELECT fingerprint,phase,claim_version,evidence,result
     FROM managed_commands
-    WHERE session_id=? AND device_id=? AND CASE WHEN json_valid(result) THEN
-      json_extract(result,'$.queuedSubmission.id')=? END`)
-    .iterate(target.sessionId, item.editedByDeviceId, row.queueId);
-  const anchors = new Set<string>();
-  for (const edit of rows) {
-    const evidence = readQueueFact(typeof edit.evidence === "string" ? edit.evidence : null);
-    if (evidence?.operation !== "queue-update") continue;
-    const proposed = readQueueFact(typeof edit.result === "string" ? edit.result : null);
-    const submission = queueFact(proposed?.queuedSubmission);
-    if (submission?.clientUserMessageId !== row.requestId) return;
-    const boot = evidence.runtimeBootId;
-    const scope = {
-      operation: "queue-update",
-      requestId: edit.request_id,
-      sessionId: target.sessionId,
+    WHERE request_id=? AND session_id=? AND device_id=?`)
+    .get(requestId, target.sessionId, item.editedByDeviceId);
+  if (edit?.phase !== "resolved" || edit.claim_version !== 1) return;
+  const evidence = readQueueFact(typeof edit.evidence === "string" ? edit.evidence : null);
+  const proposed = readQueueFact(typeof edit.result === "string" ? edit.result : null);
+  const submission = queueFact(proposed?.queuedSubmission);
+  const dispatch = uuid.safeParse(submission?.requestId);
+  const fingerprint = signature.safeParse(edit.fingerprint);
+  const revision = cursor.safeParse(evidence?.expectedRevision);
+  const boot = evidence?.runtimeBootId;
+  const scope = {
+    operation: "queue-update",
+    requestId,
+    sessionId: target.sessionId,
+    deviceId: item.editedByDeviceId,
+    workspaceId: target.workspaceId,
+    executionMode: "dsh-follower",
+    runtimeBootId: boot,
+    expectedRevision: revision.data,
+  };
+  if (
+    evidence?.operation !== scope.operation ||
+    evidence.workspaceId !== scope.workspaceId ||
+    evidence.executionMode !== scope.executionMode ||
+    typeof boot !== "string" ||
+    !boot ||
+    !revision.success ||
+    !dispatch.success ||
+    !fingerprint.success ||
+    hasControlAcceptanceCounterevidence(evidence, scope) ||
+    proposed?.requestId !== requestId ||
+    proposed.sessionId !== target.sessionId ||
+    proposed.runtimeBootId !== boot ||
+    proposed.completed !== false ||
+    controlAttemptResult(proposed, scope, true) !== "accepted" ||
+    submission?.id !== row.queueId ||
+    submission.clientUserMessageId !== row.requestId ||
+    submission.status !== "pending"
+  )
+    return;
+  const currentFingerprint = editInputFingerprint(
+    {
+      key: target.key,
+      origin: row.requestId,
+      queueId: row.queueId,
+      dispatch: dispatch.data,
+      requestId,
       deviceId: item.editedByDeviceId,
-      workspaceId: target.workspaceId,
-      executionMode: "dsh-follower",
       runtimeBootId: boot,
-    };
-    if (
-      edit.phase !== "resolved" ||
-      edit.claim_version !== 1 ||
-      !/^[a-f0-9]{64}$/.test(String(edit.fingerprint)) ||
-      evidence.workspaceId !== scope.workspaceId ||
-      evidence.executionMode !== scope.executionMode ||
-      typeof boot !== "string" ||
-      !boot ||
-      hasControlAcceptanceCounterevidence(evidence, scope) ||
-      proposed?.requestId !== edit.request_id ||
-      proposed.sessionId !== target.sessionId ||
-      proposed.runtimeBootId !== boot ||
-      proposed.completed !== false ||
-      controlAttemptResult(proposed, scope, true) !== "accepted" ||
-      !uuid.safeParse(submission?.requestId).success
-    )
-      return;
-    anchors.add(String(submission!.requestId));
-  }
-  return anchors.size ? anchors : undefined;
+      expectedRevision: revision.data,
+      commandFingerprint: fingerprint.data,
+    },
+    item.input,
+    item.requiresAttachments,
+  );
+  if (evidence.dshQueueEditInput !== inputFingerprint || inputFingerprint !== currentFingerprint)
+    return;
+  return dispatch.data;
 }
 
 /** The journal retains I and O. O's native admission is not a host send attempt. */
@@ -249,11 +349,15 @@ function reclaimedDshQueueOrigin(
     originalDshQueueOwner(db, target, row.requestId, row.nativeItemId) !== row.deviceId
   )
     return;
-  const anchors =
-    item.editedByDeviceId === undefined ? undefined : currentDshEditAnchors(db, item, row, target);
+  const latestEdit = migration.data.edit;
+  const editedAnchor =
+    item.editedByDeviceId === undefined
+      ? undefined
+      : currentDshEditAnchor(db, item, row, target, latestEdit);
   if (item.editedByDeviceId !== undefined) {
-    if (!anchors) return;
+    if (!editedAnchor) return;
   } else if (
+    latestEdit !== undefined ||
     !dshNativeQueueContent.safeParse(item.input).success ||
     migrationSignature(row.nativeItemId, row.requestId, item.input as unknown[]) !== row.signature
   )
@@ -265,7 +369,7 @@ function reclaimedDshQueueOrigin(
     return dispatchLineageVerified(
       db,
       row.queueId,
-      [initial, ...(anchors ?? [])],
+      editedAnchor ? [initial, editedAnchor] : [initial],
       current,
       scope,
       row.deviceId,
@@ -274,10 +378,11 @@ function reclaimedDshQueueOrigin(
       : undefined;
   // Compatibility: Historical DSH migrations allocated a random first v4.
   // Its journal proves ownership, but a successor still needs a durable link.
-  if (current[14] === "4" && !anchors) return { canReplace: false };
-  return anchors && dispatchLineageVerified(db, row.queueId, anchors, current, scope, row.deviceId)
+  if (current[14] === "4" && !editedAnchor) return { canReplace: false };
+  return editedAnchor &&
+    dispatchLineageVerified(db, row.queueId, [editedAnchor], current, scope, row.deviceId)
     ? {
-        canReplace: current[14] === "8" || (anchors.size === 1 && anchors.has(current)),
+        canReplace: current[14] === "8" || editedAnchor === current,
       }
     : undefined;
 }

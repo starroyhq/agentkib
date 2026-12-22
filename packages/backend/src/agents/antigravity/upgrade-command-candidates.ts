@@ -12,7 +12,11 @@ import {
   hasNativeWriteAnchor,
   matchesBindingOrigin,
 } from "./upgrade-command-proof";
-import { antigravityDerivedCandidates, type DerivedCandidate } from "./upgrade-derived-work";
+import {
+  antigravityDerivedCandidates,
+  antigravityQueueEvidenceKey,
+  type DerivedCandidate,
+} from "./upgrade-derived-work";
 
 type JsonRecord = Record<string, unknown>;
 export type UpgradeCommandRow = {
@@ -227,6 +231,7 @@ export function* antigravityCommandCandidates(database: DatabaseSync, binding: M
       derived: JSON.stringify([...derived.keys()]),
     }) as Iterable<UpgradeCommandRow>;
   const scope = {
+    key: antigravityQueueEvidenceKey(binding),
     sessionId: binding.sessionId,
     workspaceId: binding.workspaceId,
     executionMode: EXECUTION_MODE,

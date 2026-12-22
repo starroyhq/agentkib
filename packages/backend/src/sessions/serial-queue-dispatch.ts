@@ -248,12 +248,13 @@ export function scheduledSendFingerprint(request: ScheduledSend, executionMode: 
 export function assertSerialQueueWrite(
   database: DatabaseSync,
   request: ScheduledSend,
-  { workspaceId, executionMode }: PersonalQueueScope,
+  { workspaceId, executionMode, key }: PersonalQueueScope,
   registrationObserved: boolean,
   state: ClaudeHostState,
   item: ClaudeHostWork,
 ) {
   const H = serialPersonalQueueIsVerified(database, state.work, item, {
+    key,
     sessionId: request.sessionId,
     workspaceId,
     executionMode,

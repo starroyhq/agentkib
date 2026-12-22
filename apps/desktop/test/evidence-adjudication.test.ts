@@ -166,3 +166,49 @@ it("keeps competing owners connected through different retired attempts after al
     db.close();
   }
 });
+
+it("checks competing live holds in other scopes even without a second admission receipt", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE managed_commands (
+      request_id TEXT PRIMARY KEY, session_id TEXT, device_id TEXT, fingerprint TEXT,
+      claim_version INTEGER, phase TEXT, result TEXT, evidence TEXT
+    );
+    CREATE TABLE claude_host_states (session_id TEXT PRIMARY KEY, record TEXT);`);
+    const save = db.prepare("INSERT INTO claude_host_states VALUES (?,?)");
+    const key = "serial-session-queue:session:first";
+    const item = {
+      kind: "queue",
+      id: "stable-item",
+      originRequestId: "origin",
+      requestId: "attempt",
+    };
+    const scope = { key, sessionId: "session", workspaceId: "workspace" };
+    const ownership = () => queueEvidenceSnapshot(db, [item], scope).ownership([item.requestId]);
+    save.run(key, JSON.stringify({ work: [item] }));
+    save.run(
+      "serial-session-queue:session:unrelated",
+      JSON.stringify({
+        work: [
+          { ...item, id: "other", originRequestId: "other-origin", requestId: "other-attempt" },
+        ],
+      }),
+    );
+    expect(ownership()).toBe("P");
+    save.run(
+      "serial-session-queue:peer:only-origin",
+      JSON.stringify({
+        work: [{ ...item, id: "peer-item", originRequestId: "peer-origin", requestId: "attempt" }],
+      }),
+    );
+    expect(ownership()).toBe("X");
+    db.prepare(
+      "DELETE FROM claude_host_states WHERE session_id LIKE 'serial-session-queue:peer:%'",
+    ).run();
+    expect(ownership()).toBe("P");
+    save.run("serial-session-queue:session:new-binding", JSON.stringify({ work: [item] }));
+    expect(ownership()).toBe("X");
+  } finally {
+    db.close();
+  }
+});

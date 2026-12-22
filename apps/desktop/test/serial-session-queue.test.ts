@@ -4892,3 +4892,162 @@ describe("queue action transitions at the stored item", () => {
     },
   );
 });
+
+it("reaches a fixed point for real queue actions, including late and duplicate actions", async () => {
+  // The post-state and allowed effects are an independent oracle for the public actions.
+  const phases = ["absent", "waiting", "claimed", "paused", "delivered", "withdrawn"] as const;
+  type Phase = (typeof phases)[number];
+  const transitions = {
+    add: { absent: "waiting" },
+    prepare: { waiting: "claimed" },
+    release: { claimed: "waiting" },
+    pause: { waiting: "paused", claimed: "paused" },
+    resume: { paused: "waiting" },
+    dispatch: { claimed: "delivered" },
+    edit: { waiting: "waiting", paused: "paused" },
+    withdraw: { waiting: "withdrawn", paused: "withdrawn" },
+    read: {},
+  } satisfies Record<string, Partial<Record<Phase, Phase>>>;
+  type Action = keyof typeof transitions;
+  const effects: Record<Action, Partial<Record<Phase, Phase>>> = transitions;
+  const actions = Object.keys(transitions) as Action[];
+  const paths = new Map<Phase, Action[]>([["absent", []]]);
+  let checked = 0;
+  for (const [phase, path] of paths) {
+    for (const action of actions) {
+      const f = await fixture("antigravity");
+      const control = f.control();
+      const origin = { requestId: randomUUID(), text: "Original" };
+      const key = f.queue.scope(f.sessionId)!.key;
+      let queueItem: { id: string; requestId: string } | undefined;
+      let ticket: Awaited<ReturnType<typeof f.prepare>> | undefined;
+      const view = () => f.queue.stateStore.peek(key);
+      const perform = async (event: Action) => {
+        const itemId = queueItem?.id ?? randomUUID();
+        const prepared = {
+          sessionId: f.sessionId,
+          requestId: queueItem?.requestId ?? randomUUID(),
+          itemId,
+          deviceId: "device-a",
+          runtimeBootId: f.queue.bootId,
+          expectedRevision: 4,
+        };
+        switch (event) {
+          case "add": {
+            const ack = await control("queue-add", origin);
+            expect(ack.accepted).toBe(true);
+            queueItem ??= ack.queuedSubmission;
+            expect(ack.queuedSubmission).toMatchObject(queueItem!);
+            break;
+          }
+          case "prepare": {
+            const ack = await f.queue.schedule({ ...prepared, operation: "schedule-prepare" });
+            if (ack.permitId)
+              ticket = { ...prepared, operation: "schedule-dispatch", permitId: ack.permitId };
+            break;
+          }
+          case "release":
+            if (ticket) {
+              const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 15_001);
+              try {
+                await f.queue.scheduleList();
+              } finally {
+                clock.mockRestore();
+              }
+            }
+            break;
+          case "pause":
+            // A scoped scheduler pause must still refer to pending work on this attempt.
+            await f.queue.schedule({
+              sessionId: prepared.sessionId,
+              deviceId: prepared.deviceId,
+              runtimeBootId: prepared.runtimeBootId,
+              itemId,
+              requestId: randomUUID(),
+              scheduledRequestId: prepared.requestId,
+              operation: "schedule-pause",
+            });
+            break;
+          case "resume":
+            // Replay the last explicit request once a resume has already applied.
+            if (view()?.paused) await control("queue-resume");
+            break;
+          case "dispatch":
+            if (ticket) await f.queue.schedule(ticket);
+            break;
+          case "edit":
+            await control("queue-update", { queuedSubmissionId: itemId, text: "Edited" });
+            break;
+          case "withdraw":
+            await control("queue-delete", { queuedSubmissionId: itemId });
+            break;
+          case "read":
+            await f.queue.scheduleList();
+            break;
+        }
+      };
+      for (const event of path) await perform(event);
+      const before = view();
+      const previousItem = before?.work.find(({ id }) => id === queueItem?.id);
+      const sentBefore = f.requests.length;
+      const oldReceipt = readControlReceipt(f.directory, {
+        requestId: origin.requestId,
+        deviceId: "device-a",
+      });
+      await perform(action).catch((error) => {
+        // Failures at a stale or absent permit have a separate expected result.
+        if (effects[action][phase]) throw error;
+        expect([
+          "stale-schedule-item",
+          "stale-queue-order",
+          "schedule-paused",
+          "schedule-permit-unavailable",
+        ]).toContain(error.message);
+      });
+      const next = effects[action][phase] ?? phase;
+      if (!paths.has(next)) paths.set(next, [...path, action]);
+      const state = view();
+      const item = state?.work.find(({ id }) => id === queueItem?.id);
+      expect(item?.status, `${phase}/${action}`).toBe(
+        next === "waiting" || next === "paused"
+          ? "pending"
+          : next === "claimed"
+            ? "claimed"
+            : next === "delivered"
+              ? "succeeded"
+              : undefined,
+      );
+      if (item) expect(item.requestId).toBe(queueItem?.requestId);
+      const expectedBody =
+        next === "delivered"
+          ? ""
+          : next === "absent" || next === "withdrawn"
+            ? undefined
+            : action === "edit" && !!effects.edit[phase]
+              ? "Edited"
+              : (previousItem?.input ?? "Original");
+      expect(item?.input, `${phase}/${action}`).toBe(expectedBody);
+      expect(state?.settledRequests.includes(origin.requestId) ?? false).toBe(
+        next === "delivered" ||
+          next === "withdrawn" ||
+          (action === "edit" && !!effects.edit[phase]),
+      );
+      expect(f.requests.length - sentBefore).toBe(
+        next === "delivered" && phase === "claimed" ? 1 : 0,
+      );
+      if (phase !== "absent")
+        expect(
+          readControlReceipt(f.directory, { requestId: origin.requestId, deviceId: "device-a" }),
+        ).toEqual(oldReceipt);
+      const rows = await f.queue.scheduleList();
+      const candidate = rows.find(({ sessionId }) => sessionId === f.sessionId)?.next;
+      expect(candidate?.requestId, `${phase}/${action}`).toBe(
+        next === "waiting" ? queueItem?.requestId : undefined,
+      );
+      if (next === "paused") expect(state?.paused).toBe(true);
+      checked++;
+    }
+  }
+  expect([...paths.keys()].sort()).toEqual([...phases].sort());
+  expect(checked).toBe(phases.length * actions.length);
+});

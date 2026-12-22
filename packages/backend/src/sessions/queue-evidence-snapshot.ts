@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { EvidenceAxis } from "./evidence-adjudication";
+import { serialQueuePrefix } from "../orchestration/worker-queue-receipt-evidence";
 
 type Fact = Record<string, unknown>;
-type Scope = { sessionId: string; workspaceId: string };
+type Scope = { sessionId: string; workspaceId: string; key?: string };
 export type QueueEvidenceRow = {
   request_id: string;
   session_id: string;
@@ -36,7 +37,7 @@ type Association = {
   binding: EvidenceAxis;
   session: string;
 };
-type Withdrawal = { row: QueueEvidenceRow; proof: Fact };
+type Withdrawal = { requestId: string };
 const jsonObject = (name: "result" | "evidence" | "record") =>
   `CASE WHEN json_valid(${name}) THEN ${name} ELSE '{}' END`;
 
@@ -89,7 +90,8 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
 
   for (const item of work) {
     if (item.kind !== "queue") continue;
-    connect(item.id, [item.originRequestId], undefined, item.requestId);
+    const binding = asId(item.id) && asId(item.requestId) ? "P" : "M";
+    connect(item.id, [item.originRequestId], undefined, item.requestId, binding);
   }
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='claude_host_states'").get()) {
     const peers = db
@@ -100,16 +102,19 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
           'requestId',json_extract(work.value,'$.requestId')) END AS item
       FROM claude_host_states,
       json_each(${jsonObject("record")}, '$.work') AS work
-      WHERE session_id >= 'serial-session-queue:' AND session_id < 'serial-session-queue:\uffff'
+      WHERE session_id>=? AND session_id<?
         AND work.type='object'`)
-      .iterate();
+      .iterate(serialQueuePrefix, `${serialQueuePrefix}\uffff`);
     for (const peer of peers) {
       const key = String(peer.session_id);
-      const session = key.slice("serial-session-queue:".length, key.lastIndexOf(":"));
-      if (session === scope.sessionId) continue;
+      const session = key.slice(serialQueuePrefix.length, key.lastIndexOf(":"));
+      if (scope.key ? key === scope.key : session === scope.sessionId) continue;
       const item = readQueueFact(String(peer.item));
-      if (item?.kind === "queue")
-        connect(item.id, [item.originRequestId], undefined, item.requestId, "P", session);
+      if (item?.kind === "queue") {
+        const binding =
+          session === scope.sessionId ? "X" : asId(item.id) && asId(item.requestId) ? "P" : "M";
+        connect(item.id, [item.originRequestId], undefined, item.requestId, binding, session);
+      }
     }
   }
   for (const row of rows) {
@@ -117,9 +122,23 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     const result = readQueueFact(row.result);
     const withdrawal = queueFact(evidence?.queuedWithdrawal);
     if (withdrawal) {
-      // Retain the original evidence for W's envelope and receipt checks.
-      const full = readWithdrawal.get(row.request_id);
-      const entry = { row: full as QueueEvidenceRow, proof: withdrawal };
+      const references = [
+        withdrawal.originRequestId,
+        withdrawal.itemId,
+        withdrawal.initialRequestId,
+        withdrawal.attemptRequestId,
+      ];
+      const binding =
+        references.every(asId) && row.claim_version === 1 && row.phase === "resolved" ? "P" : "M";
+      connect(
+        withdrawal.itemId,
+        [row.request_id, ...references],
+        undefined,
+        withdrawal.attemptRequestId,
+        binding,
+        row.session_id,
+      );
+      const entry = { requestId: row.request_id };
       for (const key of new Set([withdrawal.originRequestId, withdrawal.itemId]))
         if (typeof key === "string") append(withdrawals, key, entry);
     }
@@ -146,7 +165,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
       (evidence?.nativeId != null || (evidence?.executionMode == null && result?.sessionId == null))
     )
       continue;
-    if (!isHostQueueReceipt(row, evidence, result)) continue;
+    if (!isHostQueueReceipt(evidence, result)) continue;
     if (edit && result?.sessionId != null && result.sessionId !== row.session_id) continue;
     const origin = !edit ? row.request_id : undefined;
     const identity =
@@ -157,7 +176,9 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
         ? "X"
         : row.claim_version !== 1 ||
             row.phase !== "resolved" ||
-            (!evidence && !edit) ||
+            (!edit &&
+              operation !== "queue-add" &&
+              !(operation === "send" && result?.status === "queued")) ||
             !asId(submission?.id) ||
             !attempt
           ? "M"
@@ -218,12 +239,14 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
   return {
     ownership,
     withdrawalsFor(origin: string, item: unknown) {
-      return [
-        ...new Set([
-          ...(withdrawals.get(origin) ?? []),
-          ...(typeof item === "string" ? (withdrawals.get(item) ?? []) : []),
-        ]),
-      ];
+      const matches = new Set([
+        ...(withdrawals.get(origin) ?? []),
+        ...(typeof item === "string" ? (withdrawals.get(item) ?? []) : []),
+      ]);
+      // Only the affected withdrawal needs its full envelope.
+      return [...matches].map(({ requestId }) => ({
+        row: readWithdrawal.get(requestId) as QueueEvidenceRow,
+      }));
     },
   };
 }
@@ -243,32 +266,23 @@ export function queueAttemptReserved(db: DatabaseSync, requestId: string): boole
     .get(requestId);
 }
 
-type QueueReferenceRow = Pick<
-  QueueEvidenceRow,
-  "request_id" | "session_id" | "result" | "evidence"
->;
+type QueueReferenceRow = Pick<QueueEvidenceRow, "result" | "evidence">;
 
-function isHostQueueReceipt(
-  row: QueueReferenceRow,
-  evidence: Fact | undefined,
-  result: Fact | undefined,
-) {
-  const operation = evidence?.operation;
+function isHostQueueReceipt(evidence: Fact | undefined, result: Fact | undefined) {
   const mode = evidence?.executionMode;
-  // Claude and Codex native queues use distinct ownership protocols. A malformed or
-  // unknown mode is still an observation when a host attempt or custody is present.
+  // Proven Claude and Codex native queues have distinct ownership protocols.
   if (mode === "claude-managed" || mode === "codex-managed") return false;
+  const submission = queueFact(result?.queuedSubmission);
   return (
-    operation === "queue-add" ||
-    operation === "queue-update" ||
-    (operation === "send" && result?.status === "queued") ||
-    (!evidence && (!!result?.queuedSubmission || row.evidence !== null))
+    asId(submission?.requestId) !== undefined ||
+    queueFact(evidence?.queuedSubmission) !== undefined ||
+    (submission !== undefined && evidence?.nativeId == null)
   );
 }
 
 function queueCommandNumberReferenced(db: DatabaseSync, id: string) {
   const candidates = db
-    .prepare(`SELECT request_id,session_id,result,evidence FROM managed_commands
+    .prepare(`SELECT result,evidence FROM managed_commands
     WHERE json_extract(${jsonObject("result")},'$.queuedSubmission.id')=?
       OR json_extract(${jsonObject("result")},'$.queuedSubmission.requestId')=?
       OR json_extract(${jsonObject("evidence")},'$.queuedSubmission.requestId')=?
@@ -280,7 +294,7 @@ function queueCommandNumberReferenced(db: DatabaseSync, id: string) {
     const evidence = readQueueFact(row.evidence);
     if (
       evidence?.queuedWithdrawal !== undefined ||
-      isHostQueueReceipt(row, evidence, readQueueFact(row.result))
+      isHostQueueReceipt(evidence, readQueueFact(row.result))
     )
       return true;
   }

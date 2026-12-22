@@ -121,6 +121,7 @@ export function withdrawWorkerQueue(
         let facts = snapshots.get(origin.workspaceId);
         if (!facts) {
           facts = queueEvidenceSnapshot(database, state.work, {
+            key: row.session_id,
             sessionId: session,
             workspaceId: origin.workspaceId,
           });

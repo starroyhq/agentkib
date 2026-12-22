@@ -262,6 +262,7 @@ function hasActivationSendFingerprint(
 function retireActivationQueue(
   db: DatabaseSync,
   queue: ClaudeHostState,
+  key: string,
   id: string,
   workspaceId: string | undefined,
   unseen: ClaudeHostWork[],
@@ -305,6 +306,7 @@ function retireActivationQueue(
     const personalOriginVerified =
       !!workspaceId &&
       serialPersonalQueueIsVerified(db, queue.work, item, {
+        key,
         sessionId: id,
         workspaceId,
         executionMode: "antigravity-acp-managed",
@@ -487,7 +489,7 @@ export function parkProviderWork(
       // A native dispatch already recorded in the ledger must still settle on its own receipt.
       if (activation) {
         const previousReason = queue.reason;
-        retireActivationQueue(db, queue, id, session(id)?.workspace_id, unseen);
+        retireActivationQueue(db, queue, session_id, id, session(id)?.workspace_id, unseen);
         for (const item of unseen)
           recordActivationWork(db, "queue", session_id, activationQueueKey(item));
         queue.reason = previousReason;

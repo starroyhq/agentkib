@@ -18,7 +18,12 @@ import {
 
 type RecordValue = Record<string, unknown>;
 export type PersonalQueueClaim = QueueEvidenceRow;
-export type PersonalQueueScope = { sessionId: string; workspaceId: string; executionMode: string };
+export type PersonalQueueScope = {
+  sessionId: string;
+  workspaceId: string;
+  executionMode: string;
+  key?: string;
+};
 const uuid = z.uuid();
 
 export function personalQueueClaim(db: DatabaseSync, id: string) {
@@ -39,6 +44,9 @@ export function unwrittenQueueClaim(
   const result = row && readRecord(row.result);
   const identity = {
     operation: "send",
+    requestId,
+    sessionId: scope.sessionId,
+    runtimeBootId: evidence?.runtimeBootId,
     executionMode: scope.executionMode,
     workspaceId: scope.workspaceId,
     deviceId,
@@ -96,6 +104,9 @@ function verifiedWithdrawal(
   const proof = record(evidence?.queuedWithdrawal);
   const identity = {
     operation: "queue-delete",
+    requestId: removal.request_id,
+    sessionId: scope.sessionId,
+    runtimeBootId: evidence?.runtimeBootId,
     workspaceId: scope.workspaceId,
     executionMode: scope.executionMode,
     deviceId: removal?.device_id,

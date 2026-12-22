@@ -1,0 +1,127 @@
+// @vitest-environment node
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { expect, it } from "vitest";
+import {
+  auditAnchors,
+  auditFiles,
+  auditTitlePattern,
+  consumerEdges,
+  verifyConsumerAnchors,
+} from "./fixtures/evidence-consumer-audit.mjs";
+
+it("collects every named evidence anchor in the ordinary desktop project", () => {
+  const require = createRequire(import.meta.url);
+  const directory = mkdtempSync(join(tmpdir(), "agentkib-audit-collect-"));
+  const listing = join(directory, "tests.json");
+  try {
+    // Collection expands test.each and omits explicit skips without re-running the suite.
+    execFileSync(
+      process.execPath,
+      [
+        resolve(require.resolve("vitest/package.json"), "../vitest.mjs"),
+        "list",
+        "--no-staticParse",
+        "--project",
+        "desktop",
+        "--no-cache",
+        "--no-fsModuleCache",
+        `--json=${listing}`,
+        `--testNamePattern=${auditTitlePattern}`,
+        ...auditFiles,
+      ],
+      { cwd: fileURLToPath(new URL("..", import.meta.url)), timeout: 10_000 },
+    );
+    const cases = JSON.parse(readFileSync(listing, "utf-8")) as {
+      file: string;
+      name: string;
+    }[];
+    for (const { file, title } of auditAnchors) {
+      expect(
+        cases.filter(
+          (item) =>
+            item.file.replaceAll("\\", "/").endsWith(`/test/${file}`) &&
+            (item.name === title || item.name.endsWith(` > ${title}`)),
+        ),
+        `${file}: ${title}`,
+      ).toHaveLength(1);
+    }
+  } finally {
+    rmSync(directory, { force: true, recursive: true });
+  }
+});
+
+it("binds each adjudication consumer to explicit healthy and withholding assertions", () => {
+  expect(new Set(consumerEdges.map(({ id }) => id)).size).toBe(consumerEdges.length);
+  expect(new Set(consumerEdges.map(({ effect }) => effect))).toEqual(
+    new Set([
+      "admit",
+      "publish",
+      "prepare",
+      "replay",
+      "edit",
+      "reorder",
+      "dispatch",
+      "settle",
+      "withdraw",
+      "clear",
+      "wake",
+      "release",
+      "renumber",
+    ]),
+  );
+  expect(
+    new Set(consumerEdges.flatMap(({ exception }) => (exception ? [exception.name] : []))),
+  ).toEqual(
+    new Set([
+      "exact-original-receipt-replay",
+      "original-attempt-only-legacy-withdrawal",
+      "synchronous-pre-registration-refusal",
+      "historical-v4-with-proven-predecessor",
+      "historical-v4-read-preserving",
+      "legacy-pre-activation-request-envelope",
+      "unedited-native-migration-original",
+    ]),
+  );
+  for (const edge of consumerEdges) {
+    expect(edge.binding.trim(), edge.id).not.toBe("");
+    expect(edge.onUncertain.trim(), edge.id).not.toBe("");
+    expect(
+      edge.anchors.map(({ expected }) => expected),
+      edge.id,
+    ).toEqual(["allow", "withhold"]);
+    expect(new Set(edge.anchors.map(({ title }) => title)).size, edge.id).toBe(2);
+    if (edge.exception) expect(edge.exception.meaning.trim(), edge.id).not.toBe("");
+  }
+});
+
+// A stale selector, a skipped case, an ambiguous case and a failed case must
+// all prevent publication of the action's evidence record.
+it.each(["missing", "skipped", "failed", "ambiguous"])(
+  "rejects %s evidence when recording an action",
+  (status) => {
+    const edge = consumerEdges.find(({ id }) => id === "report.ordinary-settle")!;
+    const [allow, withhold] = edge.anchors.map(({ title }) => ({
+      title,
+      fullName: title,
+      status: "passed",
+    }));
+    const results = (assertionResults: (typeof allow)[]) => ({
+      testResults: [{ name: `/desktop/test/${edge.anchors[0].file}`, assertionResults }],
+    });
+    expect(verifyConsumerAnchors(results([allow!, withhold!]), [edge])).toMatchObject([
+      { id: edge.id, anchors: [{ status: "passed" }, { status: "passed" }] },
+    ]);
+    const invalid =
+      status === "missing"
+        ? []
+        : status === "ambiguous"
+          ? [withhold!, withhold!]
+          : [{ ...withhold!, status }];
+    expect(() => verifyConsumerAnchors(results([allow!, ...invalid]), [edge])).toThrow(edge.id);
+  },
+);

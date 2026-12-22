@@ -7164,8 +7164,17 @@ it.each(["warm", "beforeList", "afterPermit"] as const)("R2 queued %s", async (k
   expect.soft(after.accepted).toBe(true);
   expect(f.writes.slice(pos).filter((x) => x.method === "session/prompt")).toHaveLength(1);
 });
-it.each(["same", "older", "turn", "normal"])("R2 zero receipt %s", async (kind) => {
-  const { f, sessionId, attempt } = await r2StartQueue("warm");
+it.each([
+  "same",
+  "older",
+  "turn",
+  "normal",
+  "cold send",
+  "cold history",
+  "released",
+  "reopened",
+] as const)("R2 zero receipt %s", async (kind) => {
+  const { f, sessionId, attempt, worker } = await r2StartQueue("warm");
   const { before, fields, r, q } = attempt;
   const host = { dataDir: f.data, runtimeBootId: fields.runtimeBootId };
   const active = f.binding(sessionId);
@@ -7201,7 +7210,7 @@ it.each(["same", "older", "turn", "normal"])("R2 zero receipt %s", async (kind) 
   const ack = JSON.parse(String(cmd().result));
   expect(ack).toMatchObject({ accepted: true, completed: false, requestId: fields.requestId });
   expect(e.agyPromptTerminal).toBeUndefined();
-  if (kind === "turn") {
+  if (kind === "turn" || kind === "released") {
     expect(
       db
         .prepare("UPDATE orchestration_worker_tasks SET turn_id=? WHERE request_id=?")
@@ -7230,14 +7239,47 @@ it.each(["same", "older", "turn", "normal"])("R2 zero receipt %s", async (kind) 
   }
   await f.finishTurn(sessionId);
   expect(getItem()?.status).toBe("succeeded");
+  if (kind === "released") {
+    await worker.service.removeWorker("fixture-lead", sessionId);
+    expect(
+      db
+        .prepare(
+          "SELECT turn_id FROM orchestration_released_worker_tasks WHERE session_id=? AND request_id=?",
+        )
+        .get(sessionId, q.requestId),
+    ).toMatchObject({ turn_id: fields.requestId });
+  }
+  let web = f.web;
+  if (kind === "reopened") {
+    await f.web.closeAsync();
+    f.confirmExit();
+    web = f.restartHost();
+    onTestFinished(() => web.closeAsync());
+    host.runtimeBootId = web.antigravitySessionProvider().host.runtimeBootId;
+  } else if (kind.startsWith("cold")) expect(f.confirmExit()).toBe(true);
+  const launches = f.launches();
+  const offset = f.writes.length;
   const diag = readAntigravityUpgradeBlockers(host, active.binding, { receiptDeviceId: deviceId });
   const block = antigravityUpgradeBlocker(host, active.binding);
-  const offset = f.writes.length;
-  const sent = await sendSharedFixture(f.web, sessionId);
-  if (sent.accepted) await f.finishTurn(sessionId);
-  expect.soft(sent.accepted).toBe(kind === "normal");
-  expect.soft(f.writes.length - offset).toBe(kind === "normal" ? 1 : 0);
-  expect.soft(Boolean(block)).toBe(kind !== "normal");
+  if (kind !== "normal") {
+    expect(block).toMatchObject({ reason: "derived-work-unverified" });
+    expect(diag.blockers).toMatchObject([
+      { attribution: "unverified", acceptance: "possibly-dispatched" },
+    ]);
+    expect(JSON.stringify(diag)).not.toContain(fields.requestId);
+  }
+  if (kind === "cold history")
+    await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+      "control-outcome-unconfirmed",
+    );
+  else {
+    const sent = await sendSharedFixture(web, sessionId);
+    expect(sent.accepted).toBe(kind === "normal");
+    if (sent.accepted) await f.finishTurn(sessionId);
+  }
+  expect(f.launches()).toBe(launches);
+  expect(f.writes.length - offset).toBe(kind === "normal" ? 1 : 0);
+  expect(Boolean(block)).toBe(kind !== "normal");
   expect(diag.blockers.length > 0).toBe(kind !== "normal");
 });
 

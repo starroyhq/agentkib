@@ -75,7 +75,17 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
         if (!item || typeof item !== "object" || typeof item.kind !== "string")
           throw new Error("Invalid Antigravity queue item evidence");
         if (item.kind !== "queue") continue;
-        if (!["pending", "claimed", "dispatched", "succeeded", "failed", "cancelled", "unknown"].includes(String(item.status)))
+        if (
+          ![
+            "pending",
+            "claimed",
+            "dispatched",
+            "succeeded",
+            "failed",
+            "cancelled",
+            "unknown",
+          ].includes(String(item.status))
+        )
           throw new Error("Invalid Antigravity queue attempt status");
         const execution = identifier(item.requestId);
         const origin = identifier(item.originRequestId);

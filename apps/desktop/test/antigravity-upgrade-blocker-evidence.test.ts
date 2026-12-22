@@ -3,9 +3,14 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, it, onTestFinished } from "vitest";
-import { antigravityUpgradeBlocker } from "../../../packages/backend/src/agents/antigravity/upgrade-work";
+import { DatabaseSync } from "node:sqlite";
+import { expect, it, onTestFinished, vi } from "vitest";
+import {
+  antigravityResumeBlocker,
+  antigravityUpgradeBlocker,
+} from "../../../packages/backend/src/agents/antigravity/upgrade-work";
 import { readAntigravityUpgradeBlockers } from "../../../packages/backend/src/agents/antigravity/upgrade-blocker-evidence";
+import { antigravityQueueEvidenceKey } from "../../../packages/backend/src/agents/antigravity/upgrade-derived-work";
 import {
   claimManagedCommand,
   openManagedLedger,
@@ -32,7 +37,7 @@ const allGaps = [
   "resume-no-revival",
 ];
 
-function fixture(sessionId = "worker-session", nativeId = "native-session") {
+function fixture() {
   const dataDir = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-blocker-evidence-")));
   onTestFinished(() => rmSync(dataDir, { recursive: true, force: true }));
   const host = { dataDir, runtimeBootId: "current-boot" };
@@ -54,8 +59,8 @@ function fixture(sessionId = "worker-session", nativeId = "native-session") {
   const recorded = registerSharedManagedBinding(
     dataDir,
     {
-      sessionId,
-      nativeId,
+      sessionId: "worker-session",
+      nativeId: "native-session",
       workspaceId: "workspace",
       slotId: lease.slotId,
       provider: "antigravity",
@@ -344,3 +349,78 @@ it("keeps a conflicting create fenced beyond the report limit without exposing e
     expect(JSON.stringify(report)).not.toContain(requestId);
   }
 });
+
+it.each(["admission", "diagnosis", "ordinary resume", "strict resume"] as const)(
+  "uses one ledger snapshot if a queue attempt changes between reads (%s)",
+  (consumer) => {
+    const { host, binding, insert } = fixture();
+    const refused = { accepted: false, completed: false, controlOutcome: "not-dispatched" };
+    const old = insert({}, refused);
+    const replacement = insert({}, refused);
+    const attempt = (requestId: string, status: string) =>
+      JSON.stringify({
+        version: 1,
+        work: [
+          { kind: "queue", requestId, originRequestId: "queue-origin", deviceId: device, status },
+        ],
+      });
+    const writer = openManagedLedger(host.dataDir, true)!;
+    onTestFinished(() => writer.close());
+    writer.exec(
+      "CREATE TABLE claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
+    );
+    writer
+      .prepare("INSERT INTO claude_host_states VALUES (?,?)")
+      .run(antigravityQueueEvidenceKey(binding), attempt(old, "succeeded"));
+    const before = DatabaseSync.prototype.prepare;
+    const change = vi.fn(() => {
+      writer.exec("BEGIN IMMEDIATE");
+      try {
+        writer.prepare("DELETE FROM managed_commands WHERE request_id=?").run(old);
+        writer
+          .prepare("UPDATE claude_host_states SET record=? WHERE session_id=?")
+          .run(attempt(replacement, "pending"), antigravityQueueEvidenceKey(binding));
+        writer.exec("COMMIT");
+      } finally {
+        if (writer.isTransaction) writer.exec("ROLLBACK");
+      }
+    });
+    const spy = vi
+      .spyOn(DatabaseSync.prototype, "prepare")
+      .mockImplementation(function (this: DatabaseSync, sql) {
+        if (sql.includes("FROM managed_commands") && sql.includes("json_each($derived)")) {
+          spy.mockRestore();
+          change();
+        }
+        return before.call(this, sql);
+      });
+    onTestFinished(() => spy.mockRestore());
+    const read = () =>
+      consumer === "diagnosis"
+        ? readAntigravityUpgradeBlockers(host, binding)
+        : consumer === "admission"
+          ? antigravityUpgradeBlocker(host, binding)
+          : antigravityResumeBlocker(
+              host,
+              binding,
+              "fixture-db",
+              consumer === "ordinary resume" ? "send" : undefined,
+            );
+    // Both a missing command and a conflicting present command block. Their diagnostic evidence differs.
+    const initial = read();
+    expect(change).toHaveBeenCalledOnce();
+    if (consumer === "diagnosis")
+      expect(initial).toMatchObject({
+        status: "readable",
+        blockers: [{ attribution: "unverified", acceptance: "possibly-dispatched" }],
+      });
+    else expect(initial).toMatchObject({ reason: "derived-work-unverified" });
+    expect(read()).toEqual(
+      consumer === "admission"
+        ? null
+        : consumer === "diagnosis"
+          ? { status: "readable", blockers: [], waitFor: [] }
+          : { reason: "first-write-unverified" },
+    );
+  },
+);

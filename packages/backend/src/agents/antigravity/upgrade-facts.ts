@@ -100,7 +100,8 @@ function classify(
     receiptTarget;
   // Older internal review refusals omit `completed`. Their execution receipt still supplies the
   // same original request, host, target, and explicit pre-write outcome.
-  const noCompletion = result?.completed === false ||
+  const noCompletion =
+    result?.completed === false ||
     (workerReviewRequestFingerprint(row.request_id) && result?.completed === undefined);
   const accepted = !!(
     exactReceipt &&

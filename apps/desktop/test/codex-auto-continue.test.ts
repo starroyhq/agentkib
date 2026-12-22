@@ -4438,6 +4438,10 @@ describe("Codex queued messages", () => {
     "discards a paused queue after a committed %s change even when the value was restored",
     async (change) => {
       const { f, sessionId, itemId } = await pausedHostQueue();
+      const bootId = String((await f.live()).runtimeBootId);
+      const store = new ClaudeHostStateStore(f.root, bootId, { workerSessionId: () => sessionId });
+      const [queueKey] = store.keysWithPrefix(`serial-session-queue:${sessionId}:`);
+      expect(queueKey).toBeDefined();
       const entered = Promise.withResolvers<void>();
       const reply = Promise.withResolvers<unknown>();
       f.intercept((method) => {
@@ -4450,10 +4454,16 @@ describe("Codex queued messages", () => {
       try {
         await entered.promise;
         if (change === "queue text") {
-          const edit = (text: string) =>
-            f.send({ operation: "queue-update", queuedSubmissionId: itemId, text });
-          expect(await edit("Edited while reading")).toMatchObject({ accepted: true });
-          expect(await edit("Retained input")).toMatchObject({ accepted: true });
+          const original = store.peek(queueKey!)!.work.find(({ id }) => id === itemId)!.input;
+          const edit = (input: unknown) =>
+            store.update(queueKey!, (state) => {
+              state.work.find(({ id }) => id === itemId)!.input = input;
+            });
+          edit([{ type: "text", text: "Edited while reading" }]);
+          edit(original);
+          expect(store.peek(queueKey!)!.work.find(({ id }) => id === itemId)!.input).toEqual(
+            original,
+          );
         } else {
           const record = readManagedRecord(f.root, sessionId)!;
           saveManagedRecord(f.root, { ...record, archived: true });

@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -94,4 +94,15 @@ it("withdraws candidates when another owner opens the same physical root", () =>
   other.close();
   expect(pending.current()).toBe(false);
   expect(world.read("session").current()).toBe(true);
+});
+
+it("invalidates the old authority if its data root is replaced at the same path", () => {
+  const { dataDir, world } = fixture();
+  const original = world.read("session");
+  const moved = dataDir + "-moved";
+  renameSync(dataDir, moved);
+  mkdirSync(dataDir);
+  cleanup.push(() => rmSync(moved, { recursive: true, force: true }));
+  expect(original.current()).toBe(false);
+  expect(world.read("session").current()).toBe(false);
 });

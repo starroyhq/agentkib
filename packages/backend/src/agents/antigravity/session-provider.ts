@@ -528,7 +528,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           : undefined,
       );
       void this.#observeDispatch(record);
-      // Antigravity lists a session once it has a message; index it so that its ID resolves.
       for (let attempt = 0; attempt < 60 && !created; attempt++) {
         const listed = await this.host.sessions.list("antigravity", workspace);
         if (listed.sessions.some((session) => session.native_ref === nativeId)) {
@@ -736,7 +735,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       );
       if (this.#dispatchStore.appIdePresent(record.nativeId)) record.reloadBeforeNextTurn = true;
     } catch {
-      // Input already went out. Keep its receipt and reload native history before another turn.
       record.reloadBeforeNextTurn = true;
     }
   }
@@ -871,8 +869,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let target = settingsReadTarget;
     let residentVersion: AntigravityTrajectoryVersion | undefined;
     if (operation === "send") {
-      // Reuse the result of preflight. A resident invalidated while awaiting lead tools
-      // needs a fresh directory proof before we can reconnect or send.
+      // Recheck resident authority after awaiting lead tools.
       target = attachment?.target;
       const resident = attachment?.target.residentSend;
       if (resident) {
@@ -1437,7 +1434,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         } catch (error) {
           if (dispatched && error instanceof AcpUndispatchedError) {
             settingsReadbackFailed = true;
-            record.runner.close();
+            record.runner.close(() => {
+              beforeNativeDispatch?.();
+              verifyDispatchTarget();
+            });
           }
           throw error;
         }

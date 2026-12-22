@@ -632,7 +632,8 @@ export class AntigravityManagedRunner {
 
   #verifySettings(expected: Record<string, string>): void {
     if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) return;
-    this.close();
+    // Shared close needs the operation's current write authority.
+    if (!this.#shared) this.close();
     throw new AcpUndispatchedError("session-unavailable");
   }
 
@@ -941,7 +942,7 @@ export class AntigravityManagedRunner {
     }
   }
 
-  close(): void {
+  close(verify?: () => void): void {
     if (this.#closed) return;
     this.#closed = true;
     this.#discardActivity();
@@ -953,7 +954,7 @@ export class AntigravityManagedRunner {
       state: this.#updates.usage.available ? "stale" : "unavailable",
       reason: "connection-unavailable",
     };
-    if (this.#shared) void this.closeShared().catch(() => undefined);
+    if (this.#shared) void this.closeShared(verify).catch(() => undefined);
     else (this.client as AntigravityAcp).shutdown();
   }
 

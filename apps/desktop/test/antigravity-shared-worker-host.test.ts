@@ -4293,7 +4293,36 @@ it.each(["unchanged", "identity-changed", "version-changed"] as const)(
   },
 );
 
-it.each(["send", "settings", "neighbor holds connection", "cold slot"] as const)(
+it("does not write a cleanup close after a replacement database invalidates settings", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const setConfig = AntigravityAcp.prototype.setConfigOption;
+  vi.spyOn(AntigravityAcp.prototype, "setConfigOption").mockImplementationOnce(async function (
+    ...args
+  ) {
+    const request = await setConfig.apply(this, args);
+    f.replaceTrajectory(f.nativeId(sessionId));
+    return request;
+  });
+  const start = f.writes.length;
+  const result = await f.web.managedControl({
+    operation: "settings",
+    sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    model: "second",
+    permissionMode: "request-review",
+  });
+  expect(result).toMatchObject({ accepted: false });
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual(["session/set_config_option"]);
+});
+
+it.each(["send", "settings", "read settings", "neighbor holds connection", "cold slot"] as const)(
   "keeps the original physical store across ordinary reattachment (%s)",
   async (operation) => {
     const f = fixture();
@@ -4325,7 +4354,9 @@ it.each(["send", "settings", "neighbor holds connection", "cold slot"] as const)
     const start = f.writes.length;
     const launches = f.launches();
     const repairs = sharedSlotRows(f).repairs;
-    if (operation === "settings") {
+    if (operation === "read settings") {
+      expect(await f.settings(sessionId)).toMatchObject({ available: false });
+    } else if (operation === "settings") {
       const live = await f.live(sessionId);
       expect(
         await f.web.managedControl({

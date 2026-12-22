@@ -7,6 +7,7 @@ import {
   PROTOCOL_VERSION,
   RUNTIME_METHODS,
   SESSION_SCOPE_PROOF_CAPABILITY,
+  SESSION_SEND_SCOPE_CAPABILITY,
   type ConversationReadState,
   type ScopeStamp,
 } from "@agentkib/runtime-protocol";
@@ -429,6 +430,9 @@ describe("backend session scope proofs", () => {
       boot,
       capabilities: expect.arrayContaining([SESSION_SCOPE_PROOF_CAPABILITY]),
     });
+    expect((handshake.result as { capabilities: string[] }).capabilities).not.toContain(
+      SESSION_SEND_SCOPE_CAPABILITY,
+    );
     const result = await f.request(f.read, {
       workspaces: ["origin"],
       agents: [native.agent],

@@ -1,3 +1,9 @@
+import {
+  beginSendScopeAdmission,
+  readExpectedSendScope,
+  replayPinnedSend,
+  type SendScopeAdmission,
+} from "./send-scope-admission";
 import { traceHostControlReceived, traceHostReceipt, WebRequestTrace } from "./request-trace";
 import {
   CONVERSATION_PROTOCOL_VERSION,
@@ -41,6 +47,7 @@ import type { WorkspaceFileLease } from "./workspace-file-scope";
 import { codexPermission, isCodexMode } from "./session-capability-projection";
 import {
   LocalConversationResponse,
+  managedActionInputHash,
   responseControlOutcome,
   isConversationPath,
   isHistoryReadConversationPath,
@@ -123,10 +130,27 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
   const sessionId = typeof body.sessionId === "string" ? body.sessionId : undefined;
   const requestId = typeof body.requestId === "string" ? body.requestId : undefined;
   if (mutation) traceHostControlReceived(svc, "desktop-local", operation, requestId);
-  if (operation === "send" && requestId) {
+  let sendScope: SendScopeAdmission;
+  let expectedSendScope: ReturnType<typeof readExpectedSendScope>;
+  if ((operation === "send" && requestId) || Object.hasOwn(body, "expectedSendScope")) {
     const control = { priorUncertain: false };
     try {
-      const prior = await svc.controlReceipt(requestId, CLAUDE_LOCAL_OWNER, control);
+      expectedSendScope = readExpectedSendScope(operation, body);
+      const prior = requestId
+        ? await svc.controlReceipt(requestId, CLAUDE_LOCAL_OWNER, control)
+        : undefined;
+      const pinned = await replayPinnedSend(
+        svc,
+        "desktop-local",
+        "send",
+        operation,
+        body,
+        expectedSendScope,
+        prior,
+        control,
+      );
+      if (pinned) return pinned.ack;
+      sendScope = beginSendScopeAdmission(svc, "desktop-local", "send", expectedSendScope);
       if (
         prior?.found === true &&
         (body.historyReferences !== undefined || prior.historyInputHash)
@@ -144,6 +168,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
           ? REMOTE_CONTROL_OUTCOMES.unknown
           : REMOTE_CONTROL_OUTCOMES.notDispatched,
         error: error instanceof Error ? error.message : REMOTE_ERROR_CODES.invalidRequest,
+        ...(error instanceof HttpError && error.reason && { reason: error.reason }),
       };
     }
   }
@@ -185,6 +210,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
     const value = params as Record<string, unknown>;
     const dispatching = mutation && value.operation === operation;
     const dispatch = (phase?: Exclude<ClaudeSendPhase, "wait">) => {
+      const scope = dispatching ? sendScope?.claim() : undefined;
       const workspaceResume =
         value.operation === operation
           ? workspaceResumeConfirmation(body, operation, true)
@@ -198,6 +224,7 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
             requestId,
             operation,
             deviceId: CLAUDE_LOCAL_OWNER,
+            ...(expectedSendScope && { workspaceId: expectedSendScope.workspaceId }),
           });
         }
       } else if (!mutation && svc.admission && !isLocalClaudeRead(body))
@@ -205,11 +232,17 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
       return svc.requestSession(params, target, false, dispatching ? approvalAudit : undefined, {
         claudeSendPhase: phase,
         workspaceResume,
+        scope,
       });
     };
     return semanticSend
-      ? sendThroughAdmission(svc, value, slot!, dispatch, () =>
-          boot !== svc.bootId ? REMOTE_ERROR_CODES.staleBoot : undefined,
+      ? sendThroughAdmission(
+          svc,
+          value,
+          slot!,
+          dispatch,
+          () => (boot !== svc.bootId ? REMOTE_ERROR_CODES.staleBoot : undefined),
+          sendScope,
         )
       : dispatch();
   };
@@ -217,6 +250,12 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
     const result = await localClaudeRequest(
       {
         requireManagedStop: operation === "stop" && !reserve,
+        prepareSendScope:
+          sendScope &&
+          ((live) => {
+            sendScope?.snapshot(live);
+            return { expectedSendScope, publicInputHash: managedActionInputHash(operation, body) };
+          }),
         managed: (params, semanticSend) => invoke("claude-code", params, semanticSend),
         runtime: (params) => invoke(undefined, params),
         approvalEvidence: async (snapshot, params) => {
@@ -281,6 +320,19 @@ export async function localClaude(svc: WebAccessService, input: unknown): Promis
       }
     }
     return result;
+  } catch (error) {
+    if (!sendScope || !(error instanceof HttpError)) throw error;
+    return {
+      accepted: false,
+      completed: false,
+      requestId,
+      sessionId,
+      controlOutcome: dispatched
+        ? REMOTE_CONTROL_OUTCOMES.unknown
+        : REMOTE_CONTROL_OUTCOMES.notDispatched,
+      error: error.code,
+      ...(error.reason && { reason: error.reason }),
+    };
   } finally {
     slot?.release();
     if (mutation) {
@@ -559,6 +611,7 @@ export async function sendThroughAdmission(
   slot: ReturnType<typeof reserveTurnAdmission>,
   dispatch: (phase?: Exclude<ClaudeSendPhase, "wait">) => Promise<unknown>,
   validate: () => string | void | Promise<string | void>,
+  scope?: SendScopeAdmission,
 ) {
   const finishWaiting = trackWaitingClaudeSend(svc.active, svc.field(params.sessionId));
   // Legacy v1 runtimes wait inside a single request.
@@ -574,6 +627,7 @@ export async function sendThroughAdmission(
             params,
             svc.requestSession(params, "claude-code", false, undefined, {
               claudeSendPhase: "wait",
+              scope: scope?.claim(),
             }),
           )
       : undefined,

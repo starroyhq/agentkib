@@ -103,7 +103,7 @@ function acpPeer(
   nativeConfig: Record<string, string>,
   afterConfigure?: (id: string, config: Record<string, string>) => (() => void) | void,
   loadHistory = false,
-  listSessions?: (cwd: unknown) => View[],
+  listSessions?: (cwd: unknown) => View[] | { error: NonNullable<Frame["error"]> },
   resumeError?: () => Frame["error"],
 ) {
   const config = { ...nativeConfig };
@@ -147,8 +147,10 @@ function acpPeer(
             },
           },
         });
-      if (frame.method === "session/list" && listSessions)
-        send({ id: frame.id, result: { sessions: listSessions(frame.params?.cwd) } });
+      if (frame.method === "session/list" && listSessions) {
+        const reply = listSessions(frame.params?.cwd);
+        send({ id: frame.id, ...(Array.isArray(reply) ? { result: { sessions: reply } } : reply) });
+      }
       if (frame.method === "session/resume") {
         const error = resumeError?.();
         send({
@@ -306,7 +308,7 @@ async function fixture(
     join(root, "unexecutable-fake-agy"),
   );
   let useNativeResolution = false;
-  let listSessions: ((cwd: unknown) => View[]) | undefined;
+  let listSessions: Parameters<typeof acpPeer>[4];
   const resolveNative = readers.resolve.bind(readers);
   vi.spyOn(readers, "resolve").mockImplementation(async (id) => {
     if (useNativeResolution) return resolveNative(id);
@@ -2748,6 +2750,39 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(f.peers).toHaveLength(2);
     expect(list).toHaveBeenCalledOnce();
   });
+
+  it.each(["empty", "partial", "neighbor", "error", "App with the same ID"] as const)(
+    "does not reattach an unbound settings target after a database change with %s directory evidence",
+    async (scenario) => {
+      const f = await fixture();
+      const directory = await f.useDirectoryPeer();
+      const run = f.makeRuntime("settings-database-source");
+      const settings = () =>
+        run.web.sessionProviderSettingsState({
+          operation: "settings-state",
+          sessionId: f.workerId,
+        });
+      expect(await settings()).toMatchObject({ available: true });
+      const written = () => f.peers.flatMap(({ frames }) => frames.map(({ method }) => method));
+      const before = written().length;
+      expect(await settings()).toMatchObject({ available: true });
+      expect(written().slice(before)).toEqual([]);
+
+      f.updateCliVersion("new-file-stat", "different-database");
+      directory.setListing((cwd) => {
+        if (scenario === "error") return { error: { code: -32603, message: "Fixture error" } };
+        if (scenario === "partial") return [{ sessionId: "test-worker", cwd: null }];
+        if (scenario === "neighbor") return [{ sessionId: "another-cli-session", cwd }];
+        if (scenario === "App with the same ID")
+          return [{ sessionId: "antigravity-local-v1-app-test-worker", cwd }];
+        return [];
+      });
+
+      expect(await settings()).toMatchObject({ available: false });
+      expect(written().slice(before)).toEqual(["initialize", "session/list"]);
+      expect(f.peers.filter(({ sessionId }) => sessionId() === "test-worker")).toHaveLength(1);
+    },
+  );
 
   it("skips lists on a resident send and keeps settings and active-runner controls", async () => {
     const f = await fixture();

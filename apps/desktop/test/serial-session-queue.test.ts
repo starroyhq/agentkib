@@ -2711,6 +2711,141 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     ]);
     expect(f.requests.map(({ text }) => text)).toEqual(pending);
   });
+  it.each(["antigravity", "devin", "deepseek-harness"] as const)(
+    "rotates only a settled %s queue attempt and retains its receipt",
+    async (agent) => {
+      const f = await fixture(agent);
+      const originRequestId = randomUUID();
+      await f.control()("queue-add", { requestId: originRequestId, text: "Keep queue order" });
+      await f.control()("queue-add", { text: "Second item" });
+      const old = await f.prepare();
+      const key = f.queue.scope(f.sessionId)!.key;
+      const persisted = (store = f.queue) => store.stateStore.peek(key)!.work;
+      const refusal = {
+        accepted: false,
+        completed: false,
+        controlOutcome: "not-dispatched",
+        requestId: old.requestId,
+        sessionId: f.sessionId,
+        runtimeBootId: f.queue.bootId,
+        reason: "schedule-permit-unavailable",
+      };
+      f.send.mockImplementationOnce(async (_request, markDispatched) => {
+        claimManagedCommand(f.directory, old.requestId, f.sessionId, old.requestId, old.deviceId, {
+          operation: "send",
+          workspaceId: "workspace",
+          runtimeBootId: old.runtimeBootId,
+        });
+        markDispatched();
+        expect(persisted()[0]).toMatchObject({
+          requestId: old.requestId,
+          status: "dispatched",
+          dispatchedAt: expect.any(Number),
+        });
+        finishManagedCommand(f.directory, old.requestId, refusal);
+        return refusal;
+      });
+      expect(await f.queue.schedule(old)).toMatchObject(refusal);
+      const restarted = f.open("replacement-boot");
+      const [current] = persisted(restarted);
+      expect(current).toMatchObject({
+        id: old.itemId,
+        status: "pending",
+        originRequestId,
+        input: "Keep queue order",
+      });
+      expect(current?.requestId).not.toBe(old.requestId);
+      expect(current).not.toHaveProperty("dispatchedAt");
+      expect(persisted(restarted).map(({ input }) => input)).toEqual([
+        "Keep queue order",
+        "Second item",
+      ]);
+      const receipt = (requestId: string) =>
+        readControlReceipt(f.directory, { requestId, deviceId: old.deviceId });
+      expect(receipt(old.requestId)).toMatchObject({ status: "not-dispatched", ack: refusal });
+      expect(receipt(current!.requestId)).toMatchObject({ found: false });
+      await expect(f.queue.schedule(old)).rejects.toThrow("schedule-permit-unavailable");
+      expect(f.requests).toEqual([]);
+
+      expect(restarted.list(f.sessionId)).toMatchObject({ paused: true });
+      await f.control(restarted)("queue-resume");
+      const fresh = await f.prepare(restarted);
+      expect(fresh.requestId).toBe(current?.requestId);
+      expect(await restarted.schedule(fresh)).toMatchObject({ accepted: true });
+      expect(f.requests).toMatchObject([{ requestId: fresh.requestId, text: "Keep queue order" }]);
+      expect(receipt(old.requestId)).toMatchObject({ status: "not-dispatched", ack: refusal });
+    },
+  );
+
+  it("rolls back attempt rotation when the queue transaction cannot commit", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Keep the original attempt" });
+    const old = await f.prepare();
+    const key = f.queue.scope(f.sessionId)!.key;
+    const refusal = {
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      requestId: old.requestId,
+      sessionId: f.sessionId,
+      runtimeBootId: old.runtimeBootId,
+      reason: "schedule-permit-unavailable",
+    };
+    let dispatchedAt: number | undefined;
+    f.send.mockImplementationOnce(async (_request, markDispatched) => {
+      claimManagedCommand(f.directory, old.requestId, f.sessionId, old.requestId, old.deviceId, {
+        operation: "send",
+        workspaceId: "workspace",
+        runtimeBootId: old.runtimeBootId,
+      });
+      markDispatched();
+      dispatchedAt = f.queue.stateStore.peek(key)?.work[0]?.dispatchedAt;
+      finishManagedCommand(f.directory, old.requestId, refusal);
+      const database = openManagedLedger(f.directory);
+      try {
+        database.exec(`
+          CREATE TRIGGER interrupt_queue_rotation BEFORE UPDATE OF record ON claude_host_states
+          WHEN json_extract(old.record, '$.work[0].status') = 'dispatched'
+            AND json_extract(new.record, '$.work[0].status') = 'pending'
+          BEGIN SELECT RAISE(ABORT, 'fixture interrupted attempt rotation'); END;
+        `);
+      } finally {
+        database.close();
+      }
+      return refusal;
+    });
+    await expect(f.queue.schedule(old)).rejects.toThrow("fixture interrupted attempt rotation");
+    expect(dispatchedAt).toEqual(expect.any(Number));
+    expect(f.open("replacement-boot").stateStore.peek(key)?.work[0]).toMatchObject({
+      id: old.itemId,
+      requestId: old.requestId,
+      status: "dispatched",
+      dispatchedAt,
+    });
+    expect(
+      readControlReceipt(f.directory, { requestId: old.requestId, deviceId: old.deviceId }),
+    ).toMatchObject({ status: "not-dispatched", ack: refusal });
+    expect(f.send).toHaveBeenCalledOnce();
+  });
+
+  it("retains the dispatched identity when a serial queue acknowledgement is unknown", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Do not retry without evidence" });
+    const old = await f.prepare();
+    f.send.mockImplementationOnce(async (_request, markDispatched) => {
+      markDispatched();
+      return { accepted: false, controlOutcome: "unknown" };
+    });
+    expect(await f.queue.schedule(old)).toMatchObject({ controlOutcome: "unknown" });
+    const key = f.queue.scope(f.sessionId)!.key;
+    expect(f.open("replacement-boot").stateStore.peek(key)?.work[0]).toMatchObject({
+      requestId: old.requestId,
+      status: "unknown",
+      dispatchedAt: expect.any(Number),
+    });
+    expect(await f.queue.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+  });
+
   it("signals an active candidate that could not be read", async () => {
     const f = await fixture();
     await f.control()("queue-add", { text: "Keep waiting" });

@@ -70,7 +70,7 @@ export function matchesHistoricalAgyReportCommand(
   queueItemId?: string,
 ) {
   const { expectedRevision, operation, runtimeBootId } = evidence;
-  // Older report claims can lack the original revision. Without an independent revision
+  // Compatibility: Older report claims can lack the original revision. Without an independent revision
   // the surviving projection proves ownership, but cannot authorize another effect.
   if (
     (operation !== "send" && operation !== "queue-add" && operation !== "queue-update") ||

@@ -1064,8 +1064,8 @@ export class ClaudeHostStateStore {
     sessionId: string,
     itemId: string,
     authorize?: (database: DatabaseSync, item: ClaudeHostWork) => void,
-  ): void {
-    this.update(sessionId, (state, database) => {
+  ): number {
+    return this.update(sessionId, (state, database) => {
       const item = state.work.find((work) => work.id === itemId);
       if (item?.withdrawnBy) throw new ClaudeUndispatchedError(item.withdrawnBy);
       const workerId = this.scheduling.workerSessionId?.(sessionId) ?? sessionId;
@@ -1091,6 +1091,7 @@ export class ClaudeHostStateStore {
       authorize?.(database, item);
       item.status = "dispatched";
       item.dispatchedAt = Date.now();
+      return item.dispatchedAt;
     });
   }
 

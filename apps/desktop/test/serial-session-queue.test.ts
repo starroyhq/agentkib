@@ -29,6 +29,11 @@ import {
   withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import {
+  controlReceiptFingerprint,
+  stableJson,
+} from "../../../packages/backend/src/sessions/control-receipts";
+import { stableDshWireValue } from "../../../packages/backend/src/agents/dsh/dsh-send-admission";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { acpPromptInput } from "../../../packages/backend/src/acp-prompt-attachments";
 import { AttachmentStore } from "../electron/main/web/attachments";
@@ -2711,6 +2716,219 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     ]);
     expect(f.requests.map(({ text }) => text)).toEqual(pending);
   });
+  function recordScheduledSendClaim(
+    f: Awaited<ReturnType<typeof fixture>>,
+    request: Record<string, unknown>,
+    mode: "antigravity-acp-managed" | "devin-print" | "dsh-follower",
+  ) {
+    const encoded =
+      mode === "dsh-follower"
+        ? stableDshWireValue({ ...request, runtimeBootId: undefined })
+        : stableJson(request);
+    claimManagedCommand(
+      f.directory,
+      String(request.requestId),
+      f.sessionId,
+      controlReceiptFingerprint(encoded),
+      String(request.deviceId),
+      {
+        operation: "send",
+        workspaceId: "workspace",
+        runtimeBootId: request.runtimeBootId,
+        expectedRevision: request.expectedRevision,
+        executionMode: mode,
+      },
+    );
+  }
+
+  it.each(["expiry", "revision", "schedule-pause", "preflight"] as const)(
+    "preserves a reopened legacy dispatch time through %s",
+    async (action) => {
+      const f = await fixture("antigravity");
+      await f.control()("queue-add", { text: "Keep the legacy attempt" });
+      const key = f.queue.scope(f.sessionId)!.key;
+      f.queue.stateStore.update(key, (state) => {
+        state.work[0]!.dispatchedAt = Date.now() - 1_000;
+      });
+      const restarted = f.open("replacement-boot");
+      await f.control(restarted)("queue-resume");
+      const prior = restarted.stateStore.peek(key)!.work[0]!;
+      const permit = await f.prepare(restarted);
+      if (action === "expiry") {
+        const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 15_001);
+        try {
+          await restarted.scheduleList();
+        } finally {
+          clock.mockRestore();
+        }
+      } else if (action === "schedule-pause") {
+        expect(
+          await restarted.schedule({
+            operation: "schedule-pause",
+            sessionId: f.sessionId,
+            requestId: randomUUID(),
+            deviceId: permit.deviceId,
+            runtimeBootId: restarted.bootId,
+            itemId: permit.itemId,
+            scheduledRequestId: permit.requestId,
+          }),
+        ).toMatchObject({ schedulePaused: true });
+      } else {
+        if (action === "revision") f.live({ revision: 5 });
+        // If called, the provider returns a new unwritten result which cannot settle old evidence.
+        f.send.mockResolvedValueOnce({ accepted: false, controlOutcome: "not-dispatched" });
+        expect(await restarted.schedule(permit)).toMatchObject({
+          accepted: false,
+          controlOutcome: action === "preflight" ? "unknown" : "not-dispatched",
+        });
+      }
+      expect(f.send).not.toHaveBeenCalled();
+      expect(restarted.stateStore.peek(key)!.work[0]).toEqual({
+        ...prior,
+        status: action === "preflight" ? "unknown" : "pending",
+      });
+      if (action === "preflight")
+        expect(await restarted.scheduleList()).toMatchObject([{ next: null, paused: true }]);
+    },
+  );
+
+  it("keeps an unresolved claim when the sending permit is revoked before the write", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Keep the original claim" });
+    const permit = await f.prepare();
+    const key = f.queue.scope(f.sessionId)!.key;
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    f.send.mockImplementationOnce(async (request, beforeWrite) => {
+      recordScheduledSendClaim(f, request, "antigravity-acp-managed");
+      entered.resolve();
+      await resume.promise;
+      beforeWrite();
+      throw new Error("unexpected native write");
+    });
+    const sending = f.queue.schedule(permit);
+    await entered.promise;
+    try {
+      f.queue.invalidate(permit.deviceId);
+    } finally {
+      resume.resolve();
+    }
+    expect(await sending).toMatchObject({ accepted: false });
+    expect(f.queue.stateStore.peek(key)!.work[0]).toMatchObject({
+      status: "unknown",
+      requestId: permit.requestId,
+    });
+    expect(
+      readControlReceipt(f.directory, {
+        requestId: permit.requestId,
+        deviceId: permit.deviceId,
+      }),
+    ).toMatchObject({ status: "unknown" });
+    expect(await f.queue.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+  });
+
+  it("keeps a dispatch timestamp that changes while the adapter returns", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Keep the recorded time" });
+    const permit = await f.prepare();
+    const key = f.queue.scope(f.sessionId)!.key;
+    let replacementTime = 0;
+    f.send.mockImplementationOnce(async (_request, markDispatched) => {
+      markDispatched();
+      replacementTime = f.queue.stateStore.update(key, (state) => {
+        const item = state.work[0]!;
+        item.dispatchedAt = item.dispatchedAt! + 1;
+        return item.dispatchedAt;
+      });
+      return { accepted: false, controlOutcome: "not-dispatched" };
+    });
+    expect(await f.queue.schedule(permit)).toMatchObject({ controlOutcome: "unknown" });
+    expect(f.queue.stateStore.peek(key)!.work[0]).toMatchObject({
+      status: "unknown",
+      requestId: permit.requestId,
+      dispatchedAt: replacementTime,
+    });
+  });
+
+  it.each(["requestId", "deviceId", "originRequestId", "originDeviceId"] as const)(
+    "does not update a replacement text queue attempt when %s changes",
+    async (field) => {
+      const f = await fixture("antigravity");
+      await f.control()("queue-add", { text: "Bound to its original attempt" });
+      const permit = await f.prepare();
+      const key = f.queue.scope(f.sessionId)!.key;
+      const replacement = f.queue.stateStore.update(key, (state) => {
+        state.work[0]![field] = randomUUID();
+        return structuredClone(state.work[0]);
+      });
+      expect(await f.queue.schedule(permit)).toMatchObject({ accepted: false });
+      expect(f.requests).toEqual([]);
+      expect(f.queue.stateStore.peek(key)!.work[0]).toEqual(replacement);
+    },
+  );
+
+  it.each([
+    "wrong request",
+    "wrong boot",
+    "wrong session",
+    "wrong device",
+    "completed",
+    "different input",
+    "native terminal",
+    "outstanding claim",
+  ] as const)("preserves the original attempt when its receipt has %s", async (conflict) => {
+    const f = await fixture("antigravity");
+    const key = f.queue.scope(f.sessionId)!.key;
+    await f.control()("queue-add", { text: "Hold conflicting receipts" });
+    const permit = await f.prepare();
+    const refusal = {
+      accepted: false,
+      completed: conflict === "completed",
+      controlOutcome: "not-dispatched",
+      requestId: conflict === "wrong request" ? randomUUID() : permit.requestId,
+      sessionId: conflict === "wrong session" ? "another-session" : f.sessionId,
+      runtimeBootId: conflict === "wrong boot" ? "older-boot" : f.queue.bootId,
+      reason: "session-busy",
+    };
+    const database = openManagedLedger(f.directory)!;
+    onTestFinished(() => database.close());
+    const receipt = () =>
+      database.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(permit.requestId);
+    let before: ReturnType<typeof receipt>;
+    f.send.mockImplementationOnce(async (request) => {
+      recordScheduledSendClaim(
+        f,
+        {
+          ...request,
+          ...(conflict === "different input" && { text: "Different text" }),
+          ...(conflict === "wrong device" && { deviceId: "another-device" }),
+        },
+        "antigravity-acp-managed",
+      );
+      if (conflict !== "outstanding claim")
+        finishManagedCommand(f.directory, permit.requestId, refusal);
+      if (conflict === "native terminal") {
+        database
+          .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.agyPromptTerminal',json(?))
+          WHERE request_id=?`)
+          .run('{"rpcId":"1","outcome":"completed","at":1}', permit.requestId);
+      }
+      before = receipt();
+      return refusal;
+    });
+    expect(await f.queue.schedule(permit)).toMatchObject({
+      accepted: false,
+      controlOutcome: "unknown",
+    });
+    expect(receipt()).toEqual(before);
+    expect(f.queue.stateStore.peek(key)!.work[0]).toMatchObject({
+      status: "unknown",
+      requestId: permit.requestId,
+    });
+    expect(await f.queue.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+    expect(f.requests).toEqual([]);
+  });
+
   it.each(["antigravity", "devin", "deepseek-harness"] as const)(
     "rotates only a settled %s queue attempt and retains its receipt",
     async (agent) => {
@@ -2730,12 +2948,14 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
         runtimeBootId: f.queue.bootId,
         reason: "schedule-permit-unavailable",
       };
-      f.send.mockImplementationOnce(async (_request, markDispatched) => {
-        claimManagedCommand(f.directory, old.requestId, f.sessionId, old.requestId, old.deviceId, {
-          operation: "send",
-          workspaceId: "workspace",
-          runtimeBootId: old.runtimeBootId,
-        });
+      f.send.mockImplementationOnce(async (request, markDispatched) => {
+        const mode =
+          agent === "antigravity"
+            ? "antigravity-acp-managed"
+            : agent === "devin"
+              ? "devin-print"
+              : "dsh-follower";
+        recordScheduledSendClaim(f, request, mode);
         markDispatched();
         expect(persisted()[0]).toMatchObject({
           requestId: old.requestId,
@@ -2792,12 +3012,8 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       reason: "schedule-permit-unavailable",
     };
     let dispatchedAt: number | undefined;
-    f.send.mockImplementationOnce(async (_request, markDispatched) => {
-      claimManagedCommand(f.directory, old.requestId, f.sessionId, old.requestId, old.deviceId, {
-        operation: "send",
-        workspaceId: "workspace",
-        runtimeBootId: old.runtimeBootId,
-      });
+    f.send.mockImplementationOnce(async (request, markDispatched) => {
+      recordScheduledSendClaim(f, request, "antigravity-acp-managed");
       markDispatched();
       dispatchedAt = f.queue.stateStore.peek(key)?.work[0]?.dispatchedAt;
       finishManagedCommand(f.directory, old.requestId, refusal);

@@ -2684,6 +2684,10 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
           },
           process.platform === "darwin" ? {} : { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" },
         );
+      const oldReceipt = readControlReceipt(f.directory, {
+        requestId: work[4]!.requestId,
+        deviceId: "device-a",
+      });
       isolate();
       const parked = store.peek(key!)!;
       expect(parked).toMatchObject({ paused: true, reason: "user-paused" });
@@ -2693,9 +2697,13 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       );
       const recover = scenario === "healthy";
       expect(parked.work[4]!.requestId !== work[4]!.requestId).toBe(recover);
+      expect(parked.work[4]!.input).toEqual(work[4]!.input);
+      expect(parked.settledRequests).not.toContain(work[4]!.originRequestId);
+      expect(parked.settledRequests).toContain(work[0]!.originRequestId);
+      expect(parked.work[0]!.input).toBe("");
       expect(
         readControlReceipt(f.directory, { requestId: work[4]!.requestId, deviceId: "device-a" }),
-      ).toMatchObject({ status: "not-dispatched" });
+      ).toEqual(oldReceipt);
       expect(parked.work).toMatchObject([
         { status: "succeeded" },
         { status: "cancelled", outcomeUnconfirmed: true },
@@ -2721,6 +2729,14 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       restarted.invalidate("device-a");
       expect(await restarted.scheduleList()).toMatchObject([{ paused: true, next: null }]);
       expect(f.send).not.toHaveBeenCalled();
+      if (!recover) {
+        expect(restarted.list(f.sessionId).data.some(({ id }) => id === work[4]!.id)).toBe(false);
+        expect(
+          await f.control(restarted)("queue-delete", {
+            queuedSubmissionId: work[4]!.id,
+          }),
+        ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      }
       await f.control(restarted)("queue-resume");
       if (!recover) pending.pop();
       for (let index = 2; index < 2 + pending.length; index++) {
@@ -2734,6 +2750,10 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       isolate();
       expect(await f.open("after-recovery").scheduleList()).toEqual([]);
       expect(f.requests.map(({ text }) => text)).toEqual(pending);
+      if (!recover) {
+        expect(store.peek(key!)!.work[4]).toEqual(parked.work[4]);
+        expect(store.peek(key!)!.settledRequests).not.toContain(work[4]!.originRequestId);
+      }
 
       await f.control(restarted)("queue-add", { text: "Added after activation" });
       isolate();

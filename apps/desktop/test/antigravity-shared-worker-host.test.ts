@@ -6747,6 +6747,172 @@ it.each([
   },
 );
 
+it.each(
+  (["send", "queue-add"] as const).flatMap((operation) =>
+    (["item id", "dispatch id", "origin id", "held permit", "clean"] as const).map((fault) => ({
+      operation,
+      fault,
+    })),
+  ),
+)(
+  "keeps $operation at the original head across scheduling passes ($fault)",
+  async ({ operation, fault }) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("Expected a fixture binding");
+    const db = openManagedLedger(f.data, true)!;
+    onTestFinished(() => db.close());
+    const enqueue = async (kind: string, text: string) => {
+      const live = await f.live(sessionId);
+      return f.web.managedControl({
+        operation: kind,
+        sessionId,
+        deviceId,
+        requestId: randomUUID(),
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text,
+        ...(kind === "send" && { allowQueue: true }),
+      });
+    };
+    const first = await enqueue(operation, "First");
+    const second = await enqueue(
+      operation === "send" || fault !== "origin id" ? "send" : "queue-add",
+      "Second",
+    );
+    const head = first.queuedSubmission as {
+      id: string;
+      requestId: string;
+      clientUserMessageId: string;
+    };
+    const other = second.queuedSubmission as typeof head;
+    await f.finishTurn(sessionId);
+    const query = () =>
+      db
+        .prepare(
+          "SELECT record FROM claude_host_states WHERE json_extract(record,'$.work[0].id')=?",
+        )
+        .get(head.id)!;
+    const initial = JSON.parse(String(query().record)).work;
+    const corrupt = () => {
+      expect(
+        db
+          .prepare(
+            "UPDATE managed_commands SET result=json_set(result,'$.queuedSubmission.requestId',?) WHERE request_id=?",
+          )
+          .run(
+            fault === "item id"
+              ? head.id
+              : fault === "origin id"
+                ? head.clientUserMessageId
+                : head.requestId,
+            other.clientUserMessageId,
+          ).changes,
+      ).toBe(1);
+    };
+    if (fault !== "clean" && fault !== "held permit") corrupt();
+    const originResult = (id: string) =>
+      db.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(id)?.result;
+    const starts = f.launches();
+    const offset = f.writes.length;
+    const attempts: string[] = [];
+    const replies: Record<string, unknown>[] = [];
+    let scans = 0;
+    const scheduler = new ClaudeHostScheduler(async (value) => {
+      if (value.operation === "schedule-list") {
+        scans++;
+        return { sessions: await f.web.serialScheduleList() };
+      }
+      if (value.operation === "schedule-dispatch") {
+        attempts.push(String(value.requestId));
+        if (fault === "held permit" && attempts.length === 1) corrupt();
+        const result = await f.web.serialSchedule(value);
+        replies.push(result);
+        return result;
+      }
+      return f.web.serialSchedule(value);
+    }, true);
+    const unregister = scheduler.register({
+      owns: () => true,
+      authorize: async () => ({ restrictNativePolicy: false }),
+      reserve: () => true,
+      release: () => {},
+      settled: async () => {},
+    });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const firstReceipt = originResult(head.clientUserMessageId);
+    try {
+      await scheduler.tick();
+      clock.mockReturnValue(now + 7_500);
+      await scheduler.tick();
+    } finally {
+      clock.mockRestore();
+      unregister();
+    }
+    expect(scans).toBe(2);
+    const frames = f.writes.slice(offset);
+    if (fault === "clean") {
+      expect(attempts).toEqual([head.requestId]);
+      expect(frames).toMatchObject([
+        {
+          method: "session/prompt",
+          params: {
+            prompt: [{ type: "text", text: "First" }],
+          },
+        },
+      ]);
+      await f.finishTurn(sessionId);
+    } else {
+      expect.soft(attempts).toEqual(fault === "held permit" ? [head.requestId] : []);
+      expect.soft(frames).toEqual([]);
+      expect
+        .soft((await f.web.serialScheduleList()).find((row) => row.sessionId === sessionId)?.next)
+        .toBeNull();
+      const work = JSON.parse(String(query().record)).work;
+      expect
+        .soft(
+          work.map(({ id, requestId, input }: typeof head & { input: string }) => ({
+            id,
+            requestId,
+            input,
+          })),
+        )
+        .toEqual(
+          initial.map(({ id, requestId, input }: typeof head & { input: string }) => ({
+            id,
+            requestId,
+            input,
+          })),
+        );
+      if (fault === "held permit")
+        expect.soft(replies).toMatchObject([
+          {
+            accepted: false,
+            controlOutcome: "unknown",
+            schedulePaused: true,
+          },
+        ]);
+      for (const match of [undefined, { requestId: other.clientUserMessageId }]) {
+        const diagnostics = readAntigravityUpgradeBlockers(
+          {
+            dataDir: f.data,
+            runtimeBootId: f.web.antigravitySessionProvider().host.runtimeBootId,
+          },
+          binding.binding,
+          { receiptDeviceId: deviceId },
+          match,
+        );
+        expect.soft(diagnostics.blockers.length).toBeGreaterThan(0);
+      }
+    }
+    expect(originResult(head.clientUserMessageId)).toBe(firstReceipt);
+    expect(f.launches()).toBe(starts);
+  },
+);
+
 it.each(["edited and retried", "withdrawn and reopened", "refused before registration"] as const)(
   "keeps personal enqueue receipts local after the queue item is %s",
   async (scenario) => {
@@ -6947,7 +7113,17 @@ const conflictingQueueReceipts = [
 
 it.each(
   (["send", "queue-add"] as const).flatMap((operation) =>
-    (["withdrawn", "completed", "wrong turn"] as const).map((terminal) => ({
+    (
+      [
+        "withdrawn",
+        "completed",
+        "wrong turn",
+        "withdraw after early refusal",
+        "withdraw after runner refusal",
+        "withdraw with contradictory original",
+        "withdraw with wrong attempt",
+      ] as const
+    ).map((terminal) => ({
       operation,
       terminal,
     })),
@@ -7008,7 +7184,54 @@ it.each(
   await f.finishTurn(sessionId);
   const starts = f.launches();
   const sent = f.writes.length;
-  if (terminal === "withdrawn") {
+  const rotated = terminal.startsWith("withdraw ");
+  const withdrew = rotated || terminal === "withdrawn";
+  const firstAttempt = item.requestId;
+  if (rotated) {
+    const row = (await f.web.serialScheduleList()).find((entry) => entry.sessionId === sessionId)!;
+    const fields = {
+      sessionId,
+      requestId: firstAttempt,
+      itemId: item.id,
+      deviceId,
+      runtimeBootId: row.runtimeBootId,
+      expectedRevision: row.revision,
+    };
+    const permit = await f.web.serialSchedule({ ...fields, operation: "schedule-prepare" });
+    const refusal =
+      terminal === "withdraw after early refusal"
+        ? vi
+            .spyOn(f.web.antigravitySessionProvider(), "control")
+            .mockImplementationOnce(async () => ({
+              accepted: false,
+              completed: false,
+              controlOutcome: "not-dispatched",
+              reason: "operation-busy",
+            }))
+        : vi
+            .spyOn(AntigravityManagedRunner.prototype, "send")
+            .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
+    try {
+      expect(
+        await f.web.serialSchedule({
+          ...fields,
+          operation: "schedule-dispatch",
+          permitId: permit.permitId,
+          restrictNativePolicy: false,
+        }),
+      ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    } finally {
+      refusal.mockRestore();
+    }
+    expect(f.writes.slice(sent)).toEqual([]);
+    const next = (await f.web.serialScheduleList()).find(
+      (entry) => entry.sessionId === sessionId,
+    )?.next;
+    expect(next).toMatchObject({ itemId: item.id });
+    expect(next?.requestId).not.toBe(firstAttempt);
+    item.requestId = next!.requestId;
+  }
+  if (withdrew) {
     expect(await control({ operation: "queue-delete", queuedSubmissionId: item.id })).toMatchObject(
       { accepted: true },
     );
@@ -7034,14 +7257,25 @@ it.each(
     await f.finishTurn(sessionId);
   }
   expect(f.writes.slice(sent).map(({ method }) => method)).toEqual(
-    terminal === "withdrawn" ? [] : ["session/prompt"],
+    withdrew ? [] : ["session/prompt"],
   );
   const marker = JSON.parse(String(receipt().evidence)).queuedSubmission;
   expect(marker).toMatchObject({
     id: item.id,
     requestId: item.requestId,
-    status: terminal === "withdrawn" ? "cancelled" : "completed",
+    status: withdrew ? "cancelled" : "completed",
   });
+  if (withdrew) {
+    const deletion = db
+      .prepare("SELECT evidence FROM managed_commands WHERE request_id=? AND phase='resolved'")
+      .get(marker.withdrawalRequestId);
+    expect(JSON.parse(String(deletion?.evidence)).queuedWithdrawal).toEqual({
+      originRequestId: requestId,
+      itemId: item.id,
+      initialRequestId: firstAttempt,
+      attemptRequestId: item.requestId,
+    });
+  }
   if (terminal === "wrong turn") {
     expect(
       db
@@ -7051,9 +7285,28 @@ it.each(
         .run(requestId).changes,
     ).toBe(1);
   }
+  if (terminal === "withdraw with contradictory original")
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET evidence=json_set(evidence,'$.agyFirstPromptWritten',json('true')) WHERE request_id=?",
+        )
+        .run(firstAttempt).changes,
+    ).toBe(1);
+  if (terminal === "withdraw with wrong attempt")
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission.requestId',?) WHERE request_id=?",
+        )
+        .run(randomUUID(), requestId).changes,
+    ).toBe(1);
   const position = f.writes.length;
   const outcome = await sendSharedFixture(f.web, sessionId);
-  const unsafe = terminal === "wrong turn" && operation === "send";
+  const unsafe =
+    (operation === "send" && terminal === "wrong turn") ||
+    terminal === "withdraw with contradictory original" ||
+    terminal === "withdraw with wrong attempt";
   expect(outcome.accepted).toBe(!unsafe);
   expect(f.writes.slice(position).map(({ method }) => method)).toEqual(
     unsafe ? [] : ["session/prompt"],

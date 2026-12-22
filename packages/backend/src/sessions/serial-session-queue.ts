@@ -872,14 +872,16 @@ export class SerialSessionQueue {
               : origin.routing;
         }
         if (request.operation === "queue-delete" && access.protectedUpload) {
-          const reason = withdrawQueuedUploads(
+          const proof = withdrawQueuedUploads(
             database,
             this.#store.dataDir,
             this.environment,
             queuedUploadBinding(scope, executionModes[scope.agent], item),
             item.input,
+            { requestId: request.requestId, work: state.work },
           );
-          if (reason) return refusal(reason);
+          if (typeof proof === "string") return refusal(proof);
+          receipt.queuedWithdrawal = proof;
         }
         if (
           item.originRequestId &&

@@ -276,8 +276,8 @@ function retireActivationQueue(
       item.requiresUpgradeResume = true;
       continue;
     }
-    const delivered = consistent && outcome === "accepted";
-    retireScheduleWork(queue, item, !!delivered);
+    const delivered = personalOriginVerified && consistent && outcome === "accepted";
+    retireScheduleWork(queue, item, !!delivered, true);
   }
 }
 

@@ -16,6 +16,12 @@ import { readBytes } from "../files";
 import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
 
 import { serialQueueMode } from "./validate/serial-queue";
+import {
+  personalQueueClaim,
+  serialPersonalQueueIsVerified,
+  unwrittenQueueClaim,
+  type QueuedWithdrawalProof,
+} from "./personal-queue-attempt-facts";
 
 type Owner = { sessionId: string; deviceId: string; requestId: string };
 type Binding = Owner & { workspaceId: string; itemId: string; attempt: string; mode: string };
@@ -151,6 +157,7 @@ export function withdrawQueuedUploads(
   environment: NodeJS.ProcessEnv,
   b: Binding,
   input: unknown,
+  withdrawal: { requestId: string; work: readonly Record<string, unknown>[] },
 ) {
   // Removing the queue row would remove the independent reference list.
   try {
@@ -158,12 +165,35 @@ export function withdrawQueuedUploads(
   } catch {
     return REMOTE_ERROR_CODES.attachmentChangedDetail;
   }
+  const scope = { sessionId: b.sessionId, workspaceId: b.workspaceId, executionMode: b.mode };
+  const initial = database
+    .prepare(`SELECT json_extract(result,'$.queuedSubmission.requestId') AS id
+    FROM managed_commands WHERE ${boundReceipt}`)
+    .get(...keys(b))?.id;
+  const current = withdrawal.work.find(
+    (item) => item.id === b.itemId && item.requestId === b.attempt,
+  );
+  if (
+    typeof initial !== "string" ||
+    !current ||
+    !serialPersonalQueueIsVerified(database, withdrawal.work, current, scope) ||
+    personalQueueClaim(database, b.attempt) ||
+    (initial !== b.attempt && !unwrittenQueueClaim(database, initial, scope, b.deviceId))
+  )
+    return REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
   const changed = database
     .prepare(`UPDATE managed_commands
-    SET evidence=json_set(evidence,'$.queuedSubmission',json_object('id',?,'requestId',?,'status','cancelled'))
+    SET evidence=json_set(evidence,'$.queuedSubmission',json_object(
+      'id',?,'requestId',?,'status','cancelled','withdrawalRequestId',?))
     WHERE ${boundReceipt} AND json_type(evidence,'$.queuedSubmission') IS NULL`)
-    .run(b.itemId, b.attempt, ...keys(b));
+    .run(b.itemId, b.attempt, withdrawal.requestId, ...keys(b));
   if (changed.changes !== 1) throw new Error("control-outcome-unconfirmed");
+  return {
+    originRequestId: b.requestId,
+    itemId: b.itemId,
+    initialRequestId: initial,
+    attemptRequestId: b.attempt,
+  } satisfies QueuedWithdrawalProof;
 }
 
 export function queuedUploadDispatch(

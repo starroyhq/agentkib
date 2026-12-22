@@ -38,6 +38,155 @@ export function personalQueueClaim(db: DatabaseSync, id: string) {
     .get(id) as PersonalQueueClaim | undefined;
 }
 
+const queueOriginIds = (item: RecordValue) => [item.id, item.originRequestId];
+
+function hasCompetingEnqueue(
+  db: DatabaseSync,
+  work: readonly RecordValue[],
+  itemId: unknown,
+  sessionId: string,
+  keys: readonly unknown[],
+) {
+  const ids = keys.filter((id) => typeof id === "string");
+  const others = work.filter((item) => item.id !== itemId);
+  const competingOrigins = new Set(
+    others.flatMap(queueOriginIds).filter((id): id is string => typeof id === "string"),
+  );
+  if (
+    others.some((item) =>
+      [...queueOriginIds(item), item.requestId].some(
+        (id) => typeof id === "string" && ids.includes(id),
+      ),
+    )
+  )
+    return true;
+  if (!competingOrigins.size) return false;
+  // Include the explicit enqueue's request ID as well as the stable personal ID.
+  // The opposite endpoint can be an item, an enqueue origin, or a dispatch attempt.
+  return !!db
+    .prepare(`SELECT 1 FROM managed_commands
+      WHERE request_id IN (SELECT value FROM json_each($origins)) AND session_id=$sessionId
+        AND json_extract(CASE WHEN json_valid(result) THEN result ELSE '{}' END,
+          '$.queuedSubmission.requestId') IN (SELECT value FROM json_each($ids)) LIMIT 1`)
+    .get({
+      origins: JSON.stringify([...competingOrigins]),
+      sessionId,
+      ids: JSON.stringify(ids),
+    });
+}
+
+export function unwrittenQueueClaim(
+  db: DatabaseSync,
+  requestId: string,
+  scope: PersonalQueueScope,
+  deviceId: string | null,
+) {
+  const row = personalQueueClaim(db, requestId);
+  const evidence = row && readRecord(row.evidence);
+  const result = row && readRecord(row.result);
+  const identity = {
+    operation: "send",
+    executionMode: scope.executionMode,
+    workspaceId: scope.workspaceId,
+    deviceId,
+    expectedRevision: evidence?.expectedRevision,
+  };
+  return (
+    row?.session_id === scope.sessionId &&
+    row.device_id === deviceId &&
+    row.claim_version === 1 &&
+    row.phase === "resolved" &&
+    /^[a-f0-9]{64}$/.test(row.fingerprint) &&
+    evidence?.operation === "send" &&
+    evidence.workspaceId === scope.workspaceId &&
+    evidence.executionMode === scope.executionMode &&
+    typeof evidence.runtimeBootId === "string" &&
+    evidence.runtimeBootId.length > 0 &&
+    Number.isSafeInteger(evidence.expectedRevision) &&
+    Number(evidence.expectedRevision) >= 0 &&
+    result?.requestId === requestId &&
+    result.sessionId === scope.sessionId &&
+    result.runtimeBootId === evidence.runtimeBootId &&
+    controlAttemptResult(result, identity) === "unwritten" &&
+    !hasControlRefusalCounterevidence(evidence, identity)
+  );
+}
+
+export type QueuedWithdrawalProof = {
+  originRequestId: string;
+  itemId: string;
+  initialRequestId: string;
+  attemptRequestId: string;
+};
+
+function verifiedWithdrawal(
+  db: DatabaseSync,
+  origin: PersonalQueueClaim,
+  scope: PersonalQueueScope,
+  itemId: unknown,
+  initial: unknown,
+  custody: RecordValue,
+) {
+  if (
+    custody.id !== itemId ||
+    custody.turnId !== undefined ||
+    !uuid.safeParse(itemId).success ||
+    !uuid.safeParse(initial).success ||
+    !uuid.safeParse(custody.requestId).success ||
+    custody.requestId === origin.request_id ||
+    custody.requestId === itemId
+  )
+    return false;
+  // Compatibility: older withdrawals only linked the original attempt.
+  if (custody.withdrawalRequestId === undefined)
+    return custody.requestId === initial && !personalQueueClaim(db, String(initial));
+  if (!uuid.safeParse(custody.withdrawalRequestId).success) return false;
+  const removal = personalQueueClaim(db, String(custody.withdrawalRequestId));
+  const evidence = removal && readRecord(removal.evidence);
+  const result = removal && readRecord(removal.result);
+  const proof = record(evidence?.queuedWithdrawal);
+  const identity = {
+    operation: "queue-delete",
+    workspaceId: scope.workspaceId,
+    executionMode: scope.executionMode,
+    deviceId: removal?.device_id,
+  };
+  if (
+    !removal ||
+    removal.request_id === origin.request_id ||
+    removal.request_id === initial ||
+    removal.request_id === custody.requestId ||
+    removal.session_id !== scope.sessionId ||
+    removal.claim_version !== 1 ||
+    removal.phase !== "resolved" ||
+    !removal.device_id ||
+    !/^[a-f0-9]{64}$/.test(removal.fingerprint) ||
+    evidence?.operation !== "queue-delete" ||
+    evidence.workspaceId !== scope.workspaceId ||
+    evidence.executionMode !== scope.executionMode ||
+    typeof evidence.runtimeBootId !== "string" ||
+    !evidence.runtimeBootId ||
+    result?.requestId !== removal.request_id ||
+    result.sessionId !== scope.sessionId ||
+    result.runtimeBootId !== evidence.runtimeBootId ||
+    result.completed !== true ||
+    hasControlAcceptanceCounterevidence(evidence, identity) ||
+    hasNativeWriteAnchor(evidence) ||
+    controlAttemptResult(result, identity) !== "accepted" ||
+    hasNativeWriteAnchor(result) ||
+    proof?.originRequestId !== origin.request_id ||
+    proof.itemId !== itemId ||
+    proof.initialRequestId !== initial ||
+    proof.attemptRequestId !== custody.requestId ||
+    personalQueueClaim(db, String(custody.requestId))
+  )
+    return false;
+  return (
+    custody.requestId === initial ||
+    unwrittenQueueClaim(db, String(initial), scope, origin.device_id)
+  );
+}
+
 /** The admission receipt proves a local input. Each later dispatch keeps its own claim. */
 export function personalQueueAttemptFacts(
   db: DatabaseSync,
@@ -47,8 +196,30 @@ export function personalQueueAttemptFacts(
 ): "unrelated" | "queued" | "unverified" {
   const result = readRecord(row.result);
   const evidence = readRecord(row.evidence);
-  if (evidence?.operation === "queue-add" || evidence?.operation === "queue-update")
+  if (evidence?.operation === "queue-add" || evidence?.operation === "queue-update") {
+    const submission = record(result?.queuedSubmission);
+    const current = work.find((item) => item.id === submission?.id);
+    const custody = record(evidence.queuedSubmission);
+    if (
+      submission &&
+      hasCompetingEnqueue(db, work, submission.id, scope.sessionId, [
+        submission.id,
+        row.request_id,
+        submission.requestId,
+        current?.requestId,
+        custody?.requestId,
+      ])
+    )
+      return "unverified";
+    if (
+      custody?.status === "cancelled" &&
+      (current ||
+        submission?.clientUserMessageId !== row.request_id ||
+        !verifiedWithdrawal(db, row, scope, submission?.id, submission?.requestId, custody))
+    )
+      return "unverified";
     return "unrelated";
+  }
   if (result?.status !== "queued" && result?.queuedSubmission === undefined) return "unrelated";
   if (evidence?.operation !== "send") return "unverified";
   const { request_id: origin, device_id: device } = row;
@@ -98,89 +269,53 @@ export function personalQueueAttemptFacts(
 
   const matches = work.filter((item) => item.id === origin);
   const current = matches[0];
-  const belongsToAnother = (id: unknown) =>
-    work.some(
-      (item) => item.id !== origin && [item.id, item.originRequestId, item.requestId].includes(id),
-    );
   if (
     matches.length > 1 ||
-    belongsToAnother(initial) ||
-    belongsToAnother(origin) ||
     (current &&
       (current.kind !== "queue" ||
         current.deviceId !== device ||
         current.originDeviceId !== device ||
         !uuid.safeParse(current.requestId).success ||
-        current.requestId === origin ||
-        belongsToAnother(current.requestId)))
+        current.requestId === origin))
   )
     return "unverified";
 
-  const competingOrigins = work.flatMap((item) =>
-    item.id !== origin && typeof item.id === "string" ? [item.id] : [],
-  );
+  const custody = record(marker);
   if (
-    competingOrigins.length &&
-    db
-      .prepare(`SELECT 1 FROM managed_commands
-    WHERE request_id IN (SELECT value FROM json_each(?)) AND session_id=? AND phase='resolved'
-      AND json_extract(CASE WHEN json_valid(result) THEN result ELSE '{}' END,'$.queuedSubmission.requestId') IN (?,?) LIMIT 1`)
-      .get(
-        JSON.stringify(competingOrigins),
-        sessionId,
-        initial as string,
-        String(current?.requestId ?? initial),
-      )
+    hasCompetingEnqueue(db, work, origin, sessionId, [
+      origin,
+      initial,
+      current?.originRequestId,
+      current?.requestId,
+      custody?.requestId,
+    ])
   )
     return "unverified";
 
   // Edits preserve the stable item ID. A retry may change the dispatch ID only
   // when the admission's original dispatch has its own unwritten receipt.
-  if (current && current.requestId !== initial) {
-    const first = personalQueueClaim(db, String(initial));
-    const firstEvidence = first && readRecord(first.evidence);
-    const firstResult = first && readRecord(first.result);
-    if (
-      !first ||
-      first.session_id !== sessionId ||
-      first.device_id !== device ||
-      first.claim_version !== 1 ||
-      first.phase !== "resolved" ||
-      !firstEvidence ||
-      firstEvidence.operation !== "send" ||
-      firstEvidence.workspaceId !== workspaceId ||
-      firstEvidence.executionMode !== executionMode ||
-      !firstResult ||
-      firstResult.requestId !== initial ||
-      firstResult.sessionId !== sessionId ||
-      firstResult.runtimeBootId !== firstEvidence.runtimeBootId ||
-      controlAttemptResult(firstResult, {
-        ...identity,
-        expectedRevision: firstEvidence.expectedRevision,
-      }) !== "unwritten" ||
-      hasControlRefusalCounterevidence(firstEvidence, {
-        ...identity,
-        expectedRevision: firstEvidence.expectedRevision,
-      })
-    )
-      return "unverified";
-  }
+  if (
+    current &&
+    current.requestId !== initial &&
+    !unwrittenQueueClaim(db, String(initial), scope, device)
+  )
+    return "unverified";
 
   if (marker === undefined) return "queued";
-  const custody = record(marker);
   if (
     !custody ||
     custody.id !== origin ||
     !uuid.safeParse(custody.requestId).success ||
     custody.requestId === origin ||
-    belongsToAnother(custody.requestId) ||
     (current && (custody.requestId !== current.requestId || current.requiresAttachments !== true))
   )
     return "unverified";
   if (custody.status === "cancelled")
-    return !current && custody.requestId === initial && custody.turnId === undefined
+    return !current && verifiedWithdrawal(db, row, scope, origin, initial, custody)
       ? "queued"
       : "unverified";
+  if (custody.requestId !== initial && !unwrittenQueueClaim(db, String(initial), scope, device))
+    return "unverified";
   if (
     (custody.status !== "dispatched" && custody.status !== "completed") ||
     typeof custody.turnId !== "string" ||
@@ -225,7 +360,21 @@ export function serialPersonalQueueIsVerified(
 ) {
   if (typeof item.id !== "string") return false;
   const origin = personalQueueClaim(db, item.id);
-  if (!origin) return item.originRequestId !== item.id;
-  const fact = personalQueueAttemptFacts(db, work, origin, scope);
-  return fact === "queued" || (fact === "unrelated" && item.originRequestId !== item.id);
+  if (origin) {
+    const fact = personalQueueAttemptFacts(db, work, origin, scope);
+    if (fact !== "unrelated") return fact === "queued";
+  }
+  const currentOrigin =
+    typeof item.originRequestId === "string"
+      ? personalQueueClaim(db, item.originRequestId)
+      : undefined;
+  const first = record(readRecord(currentOrigin?.result ?? null)?.queuedSubmission);
+  return (
+    item.originRequestId !== item.id &&
+    !hasCompetingEnqueue(db, work, item.id, scope.sessionId, [
+      ...queueOriginIds(item),
+      item.requestId,
+      first?.id === item.id ? first?.requestId : undefined,
+    ])
+  );
 }

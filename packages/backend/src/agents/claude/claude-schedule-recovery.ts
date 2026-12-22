@@ -842,6 +842,7 @@ export function retireScheduleWork(
   state: ClaudeHostState,
   work: ClaudeHostWork,
   completed: boolean,
+  retainUnconfirmedInput = false,
 ) {
   work.status = completed ? "succeeded" : "cancelled";
   if (!completed) {
@@ -860,6 +861,8 @@ export function retireScheduleWork(
         state.goal.reason = unconfirmedQueuePause;
       }
     }
+    // An activation fence stops scheduling without settling or discarding the original input.
+    if (retainUnconfirmedInput) return;
   }
   work.input = "";
   if (work.originRequestId && !state.settledRequests.includes(work.originRequestId))

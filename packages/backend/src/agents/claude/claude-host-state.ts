@@ -648,6 +648,7 @@ export class ClaudeHostStateStore {
       runtimeBootId?: string;
       projectAgentLeadCreatedAt?: string | null;
       projectAgentReportRouting?: QueuedReportRouting;
+      queuedWithdrawal?: import("../../sessions/personal-queue-attempt-facts").QueuedWithdrawalProof;
     },
   ): Record<string, unknown> {
     const requestId = value.requestId;
@@ -709,6 +710,7 @@ export class ClaudeHostStateStore {
           workspaceId,
           executionMode: receipt?.executionMode ?? "claude-managed",
           runtimeBootId,
+          ...(receipt?.queuedWithdrawal && { queuedWithdrawal: receipt.queuedWithdrawal }),
           ...(receipt?.projectAgentLeadCreatedAt !== undefined && {
             projectAgentLeadCreatedAt: receipt.projectAgentLeadCreatedAt,
             projectAgentReportRouting: receipt.projectAgentReportRouting,

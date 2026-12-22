@@ -498,7 +498,7 @@ export function settleSerialQueueRefusal(
     return "unresolved";
   }
 
-  if (!row && personalQueueClaim(database, item.id)) {
+  if (!row && (item.requiresAttachments || personalQueueClaim(database, item.id))) {
     // Leave proof for D0 in the same transaction as replacement, even if
     // this preflight definitively refused before the adapter claimed it.
     const { requestId, sessionId, runtimeBootId } = request;

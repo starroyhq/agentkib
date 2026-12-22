@@ -35,7 +35,12 @@ type Candidate = {
 export type ReadDeliveryAuthority = {
   readonly instance: string;
   observe(): () => boolean;
-  register(binding: string, current: () => boolean, release?: () => void): ReadDeliveryTicket;
+  register(
+    binding: string,
+    current: () => boolean,
+    release?: () => void,
+    expiresAt?: number,
+  ): ReadDeliveryTicket;
   write<T>(run: () => ReadDeliveryWrite<T>): T;
   recover(): void;
   close(): void;
@@ -203,13 +208,22 @@ class Authority implements ReadDeliveryAuthority {
     };
   }
 
-  register(binding: string, current: () => boolean, release?: () => void): ReadDeliveryTicket {
+  register(
+    binding: string,
+    current: () => boolean,
+    release?: () => void,
+    expiresAt?: number,
+  ): ReadDeliveryTicket {
     let accepted = false;
     try {
       if (!this.#ready || this.#activeWrite) throw new ReadDeliveryError("unavailable");
       return this.#locked(() => {
         const table = this.#prepareTable();
-        if (!current()) throw new ReadDeliveryError("stale");
+        const now = clock();
+        const deadline = now + readDeliveryTtlMs;
+        const until = Math.min(deadline, expiresAt ?? deadline);
+        if (!Number.isSafeInteger(until) || until <= now || !current())
+          throw new ReadDeliveryError("stale");
         const slot = table.slots.indexOf(null);
         if (slot === -1) throw new ReadDeliveryError("capacity");
         const serial = this.#serial + 1;
@@ -226,7 +240,7 @@ class Authority implements ReadDeliveryAuthority {
         const stored: ReadDeliverySlot = {
           serial,
           state: "valid",
-          until: clock() + readDeliveryTtlMs,
+          until,
           binding: digest(ticket.salt, this.#physicalIdentity, binding),
         };
         table.slots[slot] = stored;

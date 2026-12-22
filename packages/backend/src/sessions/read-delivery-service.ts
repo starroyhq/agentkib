@@ -143,8 +143,11 @@ export class ReadDeliveryService {
       try {
         assertReadDeliverySource(handoff.evidence.source);
         requireCurrent(handoff.current);
-        const ticket = this.authority.register(binding, handoff.current, () =>
-          this.#forget(id, handoff, false),
+        const ticket = this.authority.register(
+          binding,
+          handoff.current,
+          () => this.#forget(id, handoff, false),
+          handoff.expire,
         );
         handoff.prepared = { ticket, binding };
         return { result: ticket };

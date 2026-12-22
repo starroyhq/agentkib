@@ -249,6 +249,26 @@ describe("delivery order and ownership", () => {
     }
   });
 
+  it("does not extend the original deadline when preparing a late delivery", () => {
+    const { dir, host } = fixture();
+    const began = process.hrtime.bigint();
+    const expire = Number(began / 1_000_000n) + 10_000;
+    const clock = vi.spyOn(process.hrtime, "bigint").mockReturnValue(began + 9_000_000_000n);
+    try {
+      const ticket = host.register("body", host.observe(), undefined, expire);
+      clock.mockReturnValue(began + 10_000_000_000n);
+      const receive = vi.fn();
+      expect(() => consumeReadDelivery(dir, host.instance, ticket, "body", receive)).toThrow(
+        "read-delivery-stale",
+      );
+      expect(receive).not.toHaveBeenCalled();
+      const fresh = host.register("new", host.observe());
+      expect(consumeReadDelivery(dir, host.instance, fresh, "new", () => "new")).toBe("new");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("preserves a committed write and its invalidation if guard release reports an error", () => {
     const { dir, host } = fixture();
     let body = "body";

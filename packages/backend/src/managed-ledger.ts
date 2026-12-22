@@ -1,7 +1,7 @@
 import { queueAttemptReserved } from "./sessions/queue-evidence-snapshot";
 import {
   observeControlClaimPreparation,
-  scheduledControlAuthority,
+  ownsScheduledControlClaim,
 } from "./sessions/control-claim-observation";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -667,6 +667,11 @@ export function prepareManagedCommandInTransaction(
   deviceId: string | null,
   evidence: Record<string, unknown>,
 ): void {
+  if (
+    queueAttemptReserved(database, requestId) &&
+    !ownsScheduledControlClaim(requestId, sessionId, deviceId, evidence)
+  )
+    throw new Error("request-id-reused-with-different-input");
   observeControlClaimPreparation(requestId);
   const leadCreatedAt =
     evidence.operation === "delete" ? leadGenerationAtDelete(database, sessionId) : undefined;
@@ -717,11 +722,6 @@ export function claimManagedCommand(
         reason: prior.phase === "prepared" ? "request-interrupted" : "control-outcome-unconfirmed",
       };
     }
-    if (
-      queueAttemptReserved(database, requestId) &&
-      !(evidence.operation === "send" && scheduledControlAuthority(requestId))
-    )
-      throw new Error("request-id-reused-with-different-input");
     prepareManagedCommandInTransaction(
       database,
       requestId,

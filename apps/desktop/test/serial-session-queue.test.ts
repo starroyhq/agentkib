@@ -4309,7 +4309,7 @@ it.each(["accepted", "denied", "unknown", "queued", "result-denied", "plain"] as
       await opened.schedule(request);
     }
     const end = store.peek(key!)!;
-    const status = (s: any) => {
+    const status = (s: typeof end) => {
       const i = s.work.find((v) => v.id === work[4].id);
       return {
         present: !!i,

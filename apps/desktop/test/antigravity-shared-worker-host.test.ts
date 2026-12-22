@@ -9705,7 +9705,12 @@ it.each(
   const baseline = work();
   const requests: string[] = [];
   const prepared: string[] = [];
-  const responses: any[] = [];
+  const responses: Array<{
+    ok: unknown;
+    reason: unknown;
+    paused: unknown;
+    outcome: unknown;
+  }> = [];
   let scans = 0;
   const seenIds = new Set([d1]);
   const scheduler = new ClaudeHostScheduler(async (value) => {

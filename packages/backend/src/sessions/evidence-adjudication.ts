@@ -43,6 +43,7 @@ export type AttemptEvidence = {
   countersRefusal: boolean;
   receipt?: EvidenceAxis;
   unknown?: boolean;
+  affirmativelyContradictory?: boolean;
 };
 
 /** Immediate and durable observations have no overwrite order. */
@@ -63,8 +64,9 @@ export function adjudicateAttempt(
   );
   const completion: EvidenceAxis = observations.some(
     (seen) =>
-      !seen.unknown &&
-      ((accepted && seen.countersAcceptance) || (unwritten && seen.countersRefusal)),
+      seen.affirmativelyContradictory ||
+      (!seen.unknown &&
+        ((accepted && seen.countersAcceptance) || (unwritten && seen.countersRefusal))),
   )
     ? "X"
     : observations.some((seen) => seen.unknown)
@@ -98,6 +100,11 @@ export function observeAttempt(
     result: outcome,
     receipt: mergeEvidence(receipt, contradictory ? "X" : outcome === "unresolved" ? "M" : "P"),
     unknown,
+    affirmativelyContradictory:
+      !!evidence &&
+      (!matchesControlAttemptScope(evidence, scope) ||
+        (evidence.controlOutcome === "not-dispatched" &&
+          (evidence.accepted === true || hasNativeWriteAnchor(evidence, scope.operation)))),
     countersAcceptance: !!evidence && hasControlAcceptanceCounterevidence(evidence, scope),
     countersRefusal: !!evidence && hasControlRefusalCounterevidence(evidence, scope),
   };

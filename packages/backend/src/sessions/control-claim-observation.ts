@@ -4,7 +4,17 @@ const claimObservation = new AsyncLocalStorage<{
   requestId: string;
   prepared(): void;
   authorize?: () => void;
+  dispatch?: ScheduledClaimIdentity;
 }>();
+
+type ScheduledClaimIdentity = {
+  sessionId: string;
+  workspaceId: string;
+  runtimeBootId: string;
+  deviceId: string;
+  expectedRevision: number;
+  executionMode: string;
+};
 
 /** A removed or rolled-back claim must never look like a refusal before registration. */
 export function observeControlClaim<T>(
@@ -12,8 +22,9 @@ export function observeControlClaim<T>(
   prepared: () => void,
   run: () => T,
   authorize?: () => void,
+  dispatch?: ScheduledClaimIdentity,
 ): T {
-  return claimObservation.run({ requestId, prepared, authorize }, run);
+  return claimObservation.run({ requestId, prepared, authorize, dispatch }, run);
 }
 
 export function observeControlClaimPreparation(requestId: string): void {
@@ -25,6 +36,28 @@ export function observeControlClaimPreparation(requestId: string): void {
 export function scheduledControlAuthority(requestId: string): (() => void) | undefined {
   const scope = claimObservation.getStore();
   return scope?.requestId === requestId ? scope.authorize : undefined;
+}
+
+/** A scheduled send may claim its own reserved number, using its exact in-flight identity. */
+export function ownsScheduledControlClaim(
+  requestId: string,
+  sessionId: string,
+  deviceId: string | null,
+  evidence: Record<string, unknown>,
+) {
+  const current = claimObservation.getStore();
+  const dispatch = current?.dispatch;
+  return (
+    current?.requestId === requestId &&
+    dispatch !== undefined &&
+    evidence.operation === "send" &&
+    dispatch.sessionId === sessionId &&
+    dispatch.deviceId === deviceId &&
+    dispatch.workspaceId === evidence.workspaceId &&
+    dispatch.expectedRevision === evidence.expectedRevision &&
+    dispatch.executionMode === evidence.executionMode &&
+    (dispatch.runtimeBootId === evidence.runtimeBootId || dispatch.executionMode === "dsh-follower")
+  );
 }
 
 export function beforeScheduledControlWrite(authorize: () => void, onRefused: () => void) {

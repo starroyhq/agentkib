@@ -84,6 +84,15 @@ describe("evidence adjudication", () => {
     expect(adjudicateAttempt([received], subjects)).toBe(expected);
   });
 
+  it("rejects an incompatible mode in durable evidence despite the same accepted result", () => {
+    const bad = observeAttempt(accepted, { executionMode: "devin-print" }, scope);
+    const omitted = observeAttempt(accepted, {}, scope);
+    expect(adjudicateAttempt([bad, old], subjects)).toBe("retain");
+    expect(adjudicateAttempt([omitted, old], subjects)).toBe("accepted");
+    const alias = observeAttempt(refusal, { ...refusal, executionMode: "acp-managed" }, scope);
+    expect(adjudicateAttempt([alias], subjects)).toBe("replace");
+  });
+
   it("joins immediate and durable result in either order and after duplication", () => {
     for (const reports of [
       [old, unwritten],

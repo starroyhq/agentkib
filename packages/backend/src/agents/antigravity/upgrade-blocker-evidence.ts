@@ -11,6 +11,11 @@ import {
 } from "../../sessions/managed-binding-record";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
+import {
+  antigravityCommandCandidates,
+  readUpgradeCommandRecord,
+  type UpgradeCommandRow,
+} from "./upgrade-command-candidates";
 import { isRecord } from "./antigravity-frame-value";
 import { exactBindingLease, hasNativeWriteAnchor } from "./upgrade-command-proof";
 import { ANTIGRAVITY_EXECUTION_MODE as executionMode } from "./recovery-ledger";
@@ -63,83 +68,11 @@ export type AntigravityUpgradeBlockerScope = {
 
 type Host = { dataDir: string; runtimeBootId: string };
 type JsonRecord = Record<string, unknown>;
-type Row = {
-  requestId: string;
-  sessionId: string;
-  deviceId: string | null;
-  phase: string;
-  claimVersion: number;
-  evidence: string | null;
-  result: string | null;
-};
-
-function parseRecord(value: string | null) {
-  if (value === null) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return isRecord(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function nonempty(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
 type CandidateTarget = { requestId?: string };
-
-function rowsForBinding(
-  database: DatabaseSync,
-  host: Host,
-  binding: ManagedBinding,
-  target?: CandidateTarget,
-) {
-  // Direct rows with damaged attribution remain visible. Synthetic create rows
-  // need a positive link to the binding or an unlocated create in its workspace.
-  return database
-    .prepare(
-      `WITH candidates AS (
-         SELECT request_id, session_id, device_id, phase, claim_version, evidence, result, rowid,
-                CASE WHEN json_valid(evidence) THEN evidence END AS e,
-                CASE WHEN json_valid(result) THEN result END AS r
-           FROM managed_commands
-          WHERE (session_id=?1 OR session_id LIKE 'antigravity-create:%')
-            AND (?6 IS NULL OR request_id=?6)
-       )
-       SELECT request_id AS requestId, session_id AS sessionId, device_id AS deviceId,
-              phase, claim_version AS claimVersion, evidence, result
-         FROM candidates
-        WHERE (?6 IS NOT NULL OR json_extract(e,'$.runtimeBootId') IS NOT ?2)
-          AND (
-            (session_id LIKE 'antigravity-create:%' AND (
-               json_extract(e,'$.agyCreateSessionId')=?1 OR json_extract(r,'$.sessionId')=?1 OR
-               (json_extract(e,'$.nativeId')=?7 AND json_extract(e,'$.agyLease.slotId')=?8
-                 AND json_extract(e,'$.agyLease.bindingHostId')=?9
-                 AND json_extract(e,'$.agyLease.bindingCreatedAt')=?10)
-            ))
-            OR ((json_extract(e,'$.executionMode') IS NULL OR json_extract(e,'$.executionMode')=?3)
-              AND (json_extract(e,'$.workspaceId') IS NULL OR json_extract(e,'$.workspaceId')=?4)
-              AND (session_id=?1 OR (json_extract(e,'$.operation')='create'
-                AND json_extract(e,'$.workspaceId')=?4
-                AND json_extract(e,'$.agyCreateSessionId') IS NULL
-                AND json_extract(r,'$.sessionId') IS NULL)))
-          )
-        ORDER BY rowid LIMIT ?5`,
-    )
-    .all(
-      binding.sessionId,
-      host.runtimeBootId,
-      executionMode,
-      binding.workspaceId,
-      rowLimit + 1,
-      target?.requestId ?? null,
-      binding.nativeId,
-      binding.slotId,
-      binding.hostId,
-      binding.createdAt,
-    ) as Row[];
-}
 
 function contradictsBinding(evidence: JsonRecord | undefined, binding: ManagedBinding) {
   const lease = evidence?.agyLease;
@@ -153,9 +86,14 @@ function contradictsBinding(evidence: JsonRecord | undefined, binding: ManagedBi
   );
 }
 
-function classify(row: Row, binding: ManagedBinding, scope: AntigravityUpgradeBlockerScope) {
-  const evidence = parseRecord(row.evidence);
-  const result = parseRecord(row.result);
+function classify(
+  row: UpgradeCommandRow,
+  binding: ManagedBinding,
+  scope: AntigravityUpgradeBlockerScope,
+  contradictoryCreate: boolean,
+) {
+  const evidence = readUpgradeCommandRecord(row.evidence);
+  const result = readUpgradeCommandRecord(row.result);
   const operation =
     evidence?.operation === "send"
       ? "send"
@@ -163,17 +101,21 @@ function classify(row: Row, binding: ManagedBinding, scope: AntigravityUpgradeBl
         ? "create"
         : "control";
   const isCreate =
-    operation === "create" && row.sessionId === `antigravity-create:${row.requestId}`;
-  const directTarget = row.sessionId === binding.sessionId && operation !== "create";
+    operation === "create" && row.session_id === `antigravity-create:${row.request_id}`;
+  const directTarget = row.session_id === binding.sessionId && operation !== "create";
   const exactTarget =
     directTarget ||
     (isCreate &&
       evidence?.agyCreateSessionId === binding.sessionId &&
       (result?.sessionId === undefined || result.sessionId === binding.sessionId));
-  const contradicts = contradictsBinding(evidence, binding);
+  const contradicts =
+    contradictoryCreate ||
+    contradictsBinding(evidence, binding) ||
+    (evidence?.workspaceId !== undefined && evidence.workspaceId !== binding.workspaceId) ||
+    (evidence?.executionMode !== undefined && evidence.executionMode !== executionMode);
   const scoped =
     !contradicts &&
-    row.claimVersion === 1 &&
+    row.claim_version === 1 &&
     exactTarget &&
     evidence?.executionMode === executionMode &&
     evidence.workspaceId === binding.workspaceId;
@@ -181,7 +123,7 @@ function classify(row: Row, binding: ManagedBinding, scope: AntigravityUpgradeBl
     scoped &&
     nonempty(evidence.runtimeBootId) &&
     row.phase === "resolved" &&
-    result?.requestId === row.requestId &&
+    result?.requestId === row.request_id &&
     result.runtimeBootId === evidence.runtimeBootId &&
     (directTarget ? result.sessionId === binding.sessionId : true);
 
@@ -260,11 +202,11 @@ function classify(row: Row, binding: ManagedBinding, scope: AntigravityUpgradeBl
   };
   if (
     ack &&
-    (controlRequestFingerprint(row.requestId) || workerReviewRequestFingerprint(row.requestId)) &&
+    (controlRequestFingerprint(row.request_id) || workerReviewRequestFingerprint(row.request_id)) &&
     nonempty(scope.receiptDeviceId) &&
-    row.deviceId === scope.receiptDeviceId
+    row.device_id === scope.receiptDeviceId
   )
-    detail.receiptRequestId = row.requestId;
+    detail.receiptRequestId = row.request_id;
   return detail;
 }
 
@@ -290,24 +232,45 @@ function inspect(
     !assignedAntigravityBlockerTarget(database, current.binding, scope.assignment)
   )
     return unavailable("assignment-unverified");
-  const rows =
-    target && !target.requestId ? [] : rowsForBinding(database, host, current.binding, target);
-  const candidates = rows.slice(0, rowLimit).flatMap((row) => {
-    const detail = classify(row, current.binding, scope);
-    return detail ? [{ row, detail }] : [];
-  });
+  const candidates: Array<{
+    row: UpgradeCommandRow;
+    detail: NonNullable<ReturnType<typeof classify>>;
+  }> = [];
+  let truncated = false;
+  if (!target || target.requestId) {
+    let seen = 0;
+    for (const { row, evidence, contradictoryCreate } of antigravityCommandCandidates(
+      database,
+      current.binding,
+      target?.requestId,
+    )) {
+      if (!target && !contradictoryCreate && evidence?.runtimeBootId === host.runtimeBootId)
+        continue;
+      if (++seen > rowLimit) {
+        truncated = true;
+        break;
+      }
+      const detail = classify(row, current.binding, scope, contradictoryCreate);
+      if (detail) candidates.push({ row, detail });
+    }
+  }
   const observations =
     scope.assignment && !target
       ? readAntigravityBlockerHostObservations(
           database,
           current.binding,
           scope.assignment,
-          candidates.filter(({ detail }) => detail.operation === "send").map(({ row }) => row),
+          candidates
+            .filter(({ detail }) => detail.operation === "send")
+            .map(({ row }) => ({
+              requestId: row.request_id,
+              deviceId: row.device_id,
+            })),
         )
       : new Map();
   if (!observations) return unavailable("assignment-unverified");
   const blockers: AntigravityUpgradeBlocker[] = candidates.map(({ row, detail }, index) => {
-    const observation = detail.operation === "send" ? observations.get(row.requestId) : undefined;
+    const observation = detail.operation === "send" ? observations.get(row.request_id) : undefined;
     return {
       ordinal: index + 1,
       ...detail,
@@ -315,7 +278,7 @@ function inspect(
       hostTerminal: observation?.terminal ?? "missing",
     };
   });
-  const status = rows.length > rowLimit ? "truncated" : "readable";
+  const status = truncated ? "truncated" : "readable";
   const seen = new Set(blockers.flatMap(({ missing }) => missing));
   return {
     status,

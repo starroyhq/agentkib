@@ -4,6 +4,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it, onTestFinished } from "vitest";
+import { antigravityUpgradeBlocker } from "../../../packages/backend/src/agents/antigravity/upgrade-work";
 import { readAntigravityUpgradeBlockers } from "../../../packages/backend/src/agents/antigravity/upgrade-blocker-evidence";
 import {
   claimManagedCommand,
@@ -174,7 +175,6 @@ it("distinguishes resolved queue bookkeeping and exact zero-write from possible 
   const noWrite = { accepted: false, completed: false, controlOutcome: "not-dispatched" };
   insert({}, noWrite);
   insert({ runtimeBootId: host.runtimeBootId }, null);
-  insert({ workspaceId: "other-workspace" });
   insert({}, {}, "other");
   const contradiction = insert({ turnId: "possible-native-write" }, noWrite);
   const wrongReceipt = insert({}, { ...noWrite, requestId: "wrong-request" });
@@ -252,3 +252,65 @@ it("distinguishes a bounded report from an empty and complete command inspection
   expect(report).toMatchObject({ status: "truncated", waitFor: allGaps });
   expect(report.blockers).toHaveLength(256);
 });
+
+it.each(["workspace", "mode", "same boot linked create"] as const)(
+  "reports a guard candidate with conflicting scope without disclosing its original number (%s)",
+  (kind) => {
+    const { host, binding, agyLease, insert } = fixture();
+    const id =
+      kind === "same boot linked create"
+        ? insert(
+            {
+              operation: "create",
+              runtimeBootId: host.runtimeBootId,
+              nativeId: binding.nativeId,
+              agyCreateSessionId: "another-session",
+              agyLease: { ...agyLease, leaseEpoch: undefined },
+            },
+            null,
+            "create",
+          )
+        : insert(
+            kind === "workspace"
+              ? { workspaceId: "another-workspace" }
+              : { executionMode: "other-mode" },
+          );
+    expect(antigravityUpgradeBlocker(host, binding)).not.toBeNull();
+    const details = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: device });
+    expect(details.blockers).toMatchObject([{ attribution: "unverified", missing: allGaps }]);
+    expect(JSON.stringify(details)).not.toContain(id);
+  },
+);
+
+it.each(["leaseEpoch", "hostInstanceId"] as const)(
+  "keeps a second bound create with missing %s fenced in the same boot",
+  (missing) => {
+    const { host, binding, agyLease, insert } = fixture();
+    const evidence = {
+      operation: "create",
+      runtimeBootId: host.runtimeBootId,
+      nativeId: binding.nativeId,
+      agyCreateSessionId: binding.sessionId,
+    };
+    insert({ ...evidence, agyLease }, {}, "create");
+    const second = insert(
+      { ...evidence, agyLease: { ...agyLease, [missing]: undefined } },
+      null,
+      "create",
+    );
+    expect(antigravityUpgradeBlocker(host, binding)).toMatchObject({
+      reason: "first-write-unverified",
+      blockingRequestId: second,
+    });
+    const report = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: device });
+    expect(report.blockers).toMatchObject([{ attribution: "unverified" }]);
+    expect(JSON.stringify(report)).not.toContain(second);
+    expect(
+      antigravityUpgradeBlocker(host, {
+        ...binding,
+        sessionId: "unrelated",
+        nativeId: "unrelated-native",
+      }),
+    ).toBeNull();
+  },
+);

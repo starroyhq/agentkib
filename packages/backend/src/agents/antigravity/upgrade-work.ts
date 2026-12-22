@@ -10,36 +10,17 @@ import { hasWorkerTasksTable, isCurrentUnsentWorkerTask } from "../../orchestrat
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
+import { exactBindingLease, hasNativeWriteAnchor } from "./upgrade-command-proof";
 import {
-  exactBindingLease,
-  hasNativeWriteAnchor,
-  matchesBindingOrigin,
-} from "./upgrade-command-proof";
+  antigravityCommandCandidates,
+  readUpgradeCommandRecord as record,
+  type UpgradeCommandRow as CommandRow,
+} from "./upgrade-command-candidates";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
 
 type Host = { dataDir: string; runtimeBootId: string | undefined };
 
 type JsonRecord = Record<string, unknown>;
-type CommandRow = {
-  request_id: string;
-  session_id: string;
-  phase: string;
-  claim_version: number;
-  evidence: string | null;
-  result: string | null;
-};
-
-function record(value: string | null): JsonRecord | undefined {
-  if (!value) return;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as JsonRecord)
-      : undefined;
-  } catch {
-    return;
-  }
-}
 
 function isSettledWithoutWrite(result: JsonRecord | undefined) {
   return (
@@ -164,33 +145,6 @@ function validBindingEvidence(evidence: JsonRecord, binding: ManagedBinding) {
   );
 }
 
-function commandBindingCandidate(row: CommandRow, binding: ManagedBinding) {
-  const evidence = record(row.evidence);
-  const result = record(row.result);
-  const syntheticCreate = row.session_id.startsWith("antigravity-create:");
-  const linkedCreate =
-    syntheticCreate &&
-    (evidence?.agyCreateSessionId === binding.sessionId ||
-      result?.sessionId === binding.sessionId ||
-      matchesBindingOrigin(evidence, binding));
-  const workspaceCreate =
-    syntheticCreate &&
-    evidence?.operation === "create" &&
-    evidence.workspaceId === binding.workspaceId &&
-    evidence.agyCreateSessionId === undefined &&
-    result?.sessionId === undefined;
-  if (row.session_id !== binding.sessionId && !linkedCreate && !workspaceCreate) return;
-  const validScope =
-    evidence?.executionMode === EXECUTION_MODE &&
-    evidence.workspaceId === binding.workspaceId &&
-    (!linkedCreate || evidence.operation === "create");
-  return {
-    evidence: validScope ? evidence : undefined,
-    result,
-    linkedCreate,
-  };
-}
-
 function isUnattributedControlRefusal(
   row: CommandRow,
   evidence: JsonRecord,
@@ -220,16 +174,6 @@ function isUnlocatedCreateRefusal(
     evidence.cliDatabaseIdentity === undefined &&
     verifiedZeroWrite(row, evidence, result, undefined)
   );
-}
-
-function bindingCommands(database: DatabaseSync, binding: ManagedBinding) {
-  return database
-    .prepare(
-      `SELECT request_id, session_id, phase, claim_version, evidence, result
-         FROM managed_commands
-         WHERE session_id=? OR session_id LIKE 'antigravity-create:%'`,
-    )
-    .iterate(binding.sessionId) as Iterable<CommandRow>;
 }
 
 function isQueueBookkeeping(
@@ -362,18 +306,15 @@ export function antigravityUpgradeBlocker(
     const result = withManagedLedgerReader(
       host.dataDir,
       (database) => {
-        for (const row of bindingCommands(database, binding)) {
-          const matched = commandBindingCandidate(row, binding);
-          if (!matched) continue;
-          const { evidence, result, linkedCreate } = matched;
+        for (const {
+          row,
+          evidence,
+          result,
+          linkedCreate,
+          contradictoryCreate,
+        } of antigravityCommandCandidates(database, binding)) {
           // A native-identity link with conflicting textual identity must also block in this boot.
-          if (
-            linkedCreate &&
-            (!evidence ||
-              evidence.agyCreateSessionId !== binding.sessionId ||
-              (result?.sessionId !== undefined && result.sessionId !== binding.sessionId))
-          )
-            return commandBlocker(row, binding, "first-write-unverified");
+          if (contradictoryCreate) return commandBlocker(row, binding, "first-write-unverified");
           if (
             evidence?.runtimeBootId !== undefined &&
             evidence.runtimeBootId === host.runtimeBootId
@@ -453,17 +394,14 @@ export function antigravityResumeBlocker(
         let createdInThisBoot = false;
         let crossBootWork = false;
         if (ordinary) {
-          for (const row of bindingCommands(database, binding)) {
-            const candidate = commandBindingCandidate(row, binding);
-            if (!candidate) continue;
-            const { evidence, result, linkedCreate } = candidate;
-            if (
-              linkedCreate &&
-              (!evidence ||
-                evidence.agyCreateSessionId !== binding.sessionId ||
-                (result?.sessionId !== undefined && result.sessionId !== binding.sessionId))
-            )
-              return commandBlocker(row, binding, "first-write-unverified");
+          for (const {
+            row,
+            evidence,
+            result,
+            linkedCreate,
+            contradictoryCreate,
+          } of antigravityCommandCandidates(database, binding)) {
+            if (contradictoryCreate) return commandBlocker(row, binding, "first-write-unverified");
             if (
               evidence?.runtimeBootId !== undefined &&
               evidence.runtimeBootId === host.runtimeBootId
@@ -485,10 +423,14 @@ export function antigravityResumeBlocker(
           if (ordinary === "read") return { reason: "first-write-unverified" as const };
         }
         let originalSourceVerified = false;
-        for (const row of bindingCommands(database, binding)) {
-          const matched = commandBindingCandidate(row, binding);
-          if (!matched) continue;
-          const { evidence, result, linkedCreate } = matched;
+        for (const {
+          row,
+          evidence,
+          result,
+          linkedCreate,
+          contradictoryCreate,
+        } of antigravityCommandCandidates(database, binding)) {
+          if (contradictoryCreate) return commandBlocker(row, binding, "first-write-unverified");
           if (!evidence)
             return commandBlocker(
               row,

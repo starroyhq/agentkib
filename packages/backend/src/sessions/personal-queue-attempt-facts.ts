@@ -7,7 +7,6 @@ import {
 import {
   controlAttemptResult,
   hasControlAcceptanceCounterevidence,
-  hasControlRefusalCounterevidence,
   hasNativeWriteAnchor,
 } from "./control-attempt-facts";
 import {

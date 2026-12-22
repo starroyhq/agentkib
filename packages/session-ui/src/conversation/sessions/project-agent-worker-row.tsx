@@ -16,7 +16,7 @@ import {
   workerModelSummary,
   type ProjectAgentCopy,
 } from "../../project-agent-copy";
-import { projectAgentReasonPhrase } from "../../project-agent-reasons";
+import { projectAgentWorkerUnavailableText } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
 import { WorkerReviewBadge } from "./project-agent-review-loops";
 
@@ -247,6 +247,7 @@ export function ProjectAgentWorkerRow({
   copy,
   formatCatalogTime,
   reviewBadge,
+  recovery,
   showStop,
   stopDisabled,
   canEditRole,
@@ -270,6 +271,7 @@ export function ProjectAgentWorkerRow({
   copy: ProjectAgentCopy;
   formatCatalogTime: (value: string) => string;
   reviewBadge?: WorkerReviewBadgeModel;
+  recovery?: ReactNode;
   showStop: boolean;
   stopDisabled: boolean;
   canEditRole: boolean;
@@ -324,10 +326,7 @@ export function ProjectAgentWorkerRow({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hoverOpen]);
 
-  const workerUnavailable =
-    worker.eligibility && !worker.eligibility.availability.available
-      ? projectAgentReasonPhrase(locale, worker.eligibility.availability.reason)
-      : undefined;
+  const workerUnavailable = projectAgentWorkerUnavailableText(locale, worker);
   const executionLabel =
     worker.eligibility?.executionSide === "terminal"
       ? copy.executionTerminal
@@ -351,39 +350,37 @@ export function ProjectAgentWorkerRow({
   );
   const showHoverCard = hoverOpen && hasExtraDetails && !expanded && !menuOpen && !removing;
 
-  if (removing) {
-    return (
-      <div
-        data-operation-row=""
-        data-worker-remove-confirm={worker.sessionId}
-        className="grid gap-2.5 border-b border-destructive/30 bg-destructive/10 px-4 py-3 dark:bg-destructive/15"
-      >
-        <p className="text-xs leading-5 text-foreground">{copy.removeConfirm(worker.name)}</p>
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className={touchTarget}
-            disabled={busy}
-            onClick={onCancelRemove}
-          >
-            {copy.cancel}
-          </Button>
-          <Button
-            type="button"
-            variant="destructive"
-            size="sm"
-            className={touchTarget}
-            disabled={busy}
-            onClick={onConfirmRemove}
-          >
-            {copy.removeWorker}
-          </Button>
-        </div>
+  const confirmation = removing ? (
+    <div
+      data-operation-row=""
+      data-worker-remove-confirm={worker.sessionId}
+      className="grid gap-2.5 border-b border-destructive/30 bg-destructive/10 px-4 py-3 dark:bg-destructive/15"
+    >
+      <p className="text-xs leading-5 text-foreground">{copy.removeConfirm(worker.name)}</p>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className={touchTarget}
+          disabled={busy}
+          onClick={onCancelRemove}
+        >
+          {copy.cancel}
+        </Button>
+        <Button
+          type="button"
+          variant="destructive"
+          size="sm"
+          className={touchTarget}
+          disabled={busy}
+          onClick={onConfirmRemove}
+        >
+          {copy.removeWorker}
+        </Button>
       </div>
-    );
-  }
+    </div>
+  ) : null;
 
   const menuItems: SolidActionMenuItem[] = [
     ...(hasExtraDetails
@@ -534,9 +531,12 @@ export function ProjectAgentWorkerRow({
     );
   };
 
-  return (
+  // A pending recovery check still belongs to this assignment while confirmation is open.
+  const workerRow = (
     <div
       ref={rowRef}
+      hidden={removing}
+      inert={removing}
       role="button"
       tabIndex={0}
       data-operation-row=""
@@ -634,6 +634,12 @@ export function ProjectAgentWorkerRow({
         </div>
       )}
 
+      {recovery && (
+        <div className="mt-1.5 pl-[25px]" onClick={(event) => event.stopPropagation()}>
+          {recovery}
+        </div>
+      )}
+
       {expanded && hasExtraDetails && (
         <div
           data-worker-detail-panel={worker.sessionId}
@@ -682,5 +688,11 @@ export function ProjectAgentWorkerRow({
         </Tooltip.Root>
       )}
     </div>
+  );
+  return (
+    <>
+      {workerRow}
+      {confirmation}
+    </>
   );
 }

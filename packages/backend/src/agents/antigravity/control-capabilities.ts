@@ -160,3 +160,33 @@ export function projectAntigravityQuery(
     reason: live.reason,
   };
 }
+
+/** Catalog projection of the current managed transport, when it has attached. */
+export function antigravityContinuation<T extends { id: string }>(
+  session: T,
+  live: Record<string, unknown> | undefined,
+): T {
+  if (!live) return session;
+  const status =
+    live.status === "running"
+      ? "running"
+      : live.status === "waiting-approval"
+        ? "awaiting-approval"
+        : live.status === "outcome-unknown"
+          ? "outcome-unknown"
+          : "idle";
+  return {
+    ...session,
+    continuation: {
+      status,
+      executionLocation: "agentkib",
+      ownershipReason: null,
+      reason:
+        status === "outcome-unknown"
+          ? "control-outcome-unconfirmed"
+          : typeof live.reason === "string"
+            ? live.reason
+            : null,
+    },
+  };
+}

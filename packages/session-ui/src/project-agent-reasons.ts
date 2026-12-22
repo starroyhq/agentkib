@@ -6,6 +6,7 @@ import {
   REMOTE_ERROR_CONTRACT,
   type RemoteErrorCode,
   type RemoteErrorRetry,
+  type ProjectAgentState,
 } from "@agentkib/web-client";
 
 export type ProjectAgentLocale = "zh-CN" | "zh-Hant" | "ja-JP" | "en-US";
@@ -466,6 +467,20 @@ export function projectAgentReasonPhrase(
   if (!reason) return dict.unknown;
   const key = normalizeReasonKey(reason);
   return (key && dict[key]) ?? dict.unknown;
+}
+
+export function projectAgentWorkerUnavailableText(
+  locale: string,
+  worker?: Pick<ProjectAgentState["workers"][number], "status" | "stateReason" | "eligibility">,
+): string | undefined {
+  const availability = worker?.eligibility?.availability;
+  const reason =
+    availability?.available === false
+      ? availability.reason
+      : worker?.status === "unavailable"
+        ? worker.stateReason
+        : undefined;
+  return reason ? projectAgentReasonPhrase(locale, reason) : undefined;
 }
 
 export function projectAgentReasonRetry(

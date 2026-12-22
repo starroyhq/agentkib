@@ -2594,7 +2594,9 @@ export class OrchestrationService {
         );
       if (intent) return this.lanes.control(request, intent);
       if (operation === "send" && queuesFollowupsOnly)
-        return this.lanes.control(request, undefined, undefined, revalidate);
+        return remember.dispatch(() =>
+          this.lanes.control(request, undefined, undefined, revalidate),
+        );
       return this.lanes.control(request);
     });
     if (result.controlOutcome === "not-dispatched")

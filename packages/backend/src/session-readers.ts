@@ -155,6 +155,7 @@ export class SessionReaders {
   #subagents: SessionSubagents;
   #subagentCandidates = new Map<string, { at: number; candidates: CodexSubagentSource[] }>();
   #history = new Map<string, SessionHistoryProvider>();
+  #antigravityRuntimeBootId?: string;
   constructor(
     readonly store: Pick<SessionStore, "get" | "id" | "workspacePath" | "identitySalt"> &
       Partial<Pick<SessionStore, "nativeRefHint">>,
@@ -182,6 +183,7 @@ export class SessionReaders {
         dataDir: providerPolicy.dataDir,
         environment: env,
         launchRevision: () => providerPolicy.launchRevision("antigravity"),
+        runtimeBootId: () => this.#antigravityRuntimeBootId,
       },
       codex: this.#codex,
       claude: this.#claude,
@@ -289,6 +291,10 @@ export class SessionReaders {
   catalogListing(agent: SessionAgent, paths?: readonly string[]) {
     return this.#history.get(agent)?.catalogListing?.(paths);
   }
+  setAntigravityRuntimeBootId(bootId: string) {
+    this.#antigravityRuntimeBootId = bootId;
+  }
+
   reconcileAntigravitySharedLease() {
     if (this.providerPolicy)
       this.#antigravity.reconcileSharedLease(this.providerPolicy.dataDir, this.env);

@@ -129,6 +129,10 @@ import {
   projectAgentId,
   PROJECT_AGENT_LOCAL_OWNER,
 } from "./orchestration-request";
+import {
+  projectLocalWorkerRecovery,
+  recheckLocalWorker,
+} from "./orchestration/cold-worker-recovery";
 import { assignmentProjectLookup } from "./orchestration-assignment-project";
 import { parseDelegationAuthorizationSource } from "./local-runtime-trace";
 import { createRelayCsr } from "./relay-csr";
@@ -220,11 +224,7 @@ import {
   SessionCatalogRead,
 } from "./session-catalog-stream";
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
-import {
-  SessionSnapshotHistory,
-  snapshotHistoryFromNativePage,
-  snapshotHistoryFromPage,
-} from "./session-snapshot-history";
+import { SessionSnapshotHistory, snapshotHistoryFromNativePage } from "./session-snapshot-history";
 import {
   observeManagedCommandResolutions,
   retainManagedLedgerReaders,
@@ -2336,14 +2336,10 @@ export class TypeScriptBackend {
     }
   }
 
-  /** Marks indexed sessions that ran in a git worktree; the index itself stores only directories. */
-  #withWorktrees<T>(rows: T[]): T[] {
-    if (!this.#store) return rows;
-    return catalogCheckouts(this.#store, { ...process.env, ...this.environment }).sessions(rows);
-  }
-
   #withIndexedPins<T>(rows: T[]): Promise<T[]> {
-    const projected = this.#withWorktrees(rows);
+    const projected = this.#store
+      ? catalogCheckouts(this.#store, { ...process.env, ...this.environment }).sessions(rows)
+      : rows;
     return this.#withWebRead(() => this.#sessionPins?.project(projected) ?? projected);
   }
 
@@ -2351,7 +2347,9 @@ export class TypeScriptBackend {
     const orchestration = this.#orchestration;
     if (!orchestration) throw new Error(REMOTE_ERROR_CODES.orchestrationUnavailable);
     return scopedProjectAgentRequest(params, orchestration.assignmentAdmissions, (scope) =>
-      this.#executeLeadRequest(params, orchestration, scope),
+      params.operation === "lead-worker-recheck"
+        ? recheckLocalWorker(orchestration, scope, params.worker)
+        : this.#executeLeadRequest(params, orchestration, scope),
     );
   }
 
@@ -2494,15 +2492,14 @@ export class TypeScriptBackend {
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
     const eligibility = await orchestration.leadEligibility(sessionId, workspaceId);
-    return {
-      lead: await orchestration.overview(
-        sessionId,
-        workspaceId,
-        operation === "lead-status" ? authorizedLeadWorkspaces(params) : assignmentWorkspaces,
-      ),
-      capable: eligibility.availability.available,
-      eligibility,
-    };
+    const workspaces =
+      operation === "lead-status" ? authorizedLeadWorkspaces(params) : assignmentWorkspaces;
+    const overview = () => orchestration.overview(sessionId, workspaceId, workspaces);
+    const lead =
+      operation === "lead-status"
+        ? await projectLocalWorkerRecovery(orchestration, scope, overview)
+        : await overview();
+    return { lead, capable: eligibility.availability.available, eligibility };
   }
 
   #leadOwnTurn(sessionId: string, turnId: string) {
@@ -2670,6 +2667,12 @@ export class TypeScriptBackend {
           (
             this.#webRead?.antigravitySessionProvider() as AntigravitySessionProvider | undefined
           )?.workerReadSnapshot(id, workspaceId, limit),
+      },
+      workerRecovery: {
+        antigravity: (...args) =>
+          this.#withWebRead((owner) =>
+            owner.antigravitySessionProvider().recheckAssignedWorker(...args),
+          ),
       },
       sessionSettings: async (value) => (await this.#requestTypedSession(value, "worker")).result,
       sessionSettingsSummary: (id, source) =>

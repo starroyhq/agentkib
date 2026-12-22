@@ -37,7 +37,14 @@ import {
   type ProjectAgentRecoveryKind,
 } from "../../project-agent-reasons";
 import { useSessionPlatform } from "../../session-platform";
-import { quotaDelegationResumeUnavailable } from "../../session-provider";
+import {
+  ProjectAgentWorkerRecovery,
+  useProjectAgentRecoveryOrder,
+} from "../../project-agent-worker-recovery";
+import {
+  quotaDelegationResumeUnavailable,
+  sessionProviderControlsDisabled,
+} from "../../session-provider";
 import { useUserTodos } from "../../user-todo/use-user-todos";
 import { userTodoCopy } from "../../user-todo/user-todo-copy";
 import { UserTodoList } from "../../user-todo/user-todo-section";
@@ -64,6 +71,7 @@ type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
 export type ProjectAgentPanelClient = {
   projectAgent(sessionId: string): Promise<unknown>;
   manageProjectAgent(command: ProjectAgentCommand): Promise<unknown>;
+  recheckWorker?(sessionId: string, worker: string): Promise<unknown>;
   designateWithWorkspaceResume?(
     command: ProjectAgentCommand,
     tickets: WorkspaceResumeTickets,
@@ -266,6 +274,8 @@ export function ProjectAgentPanel({
   device,
   providerHandlesQuota = false,
   providerDisabled = false,
+  allowWorkerRecheck = false,
+  workerRecheckAccess,
   releaseOnly = false,
   sessions,
   workerAgent,
@@ -286,6 +296,8 @@ export function ProjectAgentPanel({
   device?: Access["device"];
   providerHandlesQuota?: boolean;
   providerDisabled?: boolean;
+  allowWorkerRecheck?: boolean;
+  workerRecheckAccess?: Pick<Access, "bootId" | "status" | "disabledSessionProviders">;
   /** Keep only the release control for an existing Lead whose provider is unsupported on this host. */
   releaseOnly?: boolean;
   /** Local catalog sessions used to resolve each Worker's Agent icon without extra protocol data. */
@@ -314,6 +326,16 @@ export function ProjectAgentPanel({
   const workerDisplayNames = useWorkerDisplayNames();
   const todosSummary = useUserTodos()?.summary;
   const [agent, setAgent] = useState<ProjectAgent | null>();
+  const [recoveryReadRevision, setRecoveryReadRevision] = useState(0);
+  const [recoveryStatus, setRecoveryStatus] = useState<{
+    scope: object;
+    revision: number;
+    agent: ProjectAgent;
+  }>();
+  const statusRequests = useRef({ delivered: 0, recoveryAfter: 0, refreshOnClose: false });
+  const { issue, withdraw, withdrawn } = useProjectAgentRecoveryOrder();
+  const currentStatusScope = useRef<object | undefined>(undefined);
+
   const [noticeClock, setNoticeClock] = useState<ProjectAgentNoticeClock>();
   const [leadEligibility, setLeadEligibility] = useState<ProjectAgentLeadEligibility>();
   // Whether the host lets this session lead; older hosts do not say, and it is offered.
@@ -382,12 +404,48 @@ export function ProjectAgentPanel({
     };
   }, [selected, providerDisabled, mayLead, designateWithResume]);
 
+  const recoveryAuthority = JSON.stringify([
+    selected,
+    allowWorkerRecheck,
+    device?.id,
+    device?.manage,
+    workerRecheckAccess?.bootId,
+    workerRecheckAccess?.status,
+  ]);
+  const recoveryScopeKey = JSON.stringify([
+    recoveryAuthority,
+    providerDisabled,
+    workerRecheckAccess?.disabledSessionProviders,
+  ]);
+  const recoveryScope = useMemo(
+    () => ({ key: recoveryScopeKey, authority: recoveryAuthority }),
+    [recoveryAuthority, recoveryScopeKey],
+  );
+  useLayoutEffect(() => {
+    currentStatusScope.current = recoveryScope;
+    return () => {
+      currentStatusScope.current = undefined;
+    };
+  }, [recoveryScope]);
+
   const refreshStatus = useCallback(
     (isCurrent: () => boolean = () => true) => {
       if (!selected) return;
+      const requests = statusRequests.current;
+      const revision = issue();
+      const deliver = () => {
+        if (
+          !isCurrent() ||
+          currentStatusScope.current !== recoveryScope ||
+          revision <= requests.delivered
+        )
+          return false;
+        requests.delivered = revision;
+        return true;
+      };
       void client.projectAgent(selected).then(
         (value) => {
-          if (!isCurrent()) return;
+          if (!deliver()) return;
           const hostTime =
             value && typeof value === "object" && "hostNow" in value ? value.hostNow : undefined;
           setNoticeClock(
@@ -395,20 +453,69 @@ export function ProjectAgentPanel({
               ? { hostTime, receivedAt: performance.now() }
               : undefined,
           );
+          const next = projectAgentOf(value);
+          setRecoveryStatus(
+            revision > requests.recoveryAfter && next?.sessionId === selected
+              ? { scope: recoveryScope, revision, agent: next }
+              : undefined,
+          );
           applyStatus(value);
         },
-        () => undefined,
+        () => {
+          if (deliver()) setRecoveryStatus(undefined);
+        },
       );
     },
-    [selected, client, applyStatus],
+    [selected, client, applyStatus, recoveryScope, issue],
   );
+
+  function enterRecoveryEditor() {
+    if (!allowWorkerRecheck || !agent?.workers.some((worker) => worker.recoveryRecheck === true))
+      return;
+    const requests = statusRequests.current;
+    requests.refreshOnClose = true;
+    requests.recoveryAfter = Infinity;
+    setRecoveryStatus(undefined);
+  }
+
+  const leaveRecoveryEditor = useCallback(() => {
+    const requests = statusRequests.current;
+    if (!requests.refreshOnClose) return;
+    requests.refreshOnClose = false;
+    requests.recoveryAfter = issue();
+    refreshStatus();
+  }, [issue, refreshStatus]);
 
   /** Resolves to whether the host did it; a refusal stays on screen with its reason. */
   async function run(params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean> {
     if (!selected) return false;
+    const revision = issue();
     setBusyOperation(params.operation);
     setFailure(null);
     const command = { ...params, sessionId: selected };
+    const removalTarget =
+      allowWorkerRecheck && params.operation === "remove-worker"
+        ? agent?.workers.find((worker) => worker.sessionId === params.worker)
+        : undefined;
+    const acceptCommandStatus = (value: unknown) => {
+      if (currentStatusScope.current !== recoveryScope) return;
+      const requests = statusRequests.current;
+      const superseded = revision <= requests.delivered;
+      if (
+        allowWorkerRecheck &&
+        (params.operation === "remove-worker" || params.operation === "release")
+      ) {
+        // A read started during the command could still describe the old membership.
+        requests.delivered = issue();
+        if (removalTarget) withdraw(recoveryScope, removalTarget, true);
+        setRecoveryStatus(undefined);
+        if (superseded) setRecoveryReadRevision((current) => current + 1);
+      } else if (!superseded) {
+        requests.delivered = revision;
+        setRecoveryStatus(undefined);
+      }
+      if (!superseded) applyStatus(value);
+    };
     try {
       if (
         params.operation === "designate" &&
@@ -423,15 +530,22 @@ export function ProjectAgentPanel({
           () => canConfirmDesignation.current,
         );
         if (!tickets || !canConfirmDesignation.current) return false;
-        applyStatus(await client.designateWithWorkspaceResume(command, tickets));
+        acceptCommandStatus(await client.designateWithWorkspaceResume(command, tickets));
       } else {
-        applyStatus(await client.manageProjectAgent(command));
+        acceptCommandStatus(await client.manageProjectAgent(command));
       }
       return true;
     } catch (error) {
       const parsed = extractProjectAgentFailure(error, locale);
       setFailure(parsed);
-      if (parsed.outcomeUnknown) refreshStatus();
+      if (
+        removalTarget &&
+        parsed.code === "worker-not-assigned" &&
+        currentStatusScope.current === recoveryScope
+      ) {
+        withdraw(recoveryScope, removalTarget, false);
+        refreshStatus();
+      } else if (parsed.outcomeUnknown) refreshStatus();
       return false;
     } finally {
       setBusyOperation(undefined);
@@ -449,25 +563,34 @@ export function ProjectAgentPanel({
       live = false;
       clearInterval(timer);
     };
-  }, [selected, releaseOnly, mayRelease, refreshStatus]);
+  }, [selected, releaseOnly, mayRelease, refreshStatus, recoveryReadRevision]);
 
   // Desktop only mounts this panel for a user with local manage access.
   const leadAvailable = leadEligibility ? leadEligibility.availability.available : capable;
   const designateBlocked = !mayLead || (!leadAvailable && !designateWithResume);
-  if (agent === undefined || !selected || (desktop && agent === null && !designateWithResume))
-    return null;
   const mayApprove = desktop || !!device?.approve;
   // Changing settings or resuming delegation takes the same permissions as setting it up.
   const mayTakeOver = desktop || (mayLead && (!agent?.scope.approvals?.length || mayApprove));
   const quotaResumeUnavailable =
     agent?.sessionId === selected && quotaDelegationResumeUnavailable(agent, providerHandlesQuota);
   const supportsRoleEditing =
-    agent !== null &&
+    !!agent &&
     (agent.roleChanges !== undefined || agent.workers.some((worker) => worker.role !== undefined));
   const editingRoleWorker = editingRoleWorkerId
     ? agent?.workers.find((worker) => worker.sessionId === editingRoleWorkerId)
     : undefined;
 
+  useLayoutEffect(() => {
+    if (
+      statusRequests.current.refreshOnClose &&
+      !form &&
+      !(editingRoleWorker && supportsRoleEditing)
+    )
+      leaveRecoveryEditor();
+  }, [form, editingRoleWorker, supportsRoleEditing, leaveRecoveryEditor]);
+
+  if (agent === undefined || !selected || (desktop && agent === null && !designateWithResume))
+    return null;
   const renderFailure = (currentFailure: ProjectAgentFailure | null) => {
     if (!currentFailure) return null;
     const resumeHandler =
@@ -797,6 +920,7 @@ export function ProjectAgentPanel({
             onSelect: () => {
               setFailure(null);
               setRemoving(null);
+              enterRecoveryEditor();
               setForm(formOf("update", agent.scope));
             },
           },
@@ -1027,6 +1151,21 @@ export function ProjectAgentPanel({
               busy || providerDisabled || (stopAction !== undefined && stopAction !== true);
             const resolvedAgent =
               workerAgent?.(worker.sessionId) ?? agentBySessionId.get(worker.sessionId);
+            const recheck =
+              desktop &&
+              allowWorkerRecheck &&
+              !providerDisabled &&
+              device?.manage !== false &&
+              (workerRecheckAccess?.status === undefined ||
+                workerRecheckAccess.status === "approved") &&
+              !sessionProviderControlsDisabled(workerRecheckAccess, resolvedAgent) &&
+              recoveryStatus?.scope === recoveryScope &&
+              recoveryStatus.agent === agent &&
+              !withdrawn(recoveryScope, worker, recoveryStatus.revision) &&
+              agent.sessionId === selected &&
+              worker.recoveryRecheck === true
+                ? client.recheckWorker
+                : undefined;
             return (
               <ProjectAgentWorkerRow
                 key={worker.sessionId}
@@ -1036,6 +1175,27 @@ export function ProjectAgentPanel({
                 copy={text}
                 formatCatalogTime={formatCatalogTime}
                 reviewBadge={reviewBadge}
+                recovery={
+                  recheck &&
+                  recoveryStatus && (
+                    <ProjectAgentWorkerRecovery
+                      locale={locale}
+                      evidence={worker.recoveryEvidence}
+                      action={{
+                        scope: JSON.stringify([
+                          recoveryScope,
+                          worker.sessionId,
+                          worker.recoveryScope,
+                        ]),
+                        snapshot: recoveryStatus.revision,
+                        issue,
+                        request: () => recheck(selected, worker.sessionId),
+                        withdraw: () => withdraw(recoveryScope, worker, false),
+                        refresh: () => setRecoveryReadRevision((revision) => revision + 1),
+                      }}
+                    />
+                  )
+                }
                 showStop={showStop}
                 stopDisabled={stopDisabled}
                 canEditRole={supportsRoleEditing && mayTakeOver}
@@ -1050,6 +1210,7 @@ export function ProjectAgentPanel({
                 onEditRole={() => {
                   setFailure(null);
                   setRemoving(null);
+                  enterRecoveryEditor();
                   setEditingRoleWorkerId(worker.sessionId);
                 }}
                 onRequestRemove={() => setRemoving(worker.sessionId)}

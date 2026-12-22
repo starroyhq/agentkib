@@ -17,6 +17,7 @@ import {
   reusableSharedSlot,
   type SharedSlotLeaseHandle,
 } from "../../sessions/shared-slot-leases";
+import { antigravitySlotRepairsSettled } from "../../sessions/worker-restart-budget";
 import {
   AcpUndispatchedError,
   type AcpEvent,
@@ -75,6 +76,7 @@ export type AntigravitySharedProcessHost = {
       onExit: () => boolean;
       signature: (outcome: "ready" | "failed" | "timeout", started: number) => void;
       ownLoginRelease: (release: () => void) => void;
+      beforeSpawn(): void;
     },
     beforeLoginRetirement: () => (() => void) | undefined,
   ): Promise<AntigravityAcp>;
@@ -89,6 +91,7 @@ type Attach = {
   mcpServers?: AcpMcpServer[];
   beforeDispatch?: () => void;
   onEvent: (event: AcpEvent) => void;
+  beforeStart?: () => void;
 };
 type HistoryTarget = Pick<Attach, "slotId" | "nativeId" | "workspace">;
 
@@ -123,6 +126,7 @@ type Connection = {
   earlyReplies: Map<AcpId, AcpEvent>;
   operations: number;
   onClosed: Set<() => void>;
+  ready: boolean;
   closing: boolean;
 };
 
@@ -263,7 +267,7 @@ export class AntigravitySharedProcess {
   }
 
   async connect(target: Attach) {
-    const connection = await this.#connection(target.slotId);
+    const connection = await this.#connection(target.slotId, target.beforeStart);
     if (target.slotId !== undefined && target.slotId !== connection.lease.slotId)
       throw unavailable();
     return this.#operation(connection, async () => {
@@ -279,12 +283,10 @@ export class AntigravitySharedProcess {
       };
       connection.refs.set(target.nativeId, reference);
       try {
-        const configuration = await this.#resume(
-          connection,
-          target.nativeId,
-          reference,
-          target.beforeDispatch,
-        );
+        const configuration = await this.#resume(connection, target.nativeId, reference, () => {
+          target.beforeDispatch?.();
+          this.#assertAttachmentLease(connection);
+        });
         return this.#reference(connection, target.nativeId, reference, configuration);
       } catch (error) {
         this.#forget(connection, target.nativeId, reference);
@@ -293,9 +295,33 @@ export class AntigravitySharedProcess {
     });
   }
 
+  /** Only a completed handshake with the exact persisted lease proves a hot connection. */
+  hasVerifiedTransport(slotId: string | null): boolean {
+    const current = this.#current;
+    return (
+      !!current?.ready &&
+      current.lease.slotId === slotId &&
+      !current.closing &&
+      current.client.transportOpen &&
+      withSharedSlotReader(this.options.dataDir, (database) =>
+        sharedSlotLeaseMatches(database, current.lease),
+      ) === true
+    );
+  }
+
+  #assertAttachmentLease(connection: Connection) {
+    try {
+      if (connection === this.#current && this.hasVerifiedTransport(connection.lease.slotId))
+        return;
+    } catch {
+      // Unavailable lease evidence leaves the old attachment fenced.
+    }
+    throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  }
+
   #readFlights = new Map<string, Promise<Record<string, unknown>[]>>();
 
-  history(target: HistoryTarget & { beforeDispatch: () => void }) {
+  history(target: HistoryTarget & { beforeDispatch: () => void; beforeStart?: () => void }) {
     const scoped = historyKey(target);
     const pending = this.#readFlights.get(scoped);
     // A coalesced reader must verify its own binding even when replay is
@@ -317,7 +343,7 @@ export class AntigravitySharedProcess {
   }
 
   async #readHistory(target: Parameters<AntigravitySharedProcess["history"]>[0]) {
-    const connection = await this.#connection(target.slotId);
+    const connection = await this.#connection(target.slotId, target.beforeStart);
     if (target.slotId !== connection.lease.slotId) throw unavailable();
     return this.#operation(connection, async () => {
       const resident = connection.refs.get(target.nativeId);
@@ -425,6 +451,10 @@ export class AntigravitySharedProcess {
     configuration: unknown,
     created = false,
   ) {
+    const checkLease = (verify?: () => void) => {
+      verify?.();
+      if (!created) this.#assertAttachmentLease(connection);
+    };
     const scoped = historyKey({
       nativeId: id,
       slotId: connection.lease.slotId,
@@ -511,7 +541,10 @@ export class AntigravitySharedProcess {
         this.#operation(connection, async () => {
           checked();
           if (reference.turnUncertain) throw unavailable();
-          return connection.client.prompt(id, input, verify);
+          return connection.client.prompt(id, input, (rpc) => {
+            if (!created) this.#assertAttachmentLease(connection);
+            verify?.(rpc);
+          });
         }),
       cancel: (verify?: () => void) =>
         this.#operation(connection, async () => {
@@ -523,7 +556,7 @@ export class AntigravitySharedProcess {
           checked();
           if (reference.turnUncertain) throw unavailable();
           return this.#request(connection, () =>
-            connection.client.setConfigOption(id, key, value, verify),
+            connection.client.setConfigOption(id, key, value, () => checkLease(verify)),
           );
         }),
       respondPermission: (
@@ -542,7 +575,11 @@ export class AntigravitySharedProcess {
           const receipt = await this.#request(connection, () =>
             connection.client.closeSession(
               id,
-              verify,
+              (deadline) => {
+                if (!created) this.#assertAttachmentLease(connection);
+                verify?.(deadline);
+                deadline();
+              },
               onLateReceipt &&
                 (() => {
                   releaseReference();
@@ -691,18 +728,24 @@ export class AntigravitySharedProcess {
     connection.client.shutdown();
   }
 
-  async #connection(expectedSlot?: string) {
+  async #connection(expectedSlot?: string, beforeStart?: () => void) {
     if (this.#stopping.signal.aborted) throw unavailable();
     if (this.#uncertain === "retirement")
       throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
     if (this.#uncertain === "cleanup") throw unavailable();
-    if (this.#starting) return this.#starting;
+    if (this.#starting) {
+      const connection = await this.#starting;
+      this.#assertAttachmentLease(connection);
+      return connection;
+    }
     if (this.#current) {
       if (this.#current.closing) throw new AntigravityDispatchRefusal("connection-closing");
       if (!this.#current.client.transportOpen) throw unavailable();
+      this.#assertAttachmentLease(this.#current);
       return this.#current;
     }
-    this.#starting = this.#start(expectedSlot);
+    beforeStart?.();
+    this.#starting = this.#start(expectedSlot, beforeStart);
     try {
       return await this.#starting;
     } finally {
@@ -710,7 +753,7 @@ export class AntigravitySharedProcess {
     }
   }
 
-  async #start(expectedSlot?: string): Promise<Connection> {
+  async #start(expectedSlot?: string, beforeStart?: () => void): Promise<Connection> {
     const { dataDir, authBase, bindingHostId, executable } = this.options;
     let unlock: (() => void) | undefined;
     let lease: SharedSlotLeaseHandle | undefined;
@@ -807,6 +850,22 @@ export class AntigravitySharedProcess {
       }
       const reusable = reusableSharedSlot(dataDir, authBase, bindingHostId);
       if (expectedSlot !== undefined && reusable !== expectedSlot) throw unavailable();
+      const verifySlotRepairs = () => {
+        if (!reusable) return;
+        // Opening the old slot can affect its other sessions before any target frame.
+        try {
+          if (antigravitySlotRepairsSettled(dataDir, reusable)) return;
+        } catch {
+          // Unreadable repair evidence cannot establish a clean slot.
+        }
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
+      };
+      const verifyStart = () => {
+        assertCurrent?.();
+        verifySlotRepairs();
+        beforeStart?.();
+      };
+      verifyStart();
       if (previous?.state === "intent")
         throw new AntigravityDispatchRefusal("slot-retirement-unconfirmed");
       if (previous?.process) {
@@ -850,19 +909,19 @@ export class AntigravitySharedProcess {
       if (ownership.ownershipExisted && !previous?.process)
         this.host.scanOwnership(authBase, executable);
       const slotId = reusable ?? randomUUID();
-      const reservation = beginSharedSlotLease(
-        dataDir,
-        {
-          authBase,
-          bindingHostId,
-          slotId,
-          hostInstanceId,
-        },
-        this.host.now(),
-      );
-      if (reservation.status !== "reserved") throw unavailable();
-      lease = reservation.lease;
-      this.#lastStart = this.host.now();
+      const attemptStarted = performance.now();
+      const reserveBeforeSpawn = () => {
+        this.#stopping.signal.throwIfAborted();
+        verifyStart();
+        const reservation = beginSharedSlotLease(
+          dataDir,
+          { authBase, bindingHostId, slotId, hostInstanceId },
+          this.host.now(),
+        );
+        if (reservation.status !== "reserved") throw unavailable();
+        lease = reservation.lease;
+        this.#lastStart = this.host.now();
+      };
       const client = await this.host.spawn(
         this.options,
         antigravitySharedSlotPath(dataDir, slotId),
@@ -871,32 +930,35 @@ export class AntigravitySharedProcess {
           signature: (outcome, started) =>
             traceAntigravitySharedProcess(
               { stage: "signature", outcome },
-              lease!.leaseEpoch,
+              (lastLease?.leaseEpoch ?? 0) + 1,
               started,
               cliVersion,
             ),
           ownLoginRelease: (release) => {
             releaseLogin = release;
           },
+          beforeSpawn: reserveBeforeSpawn,
         },
         this.beforeLoginRetirement,
       );
       childStarted = true;
+      const startedLease = lease as SharedSlotLeaseHandle | undefined;
+      if (exited || !startedLease) throw unavailable();
       traceAntigravitySharedProcess(
         { stage: "spawn", outcome: "ready" },
-        lease.leaseEpoch,
-        this.#lastStart,
+        startedLease.leaseEpoch,
+        attemptStarted,
         cliVersion,
       );
-      if (exited) throw unavailable();
       connection = {
-        lease,
+        lease: startedLease,
         client,
         refs: new Map(),
         waiting: new Map(),
         earlyReplies: new Map(),
         operations: 0,
         onClosed: new Set(),
+        ready: false,
         closing: false,
       };
       this.#current = connection;
@@ -910,7 +972,7 @@ export class AntigravitySharedProcess {
         observed.executable !== executable ||
         !activateSharedSlotLease(
           dataDir,
-          lease,
+          startedLease,
           {
             pid,
             pgid: observed.pgid,
@@ -923,17 +985,18 @@ export class AntigravitySharedProcess {
       leaseProcess = { pid, pgid: observed.pgid, startTime: observed.startTime };
       state = "active";
       this.#stopping.signal.throwIfAborted();
-      const ready = await client.initialize();
+      const ready = await client.initialize(verifyStart);
       const event = await client.nextEvent();
       if (event?.type !== "response" || event.id !== ready || event.error) throw unavailable();
       cliVersion = verifyAcpControlIdentity(event.result);
       traceAntigravitySharedProcess(
         { stage: "handshake", outcome: "ready" },
-        lease.leaseEpoch,
-        this.#lastStart,
+        startedLease.leaseEpoch,
+        attemptStarted,
         cliVersion,
       );
       if (!client.supportsSharedLifecycle()) throw unavailable();
+      connection.ready = true;
       void this.#readEvents(connection);
       return connection;
     } catch (error) {
@@ -941,7 +1004,7 @@ export class AntigravitySharedProcess {
       else if (!childStarted) settleExit();
       // Without positive exit evidence, this host keeps the root locked.
       else if (!exited) this.#uncertain = "retirement";
-      if (error instanceof AntigravityDispatchRefusal) throw error;
+      if (error instanceof AcpUndispatchedError) throw error;
       if (
         !unlock &&
         error instanceof Error &&

@@ -22,7 +22,11 @@ import { expect, it, vi, onTestFinished } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import { traceAntigravityFrame } from "../../../packages/backend/src/agents/antigravity/admission-trace";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
-import { AntigravityAcp } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import {
+  AcpUndispatchedError,
+  AntigravityAcp,
+} from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
@@ -42,6 +46,10 @@ import {
   withWorkerSendTrace,
 } from "../../../packages/backend/src/control-delivery-trace";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
+import {
+  projectLocalWorkerRecovery,
+  recheckLocalWorker,
+} from "../../../packages/backend/src/orchestration/cold-worker-recovery";
 import {
   localRuntimeTracePaths,
   parseLocalRuntimeTraceRow,
@@ -148,7 +156,9 @@ function fixture(
   let respond!: (value: unknown) => void;
   let launches = 0;
   let slotDir = "";
+  let beforeSpawn: (() => void) | undefined;
   let duringResume: ((id: string) => void) | undefined;
+  let refuseNew = false;
   let holdClose: ((release: () => void) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
   let storedReplyId: string | undefined;
@@ -206,6 +216,8 @@ function fixture(
         now: () => 1_797_000_000_000,
         wait: async () => {},
         async spawn(_options, slot, lifecycle) {
+          beforeSpawn?.();
+          lifecycle.beforeSpawn();
           launches++;
           closeOwner = lifecycle.onExit;
           slotDir = slot;
@@ -255,6 +267,11 @@ function fixture(
                   });
                   break;
                 case "session/new": {
+                  if (refuseNew) {
+                    refuseNew = false;
+                    respond({ id, error: { code: -32000n, message: "Synthetic login refusal" } });
+                    break;
+                  }
                   const sessionId = nextNativeId ?? randomUUID();
                   nextNativeId = undefined;
                   const trajectory = new DatabaseSync(
@@ -445,6 +462,9 @@ function fixture(
   return {
     create,
     restartHost,
+    refuseNextCreate() {
+      refuseNew = true;
+    },
     data,
     store,
     duringResume(callback: (id: string) => void) {
@@ -582,6 +602,9 @@ function fixture(
       retire?.();
     },
     confirmExit: () => closeOwner?.(),
+    duringSpawn: (run: () => void) => {
+      beforeSpawn = run;
+    },
     retireSlotLease() {
       const lease = readSharedSlotLease(data, path.join(home, ".gemini"));
       if (lease?.state !== "active") throw new Error("expected an active shared lease");
@@ -2069,7 +2092,12 @@ it("observes verified AGY history and only clears a stale read after all old com
   await f.finishTurn(sessionId);
   const data = f.web.dataDir;
   const before = f.writes.slice();
-  const evidence = { operation: "send", workspaceId };
+  const evidence = {
+    operation: "send",
+    workspaceId,
+    executionMode: "antigravity-acp-managed",
+    runtimeBootId: provider.host.runtimeBootId,
+  };
   const pending = [randomUUID(), randomUUID()];
   for (const requestId of pending) {
     expect(
@@ -3402,6 +3430,7 @@ async function assignedWorker(
   phase: AsyncLocalStorage<"initial-live" | "eligibility" | "control">,
   beforeControl?: () => void,
   authorId?: string,
+  web = f.web,
 ) {
   const lead = "fixture-lead";
   const session = (id: string) =>
@@ -3413,14 +3442,14 @@ async function assignedWorker(
   const role = projectAgentRoleAdapters({
     session,
     antigravityEnabled: true,
-    web: async (read) => read(f.web),
+    web: async (read) => read(web),
   });
   let traceId: string | undefined;
   const control = vi.fn<OrchestrationService["lanes"]["control"]>(
     (request, _intent, _interaction, beforeWorkerDispatch) => {
       beforeControl?.();
       return phase.run("control", () =>
-        f.web.managedControl(request, false, { delegated: true, beforeWorkerDispatch }),
+        web.managedControl(request, false, { delegated: true, beforeWorkerDispatch }),
       );
     },
   );
@@ -3436,9 +3465,10 @@ async function assignedWorker(
       events: async () => [],
       live: async (id, intent) => {
         if (id !== sessionId && id !== authorId) return { status: "idle", workspaceId };
-        if (intent !== "send") return f.live(id);
+        if (intent !== "send")
+          return web.request({ operation: "live", sessionId: id, experimentalEnabled: true });
         if (id === sessionId) traceId = currentWorkerSendRequestId() ?? traceId;
-        return phase.run("initial-live", () => f.web.projectAgentWorkerSendLive(id));
+        return phase.run("initial-live", () => web.projectAgentWorkerSendLive(id));
       },
       projectAgentRole: (id, who, snapshot, purpose) =>
         id === lead
@@ -5051,3 +5081,1163 @@ it("counts a prior explicit restart against automatic repair in the same window"
   });
   expect(f.writes.slice(start)).toEqual([]);
 });
+
+it.each(["cold send", "warm send", "warm settings", "warm second send"] as const)(
+  "allows same-workspace healthy controls after an unrelated settled create refusal (%s)",
+  async (scenario) => {
+    const f = fixture();
+    const refusedId = randomUUID();
+    f.refuseNextCreate();
+    expect(await f.create(refusedId)).toMatchObject({
+      accepted: false,
+      completed: false,
+      requestId: refusedId,
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.writes.map(({ method }) => method)).toEqual(["initialize", "session/new"]);
+    await f.web.closeAsync();
+    f.confirmExit();
+    const web = f.restartHost();
+    const provider = web.antigravitySessionProvider();
+    const create = () =>
+      web.sessionProviderCreate("antigravity", {
+        operation: "antigravity-create",
+        requestId: randomUUID(),
+        deviceId,
+        workspaceId,
+        prompt: "Synthetic healthy creation",
+      });
+    try {
+      const result = await create();
+      expect(result).toMatchObject({ accepted: true });
+      const sessionId = String(result.sessionId);
+      await f.finishTurn(sessionId);
+      expect(f.confirmExit()).toBe(true);
+      const neighbor = scenario.startsWith("warm") ? await create() : undefined;
+      const send = async (operation: "send" | "settings") => {
+        const live = (await web.request({
+          operation: "live",
+          sessionId,
+          experimentalEnabled: true,
+        })) as {
+          revision: number;
+          runtimeBootId: string;
+        };
+        return provider.control({
+          operation,
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          ...(operation === "send" ? { text: "Synthetic new turn" } : { model: "second" }),
+        });
+      };
+      const baseline = f.writes.length;
+      const operation =
+        scenario.endsWith("settings") || scenario.endsWith("second send") ? "settings" : "send";
+      expect(await send(operation)).toMatchObject({ accepted: true });
+      if (scenario.endsWith("second send"))
+        expect(await send("send")).toMatchObject({ accepted: true });
+      const prompts = f.writes
+        .slice(baseline)
+        .filter(
+          ({ method, params }) =>
+            method === "session/prompt" && params.sessionId === f.nativeId(sessionId),
+        );
+      expect(prompts).toHaveLength(scenario === "warm settings" ? 0 : 1);
+      if (prompts.length) await f.finishTurn(sessionId);
+      if (neighbor?.accepted) await f.finishTurn(String(neighbor.sessionId));
+    } finally {
+      await web.closeAsync();
+    }
+  },
+);
+
+const coldRecoveryContradictions = [
+  "create terminal",
+  "queue terminal",
+  "missing native",
+  "wrong slot and missing native",
+  "missing epoch",
+  "missing instance",
+  "unversioned claim",
+  "completed parent still has descendants",
+] as const;
+
+const ordinaryColdEntries = [
+  "cold settings read",
+  "cold settings write",
+  "cold send",
+  "cold legacy settings read",
+  "cold replaced database settings read",
+] as const;
+
+const reusedSlotEntries = [
+  "warm legacy settings read",
+  "warm legacy settings write",
+  "warm legacy send",
+  "warm replaced database settings read",
+  "warm replaced database settings write",
+  "warm replaced database send",
+] as const;
+
+const attributedCreateCases = [
+  "second create missing workspace",
+  "second create missing mode",
+  "second create wrong workspace",
+  "second create wrong mode",
+  "second zero write create missing mode",
+  "second create linked only by receipt",
+  "second create native match with null session",
+  "second create native match with empty session",
+  "second create native match with other session",
+] as const;
+
+it.each([
+  "verified",
+  "legacy send",
+  "replaced database",
+  "revoked lease",
+  ...coldRecoveryContradictions,
+  ...ordinaryColdEntries,
+  ...reusedSlotEntries,
+  ...attributedCreateCases,
+  "reattached replaced database settings read",
+  "reattached replaced database settings write",
+  "reattached replaced database send",
+] as const)(
+  "checks the original binding before resuming an assigned session without a prompt (%s)",
+  async (state) => {
+    const f = fixture();
+    const recoveryMayAttach = state === "verified" || state.startsWith("reattached ");
+    const nativeId = randomUUID();
+    f.reuseNextNativeId(nativeId);
+    const refusal = vi
+      .spyOn(AntigravityManagedRunner.prototype, "send")
+      .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
+    expect(await f.create()).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(refusal).toHaveBeenCalledOnce();
+    refusal.mockRestore();
+    const sessionId = f.store.sessions.id("antigravity", nativeId);
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("fixture binding missing");
+    const leadId = "fixture-p0-lead";
+    const oldRequestId = randomUUID();
+    const otherDeviceRequestId = randomUUID();
+    const orchestration = (web: WebReadRequests) => {
+      const provider = web.antigravitySessionProvider();
+      return new OrchestrationService(
+        f.data,
+        provider.host.runtimeBootId,
+        {
+          projectAgentPlatform: "darwin",
+          antigravityAcpEnabled: true,
+          workerReads: { antigravity: (...args) => provider.workerReadSnapshot(...args) },
+          workerRecovery: { antigravity: (...args) => provider.recheckAssignedWorker(...args) },
+          session: (id) =>
+            id === leadId
+              ? { workspaceId, agent: "codex", title: null }
+              : id === sessionId
+                ? { workspaceId, agent: "antigravity", title: null }
+                : null,
+          workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
+          managed: async () => true,
+          events: async () => [],
+          live: (id) => web.projectAgentWorkerSendLive(id),
+          control: (request, _intent, _interaction, verify) =>
+            web.managedControl(request, false, { delegated: true, beforeWorkerDispatch: verify }),
+          restart: (request, verify) =>
+            web.sessionProviders.restartWorker("antigravity", request, verify),
+        },
+        (id) => id === leadId,
+      );
+    };
+    const warm = orchestration(f.web);
+    try {
+      await warm.assignWorkers({ sessionId: leadId, deviceId, workspaceId, workers: [sessionId] });
+      warm.setWorkerRole(leadId, sessionId, { label: "Fixture role", description: "Synthetic" });
+      const live = await f.live(sessionId);
+      const queue = (operation: string, extra = {}) =>
+        f.web.managedControl({
+          operation,
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          ...extra,
+        });
+      expect(await queue("queue-pause")).toMatchObject({ accepted: true });
+      expect(await queue("queue-add", { text: "Keep this queued draft" })).toMatchObject({
+        accepted: true,
+      });
+      if (state === "legacy send") {
+        const runtimeBootId = f.web.antigravitySessionProvider().host.runtimeBootId;
+        for (const [requestId, origin] of [
+          [oldRequestId, "agentkib-local-owner"],
+          [otherDeviceRequestId, "other-device"],
+        ]) {
+          expect(
+            claimManagedCommand(f.data, requestId, sessionId, requestId, origin, {
+              operation: "send",
+              workspaceId,
+              runtimeBootId,
+              executionMode: "antigravity-acp-managed",
+            }),
+          ).toBeNull();
+          dispatchManagedCommand(f.data, requestId);
+          finishManagedCommand(f.data, requestId, {
+            requestId,
+            sessionId,
+            runtimeBootId,
+            accepted: true,
+            completed: false,
+          });
+        }
+      }
+    } finally {
+      await warm.close();
+      await f.web.closeAsync();
+    }
+    f.confirmExit();
+    const web = f.restartHost();
+    const cold = orchestration(web);
+    try {
+      const provider = web.antigravitySessionProvider();
+      expect(f.binding(sessionId)).toEqual(binding);
+      const queueRows = () => {
+        const db = openManagedLedger(f.data)!;
+        try {
+          return db.prepare("SELECT * FROM claude_host_states").all();
+        } finally {
+          db.close();
+        }
+      };
+      const beforeRead = queueRows();
+      const persistedRows = () => {
+        const db = openManagedLedger(f.data)!;
+        try {
+          return {
+            commands: db.prepare("SELECT * FROM managed_commands ORDER BY request_id").all(),
+            lead: db.prepare("SELECT * FROM orchestration_leads").all(),
+            queue: queueRows(),
+          };
+        } finally {
+          db.close();
+        }
+      };
+      const check = (owner = "agentkib-local-owner", worker = sessionId) =>
+        recheckLocalWorker(cold, { deviceId: owner, sessionId: leadId }, worker);
+      if (
+        state.includes("replaced database") &&
+        state !== "replaced database" &&
+        !state.startsWith("reattached ")
+      )
+        f.replaceTrajectory(nativeId);
+      if (state.includes("legacy") && state !== "legacy send") {
+        const db = openManagedLedger(f.data)!;
+        try {
+          db.prepare(`UPDATE managed_commands SET evidence=json_remove(evidence,
+            '$.agyCreateSessionId','$.agyLease','$.cliDatabaseIdentity','$.agyFirstPromptWritten','$.nativeId')
+            WHERE json_extract(evidence,'$.agyCreateSessionId')=?`).run(sessionId);
+        } finally {
+          db.close();
+        }
+      }
+      const checkOrdinaryEntrypoints = async () => {
+        const beforeOperations = persistedRows();
+        const frames = [...f.writes];
+        const launches = f.launches();
+        for (const outcome of await Promise.all([check(), check(), check()]))
+          expect(outcome).toMatchObject({
+            status: "blocked",
+            blocker: {
+              reason:
+                state.includes("legacy") || state.includes("replaced database")
+                  ? "first-write-unverified"
+                  : "slot-startup-unverified",
+            },
+          });
+        expect(f.writes).toEqual(frames);
+        expect(f.launches()).toBe(launches);
+        expect(persistedRows()).toEqual(beforeOperations);
+        const live = (await web.request({
+          operation: "live",
+          sessionId,
+          experimentalEnabled: true,
+        })) as {
+          revision: number;
+          runtimeBootId: string;
+        };
+        if (state.endsWith("settings write") || state.endsWith("send")) {
+          const changes = state.endsWith("settings write")
+            ? { operation: "settings", model: "second" }
+            : { operation: "send", text: "Must wait for startup evidence" };
+          const result = await provider.control({
+            ...changes,
+            sessionId,
+            deviceId,
+            requestId: randomUUID(),
+            runtimeBootId: live.runtimeBootId,
+            expectedRevision: live.revision,
+            experimentalEnabled: true,
+          });
+          if (state === "cold send") {
+            expect(result).toMatchObject({ accepted: true });
+            expect(
+              f.writes
+                .slice(frames.length)
+                .filter(
+                  ({ params, method }) =>
+                    params.sessionId === nativeId && method !== "session/set_config_option",
+                )
+                .map(({ method }) => method),
+            ).toEqual(["session/resume", "session/prompt"]);
+            expect(f.launches()).toBe(launches + 1);
+            expect(f.binding(sessionId)).toEqual(binding);
+            expect(queueRows()).toEqual(beforeRead);
+            await f.finishTurn(sessionId);
+            return;
+          }
+          expect(result).toMatchObject({ accepted: false, reason: "control-outcome-unconfirmed" });
+        } else {
+          expect(
+            await web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
+          ).toMatchObject({ available: false, reason: "control-outcome-unconfirmed" });
+          expect(persistedRows()).toEqual(beforeOperations);
+        }
+        expect(f.writes).toEqual(frames);
+        expect(f.launches()).toBe(launches);
+        expect(f.binding(sessionId)).toEqual(binding);
+      };
+      if (state.startsWith("cold ")) {
+        await checkOrdinaryEntrypoints();
+        return;
+      }
+      const diagnosticFrames = [...f.writes];
+      const beforeCheck = persistedRows();
+      if (state === "legacy send") {
+        const launches = f.launches();
+        await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+          "control-outcome-unconfirmed",
+        );
+        expect(f.writes).toEqual(diagnosticFrames);
+        expect(f.launches()).toBe(launches);
+        expect(persistedRows()).toEqual(beforeCheck);
+      }
+      await expect(check("paired-device")).rejects.toThrow("workspace_not_authorized");
+      await expect(check(undefined, randomUUID())).rejects.toThrow("worker-not-assigned");
+      const diagnostics = startLocalRuntimeDiagnostics(f.data);
+      const expected =
+        state === "legacy send"
+          ? {
+              reason: "old-binding-unverified",
+              blockingRequestId: oldRequestId,
+              outcomeUnconfirmed: true,
+            }
+          : state.startsWith("warm ")
+            ? { reason: "first-write-unverified" }
+            : { reason: "slot-startup-unverified" };
+      try {
+        const result = await check();
+        expect(result).toMatchObject({ status: "blocked", blocker: expected });
+        expect(await check()).toEqual(result);
+        if (state === "legacy send") {
+          expect(result).toMatchObject({
+            evidence: {
+              status: "readable",
+              blockers: expect.arrayContaining([
+                expect.objectContaining({
+                  acceptance: "accepted",
+                  receiptRequestId: oldRequestId,
+                  missing: expect.arrayContaining([
+                    "execution-identity",
+                    "descendant-write-rights",
+                    "resume-no-revival",
+                  ]),
+                }),
+              ]),
+            },
+          });
+          expect(JSON.stringify(result)).not.toContain(otherDeviceRequestId);
+        }
+      } finally {
+        await diagnostics.close();
+      }
+      const projected = await projectLocalWorkerRecovery(
+        cold,
+        { deviceId: "agentkib-local-owner", sessionId: leadId },
+        { workers: [{ sessionId, status: "unavailable" }] },
+      );
+      expect(projected?.workers).toMatchObject([
+        {
+          recoveryRecheck: true,
+          recoveryEvidence: { status: "blocked", blocker: { reason: expected.reason } },
+        },
+      ]);
+      if (state === "legacy send")
+        expect(projected?.workers).toMatchObject([
+          {
+            recoveryEvidence: {
+              blocker: { blockingRequestId: oldRequestId },
+              evidence: {
+                status: "readable",
+                blockers: [
+                  {
+                    acceptance: "accepted",
+                    receiptRequestId: oldRequestId,
+                    missing: expect.arrayContaining([
+                      "execution-identity",
+                      "parent-terminal",
+                      "descendant-write-rights",
+                      "startup-no-revival",
+                      "resume-no-revival",
+                    ]),
+                  },
+                ],
+                waitFor: expect.arrayContaining(["descendant-write-rights", "resume-no-revival"]),
+              },
+            },
+          },
+        ]);
+      expect(JSON.stringify(projected)).not.toContain(otherDeviceRequestId);
+      const remote = { workers: [{ sessionId, status: "unavailable" }] };
+      expect(
+        await projectLocalWorkerRecovery(
+          cold,
+          { deviceId: "paired-device", sessionId: leadId },
+          remote,
+        ),
+      ).toEqual(remote);
+      expect(
+        await projectLocalWorkerRecovery(
+          { registry: cold.registry, lanes: { ...cold.lanes, workerRecovery: undefined } },
+          { deviceId: "agentkib-local-owner", sessionId: leadId },
+          remote,
+        ),
+      ).toEqual(remote);
+      expect(f.writes).toEqual(diagnosticFrames);
+      expect(persistedRows()).toEqual(beforeCheck);
+      const trace = readFileSync(localRuntimeTracePaths(f.data)[0]!, "utf8");
+      expect(trace).not.toContain(oldRequestId);
+      expect(trace).not.toContain(sessionId);
+      expect(trace).not.toContain(f.data);
+      if (state === "legacy send") {
+        expect(trace).toContain(
+          `"blockingRequestFingerprint":"${controlRequestFingerprint(oldRequestId)}"`,
+        );
+      }
+      expect(trace).toContain(`"stage":"recovery-recheck","result":"${expected.reason}"`);
+      expect(provider.workerReadSnapshot(sessionId, workspaceId, 0)).toMatchObject({
+        sessionId,
+        workspaceId,
+        live: null,
+      });
+      const read = () =>
+        cold
+          .call(leadId, "worker_read", { worker: "worker-1" })
+          .then((res) => JSON.parse(res.text));
+      const frames = [...f.writes];
+      expect(await read()).toMatchObject({
+        status: "unavailable",
+        reason: "worker-state-unavailable",
+        role: { label: "Fixture role" },
+        queue: { paused: true },
+      });
+      expect(f.writes).toEqual(frames);
+      expect(queueRows()).toEqual(beforeRead);
+      await cold.catchUp();
+      expect(f.writes).toEqual(frames);
+      const peer = await web.sessionProviderCreate("antigravity", {
+        operation: "antigravity-create",
+        requestId: randomUUID(),
+        deviceId,
+        workspaceId,
+        prompt: "Independent synthetic neighbor",
+      });
+      expect(peer).toMatchObject({ accepted: true });
+      if (state.startsWith("warm ")) {
+        await checkOrdinaryEntrypoints();
+        await f.finishTurn(String(peer.sessionId));
+        return;
+      }
+      if (state.startsWith("second ")) {
+        const db = openManagedLedger(f.data)!;
+        try {
+          const original = db
+            .prepare(
+              "SELECT evidence FROM managed_commands WHERE json_extract(evidence,'$.agyCreateSessionId')=?",
+            )
+            .get(sessionId)!;
+          const evidence = JSON.parse(String(original.evidence));
+          if (state.endsWith("missing workspace")) delete evidence.workspaceId;
+          if (state.endsWith("missing mode")) delete evidence.executionMode;
+          if (state.endsWith("wrong workspace")) evidence.workspaceId = "another-workspace";
+          if (state.endsWith("wrong mode")) evidence.executionMode = "another-mode";
+          if (state.endsWith("with null session")) evidence.agyCreateSessionId = null;
+          if (state.endsWith("with empty session")) evidence.agyCreateSessionId = "";
+          if (state.endsWith("with other session")) evidence.agyCreateSessionId = peer.sessionId;
+          const linkedOnlyByReceipt = state === "second create linked only by receipt";
+          if (linkedOnlyByReceipt) {
+            delete evidence.agyCreateSessionId;
+            delete evidence.executionMode;
+          }
+          const requestId = randomUUID();
+          expect(
+            claimManagedCommand(
+              f.data,
+              requestId,
+              `antigravity-create:${requestId}`,
+              requestId,
+              deviceId,
+              evidence,
+            ),
+          ).toBeNull();
+          dispatchManagedCommand(f.data, requestId);
+          if (linkedOnlyByReceipt)
+            finishManagedCommand(f.data, requestId, {
+              requestId,
+              sessionId,
+              runtimeBootId: evidence.runtimeBootId,
+              accepted: true,
+              completed: false,
+            });
+          else if (state.startsWith("second zero write "))
+            finishManagedCommand(f.data, requestId, {
+              requestId,
+              runtimeBootId: evidence.runtimeBootId,
+              accepted: false,
+              completed: false,
+              controlOutcome: "not-dispatched",
+            });
+        } finally {
+          db.close();
+        }
+        const frames = [...f.writes];
+        const result = await check();
+        await cold.catchUp(Date.now() + 5_000);
+        expect(f.writes).toEqual(frames);
+        expect(result).toMatchObject({ status: "blocked" });
+        await f.finishTurn(String(peer.sessionId));
+        return;
+      }
+      const queueContents = () =>
+        queueRows().map(({ record }) => {
+          const { work, paused, reason } = JSON.parse(String(record));
+          return { work, paused, reason };
+        });
+      const queued = queueContents();
+      if (state === "replaced database") f.replaceTrajectory(nativeId);
+      if (state === "revoked lease") f.retireSlotLease();
+      if (state === "completed parent still has descendants") {
+        const db = openManagedLedger(f.data)!;
+        try {
+          const original = db
+            .prepare(
+              "SELECT evidence FROM managed_commands WHERE json_extract(evidence,'$.agyCreateSessionId')=?",
+            )
+            .get(sessionId)!;
+          const evidence = JSON.parse(String(original.evidence));
+          delete evidence.agyCreateSessionId;
+          delete evidence.agyFirstPromptWritten;
+          Object.assign(evidence, {
+            operation: "send",
+            agyPromptTerminal: { rpcId: "42", outcome: "completed", at: Date.now() },
+          });
+          expect(
+            claimManagedCommand(f.data, oldRequestId, sessionId, oldRequestId, deviceId, evidence),
+          ).toBeNull();
+          dispatchManagedCommand(f.data, oldRequestId);
+          finishManagedCommand(f.data, oldRequestId, {
+            requestId: oldRequestId,
+            sessionId,
+            runtimeBootId: evidence.runtimeBootId,
+            accepted: true,
+            completed: false,
+          });
+        } finally {
+          db.close();
+        }
+      }
+      if (
+        !recoveryMayAttach &&
+        state !== "legacy send" &&
+        state !== "replaced database" &&
+        state !== "revoked lease" &&
+        state !== "completed parent still has descendants"
+      ) {
+        const db = openManagedLedger(f.data)!;
+        try {
+          const op = state === "queue terminal" ? "queue-add" : "create";
+          const row = db
+            .prepare(`SELECT request_id, evidence, result FROM managed_commands
+            WHERE json_extract(evidence,'$.operation')=? AND
+              (session_id=? OR json_extract(evidence,'$.agyCreateSessionId')=?)`)
+            .get(op, sessionId, sessionId)!;
+          const evidence = JSON.parse(String(row.evidence));
+          const terminal = { rpcId: "42", outcome: "completed", at: Date.now() };
+          if (state === "create terminal" || state === "queue terminal")
+            evidence.agyPromptTerminal = terminal;
+          if (state === "missing native" || state === "wrong slot and missing native")
+            delete evidence.nativeId;
+          if (state === "wrong slot and missing native") evidence.agyLease.slotId = "other";
+          if (state === "missing epoch") delete evidence.agyLease.leaseEpoch;
+          if (state === "missing instance") delete evidence.agyLease.hostInstanceId;
+          db.prepare(
+            "UPDATE managed_commands SET evidence=?,claim_version=? WHERE request_id=?",
+          ).run(JSON.stringify(evidence), state === "unversioned claim" ? 0 : 1, row.request_id);
+        } finally {
+          db.close();
+        }
+      }
+      const residentFrames = [...f.writes];
+      const ordinaryControl = async (operation: "send" | "settings") => {
+        const live = (await web.request({
+          operation: "live",
+          sessionId,
+          experimentalEnabled: true,
+        })) as { revision: number; runtimeBootId: string };
+        return provider.control({
+          operation,
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          ...(operation === "send"
+            ? { text: "Independent new prompt with current authorization" }
+            : { model: "second" }),
+        });
+      };
+      const checked = persistedRows();
+      const result = await check();
+      if (recoveryMayAttach)
+        expect(result).toEqual({ status: "verified", attachment: "eligible-for-send" });
+      else expect(result).toMatchObject({ status: "blocked" });
+      await cold.catchUp(Date.now() + 5_000);
+      expect(f.writes).toEqual(residentFrames);
+      expect(persistedRows()).toEqual(checked);
+
+      if (!recoveryMayAttach) {
+        expect(await ordinaryControl("send")).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+        expect(f.writes).toEqual(residentFrames);
+        if (state !== "revoked lease") await f.finishTurn(String(peer.sessionId));
+        return;
+      }
+
+      // Only the independently authorized send can issue one resume and one prompt.
+      await f.finishTurn(String(peer.sessionId));
+      expect(await ordinaryControl("send")).toMatchObject({ accepted: true });
+      expect(
+        f.writes
+          .slice(residentFrames.length)
+          .filter(
+            ({ params, method }) =>
+              params.sessionId === nativeId &&
+              (method === "session/resume" || method === "session/prompt"),
+          )
+          .map(({ method }) => method),
+      ).toEqual(["session/resume", "session/prompt"]);
+      await f.finishTurn(sessionId);
+      expect(await check()).toEqual({ status: "verified", attachment: "resident" });
+      expect(f.binding(sessionId)).toEqual(binding);
+      expect(queueContents()).toEqual(queued);
+
+      if (state.startsWith("reattached ")) {
+        f.replaceTrajectory(nativeId);
+        const frames = [...f.writes];
+        if (state.endsWith("settings read")) {
+          expect(
+            await web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
+          ).toMatchObject({ available: false });
+        } else {
+          expect(await ordinaryControl(state.endsWith("send") ? "send" : "settings")).toMatchObject(
+            {
+              accepted: false,
+              controlOutcome: "not-dispatched",
+            },
+          );
+        }
+        expect(f.writes).toEqual(frames);
+      }
+    } finally {
+      await cold.close();
+      await web.closeAsync();
+    }
+  },
+);
+
+it("records an observed shared prompt terminal without rewriting the create or send receipt", async () => {
+  const f = fixture();
+  const createId = randomUUID();
+  const { sessionId } = await f.create(createId);
+  const read = (id: string) => {
+    const db = openManagedLedger(f.data)!;
+    try {
+      const row = db
+        .prepare("SELECT evidence,result FROM managed_commands WHERE request_id=?")
+        .get(id)!;
+      return {
+        evidence: JSON.parse(row.evidence as string),
+        result: JSON.parse(row.result as string),
+      };
+    } finally {
+      db.close();
+    }
+  };
+  const createReceipt = read(createId).result;
+  expect(read(createId).evidence.agyPromptTerminal).toBeUndefined();
+  await f.finishTurn(sessionId);
+  expect(read(createId)).toMatchObject({
+    evidence: { agyPromptTerminal: { outcome: "completed", rpcId: expect.any(String) } },
+    result: createReceipt,
+  });
+  const live = await f.live(sessionId);
+  const request = {
+    operation: "send",
+    sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "Synthetic second turn",
+  };
+  const provider = f.web.antigravitySessionProvider();
+  const accepted = await provider.control(request);
+  expect(accepted).toMatchObject({ accepted: true, completed: false });
+  const sendReceipt = read(request.requestId).result;
+  expect(read(request.requestId).evidence.agyPromptTerminal).toBeUndefined();
+  await f.finishTurn(sessionId, "refusal");
+  expect(read(request.requestId)).toMatchObject({
+    evidence: { agyPromptTerminal: { outcome: "refusal", rpcId: expect.any(String) } },
+    result: sendReceipt,
+  });
+  expect(await provider.control(request)).toEqual(accepted);
+});
+
+it.each([
+  "single cold",
+  "first cold",
+  "second cold",
+  "second warm",
+  "first after warm read",
+] as const)("keeps healthy shared history equivalent to main (%s)", async (scenario) => {
+  const f = fixture();
+  const first = await f.create();
+  expect(first.accepted).toBe(true);
+  const a = String(first.sessionId);
+  await f.finishTurn(a);
+  const b = scenario === "single cold" ? a : String((await f.create()).sessionId);
+  if (b !== a) await f.finishTurn(b);
+  const target = scenario.startsWith("second") ? b : a;
+  if (scenario === "first after warm read")
+    await f.readers.events({ sessionId: target, limit: 10 });
+  const cold = scenario !== "second warm";
+  if (cold) expect(f.confirmExit()).toBe(true);
+  const start = f.writes.length;
+  const launches = f.launches();
+  await expect(f.readers.events({ sessionId: target, limit: 10 })).resolves.toMatchObject({
+    events: [{ kind: "agent-message", content: "Stored shared reply" }],
+  });
+  expect(f.launches() - launches).toBe(cold ? 1 : 0);
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual(
+    cold
+      ? ["initialize", "session/load", "session/close"]
+      : ["session/close", "session/load", "session/close", "session/resume"],
+  );
+});
+
+it.each([
+  "cold dispatch",
+  "warm dispatch",
+  "withdrawn during admission",
+  "withdrawn before spawn",
+  "withdrawn before initialize",
+  "close after first",
+  "append after first",
+  "replace after first",
+  "unlocated history",
+  "unlocated settings",
+  "unlocated dispatch",
+  "unlocated after replacement",
+  "other pending task",
+] as const)(
+  "checks proof and current authorization independently on a shared slot (%s)",
+  async (scenario) => {
+    const f = fixture();
+    const native = randomUUID();
+    const sessionId = f.store.sessions.id("antigravity", native);
+    f.reuseNextNativeId(native);
+    const writer = vi.mocked(f.readers.antigravityWriter.sharedRefusal);
+    const unlocated = scenario.startsWith("unlocated");
+    if (unlocated) {
+      writer.mockImplementation(async () =>
+        f.binding(sessionId).status === "active" ? "session-open-elsewhere" : null,
+      );
+    } else {
+      const send = AntigravityManagedRunner.prototype.send;
+      vi.spyOn(AntigravityManagedRunner.prototype, "send").mockImplementationOnce(function (
+        ...args
+      ) {
+        f.appendTrajectory(native);
+        return send.apply(this, args);
+      });
+    }
+    expect(await f.create()).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(f.writes.map(({ method }) => method)).not.toContain("session/prompt");
+    expect(f.binding(sessionId).status).toBe("active");
+    writer.mockResolvedValue(null);
+    await f.web.closeAsync();
+    f.confirmExit();
+    const web = f.restartHost();
+    onTestFinished(() => web.closeAsync());
+    const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
+    const worker = await assignedWorker(f, sessionId, phase, undefined, undefined, web);
+    const lead = "fixture-lead";
+    worker.service.setWorkerRole(lead, sessionId, {
+      label: "Synthetic",
+      description: "Fixture role",
+    });
+    let peer: string | undefined;
+    if (scenario === "warm dispatch") {
+      const created = await web.sessionProviderCreate("antigravity", {
+        operation: "antigravity-create",
+        requestId: randomUUID(),
+        deviceId,
+        workspaceId,
+        prompt: "Neighbor",
+      });
+      expect(created.accepted).toBe(true);
+      peer = String(created.sessionId);
+    }
+    if (scenario === "withdrawn during admission") {
+      writer.mockImplementation(async () => {
+        if (
+          phase.getStore() === "control" &&
+          worker.service.registry.observeLead(lead)?.lanes.length
+        )
+          worker.service.removeWorker(lead, sessionId);
+        return null;
+      });
+    }
+    const leases = () => {
+      const db = openManagedLedger(f.data)!;
+      try {
+        return db.prepare("SELECT * FROM managed_shared_slot_leases").all();
+      } finally {
+        db.close();
+      }
+    };
+    const initialLeases = leases();
+    if (scenario === "withdrawn before spawn")
+      f.duringSpawn(() => worker.service.removeWorker(lead, sessionId));
+    if (scenario === "withdrawn before initialize") {
+      const initialize = AntigravityAcp.prototype.initialize;
+      const launches = f.launches();
+      const frames = f.writes.length;
+      vi.spyOn(AntigravityAcp.prototype, "initialize").mockImplementationOnce(function (...args) {
+        expect(f.launches() - launches).toBe(1);
+        expect(f.writes.slice(frames)).toEqual([]);
+        worker.service.removeWorker(lead, sessionId);
+        return initialize.apply(this, args);
+      });
+    }
+    if (scenario === "other pending task") {
+      const lane = worker.service.status(lead).lanes[0]!;
+      worker.service.registry.rememberWorkerTask(lead, lane.id, randomUUID());
+    }
+    if (scenario === "unlocated after replacement") f.replaceTrajectory(native);
+    if (scenario.endsWith("after first")) {
+      expect(await worker.send()).toMatchObject({ accepted: true });
+      await f.finishTurn(sessionId);
+      if (scenario.startsWith("close")) expect(f.confirmExit()).toBe(true);
+      else if (scenario.startsWith("append")) f.appendTrajectory(native);
+      else f.replaceTrajectory(native);
+    }
+    const start = f.writes.length;
+    const launches = f.launches();
+    if (scenario === "unlocated history") {
+      await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+        "control-outcome-unconfirmed",
+      );
+    } else if (scenario === "unlocated settings") {
+      expect(
+        await web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
+      ).toMatchObject({ available: false, reason: "control-outcome-unconfirmed" });
+    } else {
+      const reply = await worker.send();
+      const refused =
+        unlocated ||
+        [
+          "withdrawn during admission",
+          "withdrawn before spawn",
+          "withdrawn before initialize",
+          "replace after first",
+          "other pending task",
+        ].includes(scenario);
+      if (!refused) {
+        expect(reply).toMatchObject({ accepted: true });
+        expect(
+          f.writes.slice(start).filter(({ method }) => method === "session/prompt"),
+        ).toHaveLength(1);
+        await f.finishTurn(sessionId);
+      } else {
+        expect(reply).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        if (scenario.startsWith("withdrawn")) {
+          expect(reply.reason).toBe("worker-not-assigned");
+          if (scenario !== "withdrawn before initialize") expect(leases()).toEqual(initialLeases);
+        }
+      }
+    }
+    if (
+      unlocated ||
+      [
+        "withdrawn during admission",
+        "withdrawn before spawn",
+        "replace after first",
+        "other pending task",
+      ].includes(scenario)
+    ) {
+      expect(f.launches()).toBe(launches);
+      expect(f.writes.slice(start)).toEqual([]);
+    }
+    if (scenario === "withdrawn before initialize") {
+      expect(f.launches() - launches).toBe(1);
+      expect(f.writes.slice(start)).toEqual([]);
+      expect(f.confirmExit()).toBe(true);
+      expect(leases()).toMatchObject([{ state: "retired" }]);
+    }
+    if (peer) await f.finishTurn(peer);
+  },
+);
+
+function sharedSlotRows(f: ReturnType<typeof fixture>) {
+  const db = openManagedLedger(f.data)!;
+  try {
+    return {
+      leases: db.prepare("SELECT * FROM managed_shared_slot_leases").all(),
+      repairs: db.prepare("SELECT * FROM managed_antigravity_repairs_v1 ORDER BY id").all(),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+async function sendSharedFixture(web: WebReadRequests, sessionId: string) {
+  const live = await web.request({ operation: "live", sessionId, experimentalEnabled: true });
+  return web.managedControl({
+    operation: "send",
+    sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "Independent synthetic turn",
+  });
+}
+
+const sharedSlotColdCases = (["history", "send", "worker send"] as const).flatMap((operation) =>
+  (["closing", "attaching", "settled"] as const).map((repair) => ({ operation, repair })),
+);
+
+it.each([
+  ...sharedSlotColdCases,
+  { operation: "create", repair: "closing" },
+  { operation: "other slot history", repair: "settled" },
+  { operation: "warm history", repair: "closing" },
+  { operation: "warm send", repair: "closing" },
+  { operation: "warm worker send", repair: "closing" },
+  { operation: "repair appears before reservation", repair: "settled" },
+  { operation: "repair appears after spawn", repair: "settled" },
+] as const)(
+  "applies the physical slot repair fence only before reopening ($operation / $repair)",
+  async ({ operation, repair }) => {
+    const f = fixture();
+    const leadSend = operation.endsWith("worker send");
+    const aNative = randomUUID();
+    f.reuseNextNativeId(aNative);
+    if (leadSend) {
+      const send = AntigravityManagedRunner.prototype.send;
+      vi.spyOn(AntigravityManagedRunner.prototype, "send").mockImplementationOnce(function (
+        ...args
+      ) {
+        f.appendTrajectory(aNative);
+        return send.apply(this, args);
+      });
+    }
+    const created = await f.create();
+    const a = f.sessionForNative(aNative);
+    expect(created.accepted).toBe(!leadSend);
+    if (!leadSend) await f.finishTurn(a);
+    let web = f.web;
+    if (leadSend) {
+      await web.closeAsync();
+      expect(f.confirmExit()).toBe(true);
+      web = f.restartHost();
+      onTestFinished(() => web.closeAsync());
+    }
+    const create = () =>
+      web.sessionProviderCreate("antigravity", {
+        operation: "antigravity-create",
+        workspaceId,
+        deviceId,
+        requestId: randomUUID(),
+        prompt: "Synthetic neighbor",
+        model: "synthetic",
+        effort: "low",
+      });
+    const neighbor = await create();
+    expect(neighbor.accepted).toBe(true);
+    const b = String(neighbor.sessionId);
+    await f.finishTurn(b);
+    const worker = leadSend
+      ? await assignedWorker(f, a, new AsyncLocalStorage(), undefined, undefined, web)
+      : undefined;
+    if (worker)
+      worker.service.setWorkerRole("fixture-lead", a, {
+        label: "Synthetic",
+        description: "Fixture role",
+      });
+    f.appendTrajectory(f.nativeId(b));
+    const warm = operation.startsWith("warm ");
+    if (repair === "attaching")
+      f.duringResume((id) => {
+        if (id === f.nativeId(b)) {
+          expect(sharedSlotRows(f).repairs).toMatchObject([{ session_id: b, state: "attaching" }]);
+          expect(f.confirmExit()).toBe(true);
+        }
+      });
+    const closing = f.holdNextClose();
+    const pending = sendSharedFixture(web, b);
+    const release = await closing;
+    expect(sharedSlotRows(f).repairs).toMatchObject([{ session_id: b, state: "closing" }]);
+    try {
+      if (!warm) {
+        if (repair === "closing") expect(f.confirmExit()).toBe(true);
+        else release();
+        expect(await pending).toMatchObject({ accepted: repair === "settled" });
+        if (repair === "settled") {
+          await f.finishTurn(b);
+          expect(f.confirmExit()).toBe(true);
+        }
+      }
+      if (operation === "other slot history") {
+        const db = openManagedLedger(f.data)!;
+        try {
+          expect(
+            db
+              .prepare(
+                "INSERT INTO managed_antigravity_repairs_v1 " +
+                  "SELECT ?,?, ?, binding_host_id,binding_created_at,?,lease_epoch," +
+                  "host_instance_id,attempted_at,'closing' FROM managed_antigravity_repairs_v1 WHERE session_id=?",
+              )
+              .run(randomUUID(), randomUUID(), randomUUID(), randomUUID(), b).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+      }
+      const before = sharedSlotRows(f);
+      expect(before.repairs).toContainEqual(
+        expect.objectContaining({ session_id: b, state: repair }),
+      );
+      const start = f.writes.length;
+      const launches = f.launches();
+      const history = operation.endsWith("history");
+      const afterSpawn = operation === "repair appears after spawn";
+      const beforeReservation = operation === "repair appears before reservation";
+      const exposePendingRepair = () => {
+        const db = openManagedLedger(f.data)!;
+        try {
+          expect(
+            db
+              .prepare(
+                "UPDATE managed_antigravity_repairs_v1 SET state='attaching' WHERE session_id=?",
+              )
+              .run(b).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+      };
+      if (beforeReservation) f.duringSpawn(exposePendingRepair);
+      if (afterSpawn) {
+        const initialize = AntigravityAcp.prototype.initialize;
+        vi.spyOn(AntigravityAcp.prototype, "initialize").mockImplementationOnce(function (...args) {
+          expect(f.launches() - launches).toBe(1);
+          expect(f.writes.slice(start)).toEqual([]);
+          exposePendingRepair();
+          return initialize.apply(this, args);
+        });
+      }
+      const blocked = !warm && (repair !== "settled" || beforeReservation || afterSpawn);
+      if (history) {
+        const result = f.readers.events({ sessionId: a, limit: 10 });
+        if (blocked) await expect(result).rejects.toThrow("control-outcome-unconfirmed");
+        else
+          await expect(result).resolves.toMatchObject({
+            events: [{ content: "Stored shared reply" }],
+          });
+      } else {
+        const result = await (worker
+          ? worker.send()
+          : operation === "create"
+            ? create()
+            : sendSharedFixture(web, a));
+        if (blocked)
+          expect(result).toMatchObject({
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "control-outcome-unconfirmed",
+          });
+        else {
+          expect(result).toMatchObject({ accepted: true });
+          await f.finishTurn(a);
+        }
+      }
+      expect(f.launches() - launches).toBe(warm || (blocked && !afterSpawn) ? 0 : 1);
+      const methods = f.writes.slice(start).map(({ method }) => method);
+      if (blocked) expect(methods).toEqual([]);
+      else if (history)
+        expect(methods).toEqual(
+          warm
+            ? ["session/close", "session/load", "session/close", "session/resume"]
+            : ["initialize", "session/load", "session/close"],
+        );
+      else
+        expect(methods).toEqual(
+          warm && !leadSend
+            ? ["session/prompt"]
+            : [
+                ...(!warm ? ["initialize"] : []),
+                "session/resume",
+                "session/set_config_option",
+                "session/set_config_option",
+                "session/prompt",
+              ],
+        );
+      if (beforeReservation || afterSpawn)
+        expect(sharedSlotRows(f).repairs).toMatchObject([{ session_id: b, state: "attaching" }]);
+      else expect(sharedSlotRows(f).repairs).toEqual(before.repairs);
+      if (warm || (blocked && !afterSpawn)) expect(sharedSlotRows(f).leases).toEqual(before.leases);
+      if (afterSpawn) {
+        expect(f.confirmExit()).toBe(true);
+        expect(sharedSlotRows(f).leases).toMatchObject([{ state: "retired" }]);
+      }
+    } finally {
+      if (warm) {
+        release();
+        if ((await pending).accepted) await f.finishTurn(b);
+      }
+    }
+  },
+);

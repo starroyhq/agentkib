@@ -48,6 +48,7 @@ import { sanitizeHandoffExport } from "../../session-handoff";
 import { antigravityAcpArgs, boundAntigravityHistoryRecovery } from "./antigravity-sessions";
 import { createContextUsageGeneration, projectContextUsage } from "../../context-usage";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
+import type { AntigravityPromptTerminal } from "./prompt-terminal";
 
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
@@ -77,6 +78,7 @@ type ReportableSend = {
   requestId: string;
   accepted: Promise<boolean>;
   onNativeUserMessage?: (id: string) => void;
+  onNativeTerminal?: (terminal: AntigravityPromptTerminal) => void;
 };
 type AntigravityTurnObserver = {
   started?(requestId: string): void;
@@ -95,6 +97,7 @@ export type AntigravityAttachOptions = {
   verifyManagedWrite?(operation: "attach" | "settings"): void;
   lease?: { transfer(): void; release(): void };
   shared?: { owner: AntigravitySharedProcess; slotId?: string };
+  beforeSharedStart?(): void;
   /** The Project Agent MCP tools registered for this session, if any. */
   leadTools?: LeadToolRegistration;
   /** Start a new session with `session/new` instead of resuming one. */
@@ -326,7 +329,12 @@ export class AntigravityManagedRunner {
     const attached = await (
       options.create
         ? shared.owner.create(target)
-        : shared.owner.connect({ ...target, nativeId, slotId: shared.slotId })
+        : shared.owner.connect({
+            ...target,
+            nativeId,
+            slotId: shared.slotId,
+            beforeStart: options.beforeSharedStart,
+          })
     ).catch((error: unknown) => {
       const code = (error as { code?: unknown })?.code;
       const reason =
@@ -1124,9 +1132,12 @@ export class AntigravityManagedRunner {
           const replyText = Array.from(this.#messageText.values()).at(-1) ?? null;
           const terminalOutcome = outcome,
             endedAt = Date.now();
+          const terminalId = this.#completedTurn;
           const nativeUserMessage = turn.prompt?.match();
           void turn.accepted.then(async (accepted) => {
             if (!accepted) return;
+            if (terminalId)
+              turn.onNativeTerminal?.({ rpcId: terminalId, outcome: terminalOutcome, at: endedAt });
             if (nativeUserMessage)
               turn.onNativeUserMessage?.(antigravityAcpReportProof(nativeUserMessage));
             if (replyText !== null && observer)

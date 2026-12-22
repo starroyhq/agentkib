@@ -35,6 +35,12 @@ export function markUserTodoSourceDeleted(database: DatabaseSync, sessionId: str
 
 /** A directory miss alone may be due to indexing, a provider switch or unavailable storage. */
 export function resolvedLeadDeletions(database: DatabaseSync, candidates: LeadGeneration[]) {
+  if (
+    !database
+      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_commands'")
+      .get()
+  )
+    return new Set<string>();
   // Compatibility: Older delete receipts have no lead generation and cannot prove which role ended.
   // Compatibility: Successful Codex deletes can omit the control outcome.
   const rows = database

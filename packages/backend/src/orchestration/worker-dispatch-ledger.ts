@@ -15,7 +15,7 @@ import {
   withManagedLedgerReader,
 } from "../managed-ledger";
 import type { Lane, LaneAgent, Lead, LeadRegistry } from "../orchestration-registry";
-import { hasWorkerTasksTable } from "../orchestration-turn-sources";
+import { hasWorkerTasksTable, withUnsentWorkerTask } from "../orchestration-turn-sources";
 import { isObject } from "../orchestration-worker-state";
 import type { WorkerRoleDelivery } from "./worker-role-delivery";
 import {
@@ -560,11 +560,12 @@ export class WorkerDispatchLedger {
     bodyLength: number,
     delivery: WorkerRoleDelivery | undefined,
     revalidateReview?: () => void,
-  ): (() => void) | undefined {
+  ) {
     const source = revalidateReview ? "host-forwarded" : "worker-send";
+    let fresh: boolean;
     try {
       revalidateReview?.();
-      this.registry.rememberWorkerTask(
+      fresh = this.registry.rememberWorkerTask(
         lead.sessionId,
         worker.id,
         request.requestId,
@@ -575,7 +576,23 @@ export class WorkerDispatchLedger {
     } catch {
       return undefined;
     }
-    return () => this.#remember(lead, worker, request, title, bodyLength, source);
+    const remember = () => this.#remember(lead, worker, request, title, bodyLength, source);
+    return Object.assign(remember, {
+      dispatch: (run: () => Promise<unknown>) =>
+        fresh
+          ? withUnsentWorkerTask(
+              {
+                requestId: request.requestId,
+                leadId: lead.sessionId,
+                laneId: worker.id,
+                sessionId: worker.sessionId,
+                workspaceId: worker.workspaceId,
+                source,
+              },
+              run,
+            )
+          : run(),
+    });
   }
 
   #remember(

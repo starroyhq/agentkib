@@ -476,7 +476,7 @@ export class AntigravityAcp {
   get sharedNeedsIdleRecycle(): boolean {
     return this.#shared?.needsIdleRecycle === true;
   }
-  initialize(): Promise<AcpId> {
+  initialize(beforeDispatch?: () => void): Promise<AcpId> {
     return this.#serialize(async () => {
       if (this.#initialized) throw new Error("ACP initialize already sent");
       this.#initialized = true;
@@ -488,6 +488,7 @@ export class AntigravityAcp {
           clientInfo: { name: "agentkib", version: this.options.version ?? "0.13.0" },
         },
         null,
+        beforeDispatch,
       );
     });
   }

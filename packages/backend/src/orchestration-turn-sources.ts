@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Lane } from "./orchestration-registry";
@@ -28,6 +29,40 @@ export type WorkerTaskSource = {
   requestId: string;
   source: "worker-send" | "host-forwarded" | "user-continue";
 };
+
+type UnsentWorkerTask = {
+  requestId: string;
+  leadId: string;
+  laneId: string;
+  sessionId: string;
+  workspaceId: string;
+  source: WorkerTaskSource["source"];
+};
+
+const unsentWorkerTask = new AsyncLocalStorage<UnsentWorkerTask & { active: boolean }>();
+
+// Only a freshly inserted task can be identified as the current unsent operation.
+export async function withUnsentWorkerTask<T>(task: UnsentWorkerTask, dispatch: () => Promise<T>) {
+  const current = { ...task, active: true };
+  try {
+    return await unsentWorkerTask.run(current, dispatch);
+  } finally {
+    current.active = false;
+  }
+}
+
+export function isCurrentUnsentWorkerTask(task: UnsentWorkerTask) {
+  const current = unsentWorkerTask.getStore();
+  return (
+    current?.active === true &&
+    current.requestId === task.requestId &&
+    current.leadId === task.leadId &&
+    current.laneId === task.laneId &&
+    current.sessionId === task.sessionId &&
+    current.workspaceId === task.workspaceId &&
+    current.source === task.source
+  );
+}
 
 export function rememberWorkerTask(
   database: DatabaseSync,

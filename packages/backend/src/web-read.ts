@@ -202,7 +202,7 @@ export class WebReadRequests {
     return (await providers[lease.executionMode].reconcileWorkerRestart?.(lease)) ?? false;
   }
 
-  antigravitySessionProvider(): SessionProviders["antigravity"] {
+  antigravitySessionProvider() {
     return this.#antigravity;
   }
 
@@ -291,6 +291,7 @@ export class WebReadRequests {
       normalizeContextUsage,
       compactingRejection,
     });
+    sessions.setAntigravityRuntimeBootId?.(this.#bootId);
     this.#antigravity = new AntigravitySessionProvider({
       projectAgentPlatform: providerPolicy.projectAgentPlatform,
       forgetSession,
@@ -304,7 +305,6 @@ export class WebReadRequests {
       publishConversationEvent,
       activityChanged: () => catalogChanged?.("activity"),
       observeTurn: (sessionId) => ({
-        // The completed turn is also keyed by this accepted request (ACP RPC IDs can repeat).
         started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
         waiting: (turnId) =>
           this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),

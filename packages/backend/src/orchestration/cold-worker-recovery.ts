@@ -1,0 +1,179 @@
+import { createHash } from "node:crypto";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  PROJECT_AGENT_LOCAL_OWNER,
+  projectAgentId,
+  type ProjectAgentRequestScope,
+} from "../orchestration-request";
+import { withManagedLedgerReader } from "../managed-ledger";
+import { isObject } from "../orchestration-worker-state";
+import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
+import type { LaneHost } from "./lane-host";
+import { resolvedLeadDeletions } from "./deleted-leads";
+import { sameWorker, workerReadLaneMatches } from "./worker-reads";
+
+/** Only the trusted desktop bridge can request recovery evidence. */
+export async function recheckLocalWorker(
+  host: RecoveryHost,
+  scope: ProjectAgentRequestScope,
+  worker: unknown,
+) {
+  if (scope.deviceId !== PROJECT_AGENT_LOCAL_OWNER)
+    throw new Error(REMOTE_ERROR_CODES.workspaceNotAuthorized);
+  const sessionId = projectAgentId(worker);
+  const lead = host.registry.observeLead(scope.sessionId);
+  const lane = lead?.lanes.find((item) => item.sessionId === sessionId);
+  if (!lead || !lane) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
+  const assigned = activeRecoveryAssignment(host, lead, lane);
+  if (!assigned()) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
+  const provider = host.lanes.workerRecovery?.[lane.agent ?? "codex"];
+  if (!provider) return { status: "unsupported" } as const;
+  const result = await provider(sessionId, lane.workspaceId, assigned, {
+    assignment: { leadId: lead.sessionId, laneId: lane.id },
+    receiptDeviceId: scope.deviceId,
+  });
+  if (!assigned()) throw new Error(REMOTE_ERROR_CODES.workerNotAssigned);
+  return result;
+}
+
+type RecoveryHost = { registry: LeadRegistry; lanes: LaneHost };
+
+function readRecoveryLead(host: RecoveryHost, expected: Lead, expectPausedTakeover = false) {
+  try {
+    return withManagedLedgerReader(
+      host.registry.dataDir,
+      (db) => {
+        const current = host.registry.observeLead(expected.sessionId, db);
+        if (
+          current?.createdAt !== expected.createdAt ||
+          current.deviceId !== expected.deviceId ||
+          (expectPausedTakeover
+            ? !current.paused || current.reason !== "authorization-changed"
+            : current.reason === "authorization-changed") ||
+          resolvedLeadDeletions(db, [expected]).has(expected.sessionId)
+        )
+          return null;
+        return current;
+      },
+      "no-wait",
+    );
+  } catch {
+    return null;
+  }
+}
+
+function activeRecoveryAssignment(host: RecoveryHost, lead: Lead, lane: Lane) {
+  return () => {
+    const current = readRecoveryLead(host, lead);
+    return !!current && workerReadLaneMatches(host.lanes, current, lane);
+  };
+}
+
+function recoveryScope(boot: string, lead: Lead, lane: Lane) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        boot,
+        lead.sessionId,
+        lead.createdAt,
+        lead.deviceId,
+        lane.id,
+        lane.createdAt,
+        lane.workspaceId,
+        lane.agent,
+      ]),
+    )
+    .digest("hex");
+}
+
+type Overview = Record<string, unknown> | null;
+
+/** The local card keeps passive recovery evidence tied to the assignment it read with. */
+export async function projectLocalWorkerRecovery(
+  host: RecoveryHost,
+  scope: ProjectAgentRequestScope,
+  input: Overview | (() => Promise<Overview>),
+) {
+  const readOverview = () => (typeof input === "function" ? input() : input);
+  if (scope.deviceId !== PROJECT_AGENT_LOCAL_OWNER || !host.lanes.workerRecovery)
+    return readOverview();
+  const lead = host.registry.observeLead(scope.sessionId);
+  if (!lead?.lanes.some((lane) => host.lanes.workerRecovery?.[lane.agent ?? "codex"]))
+    return readOverview();
+  // A fresh local read can show the paused card for explicit takeover without
+  // letting an earlier read publish evidence from the revoked assignment.
+  const pausedTakeover = lead.paused && lead.reason === "authorization-changed";
+  const readCurrent = () => readRecoveryLead(host, lead, pausedTakeover);
+  if (!readCurrent()) return null;
+  const overview = await readOverview();
+  if (!Array.isArray(overview?.workers)) return overview;
+  const results = await Promise.all(
+    (overview.workers as unknown[]).map(async (row) => {
+      const lane = isObject(row)
+        ? lead.lanes.find((entry) => entry.sessionId === row.sessionId)
+        : undefined;
+      if (
+        pausedTakeover ||
+        !lane ||
+        !isObject(row) ||
+        !["idle", "unavailable", "unsupported", "outcome-unknown"].includes(String(row.status))
+      )
+        return { row, lane };
+      const check = host.lanes.workerRecovery?.[lane.agent ?? "codex"];
+      const assigned = activeRecoveryAssignment(host, lead, lane);
+      if (!check || !assigned()) return { row, lane };
+      try {
+        const result = await check(lane.sessionId, lane.workspaceId, assigned, {
+          summary: true,
+          assignment: { leadId: lead.sessionId, laneId: lane.id },
+          receiptDeviceId: scope.deviceId,
+        });
+        if (
+          row.status === "idle" &&
+          ((result.status === "verified" && result.attachment === "resident") ||
+            (result.status === "blocked" && result.blocker.reason === "binding-unverified"))
+        )
+          return { row, lane };
+        return { row, lane, result };
+      } catch {
+        return { row, lane };
+      }
+    }),
+  );
+  const current = readCurrent();
+  if (!current) return null;
+  const workers = results.flatMap(({ row, lane, result }) => {
+    if (!lane || !current.lanes.some((worker) => sameWorker(worker, lane))) return [];
+    // Disabled providers keep their registered row and removal action.
+    if (!result || !workerReadLaneMatches(host.lanes, current, lane) || !isObject(row))
+      return [row];
+    const blocked =
+      row.status === "idle" &&
+      result.status === "blocked" &&
+      result.blocker.reason !== "slot-startup-unverified";
+    const eligibility = row.eligibility;
+    return [
+      {
+        ...row,
+        ...(blocked && {
+          status: "unavailable",
+          stateReason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+          ...(isObject(eligibility) && {
+            eligibility: {
+              ...eligibility,
+              availability: {
+                available: false,
+                reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+              },
+              actions: { send: false, restart: false },
+            },
+          }),
+        }),
+        recoveryRecheck: true,
+        recoveryScope: recoveryScope(host.registry.bootId, lead, lane),
+        recoveryEvidence: result,
+      },
+    ];
+  });
+  return { ...overview, workers };
+}

@@ -440,6 +440,15 @@ export class AntigravityTargets {
     }
   }
 
+  boundRecoveryTarget(sessionId: string, workspaceId: string) {
+    const binding = this.#managedBinding(sessionId, "dispatch-check");
+    if (binding?.storageScope !== "shared-slot" || binding.workspaceId !== workspaceId)
+      throw new AcpUndispatchedError("session-unavailable");
+    const target = this.#boundTarget(binding, "dispatch-check");
+    this.verifyBinding(sessionId, target);
+    return { ...target, binding };
+  }
+
   async lookup(
     sessionId: string,
     allowActiveRunner = false,
@@ -638,10 +647,12 @@ export class AntigravityTargets {
       if (pending) throw new AntigravityHistoryBusy(pending);
       if (!resident.runner.snapshot().sendEnabled) return resident;
       const version = this.checks.checkTrajectory(target.nativeId, target.binding);
-      // A replaced database requires a fresh lookup before connecting another runner.
-      return version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity
-        ? resident
-        : connect();
+      if (version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity)
+        return resident;
+      // A stale resident cannot provide fresh source authority for an independent ACP reconnect.
+      if (target.binding?.storageScope === "shared-slot")
+        throw new AcpUndispatchedError("session-open-elsewhere");
+      return connect();
     };
     try {
       return await this.read(sessionId, false, read);

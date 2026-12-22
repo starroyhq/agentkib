@@ -1,7 +1,7 @@
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { macProcessExecutableIdentity } from "../../mac-owned-process-tree";
-import { managedSessionHasUnknownCommands } from "../../managed-ledger";
+import { managedSessionHasUnknownCommands, withManagedLedgerReader } from "../../managed-ledger";
 import { readSharedSlotLease } from "../../sessions/shared-slot-leases";
 import { canonicalize } from "../../paths";
 import { userHome } from "../../mcp-config-read";
@@ -10,6 +10,7 @@ import {
   managedBindingHostId,
   registerSharedManagedBinding,
   readManagedBinding,
+  readManagedBindingsFrom,
   type ManagedBinding,
 } from "../../sessions/managed-bindings";
 import type { BackendStore } from "../../store";
@@ -21,6 +22,11 @@ import {
 import { bindingWorkspace, projectAntigravityBinding } from "./binding-catalog";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import { antigravitySharedProcess } from "./shared-process-host";
+import type { AntigravityDispatchStore } from "./dispatch-store";
+import {
+  assertAntigravityOrdinaryAttachment,
+  assertAntigravityUpgradeAdmission,
+} from "./upgrade-work";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
 export function sharedAntigravityStore(
@@ -31,6 +37,31 @@ export function sharedAntigravityStore(
   return new AntigravityLocalStore(environment, undefined, {
     sharedSlot: antigravitySharedSlotPath(dataDir, slotId),
   });
+}
+
+/** Consider every active row in the physical slot, including invalid or foreign rows. */
+export function readActiveAntigravitySlotBindings(dataDir: string, binding: ManagedBinding) {
+  const neighbors = withManagedLedgerReader(
+    dataDir,
+    (database) => {
+      const ids = database
+        .prepare("SELECT session_id FROM managed_bindings WHERE slot_id=? AND retired_at IS NULL")
+        .all(binding.slotId)
+        .map(({ session_id }) => String(session_id));
+      const rows = readManagedBindingsFrom(database, binding, ids);
+      if (!rows.has(binding.sessionId))
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
+      return ids.map((id) => {
+        const row = rows.get(id);
+        if (row?.status !== "active" || row.binding.storageScope !== "shared-slot")
+          throw new AcpUndispatchedError("control-outcome-unconfirmed");
+        return row.binding;
+      });
+    },
+    "no-wait",
+  );
+  if (!neighbors) throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  return neighbors;
 }
 
 export class AntigravitySharedBindings {
@@ -44,6 +75,7 @@ export class AntigravitySharedBindings {
         "antigravityControlExecutable"
       >;
       launchRevision?(): number | undefined;
+      runtimeBootId: string;
     },
   ) {}
 
@@ -54,6 +86,18 @@ export class AntigravitySharedBindings {
   source(binding: Pick<ManagedBinding, "storageScope" | "slotId"> | undefined) {
     if (binding?.storageScope === "shared-slot" && binding.slotId)
       return sharedAntigravityStore(this.host.environment, this.host.dataDir, binding.slotId);
+  }
+
+  /** Starting an existing physical slot requires every bound neighbor to be settled. */
+  assertSharedStartup(binding: ManagedBinding, dispatchStore: AntigravityDispatchStore) {
+    const neighbors = readActiveAntigravitySlotBindings(this.host.dataDir, binding);
+    for (const neighbor of neighbors) {
+      assertAntigravityUpgradeAdmission(this.host, neighbor);
+      if (managedSessionHasUnknownCommands(this.host.dataDir, neighbor.sessionId))
+        throw new AcpUndispatchedError("control-outcome-unconfirmed");
+      const { cliDatabaseIdentity } = dispatchStore.version(neighbor.nativeId, false, neighbor);
+      assertAntigravityOrdinaryAttachment(this.host, neighbor, cliDatabaseIdentity, true);
+    }
   }
 
   /** A new shared session cannot start while an existing binding has an unconfirmed write. */
@@ -96,7 +140,7 @@ export class AntigravitySharedBindings {
     );
   };
 
-  connection(executable: string, binding?: ManagedBinding) {
+  connection(executable: string, binding?: ManagedBinding, mode?: "existing") {
     if (!this.supportsCreate || (binding && binding.storageScope !== "shared-slot"))
       return undefined;
     const { dataDir, environment, store } = this.host;
@@ -106,17 +150,16 @@ export class AntigravitySharedBindings {
     } catch {
       throw new AcpUndispatchedError("antigravity-login-required");
     }
-    return {
-      owner: antigravitySharedProcess({
-        dataDir: canonicalize(dataDir),
-        authBase,
-        executable: canonicalize(executable),
-        environment: { ...process.env, ...environment },
-        bindingHostId: managedBindingHostId(store.sessions.identitySalt()),
-        launchRevision: this.host.launchRevision,
-      }),
-      slotId: binding?.slotId ?? undefined,
+    const options = {
+      dataDir: canonicalize(dataDir),
+      authBase,
+      executable: canonicalize(executable),
+      environment: { ...process.env, ...environment },
+      bindingHostId: managedBindingHostId(store.sessions.identitySalt()),
+      launchRevision: this.host.launchRevision,
     };
+    const owner = antigravitySharedProcess(options, mode);
+    return owner && { owner, slotId: binding?.slotId ?? undefined };
   }
 
   withBindingCustody<T>(id: string, run: () => T) {

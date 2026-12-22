@@ -39,6 +39,8 @@ export function antigravityRecoveryEvidence(record: AntigravityRunnerRecord) {
           bindingHostId: identity.bindingHostId,
           slotId: identity.slotId,
           leaseEpoch: identity.leaseEpoch,
+          bindingCreatedAt: record.binding!.createdAt,
+          hostInstanceId: record.runner.sharedLease!.hostInstanceId,
         },
       }
     : { nativeId: record.nativeId };

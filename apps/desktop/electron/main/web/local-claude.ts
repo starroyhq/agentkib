@@ -29,6 +29,7 @@ const OWNER = CLAUDE_LOCAL_OWNER;
 const localClaudeReads = new Set([
   "lead-assignment-options",
   "lead-status",
+  "lead-worker-recheck",
   "options",
   "dsh-bridge-status",
   "bridge-plugin-status",
@@ -233,6 +234,13 @@ async function localClaudeRequestInner(
       sessionId: field(input.sessionId),
       worker: field(input.worker),
       role: input.role,
+      deviceId: OWNER,
+    });
+  if (operation === "lead-worker-recheck")
+    return deps.managed({
+      operation,
+      sessionId: field(input.sessionId),
+      worker: field(input.worker),
       deviceId: OWNER,
     });
   if (operation === "lead-worker-continue")

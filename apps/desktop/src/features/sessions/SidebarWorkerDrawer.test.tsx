@@ -1499,6 +1499,235 @@ describe("SidebarWorkerDrawer (P29 / U300)", () => {
     expect(drawer).not.toHaveAttribute("data-drop-state", "valid");
   });
 
+  it("shows host recovery evidence and checks only the explicitly enabled worker", async () => {
+    const lead = makeSession({
+      id: "recovery-lead",
+      agent: "claude-code",
+      orchestration: { role: "lead", workers: 2, paused: true },
+    });
+    const assigned = (id: string) =>
+      makeSession({
+        id,
+        agent: "antigravity",
+        orchestration: { role: "worker", leadId: lead.id, name: id },
+      });
+    const worker = assigned("isolated-worker");
+    const other = assigned("old-host-worker");
+    const rechecks: Record<string, unknown>[] = [];
+    let resolveCheck!: (result: unknown) => void;
+    const response = new Promise((resolve) => {
+      resolveCheck = resolve;
+    });
+    claudeRequest.mockImplementation(async (input: Record<string, unknown>) => {
+      if (input.operation === "lead-worker-recheck") {
+        rechecks.push(input);
+        return response;
+      }
+      return {
+        lead: {
+          sessionId: lead.id,
+          workers: [
+            {
+              sessionId: worker.id,
+              status: "unavailable",
+              recoveryRecheck: true,
+              recoveryEvidence: {
+                status: "blocked",
+                blocker: { reason: "old-binding-unverified", outcomeUnconfirmed: true },
+              },
+            },
+            { sessionId: other.id, status: "unavailable", stateReason: "worker-state-unavailable" },
+          ],
+        },
+      };
+    });
+    hub.sessions = [lead, worker, other];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+
+    const { container, rerender } = renderDirectory();
+    const drawer = within(container.querySelector<HTMLElement>("[data-worker-drawer]")!);
+    expect(await drawer.findByText(/旧任务的会话和原槽/)).toBeVisible();
+    const button = drawer.getByRole("button", { name: "重新核验" });
+    expect(rechecks).toEqual([]);
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    await act(() =>
+      resolveCheck({ status: "blocked", blocker: { reason: "derived-work-unverified" } }),
+    );
+    expect(rechecks).toEqual([
+      { operation: "lead-worker-recheck", sessionId: lead.id, worker: worker.id },
+    ]);
+    expect(drawer.getByText(/关联工作无法继续写入/)).toBeVisible();
+    expect(drawer.queryByText(/旧任务的会话和原槽/)).toBeNull();
+    vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
+      client: {} as never,
+      access: { status: "ended" } as never,
+    });
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
+    );
+    expect(drawer.queryByRole("button", { name: "重新核验" })).toBeNull();
+    expect(drawer.queryByText(/关联工作无法继续写入/)).toBeNull();
+  });
+
+  it.each(["check-before-overview", "overview-before-check"] as const)(
+    "keeps recovery authority in request order in the drawer: %s",
+    async (order) => {
+      userEvent.setup();
+      const lead = makeSession({
+        id: "recovery-lead",
+        agent: "claude-code",
+        orchestration: { role: "lead", workers: 1, paused: true },
+      });
+      const worker = makeSession({
+        id: "isolated-worker",
+        agent: "antigravity",
+        orchestration: { role: "worker", leadId: lead.id, name: "Isolated" },
+      });
+      const workerStatus = {
+        sessionId: worker.id,
+        status: "unavailable",
+        recoveryScope: "first-assignment",
+        recoveryRecheck: true,
+        recoveryEvidence: {
+          status: "blocked",
+          blocker: {
+            reason: "old-binding-unverified",
+            blockingRequestId: "63e07cad-1e35-499f-896d-953cd7a298ee",
+          },
+        },
+      };
+      const status = () => ({ lead: { sessionId: lead.id, workers: [{ ...workerStatus }] } });
+      let resolveOverview!: (value: unknown) => void;
+      const overview = new Promise((resolve) => {
+        resolveOverview = resolve;
+      });
+      let resolveCheck!: (value: unknown) => void;
+      let rejectCheck!: (reason: Error) => void;
+      const check = new Promise((resolve, reject) => {
+        resolveCheck = resolve;
+        rejectCheck = reject;
+      });
+      let resolveFresh!: (value: unknown) => void;
+      const fresh = new Promise((resolve) => {
+        resolveFresh = resolve;
+      });
+      let statusReads = 0;
+      claudeRequest.mockImplementation(({ operation }) => {
+        if (operation === "lead-worker-recheck") return check;
+        return [Promise.resolve(status()), overview, fresh, Promise.resolve(status())][
+          statusReads++
+        ];
+      });
+      hub.sessions = [lead, worker];
+      hub.selected = lead;
+      useSessionViewStore.setState({ workerDrawerOpen: true });
+      const { container, rerender } = renderDirectory();
+      const drawer = within(container.querySelector<HTMLElement>("[data-worker-drawer]")!);
+      expect(await drawer.findByRole("button", { name: "复制原请求号" })).toBeVisible();
+      hub.sessions = [lead, { ...worker, updated_at: "2026-12-22T21:00:00.000Z" }];
+      rerender(
+        <AppDialogProvider>
+          <SessionDirectory />
+        </AppDialogProvider>,
+      );
+      await act(async () => {});
+      expect(statusReads).toBe(2);
+      await act(async () => fireEvent.click(drawer.getByRole("button", { name: "重新核验" })));
+      if (order === "check-before-overview") {
+        await act(() =>
+          resolveCheck({ status: "blocked", blocker: { reason: "derived-work-unverified" } }),
+        );
+        expect(drawer.queryByRole("button", { name: "复制原请求号" })).toBeNull();
+        await act(() => resolveOverview(status()));
+      } else {
+        await act(() => resolveOverview(status()));
+        await act(() => rejectCheck(new Error("worker-not-assigned")));
+      }
+      expect(drawer.queryByRole("button", { name: "复制原请求号" })).toBeNull();
+      if (order === "check-before-overview") {
+        expect(drawer.getByText(/关联工作无法继续写入/)).toBeVisible();
+      } else {
+        expect(statusReads).toBe(3);
+        await act(() =>
+          resolveFresh({
+            lead: {
+              sessionId: lead.id,
+              workers: [
+                {
+                  ...workerStatus,
+                  recoveryEvidence: {
+                    status: "blocked",
+                    blocker: { reason: "native-store-unverified" },
+                  },
+                },
+              ],
+            },
+          }),
+        );
+        expect(drawer.getByRole("button", { name: "重新核验" })).toBeVisible();
+        expect(drawer.queryByRole("button", { name: "复制原请求号" })).toBeNull();
+      }
+    },
+  );
+
+  it("waits for a new recovery overview after re-enabling the worker provider", async () => {
+    const lead = makeSession({
+      id: "recheck-scope-lead",
+      agent: "claude-code",
+      orchestration: { role: "lead", workers: 1, paused: true },
+    });
+    const worker = makeSession({
+      id: "recheck-scope-worker",
+      agent: "antigravity",
+      orchestration: { role: "worker", leadId: lead.id, name: "Isolated" },
+    });
+    hub.sessions = [lead, worker];
+    hub.selected = lead;
+    useSessionViewStore.setState({ workerDrawerOpen: true });
+    const reply = {
+      lead: {
+        sessionId: lead.id,
+        workers: [
+          {
+            sessionId: worker.id,
+            status: "unavailable",
+            recoveryRecheck: true,
+            recoveryEvidence: { status: "blocked", blocker: { reason: "old-binding-unverified" } },
+          },
+        ],
+      },
+    };
+    let complete!: (value: unknown) => void;
+    const deferred = new Promise((resolve) => {
+      complete = resolve;
+    });
+    claudeRequest.mockResolvedValueOnce(reply).mockReturnValue(deferred);
+    const { container, rerender } = renderDirectory();
+    const drawer = within(container.querySelector<HTMLElement>("[data-worker-drawer]")!);
+    expect(await drawer.findByRole("button", { name: "重新核验" })).toBeVisible();
+    const setAccess = (disabledSessionProviders: Record<string, string>) => {
+      vi.mocked(useDesktopNewSessionAccess).mockReturnValue({
+        client: {} as never,
+        access: { disabledSessionProviders } as never,
+      });
+      rerender(
+        <AppDialogProvider>
+          <SessionDirectory />
+        </AppDialogProvider>,
+      );
+    };
+    setAccess({ antigravity: "antigravity-acp-disabled" });
+    expect(drawer.queryByRole("button", { name: "重新核验" })).toBeNull();
+    setAccess({});
+    expect(drawer.queryByRole("button", { name: "重新核验" })).toBeNull();
+    await act(() => complete(reply));
+    expect(drawer.getByRole("button", { name: "重新核验" })).toBeVisible();
+  });
+
   it("refreshes worker live status and stop button while drawer stays open as worker starts and stops running", async () => {
     const lead = makeSession({
       id: "lead-live-status",

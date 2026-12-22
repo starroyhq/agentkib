@@ -97,6 +97,7 @@ function fixture(promptTimeout?: number) {
       time += ms;
     }),
     spawn: vi.fn(async (_options, _slotDir, lifecycle) => {
+      lifecycle.beforeSpawn();
       trace.push("spawn");
       groupPresent = true;
       expect(readSharedSlotLease(dataDir, authBase)?.state).toBe("intent");

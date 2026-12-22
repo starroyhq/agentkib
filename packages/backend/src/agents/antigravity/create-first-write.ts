@@ -9,6 +9,7 @@ import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { isRecord } from "./antigravity-frame-value";
 import { ANTIGRAVITY_EXECUTION_MODE } from "./recovery-ledger";
+import { recordAntigravityPromptTerminal, type AntigravityPromptTerminal } from "./prompt-terminal";
 import { sameManagedBinding, type AntigravityRunnerRecord } from "./session-target";
 
 type CreateClaimKey = {
@@ -62,6 +63,63 @@ export function claimAntigravityCreate(
       const expected = phase === "prepared" ? key : dispatchedKey;
       if (expected) return settleAntigravityCreate(host.dataDir, expected, phase, outcome);
     },
+    settleBeforeFirstPrompt(outcome: Record<string, unknown>, record: AntigravityRunnerRecord) {
+      const association = sharedCreateEvidence(record, workspaceId);
+      const cliDatabaseIdentity = record.idleCliVersion.cliDatabaseIdentity;
+      if (!association || !cliDatabaseIdentity)
+        return settleAntigravityCreate(host.dataDir, key, "prepared", outcome);
+      try {
+        const settled = settleAntigravityCreate(
+          host.dataDir,
+          key,
+          "prepared",
+          outcome,
+          { ...association, agyFirstPromptWritten: false, cliDatabaseIdentity },
+          record,
+        );
+        if (settled) return settled;
+      } catch {
+        // The refusal remains valid when the optional binding proof cannot be recorded.
+      }
+      return settleAntigravityCreate(host.dataDir, key, "prepared", outcome);
+    },
+    terminal(record: AntigravityRunnerRecord, terminal: AntigravityPromptTerminal) {
+      if (dispatchedKey)
+        recordAntigravityPromptTerminal(
+          host.dataDir,
+          {
+            ...dispatchedKey,
+            sessionId: claimId,
+          },
+          record,
+          terminal,
+        );
+    },
+  };
+}
+
+function sharedCreateEvidence(record: AntigravityRunnerRecord, workspaceId: string) {
+  const { binding, nativeId, runner } = record;
+  const lease = runner.sharedLease;
+  if (
+    binding?.storageScope !== "shared-slot" ||
+    !lease ||
+    lease.slotId !== binding.slotId ||
+    lease.bindingHostId !== binding.hostId ||
+    binding.nativeId !== nativeId ||
+    binding.workspaceId !== workspaceId
+  )
+    return;
+  return {
+    agyCreateSessionId: binding.sessionId,
+    nativeId,
+    agyLease: {
+      bindingHostId: lease.bindingHostId,
+      bindingCreatedAt: binding.createdAt,
+      slotId: lease.slotId,
+      leaseEpoch: lease.leaseEpoch,
+      hostInstanceId: lease.hostInstanceId,
+    },
   };
 }
 
@@ -100,17 +158,7 @@ function dispatchAntigravityFirstWrite(
         !sharedSlotLeaseMatches(database, lease)
       )
         throw refuse();
-      association = JSON.stringify({
-        agyCreateSessionId: binding.sessionId,
-        nativeId,
-        agyLease: {
-          bindingHostId: lease.bindingHostId,
-          bindingCreatedAt: binding.createdAt,
-          slotId: lease.slotId,
-          leaseEpoch: lease.leaseEpoch,
-          hostInstanceId: lease.hostInstanceId,
-        },
-      });
+      association = JSON.stringify(sharedCreateEvidence(record, workspaceId));
     }
     const updated = database
       .prepare(`UPDATE managed_commands SET phase='dispatched', evidence=json_patch(evidence,$association)
@@ -133,14 +181,36 @@ function settleAntigravityCreate(
   key: CreateClaimKey,
   phase: "prepared" | "dispatched",
   outcome: Record<string, unknown>,
+  association?: Record<string, unknown>,
+  record?: AntigravityRunnerRecord,
 ): Record<string, unknown> | undefined {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
+    if (association) {
+      beginManagedLedgerWrite(database);
+      const binding = record?.binding;
+      const lease = record?.runner.sharedLease;
+      if (!binding || !lease) return;
+      const current = readManagedBindingFrom(database, binding);
+      if (
+        current.status !== "active" ||
+        !sameManagedBinding(current.binding, binding) ||
+        !sharedSlotLeaseMatches(database, lease)
+      )
+        return;
+    }
     const { changes } = database
       .prepare(`UPDATE managed_commands SET phase='resolved',result=$result
+        ${association ? ",evidence=json_patch(evidence,$association)" : ""}
         WHERE ${claimMatch} AND phase=$phase AND result IS NULL`)
-      .run({ ...key, phase, result: JSON.stringify(outcome) });
+      .run({
+        ...key,
+        phase,
+        result: JSON.stringify(outcome),
+        ...(association && { association: JSON.stringify(association) }),
+      });
+    if (database.isTransaction) database.exec("COMMIT");
     if (changes === 1) {
       notifyManagedCommandResolution(dataDir, key.requestId);
       return outcome;

@@ -14,7 +14,8 @@ export function createAntigravityHistoryReader(
     providerEnvironment &&
     new AntigravityBindingCatalog(providerEnvironment.dataDir, providerEnvironment.environment);
   const source = (id: string) => bindings?.sharedSource(store, id);
-  const shared = () => sharedAntigravityHistory(context, bindings!);
+  const shared = () =>
+    sharedAntigravityHistory(context, bindings!, () => providerEnvironment?.runtimeBootId?.());
   return {
     resolve: (id, workspace) => {
       const bound = source(id);

@@ -613,11 +613,11 @@ export class LeadRegistry {
     title?: string,
     source: WorkerTaskSource["source"] = "worker-send",
     roleDelivery?: WorkerRoleDelivery,
-  ): void {
-    this.#transaction(leadId, (lead, database) => {
+  ): boolean {
+    return this.#transaction(leadId, (lead, database) => {
       const lane = lead?.lanes.find(({ id }) => id === laneId);
       if (!lead || !lane) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      rememberWorkerTask(database, leadId, laneId, requestId, source);
+      const fresh = rememberWorkerTask(database, leadId, laneId, requestId, source);
       if (source === "worker-send") {
         if (roleDelivery) lane.roleDelivery = roleDelivery;
         else delete lane.roleDelivery;
@@ -628,7 +628,7 @@ export class LeadRegistry {
         );
         lead.revision++;
       }
-      return { lead, value: undefined };
+      return { lead, value: fresh };
     });
   }
 

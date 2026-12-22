@@ -11,10 +11,17 @@ import { AntigravityPaging } from "./antigravity-paging";
 import { parseAntigravityReplay } from "./antigravity-replay";
 import { antigravitySharedProcess } from "./shared-process-host";
 import { assertNoPendingAntigravityRepair } from "./resident-repair";
+import {
+  assertAntigravityOrdinaryAttachment,
+  assertAntigravityUpgradeAdmission,
+} from "./upgrade-work";
+import { managedSessionHasUnknownCommands } from "../../managed-ledger";
+import { readActiveAntigravitySlotBindings } from "./shared-binding";
 
 export function sharedAntigravityHistory(
   { store, providerEnvironment, antigravity }: SessionHistoryContext,
   catalog: AntigravityBindingCatalog,
+  runtimeBootId: () => string | undefined,
 ) {
   if (!providerEnvironment) throw new Error("session-unavailable");
   const { dataDir, environment, launchRevision } = providerEnvironment;
@@ -44,10 +51,15 @@ export function sharedAntigravityHistory(
     if (!workspace) throw new Error("session-unavailable");
     const initial = source(nativeId, workspace);
     const revision = launchRevision?.();
+    const boot = runtimeBootId();
     const verify = () => {
       const { binding, version } = source(nativeId, workspace);
       assertNoPendingAntigravityRepair(dataDir, binding.sessionId);
+      const host = { dataDir, runtimeBootId: boot };
+      assertAntigravityUpgradeAdmission(host, binding);
+      assertAntigravityOrdinaryAttachment(host, binding, version.cliDatabaseIdentity, false);
       if (
+        runtimeBootId() !== boot ||
         launchRevision?.() !== revision ||
         binding.createdAt !== initial.binding.createdAt ||
         binding.slotId !== initial.binding.slotId ||
@@ -71,6 +83,27 @@ export function sharedAntigravityHistory(
         workspace: initial.session.workspace,
         slotId: initial.binding.slotId!,
         beforeDispatch: verify,
+        beforeStart: () => {
+          verify();
+          for (const neighbor of readActiveAntigravitySlotBindings(dataDir, initial.binding)) {
+            const candidate = source(neighbor.nativeId, neighbor.verifiedCwd);
+            if (
+              candidate.binding.sessionId !== neighbor.sessionId ||
+              candidate.binding.createdAt !== neighbor.createdAt ||
+              candidate.binding.slotId !== neighbor.slotId ||
+              managedSessionHasUnknownCommands(dataDir, neighbor.sessionId)
+            )
+              throw new AcpUndispatchedError("control-outcome-unconfirmed");
+            const host = { dataDir, runtimeBootId: boot };
+            assertAntigravityUpgradeAdmission(host, neighbor);
+            assertAntigravityOrdinaryAttachment(
+              host,
+              neighbor,
+              candidate.version.cliDatabaseIdentity,
+              false,
+            );
+          }
+        },
       })
       .catch((error: unknown) => {
         if (error instanceof AcpUndispatchedError && error.reason === "operation-busy")

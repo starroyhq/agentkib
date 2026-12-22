@@ -17,6 +17,7 @@ type ScheduledClaimIdentity = {
   runtimeBootId: string;
   deviceId: string;
   expectedRevision: number;
+  fingerprint: string;
   executionMode: string;
 };
 
@@ -48,6 +49,7 @@ function ownsScheduledControlClaim(
   requestId: string,
   sessionId: string,
   deviceId: string | null,
+  fingerprint: string,
   evidence: Record<string, unknown>,
 ) {
   const current = claimObservation.getStore();
@@ -58,6 +60,7 @@ function ownsScheduledControlClaim(
     evidence.operation === "send" &&
     dispatch.sessionId === sessionId &&
     dispatch.deviceId === deviceId &&
+    dispatch.fingerprint === fingerprint &&
     dispatch.workspaceId === evidence.workspaceId &&
     dispatch.expectedRevision === evidence.expectedRevision &&
     dispatch.executionMode === evidence.executionMode &&
@@ -71,11 +74,14 @@ export function assertScheduledControlClaim(
   requestId: string,
   sessionId: string,
   deviceId: string | null,
+  fingerprint: string,
   evidence: Record<string, unknown>,
 ): void {
+  const current = claimObservation.getStore();
   if (
-    queueAttemptOwned(database, requestId) &&
-    !ownsScheduledControlClaim(database, requestId, sessionId, deviceId, evidence)
+    ((current?.requestId === requestId && current.dispatch !== undefined) ||
+      queueAttemptOwned(database, requestId)) &&
+    !ownsScheduledControlClaim(database, requestId, sessionId, deviceId, fingerprint, evidence)
   )
     throw new Error("request-id-reused-with-different-input");
 }

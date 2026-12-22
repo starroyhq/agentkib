@@ -86,6 +86,7 @@ import {
   recordQueueDispatchPause,
   releaseSerialQueueItem,
   queuedSendRequest,
+  scheduledSendFingerprint,
   sameQueuedDispatchAttempt,
   settleSerialQueue,
 } from "./serial-queue-dispatch";
@@ -1314,6 +1315,7 @@ export class SerialSessionQueue {
               ...sendRequest,
               key: scope.key,
               itemId: permit.item.id,
+              fingerprint: scheduledSendFingerprint(sendRequest, mode),
               workspaceId: scope.workspaceId,
               executionMode: mode,
             },

@@ -5051,3 +5051,51 @@ it("reaches a fixed point for real queue actions, including late and duplicate a
   expect([...paths.keys()].sort()).toEqual([...phases].sort());
   expect(checked).toBe(phases.length * actions.length);
 });
+
+it.each(["erased reservation", "different fingerprint"])(
+  "does not claim a scheduled number with invalid preflight evidence (%s)",
+  async (fault) => {
+    const f = await fixture("antigravity");
+    const origin = randomUUID();
+    await f.control()("queue-add", { requestId: origin, text: "Before remote admission" });
+    const permit = await f.prepare();
+    const { key } = f.queue.scope(f.sessionId)!;
+    const db = openManagedLedger(f.directory, true)!;
+    onTestFinished(() => db.close());
+    f.send.mockImplementationOnce(async (request) => {
+      if (fault === "erased reservation") {
+        db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(origin);
+        db.prepare("DELETE FROM claude_host_states WHERE session_id=?").run(key);
+      }
+      expect(() =>
+        claimManagedCommand(
+          f.directory,
+          permit.requestId,
+          f.sessionId,
+          controlReceiptFingerprint(
+            stableJson(
+              fault === "different fingerprint" ? { ...request, text: "Other input" } : request,
+            ),
+          ),
+          permit.deviceId,
+          {
+            operation: "send",
+            workspaceId: "workspace",
+            expectedRevision: request.expectedRevision,
+            runtimeBootId: request.runtimeBootId,
+            executionMode: "antigravity-acp-managed",
+          },
+        ),
+      ).toThrow("request-id-reused-with-different-input");
+      expect(
+        db.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(permit.requestId),
+      ).toBeUndefined();
+      return { accepted: false, controlOutcome: "unknown" };
+    });
+    await expect(f.queue.schedule(permit)).resolves.toMatchObject({ accepted: false });
+    expect(
+      db.prepare("SELECT 1 FROM managed_commands WHERE request_id=?").get(permit.requestId),
+    ).toBeUndefined();
+    expect(f.requests).toEqual([]);
+  },
+);

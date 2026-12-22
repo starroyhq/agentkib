@@ -661,7 +661,7 @@ export function prepareManagedCommandInTransaction(
   deviceId: string | null,
   evidence: Record<string, unknown>,
 ): void {
-  assertScheduledControlClaim(database, requestId, sessionId, deviceId, evidence);
+  assertScheduledControlClaim(database, requestId, sessionId, deviceId, fingerprint, evidence);
   observeControlClaimPreparation(requestId);
   const leadCreatedAt =
     evidence.operation === "delete" ? leadGenerationAtDelete(database, sessionId) : undefined;

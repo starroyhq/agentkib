@@ -748,9 +748,7 @@ export class SessionStore {
   #writeAttribution(
     operation: () => { changed: boolean | (() => boolean); afterCommit: () => void },
   ): void {
-    const { changed, afterCommit } = this.sql.transaction(operation);
-    // Invalidate in-flight queue reads before attribution and activity callbacks.
-    afterCommit();
+    const { changed } = this.sql.transaction(operation, ({ afterCommit }) => afterCommit());
     if (typeof changed === "function" ? changed() : changed) this.onAttributionChanged?.();
   }
   #replaceRows(

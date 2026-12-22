@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
+import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import { storedTime, utcNow } from "./workspaces";
 export type Row = Record<string, unknown>;
 export class Sql {
   #statements = new Map<string, StatementSync>();
-  constructor(readonly database: DatabaseSync) {}
+  constructor(
+    readonly database: DatabaseSync,
+    private readonly dataDir?: string,
+  ) {}
   #statement(sql: string): StatementSync {
     const cached = this.#statements.get(sql);
     if (cached) return cached;
@@ -25,14 +29,15 @@ export class Sql {
   run(sql: string, ...values: SQLInputValue[]): number | bigint {
     return this.#statement(sql).run(...values).changes;
   }
-  transaction<T>(operation: () => T): T {
+  transaction<T>(operation: () => T, publish?: (result: T) => void): T {
     beginSqliteWrite(this.database, "shared-store");
     try {
       const result = operation();
-      this.database.exec("COMMIT");
+      if (publish) commitReadDeliveryFacts(this.database, this.dataDir, () => publish(result));
+      else this.database.exec("COMMIT");
       return result;
     } catch (error) {
-      this.database.exec("ROLLBACK");
+      if (this.database.isTransaction) this.database.exec("ROLLBACK");
       throw error;
     }
   }

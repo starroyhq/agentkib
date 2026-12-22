@@ -1,4 +1,5 @@
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
+import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import {
   invalidateLeadReadAuthority,
   leadReadAuthority,
@@ -437,8 +438,9 @@ export class LeadRegistry {
           );
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
-      database.exec("COMMIT");
-      if (withdrawn.size) queueReadFactsChanged(this.dataDir, "queue", [...withdrawn]);
+      commitReadDeliveryFacts(database, this.dataDir, () => {
+        if (withdrawn.size) queueReadFactsChanged(this.dataDir, "queue", [...withdrawn]);
+      });
       if (leadReadAuthority(lead) !== previousReadAuthority)
         invalidateLeadReadAuthority(this.dataDir, sessionId);
       publishRoleChanges(this.dataDir, previousRoles, roleSnapshot(lead));

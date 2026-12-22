@@ -9,6 +9,7 @@ import {
   saveManagedUsageLimit,
 } from "../../managed-ledger";
 import { queueReadFactsChanged } from "../../sessions/queue-read-world";
+import { writeReadDeliveryFacts } from "../../sessions/read-delivery-write";
 import { PROJECT_AGENT_LOCAL_OWNER } from "../../orchestration-request";
 import type { managedControlSchema } from "../../sessions/control-admission";
 import {
@@ -60,7 +61,10 @@ type CodexUsageLimitDependencies = {
   readAccount?(sessionId: string): Promise<unknown>;
   readColdLeadQuota?(sessionId: string): Promise<unknown>;
   accountSalt?(): string;
-  target?(sessionId: string): { stored: object | null; indexed?: { archived?: boolean } | null };
+  target?(
+    sessionId: string,
+    mode?: "no-wait",
+  ): { stored: object | null; indexed?: { archived?: boolean } | null };
   endedTurns?(sessionId: string): Promise<EndedTurn[]>;
   reloadIdleRunner(sessionId: string): Promise<void>;
 };
@@ -232,8 +236,8 @@ export class CodexUsageLimits {
     }
   }
 
-  #targetGone(sessionId: string): boolean {
-    const target = this.dependencies.target?.(sessionId);
+  #targetGone(sessionId: string, mode?: "no-wait"): boolean {
+    const target = this.dependencies.target?.(sessionId, mode);
     return (
       !!target &&
       ((target.stored && "archived" in target.stored && target.stored.archived === true) ||
@@ -261,10 +265,10 @@ export class CodexUsageLimits {
     return usageLimitView(held?.pendingRead ? null : held?.limit, this.dependencies.runtimeBootId);
   }
 
-  #observableLimit(sessionId: string): UsageLimit | undefined {
+  #observableLimit(sessionId: string, mode?: "no-wait"): UsageLimit | undefined {
     if (this.#restored || this.#limits.has(sessionId)) return this.#limits.get(sessionId)?.limit;
-    const stored = readManagedUsageLimit(this.dependencies.dataDir, sessionId);
-    if (!stored || this.#targetGone(sessionId)) return;
+    const stored = readManagedUsageLimit(this.dependencies.dataDir, sessionId, mode);
+    if (!stored || this.#targetGone(sessionId, mode)) return;
     const limit = parseUsageLimit(stored.limit, "codex");
     return limit &&
       limit.bootId !== this.dependencies.runtimeBootId &&
@@ -392,7 +396,7 @@ export class CodexUsageLimits {
   }
 
   observeHostQueueHold(sessionId: string): boolean {
-    return this.#observableLimit(sessionId) !== undefined;
+    return this.#observableLimit(sessionId, "no-wait") !== undefined;
   }
 
   blocksHostQueue(sessionId: string): boolean {
@@ -737,6 +741,32 @@ export class CodexUsageLimits {
     const hostedRestricted =
       options.hostedRestricted ??
       (held?.limit.deviceId === limit?.deviceId ? held?.hostedRestricted : undefined);
+    const publish = () => {
+      clearTimeout(held?.timer);
+      if (limit) this.#emptyLeadChecks.delete(sessionId);
+      if (!limit) this.#limits.delete(sessionId);
+      else {
+        const timer =
+          limit.continueAt === null
+            ? undefined
+            : setTimeout(
+                () => this.#fireContinueWithRetry(sessionId),
+                usageLimitTimerDelay(options.timerAt ?? limit.continueAt),
+              );
+        timer?.unref?.();
+        this.#limits.set(sessionId, {
+          limit,
+          timer,
+          savedAt,
+          probe: options.probe,
+          continuing: options.continuing,
+          restoredCredentialVersion: options.restoredCredentialVersion,
+          pendingRead: options.pendingRead,
+          hostedRestricted,
+        });
+      }
+      queueReadFactsChanged(this.dependencies.dataDir, "queue", [sessionId]);
+    };
     if (options.persist !== false) {
       const stored = limit && {
         ...limit,
@@ -751,32 +781,8 @@ export class CodexUsageLimits {
           }),
         ...(options.probe && { quotaProbeStartedAt: options.probe.since }),
       };
-      saveManagedUsageLimit(this.dependencies.dataDir, sessionId, stored, savedAt);
-    }
-    clearTimeout(held?.timer);
-    if (limit) this.#emptyLeadChecks.delete(sessionId);
-    if (!limit) this.#limits.delete(sessionId);
-    else {
-      const timer =
-        limit.continueAt === null
-          ? undefined
-          : setTimeout(
-              () => this.#fireContinueWithRetry(sessionId),
-              usageLimitTimerDelay(options.timerAt ?? limit.continueAt),
-            );
-      timer?.unref?.();
-      this.#limits.set(sessionId, {
-        limit,
-        timer,
-        savedAt,
-        probe: options.probe,
-        continuing: options.continuing,
-        restoredCredentialVersion: options.restoredCredentialVersion,
-        pendingRead: options.pendingRead,
-        hostedRestricted,
-      });
-    }
-    queueReadFactsChanged(this.dependencies.dataDir, "queue", [sessionId]);
+      saveManagedUsageLimit(this.dependencies.dataDir, sessionId, stored, savedAt, publish);
+    } else writeReadDeliveryFacts(this.dependencies.dataDir, publish);
     if (options.publish !== false)
       this.dependencies.publishLimit(
         sessionId,

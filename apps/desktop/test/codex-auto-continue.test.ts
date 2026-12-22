@@ -1,3 +1,13 @@
+import {
+  consumeReadDelivery,
+  type ReadDeliveryTicket,
+} from "@agentkib/backend/read-delivery-coordination";
+import {
+  READ_DELIVERY_PREPARE,
+  READ_DELIVERY_READ,
+  type ReadDeliveryReply,
+} from "@agentkib/backend/read-delivery-ipc";
+import { openReadDeliveryService } from "@agentkib/backend/read-delivery-service";
 import { unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
@@ -10376,6 +10386,91 @@ describe("Codex automatic CLI continuation", () => {
       expect(await read()).toMatchObject(
         operation === "capabilities" ? { ownerWaitQueue: true } : { data: [{ id: requestId }] },
       );
+    },
+  );
+
+  it.each(
+    (["before preparation", "before handoff"] as const).flatMap((stage) =>
+      (["archive", "remove", "archive and restore", "identical scan"] as const).map((change) => ({
+        stage,
+        change,
+      })),
+    ),
+  )(
+    "preserves the indexed owner-wait proof through $stage after $change",
+    async ({ stage, change }) => {
+      const f = fixture(true);
+      const sessionId = f.summary.id;
+      const indexed = { ...f.store.sessions.get(sessionId)!, native_ref: nativeId };
+      holdWriterLock(f);
+      const requestId = randomUUID();
+      expect(await f.send({ deviceId: "desktop-local", requestId })).toMatchObject({
+        accepted: true,
+        status: "waiting-for-owner",
+      });
+      expect(readManagedRecord(f.root, sessionId)).toBeNull();
+      const client = {};
+      const input = { operation: "queue-list", sessionId, ownerWaitOnly: true };
+      const service = openReadDeliveryService(f.root);
+      const unchanged = [...f.methods];
+      const binding = "a".repeat(43);
+      try {
+        const reply = await service.request(
+          client,
+          READ_DELIVERY_READ,
+          { host: { request: input } },
+          () => true,
+          async () => ({ result: await f.web.managedQueueList(input) }),
+        );
+        const { candidate } = reply.result as ReadDeliveryReply<unknown>;
+        expect(reply.result).toMatchObject({
+          result: { data: [{ id: requestId, ownerWait: true }] },
+          candidate: { source: { homeEntry: f.home } },
+        });
+        expect(candidate).toBeDefined();
+        const prepare = () =>
+          service.request(
+            client,
+            READ_DELIVERY_PREPARE,
+            { candidate: candidate!.id, binding },
+            () => true,
+            async () => ({}),
+          );
+        let prepared = stage === "before handoff" ? await prepare() : undefined;
+        if (prepared) expect(prepared).toHaveProperty("result.slot");
+        if (change === "remove") f.store.sessions.sync("workspace", "codex", []);
+        else if (change !== "identical scan")
+          f.store.sessions.sync("workspace", "codex", [{ ...indexed, archived: true }]);
+        if (change === "identical scan" || change === "archive and restore")
+          f.store.sessions.sync("workspace", "codex", [indexed]);
+
+        prepared ??= await prepare();
+        const receive = vi.fn();
+        const handoff = () =>
+          consumeReadDelivery(
+            f.root,
+            candidate!.instance,
+            prepared.result as ReadDeliveryTicket,
+            binding,
+            receive,
+          );
+        if (change === "identical scan") {
+          expect(prepared).toHaveProperty("result.slot");
+          handoff();
+          expect(receive).toHaveBeenCalledOnce();
+        } else {
+          if (stage === "before preparation") {
+            expect(prepared).toMatchObject({ error: { data: { detail: "session-unavailable" } } });
+          } else {
+            expect(handoff).toThrow();
+          }
+          expect(receive).not.toHaveBeenCalled();
+        }
+        expect(hasOwnerWait(f.root, sessionId)).toBe(true);
+        expect(f.methods).toEqual(unchanged);
+      } finally {
+        service.close();
+      }
     },
   );
 

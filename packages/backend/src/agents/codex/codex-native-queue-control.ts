@@ -6,6 +6,8 @@ import { acquireManagedSessionLease } from "../../managed-session-lock";
 import { canonicalize } from "../../paths";
 import type { managedControlSchema } from "../../sessions/control-admission";
 import type { QueueReadWitness } from "../../sessions/queue-read-world";
+import { assertReadDeliverySource } from "../../sessions/read-delivery-ipc";
+import { captureReadDeliverySource } from "../../sessions/read-delivery-observation";
 import type { BackendStore } from "../../store";
 import { CodexAppServerSession } from "./codex-app-server";
 import { readManagedQueue } from "./codex-quit-work";
@@ -179,14 +181,16 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
 
   const stored = managedRecordInWorkspace(host.dataDir, host.store, request.sessionId);
   const indexedGeneration = stored ? undefined : host.indexGeneration();
-  const originalHome = personalWait && codexQueueHome(personalWait, options).homeIdentity;
+  const originalHome = personalWait ? codexQueueHome(personalWait, options) : undefined;
+  if (originalHome) captureReadDeliverySource(originalHome);
   const record =
     stored ?? (personalWait && (await options.inactiveRecord(request.sessionId, null)));
   if (!record || (!stored && !indexedCodexQueueSource(host.store, request.sessionId)))
     throw new Error("session-unavailable");
   if (record.archived) throw new Error("session-archived");
   const binding = captureCodexQueueRead(host, record, options, indexedGeneration);
-  if (originalHome && binding.homeIdentity !== originalHome)
+  captureReadDeliverySource(binding);
+  if (originalHome && binding.homeIdentity !== originalHome.homeIdentity)
     throw new Error(REMOTE_ERROR_CODES.codexHomeChanged);
   if (
     hosted &&
@@ -207,6 +211,7 @@ export async function listManagedCodexNativeQueue<Runner extends NativeQueueRunn
   try {
     page = await (hosted ? hosted.list(read) : read());
   } finally {
+    assertReadDeliverySource(originalHome);
     binding.assertCurrent();
   }
   if (!witness.current()) throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);

@@ -1,4 +1,5 @@
 import { REMOTE_CAPABILITIES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { captureReadDeliverySource } from "../../sessions/read-delivery-observation";
 import { managedSessionHasUnknownCommands } from "../../managed-ledger";
 import type { BackendStore } from "../../store";
 import {
@@ -149,7 +150,9 @@ export function captureIndexedCodexWait(
 ) {
   if (waiting && !waiting.worker) {
     try {
-      return { requestId: waiting.request.requestId, ...codexQueueHome(waiting, checks) };
+      const source = codexQueueHome(waiting, checks);
+      captureReadDeliverySource(source);
+      return { requestId: waiting.request.requestId, ...source };
     } catch {
       // Without the original HOME identity, the indexed wait cannot be advertised.
     }
@@ -190,6 +193,7 @@ export function captureCodexQueueCapabilities(
   indexedWait?: ReturnType<typeof captureIndexedCodexWait>,
 ) {
   const before = observeCodexQueueLocation(host, source, checks);
+  if (before.location) captureReadDeliverySource(before.location);
   return {
     ownerWait: (waiting: ReturnType<CodexOwnerWait["read"]>, persisted: boolean) =>
       verifiedPersonalCodexWait(host, source, waiting, persisted, checks, before, indexedWait),

@@ -17,6 +17,9 @@
 | `runtime` | `preferences.json.{uuid}.tmp`                     | `preferences.ts`                                           | 原子替换的临时文件。正式读取只认目标文件。                                                     |
 | `runtime` | `quit-work.json`                                  | `sessions/quit-work.ts`、各 Provider 续跑模块              | 根版本和阶段值严格。未知阶段能使整份票据失效，后续旧版退出可能写空。                           |
 | `runtime` | `quit-work.json.{uuid}.tmp`                       | `sessions/quit-work.ts`                                    | 原子替换的临时文件。正式读取只认目标文件。                                                     |
+| `runtime` | `read-delivery/guard.lock` | `sessions/read-delivery-coordination.ts` | 固定空文件，为业务提交与读取交付排序。旧版忽略。并用期间不得删除、改名或替换，停机后可留空壳。 |
+| `runtime` | `read-delivery/owner-{uuid}.lease` | `sessions/read-delivery-coordination.ts` | 每次打开实例独占一个空租约文件，随机实例号不复用。旧版忽略。只有确认旧实例已释放租约后才清退，文件年龄不能作为依据。 |
+| `runtime` | `read-delivery/slots-v1` | `sessions/read-delivery-coordination.ts`、`sessions/queue-read-world.ts` | 有界槽位表，仅含格式版本、实例代、就绪态、固定槽位的流水号、状态、到期界限与当次候选绑定摘要。旧版忽略，回升时从新实例的空表开始。缺失、未知格式或损坏时停发，换代后从空表重建；旧票不迁移。 |
 | `runtime` | `claude-bridge/bindings-v1.json`                  | `claude-bridge.ts`、`claude-bridge-schema.ts`              | 数组项严格，未知键或坏记录能使全部桥接和托管启动不可用。                                       |
 | `runtime` | `claude-bridge/auto-v1.json`                      | `claude-bridge.ts`                                         | 严格，失败时自动连接回默认，原停用、拒绝选择可能在下一次写入时丢失。                           |
 | `runtime` | `claude-bridge/{uuid}.credential.json`            | `claude-bridge.ts`                                         | 私有桥接凭据。不可用时仅该绑定不能重连，验收只核对文件类型与实际连接结果。                     |

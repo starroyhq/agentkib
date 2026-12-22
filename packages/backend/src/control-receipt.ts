@@ -7,6 +7,8 @@ import {
   openManagedLedger,
 } from "./managed-ledger";
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
+import { queueReadFactsChanged } from "./sessions/queue-read-world";
+import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 
 const requestSchema = z
   .object({ requestId: z.string().uuid(), deviceId: z.string().min(1).max(256) })
@@ -86,6 +88,7 @@ export function acceptNativeControlReceipt(
   const database = openManagedLedger(dataDir);
   if (!database) return receipt;
   try {
+    beginManagedLedgerWrite(database);
     const { changes } = database
       .prepare(
         "UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=? AND session_id=? AND device_id=? AND " +
@@ -110,6 +113,9 @@ export function acceptNativeControlReceipt(
         deviceId,
         REMOTE_CONTROL_OUTCOMES.unknown,
       );
+    commitReadDeliveryFacts(database, dataDir, () => {
+      if (changes) queueReadFactsChanged(dataDir, "ledger", [sessionId]);
+    });
     if (changes) notifyManagedCommandResolution(dataDir, requestId);
   } finally {
     database.close();

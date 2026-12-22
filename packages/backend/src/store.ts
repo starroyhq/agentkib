@@ -68,25 +68,20 @@ export class BackendStore {
           `TypeScript backend requires shared database schema ${SHARED_SCHEMA_VERSION}; received ${String(row?.value)}`,
         );
       }
-      const dataDir = path.dirname(databasePath);
-      this.workspaces = new WorkspaceStore(this.#database, (removed) => {
-        if (databasePath !== ":memory:") queueReadFactsChanged(dataDir, "registry");
-        onWorkspaceRegistryChanged?.(removed);
-      });
-      this.sql = new Sql(this.#database);
+      const dataDir = databasePath === ":memory:" ? undefined : path.dirname(databasePath);
+      this.workspaces = new WorkspaceStore(this.#database, onWorkspaceRegistryChanged, dataDir);
+      this.sql = new Sql(this.#database, dataDir);
       this.catalog = new Catalog(this.sql);
       this.insights = new Insights(this.sql);
       this.sessions = new SessionStore(
         this.sql,
         (id) => this.workspacePath(id),
         onSessionAttributionChanged,
-        onSessionAttributionChanged && databasePath !== ":memory:"
+        onSessionAttributionChanged && dataDir
           ? (workspace, candidates) =>
-              newlyIndexedCodexChangesScope(path.dirname(databasePath), this, workspace, candidates)
+              newlyIndexedCodexChangesScope(dataDir, this, workspace, candidates)
           : undefined,
-        databasePath !== ":memory:"
-          ? (ids) => queueReadFactsChanged(dataDir, "index", ids)
-          : undefined,
+        dataDir ? (ids) => queueReadFactsChanged(dataDir, "index", ids) : undefined,
       );
     } catch (error) {
       this.#database.close();

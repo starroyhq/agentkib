@@ -9,6 +9,10 @@ import {
   withManagedLedgerReader,
 } from "../../managed-ledger";
 import { queueReadFactsChanged } from "../../sessions/queue-read-world";
+import {
+  commitReadDeliveryFacts,
+  writeReadDeliveryFacts,
+} from "../../sessions/read-delivery-write";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
 import { pathIdentity } from "../../paths";
 import type { ManagedRecord } from "./managed-records";
@@ -217,10 +221,12 @@ export class CodexOwnerWait {
             evidence,
             result,
           });
-        db.exec("COMMIT");
+        commitReadDeliveryFacts(db, this.deps.dataDir, () =>
+          this.#queueReadChanged(request.sessionId),
+        );
         return inserted.changes === 1;
       } catch (error) {
-        db.exec("ROLLBACK");
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     });
@@ -271,20 +277,22 @@ export class CodexOwnerWait {
       request,
       restrictNativePolicy: entry.restrictNativePolicy || restrictNativePolicy,
     };
-    const saved = this.#withTable(
-      false,
-      (db) =>
-        db
-          .prepare(
-            "UPDATE codex_owner_wait SET boot_id=?,entry=? WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0",
-          )
-          .run(
-            this.deps.bootId,
-            JSON.stringify(resumed),
-            request.sessionId,
-            request.requestId,
-            bootId,
-          ).changes === 1,
+    const saved = this.#withTable(false, (db) =>
+      this.#writeQueueFact(
+        request.sessionId,
+        () =>
+          db
+            .prepare(
+              "UPDATE codex_owner_wait SET boot_id=?,entry=? WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0",
+            )
+            .run(
+              this.deps.bootId,
+              JSON.stringify(resumed),
+              request.sessionId,
+              request.requestId,
+              bootId,
+            ).changes === 1,
+      ),
     );
     if (!saved) return false;
     this.#arm(resumed, POLL_MS);
@@ -484,17 +492,18 @@ export class CodexOwnerWait {
         );
       }
       if (access !== "ready") throw new Error("codex-owner-wait-not-authorized");
-      const started = this.#withTable(
-        false,
-        (db) =>
-          db
-            .prepare(
-              "UPDATE codex_owner_wait SET delivering=1 WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0",
-            )
-            .run(request.sessionId, request.requestId, this.deps.bootId).changes === 1,
+      const started = this.#withTable(false, (db) =>
+        this.#writeQueueFact(
+          request.sessionId,
+          () =>
+            db
+              .prepare(
+                "UPDATE codex_owner_wait SET delivering=1 WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0",
+              )
+              .run(request.sessionId, request.requestId, this.deps.bootId).changes === 1,
+        ),
       );
       if (!started) throw new Error("codex-owner-wait-cancelled");
-      queueReadFactsChanged(this.deps.dataDir, "queue", [request.sessionId]);
     };
     const result = await this.deps.deliver(entry, beforeDispatch);
     // Another authenticated action may have replaced or removed this row during preflight.
@@ -564,10 +573,12 @@ export class CodexOwnerWait {
               request.requestId,
               request.sessionId,
             );
-          db.exec("COMMIT");
+          commitReadDeliveryFacts(db, this.deps.dataDir, () =>
+            this.#queueReadChanged(request.sessionId),
+          );
           return removed;
         } catch (error) {
-          db.exec("ROLLBACK");
+          if (db.isTransaction) db.exec("ROLLBACK");
           throw error;
         }
       }) === true;
@@ -575,8 +586,19 @@ export class CodexOwnerWait {
     return settled;
   }
 
-  #changed(sessionId: string): void {
+  #queueReadChanged(sessionId: string): void {
     queueReadFactsChanged(this.deps.dataDir, "queue", [sessionId]);
+  }
+
+  #writeQueueFact(sessionId: string, operation: () => boolean): boolean {
+    return writeReadDeliveryFacts(this.deps.dataDir, () => {
+      const changed = operation();
+      if (changed) this.#queueReadChanged(sessionId);
+      return changed;
+    });
+  }
+
+  #changed(sessionId: string): void {
     this.deps.changed(sessionId);
   }
 

@@ -189,6 +189,117 @@ async function inspectExecutable(executable) {
   return { target, bundle };
 }
 
+/** Exercise the packaged shared backend without changing how the renderer fixture starts. */
+export async function withPackagedSharedRuntime({ executables, exercise, afterStop, crashStage }) {
+  const applications = await Promise.all(executables.map(inspectExecutable));
+  const scratch = await realpath(await mkdtemp("/private/tmp/ak-shared-persistence-"));
+  const home = path.join(scratch, "home");
+  const dataDir = path.join(scratch, "data");
+  const profileDir = path.join(scratch, "profile");
+  const runtime = path.join(scratch, "runtime");
+  const env = {
+    ...createIsolatedWorkerEnvironment(home),
+    CFFIXED_USER_HOME: home,
+    AGENTKIB_DATA_DIR: dataDir,
+    ELECTRON_RUN_AS_NODE: "1",
+  };
+  const controller = new AbortController();
+  const interrupt = () => controller.abort(new Error("Packaged shared runtime interrupted"));
+  process.once("SIGINT", interrupt);
+  process.once("SIGTERM", interrupt);
+  let child;
+  try {
+    for (const directory of [home, dataDir, profileDir, runtime, env.TMPDIR]) {
+      await mkdir(directory, { mode: 0o700, recursive: true });
+    }
+    const mcp = await reservePort();
+    try {
+      await writeFile(
+        path.join(dataDir, "preferences.json"),
+        JSON.stringify({
+          mcp_network: { port: mcp.address().port, lan_enabled: false, lan_risk_accepted: false },
+          local_auto_refresh_enabled: false,
+          quota_auto_refresh_enabled: false,
+        }),
+        { mode: 0o600 },
+      );
+    } finally {
+      await releasePort(mcp);
+    }
+    const sandbox = await writeSandbox(scratch, [
+      ...new Set(applications.map(({ bundle }) => bundle)),
+    ]);
+    const key = path.join(runtime, "runtime-v1.key");
+    const socket = path.join(runtime, "runtime-v1.sock");
+    let previousKey;
+    for (const [stage, { target, bundle }] of applications.entries()) {
+      const backend = path.join(bundle, "Contents/Resources/app.asar/dist-electron/backend.cjs");
+      const signal = AbortSignal.any([AbortSignal.timeout(12_000), controller.signal]);
+      signal.throwIfAborted();
+      child = spawn(
+        "/usr/bin/sandbox-exec",
+        ["-f", sandbox, target, backend, "--local-runtime", runtime, dataDir],
+        { cwd: home, env, detached: true, stdio: "ignore" },
+      );
+      let launchError;
+      child.on("error", (error) => {
+        launchError = error;
+      });
+      for (;;) {
+        signal.throwIfAborted();
+        if (launchError || child.exitCode !== null || child.signalCode !== null)
+          throw new Error("Packaged shared runtime exited before serving");
+        const [keyEntry, socketEntry] = await Promise.all(
+          [key, socket].map((entry) =>
+            lstat(entry, { bigint: true }).catch((error) => {
+              if (error.code !== "ENOENT") throw error;
+            }),
+          ),
+        );
+        if (
+          keyEntry?.isFile() &&
+          socketEntry?.isSocket() &&
+          (!previousKey ||
+            previousKey.ino !== keyEntry.ino ||
+            previousKey.birthtimeNs !== keyEntry.birthtimeNs)
+        ) {
+          previousKey = keyEntry;
+          break;
+        }
+        await delay(40, undefined, { signal });
+      }
+      const context = { stage, dataDir, profileDir };
+      await exercise(context);
+      if (stage === crashStage) {
+        if (!signalGroup(child.pid, "SIGKILL") || !(await waitForGroupExit(child.pid)))
+          throw new Error("Cannot confirm isolated shared runtime crash");
+      } else {
+        await stopDesktop(child);
+        for (const entry of [key, socket]) {
+          try {
+            await lstat(entry);
+          } catch (error) {
+            if (error.code === "ENOENT") continue;
+            throw error;
+          }
+          throw new Error("Stopped shared runtime left its endpoint active");
+        }
+      }
+      child = undefined;
+      await afterStop?.(context);
+      controller.signal.throwIfAborted();
+    }
+  } finally {
+    try {
+      await stopDesktop(child);
+      await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+    } finally {
+      process.removeListener("SIGINT", interrupt);
+      process.removeListener("SIGTERM", interrupt);
+    }
+  }
+}
+
 /** Start each packaged desktop in order, preserving only the isolated fixture paths. */
 export async function withDesktopAcceptanceSequence({
   executables,

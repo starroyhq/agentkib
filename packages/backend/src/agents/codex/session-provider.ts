@@ -53,6 +53,7 @@ import {
 import { codexPhysicalHome, observeCodexQueueTarget } from "./codex-queue-read-binding";
 import { managedControlState } from "./codex-resume-state";
 import { openQueueReadWorld, type QueueReadWitness } from "../../sessions/queue-read-world";
+import { closeOrTransferQueueRead } from "../../sessions/read-delivery-observation";
 import { CodexHostQueue, hostQueueMode, readCodexHostQueueRecord } from "./codex-host-queue";
 import {
   captureCodexQueueCapabilities,
@@ -664,8 +665,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       limitEnded: (sessionId) => host.observeLane((observer) => observer.limitEnded?.(sessionId)),
       home: () => host.sessions.codexHome(),
       accountSalt: () => host.store.sessions.identitySalt(),
-      target: (id) => ({
-        stored: readManagedRecord(host.dataDir, id),
+      target: (id, mode) => ({
+        stored: readManagedRecord(host.dataDir, id, mode),
         indexed: host.store.sessions.get(id),
       }),
       endedTurns: (id) => this.endedTurns(id),
@@ -2523,7 +2524,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         hosted,
       );
     } finally {
-      witness.close();
+      closeOrTransferQueueRead(witness);
     }
   }
 
@@ -3272,7 +3273,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         ? result
         : revokeCodexQueueCapabilities({ ...result, features: result.features });
     } finally {
-      witness.close();
+      closeOrTransferQueueRead(witness);
     }
   }
 

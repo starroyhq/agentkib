@@ -1,9 +1,9 @@
-import { statSync } from "node:fs";
 import path from "node:path";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { canonicalize, pathIdentity } from "../../paths";
 import { readManagedRecord, managedSessionHasUnknownCommands } from "../../managed-ledger";
 import type { QueueReadWitness } from "../../sessions/queue-read-world";
+import { directoryDeliveryIdentity } from "../../sessions/read-delivery-ipc";
 import type { BackendStore } from "../../store";
 import { managedRecordInWorkspace, type ManagedRecord } from "./managed-records";
 
@@ -15,25 +15,8 @@ export type QueueDirectoryChecks = {
   homeEntry(): string;
 };
 
-function codexQueueDirectoryIdentity(directory: string, reason: string): string {
-  try {
-    const physical = canonicalize(directory);
-    const info = statSync(physical, { bigint: true });
-    if (info.isDirectory() && canonicalize(directory) === physical)
-      return JSON.stringify([
-        physical,
-        String(info.dev),
-        String(info.ino),
-        String(info.birthtimeNs),
-      ]);
-  } catch {
-    // The caller supplies a public reason. Do not surface paths from filesystem errors.
-  }
-  throw new Error(reason);
-}
-
 export function codexPhysicalHome(home: string) {
-  return codexQueueDirectoryIdentity(home, REMOTE_ERROR_CODES.codexHomeUnavailable);
+  return directoryDeliveryIdentity(home, REMOTE_ERROR_CODES.codexHomeUnavailable);
 }
 
 export function codexQueueHome(record: Pick<ManagedRecord, "home">, checks: QueueDirectoryChecks) {
@@ -57,8 +40,8 @@ export function codexQueueLocation(
     throw new Error("session-workspace-mismatch");
   const key = JSON.stringify([
     homeIdentity,
-    codexQueueDirectoryIdentity(cwd, REMOTE_ERROR_CODES.codexSessionDirectoryUnverified),
-    codexQueueDirectoryIdentity(workspace, "session-workspace-mismatch"),
+    directoryDeliveryIdentity(cwd, REMOTE_ERROR_CODES.codexSessionDirectoryUnverified),
+    directoryDeliveryIdentity(workspace, "session-workspace-mismatch"),
   ]);
   return { home, homeEntry, cwd, workspace, homeIdentity, key };
 }
@@ -115,7 +98,7 @@ export function observeCodexQueueTarget(
   witness.observe("index", () => JSON.stringify(host.store.sessions.queueReadFacts(id)));
   witness.observe("registry", () => {
     const indexed = host.store.sessions.get(id);
-    const managed = readManagedRecord(host.dataDir, id);
+    const managed = readManagedRecord(host.dataDir, id, "no-wait");
     return JSON.stringify(
       [indexed?.workspace_id, managed?.workspace_id].map((workspace) =>
         typeof workspace === "string" ? host.store.workspacePath(workspace) : null,
@@ -123,7 +106,7 @@ export function observeCodexQueueTarget(
     );
   });
   witness.observe("ledger", () => {
-    const row = readManagedRecord(host.dataDir, id);
+    const row = readManagedRecord(host.dataDir, id, "no-wait");
     return JSON.stringify([
       row && [
         row.workspace_id,
@@ -134,7 +117,7 @@ export function observeCodexQueueTarget(
         row.released,
         row.archived,
       ],
-      managedSessionHasUnknownCommands(host.dataDir, id),
+      managedSessionHasUnknownCommands(host.dataDir, id, "no-wait"),
     ]);
   });
 }

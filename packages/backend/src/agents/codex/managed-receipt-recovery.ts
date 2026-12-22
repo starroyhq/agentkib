@@ -18,6 +18,8 @@ import {
 } from "../../orchestration-worker-restart-recovery";
 import { managedRecordSchema } from "./managed-session-catalog";
 import type { ManagedRecord } from "./managed-records";
+import { queueReadFactsChanged } from "../../sessions/queue-read-world";
+import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
 
 type Context = {
   dataDir: string;
@@ -74,7 +76,9 @@ function settleDispatchedCodexReceipts(
     for (const outcome of outcomes)
       if (update.run(JSON.stringify(outcome), outcome.sessionId, outcome.requestId).changes > 0)
         resolved.push(outcome.requestId);
-    database.exec("COMMIT");
+    commitReadDeliveryFacts(database, dataDir, () => {
+      if (resolved.length) queueReadFactsChanged(dataDir, "ledger");
+    });
   } finally {
     if (database.isTransaction) database.exec("ROLLBACK");
     database.close();

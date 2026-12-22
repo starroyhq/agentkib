@@ -1,5 +1,6 @@
 import { claudeSessionTitle } from "./claude-host-title";
 import { queueReadFactsChanged } from "../../sessions/queue-read-world";
+import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import { claudeScheduleCandidateIds } from "./claude-schedule-candidates";
 import {
@@ -525,13 +526,10 @@ export class ClaudeHostStateStore {
         scheduleChanged =
           !!before && record !== row?.record && changedClaudeSchedule(before, state);
       }
-      database.exec("COMMIT");
-      queueReadFactsChanged(this.dataDir, "queue", [
-        this.scheduling.workerSessionId?.(sessionId) ?? sessionId,
-      ]);
+      commitReadDeliveryFacts(database, this.dataDir, () => this.#queueReadChanged(sessionId));
     } catch (error) {
       try {
-        database.exec("ROLLBACK");
+        if (database.isTransaction) database.exec("ROLLBACK");
       } catch {
         /* Preserve the operation failure. */
       }
@@ -568,14 +566,16 @@ export class ClaudeHostStateStore {
       database.exec(
         "CREATE TABLE IF NOT EXISTS claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
       );
+      beginManagedLedgerWrite(database);
       database.prepare("DELETE FROM claude_host_states WHERE session_id=?").run(sessionId);
-      queueReadFactsChanged(this.dataDir, "queue", [
-        this.scheduling.workerSessionId?.(sessionId) ?? sessionId,
-      ]);
+      commitReadDeliveryFacts(database, this.dataDir, () => this.#queueReadChanged(sessionId));
     } finally {
       database.close();
     }
   }
+
+  #queueReadChanged = (id: string) =>
+    queueReadFactsChanged(this.dataDir, "queue", [this.scheduling.workerSessionId?.(id) ?? id]);
 
   /** Catalog readers must not take over another process's recovery generation. */
   peek(sessionId: string, mode?: "no-wait"): ClaudeHostState | null {

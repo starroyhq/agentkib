@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { hasWorkerTasksTable, isCurrentUnsentWorkerTask } from "../../orchestration-turn-sources";
+import { hasReleasedWorkerTasks } from "../../orchestration/released-worker-tasks";
 import { serialQueuePrefix } from "../../orchestration/worker-queue-receipt-evidence";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 
@@ -70,9 +71,9 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
       }
     }
   }
-  if (!hasWorkerTasksTable(db)) return derived;
-  const tasks = db
-    .prepare(`
+  if (hasWorkerTasksTable(db)) {
+    const tasks = db
+      .prepare(`
     SELECT task.request_id AS requestId, task.turn_id AS turnId, task.source,
            task.lead_id AS leadId, task.lane_id AS laneId
       FROM orchestration_worker_tasks task
@@ -81,19 +82,39 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
      WHERE json_extract(lane.value,'$.sessionId')=?
        AND json_extract(lane.value,'$.workspaceId')=?
      ORDER BY task.rowid`)
-    .all(sessionId, workspaceId) as Array<Omit<Task, "sessionId" | "workspaceId">>;
-  for (const row of tasks) {
-    const task = { ...row, sessionId, workspaceId };
-    const execution = identifier(task.turnId) ?? task.requestId;
-    const existing = derived.get(execution);
-    if (existing?.originId === task.requestId) existing.task = task;
-    else
-      add({
-        requestId: execution,
-        originId: execution === task.requestId ? undefined : task.requestId,
-        task,
-        queue: false,
-      });
+      .all(sessionId, workspaceId) as Array<Omit<Task, "sessionId" | "workspaceId">>;
+    for (const row of tasks) {
+      const task = { ...row, sessionId, workspaceId };
+      const execution = identifier(task.turnId) ?? task.requestId;
+      const existing = derived.get(execution);
+      if (existing?.originId === task.requestId) existing.task = task;
+      else
+        add({
+          requestId: execution,
+          originId: execution === task.requestId ? undefined : task.requestId,
+          task,
+          queue: false,
+        });
+    }
+  }
+  if (hasReleasedWorkerTasks(db)) {
+    const rows = db
+      .prepare(
+        "SELECT request_id, turn_id FROM orchestration_released_worker_tasks WHERE session_id=?",
+      )
+      .all(sessionId);
+    for (const row of rows) {
+      const origin = identifier(row.request_id);
+      if (!origin) throw new Error("Missing released Antigravity task identity");
+      const execution = identifier(row.turn_id) ?? origin;
+      const previous = derived.get(execution);
+      if (!previous || (execution !== origin && previous.originId !== origin))
+        add({
+          requestId: execution,
+          originId: execution === origin ? undefined : origin,
+          queue: false,
+        });
+    }
   }
   return derived;
 }

@@ -318,3 +318,33 @@ it.each(["leaseEpoch", "hostInstanceId", "duplicate"] as const)(
     ).toBeNull();
   },
 );
+
+it("keeps a conflicting create fenced beyond the report limit without exposing either original number", () => {
+  const { host, binding, agyLease, insert } = fixture();
+  const origin = {
+    operation: "create",
+    runtimeBootId: host.runtimeBootId,
+    agyCreateSessionId: binding.sessionId,
+    nativeId: binding.nativeId,
+    agyLease,
+  };
+  const accepted = {
+    sessionId: binding.sessionId,
+    runtimeBootId: host.runtimeBootId,
+    completed: true,
+  };
+  const original = insert(origin, accepted, "create");
+  for (let n = 0; n < 256; n++) insert();
+  const conflict = insert(origin, null, "create");
+  expect(antigravityUpgradeBlocker(host, binding)).not.toBeNull();
+  const scope = { receiptDeviceId: device };
+  expect(readAntigravityUpgradeBlockers(host, binding)).toMatchObject({
+    status: "truncated",
+    waitFor: allGaps,
+  });
+  for (const requestId of [original, conflict]) {
+    const report = readAntigravityUpgradeBlockers(host, binding, scope, { requestId });
+    expect(report.blockers).toMatchObject([{ attribution: "unverified", missing: allGaps }]);
+    expect(JSON.stringify(report)).not.toContain(requestId);
+  }
+});

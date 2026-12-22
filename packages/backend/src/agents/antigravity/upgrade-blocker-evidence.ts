@@ -78,23 +78,11 @@ function nonempty(value: unknown): value is string {
 
 type CandidateTarget = { requestId?: string };
 
-function contradictsBinding(evidence: JsonRecord | undefined, binding: ManagedBinding) {
-  const lease = evidence?.agyLease;
-  return (
-    (evidence?.nativeId !== undefined && evidence.nativeId !== binding.nativeId) ||
-    (lease !== undefined &&
-      (!isRecord(lease) ||
-        lease.bindingHostId !== binding.hostId ||
-        lease.slotId !== binding.slotId ||
-        (lease.bindingCreatedAt !== undefined && lease.bindingCreatedAt !== binding.createdAt)))
-  );
-}
-
 function classify(
   row: UpgradeCommandRow,
   binding: ManagedBinding,
   scope: AntigravityUpgradeBlockerScope,
-  contradictoryCreate: boolean,
+  conflict: boolean,
 ) {
   const evidence = readUpgradeCommandRecord(row.evidence);
   const result = readUpgradeCommandRecord(row.result);
@@ -113,8 +101,7 @@ function classify(
       evidence?.agyCreateSessionId === binding.sessionId &&
       (result?.sessionId === undefined || result.sessionId === binding.sessionId));
   const contradicts =
-    contradictoryCreate ||
-    contradictsBinding(evidence, binding) ||
+    conflict ||
     (evidence?.workspaceId !== undefined && evidence.workspaceId !== binding.workspaceId) ||
     (evidence?.executionMode !== undefined && evidence.executionMode !== executionMode);
   const scoped =

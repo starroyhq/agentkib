@@ -35,3 +35,19 @@ export function exactBindingLease(evidence: JsonRecord | undefined, binding: Man
     Number(lease.leaseEpoch) > 0
   );
 }
+
+/** Partial lease metadata cannot conceal a contradictory binding identity. */
+export function conflictsWithBindingOrigin(
+  evidence: JsonRecord | undefined,
+  binding: ManagedBinding,
+) {
+  const lease = evidence?.agyLease;
+  return (
+    (evidence?.nativeId != null && evidence.nativeId !== binding.nativeId) ||
+    (lease !== undefined &&
+      (!isRecord(lease) ||
+        lease.bindingHostId !== binding.hostId ||
+        lease.slotId !== binding.slotId ||
+        (lease.bindingCreatedAt !== undefined && lease.bindingCreatedAt !== binding.createdAt)))
+  );
+}

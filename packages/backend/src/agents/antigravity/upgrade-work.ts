@@ -283,7 +283,14 @@ function unresolvedCandidate(
   )
     return null;
   if (boot && evidence.runtimeBootId === boot) {
-    if (!derived && row.phase === "prepared" && !hasNativeWriteAnchor(evidence)) return null;
+    if (
+      !derived &&
+      row.phase === "prepared" &&
+      row.result === null &&
+      row.claim_version === 1 &&
+      !hasNativeWriteAnchor(evidence)
+    )
+      return null;
     if (
       activeControl === row.request_id &&
       (row.phase === "prepared" || row.phase === "dispatched") &&
@@ -291,10 +298,20 @@ function unresolvedCandidate(
       row.claim_version === 1
     )
       return null;
-    if (confirmedCurrentControl(candidate, binding, boot)) return null;
+    if (
+      confirmedCurrentControl(candidate, binding, boot) &&
+      !(derived?.queue && result?.accepted === true && !hasNativeWriteAnchor(evidence))
+    )
+      return null;
     // Same-host restart is already serialized by the shared connection. A history
     // probe must reach that gate to report a busy read rather than a lost source.
-    if (!derived && evidence.operation === "worker-restart") return null;
+    if (
+      !derived &&
+      evidence.operation === "worker-restart" &&
+      row.phase === "dispatched" &&
+      row.result === null
+    )
+      return null;
   }
   if (derived && !verifiedZeroWrite(row, evidence, result, binding.sessionId))
     return commandBlocker(row, binding, "old-outcome-unconfirmed");

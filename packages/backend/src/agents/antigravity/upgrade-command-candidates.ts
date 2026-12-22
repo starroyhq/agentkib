@@ -3,6 +3,7 @@ import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isRecord } from "./antigravity-frame-value";
 import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
 import {
+  conflictsWithBindingOrigin,
   exactBindingLease,
   hasNativeWriteAnchor,
   matchesBindingOrigin,
@@ -167,8 +168,7 @@ function commandBindingCandidate(
     !originTarget &&
     !receiptTarget &&
     !physicalMatch &&
-    !hasOtherPhysicalOrigin(evidence, binding) &&
-    (evidence.operation === "create" || evidence.operation === undefined);
+    !hasOtherPhysicalOrigin(evidence, binding);
   const direct = row.session_id === binding.sessionId;
   if (
     !direct &&
@@ -185,10 +185,11 @@ function commandBindingCandidate(
     derived?.invalid ||
     missingCommand ||
     !scoped ||
+    (workspaceCreate && evidence?.operation !== "create") ||
     (receiptTarget && receiptTarget !== binding.sessionId) ||
     (originTarget && originTarget !== binding.sessionId) ||
-    (evidence?.nativeId != null && evidence.nativeId !== binding.nativeId) ||
-    (derived && !direct) ||
+    conflictsWithBindingOrigin(evidence, binding) ||
+    (derived && (!direct || (derived.queue && evidence?.operation !== "send"))) ||
     (!direct && !syntheticCreate) ||
     (linkedCreate &&
       (row.session_id !== `antigravity-create:${row.request_id}` ||
@@ -237,17 +238,20 @@ export function* antigravityCommandCandidates(database: DatabaseSync, binding: M
       createdAt: binding.createdAt,
       derived: JSON.stringify([...derived.keys()]),
     }) as Iterable<UpgradeCommandRow>;
-  const creates: AntigravityCommandCandidate[] = [];
+  let firstCreate: AntigravityCommandCandidate | undefined;
+  let duplicateCreate = false;
   for (const row of rows) {
     const candidate = commandBindingCandidate(row, binding, derived.get(row.request_id));
     derived.delete(row.request_id);
     if (!candidate) continue;
-    if (candidate.linkedCreate) creates.push(candidate);
-    else yield candidate;
+    if (!candidate.linkedCreate) yield candidate;
+    else if (!firstCreate) firstCreate = candidate;
+    else {
+      duplicateCreate = true;
+      yield { ...candidate, conflict: true };
+    }
   }
-  if (creates.length > 1) {
-    for (const create of creates) yield { ...create, conflict: true };
-  } else if (creates[0]) yield creates[0];
+  if (firstCreate) yield { ...firstCreate, conflict: firstCreate.conflict || duplicateCreate };
   for (const [id, reference] of derived) {
     const candidate = commandBindingCandidate(
       {

@@ -6456,7 +6456,7 @@ it.each(
     }
   }
 });
-it.each(["fresh", "prior-unclaimed", "prior-started", "prior-detached"])(
+it.each(["fresh", "prior-unclaimed", "prior-started", "prior-detached", "removed without command"])(
   "fences other Worker registrations (%s)",
   async (kind) => {
     const f = fixture(),
@@ -6472,7 +6472,7 @@ it.each(["fresh", "prior-unclaimed", "prior-started", "prior-detached"])(
     onTestFinished(() => db.close());
     if (kind !== "fresh")
       expect(worker.service.registry.rememberWorkerTask(lead, lane.id, old)).toBe(true);
-    if (kind === "prior-started" || kind === "prior-detached")
+    if (["prior-started", "prior-detached", "removed without command"].includes(kind))
       expect(
         db
           .prepare("UPDATE orchestration_worker_tasks SET turn_id=? WHERE request_id=?")
@@ -6486,6 +6486,9 @@ it.each(["fresh", "prior-unclaimed", "prior-started", "prior-detached"])(
         runtimeBootId: "prior",
       });
       dispatchManagedCommand(f.data, actual);
+    }
+    const removed = kind === "prior-detached" || kind === "removed without command";
+    if (removed) {
       await worker.service.removeWorker(lead, sessionId);
       expect(
         db
@@ -6494,8 +6497,7 @@ it.each(["fresh", "prior-unclaimed", "prior-started", "prior-detached"])(
       ).toBe(0);
     }
     const frames = f.writes.length;
-    const reply =
-      kind === "prior-detached" ? await sendSharedFixture(f.web, sessionId) : await worker.send();
+    const reply = removed ? await sendSharedFixture(f.web, sessionId) : await worker.send();
     const methods = f.writes.slice(frames).map((x) => x.method);
     if (reply.accepted) await f.finishTurn(sessionId);
     if (kind === "fresh") expect(methods).toEqual(["session/prompt"]);
@@ -6595,3 +6597,45 @@ it.each(["known", "removed", "alien", "no-command", "no-command-removed"] as con
     }
   },
 );
+
+it("dispatches a proven queued execution once without treating its own reservation as old work", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+  worker.service.lanes.workerReads = {
+    antigravity: (...args) => f.web.antigravitySessionProvider().workerReadSnapshot(...args),
+  };
+  expect(await worker.send()).toMatchObject({ accepted: true, operation: "send" });
+  const queued = await worker.send();
+  expect(queued).toMatchObject({ accepted: true, operation: "queue-add" });
+  await f.finishTurn(sessionId);
+
+  const schedule = (await f.web.serialScheduleList()).find(({ next }) => next);
+  if (!schedule?.next) throw new Error("fixture queue head was not eligible");
+  const fields = {
+    sessionId,
+    requestId: schedule.next.requestId,
+    deviceId: schedule.next.deviceId,
+    runtimeBootId: schedule.runtimeBootId,
+    expectedRevision: schedule.revision,
+    itemId: schedule.next.itemId,
+  };
+  const prepared = await f.web.serialSchedule({ ...fields, operation: "schedule-prepare" });
+  expect(prepared).toMatchObject({ accepted: true });
+  const frames = f.writes.length;
+  const dispatch = {
+    ...fields,
+    operation: "schedule-dispatch",
+    permitId: prepared.permitId,
+    restrictNativePolicy: false,
+  };
+  const sent = await f.web.serialSchedule(dispatch);
+  expect(sent, JSON.stringify(sent)).toMatchObject({ accepted: true });
+  expect(f.writes.slice(frames).map(({ method }) => method)).toEqual(["session/prompt"]);
+  await f.finishTurn(sessionId);
+  const after = f.writes.length;
+  await f.web.serialSchedule(dispatch).catch(() => undefined);
+  expect(f.writes).toHaveLength(after);
+  expect(fields.requestId).not.toBe(queued.requestId);
+});

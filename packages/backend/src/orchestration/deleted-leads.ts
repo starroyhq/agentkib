@@ -41,6 +41,8 @@ export function resolvedLeadDeletions(database: DatabaseSync, candidates: LeadGe
       .get()
   )
     return new Set<string>();
+  // Recovery can pass full lead records. Bind only the fields the receipt check reads.
+  const generations = candidates.map(({ sessionId, createdAt }) => ({ sessionId, createdAt }));
   // Compatibility: Older delete receipts have no lead generation and cannot prove which role ended.
   // Compatibility: Successful Codex deletes can omit the control outcome.
   const rows = database
@@ -61,6 +63,6 @@ export function resolvedLeadDeletions(database: DatabaseSync, candidates: LeadGe
            AND json_type(command.result,'$.deleted')='true'
          END`,
     )
-    .all(JSON.stringify(candidates)) as Pick<LeadGeneration, "sessionId">[];
+    .all(JSON.stringify(generations)) as Pick<LeadGeneration, "sessionId">[];
   return new Set(rows.map(({ sessionId }) => sessionId));
 }

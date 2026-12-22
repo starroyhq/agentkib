@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { WebClient, type SessionQueue } from "@agentkib/web-client";
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
@@ -7,7 +8,6 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
-import { WebClient, type SessionQueue } from "@agentkib/web-client";
 import { RuntimeRequestError } from "../runtime-host";
 import { WebAccessService, type WebAdminRequest } from "./service";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
@@ -455,7 +455,6 @@ it("keeps an unrelated queue runtime failure generic", async () => {
     data: { error: REMOTE_ERROR_CODES.requestFailed },
   });
 });
-
 
 it("keeps the operation in the legacy path authoritative", async () => {
   await pair({ advancedControl: true });

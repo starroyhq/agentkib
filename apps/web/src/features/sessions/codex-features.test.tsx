@@ -135,11 +135,38 @@ it("keeps a same-binding queue read-only after handback and clears it on a works
   act(() => publishSessionInvalidation(state.client, "s", ["queue", "receipts", "ownership"]));
   expect(read).toHaveBeenCalledOnce();
 
-  state.current = { ...state.current!, workspace_id: "other" };
+  const refreshed = deferred<SessionQueue>();
+  read.mockReturnValueOnce(refreshed.promise);
+  const recovered = {
+    ...state.capabilities,
+    features: { "queue-list": { available: true }, "queue-delete": { available: true } },
+  };
+  recordCapabilityRead(recovered, nextQueueObservationOrder());
+  state.capabilities = recovered;
   view.rerender(<SessionTools open />);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(screen.getByText(/上次读取/)).toBeVisible();
+  const remove = screen.getByRole("button", { name: "移除" });
+  expect(remove).toBeDisabled();
+  fireEvent.click(remove);
+  expect(state.runSessionAction).not.toHaveBeenCalled();
+
+  state.current = { ...state.current!, workspace_id: "other" };
+  state.capabilities = {
+    ...recovered,
+    features: { "queue-list": { available: false, reason: "session-released" } },
+  };
+  view.rerender(<SessionTools open />);
+  await act(async () =>
+    refreshed.resolve({
+      sessionId: "s",
+      data: [{ id: "late", text: "Late previous workspace item" }],
+    }),
+  );
   expect(screen.queryByText("Visible before handback")).not.toBeInTheDocument();
+  expect(screen.queryByText("Late previous workspace item")).not.toBeInTheDocument();
   expect(screen.queryByText("队列为空")).not.toBeInTheDocument();
-  expect(read).toHaveBeenCalledOnce();
+  expect(read).toHaveBeenCalledTimes(2);
 });
 
 it("reads a personal waiting item once when both queue surfaces are open during recovery", async () => {

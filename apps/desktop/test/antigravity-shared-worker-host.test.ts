@@ -7334,7 +7334,12 @@ it.each(
     "send-previous-host",
     "send-other-store",
     "send-same-store",
-  ].flatMap((kind) => ["hot", "cold", "history"].map((route) => ({ kind, route }))),
+  ]
+    .flatMap((kind) => ["hot", "cold", "history"].map((route) => ({ kind, route })))
+    .concat({
+      kind: "send-previous-host",
+      route: "reopened",
+    }),
 )("R2 identity $kind $route", async ({ kind, route }) => {
   const f = fixture(),
     original = randomUUID(),
@@ -7505,13 +7510,16 @@ it.each(
     expect(receipt).toMatchObject({ accepted: true, completed: false });
     expect(evidence.agyPromptTerminal).toMatchObject({ outcome: "completed" });
     expect(evidence.cliDatabaseIdentity).toBe(e.cliDatabaseIdentity);
-    if (kind === "send-previous-host") evidence.runtimeBootId = receipt.runtimeBootId = "previous";
+    if (kind === "send-previous-host" && route !== "reopened")
+      evidence.runtimeBootId = receipt.runtimeBootId = "previous";
     if (kind === "send-other-store") evidence.cliDatabaseIdentity = "different-fixture-database";
-    expect(
-      db
-        .prepare("UPDATE managed_commands SET evidence=?, result=? WHERE request_id=?")
-        .run(JSON.stringify(evidence), JSON.stringify(receipt), sent.requestId).changes,
-    ).toBe(1);
+    if (kind !== "send-same-store" && route !== "reopened") {
+      expect(
+        db
+          .prepare("UPDATE managed_commands SET evidence=?, result=? WHERE request_id=?")
+          .run(JSON.stringify(evidence), JSON.stringify(receipt), sent.requestId).changes,
+      ).toBe(1);
+    }
   }
   if (kind === "cleared")
     extra(
@@ -7526,7 +7534,15 @@ it.each(
         completed: false,
       },
     );
-  if (route !== "hot") expect(f.confirmExit()).toBe(true);
+  let web = f.web;
+  if (route === "reopened") {
+    await web.closeAsync();
+    f.confirmExit();
+    web = f.restartHost();
+    onTestFinished(() => web.closeAsync());
+    host.runtimeBootId = web.antigravitySessionProvider().host.runtimeBootId;
+    expect(host.runtimeBootId).not.toBe(e.runtimeBootId);
+  } else if (route !== "hot") expect(f.confirmExit()).toBe(true);
   const start = f.writes.length,
     n = f.launches();
   const diag = readAntigravityUpgradeBlockers(host, b, { receiptDeviceId: deviceId });
@@ -7563,8 +7579,14 @@ it.each(
           () => true,
           () => false,
         )
-      : (await sendSharedFixture(f.web, sessionId)).accepted === true;
-  if (ok && route !== "history") await f.finishTurn(sessionId);
+      : (await sendSharedFixture(web, sessionId)).accepted === true;
+  if (ok && route !== "history" && route !== "reopened") await f.finishTurn(sessionId);
+  if (route === "reopened")
+    expect(JSON.parse(String(get(terminalRequestId!).result))).toMatchObject({
+      accepted: true,
+      completed: false,
+      runtimeBootId: e.runtimeBootId,
+    });
   const healthy =
     ["normal", "unrelated", "other-workspace", "other-binding", "cleared"].includes(kind) ||
     ["restart-confirmed", "claim-current", "send-same-store"].includes(kind);

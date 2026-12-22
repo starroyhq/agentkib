@@ -66,6 +66,8 @@ export async function replaceAntigravityResident<T>(
   const binding = record?.binding;
   if (!record || binding?.storageScope !== "shared-slot") {
     record?.runner.close();
+    if ((await record?.lease?.waitForExit()) === false)
+      throw new AcpUndispatchedError("session-open-elsewhere");
     return connect();
   }
   const { runner } = record;

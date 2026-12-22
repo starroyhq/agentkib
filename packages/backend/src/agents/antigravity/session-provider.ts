@@ -1030,7 +1030,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let record: AntigravityRunnerRecord | undefined;
     const { runner, lease } = await connectAntigravityWithLease(
       this.host.dataDir,
-      target.binding?.sessionId,
+      {
+        sessionId: binding?.sessionId,
+        defaultLibraryId: !shared && attachmentVersion ? version.cliDatabaseIdentity : null,
+      },
       verifyAttachment,
       executable,
       workspace,

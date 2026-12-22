@@ -1,5 +1,7 @@
+import { mkdirSync } from "node:fs";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { acquireManagedSessionLease } from "../../managed-session-lock";
+import { acquireManagedSessionLease, acquirePortableFileLease } from "../../managed-session-lock";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { AntigravityManagedRunner } from "./antigravity-managed-runner";
 
@@ -10,6 +12,23 @@ export function acquireAntigravitySessionLease(dataDir: string, sessionId: strin
     throw new AcpUndispatchedError(
       error instanceof Error && error.message === "session-managed-by-another-runtime"
         ? error.message
+        : "session-unavailable",
+    );
+  }
+}
+
+function acquireAntigravityDefaultLibraryLease(dataDir: string, fileId: string) {
+  if (!/^\d+:\d+$/.test(fileId)) throw new AcpUndispatchedError("session-unavailable");
+  try {
+    const root = path.join(dataDir, "codex-managed");
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    return acquirePortableFileLease(
+      path.join(root, `agy-library-${fileId.replace(":", "-")}.lock`),
+    );
+  } catch (error) {
+    throw new AcpUndispatchedError(
+      error instanceof Error && error.message === "session-managed-by-another-runtime"
+        ? "session-open-elsewhere"
         : "session-unavailable",
     );
   }
@@ -83,12 +102,30 @@ export async function closeBoundAntigravityRunners(
 
 export async function connectAntigravityWithLease(
   dataDir: string,
-  sessionId: string | undefined,
+  target: { sessionId: string | undefined; defaultLibraryId: string | null },
   verify: () => void,
   ...args: Parameters<typeof AntigravityManagedRunner.connect>
 ) {
-  if (!sessionId) return { runner: await AntigravityManagedRunner.connect(...args) };
-  const lease = new AntigravitySessionLease(acquireAntigravitySessionLease(dataDir, sessionId));
+  const { sessionId, defaultLibraryId } = target;
+  const releaseBinding = sessionId ? acquireAntigravitySessionLease(dataDir, sessionId) : undefined;
+  let releaseLibrary: (() => void) | undefined;
+  try {
+    releaseLibrary = defaultLibraryId
+      ? acquireAntigravityDefaultLibraryLease(dataDir, defaultLibraryId)
+      : undefined;
+  } catch (error) {
+    releaseBinding?.();
+    throw error;
+  }
+  if (!releaseBinding && !releaseLibrary)
+    return { runner: await AntigravityManagedRunner.connect(...args) };
+  const lease = new AntigravitySessionLease(() => {
+    try {
+      releaseBinding?.();
+    } finally {
+      releaseLibrary?.();
+    }
+  });
   const [executable, workspace, nativeId, env, publish, recover, revision, observe, options] = args;
   let ownsLease = true;
   try {

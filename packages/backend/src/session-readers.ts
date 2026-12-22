@@ -832,7 +832,7 @@ export class SessionReaders {
     selection: {
       matches?: (nativeRef: string) => boolean;
       indexedSessionIds?: readonly string[];
-      antigravityResolve?: { hint: string | undefined; trajectoryRef?: string };
+      antigravityResolve?: { hint: string | undefined; requireCompleteSource?: boolean };
     } = {},
   ): Promise<NativeListing> {
     const collection = sessionCollection(workspace);
@@ -895,13 +895,10 @@ export class SessionReaders {
       }
     }
   }
-  antigravityCliTrajectoryRef(id: string) {
-    const salt = this.store.identitySalt();
-    return this.#antigravity.cliTrajectoryRef(
-      (nativeRef) => sessionIdentity(salt, "antigravity", nativeRef) === id,
-    );
+  antigravityCliTrajectorySnapshot() {
+    return this.#antigravity.cliTrajectorySnapshot();
   }
-  async resolve(id: string, options?: { requireCompleteSource?: boolean; trajectoryRef?: string }) {
+  async resolve(id: string, options?: { requireCompleteSource?: boolean }) {
     const summary = this.store.get(id);
     if (!summary) throw new Error("Conversation metadata is no longer available");
     const agent = summary.agent;
@@ -949,7 +946,7 @@ export class SessionReaders {
               matches,
               antigravityResolve: {
                 hint: this.store.nativeRefHint?.(id),
-                trajectoryRef: options?.trajectoryRef,
+                requireCompleteSource: options?.requireCompleteSource,
               },
             }
           : undefined,

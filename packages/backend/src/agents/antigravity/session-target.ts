@@ -573,17 +573,12 @@ export class AntigravityTargets {
         throw new AcpUndispatchedError("session-unavailable");
       return { ...bound, attachmentVersion };
     }
-    const candidate =
-      hint ?? (observing ? undefined : await this.#coldTrajectoryRef(sessionId, check));
-    const version =
-      checkedHint ?? (candidate && this.checks.checkTrajectory(candidate, undefined, check));
+    const physical = !observing && !hint ? await this.#coldTrajectories(check) : undefined;
     if (!this.checks.enabled()) throw new AcpUndispatchedError(ANTIGRAVITY_ACP_DISABLED);
     // Compatibility: unbound default sessions still require the native directory.
     const resolved = await this.host.sessions.resolve(
       sessionId,
-      observing
-        ? undefined
-        : { requireCompleteSource: true, ...(candidate && { trajectoryRef: candidate }) },
+      observing ? undefined : { requireCompleteSource: true },
     );
     if (resolved.native.agent !== "antigravity") throw new Error("session-not-antigravity");
     if (resolved.native.native_ref.startsWith("antigravity-local-v1-"))
@@ -602,14 +597,15 @@ export class AntigravityTargets {
     };
     this.verifyBinding(sessionId, target, check);
     if (observing) {
-      if (!version) this.checks.checkTrajectory(nativeId, undefined, check);
+      if (!checkedHint) this.checks.checkTrajectory(nativeId, undefined, check);
       return target;
     }
     if (resolved.native.availability !== "readable") throw new Error("session-read-only");
-    if (!candidate || candidate !== nativeId || !version)
+    const version = checkedHint ?? physical?.get(nativeId.toLowerCase());
+    if ((hint !== undefined && hint !== nativeId) || !version?.cliDatabaseIdentity)
       throw new AcpUndispatchedError("session-unavailable");
     const attachmentVersion = this.checks.checkTrajectory(nativeId, undefined, check);
-    traceAntigravityStoreCheck(version, attachmentVersion, check);
+    traceAntigravityStoreCheck({ ...version, appIde: null }, attachmentVersion, check);
     if (
       attachmentVersion.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
       attachmentVersion.cli !== version.cli
@@ -618,10 +614,10 @@ export class AntigravityTargets {
     return { ...target, attachmentVersion };
   }
 
-  async #coldTrajectoryRef(sessionId: string, check: AntigravityAdmissionCheck) {
+  async #coldTrajectories(check: AntigravityAdmissionCheck) {
     const started = performance.now();
     try {
-      return await this.host.sessions.antigravityCliTrajectoryRef(sessionId);
+      return await this.host.sessions.antigravityCliTrajectorySnapshot();
     } catch (error) {
       traceAntigravityAdmission({ stage: "store-evidence", result: "unverified", check }, started);
       throw error;

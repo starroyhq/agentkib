@@ -203,6 +203,25 @@ function safeFile(root: string, relative: string, max = MAX_TOTAL): string | nul
   }
   return current;
 }
+function trajectoryFileIdentity(root: string | null, name: string) {
+  const file = root && safeFile(root, `conversations/${name}`, Infinity);
+  if (!file) return null;
+  const stat = lstatSync(file, { bigint: true });
+  if (!stat.isFile()) throw new Error("session-unavailable");
+  const fileId = `${stat.dev}:${stat.ino}`;
+  return { fileId, version: `${fileId}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` };
+}
+
+function cliFileVersion(root: string | null, stem: string) {
+  const database = trajectoryFileIdentity(root, `${stem}.db`);
+  const wal = trajectoryFileIdentity(root, `${stem}.db-wal`);
+  if (wal && !database) throw new Error("session-unavailable");
+  return {
+    cli: database && JSON.stringify([database.version, wal?.version ?? null]),
+    cliDatabaseIdentity: database?.fileId ?? null,
+  };
+}
+
 function boundedRead(root: string, relative: string): Buffer | null {
   const file = safeFile(root, relative, MAX_METADATA);
   if (!file) return null;
@@ -381,36 +400,52 @@ export class AntigravityLocalStore {
     }
   }
 
-  /** Recover a cold target's identifier without trusting the contents of its trajectory. */
-  async cliTrajectoryRef(matches: (nativeRef: string) => boolean): Promise<string | undefined> {
+  /** Capture physical candidates before ACP supplies the original, case-sensitive session ID. */
+  async cliTrajectorySnapshot() {
+    const candidates = new Map<string, ReturnType<typeof cliFileVersion> | null>();
     try {
       const root = this.#cliRoot();
-      if (!root) return;
+      if (!root) return candidates;
       const directory = path.join(root, "conversations");
       const info = lstatSync(directory);
       if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("session-unavailable");
       const entries = opendirSync(directory);
       try {
-        let candidates = 0;
+        let count = 0;
         for (let seen = 0; ; seen++) {
           if (seen && seen % TRAJECTORY_SCAN_BATCH === 0) await yieldDirectoryScan();
           const entry = entries.readSync();
-          if (!entry) return;
+          if (!entry) return candidates;
           if (seen === MAX_TRAJECTORY_ENTRIES) throw new AntigravityTrajectoryScanLimit();
           if (!entry.isFile() || !entry.name.endsWith(".db")) continue;
           const stem = entry.name.slice(0, -3);
-          if (!UUID.test(stem) || stem !== stem.toLowerCase()) continue;
-          if (++candidates > MAX_RECORDS) throw new AntigravityTrajectoryScanLimit();
-          if (matches(stem)) return stem;
-          // Older ACP catalogs could register the all-uppercase spelling for this same file.
-          const uppercase = stem.toUpperCase();
-          if (uppercase !== stem && matches(uppercase)) return uppercase;
+          if (!UUID.test(stem)) continue;
+          if (++count > MAX_RECORDS) throw new AntigravityTrajectoryScanLimit();
+          const key = stem.toLowerCase();
+          let source;
+          try {
+            source = cliFileVersion(root, stem);
+          } catch {
+            candidates.set(key, null);
+            continue;
+          }
+          if (!source.cliDatabaseIdentity) {
+            candidates.set(key, null);
+            continue;
+          }
+          const previous = candidates.get(key);
+          if (previous === undefined) candidates.set(key, source);
+          else if (
+            previous?.cliDatabaseIdentity !== source.cliDatabaseIdentity ||
+            previous.cli !== source.cli
+          )
+            candidates.set(key, null);
         }
       } finally {
         entries.closeSync();
       }
     } catch (error) {
-      if (absent(error)) return;
+      if (absent(error)) return candidates;
       if (error instanceof AntigravityTrajectoryScanLimit) throw error;
       throw new Error("session-unavailable");
     }
@@ -419,24 +454,28 @@ export class AntigravityLocalStore {
   /** Stat only. SQLite's shared-memory sidecar is also touched by readers. */
   trajectoryVersion(id: string, includeCli = true): AntigravityTrajectoryVersion {
     if (!UUID.test(id)) throw new Error("session-unavailable");
-    const stem = `conversations/${id.toLowerCase()}`;
-    const identity = (root: string | null, relative: string) => {
-      const file = root && safeFile(root, relative, Infinity);
-      if (!file) return null;
-      const stat = lstatSync(file, { bigint: true });
-      if (!stat.isFile()) throw new Error("session-unavailable");
-      const fileId = `${stat.dev}:${stat.ino}`;
-      return { fileId, version: `${fileId}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` };
+    const lower = id.toLowerCase();
+    const root = includeCli ? this.#cliRoot() : null;
+    const canonical = cliFileVersion(root, lower);
+    // Compatibility: default CLI libraries can store the ACP UUID in lowercase.
+    const exact = this.storage || lower === id ? canonical : cliFileVersion(root, id);
+    if (
+      exact.cliDatabaseIdentity &&
+      canonical.cliDatabaseIdentity &&
+      (exact.cliDatabaseIdentity !== canonical.cliDatabaseIdentity || exact.cli !== canonical.cli)
+    )
+      throw new Error("session-unavailable");
+    const readonlySource = (surface: AntigravityLocalSurface) => {
+      const base = safeRoot(this.#home(), surface);
+      return (
+        trajectoryFileIdentity(base, `${lower}.pb`) ??
+        (lower === id ? null : trajectoryFileIdentity(base, `${id}.pb`))
+      );
     };
-    const cliRoot = includeCli ? this.#cliRoot() : null;
-    const database = identity(cliRoot, `${stem}.db`);
-    const wal = identity(cliRoot, `${stem}.db-wal`);
-    if (wal && !database) throw new Error("session-unavailable");
-    const app = identity(safeRoot(this.#home(), "app"), `${stem}.pb`);
-    const ide = identity(safeRoot(this.#home(), "ide"), `${stem}.pb`);
+    const app = readonlySource("app");
+    const ide = readonlySource("ide");
     return {
-      cli: database && JSON.stringify([database.version, wal?.version ?? null]),
-      cliDatabaseIdentity: database?.fileId ?? null,
+      ...(exact.cliDatabaseIdentity ? exact : canonical),
       appIde: app || ide ? JSON.stringify([app?.version ?? null, ide?.version ?? null]) : null,
     };
   }

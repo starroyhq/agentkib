@@ -1,5 +1,6 @@
 import { useContext, useLayoutEffect } from "react";
 import { InlineQueueRecoveryContext } from "./inline-queue-context";
+import { bindQueueAction } from "./queue-write-grant";
 import { useComposerQueueResume } from "./queue-pause-generation";
 import {
   queueResumeWriteBlocked,
@@ -101,7 +102,10 @@ export function useInlineComposerState({
   submitted: boolean;
   experimentalEnabled: boolean;
   blocksQueueResume: boolean;
-  runSessionAction: (action: "queue-resume") => Promise<unknown>;
+  runSessionAction: (
+    action: "queue-resume",
+    fields?: ReturnType<typeof bindQueueAction>,
+  ) => Promise<unknown>;
 }) {
   const {
     stopPausesQueue,
@@ -159,7 +163,11 @@ export function useInlineComposerState({
         submitted ||
         !experimentalEnabled ||
         blocksQueueResume,
-      runSessionAction,
+      isQueueReadCurrent: activeSnapshot?.isCurrent,
+      runSessionAction: (action) => {
+        const fields = bindQueueAction(action, activeSnapshot?.writeGrant);
+        return fields ? runSessionAction(action, fields) : runSessionAction(action);
+      },
     });
   return {
     stopPausesQueue,

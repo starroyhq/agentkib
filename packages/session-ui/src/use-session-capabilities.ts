@@ -9,6 +9,12 @@ import {
 } from "@agentkib/web-client";
 
 import { projectedExecutionMode, settingsAgentForCurrentSession } from "./agents/session-settings";
+import {
+  nextQueueObservationOrder,
+  recordCapabilityRead,
+  revokeQueueReadEvidence,
+} from "./conversation/sessions/queue-read-order";
+import { revokeQueueReadAfterCapabilityFailure } from "./conversation/sessions/queue-read-authority";
 
 export function capabilityAccessBinding(access: Access | undefined) {
   return JSON.stringify([
@@ -58,12 +64,14 @@ export function useSessionCapabilities({
           agent,
           workspaceId,
           capabilityAccessBinding(access),
+          access.historySearchScope,
           access.accountLogin?.accountId,
           access.accountLogin?.bound,
           live?.sessionId === selected,
           live?.runtimeBootId,
           live?.executionMode,
           live?.connectionGeneration,
+          live?.sessionId === selected ? live.sendScope?.bindingId : undefined,
           owner,
         ])
       : "";
@@ -108,28 +116,42 @@ export function useSessionCapabilities({
       return request.current.promise;
     request.current?.abort.abort();
     const abort = new AbortController();
-    const promise = retryBusyRead(
-      () => client.sessionCapabilities(selected, agent, abort.signal),
-      abort.signal,
-    )
+    let readStart: number;
+    const promise = retryBusyRead(() => {
+      readStart = nextQueueObservationOrder();
+      return client.sessionCapabilities(selected, agent, abort.signal);
+    }, abort.signal)
       .then(
         (value) => {
           if (abort.signal.aborted || scope.current.key !== key) return;
           if (
+            !value ||
             value.sessionId !== selected ||
             !value.features ||
+            typeof value.features !== "object" ||
+            Array.isArray(value.features) ||
             (mode && value.executionMode && mode !== value.executionMode) ||
             (runtime && value.runtimeBootId && runtime !== value.runtimeBootId) ||
             (owner !== undefined && value.execution && owner !== value.execution.owner)
           ) {
+            revokeQueueReadEvidence(client, selected);
             setSettled({ binding, key });
             return;
           }
+          if (
+            Object.hasOwn(value.features, "queue-list") &&
+            value.features["queue-list"]?.available !== true
+          )
+            revokeQueueReadEvidence(client, selected);
+          recordCapabilityRead(value, readStart);
           setSettled({ binding, key, value });
           return value;
         },
-        () => {
-          if (!abort.signal.aborted && scope.current.key === key) setSettled({ binding, key });
+        (error: unknown) => {
+          if (!abort.signal.aborted && scope.current.key === key) {
+            revokeQueueReadAfterCapabilityFailure(client, selected, agent, error);
+            setSettled({ binding, key });
+          }
           return undefined;
         },
       )

@@ -457,7 +457,12 @@ export function matchSessionRead(
                 ? { unconfirmedItemIds: result.unconfirmedItemIds }
                 : {}),
             }
-          : {}),
+          : !lan
+            ? {
+                ...(snapshotField(result, "paused") === true && { paused: true }),
+                ...(snapshotField(result, "requiresResume") === true && { requiresResume: true }),
+              }
+            : {}),
         data: entries.map((item) => ({
           id: item.id,
           ...(item.status && ["pending", "claimed", "dispatched", "unknown"].includes(item.status)

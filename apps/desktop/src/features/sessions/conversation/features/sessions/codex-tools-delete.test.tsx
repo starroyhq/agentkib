@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { SessionTools } from "./desktop-session-operations";
@@ -78,8 +78,14 @@ it.each([true, false])(
   "keeps model settings out of desktop actions (full access: %s)",
   async (full) => {
     prepare({ settings: { available: true } }, "codex", full);
+    const listed = Promise.resolve({ data: [] });
+    vi.mocked(state.client.sessionQueue).mockReturnValueOnce(listed);
     render(<SessionTools open />);
-    await screen.findByText(copy.queueEmpty);
+    expect(state.client.sessionQueue).toHaveBeenCalledOnce();
+    await act(async () => {
+      await listed;
+    });
+    expect(screen.getByText(copy.queueCompletenessUnknown)).toBeVisible();
     expect(screen.queryByRole("heading", { name: copy.settings })).not.toBeInTheDocument();
     expect(state.client.request).not.toHaveBeenCalled();
   },

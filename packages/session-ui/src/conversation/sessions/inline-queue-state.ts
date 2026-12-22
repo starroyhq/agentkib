@@ -1,6 +1,8 @@
+import type { queueWriteGrant } from "./queue-write-grant";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  REMOTE_ERROR_CODES,
   type Access,
   type Live,
   type SessionCapabilities,
@@ -63,6 +65,9 @@ export interface InlineQueueSnapshot {
   retryRead: boolean;
   /** Monotonic read sequence from SessionSendQueue; undefined when unsequenced. */
   readVersion?: number;
+  /** Checked again at dispatch, including invalidations before the next render. */
+  isCurrent?: () => boolean;
+  writeGrant?: ReturnType<typeof queueWriteGrant>;
 }
 
 export interface QueueResumableInput {
@@ -133,6 +138,8 @@ export function isQueueResumable({
     return false;
   }
   if (capabilities?.sessionId !== sessionId) return false;
+  const list = capabilities.features["queue-list"];
+  if (list?.available === false && list.reason === REMOTE_ERROR_CODES.sessionReleased) return false;
   if (capabilities.features["queue-resume"]?.available !== true) return false;
 
   const selectedLive = live?.sessionId === sessionId ? live : undefined;

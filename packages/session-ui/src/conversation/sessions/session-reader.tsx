@@ -1,4 +1,5 @@
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
+import { nextQueueObservationOrder } from "./queue-read-order";
 import type { SessionQueue } from "@agentkib/web-client";
 import { sessionMessageLimit } from "@agentkib/web-client";
 import {
@@ -14,6 +15,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -85,7 +87,9 @@ import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-out
 import { isSessionInputControl } from "./pending-controls";
 import type { SessionWriteRefusal } from "./session-control-notice";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
+import { matchesQueueRead, queueWriteGrant } from "./queue-write-grant";
 import { InlineQueueRecoveryContext, InlineQueueSnapshotContext } from "./inline-queue-context";
+import { QueueReadBoundary, useQueueReadAccess, useQueueReadBoundary } from "./queue-read-access";
 import { sessionAgentCopy } from "./session-agent-copy";
 import {
   isNonRetryableQueueReadError,
@@ -202,7 +206,16 @@ type SessionReaderProps = {
   ContextUsage: ComponentType<ReaderContextUsageProps>;
 };
 
-export function SessionReader({
+export function SessionReader(props: SessionReaderProps) {
+  const boundary = useQueueReadBoundary(props.session);
+  return (
+    <QueueReadBoundary value={boundary}>
+      <SessionReaderContent {...props} />
+    </QueueReadBoundary>
+  );
+}
+
+function SessionReaderContent({
   session,
   projectAgentClient,
   agent,
@@ -378,69 +391,107 @@ export function SessionReader({
   const queueAgent = managedAgentOf(current?.agent);
   const queueSchedule = latestSessionSchedule(selected, selectedLive, session.capabilities);
   const acceptedQueueAppend = notice === "accepted" && session.noticeSource === "queue-add";
-  const probeAcceptedQueue =
-    acceptedQueueAppend && registeredSessionQueue(queueAgent ?? undefined)?.serial;
+  const probeQueue = registeredSessionQueue(queueAgent ?? undefined);
+  const probeAcceptedQueue = acceptedQueueAppend && probeQueue?.serial;
+  const {
+    scope: queueScope,
+    generation: queueGeneration,
+    blocked: queueBlocked,
+  } = useQueueReadAccess(
+    session,
+    access?.status === "approved" && access.device?.advancedControl === true,
+    probeQueue?.readBindingRefusals,
+  );
   const [queueEpoch, setQueueEpoch] = useState(0);
   const queueProbeKey =
     online &&
+    !queueBlocked &&
+    access?.status === "approved" &&
     access?.device?.advancedControl &&
     queueAgent &&
     (probeAcceptedQueue || showsPausedSessionQueue(queueSchedule, selectedLive))
-      ? JSON.stringify([
-          access.bootId,
-          access.device.id,
-          selected,
-          selectedLive?.runtimeBootId,
-          selectedLive?.connectionGeneration,
-          queueSchedule?.revision,
-          probeAcceptedQueue,
-          queueEpoch,
-        ])
+      ? JSON.stringify([queueSchedule?.revision, probeAcceptedQueue, queueEpoch])
       : undefined;
   const queueProbe = useMemo(
-    () => (queueProbeKey ? { client, key: queueProbeKey } : undefined),
-    [client, queueProbeKey],
+    () =>
+      queueProbeKey
+        ? { scope: queueScope, key: queueProbeKey, generation: queueGeneration }
+        : undefined,
+    [queueScope, queueProbeKey, queueGeneration],
   );
   const [queueEvidence, setQueueEvidence] = useState<{
     probe: NonNullable<typeof queueProbe>;
     queue?: SessionQueue;
+    grant?: ReturnType<typeof queueWriteGrant>;
     present?: boolean;
     paused?: boolean;
     error?: boolean;
   }>();
   const [inlineQueueRecovery, setInlineQueueRecovery] = useState<string>();
   const [inlineQueueSnapshot, setInlineQueueSnapshot] = useState<InlineQueueSnapshot>();
+  const activeQueueProbe = useRef<AbortController>(undefined);
   const probingQueue = !!queueProbe;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!client || !probingQueue) return;
     return subscribeSessionInvalidation(client, (id, domains) => {
-      if ((!id || id === selected) && (domains.includes("queue") || domains.includes("receipts")))
+      if (
+        queueScope.readCurrent(queueGeneration) &&
+        (!id || id === selected) &&
+        (domains.includes("queue") || domains.includes("receipts"))
+      ) {
+        activeQueueProbe.current?.abort();
         setQueueEpoch((epoch) => epoch + 1);
+      }
     });
-  }, [client, selected, probingQueue]);
+  }, [client, selected, probingQueue, queueScope, queueGeneration]);
   const currentQueueEvidence =
     queueProbe && queueEvidence?.probe === queueProbe ? queueEvidence : undefined;
   const p31 = sessionStopPausesQueue(session.capabilities, selected);
-  useEffect(() => {
-    if (!queueProbe || !queueAgent) return;
-    const abort = new AbortController();
+  useLayoutEffect(() => {
+    if (!queueProbe || !queueAgent || !queueScope.readCurrent(queueGeneration)) return;
+    const abort = (activeQueueProbe.current = new AbortController());
+    const started = nextQueueObservationOrder();
     void client.sessionQueue?.(selected, queueAgent, abort.signal).then(
       (queue) => {
-        if (!abort.signal.aborted && (!queue.sessionId || queue.sessionId === selected))
-          setQueueEvidence({
-            probe: queueProbe,
+        if (abort.signal.aborted || !queueScope.readCurrent(queueGeneration, started)) return;
+        if (!matchesQueueRead(queue, selected)) {
+          queueScope.invalidateQueue();
+          setQueueEvidence({ probe: queueProbe, error: true });
+          return;
+        }
+        setQueueEvidence({
+          probe: queueProbe,
+          queue,
+          grant: queueWriteGrant(
+            queueScope,
+            selected,
+            queueGeneration,
+            started,
+            abort.signal,
             queue,
-            present: queue.data.some((item) => item.status !== "dispatched"),
-            paused: sessionQueueNeedsResume(queue),
-          });
+          ),
+          present: queue.data.some((item) => item.status !== "dispatched"),
+          paused: sessionQueueNeedsResume(queue),
+        });
       },
       (reason) => {
-        if (!abort.signal.aborted && (p31 || isNonRetryableQueueReadError(reason)))
+        if (abort.signal.aborted || !queueScope.readCurrent(queueGeneration)) return;
+        if (queueScope.rejectQueueRead(reason, started, probeQueue?.readBindingRefusals)) return;
+        if (p31 || isNonRetryableQueueReadError(reason))
           setQueueEvidence({ probe: queueProbe, error: true });
       },
     );
     return () => abort.abort();
-  }, [client, queueAgent, selected, queueProbe, p31]);
+  }, [
+    client,
+    queueAgent,
+    selected,
+    queueProbe,
+    p31,
+    queueScope,
+    queueGeneration,
+    probeQueue?.readBindingRefusals,
+  ]);
   const queuedNotice = acceptedQueueAppend
     ? (currentQueueEvidence?.paused ?? showsPausedSessionQueue(queueSchedule, selectedLive))
       ? `${queuedSendLabel[locale]} · ${sessionAgentCopy[locale].queuePaused}`
@@ -658,9 +709,12 @@ export function SessionReader({
       controlReady={session.controlReady}
       queueSnapshot={inlineQueueSnapshot}
       queue={currentQueueEvidence?.queue}
+      queueGrant={currentQueueEvidence?.grant ?? null}
       hasPendingQueue={currentQueueEvidence?.present ?? (p31 ? false : undefined)}
-      queueReadError={currentQueueEvidence?.error}
-      queueWriteAllowed={current?.id === selected && current.availability !== "metadata-only"}
+      queueReadError={queueBlocked || currentQueueEvidence?.error}
+      queueWriteAllowed={
+        !queueBlocked && current?.id === selected && current.availability !== "metadata-only"
+      }
       inlineQueueRecovery={inlineQueueRecovery === selected}
       busy={busy}
       locale={locale}

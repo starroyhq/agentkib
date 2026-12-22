@@ -7092,7 +7092,8 @@ async function r2StartQueue(cold: "warm" | "beforeList" | "afterPermit" = "warm"
     antigravity: (...args) => f.web.antigravitySessionProvider().workerReadSnapshot(...args),
   };
   const p = f.writes.length;
-  expect(await worker.send()).toMatchObject({ accepted: true, operation: "send" });
+  const preceding = await worker.send();
+  expect(preceding).toMatchObject({ accepted: true, operation: "send" });
   expect(f.writes.slice(p).map((x) => x.method)).toEqual(["session/prompt"]);
   const q = await worker.send();
   expect(q).toMatchObject({ accepted: true, operation: "queue-add" });
@@ -7122,7 +7123,7 @@ async function r2StartQueue(cold: "warm" | "beforeList" | "afterPermit" = "warm"
   };
   const launches = f.launches();
   const r = await f.web.serialSchedule(dispatch);
-  return { f, sessionId, worker, attempt: { before, launches, fields, q, r, dispatch } };
+  return { f, sessionId, worker, attempt: { before, launches, fields, q, r, dispatch, preceding } };
 }
 it.each(["warm", "beforeList", "afterPermit"] as const)("R2 queued %s", async (kind) => {
   const { f, sessionId, attempt } = await r2StartQueue(kind);
@@ -7201,7 +7202,7 @@ it.each([
   "reopened",
 ] as const)("R2 zero receipt %s", async (kind) => {
   const { f, sessionId, attempt, worker } = await r2StartQueue("warm");
-  const { before, fields, r, q } = attempt;
+  const { before, fields, r, q, preceding } = attempt;
   const host = { dataDir: f.data, runtimeBootId: fields.runtimeBootId };
   const active = f.binding(sessionId);
   if (active.status !== "active") throw Error("not active");
@@ -7288,10 +7289,36 @@ it.each([
   const diag = readAntigravityUpgradeBlockers(host, active.binding, { receiptDeviceId: deviceId });
   const block = antigravityUpgradeBlocker(host, active.binding);
   if (kind !== "normal") {
-    expect(block).toMatchObject({ reason: "derived-work-unverified" });
-    expect(diag.blockers).toMatchObject([
-      { attribution: "unverified", acceptance: "possibly-dispatched" },
-    ]);
+    const damaged = { attribution: "unverified", acceptance: "possibly-dispatched" };
+    if (kind === "reopened") {
+      expect(block).toEqual({
+        reason: "old-outcome-unconfirmed",
+        blockingRequestId: preceding.requestId,
+      });
+      expect(diag.blockers).toMatchObject([
+        { acceptance: "accepted", receiptRequestId: preceding.requestId },
+        damaged,
+      ]);
+      expect(
+        readAntigravityUpgradeBlockers(
+          host,
+          active.binding,
+          { receiptDeviceId: deviceId },
+          { requestId: preceding.requestId },
+        ).blockers[0]?.missing,
+      ).not.toContain("parent-terminal");
+    } else {
+      expect(block).toMatchObject({ reason: "derived-work-unverified" });
+      expect(diag.blockers).toMatchObject([damaged]);
+    }
+    expect(
+      readAntigravityUpgradeBlockers(
+        host,
+        active.binding,
+        { receiptDeviceId: deviceId },
+        { requestId: fields.requestId },
+      ).blockers,
+    ).toMatchObject([damaged]);
     expect(JSON.stringify(diag)).not.toContain(fields.requestId);
   }
   if (kind === "cold history")

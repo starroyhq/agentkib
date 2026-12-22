@@ -576,8 +576,8 @@ export class WorkerDispatchLedger {
     } catch {
       return undefined;
     }
-    return {
-      remember: () => this.#remember(lead, worker, request, title, bodyLength, source),
+    const remember = () => this.#remember(lead, worker, request, title, bodyLength, source);
+    return Object.assign(remember, {
       dispatch: (run: () => Promise<unknown>) =>
         fresh
           ? withUnsentWorkerTask(
@@ -592,7 +592,7 @@ export class WorkerDispatchLedger {
               run,
             )
           : run(),
-    };
+    });
   }
 
   #remember(

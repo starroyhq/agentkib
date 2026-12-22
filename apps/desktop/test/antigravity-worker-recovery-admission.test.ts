@@ -13,6 +13,7 @@ import {
   projectLocalWorkerRecovery,
   recheckLocalWorker,
 } from "../../../packages/backend/src/orchestration/cold-worker-recovery";
+import { resolvedLeadDeletions } from "../../../packages/backend/src/orchestration/deleted-leads";
 import type { LaneHost } from "../../../packages/backend/src/orchestration/lane-host";
 import {
   defaultLeadScope,
@@ -273,6 +274,30 @@ it("rejects explicit recheck and projection after a confirmed deletion", async (
   expect(f.check).not.toHaveBeenCalled();
   expect(await f.project()).toBeNull();
 });
+
+it.each([true, false])(
+  "checks the deletion receipt generation without reading other lead fields (matches: %s)",
+  (matches) => {
+    const f = fixture();
+    f.confirmDelete(matches ? f.lead.createdAt : "2000-01-01T00:00:00.000Z");
+    const candidate = {
+      sessionId: f.lead.sessionId,
+      createdAt: f.lead.createdAt,
+      get lanes() {
+        throw new Error("Deletion receipt lookup read unrelated lead fields");
+      },
+    };
+
+    const database = openManagedLedger(f.registry.dataDir)!;
+    try {
+      expect(resolvedLeadDeletions(database, [candidate])).toEqual(
+        new Set(matches ? [candidate.sessionId] : []),
+      );
+    } finally {
+      database.close();
+    }
+  },
+);
 
 it("does not consult recovery evidence from maintenance scans", async () => {
   const f = fixture();

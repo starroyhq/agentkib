@@ -569,6 +569,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
       return unconfirmed();
     } finally {
+      claim.release();
       settleFirstSend(false);
       if (!registered) {
         if (created) this.#attachments.forget(created, record);

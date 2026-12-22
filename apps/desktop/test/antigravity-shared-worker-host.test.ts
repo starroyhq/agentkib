@@ -1502,6 +1502,32 @@ it.each([
   },
 );
 
+it("fences a prepared create when its live claim ended without a durable receipt", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const abandoned = randomUUID();
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  db.exec(`CREATE TRIGGER fail_create_refusal BEFORE UPDATE OF result ON managed_commands
+    WHEN NEW.request_id='${abandoned}' BEGIN SELECT RAISE(ABORT,'fixture lost refusal'); END`);
+  vi.spyOn(AntigravityAcp.prototype, "prompt").mockRejectedValueOnce(
+    new Error("fixture no prompt"),
+  );
+  const before = f.writes.filter(({ method }) => method === "session/prompt");
+  await expect(f.create(abandoned)).rejects.toThrow("fixture lost refusal");
+  expect(
+    db.prepare("SELECT phase,result FROM managed_commands WHERE request_id=?").get(abandoned),
+  ).toMatchObject({ phase: "prepared", result: null });
+
+  expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "control-outcome-unconfirmed",
+  });
+  expect(f.writes.filter(({ method }) => method === "session/prompt")).toEqual(before);
+});
+
 it("reports a busy first turn on expiry and replay without resending when capacity returns", async () => {
   const f = fixture();
   const a = await f.create();

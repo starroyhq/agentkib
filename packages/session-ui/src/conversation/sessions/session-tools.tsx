@@ -1,3 +1,10 @@
+import { nextQueueObservationOrder } from "./queue-read-order";
+import {
+  bindQueueAction,
+  matchesQueueRead,
+  queueWriteAllowed,
+  queueWriteGrant,
+} from "./queue-write-grant";
 import { permanentDeleteButtonClassName, SessionDeleteImpact } from "./session-delete-impact";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import {
@@ -18,7 +25,7 @@ import {
   type SessionSettings,
   type WebClient,
 } from "@agentkib/web-client";
-import { useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   canReadSessionQueue,
   moveQueuedItemUp,
@@ -194,27 +201,28 @@ export function SessionTools({
   }
   const layout = webLayoutCopy[locale];
   const [revision, setRevision] = useState(0);
+  const activeRead = useRef<AbortController>(undefined);
   const [queueSnapshot, setQueueSnapshot] = useState<{
     authority: typeof queueAuthority;
-    generation: number;
-    revision: number;
     queue?: SessionQueue;
+    grant?: ReturnType<typeof queueWriteGrant>;
     error?: string;
   }>();
-  const [queuePending, setQueuePending] = useState(false);
   const currentQueue = queueSnapshot?.authority === queueAuthority ? queueSnapshot : undefined;
   const queue = mayDisplayQueue ? currentQueue?.queue : undefined;
   const queueError = !queueBlocked ? currentQueue?.error : undefined;
   const [options, setOptions] = useState<ManagedOptions>();
   const [name, setName] = useState("");
   const [queueEdit, setQueueEdit] = useState<{
-    authority: typeof queueAuthority;
+    grant: NonNullable<typeof currentQueue>["grant"];
     id: string;
     text: string;
   }>();
   const editing =
-    !queueBlocked && queueEdit?.authority === queueAuthority ? queueEdit.id : undefined;
-  const text = queueEdit?.authority === queueAuthority ? queueEdit.text : "";
+    queueEdit?.grant?.isCurrent() && queueEdit.grant === currentQueue?.grant
+      ? queueEdit.id
+      : undefined;
+  const text = editing ? (queueEdit?.text ?? "") : "";
   const [operation, setOperation] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   useEffect(() => {
@@ -236,31 +244,53 @@ export function SessionTools({
     const load = async () => {
       if (!queueAgent || !queueReadable || queueBlocked || !queueScope.readCurrent(queueGeneration))
         return;
+      activeRead.current?.abort();
       if (flight) {
         dirty = true;
         return;
       }
       flight = true;
-      setQueuePending(true);
+      setQueueSnapshot((prior) =>
+        prior?.authority === queueAuthority ? { ...prior, grant: undefined } : prior,
+      );
       try {
         do {
           dirty = false;
+          const read = (activeRead.current = new AbortController());
+          const started = nextQueueObservationOrder();
           try {
             const result = await client.sessionQueue(selected, queueAgent, abort.signal);
             if (
               !abort.signal.aborted &&
-              !dirty &&
-              queueScope.readCurrent(queueGeneration) &&
-              (!result.sessionId || result.sessionId === selected)
-            )
-              setQueueSnapshot({
-                authority: queueAuthority,
-                generation: queueGeneration,
-                revision,
-                queue: result,
-              });
+              !read.signal.aborted &&
+              queueScope.readCurrent(queueGeneration)
+            ) {
+              if (matchesQueueRead(result, selected))
+                setQueueSnapshot({
+                  authority: queueAuthority,
+                  queue: result,
+                  grant: queueWriteGrant(
+                    queueScope,
+                    selected,
+                    queueGeneration,
+                    started,
+                    read.signal,
+                    result,
+                  ),
+                });
+              else
+                setQueueSnapshot((prior) => ({
+                  authority: queueAuthority,
+                  queue: prior?.authority === queueAuthority ? prior.queue : undefined,
+                  error: copy.unavailableQueue,
+                }));
+            }
           } catch (error) {
-            if (!abort.signal.aborted && queueScope.readCurrent(queueGeneration)) {
+            if (
+              !abort.signal.aborted &&
+              !read.signal.aborted &&
+              queueScope.readCurrent(queueGeneration)
+            ) {
               if (isReleasedQueueRead(error)) {
                 markReleased();
                 return;
@@ -271,8 +301,6 @@ export function SessionTools({
               }
               setQueueSnapshot({
                 authority: queueAuthority,
-                generation: queueGeneration,
-                revision,
                 error:
                   error instanceof ApiError && error.code === "queue_too_large"
                     ? copy.queueTooLarge
@@ -283,7 +311,6 @@ export function SessionTools({
         } while (dirty && !abort.signal.aborted && queueScope.readCurrent(queueGeneration));
       } finally {
         flight = false;
-        if (!abort.signal.aborted) setQueuePending(false);
       }
     };
     void load();
@@ -297,7 +324,8 @@ export function SessionTools({
           if (!abort.signal.aborted) setOptions(undefined);
         });
     const unsubscribe = subscribeSessionInvalidation(client, (id, domains) => {
-      if ((!id || id === selected) && domains.includes("queue")) void load();
+      if ((!id || id === selected) && (domains.includes("queue") || domains.includes("receipts")))
+        void load();
     });
     return () => {
       abort.abort();
@@ -370,12 +398,12 @@ export function SessionTools({
     attachments: copy.attachment,
   };
   async function run(action: SessionAction, fields: ActionFields = {}): Promise<boolean> {
-    if (action.startsWith("queue-") && (!queueScope.readCurrent(queueGeneration) || !queueFresh))
+    const bound = bindQueueAction(action, currentQueue?.grant, fields) ?? fields;
+    if (!queueWriteAllowed(action, bound, selected, client) || !enabled(action, fields))
       return false;
-    if (!enabled(action, fields)) return false;
     setOperation(true);
     try {
-      const result = await runSessionAction(action, fields);
+      const result = await runSessionAction(action, bound);
       if (result) {
         if (action === "archive" && removesMissingHistory && result.accepted !== true) return false;
         if (action === "inspect") setContext(result.context);
@@ -431,14 +459,7 @@ export function SessionTools({
   const reorderable = operationsQueue ? reorderableQueueItems(queue?.data, operationsQueue) : [];
   const offeredQueueAction = (action: SessionQueueAction) =>
     operationsQueue?.actions.includes(action) === true;
-  const queueFresh =
-    queueReadable &&
-    !queueBlocked &&
-    !queuePending &&
-    currentQueue?.generation === queueGeneration &&
-    currentQueue.revision === revision &&
-    !!currentQueue.queue &&
-    !queueError;
+  const queueFresh = queueReadable && !queueBlocked && currentQueue?.grant?.isCurrent() === true;
   const queueActionAllowed = (action: SessionQueueAction) =>
     queueFresh &&
     (lanWaitQueue
@@ -752,7 +773,7 @@ export function SessionTools({
                         value={text}
                         onChange={(e) =>
                           setQueueEdit({
-                            authority: queueAuthority,
+                            grant: currentQueue?.grant,
                             id: item.id,
                             text: e.target.value,
                           })
@@ -772,7 +793,7 @@ export function SessionTools({
                             void run("queue-update", { queuedSubmissionId: item.id, text });
                           else
                             setQueueEdit({
-                              authority: queueAuthority,
+                              grant: currentQueue?.grant,
                               id: item.id,
                               text: item.text ?? "",
                             });

@@ -1908,7 +1908,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
         fireEvent.click(finalResume);
         await Promise.resolve();
       });
-      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
     },
   );
 
@@ -2047,7 +2047,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
           resumeDone.resolve({ accepted: true });
           await resumeDone.promise;
         });
-        expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+        expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
 
         // Switching sessions during cooling immediately clears cooldown on the next already-paused session.
         const s2 = setupManagedQueueSession({
@@ -2177,7 +2177,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     expect(doubles.runSessionAction).not.toHaveBeenCalled();
     fireEvent.mouseDown(nextResume);
     await act(async () => fireEvent.click(nextResume));
-    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
   });
 
   it("preserves the first press when the same paused schedule briefly disappears", async () => {
@@ -2197,7 +2197,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     expect(resume).toBeEnabled();
     fireEvent.mouseUp(resume);
     await act(async () => fireEvent.click(resume));
-    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+    expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
   });
 
   it("withdraws queue resume when the live writer is explicitly read-only", async () => {
@@ -3038,7 +3038,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
         resumeDone.resolve({ accepted: true });
         await resumeDone.promise;
       });
-      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+      expect(doubles.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
     } finally {
       vi.useRealTimers();
     }

@@ -1,3 +1,4 @@
+import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import {
   createContext,
   useCallback,
@@ -13,6 +14,7 @@ import {
   type ConversationSessionSummary,
   type Live,
   type SessionCapabilities,
+  type SessionQueue,
   type WebClient,
 } from "@agentkib/web-client";
 import { capabilityAccessBinding } from "../../use-session-capabilities";
@@ -90,6 +92,7 @@ type QueueReadState = {
 function createQueueReadBoundary(client: WebClient, authority: string) {
   let state: QueueReadState = { generation: 0 };
   const listeners = new Set<() => void>();
+  let latest: { started: number; after: number; fingerprint: string; token: object } | undefined;
   const publish = (next: QueueReadState) => {
     state = next;
     for (const listener of listeners) listener();
@@ -112,6 +115,27 @@ function createQueueReadBoundary(client: WebClient, authority: string) {
     },
     getSnapshot: () => state,
     readCurrent: (generation: number) => !state.blocked && state.generation === generation,
+    confirmQueue(started: number, queue: SessionQueue) {
+      const fingerprint = JSON.stringify([
+        queue.paused === true,
+        queue.requiresResume === true,
+        queue.unconfirmedItemIds ?? [],
+        queue.data,
+      ]);
+      const previous = latest?.fingerprint === fingerprint ? latest : undefined;
+      if (latest && started < latest.started)
+        return previous && started > previous.after ? previous.token : undefined;
+      const token = previous?.token ?? {};
+      latest = { started, after: previous?.after ?? latest?.started ?? 0, fingerprint, token };
+      if (!previous) publish({ ...state });
+      return token;
+    },
+    queueCurrent: (token: object | undefined) => token !== undefined && token === latest?.token,
+    invalidateQueue() {
+      if (!latest) return;
+      latest = undefined;
+      publish({ ...state });
+    },
     block,
     observe(
       feature: { available: boolean; reason?: string },
@@ -131,10 +155,26 @@ export const QueueReadBoundary = createContext<ReturnType<typeof createQueueRead
   null,
 );
 
-export function useQueueReadBoundary(source: QueueSource) {
-  const { client } = source;
+export function useQueueReadBoundary(
+  source: QueueSource,
+  parent?: ReturnType<typeof createQueueReadBoundary> | null,
+) {
+  const { client, selected } = source;
   const authority = queueAuthority(source);
-  return useMemo(() => createQueueReadBoundary(client, authority), [client, authority]);
+  const local = useMemo(() => createQueueReadBoundary(client, authority), [client, authority]);
+  const inherited = parent && parent.client === client && parent.authority === authority;
+  useLayoutEffect(() => {
+    if (inherited || !client) return;
+    const unsubscribe = subscribeSessionInvalidation(client, (id, domains) => {
+      if ((!id || id === selected) && (domains.includes("queue") || domains.includes("receipts")))
+        local.invalidateQueue();
+    });
+    return () => {
+      unsubscribe();
+      local.invalidateQueue();
+    };
+  }, [client, inherited, local, selected]);
+  return inherited ? parent : local;
 }
 
 // Both queue surfaces and the status probe share a refusal before the next capability read.
@@ -144,9 +184,7 @@ export function useQueueReadAccess(
   providerReasons?: readonly string[],
 ) {
   const parent = useContext(QueueReadBoundary);
-  const local = useQueueReadBoundary(source);
-  const scope =
-    parent?.client === local.client && parent.authority === local.authority ? parent : local;
+  const scope = useQueueReadBoundary(source, parent);
   const observed = useSyncExternalStore(scope.subscribe, scope.getSnapshot, scope.getSnapshot);
   const { capabilities, live, selected } = source;
   const runtime = live?.sessionId === selected ? live.runtimeBootId : undefined;

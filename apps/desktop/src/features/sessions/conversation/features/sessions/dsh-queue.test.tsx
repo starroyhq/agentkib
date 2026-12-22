@@ -484,7 +484,7 @@ it.each(["devin", "antigravity"] as const)(
       data: [{ id: "item-u", status: "unknown", text: "retired uncertain item" }],
     });
     await user.click(screen.getByRole("button", { name: "Pause queue" }));
-    expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-pause", undefined);
+    expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-pause", {});
     const resume = await screen.findByRole("button", { name: "Resume queue" });
     expect(resume).toHaveTextContent("Resume queue");
     expect(region).toHaveAttribute("data-tone", "paused");
@@ -494,7 +494,7 @@ it.each(["devin", "antigravity"] as const)(
     expect(screen.getByText("Outcome unconfirmed")).toBeVisible();
     expect(screen.queryByText(/Check the previous outcome/i)).not.toBeInTheDocument();
     await user.click(resume);
-    expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-resume", undefined);
+    expect(state.runSessionAction).toHaveBeenLastCalledWith("queue-resume", {});
   },
 );
 

@@ -628,7 +628,7 @@ it("shows legacy tool details inline and leaves empty rows static", () => {
 it.each([
   { reason: "user-paused", reads: "pending", visible: true, resume: true },
   { reason: "user-paused", reads: "empty", visible: false, resume: false },
-  { reason: "user-paused", reads: "failed", visible: true, resume: true },
+  { reason: "user-paused", reads: "failed", visible: true, resume: false },
   { reason: "user-paused", reads: "denied", visible: false, resume: false },
   {
     reason: "scheduled-outcome-unknown",
@@ -701,7 +701,7 @@ it.each([
     if (visible) {
       expect(screen.getByText("排队已暂停")).toBeVisible();
       if (resume) expect(button).toBeEnabled();
-      else expect(button).toBeDisabled();
+      else expect(button).not.toBeInTheDocument();
     } else {
       expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
       expect(button).not.toBeInTheDocument();
@@ -801,10 +801,7 @@ it.each([false, true])(
       expect(screen.queryByRole("list", { name: "待发队列" })).not.toBeInTheDocument();
     }
     await act(async () => fireEvent.click(screen.getByRole("button", { name: resumeName })));
-    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith(
-      "queue-resume",
-      ...(hasItems ? [undefined] : []),
-    );
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
   },
 );
 
@@ -1963,7 +1960,7 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
       resolveResume({ accepted: true });
       await resumePromise;
     });
-    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
 
     // When the paired Web composer is replaced by read-only footer, Slot B shows the single Resume button.
     state = buildState({
@@ -2130,7 +2127,7 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
 
     await act(async () => refreshB.resolve(pausedQueue("B", "Second paused item")));
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "恢复队列" })));
-    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
   });
 
   it("handles Slot B cleanly for queue-resume refusal, first queue read failure, and usage-limit pause without continueAt", async () => {

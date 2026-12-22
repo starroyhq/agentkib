@@ -1,3 +1,4 @@
+import { nextQueueObservationOrder } from "./queue-read-order";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import type { SessionQueue } from "@agentkib/web-client";
 import { sessionMessageLimit } from "@agentkib/web-client";
@@ -14,6 +15,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -85,6 +87,7 @@ import { SessionOutcomeAction, type SessionOutcomeControls } from "./session-out
 import { isSessionInputControl } from "./pending-controls";
 import type { SessionWriteRefusal } from "./session-control-notice";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
+import { matchesQueueRead, queueWriteGrant } from "./queue-write-grant";
 import { InlineQueueRecoveryContext, InlineQueueSnapshotContext } from "./inline-queue-context";
 import {
   isReleasedQueueRead,
@@ -426,43 +429,56 @@ function SessionReaderContent({
   const [queueEvidence, setQueueEvidence] = useState<{
     probe: NonNullable<typeof queueProbe>;
     queue?: SessionQueue;
+    grant?: ReturnType<typeof queueWriteGrant>;
     present?: boolean;
     paused?: boolean;
     error?: boolean;
   }>();
   const [inlineQueueRecovery, setInlineQueueRecovery] = useState<string>();
   const [inlineQueueSnapshot, setInlineQueueSnapshot] = useState<InlineQueueSnapshot>();
+  const activeQueueProbe = useRef<AbortController>(undefined);
   const probingQueue = !!queueProbe;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!client || !probingQueue) return;
     return subscribeSessionInvalidation(client, (id, domains) => {
       if (
         queueScope.readCurrent(queueGeneration) &&
         (!id || id === selected) &&
         (domains.includes("queue") || domains.includes("receipts"))
-      )
+      ) {
+        activeQueueProbe.current?.abort();
         setQueueEpoch((epoch) => epoch + 1);
+      }
     });
   }, [client, selected, probingQueue, queueScope, queueGeneration]);
   const currentQueueEvidence =
     queueProbe && queueEvidence?.probe === queueProbe ? queueEvidence : undefined;
   const p31 = sessionStopPausesQueue(session.capabilities, selected);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!queueProbe || !queueAgent || !queueScope.readCurrent(queueGeneration)) return;
-    const abort = new AbortController();
+    const abort = (activeQueueProbe.current = new AbortController());
+    const started = nextQueueObservationOrder();
     void client.sessionQueue?.(selected, queueAgent, abort.signal).then(
       (queue) => {
-        if (
-          !abort.signal.aborted &&
-          queueScope.readCurrent(queueGeneration) &&
-          (!queue.sessionId || queue.sessionId === selected)
-        )
-          setQueueEvidence({
-            probe: queueProbe,
+        if (abort.signal.aborted || !queueScope.readCurrent(queueGeneration)) return;
+        if (!matchesQueueRead(queue, selected)) {
+          setQueueEvidence({ probe: queueProbe, error: true });
+          return;
+        }
+        setQueueEvidence({
+          probe: queueProbe,
+          queue,
+          grant: queueWriteGrant(
+            queueScope,
+            selected,
+            queueGeneration,
+            started,
+            abort.signal,
             queue,
-            present: queue.data.some((item) => item.status !== "dispatched"),
-            paused: sessionQueueNeedsResume(queue),
-          });
+          ),
+          present: queue.data.some((item) => item.status !== "dispatched"),
+          paused: sessionQueueNeedsResume(queue),
+        });
       },
       (reason) => {
         if (abort.signal.aborted || !queueScope.readCurrent(queueGeneration)) return;
@@ -702,6 +718,7 @@ function SessionReaderContent({
       controlReady={session.controlReady}
       queueSnapshot={inlineQueueSnapshot}
       queue={currentQueueEvidence?.queue}
+      queueGrant={currentQueueEvidence?.grant ?? null}
       hasPendingQueue={currentQueueEvidence?.present ?? (p31 ? false : undefined)}
       queueReadError={queueBlocked || currentQueueEvidence?.error}
       queueWriteAllowed={

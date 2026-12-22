@@ -1,3 +1,4 @@
+import { nextQueueObservationOrder } from "./queue-read-order";
 import {
   useCallback,
   useContext,
@@ -69,6 +70,12 @@ import {
   type InlineQueueSnapshot,
 } from "./inline-queue-state";
 import "./inline-send-queue.css";
+import {
+  bindQueueAction,
+  matchesQueueRead,
+  queueWriteAllowed,
+  queueWriteGrant,
+} from "./queue-write-grant";
 
 type QueueControl = "update" | "delete" | "reorder" | "steer" | "pause" | "resume";
 type QueueAction = `queue-${QueueControl}`;
@@ -184,7 +191,7 @@ export function SessionSendQueue({
     readKey: string;
     readVersion: number;
     queue?: SessionQueue;
-    isCurrent?: () => boolean;
+    grant?: ReturnType<typeof queueWriteGrant>;
     error?: "too-large" | "unavailable";
     retryable?: boolean;
   }>();
@@ -219,7 +226,9 @@ export function SessionSendQueue({
     current?.error === "too-large" ? copy.queueTooLarge : current?.error && copy.unavailableQueue;
   const settled =
     online && !blocked && current?.readKey === readKey && current.readVersion === activeReadVersion;
-  const queueWrite = readEnabled && settled ? current.isCurrent : undefined;
+  const writeGrant =
+    readEnabled && settled && current.grant?.isCurrent() ? current.grant : undefined;
+  const queueWrite = writeGrant?.isCurrent;
   const lastKnown = !!rows?.length && !queueWrite;
   const activeEdit = queueWrite && edit?.readVersion === current?.readVersion ? edit : undefined;
   const editing = activeEdit?.id;
@@ -249,18 +258,32 @@ export function SessionSendQueue({
     const abort = new AbortController();
     activeRead.current = abort;
     const readVersion = nextInlineQueueReadVersion();
+    const started = nextQueueObservationOrder();
     // A same-key refresh still starts a new observation and must revoke the previous write grant.
     setActiveReadVersion(readVersion);
     const isCurrent = () => !abort.signal.aborted && scope.readCurrent(generation);
     retryBusyRead(() => client.sessionQueue(selected, agent, abort.signal), abort.signal).then(
       (value) => {
-        if (!isCurrent() || (value.sessionId && value.sessionId !== selected)) return;
+        if (!isCurrent()) return;
+        if (!matchesQueueRead(value, selected)) {
+          setSnapshot((prior) => ({
+            authority,
+            readKey,
+            readVersion,
+            queue: prior?.authority === authority ? prior.queue : undefined,
+            error: "unavailable",
+            retryable: true,
+          }));
+          return;
+        }
         setSnapshot({
           authority,
           readKey,
           readVersion,
           queue: value,
-          isCurrent: readEnabled ? isCurrent : undefined,
+          grant: readEnabled
+            ? queueWriteGrant(scope, selected, generation, started, abort.signal, value)
+            : undefined,
         });
       },
       (reason) => {
@@ -373,6 +396,7 @@ export function SessionSendQueue({
             retryRead,
             readVersion: snapshotReadVersion,
             isCurrent: queueWrite,
+            writeGrant,
           }
         : undefined,
     );
@@ -395,6 +419,7 @@ export function SessionSendQueue({
     retryRead,
     snapshotReadVersion,
     queueWrite,
+    writeGrant,
   ]);
   useLayoutEffect(
     () => () => {
@@ -418,10 +443,13 @@ export function SessionSendQueue({
       queueActionAvailable(action)
     );
   async function run(action: QueueControl, fields?: QueueFields) {
-    if (!queueWrite?.() || !enabled(action)) return;
+    const operation = `queue-${action}` as const;
+    const bound = bindQueueAction(operation, writeGrant, fields);
+    if (!bound || !queueWriteAllowed(operation, bound, selected, client) || !enabled(action))
+      return;
     setOperation(true);
     try {
-      if (await runSessionAction(`queue-${action}`, fields)) {
+      if (await runSessionAction(operation, bound)) {
         setEdit(undefined);
         if (
           serial ||

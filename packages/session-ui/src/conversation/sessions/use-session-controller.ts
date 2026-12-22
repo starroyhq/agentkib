@@ -16,7 +16,6 @@ import {
   trackSessionInput,
   useSendPreviews,
   type OutcomeDraftItems,
-  retryDraftItems,
   isQueuedSendAcknowledgement,
   sessionControlRefusalReason,
   sendAfterSteerTurn,
@@ -78,7 +77,11 @@ import {
   type MoveForkAttachments,
 } from "./continuation-draft";
 import { createComposerAttachmentDrafts } from "../../use-composer-attachments";
-import { isDraftBoundControl, useRetryableSessionAction } from "./use-retryable-session-action";
+import {
+  isDraftBoundControl,
+  useRetryableSessionAction,
+  type RetryableSessionActionFields,
+} from "./use-retryable-session-action";
 import {
   validHistoryMessage,
   historyMessageText,
@@ -119,6 +122,7 @@ import {
   watchForPendingApproval,
   type SessionRefresh,
 } from "../../session-read-retry";
+import { queueWriteAllowed } from "./queue-write-grant";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
 import { catalogCopy } from "../../catalog-copy";
 import { sessionLiveText } from "../live-status";
@@ -2194,10 +2198,7 @@ export function useSessionController<Words extends ControllerWords>(
     isSessionInputControl(kind) && !!sessionDegradationMemory(client).parked(current)?.refusal;
   async function runSessionAction(
     action: SessionAction,
-    fields: Omit<
-      Partial<SessionActionBody>,
-      "requestId" | "bootId" | "sessionId" | "expectedRevision"
-    > = {},
+    fields: RetryableSessionActionFields = {},
     draftItems?: OutcomeDraftItems,
     draft?: DraftWrite,
   ) {
@@ -2212,6 +2213,7 @@ export function useSessionController<Words extends ControllerWords>(
     const scope = durableScope.current;
     if (
       !scope ||
+      !queueWriteAllowed(action, fields, selected, client) ||
       mutating.current ||
       excludedIds.current.has(selected) ||
       selection.current !== selected ||
@@ -2239,6 +2241,7 @@ export function useSessionController<Words extends ControllerWords>(
     let requestId = crypto.randomUUID();
     const id = selected;
     const g = generation.current;
+    const retryEntry = { sessionId: id, generation: g, action, fields };
     const accessBinding = capabilityAccessBinding(access);
     const runtimeBootId = live.runtimeBootId;
     const sameVisit = () => generation.current === g && selection.current === id;
@@ -2308,7 +2311,10 @@ export function useSessionController<Words extends ControllerWords>(
       liveValue,
     ]);
     const next = liveValue.current;
-    if (action === "queue-resume" && queueResumeEvidenceChanged(live, next, capabilities, checked))
+    if (
+      !queueWriteAllowed(action, fields, id, client) ||
+      (action === "queue-resume" && queueResumeEvidenceChanged(live, next, capabilities, checked))
+    )
       return releaseAction();
     const ended = action === "steer" && turnControls.steerTurnEnded(live, next, fields.turnId);
     if (
@@ -2360,13 +2366,7 @@ export function useSessionController<Words extends ControllerWords>(
         else if (!settingsContext)
           setActionUnavailable(outcomeUnknown ? undefined : { binding: capabilityScope, reason });
         if (!settingsContext || outcomeUnknown) {
-          retryAction.sync(!ended && !outcomeUnknown && !settingsContext, {
-            sessionId: id,
-            generation: g,
-            action,
-            fields,
-            draftItems: retryDraftItems(draftItems),
-          });
+          retryAction.sync(!ended && !outcomeUnknown && !settingsContext, retryEntry, draftItems);
           setNotice(outcomeUnknown ? "uncertain" : "notDispatched", undefined, action);
         }
       }
@@ -2564,13 +2564,7 @@ export function useSessionController<Words extends ControllerWords>(
       if (refusal) finishPending();
       if (queueAppend ? stillCurrent() : generation.current === g) {
         const reason = refusal && sessionControlRefusalReason(sessionAgent, refusal.code);
-        retryAction.sync(!!refusal, {
-          sessionId: id,
-          generation: g,
-          action,
-          fields,
-          draftItems: retryDraftItems(draftItems),
-        });
+        retryAction.sync(!!refusal, retryEntry, draftItems);
         setNotice(refusal ? "notDispatched" : "uncertain", reason, action);
         setControlReady(false);
         refreshRequired.current = true;

@@ -16,8 +16,15 @@ import {
   type ConversationSessionSummary,
   type Live,
   type ResolvedHistoryReference,
+  type SessionQueue,
 } from "@agentkib/web-client";
 import { useSessionController } from "@/features/conversation/web-session-controller";
+import { useQueueReadBoundary } from "../../../../../packages/session-ui/src/conversation/sessions/queue-read-access";
+import {
+  bindQueueAction,
+  queueWriteAllowed,
+  queueWriteGrant,
+} from "../../../../../packages/session-ui/src/conversation/sessions/queue-write-grant";
 import { EmbeddedConversation } from "@/features/conversation/web-embedded-conversation";
 import {
   publishSessionInvalidation,
@@ -89,8 +96,7 @@ const baseOccupied = (sessionId: string, agent: "codex" | "claude-code" = "codex
   ownershipReason: agent === "codex" ? "codex-owner-busy" : "claude-owner-busy",
 });
 
-function baseFixture(initial: Live, agent: Agent) {
-  const client = new WebClient();
+function baseFixture(initial: Live, agent: Agent, client = new WebClient()) {
   const scope = pendingScope(client.origin, "device");
   const sessions = [summary("original", agent), summary("other", agent)];
   const liveById = new Map<string, Live>([["original", initial]]);
@@ -215,6 +221,208 @@ it.each([undefined, 1] as const)(
   },
 );
 
+function queuePage(id: string, sessionId = "original"): SessionQueue {
+  return {
+    sessionId,
+    data: [
+      { id, text: `Queued ${id}`, status: "pending", actions: { delete: { available: true } } },
+    ],
+  };
+}
+
+function deleteFromObservedQueue(client: WebClient, id: string) {
+  const { result } = renderHook(() => useQueueReadBoundary({ client, selected: "original" }));
+  const scope = result.current;
+  const observation = queueWriteGrant(
+    scope,
+    "original",
+    0,
+    1,
+    new AbortController().signal,
+    queuePage(id),
+  );
+  return bindQueueAction("queue-delete", observation, { queuedSubmissionId: id });
+}
+
+it("cannot revive an earlier queue read after another surface observes A → B → A", () => {
+  const client = new WebClient();
+  const { result } = renderHook(() => useQueueReadBoundary({ client, selected: "original" }));
+  const scope = result.current;
+  const read = (id: string, started: number) => {
+    const grant = queueWriteGrant(
+      scope,
+      "original",
+      0,
+      started,
+      new AbortController().signal,
+      queuePage(id),
+    );
+    return bindQueueAction("queue-delete", grant, { queuedSubmissionId: id })!;
+  };
+  const allowed = (fields: ReturnType<typeof read>) =>
+    queueWriteAllowed("queue-delete", fields, "original", client);
+  const first = read("A", 1);
+  expect(allowed(first)).toBe(true);
+  const other = read("B", 3);
+  expect(allowed(first)).toBe(false);
+  expect(allowed(other)).toBe(true);
+  const current = read("A", 4);
+  const late = read("A", 2);
+  expect(allowed(first)).toBe(false);
+  expect(allowed(other)).toBe(false);
+  expect(allowed(late)).toBe(false);
+  expect(allowed(current)).toBe(true);
+});
+
+it.each(["stale_state", "queue_item_unavailable"])(
+  "only offers retry of a refused removal for its original read (%s)",
+  async (code) => {
+    const host = baseFixture(baseIdle("original"), "codex");
+    const { client, request } = host;
+    const access = await client.access();
+    vi.mocked(client.access).mockResolvedValue({
+      ...access,
+      device: { ...access.device!, advancedControl: true },
+    });
+    vi.mocked(client.sessionCapabilities).mockResolvedValue({
+      sessionId: "original",
+      status: "idle",
+      executionMode: "codex-managed",
+      features: {
+        send: { available: true },
+        "queue-list": { available: true },
+        "queue-delete": { available: true },
+      },
+    });
+    const writeIds: string[] = [];
+    request.mockImplementation(async (path, body) => {
+      if (path === "managed/action") {
+        writeIds.push((body as { queuedSubmissionId: string }).queuedSubmissionId);
+        throw new ApiError(409, code, "not-dispatched");
+      }
+      throw new Error(`Unexpected fixture request ${path}`);
+    });
+    let finish!: (page: SessionQueue) => void;
+    const refreshed = new Promise<SessionQueue>((resolve) => {
+      finish = resolve;
+    });
+    const read = vi
+      .spyOn(client, "sessionQueue")
+      .mockResolvedValueOnce(queuePage("A"))
+      .mockReturnValue(refreshed);
+    render(
+      <EmbeddedConversation
+        client={client}
+        locale="zh-CN"
+        sessionId="original"
+        onSessionChange={vi.fn()}
+      />,
+    );
+    const remove = await screen.findByRole("button", { name: "移除" });
+    await act(async () => fireEvent.click(remove));
+    const retry = await screen.findByRole("button", { name: "重试" });
+    expect(writeIds).toEqual(["A"]);
+    await act(async () => fireEvent.click(retry));
+    expect(writeIds).toEqual(["A", "A"]);
+    const latestRetry = await screen.findByRole("button", { name: "重试" });
+    act(() => {
+      publishSessionInvalidation(client, "original", ["queue"]);
+      fireEvent.click(latestRetry);
+    });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(writeIds).toEqual(["A", "A"]);
+    await act(async () => finish(queuePage("B")));
+    expect(screen.getByText("Queued B")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "移除" })));
+    expect(writeIds).toEqual(["A", "A", "B"]);
+  },
+);
+
+it("keeps the LAN operations queue locked on the invalidation tick and after a mismatched reply", async () => {
+  const host = baseFixture(
+    baseIdle("original"),
+    "codex",
+    new WebClient(vi.fn().mockRejectedValue(new Error("No external fixture requests")), {
+      type: "lan-http",
+      origin: "http://192.168.1.20:1422",
+    }),
+  );
+  const { client, request } = host;
+  const access = await client.access();
+  vi.mocked(client.access).mockResolvedValue({
+    ...access,
+    device: { ...access.device!, accessMode: undefined, advancedControl: false },
+  });
+  host.events.mockResolvedValue({
+    warnings: [],
+    events: [
+      {
+        id: "fixture-turn",
+        kind: "agent-message",
+        content: "LAN queue fixture",
+        attachment_count: 0,
+        truncated: false,
+      },
+    ],
+  });
+  vi.mocked(client.sessionCapabilities).mockResolvedValue({
+    sessionId: "original",
+    status: "idle",
+    executionMode: "codex-managed",
+    features: { "queue-list": { available: true }, "queue-delete": { available: true } },
+  });
+  let finishWrong!: (page: SessionQueue) => void;
+  const wrong = new Promise<SessionQueue>((resolve) => {
+    finishWrong = resolve;
+  });
+  let finishFresh!: (page: SessionQueue) => void;
+  const fresh = new Promise<SessionQueue>((resolve) => {
+    finishFresh = resolve;
+  });
+  const read = vi
+    .spyOn(client, "sessionQueue")
+    .mockResolvedValueOnce(queuePage("A"))
+    .mockReturnValueOnce(wrong)
+    .mockReturnValue(fresh);
+  const writeIds: string[] = [];
+  request.mockImplementation(async (path, body) => {
+    if (path === "codex/queue-delete") {
+      writeIds.push((body as { queuedSubmissionId: string }).queuedSubmissionId);
+      throw new ApiError(409, "queue_item_unavailable", "not-dispatched");
+    }
+    throw new Error(`Unexpected fixture request ${path}`);
+  });
+  render(
+    <EmbeddedConversation
+      client={client}
+      locale="zh-CN"
+      sessionId="original"
+      onSessionChange={vi.fn()}
+    />,
+  );
+  await screen.findByText("LAN queue fixture");
+  fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
+  const removeA = await screen.findByRole("button", { name: "移除" });
+  expect(removeA).toBeEnabled();
+  act(() => {
+    publishSessionInvalidation(client, "original", ["queue"]);
+    fireEvent.click(removeA);
+  });
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(writeIds).toEqual([]);
+  await act(async () => finishWrong(queuePage("Foreign", "other")));
+  expect(screen.queryByText("Queued Foreign")).not.toBeInTheDocument();
+  expect(removeA).toBeDisabled();
+  fireEvent.click(removeA);
+  expect(writeIds).toEqual([]);
+  act(() => publishSessionInvalidation(client, "original", ["queue"]));
+  await act(async () => finishFresh(queuePage("B")));
+  expect(screen.getByText("Queued B")).toBeVisible();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "移除" })));
+  expect(writeIds).toEqual(["B"]);
+});
+
 it("dispatches locked queue deletion while an earlier write is still being reconciled", async () => {
   streamFixture.ready = false;
   const live: Live = {
@@ -242,6 +450,9 @@ it("dispatches locked queue deletion while an earlier write is still being recon
   await act(async () =>
     result.current.runSessionAction("queue-delete", { queuedSubmissionId: "pending-item" }),
   );
+  expect(host.request).not.toHaveBeenCalled();
+  const observed = deleteFromObservedQueue(host.client, "pending-item");
+  await act(async () => result.current.runSessionAction("queue-delete", observed));
   expect(host.request).toHaveBeenCalledExactlyOnceWith(
     "managed/action",
     expect.objectContaining({
@@ -1355,9 +1566,8 @@ describe("Codex queued send receipts", () => {
       },
     });
     const { result } = await open(host);
-    await act(async () =>
-      result.current.runSessionAction("queue-delete", { queuedSubmissionId: "interrupted" }),
-    );
+    const observed = deleteFromObservedQueue(host.client, "interrupted");
+    await act(async () => result.current.runSessionAction("queue-delete", observed));
     expect(host.request).toHaveBeenCalledExactlyOnceWith(
       "managed/action",
       expect.objectContaining({

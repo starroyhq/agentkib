@@ -1,3 +1,4 @@
+import type { queueWriteGrant } from "./queue-write-grant";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
@@ -66,6 +67,7 @@ export interface InlineQueueSnapshot {
   readVersion?: number;
   /** Checked again at dispatch, including invalidations before the next render. */
   isCurrent?: () => boolean;
+  writeGrant?: ReturnType<typeof queueWriteGrant>;
 }
 
 export interface QueueResumableInput {

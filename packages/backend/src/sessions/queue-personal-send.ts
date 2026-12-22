@@ -1,3 +1,4 @@
+import { queueAttemptReserved, queueIdsAvailable } from "./queue-evidence-snapshot";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -71,10 +72,11 @@ export function appendSessionQueueInput(
     "id" | "input" | "requiresAttachments" | "deviceId" | "originRequestId" | "workerReview"
   >,
   storageLimitReason?: string,
+  attemptId = randomUUID() as string,
 ) {
   const work: ClaudeHostWork = {
     ...item,
-    requestId: randomUUID(),
+    requestId: attemptId,
     originDeviceId: item.deviceId,
     kind: "queue",
     status: "pending",
@@ -150,6 +152,7 @@ export function enqueuePersonalSend(
   } = admission;
   const previous = replayControlReceiptInTransaction(database, requestId, fingerprint, false);
   if (previous) return { ack: previous, appended: false };
+  if (queueAttemptReserved(database, requestId)) throw new Error(REMOTE_ERROR_CODES.invalidInput);
 
   const wasPaused = state.paused && policy.allowsWhilePaused?.(state) === true;
   const unpaused = { ...state, paused: false };
@@ -175,11 +178,15 @@ export function enqueuePersonalSend(
     throw new Error(REMOTE_ERROR_CODES.invalidInput);
   if (state.work.filter(active).length >= 100) throw new Error(REMOTE_ERROR_CODES.queueLimit);
 
+  const attemptId = randomUUID();
+  if (!queueIdsAvailable(database, [requestId, attemptId]))
+    throw new Error(REMOTE_ERROR_CODES.invalidInput);
   // Queue edits can replace originRequestId. The item ID keeps its admission binding.
   const queuedSubmission = appendSessionQueueInput(
     state,
     { ...readInput(), id: requestId, originRequestId: requestId, deviceId },
     policy.storageLimitReason,
+    attemptId,
   );
   policy.afterQueue?.(state, wasPaused, database);
   state.revision++;

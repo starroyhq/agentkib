@@ -1,0 +1,54 @@
+import { z } from "zod";
+import { REMOTE_CONTROL_OUTCOMES, type RemoteErrorCode } from "@agentkib/runtime-protocol";
+import { validClaudeDeviceId } from "./managed-control-device";
+
+const operations = [
+  "queue-add",
+  "queue-update",
+  "queue-delete",
+  "queue-reorder",
+  "queue-pause",
+  "queue-resume",
+] as const;
+
+export function isSerialQueueControl(operation: unknown): boolean {
+  return operations.some((candidate) => candidate === operation);
+}
+
+export function refusal(reason: RemoteErrorCode | "schedule-permit-unavailable") {
+  return {
+    accepted: false,
+    completed: false,
+    controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+    reason,
+  };
+}
+
+export const identifiers = {
+  sessionId: z.string().min(1).max(256),
+  requestId: z.uuid(),
+  deviceId: z.string().refine(validClaudeDeviceId),
+  runtimeBootId: z.string(),
+};
+export const controlRequest = z
+  .strictObject({
+    ...identifiers,
+    operation: z.enum(operations),
+    expectedRevision: z.number().int().nonnegative(),
+    experimentalEnabled: z.literal(true),
+    text: z
+      .string()
+      .max(64 * 1024)
+      .optional(),
+    input: z.array(z.unknown()).min(1).max(32).optional(),
+    historyInputHash: z.string().max(256).optional(),
+    historyReferences: z.array(z.unknown()).max(32).optional(),
+    queuedSubmissionId: z.uuid().optional(),
+    // A mixed reorder includes already-visible native IDs, which are opaque strings.
+    queuedSubmissionIds: z.array(z.string().min(1).max(256)).max(100).optional(),
+    publicInputHash: z.string().max(256).optional(),
+  })
+  .refine(
+    ({ operation, queuedSubmissionIds }) =>
+      (operation === "queue-reorder") === (queuedSubmissionIds !== undefined),
+  );

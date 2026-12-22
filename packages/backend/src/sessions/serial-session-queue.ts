@@ -1,3 +1,5 @@
+import { controlRequest, identifiers, refusal } from "./serial-queue-requests";
+export { isSerialQueueControl } from "./serial-queue-requests";
 import type { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -6,7 +8,6 @@ import {
   sessionTurnInProgress,
   REMOTE_ERROR_CODES,
   queueEditIsCrossDevice,
-  type RemoteErrorCode,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import {
@@ -65,6 +66,8 @@ import {
 } from "./queue-personal-send";
 import type { ManagedControlRequest } from "./control-admission";
 import { messageText } from "../session-events";
+import { queueEvidenceSnapshot, queueIdsAvailable } from "./queue-evidence-snapshot";
+import { serialPersonalQueueIsVerified } from "./personal-queue-attempt-facts";
 import { beforeScheduledControlWrite, observeControlClaim } from "./control-claim-observation";
 import { resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
 import {
@@ -80,12 +83,11 @@ import {
   assertSerialQueueWrite,
   assertSerialPreflight,
   unconfirmedScheduleDispatch,
-  settleAcceptedSerialQueue,
   recordQueueDispatchPause,
   releaseSerialQueueItem,
   queuedSendRequest,
   sameQueuedDispatchAttempt,
-  settleSerialQueueRefusal,
+  settleSerialQueue,
 } from "./serial-queue-dispatch";
 import {
   SCHEDULE_DISPATCH_REFUSED,
@@ -156,56 +158,6 @@ const uploadSupport = z.object({
     attachmentKinds: z.object({ image: z.boolean(), files: z.boolean() }),
   }),
 });
-const operations = [
-  "queue-add",
-  "queue-update",
-  "queue-delete",
-  "queue-reorder",
-  "queue-pause",
-  "queue-resume",
-] as const;
-
-export function isSerialQueueControl(operation: unknown): boolean {
-  return operations.some((candidate) => candidate === operation);
-}
-
-function refusal(reason: RemoteErrorCode | "schedule-permit-unavailable") {
-  return {
-    accepted: false,
-    completed: false,
-    controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
-    reason,
-  };
-}
-
-const identifiers = {
-  sessionId: z.string().min(1).max(256),
-  requestId: z.uuid(),
-  deviceId: z.string().refine(validClaudeDeviceId),
-  runtimeBootId: z.string(),
-};
-const controlRequest = z
-  .strictObject({
-    ...identifiers,
-    operation: z.enum(operations),
-    expectedRevision: z.number().int().nonnegative(),
-    experimentalEnabled: z.literal(true),
-    text: z
-      .string()
-      .max(64 * 1024)
-      .optional(),
-    input: z.array(z.unknown()).min(1).max(32).optional(),
-    historyInputHash: z.string().max(256).optional(),
-    historyReferences: z.array(z.unknown()).max(32).optional(),
-    queuedSubmissionId: z.uuid().optional(),
-    // A mixed reorder includes already-visible native IDs, which are opaque strings.
-    queuedSubmissionIds: z.array(z.string().min(1).max(256)).max(100).optional(),
-    publicInputHash: z.string().max(256).optional(),
-  })
-  .refine(
-    ({ operation, queuedSubmissionIds }) =>
-      (operation === "queue-reorder") === (queuedSubmissionIds !== undefined),
-  );
 const scheduleTarget = {
   ...identifiers,
   expectedRevision: z.number().int().nonnegative(),
@@ -749,6 +701,9 @@ export class SerialSessionQueue {
         )
           return refusal(REMOTE_ERROR_CODES.workerQueuePaused);
         mutated = true;
+        const verified = (item: ClaudeHostWork) =>
+          codex ||
+          serialPersonalQueueIsVerified(database, state.work, item, serialQueueReceiptScope(scope));
         if (request.operation === "queue-add") {
           if (state.work.filter(isPendingWork).length >= 100)
             return refusal(REMOTE_ERROR_CODES.queueLimit);
@@ -758,9 +713,12 @@ export class SerialSessionQueue {
               ? acpQueueInput(request.input, request.text)
               : serialQueueInput(request.input, request.text, structured);
           this.#admitEnqueue(scope.sessionId, request, input, acpAdd, assertEnqueue);
+          const ids = [randomUUID(), randomUUID()];
+          if (!codex && !queueIdsAvailable(database, ids))
+            return refusal(REMOTE_ERROR_CODES.invalidInput);
           const item: ClaudeHostWork = {
-            id: randomUUID(),
-            requestId: randomUUID(),
+            id: ids[0]!,
+            requestId: ids[1]!,
             originRequestId: request.requestId,
             deviceId: request.deviceId,
             originDeviceId: request.deviceId,
@@ -826,6 +784,16 @@ export class SerialSessionQueue {
           )
             return refusal(REMOTE_ERROR_CODES.staleQueueOrder);
 
+          if (!codex) {
+            const target = serialQueueReceiptScope(scope);
+            const facts = queueEvidenceSnapshot(database, state.work, target);
+            if (
+              !pending.every((item) =>
+                serialPersonalQueueIsVerified(database, state.work, item, target, facts),
+              )
+            )
+              return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+          }
           // Only pending rows can move. A permit's claimed row stays fenced in place.
           let index = 0;
           state.work = state.work.map((work) =>
@@ -842,7 +810,8 @@ export class SerialSessionQueue {
           return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
         const access = serialQueueItemAccess(item, structured, codex);
         // Unconfirmed attempts still need the host row for native or upload settlement.
-        if (access.unconfirmed) return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+        if (access.unconfirmed || !verified(item))
+          return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
         if (request.operation === "queue-update" && access.protectedUpload)
           return refusal(REMOTE_ERROR_CODES.queueAttachmentsEditUnsupported);
         const canTrackReport =
@@ -1428,69 +1397,75 @@ export class SerialSessionQueue {
     if (quotaRetry && this.#quotaRetries.get(scope.key) === quotaRetry)
       this.#quotaRetries.delete(scope.key);
     let schedulePaused = false;
-    if (
-      dispatchedAt === undefined ||
-      result.accepted !== true ||
-      result.controlOutcome === "unknown" ||
-      result.controlOutcome === "not-dispatched"
+    const reason = result.reason ?? result.error;
+    let rejection: ReturnType<typeof scheduleRejection> = scheduleRejection(
+      reason,
+      result.controlOutcome,
+    );
+    if (!codex) {
+      const settlement = settleSerialQueue(
+        this.#store,
+        scope.key,
+        permit.item,
+        sendRequest,
+        serialQueueReceiptScope(scope),
+        result,
+        {
+          dispatchedAt,
+          registrationObserved,
+          revoked,
+          noRegistrationProof: adapterReturned || localUnwritten,
+        },
+        rejection,
+        reason,
+        heldByLead,
+      );
+      schedulePaused = settlement.schedulePaused;
+      rejection = settlement.rejection;
+      if (settlement.verdict === "accepted") attachment?.accepted();
+      else if (revoked) return { ...refusal("schedule-permit-unavailable"), schedulePaused };
+      else if (settlement.verdict !== "rotated") result = unconfirmedScheduleDispatch;
+    } else if (
+      dispatchedAt !== undefined &&
+      result.accepted === true &&
+      result.controlOutcome !== "unknown" &&
+      result.controlOutcome !== "not-dispatched"
     ) {
-      const busy = structuredQueueOptions[scope.agent]?.busy;
-      const reason = result.reason ?? result.error;
+      this.#store.complete(
+        scope.key,
+        permit.item.requestId,
+        { success: true, usage: null },
+        scope.sessionId,
+      );
+    } else {
       const codexRefusal =
-        codex &&
         dispatchedAt !== undefined &&
         result.controlOutcome === "not-dispatched" &&
         reason === SCHEDULE_DISPATCH_REFUSED;
-      let rejection: ReturnType<typeof scheduleRejection> =
-        result.accepted === true ? "unknown" : scheduleRejection(reason, result.controlOutcome);
+      if (result.accepted === true) rejection = "unknown";
       this.#store.update(scope.key, (state, database) => {
         const item = state.work.find((work) => sameQueuedDispatchAttempt(work, permit.item));
-        if (!item) return;
-        if (!codex) {
-          const settlement = settleSerialQueueRefusal(
-            state,
-            database,
-            permit.item,
-            sendRequest,
-            scope.workspaceId,
-            mode,
-            result,
-            {
-              dispatchedAt,
-              registrationObserved,
-              revoked,
-              noRegistrationProof: adapterReturned || localUnwritten,
-            },
-          );
-          if (settlement === "superseded") return;
-          if (settlement === "unresolved") rejection = "unknown";
-          if (revoked || settlement === "unresolved") schedulePaused = true;
-        } else {
-          if (item.status !== "claimed" && item.status !== "dispatched") return;
-          if (rejection === "unknown") item.status = "unknown";
-          else resetQueuedDispatchAttempt(database, scope.sessionId, item, true);
-        }
-        if (recordQueueDispatchPause(state, rejection, reason, codexRefusal, heldByLead))
-          schedulePaused = true;
+        if (!item || (item.status !== "claimed" && item.status !== "dispatched")) return;
+        if (rejection === "unknown") item.status = "unknown";
+        else resetQueuedDispatchAttempt(database, scope.sessionId, item, true);
+        schedulePaused = recordQueueDispatchPause(
+          state,
+          rejection,
+          reason,
+          codexRefusal,
+          heldByLead,
+        );
       });
-      if (revoked) return { ...refusal("schedule-permit-unavailable"), schedulePaused };
-      if (rejection === "transient" && busy !== undefined && reason === busy)
-        return refusal(REMOTE_ERROR_CODES.workerBusy);
       if (rejection === "unknown") result = unconfirmedScheduleDispatch;
-    } else {
-      const unconfirmed = settleAcceptedSerialQueue(
-        this.#store,
-        scope.key,
-        serialQueueReceiptScope(scope),
-        permit.item,
-        sendRequest,
-        result,
-        { registrationObserved, dispatchedAt },
-        codex,
-      );
-      if (unconfirmed) return unconfirmed;
-      attachment?.accepted();
     }
+    const busy = structuredQueueOptions[scope.agent]?.busy;
+    if (
+      result.accepted !== true &&
+      rejection === "transient" &&
+      busy !== undefined &&
+      reason === busy
+    )
+      return refusal(REMOTE_ERROR_CODES.workerBusy);
     return {
       ...result,
       schedulePaused,

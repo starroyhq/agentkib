@@ -842,7 +842,7 @@ export function retireScheduleWork(
   state: ClaudeHostState,
   work: ClaudeHostWork,
   completed: boolean,
-  retainUnconfirmedInput = false,
+  { retainUnconfirmedInput = false } = {},
 ) {
   work.status = completed ? "succeeded" : "cancelled";
   if (!completed) {

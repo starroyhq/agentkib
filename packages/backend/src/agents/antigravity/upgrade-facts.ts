@@ -5,6 +5,7 @@ import {
 } from "../../control-delivery-trace";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import type { AntigravityRecoveryBlocker } from "../../sessions/antigravity-recovery-evidence";
+import { adjudicateEvidence, permits } from "../../sessions/evidence-adjudication";
 import { hasUnconfirmedControlOutcome } from "../../sessions/control-attempt-facts";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
@@ -193,6 +194,13 @@ function classify(
       ? fact("settled")
       : blocked("first-write-unverified");
   }
+  if (
+    adjudicateEvidence(
+      { ...permits, H: candidate.personalQueue === "unverified" ? "X" : "P" },
+      "ordinary",
+    ) !== "allow"
+  )
+    return blocked("old-outcome-unconfirmed");
   const prepared = row.claim_version === 1 && row.phase === "prepared" && row.result === null;
   if (
     sameBoot &&
@@ -222,7 +230,6 @@ function classify(
   )
     return fact("zero-write", noLease);
   if (localEnqueue) return fact("settled", true);
-  if (candidate.personalQueue === "unverified") return blocked("old-outcome-unconfirmed");
   if (queueControl && accepted && !anchor && (exactOrigin || noLease)) return fact("settled", true);
   if (evidence.operation === "settings" && businessCompleted && exactOrigin && !anchor)
     return fact("settled");

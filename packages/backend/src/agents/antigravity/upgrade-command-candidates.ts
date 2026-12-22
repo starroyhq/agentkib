@@ -1,3 +1,4 @@
+import { queueEvidenceSnapshot } from "../../sessions/queue-evidence-snapshot";
 import type { DatabaseSync } from "node:sqlite";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { personalQueueAttemptFacts } from "../../sessions/personal-queue-attempt-facts";
@@ -222,6 +223,12 @@ export function* antigravityCommandCandidates(database: DatabaseSync, binding: M
       createdAt: binding.createdAt,
       derived: JSON.stringify([...derived.keys()]),
     }) as Iterable<UpgradeCommandRow>;
+  const scope = {
+    sessionId: binding.sessionId,
+    workspaceId: binding.workspaceId,
+    executionMode: EXECUTION_MODE,
+  };
+  const queueHistory = queueEvidenceSnapshot(database, queueItems, scope);
   let firstCreate: AntigravityCommandCandidate | undefined;
   let duplicateCreate = false;
   for (const row of rows) {
@@ -231,11 +238,7 @@ export function* antigravityCommandCandidates(database: DatabaseSync, binding: M
     if (!candidate.linkedCreate)
       yield {
         ...candidate,
-        personalQueue: personalQueueAttemptFacts(database, queueItems, row, {
-          sessionId: binding.sessionId,
-          workspaceId: binding.workspaceId,
-          executionMode: EXECUTION_MODE,
-        }),
+        personalQueue: personalQueueAttemptFacts(database, queueItems, row, scope, queueHistory),
       };
     else if (!firstCreate) firstCreate = candidate;
     else {

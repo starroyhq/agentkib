@@ -1,3 +1,4 @@
+import { persistScheduledClaimFixture } from "./fixtures/persist-scheduled-claim";
 // @vitest-environment node
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
@@ -7333,7 +7334,7 @@ it.each(conflictingQueueReceipts)(
       text: previous.input,
     };
     expect(
-      claimManagedCommand(
+      persistScheduledClaimFixture(
         f.data,
         requestId,
         sessionId,
@@ -7394,7 +7395,7 @@ it.each(["hot", "cold", "history"] as const)(
       executionMode: "antigravity-acp-managed",
     };
     expect(
-      claimManagedCommand(
+      persistScheduledClaimFixture(
         f.data,
         requestId,
         sessionId,
@@ -8225,7 +8226,7 @@ it.each(["known", "removed", "alien", "no-command", "no-command-removed"] as con
     );
     if (!kind.startsWith("no-command")) {
       const claimTarget = kind === "alien" ? "another-session" : sessionId;
-      claimManagedCommand(f.data, actual, claimTarget, actual, item.deviceId, e);
+      persistScheduledClaimFixture(f.data, actual, claimTarget, actual, item.deviceId, e);
       dispatchManagedCommand(f.data, actual);
       finishManagedCommand(f.data, actual, {
         requestId: actual,
@@ -9571,3 +9572,495 @@ it.each(["allow_once", "reject_once", "retired lease"] as const)(
     expect(f.launches()).toBe(launches);
   },
 );
+
+it.each(
+  [
+    "delete",
+    "delete-edit",
+    "delete-edit-control",
+    "edit-second",
+    "edit-first",
+    "item-ref",
+    "delete-ok",
+    "edit-ok",
+    "intact",
+    "intact-ok",
+  ].flatMap((scenario) => ["send", "queue-add"].map((kind) => ({ scenario, kind }))),
+)("R6live $kind $scenario", async ({ scenario, kind }) => {
+  const target =
+    scenario.endsWith("-ok") || scenario === "delete-edit-control" ? "no-change" : "head-dispatch";
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const active = f.binding(sessionId);
+  if (active.status !== "active") throw new Error("Expected a fixture binding");
+  const database = openManagedLedger(f.data, true)!;
+  onTestFinished(() => database.close());
+  const originalIds: string[] = [];
+  const control = async (text: string) =>
+    f.web.managedControl({
+      ...(text === "First" || kind === "queue-add"
+        ? { operation: "queue-add" }
+        : { operation: "send", allowQueue: true }),
+      text,
+      sessionId,
+      requestId: (originalIds.push(randomUUID()), originalIds.at(-1)!),
+      deviceId,
+      runtimeBootId: f.web.antigravitySessionProvider().host.runtimeBootId,
+      expectedRevision: (await f.live(sessionId)).revision,
+      experimentalEnabled: true,
+    });
+  const first = await control("First");
+  const second = await control("Second");
+  const head = first.queuedSubmission as { id: string; requestId: string };
+  const other = second.queuedSubmission as typeof head;
+  expect(new Set([head.id, head.requestId, other.id, other.requestId]).size).toBe(4);
+  await f.finishTurn(sessionId);
+  const starts = f.launches();
+  const before = f.writes.length;
+  const live = await f.live(sessionId);
+  const fields = { runtimeBootId: String(live.runtimeBootId) };
+  const editHead = async () =>
+    f.web.managedControl({
+      operation: "queue-update",
+      requestId: randomUUID(),
+      queuedSubmissionId: head.id,
+      text: "First v2",
+      sessionId,
+      deviceId,
+      runtimeBootId: fields.runtimeBootId,
+      expectedRevision: (await f.live(sessionId)).revision,
+      experimentalEnabled: true,
+    });
+  let edit = null;
+  let compare = null;
+  const d1 = head.requestId;
+  const [o1, o2] = originalIds;
+  if (target !== "no-change") {
+    const prop = scenario === "item-ref" ? "id" : "requestId";
+    const dest = scenario === "item-ref" ? head.id : scenario === "edit-first" ? o1 : d1;
+    expect(
+      database
+        .prepare("UPDATE managed_commands SET result=json_set(result,?,?) WHERE request_id=?")
+        .run("$.queuedSubmission." + prop, dest, o2).changes,
+    ).toBe(1);
+  }
+  const host = { dataDir: f.data, runtimeBootId: fields.runtimeBootId };
+  const diag = () =>
+    [undefined, o1, o2].map(
+      (v) =>
+        readAntigravityUpgradeBlockers(
+          host,
+          active.binding,
+          { receiptDeviceId: deviceId },
+          v ? { requestId: v } : undefined,
+        ).blockers.length,
+    );
+  const list = async () =>
+    !!(await f.web.serialScheduleList()).find((r) => r.sessionId === sessionId)?.next;
+  const work = () =>
+    JSON.parse(
+      String(
+        database
+          .prepare(
+            "SELECT record FROM claude_host_states WHERE json_extract(record,'$.work[0].id')=?",
+          )
+          .get(head.id).record,
+      ),
+    ).work;
+
+  const take = () =>
+    database.prepare("SELECT request_id,result FROM managed_commands WHERE request_id=?").get(o2);
+  const held = take();
+  const observedOriginal = () =>
+    database.prepare("SELECT result FROM managed_commands WHERE request_id=?").get(originalIds[0])
+      ?.result;
+  const firstResult = observedOriginal();
+  expect(JSON.parse(String(firstResult)).queuedSubmission.requestId).toBe(head.requestId);
+
+  const initial = await list();
+  const diagBefore = process.env.NO_DIAG ? undefined : diag();
+
+  if (scenario.startsWith("delete") || scenario.startsWith("edit")) {
+    const deleting = scenario.startsWith("delete");
+    const r = await f.web.managedControl({
+      operation: deleting ? "queue-delete" : "queue-update",
+      requestId: randomUUID(),
+      queuedSubmissionId: scenario === "edit-first" ? head.id : other.id,
+      ...(!deleting && { text: "Edited" }),
+      sessionId,
+      deviceId,
+      runtimeBootId: fields.runtimeBootId,
+      expectedRevision: (await f.live(sessionId)).revision,
+      experimentalEnabled: true,
+    });
+    expect(r.accepted).toBe(target === "no-change");
+  }
+  if (scenario === "delete-edit-control") {
+    const edited = await editHead();
+    expect(edited.accepted).toBe(true);
+  }
+  const nowCandidate = await list();
+  const originChanged = work().map((w) => [w.originRequestId === o1, w.originRequestId === o2]);
+
+  const baseline = work();
+  const requests: string[] = [];
+  const prepared: string[] = [];
+  const responses: any[] = [];
+  let scans = 0;
+  const seenIds = new Set([d1]);
+  const scheduler = new ClaudeHostScheduler(async (value) => {
+    if (value.operation === "schedule-list") {
+      scans++;
+      return { sessions: await f.web.serialScheduleList() };
+    }
+    if (value.operation === "schedule-dispatch") requests.push(value.requestId);
+    if (value.operation === "schedule-prepare") prepared.push(value.requestId);
+    const r = await f.web.serialSchedule(value);
+    if (value.operation === "schedule-dispatch")
+      responses.push({
+        ok: r.accepted,
+        reason: r.reason,
+        paused: r.schedulePaused,
+        outcome: r.controlOutcome,
+      });
+    return r;
+  }, true);
+  const unregister = scheduler.register({
+    owns: () => true,
+    authorize: async () => ({ restrictNativePolicy: false }),
+    reserve: () => true,
+    release: () => {},
+    settled: async () => {},
+  });
+  const time = Date.now(),
+    clock = vi.spyOn(Date, "now").mockReturnValue(time);
+  const passes = [];
+  try {
+    for (const dt of [0, 7500, 15000]) {
+      clock.mockReturnValue(time + dt);
+      const check = process.env.NO_DIAG ? undefined : diag();
+      await scheduler.tick();
+      const cur = work();
+      const seen = f.writes.slice(before);
+      seenIds.add(cur[0].requestId);
+      passes.push({
+        dt,
+        ids: seenIds.size,
+        check,
+        scans,
+        prepares: prepared.length,
+        calls: requests.length,
+        changed: cur[0].requestId !== baseline[0].requestId,
+        serial: cur[0].status,
+        frames: seen.map((m) => m.method),
+        prompt: seen
+          .filter((m) => m.method === "session/prompt")
+          .map((m) => m.params?.prompt?.[0]?.text),
+        newStarts: f.launches() - starts,
+      });
+      if (seen.length) break;
+      if (dt === 0 && scenario === "delete-edit") {
+        const beforeUpdate = process.env.NO_DIAG ? undefined : diag();
+        const edited = await editHead();
+        edit = {
+          accepted: edited.accepted,
+          beforeUpdate,
+          reason: edited.reason,
+          kept: work()[0].requestId === cur[0].requestId,
+          now: work()[0].input === "First v2",
+          afterUpdate: process.env.NO_DIAG ? undefined : diag(),
+        };
+        compare = work()[0].input;
+      }
+    }
+  } finally {
+    unregister();
+    clock.mockRestore();
+  }
+  const result = {
+    target,
+    passes,
+    responses,
+    originHeld: observedOriginal() === firstResult,
+    unique: new Set(requests).size,
+    post: diag(),
+    sourceSame: JSON.stringify(take()) === JSON.stringify(held),
+    initial: requests[0] === head.requestId,
+  };
+
+  const current = work()[0];
+  const outcome = {
+    scenario,
+    kind,
+    initial,
+    diagBefore,
+    edit,
+    unique: result.unique,
+    firstCalled: result.initial,
+    retained: current.input === (compare ?? baseline[0].input),
+    nowCandidate,
+    originChanged,
+    passes,
+    responses,
+    originHeld: result.originHeld,
+    sourceSame: result.sourceSame,
+    post: result.post,
+    body: work()[0].input === "First",
+    calls: requests.length,
+  };
+  if (f.writes.length !== before) await f.finishTurn(sessionId);
+  if (target === "no-change")
+    expect(passes[0].prompt).toEqual([scenario === "delete-edit-control" ? "First v2" : "First"]);
+  else {
+    expect.soft(outcome.retained).toBe(true);
+    expect.soft(outcome.originHeld).toBe(true);
+    expect.soft(outcome.sourceSame).toBe(true);
+    expect.soft(outcome.post).toEqual([expect.any(Number), 1, 1]);
+    expect.soft(outcome.post[0]).toBeGreaterThanOrEqual(2);
+    expect.soft(outcome.calls).toBe(0);
+    expect.soft(f.launches() - starts).toBe(0);
+    expect.soft(nowCandidate).toBe(false);
+    expect.soft(prepared.length).toBe(0);
+    expect.soft(passes.at(-1).changed).toBe(false);
+    expect.soft(passes.at(-1).frames).toEqual([]);
+  }
+});
+it.each(
+  ["send", "queue-add"].flatMap((operation) =>
+    ["none", "preflight"].flatMap((refusal) =>
+      [
+        "same-id",
+        "ok",
+        "status",
+        "empty",
+        "wrong-attempt",
+        "omit-link",
+        "different-proof",
+        "old-pair",
+      ].map((kind) => ({ operation, refusal, kind })),
+    ),
+  ),
+)("R6custody $operation $refusal $kind", async ({ operation, refusal, kind }) => {
+  const f = fixture(false, false, undefined, false, undefined, true);
+  const { sessionId } = await f.create();
+  const active = f.binding(sessionId);
+  if (active.status !== "active") throw new Error("Expected a fixture binding");
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  const store = new AttachmentStore(path.join(f.data, "attachments"));
+  async function* image() {
+    yield Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aE1sAAAAASUVORK5CYII=",
+      "base64",
+    );
+  }
+  const upload = await store.upload(
+    image(),
+    { deviceId, sessionId },
+    "test.png",
+    "image/png",
+    () => {},
+  );
+  const requestId = randomUUID();
+  const input = await store.inputForAgent(
+    deviceId,
+    sessionId,
+    [upload.id],
+    "With attachment",
+    "acp",
+    requestId,
+  );
+  const control = async (request: Record<string, unknown>) => {
+    const live = await f.live(sessionId);
+    return f.web.managedControl({
+      sessionId,
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      requestId: randomUUID(),
+      ...request,
+    });
+  };
+  const queued = await control({
+    operation,
+    requestId,
+    input,
+    ...(operation === "send" && { allowQueue: true }),
+  });
+  expect(queued).toMatchObject({ accepted: true });
+  const item = queued.queuedSubmission as { id: string; requestId: string };
+  const receipt = () =>
+    db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(requestId)!;
+  const original = receipt().result;
+  await f.finishTurn(sessionId);
+  const starts = f.launches();
+  const sent = f.writes.length;
+  const d0 = item.requestId;
+  let proof = null;
+  if (refusal !== "none") {
+    const row = (await f.web.serialScheduleList()).find((x) => x.sessionId === sessionId)!;
+    const fields = {
+      sessionId,
+      requestId: item.requestId,
+      itemId: item.id,
+      deviceId,
+      runtimeBootId: row.runtimeBootId,
+      expectedRevision: row.revision,
+    };
+    const per = await f.web.serialSchedule({ ...fields, operation: "schedule-prepare" });
+    const reject =
+      refusal === "preflight"
+        ? vi
+            .spyOn(f.web.antigravitySessionProvider(), "control")
+            .mockImplementationOnce(async () => ({
+              accepted: false,
+              completed: false,
+              controlOutcome: "not-dispatched",
+              reason: "operation-busy",
+            }))
+        : vi
+            .spyOn(AntigravityManagedRunner.prototype, "send")
+            .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
+    const r = await f.web.serialSchedule({
+      ...fields,
+      operation: "schedule-dispatch",
+      permitId: per.permitId,
+      restrictNativePolicy: false,
+    });
+    reject.mockRestore();
+    expect(r).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(f.writes.slice(sent)).toEqual([]);
+    const next = (await f.web.serialScheduleList()).find((x) => x.sessionId === sessionId);
+    const oldRow = db.prepare("select result from managed_commands where request_id=?").get(d0);
+    proof = oldRow ? JSON.parse(String(oldRow.result)).controlOutcome : null;
+    expect(next?.next?.itemId).toEqual(item.id);
+    expect(next?.next?.requestId).not.toEqual(d0);
+    item.requestId = next!.next!.requestId;
+  }
+
+  const deletion = kind === "same-id" ? item.requestId : randomUUID();
+  const readWork = () => {
+    const records = db
+      .prepare(
+        "SELECT record FROM claude_host_states WHERE session_id LIKE 'serial-session-queue:%'",
+      )
+      .all();
+    expect(records).toHaveLength(1);
+    return JSON.parse(String(records[0].record)).work.find((x) => x.id === item.id);
+  };
+  const expected = readWork();
+  expect(expected).toMatchObject({
+    requestId: item.requestId,
+    status: "pending",
+    originRequestId: requestId,
+  });
+  expect(expected.input.length).toBeGreaterThan(0);
+  const proofBefore = db
+    .prepare("SELECT phase FROM managed_commands WHERE request_id=?")
+    .get(item.requestId);
+  expect(proofBefore).toBeUndefined();
+  const drop = await control({
+    operation: "queue-delete",
+    queuedSubmissionId: item.id,
+    requestId: deletion,
+  });
+  const still = readWork();
+  const marker = JSON.parse(String(receipt().evidence)).queuedSubmission;
+  const twin = db.prepare("SELECT evidence FROM managed_commands WHERE request_id=?").get(deletion);
+  const info = twin && JSON.parse(String(twin.evidence)).queuedWithdrawal;
+  const linked =
+    info?.originRequestId === requestId &&
+    info?.initialRequestId === d0 &&
+    info?.attemptRequestId === item.requestId &&
+    info?.itemId === item.id;
+  if (kind === "different-proof")
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedWithdrawal.attemptRequestId',?) WHERE request_id=?",
+        )
+        .run(randomUUID(), deletion).changes,
+    ).toBe(1);
+  if (kind === "old-pair")
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET evidence=json_remove(evidence,'$.queuedWithdrawal') WHERE request_id=?",
+        )
+        .run(deletion).changes,
+    ).toBe(1);
+  const expression =
+    kind === "status"
+      ? `json_set(evidence,'$.queuedSubmission.status','completed')`
+      : kind === "empty"
+        ? `json_remove(evidence,'$.queuedSubmission')`
+        : kind === "wrong-attempt"
+          ? `json_set(evidence,'$.queuedSubmission.requestId','${randomUUID()}')`
+          : kind === "omit-link" || kind === "old-pair"
+            ? `json_remove(evidence,'$.queuedSubmission.withdrawalRequestId')`
+            : null;
+  if (expression)
+    expect(
+      db
+        .prepare("UPDATE managed_commands SET evidence=" + expression + " WHERE request_id=?")
+        .run(requestId).changes,
+    ).toBe(1);
+  expect(f.writes.length).toBe(sent);
+  const observed = JSON.parse(String(receipt().evidence)).queuedSubmission;
+  if (kind === "status") expect(observed).toEqual({ ...marker, status: "completed" });
+  const position = f.writes.length;
+  const diag = () =>
+    [undefined, { requestId }].map(
+      (match) =>
+        readAntigravityUpgradeBlockers(
+          { dataDir: f.data, runtimeBootId: f.web.antigravitySessionProvider().host.runtimeBootId },
+          active.binding,
+          { receiptDeviceId: deviceId },
+          match,
+        ).blockers.length,
+    );
+  const prior = process.env.NO_DIAG ? undefined : diag();
+  const outcome = await sendSharedFixture(f.web, sessionId);
+
+  const data = {
+    operation,
+    refusal,
+    kind,
+    proof,
+    rotated: d0 !== item.requestId,
+    starts: f.launches() - starts,
+    residue: !still ? "removed" : still.requestId === item.requestId ? "kept" : "changed",
+    claim: db.prepare("SELECT phase FROM managed_commands WHERE request_id=?").get(item.requestId)
+      ?.phase,
+    drop: drop.accepted,
+    reason: drop.reason,
+    kept: !!still,
+    marker: marker?.status,
+    linked,
+    collision: info?.attemptRequestId === deletion,
+    prior,
+    post: diag(),
+    accepted: outcome.accepted,
+    why: outcome.reason,
+    frames: f.writes.slice(position).map((m) => m.method),
+    same: receipt().result === original,
+  };
+  if (f.writes.length > position) await f.finishTurn(sessionId);
+  if (kind === "same-id") {
+    expect.soft(drop.accepted).toBe(false);
+    expect.soft(still).toEqual(expected);
+    expect.soft(marker).toBeUndefined();
+    expect.soft(data.claim).toBeUndefined();
+    expect.soft(data.accepted).toBe(true);
+    expect.soft(data.frames).toEqual(["session/prompt"]);
+  } else {
+    expect(drop.accepted).toBe(true);
+    expect(linked).toBe(true);
+    expect(data.same).toBe(true);
+    expect(data.starts).toBe(0);
+    const legal = kind === "ok" || (["omit-link", "old-pair"].includes(kind) && refusal === "none");
+    expect.soft(data.accepted).toBe(legal);
+    expect.soft(data.frames).toEqual(legal ? ["session/prompt"] : []);
+  }
+});

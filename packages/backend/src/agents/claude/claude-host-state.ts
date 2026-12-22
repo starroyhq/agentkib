@@ -1,6 +1,11 @@
+import { validClaudeDeviceId } from "../../sessions/managed-control-device";
+export { validClaudeDeviceId } from "../../sessions/managed-control-device";
+import { claudeSessionTitle } from "./claude-session-title";
+export { claudeSessionTitle } from "./claude-session-title";
 import {
   assertSerialQueueCandidate,
   serialCandidateAvailable,
+  reservedQueueCommandRefusal,
 } from "../../sessions/serial-queue-dispatch";
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import type { PersonalQueueScope } from "../../sessions/personal-queue-attempt-facts";
@@ -134,17 +139,6 @@ export type ClaudeLocalTitleScope = {
   executionMode: "claude-follower" | "claude-managed";
 };
 
-export function claudeSessionTitle(name: unknown): string {
-  if (
-    typeof name !== "string" ||
-    !name.trim() ||
-    Buffer.byteLength(name) > 512 ||
-    [...name].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)
-  )
-    throw new Error("invalid-session-name");
-  return name;
-}
-
 function isClaudeCatalogRow(row: unknown): row is Record<string, unknown> & { id: string } {
   return (
     !!row &&
@@ -156,8 +150,6 @@ function isClaudeCatalogRow(row: unknown): row is Record<string, unknown> & { id
   );
 }
 
-export const validClaudeDeviceId = (value: unknown): value is string =>
-  typeof value === "string" && /^[A-Za-z0-9_:-]{1,256}$/.test(value);
 export type ClaudeSettings = {
   model?: string;
   effort?: "low" | "medium" | "high" | "xhigh" | "max";
@@ -669,6 +661,13 @@ export class ClaudeHostStateStore {
         resolveDispatched,
       );
       if (previous !== undefined) return previous;
+      const reserved = reservedQueueCommandRefusal(
+        database,
+        requestId,
+        receiptSessionId,
+        runtimeBootId,
+      );
+      if (reserved) return reserved;
       const deleting =
         value.operation === "queue-delete"
           ? state.work.find(

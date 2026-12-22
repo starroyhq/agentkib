@@ -1,0 +1,108 @@
+import { describe, expect, it } from "vitest";
+import {
+  adjudicateAttempt,
+  adjudicateEvidence,
+  observeAttempt,
+  type EvidenceAxis,
+  type EvidenceVector,
+} from "../../../packages/backend/src/sessions/evidence-adjudication";
+
+const stages = {
+  admit: ["waiting"],
+  reserve: ["waiting", "claimed"],
+  write: ["claimed", "preflight", "dispatched"],
+  replace: ["settled-unwritten"],
+  deliver: ["settled-accepted"],
+  "edit or withdraw": ["waiting", "withdrawn", "dispatched"],
+  revoke: ["claimed", "preflight", "dispatched"],
+  "reopen or resume": ["waiting", "quarantined", "settled-unwritten"],
+  "qualify or diagnose": ["waiting", "dispatched", "quarantined"],
+};
+const ranks: EvidenceAxis[] = ["P", "F", "M", "X"];
+
+describe("evidence adjudication", () => {
+  it.each(
+    Object.entries(stages).flatMap(([action, names]) => names.map((stage) => ({ action, stage }))),
+  )("$action at $stage selects a unique verdict per vector and proposal", ({ action, stage }) => {
+    const totals = { retain: 0, reject: 0, replace: 0, allow: 0 };
+    for (let word = 0; word < 4096; word++) {
+      const axis = (position: number) => ranks[(word >>> (position * 2)) & 3]!;
+      const vector = { R: axis(0), W: axis(1), C: axis(2), H: axis(3), B: axis(4), G: axis(5) };
+      const values = Object.values(vector);
+      const conflictOrMissing = values.includes("X") || values.includes("M");
+      const allProven = values.every((value) => value === "P");
+      // Evaluate each predicate independently before comparing with the implementation.
+      for (const proposalValid of [false, true]) {
+        for (const replace of [false, true]) {
+          const predicates = {
+            retain: conflictOrMissing,
+            reject: !conflictOrMissing && (!allProven || !proposalValid),
+            replace: allProven && proposalValid && replace,
+            allow: allProven && proposalValid && !replace,
+          };
+          const expected = Object.entries(predicates).filter(([, matches]) => matches);
+          const actual = adjudicateEvidence(
+            vector,
+            replace ? "replace" : "ordinary",
+            proposalValid,
+          );
+          if (expected.length !== 1 || expected[0]![0] !== actual)
+            throw new Error(
+              JSON.stringify({ action, stage, vector, proposalValid, replace, expected, actual }),
+            );
+          totals[actual]++;
+        }
+      }
+    }
+    expect(totals).toEqual({ retain: 16128, reject: 254, replace: 1, allow: 1 });
+  });
+
+  const scope = {
+    operation: "send",
+    workspaceId: "workspace",
+    executionMode: "antigravity-acp-managed",
+  };
+  const subjects: Pick<EvidenceVector, "W" | "H" | "B" | "G"> = { W: "P", H: "P", B: "P", G: "P" };
+  const accepted = { accepted: true };
+  const refusal = { accepted: false, controlOutcome: "not-dispatched" };
+  const old = observeAttempt(accepted, undefined, scope);
+  const unwritten = observeAttempt(refusal, undefined, scope);
+
+  it.each([
+    ["positive receipt", accepted, { turnId: "native" }, "accepted"],
+    ["positive unwritten proof", refusal, { agyFirstPromptWritten: false }, "replace"],
+    ["acceptance with explicit refusal", accepted, { controlOutcome: "not-dispatched" }, "retain"],
+    ["acceptance with unknown", accepted, { controlOutcome: "unknown" }, "retain"],
+    ["acceptance with local admission", accepted, { queuedSubmission: {} }, "retain"],
+    ["refusal with completion observed", refusal, { completionObserved: true }, "retain"],
+    ["refusal with native turn", refusal, { turnId: "native" }, "retain"],
+    ["missing receipt", undefined, { agyFirstPromptWritten: false }, "retain"],
+  ] as const)("%s", (_name, result, evidence, expected) => {
+    const received = observeAttempt(result, evidence, scope);
+    expect(adjudicateAttempt([received], subjects)).toBe(expected);
+  });
+
+  it("joins immediate and durable result in either order and after duplication", () => {
+    for (const reports of [
+      [old, unwritten],
+      [unwritten, old],
+      [old, unwritten, old],
+    ]) {
+      expect(adjudicateAttempt(reports, subjects)).toBe("retain");
+    }
+    expect(adjudicateAttempt([old, old], subjects)).toBe("accepted");
+    expect(adjudicateAttempt([unwritten, unwritten], subjects)).toBe("replace");
+    expect(adjudicateAttempt([unwritten], subjects, false)).toBe("reject");
+  });
+
+  it.each(["W", "H", "B", "G"] as const)(
+    "blocks both terminal transitions when %s loses proof",
+    (axis) => {
+      for (const proof of ["M", "X", "F"] as const) {
+        const verdict = proof === "F" ? "reject" : "retain";
+        expect(adjudicateAttempt([old], { ...subjects, [axis]: proof })).toBe(verdict);
+        expect(adjudicateAttempt([unwritten], { ...subjects, [axis]: proof })).toBe(verdict);
+      }
+    },
+  );
+});

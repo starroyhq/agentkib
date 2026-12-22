@@ -1,3 +1,4 @@
+import { queueAttemptReserved } from "./queue-evidence-snapshot";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -91,7 +92,10 @@ export function finishControlReceiptInTransaction(
     evidence: Record<string, unknown>;
     result: Record<string, unknown>;
   },
+  source: "command" | "scheduled-refusal" = "command",
 ): void {
+  if (source === "command" && queueAttemptReserved(database, receipt.requestId))
+    throw new Error("request-id-reused-with-different-input");
   database
     .prepare(
       "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version) VALUES(?,?,?,'resolved',?,?,?,1) ON CONFLICT(request_id) DO UPDATE SET phase='resolved',result=excluded.result",

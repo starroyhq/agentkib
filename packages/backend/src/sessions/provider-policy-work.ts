@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { controlAttemptResult, hasControlRefusalCounterevidence } from "./control-attempt-facts";
+import { adjudicateAttempt, observeAttempt, permits } from "./evidence-adjudication";
+import { queueIdsAvailable } from "./queue-evidence-snapshot";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import { personalQueueClaim, serialPersonalQueueIsVerified } from "./personal-queue-attempt-facts";
 import type { DatabaseSync } from "node:sqlite";
@@ -241,7 +242,6 @@ function retireActivationQueue(
       workspaceId,
       expectedRevision: evidence?.expectedRevision,
     };
-    const outcome = controlAttemptResult(result ?? undefined, scope);
     const consistent =
       result &&
       (result.requestId === undefined || result.requestId === item.requestId) &&
@@ -256,28 +256,29 @@ function retireActivationQueue(
         workspaceId,
         executionMode: "antigravity-acp-managed",
       });
-    const unwritten =
-      personalOriginVerified &&
-      consistent &&
-      evidence &&
-      !hasControlRefusalCounterevidence(evidence, scope) &&
-      outcome === "unwritten" &&
-      item.dispatchedAt === undefined &&
-      item.outcomeUnconfirmed !== true;
+    const nextId = randomUUID();
+    const verdict = adjudicateAttempt(
+      [observeAttempt(result ?? undefined, evidence ?? undefined, scope, consistent ? "P" : "M")],
+      {
+        ...permits,
+        H: personalOriginVerified ? "P" : "X",
+        G: item.dispatchedAt === undefined && !item.outcomeUnconfirmed ? "P" : "M",
+      },
+      queueIdsAvailable(db, [nextId]),
+    );
     if (
-      unwritten ||
+      verdict === "replace" ||
       (!row &&
         personalOriginVerified &&
         item.status === "pending" &&
         item.dispatchedAt === undefined &&
         !item.outcomeUnconfirmed)
     ) {
-      requeueUnwrittenAttempt(item, !!unwritten);
+      requeueUnwrittenAttempt(item, verdict === "replace" ? nextId : false);
       item.requiresUpgradeResume = true;
       continue;
     }
-    const delivered = personalOriginVerified && consistent && outcome === "accepted";
-    retireScheduleWork(queue, item, !!delivered, true);
+    retireScheduleWork(queue, item, verdict === "accepted", { retainUnconfirmedInput: true });
   }
 }
 

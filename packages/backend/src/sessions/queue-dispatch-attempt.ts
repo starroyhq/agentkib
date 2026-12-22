@@ -13,11 +13,12 @@ type QueuedDispatchWork = {
 /** Return a proven unwritten attempt to the same queue position. */
 export function requeueUnwrittenAttempt(
   work: Pick<QueuedDispatchWork, "status" | "requestId" | "dispatchedAt">,
-  rotateRequestId: boolean,
+  rotateRequestId: boolean | string,
 ): void {
   work.status = "pending";
   delete work.dispatchedAt;
-  if (rotateRequestId) work.requestId = randomUUID();
+  if (rotateRequestId)
+    work.requestId = typeof rotateRequestId === "string" ? rotateRequestId : randomUUID();
 }
 
 export function resetQueuedDispatchAttempt(

@@ -32,5 +32,7 @@ export interface LeadReportTransferAdapter {
     deviceId: string,
     withdraw: boolean,
     expected: LeadReportBatch,
+    mayWithdraw?: (database?: DatabaseSync) => boolean,
   ): Promise<LeadReportTransferState>;
 }
+import type { DatabaseSync } from "node:sqlite";

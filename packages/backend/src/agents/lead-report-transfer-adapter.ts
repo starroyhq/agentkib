@@ -33,7 +33,14 @@ export function leadReportTransferAdapter(
       }
       return batches;
     },
-    async check(target, reportId, deviceId, withdraw, expected): Promise<LeadReportTransferState> {
+    async check(
+      target,
+      reportId,
+      deviceId,
+      withdraw,
+      expected,
+      mayWithdraw,
+    ): Promise<LeadReportTransferState> {
       try {
         const route = resolve(target.sessionId);
         if (!route) return "unknown";
@@ -45,6 +52,7 @@ export function leadReportTransferAdapter(
             withdraw,
             expected,
             route.acp,
+            mayWithdraw,
           );
         const terminal = route.bridge?.reportTransferBinding(target.sessionId);
         const managed = route.managed.reportTransferBinding(target.sessionId);
@@ -58,6 +66,7 @@ export function leadReportTransferAdapter(
         if (states.includes("unknown")) return "unknown";
         if (states.every((state) => state === "clear")) return "clear";
         if (!withdraw) return "withdrawable";
+        if (mayWithdraw && !mayWithdraw()) return "unknown";
         const final = read(true);
         return final.includes("delivered")
           ? "delivered"

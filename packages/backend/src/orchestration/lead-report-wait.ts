@@ -50,9 +50,11 @@ export function leadReportDeliveryArgs(
   report: ReportDelivery,
   canSend: () => boolean,
   options?: LeadReportOptions,
+  leadCreatedAt?: string,
 ): Parameters<SendLeadReport> {
   const timing = reportDeliveryTiming(report);
   const guard = Object.assign(canSend, {
+    leadCreatedAt,
     queueRouting: {
       kind: report.kind,
       quitLaneId: report.quitLaneId,

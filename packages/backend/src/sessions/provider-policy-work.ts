@@ -2,10 +2,18 @@ import { randomUUID } from "node:crypto";
 import { adjudicateAttempt, observeAttempt, permits } from "./evidence-adjudication";
 import { queueIdsAvailable } from "./queue-evidence-snapshot";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
-import { queuedSendRequest, scheduledSendFingerprint } from "./serial-queue-dispatch";
+import {
+  queuedSendRequest,
+  replacementDispatchId,
+  scheduledSendFingerprint,
+} from "./scheduled-send-proof";
 import { assertQueuedAcpAttachments } from "./serial-queue-input";
 import type { ControlAttemptScope } from "./control-attempt-facts";
-import { personalQueueClaim, serialPersonalQueueIsVerified } from "./personal-queue-attempt-facts";
+import {
+  personalQueueClaim,
+  serialPersonalQueueIsVerified,
+  serialQueueReplacementIsVerifiable,
+} from "./personal-queue-attempt-facts";
 import type { DatabaseSync } from "node:sqlite";
 import type { ProviderDisableImpact } from "@agentkib/runtime-protocol";
 import { antigravityAcpEnabled } from "../agents/antigravity/acp-enabled";
@@ -17,7 +25,8 @@ import {
 } from "../agents/claude/claude-schedule-recovery";
 import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
 import { addLeadRecord, retainReportTexts, type Lead } from "../orchestration-registry";
-import { leadReportRequestId } from "../orchestration/lead-report-identities";
+import { leadReportIdentityKeys, leadReportRequestId } from "../orchestration/report-request-id";
+import { reportAttemptScopeMatches } from "../orchestration/report-sources";
 import { awaitsProviderResume, takeHeldReports, type ReportDelivery } from "../report-delivery";
 import type { UsageLimit } from "../usage-limit";
 import { workerReportAttemptProof } from "../worker-report-ledger";
@@ -187,16 +196,6 @@ export function initializeProviderWork(
   }
 }
 
-function activationReportIds(lead: Lead, report: ReportDelivery): ReadonlySet<string> {
-  const ids = new Set([report.reportId, leadReportRequestId(report.reportId, lead)]);
-  if (report.verifyTarget) {
-    ids.add(report.verifyTarget.requestId);
-    if (Array.isArray(report.verifyTarget.reportIds))
-      for (const id of report.verifyTarget.reportIds) if (typeof id === "string") ids.add(id);
-  }
-  return ids;
-}
-
 function activationReportConflicts(leads: Lead[]): ReadonlySet<string> {
   const owned = new Set<string>();
   const conflicts = new Set<string>();
@@ -205,7 +204,7 @@ function activationReportConflicts(leads: Lead[]): ReadonlySet<string> {
       ...(lead.reportDeliveries ?? []),
       ...(lead.providerParkedReports ?? []),
     ]) {
-      for (const id of activationReportIds(lead, report)) {
+      for (const id of leadReportIdentityKeys(lead, report)) {
         if (owned.has(id)) conflicts.add(id);
         else owned.add(id);
       }
@@ -219,10 +218,12 @@ function settleActivationReport(
   lead: Lead,
   report: ReportDelivery,
   conflicts: ReadonlySet<string>,
+  session: SessionSummary,
 ) {
+  if (!awaitsProviderResume(report)) return true;
   const ownId = leadReportRequestId(report.reportId, lead);
   const target = report.verifyTarget ?? { sessionId: lead.sessionId, requestId: ownId };
-  const exclusive = ![...activationReportIds(lead, report)].some((id) => conflicts.has(id));
+  const exclusive = ![...leadReportIdentityKeys(lead, report)].some((id) => conflicts.has(id));
   const targetValid = typeof target.requestId === "string" && typeof target.sessionId === "string";
   const members = report.verifyTarget?.reportIds;
   const validMembers =
@@ -249,6 +250,7 @@ function settleActivationReport(
     sessionId: target.sessionId,
     deviceId: lead.deviceId,
     operation: evidence?.operation,
+    executionMode: "antigravity-acp-managed",
   };
   const validEnvelope =
     row?.phase === "resolved" &&
@@ -258,9 +260,10 @@ function settleActivationReport(
     (evidence?.operation === "send" ||
       evidence?.operation === "queue-add" ||
       evidence?.operation === "queue-update") &&
-    (result?.runtimeBootId === undefined || result.runtimeBootId === evidence.runtimeBootId) &&
-    (evidence.projectAgentLeadCreatedAt === undefined ||
-      (sameLead && evidence.projectAgentLeadCreatedAt === lead.createdAt));
+    reportAttemptScopeMatches(evidence ?? undefined, result ?? undefined, {
+      workspaceId: session(target.sessionId)?.workspace_id,
+      createdAt: sameLead ? lead.createdAt : undefined,
+    });
   const proof =
     targetValid && validMembers && row
       ? workerReportAttemptProof(db, target.sessionId, target.requestId, report)
@@ -372,23 +375,41 @@ function retireActivationQueue(
     const consistent = !hasEnvelope || hasActivationSendFingerprint(row, scope, item, id);
     // Compatibility: pre-activation receipts can omit the current request envelope.
     // Their associated receipt still needs a resolved, matching claim and no native counterevidence.
+    const queueScope = {
+      key,
+      sessionId: id,
+      workspaceId,
+      executionMode: "antigravity-acp-managed",
+    };
     const personalOriginVerified =
-      !!workspaceId &&
+      typeof queueScope.workspaceId === "string" &&
       serialPersonalQueueIsVerified(db, queue.work, item, {
-        key,
-        sessionId: id,
-        workspaceId,
-        executionMode: "antigravity-acp-managed",
+        ...queueScope,
+        workspaceId: queueScope.workspaceId,
       });
-    const nextId = randomUUID();
+    const nextId = replacementDispatchId(item.id, item.requestId);
+    const observation = observeAttempt(
+      result ?? undefined,
+      evidence ?? undefined,
+      scope,
+      consistent ? "P" : "M",
+    );
+    const canReplace =
+      observation.result !== "unwritten" ||
+      (typeof queueScope.workspaceId === "string" &&
+        serialQueueReplacementIsVerifiable(db, queue.work, item, {
+          ...queueScope,
+          workspaceId: queueScope.workspaceId,
+        }) &&
+        queueIdsAvailable(db, [nextId]));
     const verdict = adjudicateAttempt(
-      [observeAttempt(result ?? undefined, evidence ?? undefined, scope, consistent ? "P" : "M")],
+      [observation],
       {
         ...permits,
         H: personalOriginVerified ? "P" : "X",
         G: item.dispatchedAt === undefined && !item.outcomeUnconfirmed ? "P" : "M",
       },
-      queueIdsAvailable(db, [nextId]),
+      canReplace,
     );
     if (
       verdict === "replace" ||
@@ -464,7 +485,7 @@ export function parkProviderWork(
         .map(({ requestId }) => requestId),
     );
     const settle = (report: ReportDelivery) => {
-      const keep = settleActivationReport(db, lead, report, reportConflicts);
+      const keep = settleActivationReport(db, lead, report, reportConflicts, session);
       if (!keep) return false;
       if (awaitsProviderResume(report)) needsReportResume = true;
       else if (!retainedIds.has(report.reportId)) {

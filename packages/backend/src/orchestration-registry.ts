@@ -75,7 +75,7 @@ import {
   type PrepareLeadTransfer,
 } from "./orchestration/lead-transfer";
 import type { WorkerNotice } from "./orchestration/worker-notice";
-import { leadReportVersionIndex } from "./orchestration/report-sources";
+import { uniqueReportVersionIndex } from "./orchestration/report-sources";
 import {
   compactHeldReports,
   removeUnattemptedReportParts,
@@ -848,13 +848,31 @@ export class LeadRegistry {
     original: ReportDelivery,
     update: (lead: Lead, index: number) => T,
   ): T | undefined {
-    return this.#transaction(owner.sessionId, (lead) => {
-      const index = leadReportVersionIndex(owner, lead, original);
+    return this.#transaction(owner.sessionId, (lead, database) => {
+      const index = uniqueReportVersionIndex(database, owner, lead, original);
       if (!lead || index < 0) return { lead, value: undefined, unchanged: true };
       const value = update(lead, index);
       lead.revision++;
       return { lead, value };
     });
+  }
+
+  /** Recheck the same identity before crossing an external write or withdrawal boundary. */
+  ownsReportVersion(
+    owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
+    report: ReportDelivery,
+    snapshot?: DatabaseSync,
+  ): boolean {
+    const check = (database: DatabaseSync) =>
+      uniqueReportVersionIndex(
+        database,
+        owner,
+        this.observeLead(owner.sessionId, database),
+        report,
+      ) >= 0;
+    return snapshot
+      ? check(snapshot)
+      : withManagedLedgerReader(this.dataDir, check, "no-wait") === true;
   }
 
   /** A local queue return must acquire the report and release the queue row atomically. */
@@ -966,14 +984,16 @@ export class LeadRegistry {
       this.updateMatchingReport(owner, report, (lead, index) => {
         const waiting = lead.reportDeliveries![index]!;
         waiting.attempts = (waiting.attempts ?? 0) + 1;
-        waiting.retryAt = Math.max(now, Date.now()) + reportRetryDelay(waiting.attempts);
+        const retained = failure.code === "legacy-outcome-unknown";
+        if (retained) delete waiting.retryAt;
+        else waiting.retryAt = Math.max(now, Date.now()) + reportRetryDelay(waiting.attempts);
         if (waiting.failure?.phase !== failure.phase || waiting.failure.code !== failure.code)
           addLeadRecord(
             lead,
             "report-delivery",
             waiting.quitLaneId ?? null,
             waiting.reportId,
-            "retrying",
+            retained ? "retained" : "retrying",
             failure,
           );
         waiting.failure = failure;

@@ -3,7 +3,7 @@ import { readLeadTransferReplay, type LeadTransferContext } from "./lead-transfe
 import { prepareLeadTransferHandoff, type LeadTransferHandoff } from "./lead-transfer-handoff";
 import type { LeadReportPumps } from "./lead-report-pumps";
 import { prependLeadTransferBriefing, type BriefingEvidence } from "./lead-transfer-briefing";
-import { queueHeldReports } from "../report-delivery";
+import { awaitsProviderResume, queueHeldReports } from "../report-delivery";
 import type { DatabaseSync } from "node:sqlite";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
 import type { ReportDelivery } from "../report-delivery";
@@ -129,7 +129,13 @@ export class LeadReportTransfers {
     assertWithinDeadline();
     const batches: PlannedBatch[] = [];
     const attempted = new Map<string, PlannedBatch["state"]>();
+    const retained = new Set<string>();
+    for (const report of source.reportDeliveries ?? [])
+      if (!awaitsProviderResume(report))
+        for (const id of members(reportBatch(report))) retained.add(id);
     for (const batch of queued) {
+      if (members(batch).some((id) => retained.has(id)))
+        throw new Error("control-outcome-unconfirmed");
       const target = {
         sessionId: source.sessionId,
         requestId: leadReportRequestId(batch.id, source),
@@ -140,6 +146,10 @@ export class LeadReportTransfers {
     }
     for (const report of source.reportDeliveries ?? []) {
       if (!report.attempted || report.verifyTarget) continue;
+      if (!awaitsProviderResume(report)) {
+        attempted.set(report.reportId, "unknown");
+        continue;
+      }
       const target = {
         sessionId: source.sessionId,
         requestId: leadReportRequestId(report.reportId, source),
@@ -182,8 +192,9 @@ export class LeadReportTransfers {
         if (idsInBatch.has(report.reportId)) return [];
         if (!report.attempted) return preserve(report, [report.reportId]);
         const state = plan.attempted.get(report.reportId);
-        if (state === "delivered") return [];
-        if (state === "clear") {
+        const stillOwned = this.registry.ownsReportVersion(source, report, database);
+        if (state === "delivered" && stillOwned) return [];
+        if (state === "clear" && stillOwned) {
           delete report.attempted;
           return preserve(report, [report.reportId]);
         }
@@ -194,7 +205,7 @@ export class LeadReportTransfers {
               sessionId: source.sessionId,
               requestId: leadReportRequestId(report.reportId, source),
             },
-            failure: unconfirmed,
+            failure: awaitsProviderResume(report) ? unconfirmed : report.failure,
           },
           [report.reportId],
         );
@@ -237,7 +248,7 @@ export class LeadReportTransfers {
 
   async recheck(lead: Readonly<Lead> | null): Promise<void> {
     if (!lead) return;
-    const { sessionId, createdAt } = lead;
+    const { sessionId } = lead;
     if (
       this.#rechecking.has(sessionId) ||
       !lead.reportDeliveries?.some(({ verifyTarget }) => verifyTarget)
@@ -247,36 +258,28 @@ export class LeadReportTransfers {
     try {
       for (const report of lead.reportDeliveries) {
         const { reportId, verifyTarget: target } = report;
-        if (!target) continue;
+        if (
+          !target ||
+          !awaitsProviderResume(report) ||
+          !this.registry.ownsReportVersion(lead, report)
+        )
+          continue;
         const expected = reportBatch(report);
         let state = await this.adapter.check(target, reportId, lead.deviceId, false, expected);
         if (state === "withdrawable") {
-          const current = this.registry.get(sessionId);
-          if (
-            current?.createdAt !== createdAt ||
-            !current.reportDeliveries?.some(
-              (entry) =>
-                entry.reportId === reportId &&
-                entry.verifyTarget?.requestId === target.requestId &&
-                entry.verifyTarget.sessionId === target.sessionId &&
-                leadReportBatchMatches(expected, reportBatch(entry)),
-            )
-          )
-            continue;
-          state = await this.adapter.check(target, reportId, lead.deviceId, true, expected);
+          if (!this.registry.ownsReportVersion(lead, report)) continue;
+          state = await this.adapter.check(
+            target,
+            reportId,
+            lead.deviceId,
+            true,
+            expected,
+            (database) => this.registry.ownsReportVersion(lead, report, database),
+          );
         }
         if (state !== "clear" && state !== "delivered") continue;
-        const changed = this.registry.update(sessionId, (current) => {
-          if (current.createdAt !== createdAt) return false;
-          const reports = current.reportDeliveries ?? [];
-          const index = reports.findIndex(
-            (report) =>
-              report.reportId === reportId &&
-              report.verifyTarget?.sessionId === target.sessionId &&
-              report.verifyTarget.requestId === target.requestId &&
-              leadReportBatchMatches(expected, reportBatch(report)),
-          );
-          if (index < 0) return false;
+        const changed = this.registry.updateMatchingReport(lead, report, (current, index) => {
+          const reports = current.reportDeliveries!;
           if (state === "delivered") reports.splice(index, 1);
           else {
             const report = reports[index]!;

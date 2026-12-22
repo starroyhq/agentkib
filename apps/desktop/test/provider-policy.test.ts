@@ -1061,46 +1061,107 @@ it.each([
     expect(await adapter.check(target, requestId, deviceId, true, batch)).toBe("unknown");
 });
 
-it.each(["clear", "delivered"] as const)(
-  "keeps a changed report when an old transfer recheck returns %s",
-  async (result) => {
-    const root = dataDir();
-    const registry = new LeadRegistry(root, "previous");
-    const reportId = randomUUID();
-    const target = { requestId: reportId, sessionId: "previous-lead" };
-    const lead = registry.create({
-      sessionId: "next-lead",
-      deviceId: "device-a",
-      createdAt: "2026-12-01T00:00:00.000Z",
-      paused: true,
-      reason: "user-paused",
-      scope: defaultLeadScope(["ws"]),
-      reportDeliveries: [{ reportId, text: "Before checking", verifyTarget: target }],
-    });
-    const checked = Promise.withResolvers<typeof result>();
-    const ready = vi.fn();
-    const transfer = new LeadReportTransfers(
-      registry,
-      {
-        queued: async () => [],
-        check: vi.fn(() => checked.promise),
-      },
-      ready,
-    );
-    const recheck = transfer.recheck(lead);
+it.each(
+  (["clear", "delivered"] as const).flatMap((result) =>
+    (
+      [
+        "same",
+        "body",
+        "device",
+        "routing",
+        "first member",
+        "last member",
+        "active copy",
+        "parked copy",
+        "other lead",
+      ] as const
+    ).map((change) => ({ result, change })),
+  ),
+)("AGY report transfer transition $result / $change", async ({ result, change }) => {
+  const root = dataDir();
+  const registry = new LeadRegistry(root, "previous");
+  const reportId = randomUUID();
+  const target = {
+    requestId: reportId,
+    sessionId: "previous-lead",
+    reportIds: [reportId, randomUUID()],
+  };
+  const lead = registry.create({
+    sessionId: "next-lead",
+    deviceId: "device-a",
+    createdAt: "2026-12-01T00:00:00.000Z",
+    paused: true,
+    reason: "user-paused",
+    scope: defaultLeadScope(["ws"]),
+    reportDeliveries: [{ reportId, text: "Before checking", verifyTarget: target }],
+  });
+  const entered = Promise.withResolvers<void>();
+  const checked = Promise.withResolvers<typeof result>();
+  const ready = vi.fn();
+  const transfer = new LeadReportTransfers(
+    registry,
+    {
+      queued: async () => [],
+      check: vi.fn(() => {
+        entered.resolve();
+        return checked.promise;
+      }),
+    },
+    ready,
+  );
+  const recheck = transfer.recheck(lead);
+  await entered.promise;
+  if (change === "other lead") registry.create({ ...lead, sessionId: "second-current-owner" });
+  else if (change !== "same")
     registry.update(lead.sessionId, (current) => {
-      current.reportDeliveries![0]!.text = "A newer body under one report identity";
+      const report = current.reportDeliveries![0]!;
+      switch (change) {
+        case "body":
+          report.text = "A newer body under one report identity";
+          break;
+        case "device":
+          current.deviceId = "other-device";
+          break;
+        case "routing":
+          report.sourceLaneIds = ["remaining-lane"];
+          break;
+        case "first member":
+          report.verifyTarget!.reportIds = [randomUUID(), target.reportIds[1]!];
+          break;
+        case "last member":
+          report.verifyTarget!.reportIds = [reportId, randomUUID()];
+          break;
+        case "active copy":
+          current.reportDeliveries!.push(structuredClone(report));
+          break;
+        case "parked copy":
+          current.providerParkedReports = [structuredClone(report)];
+          break;
+      }
     });
-    checked.resolve(result);
-    await recheck;
-    expect(registry.get(lead.sessionId)?.reportDeliveries).toEqual([
-      { reportId, text: "A newer body under one report identity", verifyTarget: target },
-    ]);
+  const before = registry.observeLead(lead.sessionId)!;
+  checked.resolve(result);
+  await recheck;
+  const after = registry.observeLead(lead.sessionId)!;
+  if (change === "same") {
+    expect(after.reportDeliveries).toEqual(
+      result === "clear" ? [{ reportId, text: "Before checking" }] : [],
+    );
+    expect(ready).toHaveBeenCalledOnce();
+  } else {
+    expect(after).toEqual(before);
     expect(ready).not.toHaveBeenCalled();
-  },
-);
+  }
+});
 
-it.each(["unchanged", "edited-at-control", "proof-lost-at-control", "ack-lost", "three-part"])(
+it.each([
+  "unchanged",
+  "edited-at-control",
+  "proof-lost-at-control",
+  "recipient-changed-at-control",
+  "ack-lost",
+  "three-part",
+])(
   "rechecks $0 merged AGY report in the host's serial queue withdrawal transaction",
   async (scenario) => {
     const root = dataDir();
@@ -1160,6 +1221,11 @@ it.each(["unchanged", "edited-at-control", "proof-lost-at-control", "ack-lost", 
             db.close();
           }
         }
+        if (scenario === "recipient-changed-at-control") {
+          registry.update("receiving-lead", (lead) => {
+            lead.reportDeliveries![0]!.sourceLaneIds = ["new-route"];
+          });
+        }
       }
       const result = await queue.control(request, false, report);
       if (request.operation === "queue-delete" && scenario === "ack-lost")
@@ -1210,6 +1276,33 @@ it.each(["unchanged", "edited-at-control", "proof-lost-at-control", "ack-lost", 
     const item = queue.list(sessionId).data[0]!;
     expect(item.clientUserMessageId).toBe(last[0]);
     const target = { sessionId, requestId: firstId };
+    if (scenario === "recipient-changed-at-control") {
+      const current = registry.create({
+        sessionId: "receiving-lead",
+        deviceId,
+        createdAt: "2026-12-01T00:00:00.000Z",
+        scope: defaultLeadScope([workspaceId]),
+        paused: true,
+        reason: "user-paused",
+        reportDeliveries: [
+          {
+            reportId: firstId,
+            text: batch!.text,
+            verifyTarget: { ...target, reportIds: [firstId, secondId] },
+          },
+        ],
+      });
+      const ready = vi.fn();
+      const transfer = new LeadReportTransfers(registry, adapter, ready);
+      await transfer.recheck(current);
+      expect(registry.observeLead(current.sessionId)?.reportDeliveries).toEqual([
+        { ...current.reportDeliveries?.[0], sourceLaneIds: ["new-route"] },
+      ]);
+      expect(ready).not.toHaveBeenCalled();
+      expect(queue.list(sessionId).data).toEqual([item]);
+      expect(dispatch).not.toHaveBeenCalled();
+      return;
+    }
     expect(await adapter.check(target, batch!.id, deviceId, false, batch!)).toBe("withdrawable");
     expect(await adapter.check(target, batch!.id, deviceId, true, batch!)).toBe(
       scenario === "unchanged" || scenario === "three-part" ? "clear" : "unknown",
@@ -1474,3 +1567,310 @@ it("does not offer the AGY prompt when the staged report proof is lost before th
   ).rejects.toThrow("control-outcome-unconfirmed");
   expect(prompt).not.toHaveBeenCalled();
 });
+
+it.each([
+  "legacy omitted",
+  "matching",
+  "claim mode",
+  "result mode",
+  "workspace",
+  "null boot",
+  "other boot",
+  "lead generation",
+])(
+  "AGY legacy report transition preserves only unverified scope after re-initialization: %s",
+  (variant) => {
+    const root = dataDir();
+    const registry = new LeadRegistry(root, "old-instance");
+    const sessionId = "fixture-lead";
+    const deviceId = "device";
+    const createdAt = "2026-12-01T00:00:00.000Z";
+    const report = {
+      reportId: randomUUID(),
+      text: "Original legacy body",
+      attempted: true,
+    } as const;
+    registry.create({
+      sessionId,
+      deviceId,
+      createdAt,
+      scope: defaultLeadScope(["ws"]),
+      paused: false,
+      reason: null,
+      reportDeliveries: [report],
+    });
+    const chosen =
+      variant === "legacy omitted"
+        ? {}
+        : {
+            runtimeBootId: variant === "null boot" ? null : "prior-runtime",
+            executionMode: variant === "claim mode" ? "devin-print" : "antigravity-acp-managed",
+            workspaceId: variant === "workspace" ? "wrong-workspace" : "ws",
+            projectAgentLeadCreatedAt: variant === "lead generation" ? "prior-lead" : createdAt,
+          };
+    claimManagedCommand(root, report.reportId, sessionId, "fixture-fingerprint", deviceId, {
+      operation: "send",
+      ...chosen,
+    });
+    finishManagedCommand(root, report.reportId, {
+      accepted: true,
+      ...(variant !== "legacy omitted" && {
+        runtimeBootId: variant === "other boot" ? "wrong-runtime" : chosen.runtimeBootId,
+        executionMode: variant === "result mode" ? "devin-print" : "antigravity-acp-managed",
+      }),
+    });
+    const store = {
+      sessions: { get: () => ({ agent: "antigravity", title: null, workspace_id: "ws" }) },
+      close: vi.fn(),
+    };
+    const environment = { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" };
+    const keep = variant !== "legacy omitted" && variant !== "matching";
+    for (const boot of ["first-start", "second-start"]) {
+      initializeProviderWork(root, store, environment);
+      const current = new LeadRegistry(root, boot).observeLead(sessionId)!;
+      expect(current.reportDeliveries).toEqual([]);
+      expect(current.providerParkedReports ?? []).toEqual(
+        keep
+          ? [{ ...report, failure: { phase: "confirmation", code: "legacy-outcome-unknown" } }]
+          : [],
+      );
+    }
+  },
+);
+
+it.each(
+  (["before control", "before settlement"] as const).flatMap((point) =>
+    (["none", "parked", "other lead", "unrelated"] as const).map((owner) => ({ point, owner })),
+  ),
+)("AGY report ownership at $point with $owner", async ({ point, owner }) => {
+  const root = dataDir();
+  const sessionId = "lead";
+  const deviceId = "device";
+  const boot = "boot";
+  const original = { reportId: randomUUID(), text: "Current report" };
+  const duplicate = owner === "unrelated" ? { ...original, reportId: randomUUID() } : original;
+  const live = () =>
+    Promise.resolve({ status: "idle", revision: 4, runtimeBootId: boot, workspaceId: "ws" });
+  const control = vi.fn(
+    async (request: Record<string, unknown>, guard: { beforeDispatch(): void }) => {
+      guard.beforeDispatch();
+      const id = String(request.requestId);
+      const reply = { accepted: true, requestId: id, sessionId, runtimeBootId: boot };
+      claimManagedCommand(root, id, sessionId, "fixture", deviceId, {
+        operation: "send",
+        runtimeBootId: boot,
+      });
+      finishManagedCommand(root, id, reply);
+      if (point === "before settlement") placeDuplicate();
+      return reply;
+    },
+  );
+  const reports = new MessageLeadReports({
+    dataDir: () => root,
+    live,
+    queue: async () => ({ data: [] }),
+    control,
+  });
+  const service = new OrchestrationService(
+    root,
+    boot,
+    {
+      projectAgentPlatform: "darwin",
+      antigravityAcpEnabled: true,
+      control: vi.fn(async () => ({ accepted: true })),
+      session: () => ({ agent: "antigravity", title: null, workspaceId: "ws" }),
+      live,
+      events: async () => [],
+      workspaces: () => [{ id: "ws", name: "Workspace" }],
+    },
+    (id) => id === sessionId,
+    (s, d, body, guard, id, options) => reports.send(s, d, body, guard, id, options, true),
+  );
+  const specification = {
+    sessionId,
+    deviceId,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    paused: false,
+    reason: null,
+    scope: defaultLeadScope(["ws"]),
+    reportDeliveries: [original],
+  };
+  function placeDuplicate() {
+    if (owner === "none") return;
+    if (owner === "parked")
+      service.registry.update(sessionId, (lead) => {
+        lead.providerParkedReports = [duplicate];
+      });
+    else
+      service.registry.create({
+        ...specification,
+        sessionId: "other-lead",
+        paused: true,
+        reason: "user-paused",
+        reportDeliveries: [duplicate],
+      });
+  }
+  service.registry.create(specification);
+  if (point === "before control") placeDuplicate();
+  try {
+    await service.catchUp();
+  } finally {
+    await service.close();
+  }
+  const retained = owner === "parked" || owner === "other lead";
+  const after = service.registry.observeLead(sessionId)!;
+  expect(after.reportDeliveries).toMatchObject(retained ? [original] : []);
+  expect(after.autoTurns).toBe(retained ? 0 : 1);
+  expect(control).toHaveBeenCalledTimes(retained && point === "before control" ? 0 : 1);
+  if (owner === "parked") expect(after.providerParkedReports).toEqual([duplicate]);
+  if (owner === "other lead" || owner === "unrelated")
+    expect(service.registry.observeLead("other-lead")?.reportDeliveries).toEqual([duplicate]);
+});
+
+it.each([
+  { durable: true, immediate: true, variant: "none", settled: true, calls: 1 },
+  { durable: false, immediate: false, variant: "none", settled: true, calls: 2 },
+  { durable: true, immediate: false, variant: "none", settled: false, calls: 1 },
+  { durable: false, immediate: true, variant: "none", settled: false, calls: 1 },
+  { durable: true, immediate: false, variant: "attempt write blocked", settled: false, calls: 1 },
+  { durable: true, immediate: true, variant: "other mode", settled: false, calls: 1 },
+  { durable: true, immediate: true, variant: "other boot", settled: false, calls: 1 },
+  { durable: true, immediate: true, variant: "other workspace", settled: false, calls: 1 },
+  { durable: true, immediate: true, variant: "immediate workspace", settled: false, calls: 1 },
+  { durable: true, immediate: true, variant: "old lead", settled: false, calls: 1 },
+])(
+  "AGY live report transition durable=$durable immediate=$immediate scope=$variant",
+  async ({ durable, immediate, variant, settled, calls }) => {
+    const root = dataDir();
+    const sessionId = "current-lead";
+    const deviceId = "fixture-device";
+    const createdAt = "2026-12-01T00:00:00.000Z";
+    const reportId = randomUUID();
+    const text = "Exact report body";
+    const boot = "test-boot";
+    const currentBoot = variant === "other boot" ? "other-boot" : boot;
+    const live = async () => ({
+      status: "idle",
+      revision: 4,
+      runtimeBootId: currentBoot,
+      workspaceId: "ws",
+    });
+    const answer = (requestId: string, accepted: boolean) => ({
+      requestId,
+      sessionId,
+      runtimeBootId: boot,
+      accepted,
+      ...(!accepted && { controlOutcome: "not-dispatched", reason: "session-unavailable" }),
+    });
+    const control = vi.fn(
+      async (request: Record<string, unknown>, guard: { beforeDispatch(): void }) => {
+        const id = String(request.requestId);
+        guard.beforeDispatch();
+        claimManagedCommand(root, id, sessionId, "fixture", deviceId, {
+          operation: "send",
+          executionMode: "antigravity-acp-managed",
+          runtimeBootId: boot,
+          workspaceId: variant === "other workspace" ? "another-workspace" : "ws",
+          projectAgentLeadCreatedAt: variant === "old lead" ? "previous-lead" : createdAt,
+        });
+        finishManagedCommand(root, id, {
+          ...answer(id, id === reportId ? durable : true),
+          ...(variant === "other mode" && { executionMode: "devin-print" }),
+        });
+        if (variant === "attempt write blocked") {
+          const db = openManagedLedger(root)!;
+          try {
+            db.exec(`CREATE TRIGGER reject_report_attempt_note BEFORE UPDATE OF evidence ON managed_commands
+              WHEN json_extract(NEW.evidence,'$.outcome')='unknown'
+              BEGIN SELECT RAISE(ABORT,'fixture busy report evidence'); END;`);
+          } finally {
+            db.close();
+          }
+        }
+        return {
+          ...answer(id, id === reportId ? immediate : true),
+          ...(variant === "immediate workspace" && { workspaceId: "another-workspace" }),
+        };
+      },
+    );
+    const adapter = () =>
+      new MessageLeadReports({
+        dataDir: () => root,
+        live,
+        queue: async () => ({ data: [] }),
+        control,
+      });
+    const open = () => {
+      const reports = adapter();
+      return new OrchestrationService(
+        root,
+        "report-host",
+        {
+          projectAgentPlatform: "darwin",
+          antigravityAcpEnabled: true,
+          control: vi.fn(async () => ({ accepted: true })),
+          session: () => ({ agent: "antigravity", title: null, workspaceId: "ws" }),
+          live,
+          events: async () => [],
+          workspaces: () => [{ id: "ws", name: "Workspace" }],
+        },
+        () => true,
+        (s, d, body, guard, id, options) => reports.send(s, d, body, guard, id, options, true),
+      );
+    };
+    const first = open();
+    first.registry.create({
+      sessionId,
+      deviceId,
+      createdAt,
+      paused: false,
+      reason: null,
+      scope: defaultLeadScope(["ws"]),
+      reportDeliveries: [{ reportId, text }],
+    });
+    await first.catchUp();
+    await first.close();
+    const assertRetained = (lead: Lead | null) => {
+      expect(lead?.reportDeliveries).toMatchObject([{ reportId, text }]);
+      expect(lead?.autoTurns).toBe(0);
+    };
+    expect(control).toHaveBeenCalledOnce();
+    if (!settled || calls === 2) assertRetained(first.registry.observeLead(sessionId));
+    const reopened = open();
+    try {
+      await reopened.catchUp(Date.now() + 60_000);
+    } finally {
+      await reopened.close();
+    }
+    if (settled) {
+      expect(reopened.registry.observeLead(sessionId)?.reportDeliveries).toEqual([]);
+      expect(reopened.registry.observeLead(sessionId)?.autoTurns).toBe(1);
+    } else assertRetained(reopened.registry.observeLead(sessionId));
+    expect(control).toHaveBeenCalledTimes(calls);
+    if (calls === 2) expect(control.mock.calls[1]?.[0].requestId).not.toBe(reportId);
+    const batch = { id: reportId, text };
+    const transfer = leadReportTransferAdapter(() => ({
+      kind: "message",
+      reports: adapter(),
+      acp: true,
+    }));
+    expect(
+      await transfer.check({ sessionId, requestId: reportId }, reportId, deviceId, false, batch),
+    ).toBe(settled ? "delivered" : "unknown");
+    expect(control).toHaveBeenCalledTimes(calls);
+    if (!settled) {
+      const read = openManagedLedger(root)!;
+      try {
+        const row = read
+          .prepare("SELECT result,evidence FROM managed_commands WHERE request_id=?")
+          .get(reportId)!;
+        expect(JSON.parse(String(row.result))).toMatchObject(answer(reportId, durable));
+        expect(JSON.parse(String(row.evidence)).outcome).toBe(
+          variant === "attempt write blocked" ? undefined : "unknown",
+        );
+      } finally {
+        read.close();
+      }
+    }
+  },
+);

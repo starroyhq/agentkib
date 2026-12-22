@@ -13,7 +13,11 @@ import {
 import type { Lead } from "./orchestration-registry";
 import { pendingReportSources } from "./orchestration/report-sources";
 import { workerTurnCompleted } from "./worker-turn-reply";
-import { LeadReportNotDispatched, LeadReportUsageLimit } from "./message-lead-reports";
+import {
+  LeadReportNotDispatched,
+  LeadReportOutcomeUnconfirmed,
+  LeadReportUsageLimit,
+} from "./message-lead-reports";
 
 const failureCodes = [
   "session-unavailable",
@@ -101,7 +105,10 @@ export type QueuedReportRouting = Pick<
   "kind" | "quitLaneId" | "sourceLaneIds" | "occurredAt" | "batchDeadline"
 >;
 
-export type LeadReportCanSend = (() => boolean) & { queueRouting?: QueuedReportRouting };
+export type LeadReportCanSend = (() => boolean) & {
+  queueRouting?: QueuedReportRouting;
+  leadCreatedAt?: string;
+};
 
 export type LeadReportOptions = {
   independent?: true;
@@ -303,6 +310,8 @@ export function withheldReportNotice(lead: Lead, report: ReportDelivery): Report
 
 /** Never include an exception's text in the orchestration journal. */
 export function reportFailure(error: unknown, phase?: ReportFailurePhase): ReportFailure {
+  if (error instanceof LeadReportOutcomeUnconfirmed)
+    return { phase: "confirmation", code: "legacy-outcome-unknown" };
   if (error instanceof LeadReportUsageLimit)
     return {
       phase: "availability",
@@ -550,6 +559,7 @@ export function selectLeadReportForDispatch(
   },
 ) {
   const due = (entry: ReportDelivery) =>
+    awaitsProviderResume(entry) &&
     leadReportPauseAllows(lead, entry, options.regular) &&
     options.enabled(entry) &&
     // Let a Worker report its upgrade exit before any later ordinary completion.

@@ -28,7 +28,6 @@ import {
   settleLeadReportDelivery,
   type SendLeadReport,
 } from "./orchestration/lead-report-wait";
-import { leadReportVersionIndex } from "./orchestration/report-sources";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
 import { userTodoTool } from "./orchestration/user-todo-input";
 import { UserTodoService } from "./orchestration/user-todo-service";
@@ -1889,7 +1888,7 @@ export class OrchestrationService {
             this.#closed ||
             !this.#enabledLead(leadId) ||
             !current ||
-            leadReportVersionIndex(lead, current, report) < 0 ||
+            !this.registry.ownsReportVersion(lead, report) ||
             current.reason === "authorization-changed" ||
             !allowed(current) ||
             !this.#enabledReport(current, report)
@@ -1932,6 +1931,7 @@ export class OrchestrationService {
               report,
               canSend,
               leadReportDispatchOptions(this.registry.dataDir, lead, report)[0],
+              lead.createdAt,
             ),
           );
           const merged = typeof result === "boolean" ? result : await result;
@@ -1945,7 +1945,7 @@ export class OrchestrationService {
           traceReportDelivery(started);
           if (settlement === undefined) return;
         } catch (error) {
-          if (leadReportVersionIndex(lead, this.registry.observeLead(leadId), report) < 0) return;
+          if (!this.registry.ownsReportVersion(lead, report)) return;
           if (priorAttemptsRefused && error instanceof LeadReportNotDispatched)
             this.registry.noteReportRefusal(report);
           const failure = reportFailure(error);

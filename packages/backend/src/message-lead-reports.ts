@@ -17,8 +17,15 @@ import type { LeadReportCanSend, LeadReportOptions, QueuedReportRouting } from "
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { readControlReceipt } from "./control-receipt";
-import { withManagedLedgerReader } from "./managed-ledger";
+import {
+  beginManagedLedgerWrite,
+  openManagedLedger,
+  withManagedLedgerReader,
+} from "./managed-ledger";
+import { reportAttemptScopeMatches } from "./orchestration/report-sources";
 import { adjudicateAttempt, observeAttempt, permits } from "./sessions/evidence-adjudication";
+import { queueReadFactsChanged } from "./sessions/queue-read-world";
+import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import {
   queueFact,
   readQueueFact,
@@ -90,6 +97,13 @@ export type LeadMessageControls = {
 /** The provider has not applied a report, so it can be retried safely. */
 export class LeadReportNotDispatched extends Error {}
 
+/** A report whose write evidence cannot justify delivery or another offer. */
+export class LeadReportOutcomeUnconfirmed extends Error {
+  constructor() {
+    super("control-outcome-unconfirmed");
+  }
+}
+
 export function leadReportReceiptReader(dataDirectory: () => string | undefined) {
   return (requestId: string, deviceId: string) => {
     const dataDir = dataDirectory();
@@ -149,13 +163,29 @@ function reportEvidence(target: LeadReportTarget, batch: LeadReportBatch) {
   };
 }
 
+function reportLeadGeneration(database: DatabaseSync, sessionId: string): string | undefined {
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
+    return;
+  const row = database
+    .prepare(`SELECT json_extract(record,'$.createdAt') AS generation
+    FROM orchestration_leads WHERE session_id=?`)
+    .get(sessionId);
+  return typeof row?.generation === "string" ? row.generation : undefined;
+}
+
 function adjudicateAcpReportAttempt(
   database: DatabaseSync,
   target: LeadReportTarget,
   deviceId: string,
   batch: LeadReportBatch,
   row: QueueEvidenceRow,
-  live?: { operation: string; reply: Record<string, unknown> },
+  live?: {
+    operation: string;
+    reply: Record<string, unknown>;
+    runtimeBootId: unknown;
+    workspaceId: unknown;
+    createdAt?: string;
+  },
   projection: "exact" | "edit-tail" | "queue-ancestor" = "exact",
 ): AcpReportAttempt | "unwritten" {
   const { requestId, sessionId } = target;
@@ -163,23 +193,32 @@ function adjudicateAcpReportAttempt(
   const result = readQueueFact(row.result);
   const operation = evidence?.operation;
   const runtimeBootId = evidence?.runtimeBootId;
-  const mode = evidence?.executionMode;
   if (
     row.phase !== "resolved" ||
     row.claim_version !== 1 ||
     row.session_id !== sessionId ||
     row.device_id !== deviceId ||
     (operation !== "send" && operation !== "queue-add" && operation !== "queue-update") ||
-    (live && operation !== live.operation) ||
-    (mode !== undefined && mode !== "antigravity-acp-managed") ||
-    (result?.runtimeBootId !== undefined &&
-      (typeof runtimeBootId !== "string" ||
-        !runtimeBootId ||
-        runtimeBootId !== result.runtimeBootId))
+    (live &&
+      (operation !== live.operation ||
+        !reportAttemptScopeMatches(evidence, result, live) ||
+        !reportAttemptScopeMatches(evidence, live.reply, live))) ||
+    (!live &&
+      !reportAttemptScopeMatches(evidence, result, {
+        workspaceId: evidence?.workspaceId,
+        createdAt: historicalReportGeneration(database, target, evidence),
+      }))
   )
     return { state: "unknown" };
   const report = reportEvidence(target, batch);
-  const scope = { requestId, deviceId, sessionId, operation, runtimeBootId };
+  const scope = {
+    requestId,
+    deviceId,
+    sessionId,
+    operation,
+    runtimeBootId: live?.runtimeBootId ?? runtimeBootId,
+    executionMode: "antigravity-acp-managed",
+  };
   const asReceipt = (
     ack: Record<string, unknown> | undefined,
     privateClaim?: Record<string, unknown>,
@@ -238,19 +277,69 @@ function adjudicateAcpReportAttempt(
   return { state: "queued", itemId, requestId, attemptId, operation };
 }
 
+function historicalReportGeneration(
+  database: DatabaseSync,
+  target: LeadReportTarget,
+  evidence: Record<string, unknown> | undefined,
+) {
+  return (
+    reportLeadGeneration(database, target.sessionId) ??
+    (typeof evidence?.projectAgentLeadCreatedAt === "string"
+      ? evidence.projectAgentLeadCreatedAt
+      : undefined)
+  );
+}
+
+function retainUnconfirmedReportAttempt(
+  dataDir: string,
+  target: LeadReportTarget,
+  row: QueueEvidenceRow,
+) {
+  const database = openManagedLedger(dataDir, false, 0);
+  if (!database) return false;
+  try {
+    // Keep the raw receipt. The private outcome records that it cannot
+    // establish either a delivered or an unwritten result on its own.
+    beginManagedLedgerWrite(database);
+    const changed =
+      database
+        .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.outcome','unknown')
+      WHERE request_id=? AND session_id=? AND device_id=? AND phase='resolved'
+        AND claim_version=1 AND json_valid(evidence) AND fingerprint=? AND result IS ?
+        AND evidence IS ? AND json_type(evidence,'$.outcome') IS NULL`)
+        .run(
+          target.requestId,
+          target.sessionId,
+          row.device_id,
+          row.fingerprint,
+          row.result,
+          row.evidence,
+        ).changes === 1;
+    commitReadDeliveryFacts(database, dataDir, () => {
+      if (changed) queueReadFactsChanged(dataDir, "ledger", [target.sessionId]);
+    });
+    return changed;
+  } finally {
+    database.close();
+  }
+}
+
 function readAcpReportTransfer(
   database: DatabaseSync,
   target: LeadReportTarget,
   deviceId: string,
   batch: LeadReportBatch,
   queueAncestor = true,
+  held?: ReadonlySet<string>,
 ): TransferFact {
+  if (hasHeldReportAttempt(database, target, batch)) return { state: "unknown" };
   const get = database.prepare(
     "SELECT request_id,session_id,device_id,fingerprint,claim_version,phase,result,evidence FROM managed_commands WHERE request_id=?",
   );
   if (get.get(leadReportWithdrawalId(target.requestId))) return { state: "unknown" };
   for (let attempt = 0; ; attempt++) {
     const requestId = leadReportAttemptId(target.requestId, attempt);
+    if (held?.has(requestId)) return { state: "unknown" };
     const row = get.get(requestId) as QueueEvidenceRow | undefined;
     if (!row)
       return {
@@ -270,6 +359,28 @@ function readAcpReportTransfer(
     );
     if (attemptFact !== "unwritten") return attemptFact;
   }
+}
+
+function hasHeldReportAttempt(
+  database: DatabaseSync,
+  target: LeadReportTarget,
+  batch: LeadReportBatch,
+) {
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
+    return false;
+  return (
+    database
+      .prepare(`WITH retained AS (
+    SELECT lead.session_id, report.value FROM orchestration_leads AS lead,
+      json_each(lead.record,'$.reportDeliveries') AS report
+    UNION ALL SELECT lead.session_id, report.value FROM orchestration_leads AS lead,
+      json_each(lead.record,'$.providerParkedReports') AS report)
+    SELECT 1 FROM retained WHERE
+      (session_id=? OR json_extract(value,'$.verifyTarget.sessionId')=?)
+      AND json_extract(value,'$.reportId')=?
+      AND json_extract(value,'$.failure.code')='legacy-outcome-unknown' LIMIT 1`)
+      .get(target.sessionId, target.sessionId, batch.id) !== undefined
+  );
 }
 
 /** A native usage hold was observed before sending any controls. */
@@ -307,6 +418,8 @@ export class MessageLeadReports {
     string,
     { sessionId: string; deviceId: string; batch: LeadReportBatch }
   >();
+  // Keep an in-process fence if both durable ledgers are temporarily unwritable.
+  #heldAttempts = new Set<string>();
 
   constructor(private readonly controls: LeadMessageControls) {}
 
@@ -342,9 +455,11 @@ export class MessageLeadReports {
     const dataDir = this.controls.dataDir?.();
     if (!dataDir) throw new Error("report-receipt-unavailable");
     const attempt = withManagedLedgerReader(dataDir, (database) => {
+      if (hasHeldReportAttempt(database, { sessionId, requestId: baseId }, batch)) return undefined;
       const get = database.prepare("SELECT * FROM managed_commands WHERE request_id=?");
       for (let ordinal = 0; ; ordinal++) {
         const requestId = leadReportAttemptId(baseId, ordinal);
+        if (this.#heldAttempts.has(requestId)) return undefined;
         const row = get.get(requestId) as QueueEvidenceRow | undefined;
         if (row) {
           const verdict = adjudicateAcpReportAttempt(
@@ -387,7 +502,7 @@ export class MessageLeadReports {
     batch: LeadReportBatch,
     operation: string,
     reply: Record<string, unknown>,
-    runtimeBootId: unknown,
+    scope: { runtimeBootId: unknown; workspaceId: unknown; createdAt?: string },
     reachedWriteGuard: boolean,
     expectedItem?: string,
     localMerge?: LeadReportBatch,
@@ -396,14 +511,23 @@ export class MessageLeadReports {
     if (!dataDir) throw new Error("report-receipt-unavailable");
     const { requestId, sessionId } = target;
     this.#unclaimedRefusals.delete(requestId);
+    let attempt: QueueEvidenceRow | undefined;
     const fact = withManagedLedgerReader(dataDir, (database) => {
       const row = database
         .prepare("SELECT * FROM managed_commands WHERE request_id=?")
         .get(requestId) as QueueEvidenceRow | undefined;
       if (row) {
+        if (
+          row.session_id === sessionId &&
+          row.device_id === deviceId &&
+          readQueueFact(row.evidence)?.operation === operation
+        )
+          attempt = row;
         const metadata = {
           operation,
           reply,
+          ...scope,
+          createdAt: scope.createdAt ?? reportLeadGeneration(database, sessionId),
         };
         const own = adjudicateAcpReportAttempt(
           database,
@@ -419,12 +543,19 @@ export class MessageLeadReports {
       }
       if (
         !reachedWriteGuard &&
-        typeof runtimeBootId === "string" &&
+        typeof scope.runtimeBootId === "string" &&
         reply.requestId === requestId &&
         reply.sessionId === sessionId &&
-        reply.runtimeBootId === runtimeBootId &&
+        reply.runtimeBootId === scope.runtimeBootId &&
         adjudicateAttempt(
-          [observeAttempt(reply, undefined, { operation, requestId, sessionId, runtimeBootId })],
+          [
+            observeAttempt(reply, undefined, {
+              operation,
+              requestId,
+              sessionId,
+              runtimeBootId: scope.runtimeBootId,
+            }),
+          ],
           permits,
         ) === "replace" &&
         workerReportAttemptProof(database, sessionId, requestId, reportEvidence(target, batch)) ===
@@ -443,7 +574,14 @@ export class MessageLeadReports {
       (fact?.state === "queued" && (!expectedItem || fact.itemId === expectedItem))
     )
       return;
-    throw new Error("control-outcome-unconfirmed");
+    this.#heldAttempts.add(requestId);
+    try {
+      if (attempt && retainUnconfirmedReportAttempt(dataDir, target, attempt))
+        this.#heldAttempts.delete(requestId);
+    } catch {
+      // Retain the in-memory fence while the ledger is unwritable.
+    }
+    throw new LeadReportOutcomeUnconfirmed();
   }
 
   async #delivery(
@@ -532,6 +670,7 @@ export class MessageLeadReports {
     withdraw: boolean,
     expected: LeadReportBatch,
     verifyAcp = false,
+    mayWithdraw?: (database?: DatabaseSync) => boolean,
   ): Promise<LeadReportTransferState> {
     const { sessionId, requestId } = target;
     try {
@@ -540,7 +679,7 @@ export class MessageLeadReports {
         return (
           (dataDir &&
             withManagedLedgerReader(dataDir, (database) =>
-              readAcpReportTransfer(database, target, deviceId, expected),
+              readAcpReportTransfer(database, target, deviceId, expected, true, this.#heldAttempts),
             )) || { state: "unknown" }
         );
       };
@@ -591,7 +730,14 @@ export class MessageLeadReports {
           const moved =
             updated &&
             withManagedLedgerReader(updated, (database) =>
-              readAcpReportTransfer(database, proofTarget, deviceId, expected, false),
+              readAcpReportTransfer(
+                database,
+                proofTarget,
+                deviceId,
+                expected,
+                false,
+                this.#heldAttempts,
+              ),
             );
           if (!moved || moved.state !== "queued" || moved.itemId !== current.itemId)
             return "unknown";
@@ -618,8 +764,9 @@ export class MessageLeadReports {
       )
         return "unknown";
       if (!withdraw) return "withdrawable";
-      if (typeof row.id !== "string" || !live) return "unknown";
+      if (typeof row.id !== "string" || !live || (mayWithdraw && !mayWithdraw())) return "unknown";
       const observed = acp;
+      const heldAttempts = this.#heldAttempts;
       let applied = false;
       const reply = await this.controls.control(
         {
@@ -635,11 +782,27 @@ export class MessageLeadReports {
         observed && {
           beforeDispatch: () => undefined,
           beforeQueueWithdrawal(database, item) {
-            const current = readAcpReportTransfer(database, target, deviceId, expected);
+            if (mayWithdraw && !mayWithdraw(database))
+              throw new Error("control-outcome-unconfirmed");
+            const current = readAcpReportTransfer(
+              database,
+              target,
+              deviceId,
+              expected,
+              true,
+              heldAttempts,
+            );
             const source =
               proofTarget === target
                 ? current
-                : readAcpReportTransfer(database, proofTarget, deviceId, expected, false);
+                : readAcpReportTransfer(
+                    database,
+                    proofTarget,
+                    deviceId,
+                    expected,
+                    false,
+                    heldAttempts,
+                  );
             if (
               current.state !== "queued" ||
               current.itemId !== item.id ||
@@ -744,7 +907,11 @@ export class MessageLeadReports {
           batch,
           String(value.operation),
           result,
-          live.runtimeBootId,
+          {
+            runtimeBootId: live.runtimeBootId,
+            workspaceId: live.workspaceId,
+            createdAt: canSend.leadCreatedAt,
+          },
           reachedWriteGuard,
           typeof value.queuedSubmissionId === "string" ? value.queuedSubmissionId : undefined,
           localMerge,

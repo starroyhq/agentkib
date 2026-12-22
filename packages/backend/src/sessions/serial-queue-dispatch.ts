@@ -28,6 +28,7 @@ import {
 } from "./control-receipts";
 import {
   hasControlRefusalCounterevidence,
+  matchesControlAttemptScope,
   type ControlAttemptScope,
 } from "./control-attempt-facts";
 
@@ -254,6 +255,10 @@ function belongsToScheduledSend(
     row.fingerprint === scheduledSendFingerprint(request, scope.executionMode) &&
     row.claim_version === 1 &&
     evidence !== undefined &&
+    matchesControlAttemptScope(evidence, {
+      requestId: request.requestId,
+      sessionId: request.sessionId,
+    }) &&
     evidence.operation === scope.operation &&
     evidence.runtimeBootId === request.runtimeBootId &&
     evidence.expectedRevision === scope.expectedRevision &&
@@ -262,7 +267,7 @@ function belongsToScheduledSend(
   );
 }
 
-function scheduledSendFingerprint(request: ScheduledSend, executionMode: unknown) {
+export function scheduledSendFingerprint(request: ScheduledSend, executionMode: unknown) {
   return controlReceiptFingerprint(
     executionMode === "dsh-follower"
       ? stableDshWireValue({ ...request, runtimeBootId: undefined })
@@ -319,6 +324,8 @@ function scheduledSettlement(
     operation,
     deviceId,
     expectedRevision,
+    requestId,
+    sessionId,
     workspaceId: target.workspaceId,
     executionMode: target.executionMode,
   };

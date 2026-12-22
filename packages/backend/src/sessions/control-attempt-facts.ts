@@ -4,6 +4,9 @@ type RecordValue = Record<string, unknown>;
 
 export type ControlAttemptScope = {
   operation?: unknown;
+  requestId?: unknown;
+  sessionId?: unknown;
+  runtimeBootId?: unknown;
   executionMode?: unknown;
   deviceId?: unknown;
   workspaceId?: unknown;
@@ -15,6 +18,13 @@ export function hasUnconfirmedControlOutcome(result: RecordValue | undefined) {
   return result?.outcome !== undefined || result?.controlOutcome === outcomes.unknown;
 }
 
+/** Completion flags may be absent. If present, they must be boolean. */
+export function hasMalformedCompletionEvidence(value: RecordValue) {
+  return [value.completed, value.completionObserved].some(
+    (field) => field !== undefined && typeof field !== "boolean",
+  );
+}
+
 /** A claim may gain native execution evidence before the adapter's acceptance is consumed. */
 export function hasControlAcceptanceCounterevidence(
   evidence: RecordValue,
@@ -22,6 +32,7 @@ export function hasControlAcceptanceCounterevidence(
 ) {
   return (
     !matchesControlAttemptScope(evidence, scope) ||
+    hasMalformedCompletionEvidence(evidence) ||
     hasUnconfirmedControlOutcome(evidence) ||
     (evidence.controlOutcome !== undefined && evidence.controlOutcome !== "accepted") ||
     (evidence.status !== undefined && evidence.status !== "accepted") ||
@@ -36,7 +47,8 @@ export function matchesControlAttemptScope(result: RecordValue, scope: ControlAt
     Object.entries(identity).every(
       ([key, value]) => result[key] === undefined || result[key] === value,
     ) &&
-    (result.executionMode === undefined ||
+    (!Object.hasOwn(scope, "executionMode") ||
+      result.executionMode === undefined ||
       result.executionMode === executionMode ||
       (executionMode === "antigravity-acp-managed" &&
         // Compatibility: AGY create and definite refusals use the public ACP mode.
@@ -82,7 +94,12 @@ export function controlAttemptResult(
   scope: ControlAttemptScope,
   localQueue = false,
 ) {
-  if (!result || !matchesControlAttemptScope(result, scope) || hasUnconfirmedControlOutcome(result))
+  if (
+    !result ||
+    !matchesControlAttemptScope(result, scope) ||
+    hasUnconfirmedControlOutcome(result) ||
+    hasMalformedCompletionEvidence(result)
+  )
     return "unresolved";
   if (
     result.accepted === false &&

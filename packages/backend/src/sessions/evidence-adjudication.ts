@@ -4,6 +4,7 @@ import {
   hasControlRefusalCounterevidence,
   hasUnconfirmedControlOutcome,
   hasNativeWriteAnchor,
+  hasMalformedCompletionEvidence,
   matchesControlAttemptScope,
   type ControlAttemptScope,
 } from "./control-attempt-facts";
@@ -109,16 +110,18 @@ export function observeAttempt(
   evidence: Fact | undefined,
   scope: ControlAttemptScope,
   receipt: EvidenceAxis = "P",
+  { localQueue = false } = {},
 ): AttemptEvidence {
-  const outcome = controlAttemptResult(result, scope, true);
+  const outcome = controlAttemptResult(result, scope, localQueue);
   const unknown = hasUnconfirmedControlOutcome(result) || hasUnconfirmedControlOutcome(evidence);
   const contradictory =
     !!result &&
     (!matchesControlAttemptScope(result, scope) ||
+      hasMalformedCompletionEvidence(result) ||
       (result.accepted === true && result.controlOutcome === "not-dispatched") ||
       (result.controlOutcome === "not-dispatched" &&
         hasNativeWriteAnchor(result, scope.operation)) ||
-      (result.queuedSubmission !== undefined && outcome !== "unwritten"));
+      (result.queuedSubmission !== undefined && !localQueue));
   return {
     result: outcome,
     receipt: mergeEvidence(receipt, contradictory ? "X" : outcome === "unresolved" ? "M" : "P"),
@@ -126,6 +129,7 @@ export function observeAttempt(
     affirmativelyContradictory:
       !!evidence &&
       (!matchesControlAttemptScope(evidence, scope) ||
+        hasMalformedCompletionEvidence(evidence) ||
         (evidence.controlOutcome === "not-dispatched" &&
           (evidence.accepted === true || hasNativeWriteAnchor(evidence, scope.operation)))),
     countersAcceptance: !!evidence && hasControlAcceptanceCounterevidence(evidence, scope),

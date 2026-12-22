@@ -29,11 +29,12 @@ export function readQueueFact(value: string | null) {
 const asId = (value: unknown) => (typeof value === "string" && value ? value : undefined);
 
 type Association = {
-  item: string;
+  item?: string;
   ids: string[];
   origin?: string;
   attempt?: string;
   binding: EvidenceAxis;
+  session: string;
 };
 type Withdrawal = { row: QueueEvidenceRow; proof: Fact };
 const jsonObject = (name: "result" | "evidence" | "record") =>
@@ -41,14 +42,28 @@ const jsonObject = (name: "result" | "evidence" | "record") =>
 
 /** Admission and edit receipts outlive the current queue and its bounded settled-ID cache. */
 export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], scope: Scope) {
+  // No session, mode or completeness filter before joining positive ownership references.
   const rows = db
-    .prepare(`SELECT request_id,session_id,device_id,fingerprint,claim_version,phase,result,evidence
-    FROM managed_commands WHERE session_id=?
-      OR json_extract(${jsonObject("result")},'$.sessionId')=?`)
-    .all(scope.sessionId, scope.sessionId) as QueueEvidenceRow[];
+    .prepare(`SELECT request_id,session_id,device_id,fingerprint,claim_version,phase,
+      CASE WHEN json_type(${jsonObject("result")},'$.queuedSubmission')='object' THEN
+        json_object('queuedSubmission',json_extract(result,'$.queuedSubmission'),
+          'sessionId',json_extract(result,'$.sessionId'),'status',json_extract(result,'$.status')) END AS result,
+      CASE WHEN json_valid(evidence) THEN json_object(
+        'queuedWithdrawal',json_extract(evidence,'$.queuedWithdrawal'),
+        'queuedSubmission',json_extract(evidence,'$.queuedSubmission'),
+        'workspaceId',json_extract(evidence,'$.workspaceId'),
+        'executionMode',json_extract(evidence,'$.executionMode'),
+        'operation',json_extract(evidence,'$.operation'),
+        'nativeId',json_extract(evidence,'$.nativeId')) END AS evidence
+      FROM managed_commands
+      WHERE json_type(${jsonObject("result")},'$.queuedSubmission')='object'
+         OR json_type(${jsonObject("evidence")},'$.queuedWithdrawal')='object'
+         OR json_type(${jsonObject("evidence")},'$.queuedSubmission')='object'`)
+    .iterate() as Iterable<QueueEvidenceRow>;
   const readClaim = db.prepare(
     "SELECT session_id,evidence FROM managed_commands WHERE request_id=?",
   );
+  const readWithdrawal = db.prepare("SELECT * FROM managed_commands WHERE request_id=?");
   const edges = new Map<string, Association[]>();
   const withdrawals = new Map<string, Withdrawal[]>();
   const append = <T>(index: Map<string, T[]>, key: string, entry: T) => {
@@ -62,13 +77,13 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     origin?: string,
     attempt?: unknown,
     binding: EvidenceAxis = "P",
+    session = scope.sessionId,
   ) => {
     const id = asId(item);
-    if (!id) return;
     const ids = [
       ...new Set([id, ...references, origin, attempt].flatMap((value) => asId(value) ?? [])),
     ];
-    const entry = { item: id, ids, origin, attempt: asId(attempt), binding };
+    const entry = { item: id, ids, origin, attempt: asId(attempt), binding, session };
     for (const key of ids) append(edges, key, entry);
   };
 
@@ -76,41 +91,84 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     if (item.kind !== "queue") continue;
     connect(item.id, [item.originRequestId], undefined, item.requestId);
   }
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='claude_host_states'").get()) {
+    const peers = db
+      .prepare(`SELECT session_id, CASE WHEN work.type='object' THEN json_object(
+          'kind',json_extract(work.value,'$.kind'),
+          'id',json_extract(work.value,'$.id'),
+          'originRequestId',json_extract(work.value,'$.originRequestId'),
+          'requestId',json_extract(work.value,'$.requestId')) END AS item
+      FROM claude_host_states,
+      json_each(${jsonObject("record")}, '$.work') AS work
+      WHERE session_id >= 'serial-session-queue:' AND session_id < 'serial-session-queue:\uffff'
+        AND work.type='object'`)
+      .iterate();
+    for (const peer of peers) {
+      const key = String(peer.session_id);
+      const session = key.slice("serial-session-queue:".length, key.lastIndexOf(":"));
+      if (session === scope.sessionId) continue;
+      const item = readQueueFact(String(peer.item));
+      if (item?.kind === "queue")
+        connect(item.id, [item.originRequestId], undefined, item.requestId, "P", session);
+    }
+  }
   for (const row of rows) {
     const evidence = readQueueFact(row.evidence);
     const result = readQueueFact(row.result);
     const withdrawal = queueFact(evidence?.queuedWithdrawal);
     if (withdrawal) {
-      const entry = { row, proof: withdrawal };
+      // Retain the original evidence for W's envelope and receipt checks.
+      const full = readWithdrawal.get(row.request_id);
+      const entry = { row: full as QueueEvidenceRow, proof: withdrawal };
       for (const key of new Set([withdrawal.originRequestId, withdrawal.itemId]))
         if (typeof key === "string") append(withdrawals, key, entry);
     }
     const submission = queueFact(result?.queuedSubmission);
-    if (!submission) continue;
-    const operation = evidence?.operation;
-    // Compatibility: DSH native queue acknowledgements lack a host attempt ID.
-    // DSH cut/transfer is validated against the migration journal before creating host work.
-    if (!asId(submission.requestId)) continue;
-    const edit = operation === "queue-update";
-    if (!edit && operation !== "queue-add" && (operation !== "send" || result?.status !== "queued"))
-      continue;
-    // Ownership comes from the admission. An edited input has a different receipt
-    // but still references the exact same stable item.
-    if (edit && row.session_id !== scope.sessionId) continue;
-    const origin = !edit ? row.request_id : undefined;
     const custody = queueFact(evidence?.queuedSubmission);
-    connect(
-      submission.id,
-      [row.request_id, submission.clientUserMessageId, custody?.requestId],
-      origin,
-      submission.requestId,
-      row.session_id !== scope.sessionId ||
-        (result?.sessionId !== undefined && result.sessionId !== scope.sessionId) ||
-        (evidence?.workspaceId !== undefined && evidence.workspaceId !== scope.workspaceId)
+    if (!submission && !custody) continue;
+    const operation = evidence?.operation;
+    const attempt = asId(submission?.requestId);
+    const edit =
+      operation === "queue-update" ||
+      (!evidence &&
+        work.some(
+          (item) =>
+            item.editedByDeviceId != null &&
+            item.originRequestId === row.request_id &&
+            item.id === submission?.id &&
+            item.requestId === attempt,
+        ));
+    // Compatibility: DSH native queue acknowledgements lack a host attempt ID.
+    // A native item alone, without a host envelope, has no host-attempt ownership.
+    if (
+      !attempt &&
+      !custody &&
+      (evidence?.nativeId != null || (evidence?.executionMode == null && result?.sessionId == null))
+    )
+      continue;
+    if (!isHostQueueReceipt(row, evidence, result)) continue;
+    if (edit && result?.sessionId != null && result.sessionId !== row.session_id) continue;
+    const origin = !edit ? row.request_id : undefined;
+    const identity =
+      (result?.sessionId != null && result.sessionId !== row.session_id) ||
+      (row.session_id === scope.sessionId &&
+        evidence?.workspaceId != null &&
+        evidence.workspaceId !== scope.workspaceId)
         ? "X"
-        : row.claim_version !== 1 || row.phase !== "resolved"
+        : row.claim_version !== 1 ||
+            row.phase !== "resolved" ||
+            (!evidence && !edit) ||
+            !asId(submission?.id) ||
+            !attempt
           ? "M"
-          : "P",
+          : "P";
+    connect(
+      submission?.id ?? custody?.id,
+      [row.request_id, submission?.clientUserMessageId, custody?.requestId],
+      origin,
+      attempt ?? custody?.requestId,
+      identity,
+      row.session_id,
     );
   }
 
@@ -124,6 +182,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     const owners = new Set<string>();
     const items = new Set<string>();
     const attempts = new Set<string>();
+    const sessions = new Set<string>();
     let missing = false;
     while (pending.length) {
       const id = pending.pop()!;
@@ -133,19 +192,19 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
         if (seen.has(edge)) continue;
         seen.add(edge);
         pending.push(...edge.ids);
-        items.add(edge.item);
+        if (edge.item) items.add(edge.item);
+        sessions.add(edge.session);
         if (edge.origin) owners.add(edge.origin);
         if (edge.binding === "X") return "X";
         if (edge.binding === "M") missing = true;
         if (edge.attempt) attempts.add(edge.attempt);
       }
     }
-    if (items.size > 1 || owners.size > 1) return "X";
+    if (items.size > 1 || owners.size > 1 || sessions.size > 1) return "X";
     for (const attempt of attempts) {
       if (owners.has(attempt) || items.has(attempt)) return "X";
-      const claim = readClaim.get(attempt);
+      const claim = checkClaimRoles ? readClaim.get(attempt) : undefined;
       if (
-        checkClaimRoles &&
         claim &&
         (claim.session_id !== scope.sessionId ||
           readQueueFact(typeof claim.evidence === "string" ? claim.evidence : null)?.operation !==
@@ -184,35 +243,86 @@ export function queueAttemptReserved(db: DatabaseSync, requestId: string): boole
     .get(requestId);
 }
 
-/** A removed serial item can still own a number. Claude's native schedule has its own claim path. */
-export function queueAttemptOwned(db: DatabaseSync, requestId: string): boolean {
+type QueueReferenceRow = Pick<
+  QueueEvidenceRow,
+  "request_id" | "session_id" | "result" | "evidence"
+>;
+
+function isHostQueueReceipt(
+  row: QueueReferenceRow,
+  evidence: Fact | undefined,
+  result: Fact | undefined,
+) {
+  const operation = evidence?.operation;
+  const mode = evidence?.executionMode;
+  // Claude and Codex native queues use distinct ownership protocols. A malformed or
+  // unknown mode is still an observation when a host attempt or custody is present.
+  if (mode === "claude-managed" || mode === "codex-managed") return false;
   return (
-    queueAttemptReserved(db, requestId) ||
-    !!db
-      .prepare(`SELECT 1 FROM managed_commands
-    WHERE json_extract(${jsonObject("evidence")},'$.executionMode') IN (
-      'acp-managed','antigravity-acp-managed','devin-print','dsh-follower'
-    ) AND (json_extract(${jsonObject("result")},'$.queuedSubmission.id')=?
+    operation === "queue-add" ||
+    operation === "queue-update" ||
+    (operation === "send" && result?.status === "queued") ||
+    (!evidence && (!!result?.queuedSubmission || row.evidence !== null))
+  );
+}
+
+function queueCommandNumberReferenced(db: DatabaseSync, id: string) {
+  const candidates = db
+    .prepare(`SELECT request_id,session_id,result,evidence FROM managed_commands
+    WHERE json_extract(${jsonObject("result")},'$.queuedSubmission.id')=?
       OR json_extract(${jsonObject("result")},'$.queuedSubmission.requestId')=?
       OR json_extract(${jsonObject("evidence")},'$.queuedSubmission.requestId')=?
-      OR json_extract(${jsonObject("evidence")},'$.queuedWithdrawal.attemptRequestId')=?)
-    LIMIT 1`)
-      .get(requestId, requestId, requestId, requestId)
-  );
+      OR json_extract(${jsonObject("evidence")},'$.queuedWithdrawal.attemptRequestId')=?
+      OR json_extract(${jsonObject("evidence")},'$.queuedWithdrawal.initialRequestId')=?
+    `)
+    .iterate(id, id, id, id, id) as Iterable<QueueReferenceRow>;
+  for (const row of candidates) {
+    const evidence = readQueueFact(row.evidence);
+    if (
+      evidence?.queuedWithdrawal !== undefined ||
+      isHostQueueReceipt(row, evidence, readQueueFact(row.result))
+    )
+      return true;
+  }
+  return false;
+}
+
+/** The claimant must still own this exact reservation in the same local write transaction. */
+export function queueClaimOwnership(
+  db: DatabaseSync,
+  identity: {
+    key: string;
+    itemId: string;
+    sessionId: string;
+    workspaceId: string;
+    requestId: string;
+  },
+): EvidenceAxis {
+  const row = db
+    .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+    .get(identity.key);
+  if (typeof row?.record !== "string") return "M";
+  const state = readQueueFact(row.record);
+  if (state?.version !== 1 || !Array.isArray(state.work)) return "M";
+  const items = state.work.map(queueFact).filter((item): item is Fact => item !== undefined);
+  if (items.length !== state.work.length) return "M";
+  const item = items.find((entry) => entry.id === identity.itemId);
+  if (item?.requestId !== identity.requestId || item.status !== "claimed") return "F";
+  return queueEvidenceSnapshot(db, items, identity).ownership([
+    item.id,
+    item.requestId,
+    item.originRequestId,
+  ]);
+}
+
+/** A removed serial item can still own a number. Claude's native schedule has its own claim path. */
+export function queueAttemptOwned(db: DatabaseSync, requestId: string): boolean {
+  return queueAttemptReserved(db, requestId) || queueCommandNumberReferenced(db, requestId);
 }
 
 /** Validate the complete proposed set before claiming any of these IDs. */
 export function queueIdsAvailable(db: DatabaseSync, ids: readonly string[]): boolean {
   if (new Set(ids).size !== ids.length) return false;
-  for (const id of ids) {
-    const recorded = db
-      .prepare(`SELECT 1 FROM managed_commands
-      WHERE request_id=? OR json_extract(${jsonObject("result")},'$.queuedSubmission.id')=?
-        OR json_extract(${jsonObject("result")},'$.queuedSubmission.requestId')=?
-        OR json_extract(${jsonObject("evidence")},'$.queuedSubmission.requestId')=?
-        OR json_extract(${jsonObject("evidence")},'$.queuedWithdrawal.attemptRequestId')=? LIMIT 1`)
-      .get(id, id, id, id, id);
-    if (recorded || queueAttemptReserved(db, id)) return false;
-  }
-  return true;
+  const commands = db.prepare("SELECT 1 FROM managed_commands WHERE request_id=?");
+  return ids.every((id) => !commands.get(id) && !queueAttemptOwned(db, id));
 }

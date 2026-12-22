@@ -669,7 +669,7 @@ export function prepareManagedCommandInTransaction(
 ): void {
   if (
     queueAttemptOwned(database, requestId) &&
-    !ownsScheduledControlClaim(requestId, sessionId, deviceId, evidence)
+    !ownsScheduledControlClaim(database, requestId, sessionId, deviceId, evidence)
   )
     throw new Error("request-id-reused-with-different-input");
   observeControlClaimPreparation(requestId);

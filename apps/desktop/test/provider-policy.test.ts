@@ -528,3 +528,91 @@ describe("local Provider policy settings", () => {
     expect(parked.reportDeliveries).toEqual([mixed]);
   });
 });
+
+it.each(["a-ok", "z-ok", "a-denied", "a-unknown", "z-completed", "a-wrong-id"])(
+  "Decision Report %s",
+  (kind) => {
+    const root = dataDir();
+    const session = (id: string) => ({
+      agent: id === "lead" ? "antigravity" : "codex",
+      title: null,
+      workspace_id: "ws",
+    });
+    const mixed = {
+      reportId: "mixed",
+      text: "Original mixed batch",
+      sourceLaneIds: ["agy", "other"],
+    };
+    const reports = [
+      { reportId: "accepted", text: "Already sent", sourceLaneIds: ["agy"], attempted: true },
+      {
+        reportId: "unknown",
+        text: "With unknown outcome",
+        sourceLaneIds: ["agy"],
+        attempted: true,
+      },
+      mixed,
+    ];
+    const original = {
+      sessionId: "lead",
+      createdAt: "legacy-lead",
+      revision: 4,
+      reason: "user-paused",
+      paused: true,
+      resumeOnMessage: true,
+      deviceId: "device-a",
+      lanes: [
+        { id: "agy", agent: "antigravity", sessionId: "worker" },
+        { id: "other", agent: "codex", sessionId: "other-worker" },
+      ],
+      pendingReports: [],
+      reportDeliveries: reports,
+    };
+    const db = openManagedLedger(root, true)!;
+    try {
+      db.exec("CREATE TABLE orchestration_leads (session_id TEXT PRIMARY KEY, record TEXT)");
+      db.prepare("INSERT INTO orchestration_leads VALUES (?,?)").run(
+        "lead",
+        JSON.stringify(original),
+      );
+    } finally {
+      db.close();
+    }
+
+    const acceptance = kind.startsWith("a-");
+    const evidence: Record<string, unknown> = { operation: "send" };
+    if (kind === "a-denied") evidence.controlOutcome = "not-dispatched";
+    if (kind === "a-unknown") evidence.controlOutcome = "unknown";
+    if (kind === "z-completed") evidence.completionObserved = true;
+    if (kind === "a-wrong-id") evidence.requestId = "other";
+    claimManagedCommand(root, "accepted", "lead", "legacy-report", "device-a", evidence);
+    finishManagedCommand(
+      root,
+      "accepted",
+      acceptance ? { accepted: true } : { accepted: false, controlOutcome: "not-dispatched" },
+    );
+    const read = (): Lead => {
+      const db = openManagedLedger(root)!;
+      try {
+        return JSON.parse(
+          String(
+            db.prepare("SELECT record FROM orchestration_leads WHERE session_id='lead'").get()
+              ?.record,
+          ),
+        );
+      } finally {
+        db.close();
+      }
+    };
+    parkAntigravityActivationWork(root, session);
+    const park = read();
+    parkAntigravityActivationWork(root, session);
+    const twice = read();
+    expect(twice).toEqual(park);
+    restoreParkedProviderReports(twice, () => true);
+    const preserved = twice.providerParkedReports?.find((i) => i.reportId === "accepted");
+    const replay = twice.reportDeliveries?.some((i) => i.reportId === "accepted");
+    expect.soft(replay).toBe(kind === "z-ok");
+    expect.soft(preserved?.text === reports[0].text).toBe(!kind.endsWith("-ok"));
+  },
+);

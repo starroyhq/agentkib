@@ -2,6 +2,9 @@ import { randomUUID } from "node:crypto";
 import { adjudicateAttempt, observeAttempt, permits } from "./evidence-adjudication";
 import { queueIdsAvailable } from "./queue-evidence-snapshot";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
+import { queuedSendRequest, scheduledSendFingerprint } from "./serial-queue-dispatch";
+import { assertQueuedAcpAttachments } from "./serial-queue-input";
+import type { ControlAttemptScope } from "./control-attempt-facts";
 import { personalQueueClaim, serialPersonalQueueIsVerified } from "./personal-queue-attempt-facts";
 import type { DatabaseSync } from "node:sqlite";
 import type { ProviderDisableImpact } from "@agentkib/runtime-protocol";
@@ -11,7 +14,6 @@ import {
   active,
   receiptObject,
   retireScheduleWork,
-  scheduleReceipt,
 } from "../agents/claude/claude-schedule-recovery";
 import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
 import { addLeadRecord, retainReportTexts, type Lead } from "../orchestration-registry";
@@ -184,30 +186,77 @@ export function initializeProviderWork(
 }
 
 function settleActivationReport(db: DatabaseSync, lead: Lead, report: ReportDelivery) {
-  const row = scheduleReceipt(db, report.reportId);
-  if (!row && !report.attempted) return true;
+  const row = personalQueueClaim(db, report.verifyTarget?.requestId ?? report.reportId);
+  if (!row && !report.verifyTarget && !report.attempted && !report.failure && !report.attempts)
+    return true;
   const evidence = receiptObject(row?.evidence ?? null);
   const result = receiptObject(row?.result ?? null);
-  if (
+  const target = report.verifyTarget ?? { sessionId: lead.sessionId, requestId: report.reportId };
+  const sameLead = target.sessionId === lead.sessionId;
+  const scope: ControlAttemptScope = {
+    requestId: target.requestId,
+    sessionId: target.sessionId,
+    deviceId: lead.deviceId,
+    operation: evidence?.operation,
+  };
+  const validEnvelope =
     row?.phase === "resolved" &&
-    row.session_id === lead.sessionId &&
+    row.claim_version === 1 &&
+    row.session_id === target.sessionId &&
     row.device_id === lead.deviceId &&
-    ["send", "queue-add", "queue-update"].includes(String(evidence?.operation))
-  ) {
-    if (
-      result?.accepted === true &&
-      (result.controlOutcome === undefined || result.controlOutcome === "accepted")
-    )
-      return false;
-    if (
-      !report.attempts &&
-      result?.accepted === false &&
-      result.controlOutcome === "not-dispatched"
-    )
-      return true;
-  }
+    (evidence?.operation === "send" ||
+      evidence?.operation === "queue-add" ||
+      evidence?.operation === "queue-update") &&
+    (result?.runtimeBootId === undefined || result.runtimeBootId === evidence.runtimeBootId) &&
+    (evidence.projectAgentLeadCreatedAt === undefined ||
+      (sameLead && evidence.projectAgentLeadCreatedAt === lead.createdAt));
+  const verdict = adjudicateAttempt(
+    [observeAttempt(result ?? undefined, evidence ?? undefined, scope, validEnvelope ? "P" : "M")],
+    permits,
+  );
+  if (verdict === "accepted") return false;
+  if (verdict === "replace" && !report.attempts) return true;
   report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
   return true;
+}
+
+function hasActivationSendFingerprint(
+  row: ReturnType<typeof personalQueueClaim>,
+  scope: ControlAttemptScope,
+  item: ClaudeHostWork,
+  sessionId: string,
+): boolean {
+  if (!row) return false;
+  const evidence = receiptObject(row.evidence);
+  const result = receiptObject(row.result);
+  const runtimeBootId = evidence?.runtimeBootId;
+  const expectedRevision = evidence?.expectedRevision;
+  if (
+    typeof runtimeBootId !== "string" ||
+    !runtimeBootId ||
+    typeof expectedRevision !== "number" ||
+    !Number.isSafeInteger(expectedRevision) ||
+    expectedRevision < 0 ||
+    (result?.runtimeBootId !== undefined && result.runtimeBootId !== runtimeBootId)
+  )
+    return false;
+  let input;
+  try {
+    input = assertQueuedAcpAttachments(item.input, item.requiresAttachments) ?? item.input;
+  } catch {
+    return false;
+  }
+  const request = queuedSendRequest(
+    {
+      sessionId,
+      requestId: item.requestId,
+      deviceId: item.deviceId,
+      runtimeBootId,
+      expectedRevision,
+    },
+    input,
+  );
+  return row.fingerprint === scheduledSendFingerprint(request, scope.executionMode);
 }
 
 function retireActivationQueue(
@@ -235,18 +284,22 @@ function retireActivationQueue(
       typeof row.result === "string"
         ? receiptObject(row.result)
         : null;
-    const scope = {
+    const scope: ControlAttemptScope = {
       operation: "send",
+      requestId: item.requestId,
+      sessionId: id,
       deviceId: item.deviceId,
       executionMode: "antigravity-acp-managed",
       workspaceId,
-      expectedRevision: evidence?.expectedRevision,
     };
-    const consistent =
-      result &&
-      (result.requestId === undefined || result.requestId === item.requestId) &&
-      (result.sessionId === undefined || result.sessionId === id) &&
-      (result.runtimeBootId === undefined || result.runtimeBootId === evidence?.runtimeBootId);
+    const revision = evidence?.expectedRevision;
+    const boot = evidence?.runtimeBootId;
+    const hasEnvelope =
+      revision !== undefined ||
+      boot !== undefined ||
+      result?.runtimeBootId !== undefined ||
+      /^[a-f0-9]{64}$/.test(row?.fingerprint ?? "");
+    const consistent = !hasEnvelope || hasActivationSendFingerprint(row, scope, item, id);
     // Compatibility: pre-activation receipts can omit the current request envelope.
     // Their associated receipt still needs a resolved, matching claim and no native counterevidence.
     const personalOriginVerified =

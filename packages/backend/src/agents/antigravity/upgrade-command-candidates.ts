@@ -85,7 +85,10 @@ export function confirmedCreateReceipt(
     evidence?.agyFirstPromptWritten !== false &&
     result.accepted === true &&
     result.completed === true &&
-    !hasAntigravityAcceptanceCounterevidence(result, evidence, row.device_id) &&
+    !hasAntigravityAcceptanceCounterevidence(result, evidence, row.device_id, false, {
+      requestId: row.request_id,
+      sessionId,
+    }) &&
     (result.controlOutcome === undefined || result.controlOutcome === "accepted")
   );
 }

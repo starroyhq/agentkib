@@ -1,5 +1,5 @@
+import { adjudicateAttempt, observeAttempt, permits } from "../../sessions/evidence-adjudication";
 import {
-  controlAttemptResult,
   hasControlRefusalCounterevidence,
   type ControlAttemptScope,
 } from "../../sessions/control-attempt-facts";
@@ -40,10 +40,18 @@ export function hasAntigravityAcceptanceCounterevidence(
   evidence: JsonRecord | undefined,
   deviceId: string | null,
   queueControl = false,
+  target?: { requestId: string; sessionId: string },
 ) {
+  const scope = { ...antigravityAttemptScope(evidence, deviceId), ...target };
+  // The queue envelope is only relevant while checking the admission's custody.
+  // Its detached marker is not a second claimed outcome of the local queue command.
+  const observation =
+    queueControl && evidence ? { ...evidence, queuedSubmission: undefined } : evidence;
   return (
-    controlAttemptResult(result, antigravityAttemptScope(evidence, deviceId), queueControl) ===
-    "unresolved"
+    adjudicateAttempt(
+      [observeAttempt(result, observation, scope, "P", { localQueue: queueControl })],
+      permits,
+    ) !== "accepted"
   );
 }
 

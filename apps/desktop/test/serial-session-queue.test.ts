@@ -1,3 +1,4 @@
+import { queuedSendRequest } from "../../../packages/backend/src/sessions/serial-queue-dispatch";
 import { persistScheduledClaimFixture } from "./fixtures/persist-scheduled-claim";
 import { CodexHostQueue } from "../../../packages/backend/src/agents/codex/codex-host-queue";
 import { observeCodexStart } from "../../../packages/backend/src/agents/codex/codex-worker-command";
@@ -563,24 +564,21 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       let finish: (turn: string) => void;
       f.send.mockImplementationOnce(
         async (request, dispatch, _policy, _item, _check, attachment) => {
-          if (operation === "send") recordScheduledSendClaim(f, request, "devin-print");
+          recordScheduledSendClaim(f, request, "devin-print");
           dispatch();
           f.requests.push(request);
-          if (operation === "send") dispatchManagedCommand(f.directory, String(request.requestId));
+          dispatchManagedCommand(f.directory, String(request.requestId));
           attachment!.started("turn");
           finish = (turn) => attachment!.ended(turn);
-          if (operation === "send") {
-            const receipt = {
-              accepted: true,
-              completed: false,
-              requestId: request.requestId,
-              runtimeBootId: request.runtimeBootId,
-              sessionId: request.sessionId,
-            };
-            finishManagedCommand(f.directory, String(request.requestId), receipt);
-            return receipt;
-          }
-          return { accepted: true, completed: false };
+          const receipt = {
+            accepted: true,
+            completed: false,
+            requestId: request.requestId,
+            runtimeBootId: request.runtimeBootId,
+            sessionId: request.sessionId,
+          };
+          finishManagedCommand(f.directory, String(request.requestId), receipt);
+          return receipt;
         },
       );
       await f.queue.schedule(prepared);
@@ -604,12 +602,24 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       await f.control()("queue-add", { requestId, input });
       let early: unknown;
       f.send.mockImplementationOnce(
-        async (_request, dispatch, _policy, _item, _check, attachment) => {
+        async (request, dispatch, _policy, _item, _check, attachment) => {
+          recordScheduledSendClaim(f, request, "devin-print");
           dispatch();
+          const id = String(request.requestId);
+          dispatchManagedCommand(f.directory, id);
           attachment!.started("early");
           attachment!.ended("early");
           early = read();
-          return { accepted: outcome === "accepted", completed: false, controlOutcome: outcome };
+          const receipt = {
+            accepted: outcome === "accepted",
+            completed: false,
+            controlOutcome: outcome,
+            requestId: id,
+            sessionId: request.sessionId,
+            runtimeBootId: request.runtimeBootId,
+          };
+          finishManagedCommand(f.directory, id, receipt);
+          return receipt;
         },
       );
       await f.queue.schedule(await f.prepare());
@@ -4354,3 +4364,304 @@ it.each(["accepted", "denied", "unknown", "queued", "result-denied", "plain"] as
       .toEqual(kind === "plain" ? pending : pending.slice(0, 2));
   },
 );
+
+it.each([
+  "accepted",
+  "plain",
+  "same",
+  "other",
+  "wrong-evidence-id",
+  "bad-completion",
+  "wrong-session",
+  "denied",
+  "bad-revision",
+  "different-receipt",
+] as const)("Decision Legacy %s", async (kind) => {
+  const f = await fixture("antigravity");
+  const pending = ["First pending", "Second pending", "Confirmed refusal"];
+  const inputs = [
+    "Already accepted",
+    "Outcome unknown",
+    ...pending,
+    "Dispatched without receipt",
+    "Unknown without receipt",
+  ];
+  for (const text of inputs) await f.control()("queue-add", { text });
+  const store = new ClaudeHostStateStore(f.directory, f.queue.bootId);
+  const [key] = store.keysWithPrefix("serial-session-queue:");
+  const work = store.peek(key!)!.work;
+  store.update(key!, (state) => {
+    state.work[0]!.status = "dispatched";
+    state.work[1]!.status = "unknown";
+    state.work[3]!.status = "pending";
+    state.work[4]!.status = "dispatched";
+    state.work[5]!.status = "dispatched";
+    state.work[6]!.status = "unknown";
+  });
+  for (const [index, result] of [
+    [0, { accepted: true }],
+    [1, { accepted: false, controlOutcome: "unknown" }],
+    [4, { accepted: false, controlOutcome: "not-dispatched" }],
+  ] as const) {
+    const { requestId, deviceId } = work[index]!;
+    const detailed = index === 4 && ["same", "other", "different-receipt"].includes(kind);
+    const envelope = {
+      requestId,
+      deviceId,
+      sessionId: f.sessionId,
+      expectedRevision: 4,
+      runtimeBootId: f.queue.bootId,
+    };
+    const input = kind === "other" ? "Other payload" : work[index].input;
+    const fingerprint = detailed
+      ? controlReceiptFingerprint(stableJson(queuedSendRequest(envelope, input)))
+      : "0.37.4-fixture";
+    if (detailed)
+      expect(
+        fingerprint ===
+          controlReceiptFingerprint(stableJson(queuedSendRequest(envelope, work[index].input))),
+      ).toBe(kind !== "other");
+    persistScheduledClaimFixture(f.directory, requestId, f.sessionId, fingerprint, deviceId, {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      workspaceId: "workspace",
+      ...(detailed ? { expectedRevision: 4, runtimeBootId: f.queue.bootId } : {}),
+      ...(index === 4 && kind === "wrong-evidence-id" ? { requestId: work[0].requestId } : {}),
+      ...(index === 4 && kind === "wrong-session" ? { sessionId: "other-session" } : {}),
+      ...(index === 4 && kind === "bad-revision" ? { expectedRevision: -1 } : {}),
+      ...(index === 4 && kind === "bad-completion" ? { completionObserved: "invalid" } : {}),
+      ...(index === 4 && kind === "denied" ? { controlOutcome: "not-dispatched" } : {}),
+      ...(index === 4 && kind === "unknown" ? { controlOutcome: "unknown" } : {}),
+      ...(index === 4 && kind === "queued"
+        ? { queuedSubmission: { id: work[4].id, requestId: work[4].requestId } }
+        : {}),
+    });
+    dispatchManagedCommand(f.directory, requestId);
+    finishManagedCommand(
+      f.directory,
+      requestId,
+      detailed
+        ? {
+            ...envelope,
+            requestId: kind === "different-receipt" ? work[0].requestId : requestId,
+            accepted: true,
+            completed: true,
+            controlOutcome: "accepted",
+          }
+        : index === 4 && kind !== "plain"
+          ? kind === "result-denied"
+            ? { accepted: true, controlOutcome: "not-dispatched" }
+            : { accepted: true }
+          : result,
+    );
+    if (index === 4 && ["denied", "unknown", "queued"].includes(kind)) {
+      const db = openManagedLedger(f.directory, true)!;
+      try {
+        const sub =
+          kind === "queued"
+            ? { queuedSubmission: { id: work[4].id, requestId: work[4].requestId } }
+            : { controlOutcome: kind === "denied" ? "not-dispatched" : "unknown" };
+        const actual = db
+          .prepare("SELECT result,evidence FROM managed_commands WHERE request_id=?")
+          .get(requestId);
+        expect(JSON.parse(String(actual.evidence))).toMatchObject(sub);
+        expect(JSON.parse(String(actual.result))).toMatchObject({ accepted: true });
+      } finally {
+        db.close();
+      }
+    }
+  }
+  for (const { requestId, deviceId } of work.slice(5))
+    expect(readControlReceipt(f.directory, { requestId, deviceId })).toMatchObject({
+      found: false,
+    });
+  const resetsAt = Date.now() - 1;
+  saveManagedUsageLimit(f.directory, f.sessionId, {
+    agent: "antigravity",
+    resetsAt,
+    continueAt: resetsAt,
+    autoContinues: 1,
+    deviceId: "device-a",
+  });
+  const isolate = () =>
+    initializeProviderWork(
+      f.directory,
+      {
+        sessions: {
+          get: (id) =>
+            id === f.sessionId
+              ? { agent: "antigravity", title: null, workspace_id: "workspace" }
+              : null,
+        },
+        close: vi.fn(),
+      },
+      process.platform === "darwin" ? {} : { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" },
+    );
+  const raw = () => {
+    const db = openManagedLedger(f.directory, true)!;
+    try {
+      return db
+        .prepare(
+          "SELECT phase,claim_version,result,evidence FROM managed_commands WHERE request_id=?",
+        )
+        .get(work[4].requestId);
+    } finally {
+      db.close();
+    }
+  };
+  const originalRow = raw();
+  const init = structuredClone(store.peek(key!)!);
+  const initialReceipt = readControlReceipt(f.directory, {
+    requestId: work[4].requestId,
+    deviceId: "device-a",
+  });
+  isolate();
+  const parked = store.peek(key!)!;
+  isolate();
+  expect(store.peek(key!)).toEqual(parked);
+  expect(parked).toMatchObject({ paused: true, reason: "user-paused" });
+  expect(parked.work.map(({ id }) => id)).toEqual(work.map(({ id }) => id));
+  expect(parked.work.slice(0, 4).map(({ requestId }) => requestId)).toEqual(
+    work.slice(0, 4).map(({ requestId }) => requestId),
+  );
+  const orig = work[4].requestId;
+  const q = parked.work[4];
+  const before = readControlReceipt(f.directory, { requestId: orig, deviceId: "device-a" });
+  const opened = f.open("upgraded");
+  const shown = opened.list(f.sessionId).data.some((t) => t.id === q.id);
+  expect(shown).toBe(kind === "plain");
+  expect((await opened.scheduleList())[0]?.paused).toBe(true);
+  expect(f.send).not.toHaveBeenCalled();
+  await f.control(opened)("queue-resume");
+  for (let t = 0; t < 3; t++) {
+    const row = (await opened.scheduleList())[0];
+    if (!row?.next) break;
+    const request = await f.prepare(opened);
+    await opened.schedule(request);
+  }
+  const end = store.peek(key!)!;
+  const status = (s: typeof end) => {
+    const i = s.work.find((v) => v.id === work[4].id);
+    return {
+      present: !!i,
+      body: i?.input === inputs[4],
+      blank: i?.input === "",
+      settled: s.settledRequests?.includes(work[4].originRequestId),
+      pending: i?.outcomeUnconfirmed === true,
+    };
+  };
+  expect(raw()).toEqual(originalRow);
+  expect(initialReceipt).toEqual(before);
+  if (!["plain", "accepted", "same"].includes(kind)) {
+    expect.soft(q.status).toEqual("cancelled");
+    expect.soft(q.outcomeUnconfirmed).toBe(true);
+    expect.soft(status(end)).toMatchObject({ body: true, settled: false, pending: true });
+  }
+  expect.soft(q.input).toEqual(["same", "accepted"].includes(kind) ? "" : init.work[4].input);
+  expect
+    .soft(!!parked.settledRequests?.includes(work[4].originRequestId))
+    .toEqual(["same", "accepted"].includes(kind));
+  expect.soft(orig !== q.requestId).toBe(kind === "plain");
+  expect
+    .soft(f.requests.map((x) => x.text))
+    .toEqual(kind === "plain" ? pending : pending.slice(0, 2));
+});
+
+it.each(["full", "missing", "unknown", "new"])("Decision Historical %s", async (mode) => {
+  const f = await fixture("antigravity"),
+    control = f.control();
+  const origin = randomUUID();
+  const r = await control("queue-add", { requestId: origin, text: "Retired" });
+  const item = r.queuedSubmission;
+  expect((await control("queue-delete", { queuedSubmissionId: item.id })).accepted).toBe(true);
+  const db = openManagedLedger(f.directory, true)!;
+  onTestFinished(() => db.close());
+  const read = () =>
+    db.prepare("SELECT evidence, result FROM managed_commands WHERE request_id=?").get(origin)!;
+  const evidence = JSON.parse(read().evidence);
+  expect(evidence.executionMode).toBe("antigravity-acp-managed");
+  if (mode === "missing") delete evidence.executionMode;
+  if (mode === "unknown") evidence.executionMode = "other";
+  expect(
+    db
+      .prepare("UPDATE managed_commands SET evidence=? WHERE request_id=?")
+      .run(JSON.stringify(evidence), origin).changes,
+  ).toBe(1);
+  expect(JSON.parse(read().result).queuedSubmission.requestId).toEqual(item.requestId);
+  const id = mode === "new" ? randomUUID() : item.requestId;
+  const exists = () =>
+    !!db.prepare("SELECT phase FROM managed_commands WHERE request_id=?").get(id);
+  expect(exists()).toBe(false);
+  const ack = await control("queue-pause", { requestId: id });
+  const out = { ok: ack.accepted, found: exists(), paused: f.queue.list(f.sessionId).paused };
+  expect(out).toEqual({ ok: mode === "new", found: mode === "new", paused: mode === "new" });
+});
+it.each(
+  (
+    [
+      ["deepseek-harness", "dsh-follower"],
+      ["antigravity", "antigravity-acp-managed"],
+    ] as const
+  ).flatMap(([agent, mode]) => ["same", "old", "missing"].map((epoch) => ({ agent, mode, epoch }))),
+)("Decision G $agent $epoch", async ({ agent, mode, epoch }) => {
+  const f = await fixture(agent);
+  await f.control()("queue-add", { text: "Keep" });
+  const old = await f.prepare();
+  let recorded = false,
+    marked = false,
+    cause = "";
+  f.send.mockImplementationOnce(async (request, markDispatched) => {
+    const fp = controlReceiptFingerprint(
+      mode === "dsh-follower"
+        ? stableDshWireValue({ ...request, runtimeBootId: undefined })
+        : stableJson(request),
+    );
+    const evidence = {
+      operation: "send",
+      workspaceId: "workspace",
+      executionMode: mode,
+      expectedRevision: request.expectedRevision,
+      ...(epoch === "missing"
+        ? {}
+        : { runtimeBootId: epoch === "old" ? "prior" : request.runtimeBootId }),
+    };
+    try {
+      claimManagedCommand(f.directory, old.requestId, f.sessionId, fp, old.deviceId, evidence);
+      recorded = true;
+      markDispatched();
+      marked = true;
+    } catch (error) {
+      cause = error.message;
+      throw error;
+    }
+    const result = {
+      accepted: true,
+      completed: true,
+      controlOutcome: "accepted",
+      requestId: old.requestId,
+      sessionId: f.sessionId,
+      runtimeBootId: f.queue.bootId,
+    };
+    finishManagedCommand(f.directory, old.requestId, result);
+    return result;
+  });
+  const ack = await f.queue.schedule(old);
+  const db = openManagedLedger(f.directory, true)!;
+  onTestFinished(() => db.close());
+  const row = db
+    .prepare("SELECT phase FROM managed_commands WHERE request_id=?")
+    .get(old.requestId);
+  expect.soft(recorded).toBe(epoch === "same");
+  expect.soft(marked).toBe(epoch === "same");
+  expect.soft(row?.phase).toBe(epoch === "same" ? "resolved" : undefined);
+  expect.soft(ack.accepted).toBe(epoch === "same");
+  if (epoch !== "same") {
+    expect(cause).toBe("request-id-reused-with-different-input");
+    const state = f.queue.stateStore.peek(f.queue.scope(f.sessionId)!.key)!;
+    expect(state.work[0]).toMatchObject({
+      id: old.itemId,
+      requestId: old.requestId,
+      input: "Keep",
+    });
+  }
+});

@@ -10,23 +10,10 @@ import {
   type EvidenceVector,
 } from "../../../packages/backend/src/sessions/evidence-adjudication";
 
-const stages = {
-  admit: ["waiting"],
-  reserve: ["waiting", "claimed"],
-  write: ["claimed", "preflight", "dispatched"],
-  replace: ["settled-unwritten"],
-  deliver: ["settled-accepted"],
-  "edit or withdraw": ["waiting", "withdrawn", "dispatched"],
-  revoke: ["claimed", "preflight", "dispatched"],
-  "reopen or resume": ["waiting", "quarantined", "settled-unwritten"],
-  "qualify or diagnose": ["waiting", "dispatched", "quarantined"],
-};
 const ranks: EvidenceAxis[] = ["P", "F", "M", "X"];
 
 describe("evidence adjudication", () => {
-  it.each(
-    Object.entries(stages).flatMap(([action, names]) => names.map((stage) => ({ action, stage }))),
-  )("$action at $stage selects a unique verdict per vector and proposal", ({ action, stage }) => {
+  it("partitions all 16384 vectors and proposal choices exactly once", () => {
     const totals = { retain: 0, reject: 0, replace: 0, allow: 0 };
     for (let word = 0; word < 4096; word++) {
       const axis = (position: number) => ranks[(word >>> (position * 2)) & 3]!;
@@ -50,9 +37,7 @@ describe("evidence adjudication", () => {
             proposalValid,
           );
           if (expected.length !== 1 || expected[0]![0] !== actual)
-            throw new Error(
-              JSON.stringify({ action, stage, vector, proposalValid, replace, expected, actual }),
-            );
+            throw new Error(JSON.stringify({ vector, proposalValid, replace, expected, actual }));
           totals[actual]++;
         }
       }

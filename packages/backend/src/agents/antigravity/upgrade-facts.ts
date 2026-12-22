@@ -106,7 +106,8 @@ function classify(
   const noCompletion =
     result?.completed === false ||
     (workerReviewRequestFingerprint(row.request_id) && result?.completed === undefined);
-  const unconfirmed = hasUnconfirmedControlOutcome(result);
+  const unconfirmed =
+    hasUnconfirmedControlOutcome(result) || hasUnconfirmedControlOutcome(evidence);
   const refusalConflict =
     evidence &&
     result?.controlOutcome === "not-dispatched" &&
@@ -114,7 +115,10 @@ function classify(
   const queueControl = isSerialQueueControl(evidence?.operation);
   const acceptedConflict =
     result?.accepted === true &&
-    hasAntigravityAcceptanceCounterevidence(result, evidence, row.device_id, queueControl);
+    hasAntigravityAcceptanceCounterevidence(result, evidence, row.device_id, queueControl, {
+      requestId: row.request_id,
+      sessionId: binding.sessionId,
+    });
   const localEnqueue = exactReceipt && !derived && candidate.personalQueue === "queued";
   const accepted =
     localEnqueue ||

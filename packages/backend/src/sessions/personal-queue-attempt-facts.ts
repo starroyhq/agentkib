@@ -179,6 +179,86 @@ function withdrawalFact(
   return "P";
 }
 
+function attachmentCustodyVerified(
+  db: DatabaseSync,
+  row: PersonalQueueClaim,
+  submission: RecordValue | undefined,
+  marker: unknown,
+  current: RecordValue | undefined,
+  scope: PersonalQueueScope,
+): boolean {
+  if (marker === undefined) return true;
+  const custody = record(marker);
+  const itemId = submission?.id;
+  const initial = submission?.requestId;
+  const device = row.device_id;
+  if (
+    !custody ||
+    !uuid.safeParse(itemId).success ||
+    custody.id !== itemId ||
+    !uuid.safeParse(custody.requestId).success ||
+    custody.requestId === itemId ||
+    custody.requestId === row.request_id ||
+    (current &&
+      (custody.requestId !== current.requestId ||
+        (custody.status !== "completed" && current.requiresAttachments !== true)))
+  )
+    return false;
+  // A cancelled marker has already been verified against the independent withdrawal receipt.
+  if (custody.status === "cancelled") return true;
+  if (custody.requestId !== initial && !unwrittenQueueClaim(db, String(initial), scope, device))
+    return false;
+  if (
+    (custody.status !== "dispatched" && custody.status !== "completed") ||
+    typeof custody.turnId !== "string" ||
+    !custody.turnId
+  )
+    return false;
+  const sent = personalQueueClaim(db, String(custody.requestId));
+  const sentEvidence = sent && readRecord(sent.evidence);
+  const result = sent && readRecord(sent.result);
+  const boot = sentEvidence?.runtimeBootId;
+  const { sessionId, workspaceId, executionMode } = scope;
+  const identity = {
+    operation: "send",
+    requestId: custody.requestId,
+    sessionId,
+    deviceId: device,
+    workspaceId,
+    executionMode,
+    runtimeBootId: boot,
+    expectedRevision: sentEvidence?.expectedRevision,
+  };
+  if (
+    sent?.session_id !== sessionId ||
+    sent.device_id !== device ||
+    sent.claim_version !== 1 ||
+    sentEvidence?.operation !== "send" ||
+    sentEvidence.workspaceId !== workspaceId ||
+    sentEvidence.executionMode !== executionMode ||
+    typeof boot !== "string" ||
+    !boot ||
+    hasControlAcceptanceCounterevidence(sentEvidence, identity)
+  )
+    return false;
+  const terminal = record(sentEvidence.agyPromptTerminal);
+  if (
+    (sentEvidence.agyPromptTerminal !== undefined && terminal?.rpcId !== custody.turnId) ||
+    (result?.turnId != null && result.turnId !== custody.turnId) ||
+    (current && custody.status === "completed" && current.status !== "succeeded")
+  )
+    return false;
+  if (custody.status === "dispatched" && sent.phase === "dispatched" && !result) return true;
+  return (
+    sent.phase === "resolved" &&
+    result !== undefined &&
+    result.requestId === custody.requestId &&
+    result.sessionId === sessionId &&
+    result.runtimeBootId === boot &&
+    controlAttemptResult(result, identity) === "accepted"
+  );
+}
+
 /** The admission receipt proves a local input. Each later dispatch keeps its own claim. */
 export function personalQueueAttemptFacts(
   db: DatabaseSync,
@@ -199,7 +279,16 @@ export function personalQueueAttemptFacts(
     const W = withdrawalFact(db, row, scope, submission, custody, !!current, history);
     if (
       adjudicateEvidence({ ...permits, H, W }, "ordinary") !== "allow" ||
-      (custody?.status === "cancelled" && submission?.clientUserMessageId !== row.request_id)
+      (evidence.queuedSubmission !== undefined &&
+        (submission?.clientUserMessageId !== row.request_id ||
+          !attachmentCustodyVerified(
+            db,
+            row,
+            submission,
+            evidence.queuedSubmission,
+            current,
+            scope,
+          )))
     )
       return "unverified";
     return "unrelated";
@@ -212,6 +301,9 @@ export function personalQueueAttemptFacts(
   const initial = submission?.requestId;
   const identity = {
     operation: "send",
+    requestId: origin,
+    sessionId,
+    runtimeBootId: evidence.runtimeBootId,
     executionMode,
     workspaceId,
     deviceId: device,
@@ -281,50 +373,7 @@ export function personalQueueAttemptFacts(
   )
     return "unverified";
 
-  if (marker === undefined) return "queued";
-  if (
-    !custody ||
-    custody.id !== origin ||
-    !uuid.safeParse(custody.requestId).success ||
-    custody.requestId === origin ||
-    (current && (custody.requestId !== current.requestId || current.requiresAttachments !== true))
-  )
-    return "unverified";
-  if (custody.status === "cancelled") return "queued";
-  if (custody.requestId !== initial && !unwrittenQueueClaim(db, String(initial), scope, device))
-    return "unverified";
-  if (
-    (custody.status !== "dispatched" && custody.status !== "completed") ||
-    typeof custody.turnId !== "string" ||
-    !custody.turnId
-  )
-    return "unverified";
-  const sent = personalQueueClaim(db, String(custody.requestId));
-  const sentResult = sent && readRecord(sent.result);
-  const sentEvidence = sent && readRecord(sent.evidence);
-  const scopedSend =
-    sent?.session_id === sessionId &&
-    sent.device_id === device &&
-    sent.claim_version === 1 &&
-    sentEvidence?.operation === "send" &&
-    sentEvidence.workspaceId === workspaceId &&
-    sentEvidence.executionMode === executionMode;
-  if (!scopedSend) return "unverified";
-  const identityForSend = { ...identity, expectedRevision: sentEvidence?.expectedRevision };
-  if (sentEvidence && hasControlAcceptanceCounterevidence(sentEvidence, identityForSend))
-    return "unverified";
-  const terminal = record(sentEvidence?.agyPromptTerminal);
-  if (terminal && terminal.rpcId !== custody.turnId) return "unverified";
-  if (current && custody.status === "completed" && current.status !== "succeeded")
-    return "unverified";
-  if (custody.status === "dispatched" && sent?.phase === "dispatched" && !sentResult)
-    return "queued";
-  return sent?.phase === "resolved" &&
-    sentResult !== undefined &&
-    sentResult.requestId === custody.requestId &&
-    sentResult.sessionId === sessionId &&
-    sentResult.runtimeBootId === sentEvidence?.runtimeBootId &&
-    controlAttemptResult(sentResult, identityForSend) === "accepted"
+  return attachmentCustodyVerified(db, row, submission, marker, current, scope)
     ? "queued"
     : "unverified";
 }

@@ -1,3 +1,5 @@
+import type { DatabaseSync } from "node:sqlite";
+import { queueClaimOwnership } from "./queue-evidence-snapshot";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const claimObservation = new AsyncLocalStorage<{
@@ -8,6 +10,8 @@ const claimObservation = new AsyncLocalStorage<{
 }>();
 
 type ScheduledClaimIdentity = {
+  key: string;
+  itemId: string;
   sessionId: string;
   workspaceId: string;
   runtimeBootId: string;
@@ -40,6 +44,7 @@ export function scheduledControlAuthority(requestId: string): (() => void) | und
 
 /** A scheduled send may claim its own reserved number, using its exact in-flight identity. */
 export function ownsScheduledControlClaim(
+  database: DatabaseSync,
   requestId: string,
   sessionId: string,
   deviceId: string | null,
@@ -56,7 +61,8 @@ export function ownsScheduledControlClaim(
     dispatch.workspaceId === evidence.workspaceId &&
     dispatch.expectedRevision === evidence.expectedRevision &&
     dispatch.executionMode === evidence.executionMode &&
-    (dispatch.runtimeBootId === evidence.runtimeBootId || dispatch.executionMode === "dsh-follower")
+    dispatch.runtimeBootId === evidence.runtimeBootId &&
+    queueClaimOwnership(database, { ...dispatch, requestId }) === "P"
   );
 }
 

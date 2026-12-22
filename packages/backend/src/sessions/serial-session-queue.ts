@@ -1323,7 +1323,15 @@ export class SerialSessionQueue {
           : beforeScheduledControlWrite(assertCurrent, () => {
               localUnwritten = dispatchedAt === undefined;
             }),
-        codex ? undefined : { ...sendRequest, workspaceId: scope.workspaceId, executionMode: mode },
+        codex
+          ? undefined
+          : {
+              ...sendRequest,
+              key: scope.key,
+              itemId: permit.item.id,
+              workspaceId: scope.workspaceId,
+              executionMode: mode,
+            },
       );
       adapterReturned = true;
       result = response && typeof response === "object" ? (response as State) : {};

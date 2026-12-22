@@ -154,6 +154,7 @@ export type DesktopEventUnsubscribe = () => void;
 
 export type WebLinkPreviewRequest = { requestId: string } & (
   | { kind: "open"; url: string }
+  | { kind: "retry"; previousRequestId: string }
   | { kind: "back" | "forward" | "reload" | "close" | "focus" }
   | {
       kind: "bounds";
@@ -169,6 +170,7 @@ export type WebLinkPreviewFailure =
   | "load-failed"
   | "no-document"
   | "process-exited"
+  | "retry-unavailable"
   | "timed-out";
 
 export interface WebLinkPreviewState {
@@ -177,7 +179,7 @@ export interface WebLinkPreviewState {
   url?: string;
   loading: boolean;
   failure?: WebLinkPreviewFailure;
-  retryUrl?: string;
+  retryAvailable?: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
 }

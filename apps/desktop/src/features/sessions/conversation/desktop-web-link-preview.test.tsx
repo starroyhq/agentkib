@@ -24,6 +24,15 @@ function latestOpen() {
   return open;
 }
 
+function latestRetry() {
+  const retry = send.mock.calls
+    .map(([request]) => request)
+    .reverse()
+    .find((request) => request.kind === "retry");
+  if (!retry) throw new Error("No preview retry was requested");
+  return retry;
+}
+
 vi.mock("@/core/desktop", () => ({
   desktopApi: () => ({
     shell: { webLinkPreview: send },
@@ -43,6 +52,51 @@ afterEach(() => {
   vi.unstubAllGlobals();
   send.mockReset();
 });
+
+it.each([15_002, 15_999, 16_001, 19_000, null])(
+  "asks the native view to retry its current navigation when the failure arrives at %s ms",
+  (deliveryMs) => {
+    vi.useFakeTimers();
+    send.mockResolvedValue(undefined);
+    const original = "https://example.test/a";
+    const destination = "https://example.test/b";
+    render(<DesktopWebLinkPreview locale="en-US" linkRequest={{ url: original, sequence: 1 }} />);
+    const first = latestOpen();
+    const finishedA = {
+      requestId: first.requestId,
+      revision: 2,
+      url: original,
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    };
+    act(() => notify(finishedA));
+    act(() => notify({ ...finishedA, revision: 3, loading: true }));
+    if (deliveryMs !== null) {
+      const rendererTimedOut = deliveryMs >= 16_000;
+      if (rendererTimedOut) act(() => vi.advanceTimersByTime(16_000));
+      act(() => vi.advanceTimersByTime(deliveryMs - (rendererTimedOut ? 16_000 : 0)));
+      act(() => notify({ ...finishedA, revision: 4, failure: "timed-out" }));
+    } else {
+      act(() => vi.advanceTimersByTime(20_000));
+    }
+    expect(screen.getByText("The preview took too long to load.")).toBeVisible();
+    expect(send.mock.calls.filter(([request]) => request.kind !== "bounds")).toEqual([[first]]);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    const calls = send.mock.calls.flatMap(([request]) =>
+      request.kind === "bounds" ? [] : [request],
+    );
+    expect(calls).toEqual([
+      first,
+      { kind: "retry", requestId: expect.any(String), previousRequestId: first.requestId },
+    ]);
+    expect(calls[1].requestId).not.toBe(first.requestId);
+    act(() => notify({ ...finishedA, revision: 5 }));
+    expect(screen.queryByTitle(original)).not.toBeInTheDocument();
+    act(() => notify({ ...finishedA, requestId: calls[1].requestId, url: destination }));
+    expect(screen.getByTitle(destination)).toBeVisible();
+  },
+);
 
 it("offers an explicit retry when opening the native preview never returns", () => {
   vi.useFakeTimers();
@@ -69,23 +123,22 @@ it("offers an explicit retry when opening the native preview never returns", () 
 
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   expect(screen.getByText("Opening…")).toBeVisible();
-  expect(send.mock.calls.filter(([request]) => request.kind === "open")).toHaveLength(2);
-  const second = latestOpen();
+  expect(send.mock.calls.filter(([request]) => request.kind === "open")).toHaveLength(1);
+  const second = latestRetry();
   expect(second.requestId).not.toBe(first.requestId);
-  expect(second.url).toBe(address);
+  expect(second.previousRequestId).toBe(first.requestId);
   act(() => notify(oldSnapshot));
   expect(screen.getByText("Opening…")).toBeVisible();
   act(() => notify({ ...oldSnapshot, requestId: second.requestId }));
   expect(screen.getByTitle(address)).toBeVisible();
 });
 
-it("retries the failing in-preview address and ignores an opening reply older than the failure", async () => {
+it("ignores an opening reply older than the failure and accepts a scoped retry refusal", async () => {
   const reply = deferred<WebLinkPreviewState>();
   send.mockImplementation((request) =>
     request.kind === "open" ? reply.promise : Promise.resolve(undefined),
   );
   const original = "https://example.test/original";
-  const destination = "https://example.test/destination";
   const onClose = vi.fn();
   render(
     <DesktopWebLinkPreview
@@ -108,7 +161,7 @@ it("retries the failing in-preview address and ignores an opening reply older th
       revision: 2,
       loading: false,
       failure: "load-failed",
-      retryUrl: destination,
+      retryAvailable: true,
     }),
   );
   expect(screen.getByText("The page failed to load.")).toBeVisible();
@@ -117,16 +170,21 @@ it("retries the failing in-preview address and ignores an opening reply older th
   expect(send.mock.calls.filter(([request]) => request.kind !== "bounds")).toEqual([[first]]);
 
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-  const retry = latestOpen();
-  expect(retry.url).toBe(destination);
+  const retry = latestRetry();
+  expect(retry.previousRequestId).toBe(first.requestId);
   expect(retry.requestId).not.toBe(first.requestId);
   act(() => notify({ requestId: first.requestId, closed: true }));
   expect(onClose).not.toHaveBeenCalled();
   expect(screen.getByText("Opening…")).toBeVisible();
   act(() =>
-    notify({ ...pending, requestId: retry.requestId, loading: false, failure: "address-blocked" }),
+    notify({
+      ...pending,
+      requestId: retry.requestId,
+      loading: false,
+      failure: "retry-unavailable",
+    }),
   );
-  expect(screen.getByText("This address can’t be opened in the preview.")).toBeVisible();
+  expect(screen.getByText(/The preview address couldn’t be confirmed/)).toBeVisible();
   expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
 });
 

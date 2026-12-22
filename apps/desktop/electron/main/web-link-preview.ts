@@ -123,6 +123,12 @@ function requirePreviewRequest(input: unknown): WebLinkPreviewRequest {
   const kind = request.kind;
   const requestId = requireString(request.requestId, "preview request id");
   if (kind === "open") return { kind, requestId, url: requireString(request.url, "url") };
+  if (kind === "retry")
+    return {
+      kind,
+      requestId,
+      previousRequestId: requireString(request.previousRequestId, "previous preview request id"),
+    };
   if (kind === "bounds") {
     const revision = request.revision;
     if (
@@ -203,27 +209,22 @@ export class DesktopWebLinkPreview {
   }
 
   request(window: BrowserWindow, request: WebLinkPreviewRequest): WebLinkPreviewState | undefined {
-    if (request.kind === "open") {
-      const url = allowedWebLink(request.url, this.reservedPorts());
-      if (!url) {
-        this.close(window);
-        return { ...emptyState(request.requestId), failure: "address-blocked" };
-      }
-      const previous = this.#panel;
-      // Chromium terminal events carry no app request ID. A superseded or failed load gets its
-      // own view so a late event (including one for the same URL) cannot settle its replacement.
-      if (
-        previous &&
-        (previous.window !== window || previous.state.loading || previous.state.failure)
-      )
-        this.close(previous.window);
-      const panel = (this.#panel ??= this.#create(window, request.requestId));
-      panel.state = emptyState(request.requestId);
-      this.#load(panel, url.href);
-      return panel.state;
-    }
+    if (request.kind === "open") return this.#open(window, request.requestId, request.url);
 
     const panel = this.#panel;
+    if (request.kind === "retry") {
+      // A renderer timeout may precede the navigation's final state. Only the owning view
+      // can identify the last requested address, including a redirect after the original open.
+      if (panel?.window !== window || panel.state.requestId !== request.previousRequestId)
+        return { ...emptyState(request.requestId), failure: "retry-unavailable" };
+      if (panel.state.failure === "address-blocked" || !panel.requestedUrl) {
+        const failure =
+          panel.state.failure === "address-blocked" ? "address-blocked" : "retry-unavailable";
+        this.close(window);
+        return { ...emptyState(request.requestId), failure };
+      }
+      return this.#open(window, request.requestId, panel.requestedUrl, true);
+    }
     if (!panel || panel.window !== window || panel.state.requestId !== request.requestId) return;
     const { view } = panel;
     if (request.kind === "close") {
@@ -254,6 +255,31 @@ export class DesktopWebLinkPreview {
       const index = historyDestination(history, request.kind, this.reservedPorts());
       if (index !== undefined) history.goToIndex(index);
     }
+    return panel.state;
+  }
+
+  #open(
+    window: BrowserWindow,
+    requestId: string,
+    address: string,
+    retry = false,
+  ): WebLinkPreviewState {
+    const url = allowedWebLink(address, this.reservedPorts());
+    if (!url) {
+      this.close(window);
+      return { ...emptyState(requestId), failure: "address-blocked" };
+    }
+    const previous = this.#panel;
+    // Chromium terminal events carry no app request ID. A superseded or failed load gets its
+    // own view so a late event (including one for the same URL) cannot settle its replacement.
+    if (
+      previous &&
+      (retry || previous.window !== window || previous.state.loading || previous.state.failure)
+    )
+      this.close(previous.window);
+    const panel = (this.#panel ??= this.#create(window, requestId));
+    panel.state = emptyState(requestId);
+    this.#load(panel, url.href);
     return panel.state;
   }
 
@@ -296,7 +322,7 @@ export class DesktopWebLinkPreview {
 
   #fail(panel: Panel, failure: WebLinkPreviewFailure): void {
     if (panel.state.failure) return;
-    this.#publish(panel, { loading: false, failure, retryUrl: panel.requestedUrl });
+    this.#publish(panel, { loading: false, failure, retryAvailable: !!panel.requestedUrl });
   }
 
   #create(window: BrowserWindow, requestId: string): Panel {
@@ -353,8 +379,7 @@ export class DesktopWebLinkPreview {
     contents.on("will-frame-navigate", guardNavigation);
     contents.on("will-redirect", guardNavigation);
     const recordRequestedUrl = (url: string) => {
-      const allowed = allowedWebLink(url, this.reservedPorts());
-      if (allowed) panel.requestedUrl = allowed.href;
+      panel.requestedUrl = allowedWebLink(url, this.reservedPorts())?.href;
     };
     contents.on("did-start-navigation", ({ url, isSameDocument, isMainFrame }) => {
       if (!isMainFrame || isSameDocument || panel.state.failure) return;

@@ -118,6 +118,52 @@ beforeEach(() => {
 });
 
 describe("isolated desktop link preview", () => {
+  it("retries the verified page navigation, including redirects, without using the original URL", () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    try {
+      const main = { sender: f.owner.webContents, senderFrame: f.owner.webContents.mainFrame };
+      f.open(address);
+      const first = native.views[0].webContents;
+      first.emit("did-navigate", {}, address, 200);
+      first.emit("did-start-navigation", {
+        url: "https://example.test/redirect",
+        isMainFrame: true,
+      });
+      first.emit("did-redirect-navigation", { url: second, isMainFrame: true });
+      vi.advanceTimersByTime(15_000);
+
+      expect(
+        f.dispatch(main, { kind: "retry", previousRequestId: "1", requestId: "second-load" }),
+      ).toMatchObject({ requestId: "second-load", loading: true });
+      expect(first.loadURL).toHaveBeenCalledExactlyOnceWith(address);
+      expect(native.views[1].webContents.loadURL).toHaveBeenCalledExactlyOnceWith(second);
+      expect(
+        f.dispatch(main, { kind: "retry", previousRequestId: "1", requestId: "stale-retry" }),
+      ).toMatchObject({ requestId: "stale-retry", failure: "retry-unavailable" });
+      expect(native.views).toHaveLength(2);
+    } finally {
+      f.preview.close(f.owner);
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not reopen the original address when the latest navigation has no verified target", () => {
+    const f = fixture();
+    const main = { sender: f.owner.webContents, senderFrame: f.owner.webContents.mainFrame };
+    f.open(address);
+    const { webContents } = native.views[0];
+    webContents.emit("did-navigate", {}, address, 200);
+    webContents.emit("did-start-navigation", { url: "about:blank", isMainFrame: true });
+    webContents.emit("did-navigate", {}, "about:blank", 200);
+    expect(f.snapshot()).toMatchObject({ failure: "no-document", retryAvailable: false });
+    expect(
+      f.dispatch(main, { kind: "retry", previousRequestId: "1", requestId: "second-load" }),
+    ).toMatchObject({ failure: "retry-unavailable" });
+    expect(webContents.loadURL).toHaveBeenCalledExactlyOnceWith(address);
+    expect(native.views).toHaveLength(1);
+  });
+
   it("ends a stalled load without dispatching work and keeps late navigation events from restoring it", () => {
     vi.useFakeTimers();
     try {
@@ -178,7 +224,7 @@ describe("isolated desktop link preview", () => {
     webContents.emit("did-fail-load", {}, -102, "ERR_CONNECTION_REFUSED", address, true);
     expect(f.snapshot()).toMatchObject({
       failure: "load-failed",
-      retryUrl: address,
+      retryAvailable: true,
       loading: false,
     });
     expect(webContents.close).not.toHaveBeenCalled();
@@ -210,7 +256,7 @@ describe("isolated desktop link preview", () => {
     webContents.emit("destroyed");
     expect(f.snapshot()).toMatchObject({
       failure: "process-exited",
-      retryUrl: second,
+      retryAvailable: true,
       loading: false,
     });
     expect(view.setVisible).toHaveBeenLastCalledWith(false);

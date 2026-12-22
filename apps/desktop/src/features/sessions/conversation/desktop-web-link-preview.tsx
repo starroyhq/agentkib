@@ -37,6 +37,7 @@ const failureWords: Record<LivePreviewProps["locale"], Record<PreviewFailure, st
     "load-failed": "网页加载失败。",
     "no-document": "页面未返回可预览的网页。",
     "process-exited": "网页预览已中断。",
+    "retry-unavailable": "无法确认预览地址，请从会话重新打开链接。",
     "timed-out": "网页预览加载超时。",
     unavailable: "无法启动网页预览。",
   },
@@ -46,6 +47,7 @@ const failureWords: Record<LivePreviewProps["locale"], Record<PreviewFailure, st
     "load-failed": "網頁載入失敗。",
     "no-document": "頁面未傳回可預覽的網頁。",
     "process-exited": "網頁預覽已中斷。",
+    "retry-unavailable": "無法確認預覽位址，請從對話重新開啟連結。",
     "timed-out": "網頁預覽載入逾時。",
     unavailable: "無法啟動網頁預覽。",
   },
@@ -55,6 +57,8 @@ const failureWords: Record<LivePreviewProps["locale"], Record<PreviewFailure, st
     "load-failed": "The page failed to load.",
     "no-document": "The address didn’t return a page to preview.",
     "process-exited": "The preview was interrupted.",
+    "retry-unavailable":
+      "The preview address couldn’t be confirmed. Open the link again from the conversation.",
     "timed-out": "The preview took too long to load.",
     unavailable: "The web preview couldn’t start.",
   },
@@ -64,6 +68,8 @@ const failureWords: Record<LivePreviewProps["locale"], Record<PreviewFailure, st
     "load-failed": "ページの読み込みに失敗しました。",
     "no-document": "プレビューできるページが返されませんでした。",
     "process-exited": "Web プレビューが中断されました。",
+    "retry-unavailable":
+      "プレビューのアドレスを確認できません。会話からリンクを開き直してください。",
     "timed-out": "Web プレビューの読み込みがタイムアウトしました。",
     unavailable: "Web プレビューを開始できませんでした。",
   },
@@ -73,7 +79,6 @@ type Attempt = {
   requestId: string;
   linkUrl: string;
   sequence: number;
-  target: string;
   snapshot?: WebLinkPreviewState;
   failure?: "unavailable" | "timed-out";
 };
@@ -144,12 +149,15 @@ export function DesktopWebLinkPreview({
   }, [acceptSnapshot]);
 
   const { url, sequence } = linkRequest;
-  const open = useCallback(
-    (target: string) => {
+  const startPreview = useCallback(
+    (previousRequestId?: string) => {
       const requestId = crypto.randomUUID();
       activeRequest.current = requestId;
-      setAttempt({ requestId, linkUrl: url, sequence, target });
-      void send({ kind: "open", requestId, url: target }).then(
+      setAttempt({ requestId, linkUrl: url, sequence });
+      const request: WebLinkPreviewRequest = previousRequestId
+        ? { kind: "retry", requestId, previousRequestId }
+        : { kind: "open", requestId, url };
+      void send(request).then(
         (snapshot) => {
           if (snapshot && activeRequest.current === requestId) acceptSnapshot(snapshot);
         },
@@ -166,8 +174,8 @@ export function DesktopWebLinkPreview({
     [acceptSnapshot, sequence, url],
   );
   useLayoutEffect(() => {
-    open(url);
-  }, [open, url]);
+    startPreview();
+  }, [startPreview]);
 
   const current = attempt?.linkUrl === url && attempt.sequence === sequence ? attempt : undefined;
   const requestId = current?.requestId;
@@ -176,6 +184,7 @@ export function DesktopWebLinkPreview({
   const loading = !failure && (snapshot?.loading ?? true);
   useEffect(() => {
     if (!requestId || !loading) return;
+    // Fallback when native preview status does not reach the renderer.
     const timeout = setTimeout(() => {
       setAttempt((attempt) =>
         attempt?.requestId === requestId && !attempt.failure && (attempt.snapshot?.loading ?? true)
@@ -185,6 +194,11 @@ export function DesktopWebLinkPreview({
     }, previewResponseTimeoutMs);
     return () => clearTimeout(timeout);
   }, [loading, requestId]);
+  const canRetry =
+    requestId &&
+    failure !== "address-blocked" &&
+    failure !== "retry-unavailable" &&
+    snapshot?.retryAvailable !== false;
   const committed = !loading && !failure && snapshot?.url ? new URL(snapshot.url) : undefined;
   const visibleUrl = committed?.href;
   const visibleRevision = committed ? snapshot?.revision : undefined;
@@ -344,13 +358,12 @@ export function DesktopWebLinkPreview({
               <p className="font-medium">{copy.linkUnavailable}</p>
               <p className="text-muted-foreground">{failureWords[locale][failure]}</p>
             </div>
-            {failure !== "address-blocked" && current && (
+            {canRetry && (
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => {
-                  if (activeRequest.current === requestId)
-                    open(snapshot?.retryUrl ?? current.target);
+                  if (requestId && activeRequest.current === requestId) startPreview(requestId);
                 }}
               >
                 {copy.reload}

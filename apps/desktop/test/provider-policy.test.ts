@@ -2237,6 +2237,7 @@ it.each([
   "tail-body",
   "commit-ok",
   "commit-rev",
+  "commit-late-rev",
   "commit-body",
   "commit-missing-rev",
   "commit-missing-projection",
@@ -2368,11 +2369,12 @@ it.each([
         return { value, gate, lead, pending };
       };
       expect((await send(registry, producer)).value).toBe(true);
-      contradict();
+      const lateCommit = k === "commit-late-rev";
+      if (!lateCommit) contradict();
       const reopened = new LeadRegistry(root, boot);
       const resumed = send(reopened, make());
       const changedBeforeCommit = k === "commit-held";
-      const corrupted = bad && !changedBeforeCommit;
+      const corrupted = bad && !changedBeforeCommit && !lateCommit;
       const settle = vi.fn(() => false);
       if (corrupted) await expect(resumed).rejects.toThrow("control-outcome-unconfirmed");
       else {
@@ -2385,7 +2387,11 @@ it.each([
               code: "legacy-outcome-unknown",
             }),
           ).toBe(true);
-        expect(result.gate.settle(settle)).toBe(changedBeforeCommit ? undefined : "delivered");
+        if (lateCommit) {
+          contradict();
+          expect(() => result.gate.settle(settle)).toThrow("control-outcome-unconfirmed");
+        } else
+          expect(result.gate.settle(settle)).toBe(changedBeforeCommit ? undefined : "delivered");
       }
       const adapter = leadReportTransferAdapter(() => ({
         kind: "message",
@@ -2398,7 +2404,7 @@ it.each([
         text: "First\n\nSecond",
       });
       const stored = new LeadRegistry(root, boot).observeLead(sessionId)!.reportDeliveries;
-      expect(changed).toBe(Number(corrupted));
+      expect(changed).toBe(Number(corrupted || lateCommit));
       expect(calls.map(({ operation }) => operation)).toEqual(["queue-add", "queue-update"]);
       expect(dispatch).not.toHaveBeenCalled();
       expect(outcome).toBe(bad ? "unknown" : "withdrawable");

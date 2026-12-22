@@ -445,7 +445,7 @@ export const consumerEdges = [
     "不能删除本版或宣告送达，保留原汇报证据。",
     report,
     "AGY report original queue proof commit-ok",
-    "AGY report original queue proof commit-body",
+    "AGY report original queue proof commit-late-rev",
   ),
   edge(
     "report.legacy-reopen",

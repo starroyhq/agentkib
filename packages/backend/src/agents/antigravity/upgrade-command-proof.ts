@@ -1,3 +1,4 @@
+import { hasControlRefusalCounterevidence } from "../../sessions/control-receipts";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isRecord } from "./antigravity-frame-value";
 
@@ -10,6 +11,23 @@ export function hasNativeWriteAnchor(evidence: JsonRecord | undefined) {
     (!usesControlTarget && (evidence?.nativeRequestId != null || evidence?.turnId != null)) ||
     evidence?.agyPromptTerminal != null ||
     evidence?.agyFirstPromptWritten === true
+  );
+}
+
+/** A refusal cannot stand when it also attributes a native write or another operation. */
+export function hasAntigravityRefusalCounterevidence(
+  result: JsonRecord,
+  evidence: JsonRecord,
+  deviceId: string | null,
+) {
+  return (
+    hasNativeWriteAnchor({ ...result, operation: evidence.operation }) ||
+    hasControlRefusalCounterevidence(result, {
+      operation: evidence.operation,
+      deviceId,
+      workspaceId: evidence.workspaceId,
+      expectedRevision: evidence.expectedRevision,
+    })
   );
 }
 

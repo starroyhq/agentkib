@@ -14,6 +14,7 @@ import {
   antigravityUpgradeBlocker,
   hasAntigravityUpgradeWork,
 } from "../../../packages/backend/src/agents/antigravity/upgrade-work";
+import { readAntigravityUpgradeBlockers } from "../../../packages/backend/src/agents/antigravity/upgrade-blocker-evidence";
 import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
 import {
   activateSharedSlotLease,
@@ -219,6 +220,35 @@ it.each(["exact", "wrong boot", "wrong target", "wrong request", "native start"]
     expect(hasAntigravityUpgradeWork(f.host, f.binding)).toBe(proof !== "exact");
   },
 );
+
+it.each([
+  { queuedSubmission: { status: "pending" } },
+  { status: "queued" },
+  { status: "unknown" },
+  { deviceId: "some-other-device" },
+  { operation: "settings" },
+  { workspaceId: "another-workspace" },
+  { expectedRevision: 99 },
+  { nativeRequestId: "claimed-native-request" },
+])("does not promote a contradicted zero-write receipt into upgrade permission (%j)", (fields) => {
+  const f = fixture();
+  const requestId = command(f, {
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    ...fields,
+  });
+  expect(antigravityUpgradeBlocker(f.host, f.binding)).toEqual({
+    reason: "old-outcome-unconfirmed",
+    blockingRequestId: requestId,
+  });
+  expect(
+    readAntigravityUpgradeBlockers(f.host, f.binding, { receiptDeviceId: "device" }, { requestId }),
+  ).toMatchObject({
+    status: "readable",
+    blockers: [{ acceptance: "possibly-dispatched", receiptRequestId: requestId }],
+  });
+});
 
 it("identifies the original unresolved request and recomputes after it settles", () => {
   const f = fixture();

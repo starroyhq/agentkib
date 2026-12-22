@@ -6,6 +6,7 @@ import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger"
 import {
   conflictsWithBindingOrigin,
   exactBindingLease,
+  hasAntigravityRefusalCounterevidence,
   hasNativeWriteAnchor,
   matchesBindingOrigin,
 } from "./upgrade-command-proof";
@@ -49,13 +50,13 @@ export function verifiedCreateWithoutPrompt(
     row.claim_version === 1 &&
     evidence.operation === "create" &&
     identifier(evidence.runtimeBootId) !== undefined &&
-    !hasUnconfirmedControlOutcome(result) &&
     result?.requestId === row.request_id &&
     result.runtimeBootId === evidence.runtimeBootId &&
     result.controlOutcome === "not-dispatched" &&
     result.accepted === false &&
     result.completed === false &&
     result.sessionId == null &&
+    !hasAntigravityRefusalCounterevidence(result, evidence, row.device_id) &&
     !hasNativeWriteAnchor(evidence) &&
     (linked
       ? evidence.agyFirstPromptWritten === false

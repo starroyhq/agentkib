@@ -19,7 +19,11 @@ import {
   verifiedCreateWithoutPrompt,
   type AntigravityCommandCandidate as Candidate,
 } from "./upgrade-command-candidates";
-import { exactBindingLease, hasNativeWriteAnchor } from "./upgrade-command-proof";
+import {
+  exactBindingLease,
+  hasAntigravityRefusalCounterevidence,
+  hasNativeWriteAnchor,
+} from "./upgrade-command-proof";
 import { currentUnsentAntigravityTask } from "./upgrade-derived-work";
 
 export type Host = { dataDir: string; runtimeBootId: string | undefined };
@@ -100,6 +104,10 @@ function classify(
     result?.completed === false ||
     (workerReviewRequestFingerprint(row.request_id) && result?.completed === undefined);
   const unconfirmed = hasUnconfirmedControlOutcome(result);
+  const refusalConflict =
+    evidence &&
+    result?.controlOutcome === "not-dispatched" &&
+    hasAntigravityRefusalCounterevidence(result, evidence, row.device_id);
   const accepted = !!(
     exactReceipt &&
     result?.accepted === true &&
@@ -129,7 +137,7 @@ function classify(
   const attribution = conflict ? "unverified" : workspaceCreate ? "workspace-candidate" : "binding";
   const acceptance = accepted
     ? "accepted"
-    : row.phase === "dispatched" || anchor || unconfirmed
+    : row.phase === "dispatched" || anchor || unconfirmed || refusalConflict
       ? "possibly-dispatched"
       : "unverified";
   const base = {
@@ -199,7 +207,7 @@ function classify(
     result?.controlOutcome === "not-dispatched" &&
     result.accepted === false &&
     noCompletion &&
-    !unconfirmed &&
+    !refusalConflict &&
     !anchor &&
     (exactOrigin || noLease)
   )

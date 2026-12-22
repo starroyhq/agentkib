@@ -17,6 +17,27 @@ export function hasUnconfirmedControlOutcome(result: Record<string, unknown> | u
   );
 }
 
+/** Facts that contradict a refusal to submit this attempt, including acceptance into a queue. */
+export function hasControlRefusalCounterevidence(
+  result: Record<string, unknown>,
+  expected: {
+    operation?: unknown;
+    deviceId?: unknown;
+    workspaceId?: unknown;
+    expectedRevision?: unknown;
+  },
+) {
+  return (
+    hasUnconfirmedControlOutcome(result) ||
+    (result.status !== undefined && result.status !== REMOTE_CONTROL_OUTCOMES.notDispatched) ||
+    result.queuedSubmission !== undefined ||
+    (result.completionObserved !== undefined && result.completionObserved !== false) ||
+    Object.entries(expected).some(
+      ([key, value]) => result[key] !== undefined && result[key] !== value,
+    )
+  );
+}
+
 export function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
   if (typeof value === "object" && value !== null) {

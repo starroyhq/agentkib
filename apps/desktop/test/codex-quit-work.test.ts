@@ -27,7 +27,10 @@ import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/code
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
-import { saveManagedRecord } from "../../../packages/backend/src/managed-ledger";
+import {
+  saveManagedRecord,
+  withManagedLedgerReader,
+} from "../../../packages/backend/src/managed-ledger";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { MessageLeadReports } from "../../../packages/backend/src/message-lead-reports";
@@ -978,7 +981,18 @@ describe("Codex quit continuation through the backend runtime", () => {
         reason: manualPause ? "user-paused" : "restart-confirmation-required",
         data: entries,
       };
+      const durableQueue = () =>
+        withManagedLedgerReader(f.data, (database) => ({
+          states: database
+            .prepare("SELECT session_id,record FROM claude_host_states ORDER BY session_id")
+            .all(),
+          receipts: database
+            .prepare("SELECT request_id,phase,result FROM managed_commands ORDER BY request_id")
+            .all(),
+        }));
+      const beforeRead = durableQueue();
       expect(await queue()).toMatchObject(paused);
+      expect(durableQueue()).toEqual(beforeRead);
       expect(await schedule()).toMatchObject({ paused: true, next: null });
 
       after.backend.activateQuitWork();

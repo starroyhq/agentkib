@@ -183,8 +183,7 @@ async function fixture(
     for (const name of await fs.readdir(shipped))
       if (name.startsWith("backend") && name.endsWith(".cjs"))
         await fs.copyFile(path.join(shipped, name), path.join(dist, name));
-    if (process.platform === "win32")
-      await fs.cp(path.join(shipped, "native"), path.join(dist, "native"), { recursive: true });
+    await fs.cp(path.join(shipped, "native"), path.join(dist, "native"), { recursive: true });
     await fs.rename(
       path.join(dist, "backend-history-search.cjs"),
       path.join(dist, "history-real.cjs"),

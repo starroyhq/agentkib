@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -104,4 +104,79 @@ test("rejects a symlink to a registered file without following its target", asyn
     path.join(roots.dataDir, "preferences.json"),
   );
   await assert.rejects(verifyDesktopPersistenceInventory(roots), /preferences\.json/);
+});
+
+const coordinationFiles = [
+  "guard.lock",
+  "owner-9a38bc43-ccbf-4682-91e7-dfd5702041dc.lease",
+  "slots-v1",
+];
+
+test("accepts only the three registered coordination objects in the runtime root", async (t) => {
+  const roots = await fixture(t);
+  const directory = path.join(roots.dataDir, "read-delivery");
+  await mkdir(directory);
+  for (const name of coordinationFiles.slice(0, 2)) {
+    await writeFile(path.join(directory, name), "");
+  }
+  await writeFile(
+    path.join(directory, "slots-v1"),
+    JSON.stringify({
+      version: 1,
+      instance: "9a38bc43-ccbf-4682-91e7-dfd5702041dc",
+      ready: true,
+      slots: Array(64).fill(null),
+    }),
+  );
+  assert.deepEqual(await verifyDesktopPersistenceInventory(roots), {
+    runtime: { files: 3, opaqueDirectories: 0, engineEntries: 0 },
+    profile: { files: 0, opaqueDirectories: 0, engineEntries: 0 },
+  });
+});
+
+test("rejects coordination paths with wrong names, roots, or object types", async (t) => {
+  const roots = await fixture(t);
+  for (const name of ["owner-not-a-uuid.lease", "guard.lock.bak", "slots-v1.tmp"]) {
+    const relative = `read-delivery/${name}`;
+    await file(roots.dataDir, relative);
+    await assert.rejects(verifyDesktopPersistenceInventory(roots), {
+      message: `Unregistered persistence entry runtime/${JSON.stringify(relative)}`,
+    });
+    await rm(path.join(roots.dataDir, relative));
+  }
+  for (const name of [...coordinationFiles, "spare"]) {
+    const relative = `read-delivery/${name}`;
+    await mkdir(path.join(roots.dataDir, relative));
+    await assert.rejects(verifyDesktopPersistenceInventory(roots), {
+      message: `Unregistered persistence entry runtime/${JSON.stringify(relative)}`,
+    });
+    await rm(path.join(roots.dataDir, relative), { recursive: true });
+  }
+  await file(roots.profileDir, "read-delivery/slots-v1");
+  await assert.rejects(verifyDesktopPersistenceInventory(roots), {
+    message: 'Unregistered persistence entry profile/"read-delivery/slots-v1"',
+  });
+});
+
+test("rejects symbolic and hard links at the registered coordination paths", async (t) => {
+  const roots = await fixture(t);
+  const target = path.join(roots.profileDir, "web", "notification-policy.json");
+  await file(roots.profileDir, "web/notification-policy.json");
+  await mkdir(path.join(roots.dataDir, "read-delivery"));
+  for (const name of coordinationFiles) {
+    const relative = `read-delivery/${name}`;
+    const entry = path.join(roots.dataDir, relative);
+    for (const createLink of [symlink, link]) {
+      await createLink(target, entry);
+      await assert.rejects(verifyDesktopPersistenceInventory(roots), {
+        message: `Unregistered persistence entry runtime/${JSON.stringify(relative)}`,
+      });
+      await rm(entry);
+    }
+  }
+  await rm(path.join(roots.dataDir, "read-delivery"), { recursive: true });
+  await symlink(path.dirname(target), path.join(roots.dataDir, "read-delivery"), "dir");
+  await assert.rejects(verifyDesktopPersistenceInventory(roots), {
+    message: 'Unregistered persistence entry runtime/"read-delivery"',
+  });
 });

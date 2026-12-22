@@ -19,6 +19,7 @@ import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
 import type { CodexUsageLimits } from "./usage-limits";
 import type { ManagedCodexState } from "./managed-codex-state";
 import { codexTurnMeta } from "./codex-turn-end";
+import type { HostedCodexQueueRead } from "./codex-native-queue-control";
 
 type DispatchState = Pick<
   ManagedCodexState,
@@ -82,7 +83,7 @@ export class CodexHostQueue {
     target: (id: string) => Target | undefined,
     live: (id: string) => Promise<Record<string, unknown>>,
     send: ConstructorParameters<typeof SerialSessionQueue>[4],
-    changed: (id: string) => void,
+    private readonly changed: (id: string, domains?: string[]) => void,
     options: Options,
     private readonly readNative: (id: string) => Promise<NativeQueue>,
     queuedReports?: ConstructorParameters<typeof SerialSessionQueue>[8],
@@ -109,6 +110,25 @@ export class CodexHostQueue {
     );
   }
 
+  observe(id: string) {
+    const scope = this.serial.scope(id);
+    if (!scope) return;
+    const state = this.serial.stateStore.peek(scope.key, "no-wait");
+    return {
+      scope,
+      boot: state?.bootId,
+      paused: state?.paused,
+      reason: state?.reason,
+      work: state?.work.filter(
+        ({ status }) =>
+          status === "pending" ||
+          status === "claimed" ||
+          status === "dispatched" ||
+          status === "unknown",
+      ),
+    };
+  }
+
   addCapabilities(
     features: Record<string, unknown>,
     id: string,
@@ -117,16 +137,27 @@ export class CodexHostQueue {
   ): void {
     if (live.ownershipReason !== "codex-owner-busy" && this.serial.scope(id))
       Object.assign(features, this.serial.features(id, live, controls));
-    if (this.serial.hasWork(id))
+    if (this.observe(id)?.work?.length)
       features.release = { available: false, reason: REMOTE_ERROR_CODES.hostQueuePending };
   }
 
-  retireIdle(record: ManagedRecord, hasRegisteredLead?: (id: string) => boolean): void {
+  ownershipChanged(id: string): void {
+    // A queue invalidation would also wake the scheduler.
+    try {
+      this.changed(id, ["capabilities", "ownership"]);
+    } catch {
+      // Publication cannot undo a committed lease transition or command receipt.
+      console.warn("AgentKib could not publish a Codex queue ownership change");
+    }
+  }
+
+  retireIdle(record: ManagedRecord, hasRegisteredLead?: (id: string) => boolean): boolean {
     persistIdleCodexRetirement(
       this.serial.stateStore.dataDir,
       record,
       (id) => this.serial.hasWork(id) || hasRegisteredLead?.(id) === true,
     );
+    return record.released;
   }
 
   async scheduleList<T extends { sessionId: string }>(ownerWait: () => T[]) {
@@ -141,17 +172,36 @@ export class CodexHostQueue {
     ];
   }
 
-  async list(id: string, limit = 100, noNativeQueue: boolean, quotaHeld: () => boolean) {
-    const native = noNativeQueue ? { data: [], complete: true } : await this.#nativeQueue(id);
-    const host = this.serial.list(id);
-    const data = [...visibleNativeRows(native, host.data), ...host.data];
+  readPlan(
+    id: string,
+    limit: number | undefined,
+    runner: Parameters<typeof hostQueueMode>[0] | undefined,
+    quotaHeld: () => boolean,
+  ): HostedCodexQueueRead | undefined {
+    const scope = this.serial.scope(id);
+    if (!scope) return;
+    const noNativeQueue = !!runner && hostQueueMode(runner) === "no-native-queue";
     return {
-      ...host,
-      ...(quotaHeld() &&
-        (!host.paused || host.reason === "cancelled") && { paused: true, reason: "usage-limit" }),
-      data: data.slice(0, limit),
-      complete: native.complete && data.length <= limit,
-      nextCursor: null,
+      scope,
+      list: async (readNative) => {
+        const host = this.serial.list(id, 100, scope);
+        const held = quotaHeld();
+        const native = noNativeQueue
+          ? { data: [], complete: true }
+          : await readNative().catch(() => ({ data: [], complete: false }));
+        const data = [...visibleNativeRows(native, host.data), ...host.data];
+        return {
+          ...host,
+          ...(held &&
+            (!host.paused || host.reason === "cancelled") && {
+              paused: true,
+              reason: "usage-limit",
+            }),
+          data: data.slice(0, limit ?? 100),
+          complete: native.complete && data.length <= (limit ?? 100),
+          nextCursor: null,
+        };
+      },
     };
   }
 

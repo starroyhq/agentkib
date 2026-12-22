@@ -5,6 +5,8 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { ScopeWorkspace } from "@agentkib/runtime-protocol";
 import { canonicalize, isDirectory, isProbeWorkspace, pathIdentity } from "./paths";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
+import { queueReadFactsChanged } from "./sessions/queue-read-world";
+import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import {
   compareTimes,
   compareUtf8,
@@ -34,6 +36,7 @@ export class WorkspaceStore {
   constructor(
     readonly database: DatabaseSync,
     private readonly onRegistryChanged?: (removed: boolean) => void,
+    private readonly dataDir?: string,
   ) {}
 
   registrations({ unambiguous = false } = {}): ScopeWorkspace[] {
@@ -452,20 +455,19 @@ export class WorkspaceStore {
     return this.database.prepare(sql).run(...params).changes;
   }
   #writeRegistry<T>(operation: () => T, removed?: (value: T) => boolean): T {
-    const result = this.#transaction(operation);
-    this.onRegistryChanged?.(removed?.(result) ?? false);
-    return result;
-  }
-  #transaction<T>(operation: () => T): T {
     beginSqliteWrite(this.database, "shared-store");
+    let result: T;
     try {
-      const result = operation();
-      this.database.exec("COMMIT");
-      return result;
+      result = operation();
+      commitReadDeliveryFacts(this.database, this.dataDir, () => {
+        if (this.dataDir) queueReadFactsChanged(this.dataDir, "registry");
+      });
     } catch (error) {
-      this.database.exec("ROLLBACK");
+      if (this.database.isTransaction) this.database.exec("ROLLBACK");
       throw error;
     }
+    this.onRegistryChanged?.(removed?.(result) ?? false);
+    return result;
   }
 }
 

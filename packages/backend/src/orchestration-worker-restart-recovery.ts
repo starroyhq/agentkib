@@ -1,3 +1,5 @@
+import { queueReadFactsChanged } from "./sessions/queue-read-world";
+import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import {
   beginManagedLedgerWrite,
   notifyManagedCommandResolution,
@@ -221,7 +223,9 @@ export function retireWorkerRestartLease(
           `${prepared || settled === "not-dispatched" ? "DELETE FROM orchestration_worker_restarts" : "UPDATE orchestration_worker_restarts SET pending=0"} WHERE request_id=? AND session_id=? AND device_id=? AND pending=1`,
         )
         .run(...args);
-    database.exec("COMMIT");
+    commitReadDeliveryFacts(database, dataDir, () =>
+      queueReadFactsChanged(dataDir, "ledger", [sessionId]),
+    );
     notifyManagedCommandResolution(dataDir, requestId);
     return true;
   } finally {

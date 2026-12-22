@@ -127,8 +127,7 @@ async function fixture(mode: "hash" | "cli" | "crash") {
   for (const name of await fs.readdir("dist-electron"))
     if (name.startsWith("backend") && name.endsWith(".cjs"))
       await fs.copyFile(path.join("dist-electron", name), path.join(dist, name));
-  if (process.platform === "win32")
-    await fs.cp("dist-electron/native", path.join(dist, "native"), { recursive: true });
+  await fs.cp("dist-electron/native", path.join(dist, "native"), { recursive: true });
   const marker = path.join(root, "entered"),
     attempts = path.join(root, "attempts");
   await fs.rename(path.join(dist, "backend-handoff-read.cjs"), path.join(dist, "read-real.cjs"));

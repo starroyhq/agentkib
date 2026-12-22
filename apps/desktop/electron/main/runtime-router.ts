@@ -5,6 +5,11 @@ import {
   LOCAL_RUNTIME_PRESENCE,
 } from "@agentkib/backend/local-runtime-ipc";
 import {
+  READ_DELIVERY_CANCEL,
+  READ_DELIVERY_PREPARE,
+  READ_DELIVERY_READ,
+} from "@agentkib/backend/read-delivery-ipc";
+import {
   BACKEND_INITIALIZE,
   TYPESCRIPT_READ_METHODS,
   TYPESCRIPT_PREFERENCE_METHODS,
@@ -245,7 +250,10 @@ export class RuntimeRouter extends EventEmitter implements RuntimeHost {
       method === RUNTIME_METHODS.quitWorkList ||
       method === RUNTIME_METHODS.quitWorkResume ||
       method === LOCAL_RUNTIME_PRESENCE ||
-      method === LOCAL_RUNTIME_AGENT_ACCOUNT
+      method === LOCAL_RUNTIME_AGENT_ACCOUNT ||
+      method === READ_DELIVERY_READ ||
+      method === READ_DELIVERY_PREPARE ||
+      method === READ_DELIVERY_CANCEL
     )
       return this.typescript.request<TResult>(method, params);
     if (method === NATIVE_CONTEXT) return this.typescript.request<TResult>(method, params);

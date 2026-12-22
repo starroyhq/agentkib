@@ -91,6 +91,16 @@ import type {
   WorkspacePlan,
 } from "../../../packages/backend/src/workspaces";
 
+import {
+  consumeReadDelivery,
+  type ReadDeliveryTicket,
+} from "@agentkib/backend/read-delivery-coordination";
+import {
+  READ_DELIVERY_PREPARE,
+  READ_DELIVERY_READ,
+  type ReadDeliveryReply,
+} from "@agentkib/backend/read-delivery-ipc";
+
 const cleanups: Array<() => void | Promise<void>> = [];
 const APP_VERSION = "1.0.0";
 const NEXT_APP_VERSION = "1.1.0";
@@ -379,6 +389,51 @@ it.skipIf(process.platform !== "darwin")(
     await cold.close();
   },
 );
+
+it("binds prepared Codex queue reads to their admitted runtime connection", async () => {
+  const setup = await fixture();
+  const upstream = {
+    host: {
+      target: "codex",
+      request: {
+        operation: "queue-list",
+        sessionId: "indexed-owner-wait",
+        ownerWaitOnly: true,
+      },
+    },
+  };
+  const unadmitted = await setup.connect();
+  await expect(unadmitted.request(READ_DELIVERY_READ, upstream)).rejects.toThrow(
+    "Local runtime is unavailable for this client",
+  );
+  const owner = await setup.attach("queue-reader");
+  const other = await setup.attach("other-queue-reader");
+  await expect(
+    owner.request(READ_DELIVERY_READ, {
+      host: { request: { operation: "queue-add", sessionId: "s", text: "fixture text" } },
+    }),
+  ).rejects.toThrow("invalid-request");
+
+  const pending = await owner.request<ReadDeliveryReply<unknown>>(READ_DELIVERY_READ, upstream);
+  expect(pending.result).toEqual({ data: [], complete: true, nextCursor: null });
+  const candidate = pending.candidate;
+  expect(candidate).toBeDefined();
+  const binding = "a".repeat(43);
+  const attempt = { candidate: candidate!.id, binding };
+  await expect(other.request(READ_DELIVERY_PREPARE, attempt)).rejects.toThrow(
+    REMOTE_ERROR_CODES.sessionUnavailable,
+  );
+  const ticket = await owner.request<ReadDeliveryTicket>(READ_DELIVERY_PREPARE, attempt);
+  expect(ticket.instance).toBe(candidate!.instance);
+  const handoff = vi.fn(() => pending.result);
+  expect(consumeReadDelivery(setup.dataDir, candidate!.instance, ticket, binding, handoff)).toEqual(
+    pending.result,
+  );
+  expect(() =>
+    consumeReadDelivery(setup.dataDir, candidate!.instance, ticket, binding, handoff),
+  ).toThrow();
+  expect(handoff).toHaveBeenCalledTimes(1);
+});
 
 it("limits provider account actions to the admitted desktop socket and fixed inputs", async () => {
   const setup = await fixture();

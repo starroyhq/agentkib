@@ -11,6 +11,9 @@ import {
 import path from "node:path";
 import { restrictRemotePath } from "./remote-tls";
 import { codexAttributionChanged } from "./scope-versions";
+import { queueReadFactsChanged } from "./sessions/queue-read-world";
+import { notifyManagedCommandResolution } from "./sessions/managed-command-resolutions";
+import { commitReadDeliveryFacts, writeReadDeliveryFacts } from "./sessions/read-delivery-write";
 import { beginSqliteWrite, sqliteLockFailure } from "./sqlite-lock-timing";
 import { projectCodexControlAck } from "./agents/codex/control-reasons";
 import { capturePersonStop } from "./sessions/person-stop";
@@ -30,29 +33,10 @@ import {
   ageManagedReceipts,
 } from "./sessions/managed-receipt-retention";
 
-const resolutionListeners = new Map<string, Set<(requestId: string) => void>>();
-
-export function observeManagedCommandResolutions(
-  dataDir: string,
-  listener: (requestId: string) => void,
-): () => void {
-  const listeners = resolutionListeners.get(dataDir) ?? new Set();
-  listeners.add(listener);
-  resolutionListeners.set(dataDir, listeners);
-  return () => {
-    listeners.delete(listener);
-    if (!listeners.size && resolutionListeners.get(dataDir) === listeners)
-      resolutionListeners.delete(dataDir);
-  };
-}
-
-export function notifyManagedCommandResolution(dataDir: string, requestId: string): void {
-  if (!resolutionListeners.has(dataDir)) return;
-  // Reconciliation reads the committed receipt outside of the command's write stack.
-  queueMicrotask(() => {
-    for (const listener of resolutionListeners.get(dataDir) ?? []) listener(requestId);
-  });
-}
+export {
+  notifyManagedCommandResolution,
+  observeManagedCommandResolutions,
+} from "./sessions/managed-command-resolutions";
 
 export function beginManagedLedgerWrite(database: DatabaseSync): void {
   beginSqliteWrite(database, "managed-ledger");
@@ -310,9 +294,9 @@ export function withManagedLedgerReader<T>(
 export function readManagedRecord(
   dataDir: string,
   sessionId: string,
-  scope?: "catalog",
+  scope?: "catalog" | "no-wait",
 ): Record<string, unknown> | null {
-  const database = openManagedLedgerForRead(dataDir);
+  const database = openManagedLedgerForRead(dataDir, scope === "no-wait" ? scope : undefined);
   if (!database) return null;
   try {
     const row = (
@@ -458,12 +442,12 @@ export function saveManagedRecord(dataDir: string, record: Record<string, unknow
   if (!database) throw new Error("session-unavailable");
   try {
     const activity = hasManagedActivity(database);
-    if (activity) beginManagedLedgerWrite(database);
+    beginManagedLedgerWrite(database);
     const previous = upsertManagedRecord(database, id, record);
-    if (activity) {
-      retireCodexActivity(database, dataDir, previous, record);
-      database.exec("COMMIT");
-    }
+    if (activity) retireCodexActivity(database, dataDir, previous, record);
+    commitReadDeliveryFacts(database, dataDir, () =>
+      queueReadFactsChanged(dataDir, "ledger", [id]),
+    );
     if (managedAttributionChanged(previous, record))
       changedManagedScope(dataDir, id, nativeIdFromStoredRecord(previous), record.native_id);
   } catch (error) {
@@ -491,8 +475,12 @@ export function deleteManagedSessionRecord(dataDir: string, sessionId: string): 
       .prepare("DELETE FROM managed_sessions WHERE id=? RETURNING record")
       .get(sessionId);
     retireCodexActivity(database, dataDir, deleted?.record);
-    database.exec("COMMIT");
-    if (deleted) changedManagedScope(dataDir, sessionId, nativeIdFromStoredRecord(deleted.record));
+    commitReadDeliveryFacts(database, dataDir, () => {
+      if (deleted) queueReadFactsChanged(dataDir, "ledger", [sessionId]);
+    });
+    if (deleted) {
+      changedManagedScope(dataDir, sessionId, nativeIdFromStoredRecord(deleted.record));
+    }
   } catch (error) {
     if (database.isTransaction) database.exec("ROLLBACK");
     throw error;
@@ -511,15 +499,20 @@ export function saveManagedUsageLimit(
   sessionId: string,
   limit: Record<string, unknown> | null,
   savedAt = Date.now(),
+  publish?: () => void,
 ): void {
   // Nothing to clear in a ledger that was never written.
-  if (!limit && !existsSync(path.join(dataDir, "codex-managed", "executions.sqlite"))) return;
+  if (!limit && !existsSync(path.join(dataDir, "codex-managed", "executions.sqlite"))) {
+    if (publish) writeReadDeliveryFacts(dataDir, publish);
+    return;
+  }
   const database = openManagedLedger(dataDir, true);
   if (!database) throw new Error("session-unavailable");
   try {
     database.exec(
       "CREATE TABLE IF NOT EXISTS managed_usage_limits(session_id TEXT PRIMARY KEY, record TEXT NOT NULL, saved_at INTEGER NOT NULL)",
     );
+    if (publish) beginManagedLedgerWrite(database);
     if (limit)
       database
         .prepare(
@@ -527,6 +520,7 @@ export function saveManagedUsageLimit(
         )
         .run(sessionId, JSON.stringify(limit), savedAt);
     else database.prepare("DELETE FROM managed_usage_limits WHERE session_id=?").run(sessionId);
+    if (publish) commitReadDeliveryFacts(database, dataDir, publish);
   } finally {
     database.close();
   }
@@ -536,8 +530,9 @@ export function saveManagedUsageLimit(
 export function readManagedUsageLimit(
   dataDir: string,
   sessionId: string,
+  mode?: "no-wait",
 ): { limit: Record<string, unknown>; savedAt: number } | null {
-  const database = openManagedLedgerForRead(dataDir);
+  const database = openManagedLedgerForRead(dataDir, mode);
   if (!database) return null;
   try {
     if (!hasLedgerTable(database, "managed_usage_limits")) return null;
@@ -759,7 +754,9 @@ export function deleteManagedSessions(dataDir: string, ids: readonly string[]): 
       deleteReports?.run(id);
       deleteBindings?.run(id);
     }
-    database.exec("COMMIT");
+    commitReadDeliveryFacts(database, dataDir, () =>
+      queueReadFactsChanged(dataDir, "ledger", sessions),
+    );
     if (sessions.length) codexAttributionChanged(dataDir, { sessions, nativeIds });
   } catch (error) {
     try {
@@ -799,7 +796,15 @@ export function dispatchManagedCommand(dataDir: string, requestId: string): void
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
+    beginManagedLedgerWrite(database);
     dispatchManagedCommandInTransaction(database, requestId);
+    const session = database
+      .prepare("SELECT session_id FROM managed_commands WHERE request_id=?")
+      .get(requestId);
+    commitReadDeliveryFacts(database, dataDir, () => {
+      if (typeof session?.session_id === "string")
+        queueReadFactsChanged(dataDir, "ledger", [session.session_id]);
+    });
   } finally {
     database.close();
   }
@@ -905,9 +910,13 @@ export function finishManagedCommand(
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
+    beginManagedLedgerWrite(database);
     const { changes } = database
       .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
       .run(JSON.stringify(result), requestId);
+    commitReadDeliveryFacts(database, dataDir, () => {
+      if (changes) queueReadFactsChanged(dataDir, "ledger");
+    });
     if (changes && result.controlOutcome !== "unknown")
       notifyManagedCommandResolution(dataDir, requestId);
   } finally {
@@ -947,7 +956,9 @@ export function saveManagedSettingsReceipt(
     const previous = upsertManagedRecord(database, record.id, record);
     if (record.released === true) retireCodexActivity(database, dataDir, previous, record);
     resolvePreparedManagedCommand(database, record.id, { requestId, result });
-    database.exec("COMMIT");
+    commitReadDeliveryFacts(database, dataDir, () =>
+      queueReadFactsChanged(dataDir, "ledger", [record.id]),
+    );
     if (managedAttributionChanged(previous, record))
       changedManagedScope(dataDir, record.id, nativeIdFromStoredRecord(previous), record.native_id);
   } catch (error) {
@@ -999,7 +1010,9 @@ export function observeManagedCommandCompletion(
         .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
         .run(JSON.stringify(completed), row.request_id);
     }
-    database.exec("COMMIT");
+    commitReadDeliveryFacts(database, dataDir, () =>
+      queueReadFactsChanged(dataDir, "ledger", [sessionId]),
+    );
   } catch (error) {
     try {
       database.exec("ROLLBACK");
@@ -1012,16 +1025,25 @@ export function observeManagedCommandCompletion(
   }
 }
 
-export function managedSessionHasUnknownCommands(dataDir: string, sessionId: string): boolean {
-  return managedSessionHasCommand(dataDir, sessionId, false);
+export function managedSessionHasUnknownCommands(
+  dataDir: string,
+  sessionId: string,
+  mode?: "no-wait",
+): boolean {
+  return managedSessionHasCommand(dataDir, sessionId, false, mode);
 }
 
 export function managedSessionHasPendingCommands(dataDir: string, sessionId: string): boolean {
   return managedSessionHasCommand(dataDir, sessionId, true);
 }
 
-function managedSessionHasCommand(dataDir: string, sessionId: string, includePrepared: boolean) {
-  const database = openManagedLedgerForRead(dataDir);
+function managedSessionHasCommand(
+  dataDir: string,
+  sessionId: string,
+  includePrepared: boolean,
+  mode?: "no-wait",
+) {
+  const database = openManagedLedgerForRead(dataDir, mode);
   if (!database) return false;
   try {
     if (!hasLedgerTable(database, "managed_commands")) return false;
@@ -1362,7 +1384,9 @@ export function persistManagedSnapshot(
     const activityChanged =
       activity && writeCodexSnapshotActivity(database, dataDir, record, activity, inputSequence);
     if (receipt) resolvePreparedManagedCommand(database, expected.id, receipt);
-    database.exec("COMMIT");
+    commitReadDeliveryFacts(database, dataDir, () =>
+      queueReadFactsChanged(dataDir, "ledger", [expected.id]),
+    );
     if (activityChanged) {
       try {
         activity.notify?.();

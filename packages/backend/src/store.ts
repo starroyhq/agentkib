@@ -13,6 +13,7 @@ import { timestamp as parseTimestamp } from "./timestamps";
 import { migrateSharedSchema } from "./store-migrations";
 import { newlyIndexedCodexChangesScope } from "./agents/codex/indexed-scope-change";
 import { isDirectory } from "./paths";
+import { queueReadFactsChanged } from "./sessions/queue-read-world";
 
 export const SHARED_SCHEMA_VERSION = 15;
 type Row = Record<string, unknown>;
@@ -67,18 +68,20 @@ export class BackendStore {
           `TypeScript backend requires shared database schema ${SHARED_SCHEMA_VERSION}; received ${String(row?.value)}`,
         );
       }
-      this.workspaces = new WorkspaceStore(this.#database, onWorkspaceRegistryChanged);
-      this.sql = new Sql(this.#database);
+      const dataDir = databasePath === ":memory:" ? undefined : path.dirname(databasePath);
+      this.workspaces = new WorkspaceStore(this.#database, onWorkspaceRegistryChanged, dataDir);
+      this.sql = new Sql(this.#database, dataDir);
       this.catalog = new Catalog(this.sql);
       this.insights = new Insights(this.sql);
       this.sessions = new SessionStore(
         this.sql,
         (id) => this.workspacePath(id),
         onSessionAttributionChanged,
-        onSessionAttributionChanged && databasePath !== ":memory:"
+        onSessionAttributionChanged && dataDir
           ? (workspace, candidates) =>
-              newlyIndexedCodexChangesScope(path.dirname(databasePath), this, workspace, candidates)
+              newlyIndexedCodexChangesScope(dataDir, this, workspace, candidates)
           : undefined,
+        dataDir ? (ids) => queueReadFactsChanged(dataDir, "index", ids) : undefined,
       );
     } catch (error) {
       this.#database.close();

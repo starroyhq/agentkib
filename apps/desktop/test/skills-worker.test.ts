@@ -359,10 +359,9 @@ async function backend(directory: string, workerPatch: string) {
   for (const entry of await fs.readdir(path.dirname(built)))
     if (entry.endsWith(".cjs") && entry.startsWith("backend"))
       await fs.copyFile(path.join(path.dirname(built), entry), path.join(dist, entry));
-  if (process.platform === "win32")
-    await fs.cp(path.join(path.dirname(built), "native"), path.join(dist, "native"), {
-      recursive: true,
-    });
+  await fs.cp(path.join(path.dirname(built), "native"), path.join(dist, "native"), {
+    recursive: true,
+  });
   await fs.rename(path.join(dist, "backend-skills.cjs"), path.join(dist, "skills-real.cjs"));
   await fs.writeFile(
     path.join(dist, "backend-skills.cjs"),

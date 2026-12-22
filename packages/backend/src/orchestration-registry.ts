@@ -1,3 +1,5 @@
+import { queueReadFactsChanged } from "./sessions/queue-read-world";
+import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import {
   invalidateLeadReadAuthority,
   leadReadAuthority,
@@ -373,8 +375,10 @@ export class LeadRegistry {
         this.recordsActivationWork && stored ? activationReportKeys(stored.lead) : undefined;
       const previousLanes = stored?.lead.lanes.slice() ?? [];
       const settled: string[] = [];
+      const withdrawn = new Set<string>();
       let trimmed = 0;
       const withdraw = (lane: Lane) => {
+        withdrawn.add(lane.sessionId);
         const tasks = withdrawWorkerQueue(database, sessionId, lane);
         for (const task of tasks) {
           settled.push(task.origin);
@@ -434,7 +438,9 @@ export class LeadRegistry {
           );
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
-      database.exec("COMMIT");
+      commitReadDeliveryFacts(database, this.dataDir, () => {
+        if (withdrawn.size) queueReadFactsChanged(this.dataDir, "queue", [...withdrawn]);
+      });
       if (leadReadAuthority(lead) !== previousReadAuthority)
         invalidateLeadReadAuthority(this.dataDir, sessionId);
       publishRoleChanges(this.dataDir, previousRoles, roleSnapshot(lead));

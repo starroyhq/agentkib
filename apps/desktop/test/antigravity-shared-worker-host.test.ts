@@ -10904,6 +10904,16 @@ const queueOriginSuccessors = [
   { first: "reject and replace", source: "unlinked v8" },
   { first: "reject and replace", source: "historical v4" },
   { first: "reject twice", source: "historical fork" },
+  { first: "reject twice", source: "historical fork without role" },
+  { first: "reject twice", source: "historical fork foreign role" },
+  { first: "reject twice", source: "historical fork referenced by another item" },
+  { first: "reject and replace", source: "historical v4 with earlier peer edit" },
+  { first: "reject and replace", source: "historical v4 with earlier local edit" },
+  {
+    first: "reject and replace",
+    source: "historical v4 with earlier peer edit and foreign refusal",
+  },
+  { first: "reject and replace", source: "current v8 with earlier peer edit" },
   { first: "reject twice", source: "user v7" },
   { first: "edit", source: "healthy" },
   { first: "edit", source: "missing edit" },
@@ -10981,6 +10991,23 @@ it.each(
   expect((await offer())?.next?.requestId).toBe(entry.requestId);
   const starting = read();
   const rejectedIds: string[] = [];
+  const editedBeforeReplacement = source.includes("with earlier");
+  if (editedBeforeReplacement) {
+    const originalDevice = source.includes("peer edit") ? randomUUID() : deviceId;
+    expect(
+      await control("queue-update", randomUUID(), {
+        queuedSubmissionId: entry.id,
+        text: "Interim",
+        deviceId: originalDevice,
+      }),
+    ).toMatchObject({ accepted: true });
+    expect(
+      await control("queue-update", edit, {
+        queuedSubmissionId: entry.id,
+        text: "Edited",
+      }),
+    ).toMatchObject({ accepted: true });
+  }
   if (first === "edit") {
     const updated = await control("queue-update", edit, {
       queuedSubmissionId: entry.id,
@@ -11013,8 +11040,8 @@ it.each(
       }
       expect(read().work[0]).toMatchObject({
         id: entry.id,
-        originRequestId: origin,
-        input: "Original",
+        originRequestId: editedBeforeReplacement ? edit : origin,
+        input: editedBeforeReplacement ? "Edited" : "Original",
         status: "pending",
       });
       expect(rejectedIds).not.toContain(read().work[0].requestId);
@@ -11040,6 +11067,12 @@ it.each(
     "unlinked v8": "8",
     "historical v4": "4",
     "historical fork": "4",
+    "historical fork without role": "4",
+    "historical fork foreign role": "4",
+    "historical fork referenced by another item": "4",
+    "historical v4 with earlier peer edit": "4",
+    "historical v4 with earlier local edit": "4",
+    "historical v4 with earlier peer edit and foreign refusal": "4",
   } as const;
   if (hasCompetitor) {
     const peer = (await control("queue-add", competitor, { text: "Independent input" }))
@@ -11069,9 +11102,37 @@ it.each(
         .run(attempt, entry.id).changes,
     ).toBe(1);
   }
+  if (source === "historical fork referenced by another item") {
+    expect(await control("queue-add", competitor, { text: "Independent input" })).toMatchObject({
+      accepted: true,
+    });
+    const derived = rejectedIds[1]!;
+    expect(db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(derived).changes).toBe(
+      1,
+    );
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET result=json_set(result,'$.queuedSubmission.requestId',?) WHERE request_id=?",
+        )
+        .run(derived, competitor).changes,
+    ).toBe(1);
+  }
   const next = read();
   const current = next.work[0];
   const corruptions = {
+    "historical fork without role": [
+      "UPDATE managed_commands SET evidence=json_remove(evidence,'$.operation') WHERE request_id=?",
+      rejectedIds[1]!,
+    ],
+    "historical fork foreign role": [
+      "UPDATE managed_commands SET evidence=json_set(evidence,'$.operation','queue-add') WHERE request_id=?",
+      rejectedIds[1]!,
+    ],
+    "historical v4 with earlier peer edit and foreign refusal": [
+      "UPDATE managed_commands SET device_id='another-device' WHERE request_id=?",
+      entry.requestId,
+    ],
     "missing predecessor": ["DELETE FROM managed_commands WHERE request_id=?", entry.requestId],
     "missing middle": ["DELETE FROM managed_commands WHERE request_id=?", rejectedIds[1]!],
     "reclaim missing middle": ["DELETE FROM managed_commands WHERE request_id=?", rejectedIds[1]!],
@@ -11116,7 +11177,11 @@ it.each(
   }
   const previouslyObservedIds = [origin, edit, competitor, ...rejectedIds];
   const receipts = previouslyObservedIds.map(command);
-  const healthy = source === "healthy" || source === "historical v4" || source === "user v7";
+  const healthy =
+    source === "healthy" ||
+    source === "historical v4" ||
+    source === "user v7" ||
+    (editedBeforeReplacement && !source.endsWith("foreign refusal"));
   if (!process.env.NO_DIAG) {
     const diagnosis = (requestId?: string) =>
       readAntigravityUpgradeBlockers(
@@ -11128,9 +11193,15 @@ it.each(
     const before = diagnosis();
     const blockerCount = healthy
       ? 0
-      : hasCompetitor || source === "wrong edit device" || source === "wrong edit scope"
-        ? 2
-        : 1;
+      : source.endsWith("foreign refusal")
+        ? 4
+        : hasCompetitor ||
+            source === "wrong edit device" ||
+            source === "wrong edit scope" ||
+            source === "historical fork foreign role" ||
+            source === "historical fork referenced by another item"
+          ? 2
+          : 1;
     expect.soft(before.blockers).toHaveLength(blockerCount);
     // A poisoned admission can be hidden from this device, but its refusal still applies.
     if (source !== "wrong device" && source !== "wrong edit device" && source !== "missing edit")
@@ -11143,6 +11214,11 @@ it.each(
     expect((await offer())?.next?.requestId).toBe(current.requestId);
     expect((await prepareAndSend()).accepted).toBe(true);
     await f.finishTurn(sessionId);
+    expect(
+      f.writes.slice(frames).find(({ method }) => method === "session/prompt")?.params?.prompt,
+    ).toMatchObject([
+      { text: editedBeforeReplacement || first === "edit" ? "Edited" : "Original" },
+    ]);
     expect(read().work[0]).toMatchObject({
       id: entry.id,
       requestId: current.requestId,

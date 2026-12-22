@@ -43,6 +43,7 @@ type Association = {
   session: string;
 };
 type LineageAnchor = {
+  source: "admission" | "edit";
   item: string;
   attempt: string;
   device: string;
@@ -83,6 +84,15 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
   const terminals = new Map<string, Set<string>>();
   const historyTerminals = new Map<string, Set<string>>();
   const anchors: LineageAnchor[] = [];
+  const admissionDevices = new Map<string, Set<string>>();
+  const ownerKey = (item: string, scope: LineageAnchor["scope"]) =>
+    JSON.stringify([item, scope.sessionId, scope.workspaceId, scope.executionMode]);
+  const rememberAdmission = (item: string, scope: LineageAnchor["scope"], device: string) => {
+    const key = ownerKey(item, scope);
+    const devices = admissionDevices.get(key) ?? new Set<string>();
+    devices.add(device);
+    admissionDevices.set(key, devices);
+  };
   const lineageIds = new Set<string>();
   const withdrawals = new Map<string, Withdrawal[]>();
   const submissions = new Map<string, string[]>();
@@ -175,20 +185,23 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
         typeof copy.device === "string" &&
         typeof copy.workspace === "string"
       ) {
+        const ownerScope = {
+          sessionId: session,
+          workspaceId: copy.workspace,
+          executionMode: "dsh-follower",
+        };
+        if (binding === "P") rememberAdmission(item, ownerScope, copy.device);
         const attempt = dshQueueDispatchAnchor(item, origin);
         // A recomputable first host ID is only live on modern rows. Historical v4
         // rows are owned through their actual item or saved editing receipts.
         if (terminals.get(item)?.has(attempt) || readClaim.get(attempt)) {
           connect(item, [], undefined, attempt, "P", session);
           anchors.push({
+            source: "admission",
             item,
             attempt,
             device: copy.device,
-            scope: {
-              sessionId: session,
-              workspaceId: copy.workspace,
-              executionMode: "dsh-follower",
-            },
+            scope: ownerScope,
           });
         }
       }
@@ -284,20 +297,24 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
       typeof evidence?.workspaceId === "string" &&
       typeof evidence.executionMode === "string"
     ) {
+      const anchorScope = {
+        sessionId: row.session_id,
+        workspaceId: evidence.workspaceId,
+        executionMode: evidence.executionMode,
+      };
+      if (identity === "P" && !edit) rememberAdmission(stableId, anchorScope, row.device_id);
       anchors.push({
+        source: edit ? "edit" : "admission",
         item: stableId,
         attempt,
         device: row.device_id,
-        scope: {
-          sessionId: row.session_id,
-          workspaceId: evidence.workspaceId,
-          executionMode: evidence.executionMode,
-        },
+        scope: anchorScope,
       });
     }
   }
 
-  for (const { item, attempt, device, scope: anchorScope } of anchors) {
+  const recordedIds = new Set(edges.keys());
+  for (const { item, attempt, device, source, scope: anchorScope } of anchors) {
     const current = terminals.get(item);
     const historical = historyTerminals.get(item);
     const ends = current ?? historical;
@@ -310,21 +327,36 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
         : undefined;
     // A v4 link is known only when its terminal is anchored by a current item or withdrawal.
     // Otherwise a retired attempt can grow a v8 edge only by consuming a stored refusal.
-    const complete = walkDispatchLineage(
-      db,
-      item,
-      attempt,
-      target,
-      anchorScope,
-      device,
-      (predecessor, successor) => {
-        lineageIds.add(predecessor);
-        lineageIds.add(successor);
-        connect(item, [predecessor], undefined, successor, "P", anchorScope.sessionId, predecessor);
-      },
-      undefined,
-      !!ends,
-    );
+    // An edit identifies an item and suffix. The admitting device still owns dispatch.
+    const owners = admissionDevices.get(ownerKey(item, anchorScope));
+    const dispatchDevice =
+      source === "admission" ? device : owners?.size === 1 ? [...owners][0] : undefined;
+    const complete =
+      dispatchDevice !== undefined &&
+      walkDispatchLineage(
+        db,
+        item,
+        attempt,
+        target,
+        anchorScope,
+        dispatchDevice,
+        (predecessor, successor) => {
+          lineageIds.add(predecessor);
+          lineageIds.add(successor);
+          connect(
+            item,
+            [predecessor],
+            undefined,
+            successor,
+            "P",
+            anchorScope.sessionId,
+            predecessor,
+          );
+        },
+        undefined,
+        !!ends,
+        (requestId) => recordedIds.has(requestId),
+      );
     if (target?.[14] === "4" && !complete)
       connect(item, [target], undefined, undefined, "M", anchorScope.sessionId);
   }

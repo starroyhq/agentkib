@@ -5410,6 +5410,7 @@ const queueTopologySources = [
   "missing origin",
   "denied origin",
   "unknown origin",
+  "mismatched edit scope",
   "peer uses tail attempt",
   "peer links tail to head",
 ] as const;
@@ -5450,6 +5451,24 @@ it.each(
     db.prepare(
       "UPDATE managed_commands SET evidence=json_set(evidence,'$.controlOutcome','unknown') WHERE request_id=?",
     ).run(tail.origin);
+  } else if (source === "mismatched edit scope") {
+    const edit = randomUUID();
+    expect(
+      (
+        await control("queue-update", {
+          requestId: edit,
+          queuedSubmissionId: tail.id,
+          text: "Tail",
+        })
+      ).accepted,
+    ).toBe(true);
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET result=json_set(result,'$.sessionId','different-session') WHERE request_id=?",
+        )
+        .run(edit).changes,
+    ).toBe(1);
   } else if (source !== "coherent") {
     const other = randomUUID();
     persistScheduledClaimFixture(

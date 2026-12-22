@@ -212,7 +212,6 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     )
       continue;
     if (!isHostQueueReceipt(evidence, result)) continue;
-    if (edit && result?.sessionId != null && result.sessionId !== row.session_id) continue;
     const origin = !edit ? row.request_id : undefined;
     const resultAcceptance = admissionEvidence(row.result_flag);
     const privateAcceptance = admissionEvidence(row.evidence_flag);

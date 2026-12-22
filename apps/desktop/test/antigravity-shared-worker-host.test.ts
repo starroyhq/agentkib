@@ -6747,7 +6747,7 @@ it.each([
   },
 );
 
-it.each(["edited and retried", "withdrawn and reopened"] as const)(
+it.each(["edited and retried", "withdrawn and reopened", "refused before registration"] as const)(
   "keeps personal enqueue receipts local after the queue item is %s",
   async (scenario) => {
     const f = fixture();
@@ -6833,15 +6833,26 @@ it.each(["edited and retried", "withdrawn and reopened"] as const)(
         }),
       };
     };
-    const refuse = vi
-      .spyOn(AntigravityManagedRunner.prototype, "send")
-      .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
+    const refuse =
+      scenario === "refused before registration"
+        ? vi
+            .spyOn(f.web.antigravitySessionProvider(), "control")
+            .mockImplementationOnce(async () => ({
+              accepted: false,
+              completed: false,
+              controlOutcome: "not-dispatched",
+              reason: "operation-busy",
+            }))
+        : vi
+            .spyOn(AntigravityManagedRunner.prototype, "send")
+            .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
     const refused = await dispatch();
     refuse.mockRestore();
     expect(refused.requestId).toBe(initial?.requestId);
     expect(refused.reply).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
     expect(f.writes).toHaveLength(writes);
     const firstReceipt = read(refused.requestId);
+    expect(firstReceipt).toMatchObject({ phase: "resolved" });
     const sent = await dispatch();
     expect(sent.requestId).not.toBe(refused.requestId);
     expect(sent.reply).toMatchObject({ accepted: true });

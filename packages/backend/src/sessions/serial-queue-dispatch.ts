@@ -7,11 +7,17 @@ import { isDeepStrictEqual } from "node:util";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import {
+  personalQueueClaim,
   serialPersonalQueueIsVerified,
   type PersonalQueueScope,
 } from "./personal-queue-attempt-facts";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
-import { controlReceiptFingerprint, stableDshWireValue, stableJson } from "./control-receipts";
+import {
+  controlReceiptFingerprint,
+  finishControlReceiptInTransaction,
+  stableDshWireValue,
+  stableJson,
+} from "./control-receipts";
 import {
   controlAttemptResult,
   hasControlAcceptanceCounterevidence,
@@ -252,14 +258,10 @@ function belongsToScheduledSend(
   request: ScheduledSend,
   scope: ControlAttemptScope,
 ): evidence is Record<string, unknown> {
-  const encoded =
-    scope.executionMode === "dsh-follower"
-      ? stableDshWireValue({ ...request, runtimeBootId: undefined })
-      : stableJson(request);
   return (
     row.session_id === request.sessionId &&
     row.device_id === request.deviceId &&
-    row.fingerprint === controlReceiptFingerprint(encoded) &&
+    row.fingerprint === scheduledSendFingerprint(request, scope.executionMode) &&
     row.claim_version === 1 &&
     evidence !== undefined &&
     evidence.operation === scope.operation &&
@@ -267,6 +269,14 @@ function belongsToScheduledSend(
     evidence.expectedRevision === scope.expectedRevision &&
     evidence.workspaceId === scope.workspaceId &&
     evidence.executionMode === scope.executionMode
+  );
+}
+
+function scheduledSendFingerprint(request: ScheduledSend, executionMode: unknown) {
+  return controlReceiptFingerprint(
+    executionMode === "dsh-follower"
+      ? stableDshWireValue({ ...request, runtimeBootId: undefined })
+      : stableJson(request),
   );
 }
 
@@ -488,6 +498,19 @@ export function settleSerialQueueRefusal(
     return "unresolved";
   }
 
+  if (!row && personalQueueClaim(database, item.id)) {
+    // Leave proof for D0 in the same transaction as replacement, even if
+    // this preflight definitively refused before the adapter claimed it.
+    const { requestId, sessionId, runtimeBootId } = request;
+    finishControlReceiptInTransaction(database, {
+      requestId,
+      sessionId,
+      deviceId,
+      fingerprint: scheduledSendFingerprint(request, mode),
+      evidence: { ...scope, runtimeBootId },
+      result: { ...result, requestId, sessionId, runtimeBootId, completed: false },
+    });
+  }
   requeueUnwrittenAttempt(item, true);
   if (attempt.revoked) requireQueueResume(state, REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
   return "rotated";

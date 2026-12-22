@@ -10193,9 +10193,10 @@ describe("Codex automatic CLI continuation", () => {
   it.each(["queue", "capabilities"] as const)(
     "pins the HOME before resolving an indexed owner-wait %s",
     async (operation) => {
+      vi.useFakeTimers();
       const f = fixture();
       const sessionId = f.summary.id;
-      holdWriterLock(f);
+      const unlock = holdWriterLock(f);
       const requestId = randomUUID();
       expect(await f.send({ deviceId: "desktop-local", requestId })).toMatchObject({
         accepted: true,
@@ -10219,15 +10220,23 @@ describe("Codex automatic CLI continuation", () => {
       const pending = read();
       try {
         await entered.promise;
+        unlock();
         renameSync(f.home, displacedHome);
         mkdirSync(f.home);
       } finally {
         reply.resolve();
       }
       if (operation === "queue") await expect(pending).rejects.toThrow("codex-home-changed");
-      else expect(await pending).not.toHaveProperty("ownerWaitQueue");
+      else {
+        const capabilities = await pending;
+        expect(capabilities).not.toHaveProperty("ownerWaitQueue");
+        expect(capabilities).toMatchObject({
+          features: { "queue-list": { available: false }, "queue-delete": { available: false } },
+        });
+      }
       rmSync(f.home, { recursive: true });
       renameSync(displacedHome, f.home);
+      holdWriterLock(f);
       expect(await read()).toMatchObject(
         operation === "queue" ? { data: [{ id: requestId }] } : { ownerWaitQueue: true },
       );

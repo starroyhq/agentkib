@@ -2034,6 +2034,7 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
         protocolVersion: 2,
         experimentalEnabled: true,
         bootId: "host",
+        csrfToken: "fixture",
         device: {
           id: "device",
           name: "Queue fixture",

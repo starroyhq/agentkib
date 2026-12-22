@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { watch } from "node:fs";
 import { lstat, mkdir, mkdtemp, realpath, rm, rmdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, userInfo } from "node:os";
@@ -189,6 +190,45 @@ async function inspectExecutable(executable) {
   return { target, bundle };
 }
 
+async function waitForSharedEndpoint(child, runtime, key, socket, previousKey, signal) {
+  const ready = Promise.withResolvers();
+  const readEntry = (entry) =>
+    lstat(entry, { bigint: true }).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+  const check = () => {
+    void Promise.all([readEntry(key), readEntry(socket)]).then(([keyEntry, socketEntry]) => {
+      if (
+        keyEntry?.isFile() &&
+        socketEntry?.isSocket() &&
+        (!previousKey ||
+          previousKey.ino !== keyEntry.ino ||
+          previousKey.birthtimeNs !== keyEntry.birthtimeNs)
+      )
+        ready.resolve(keyEntry);
+    }, ready.reject);
+  };
+  const failed = () => ready.reject(new Error("Packaged shared runtime exited before serving"));
+  const cancelled = () => ready.reject(signal.reason);
+  const watcher = watch(runtime, check);
+  watcher.once("error", ready.reject);
+  child.once("error", failed);
+  child.once("exit", failed);
+  signal.addEventListener("abort", cancelled, { once: true });
+  try {
+    if (signal.aborted) cancelled();
+    else if (child.exitCode !== null || child.signalCode !== null) failed();
+    else check();
+    return await ready.promise;
+  } finally {
+    watcher.close();
+    child.off("error", failed);
+    child.off("exit", failed);
+    signal.removeEventListener("abort", cancelled);
+  }
+}
+
 /** Exercise the packaged shared backend without changing how the renderer fixture starts. */
 export async function withPackagedSharedRuntime({ executables, exercise, afterStop, crashStage }) {
   const applications = await Promise.all(executables.map(inspectExecutable));
@@ -241,33 +281,7 @@ export async function withPackagedSharedRuntime({ executables, exercise, afterSt
         ["-f", sandbox, target, backend, "--local-runtime", runtime, dataDir],
         { cwd: home, env, detached: true, stdio: "ignore" },
       );
-      let launchError;
-      child.on("error", (error) => {
-        launchError = error;
-      });
-      for (;;) {
-        signal.throwIfAborted();
-        if (launchError || child.exitCode !== null || child.signalCode !== null)
-          throw new Error("Packaged shared runtime exited before serving");
-        const [keyEntry, socketEntry] = await Promise.all(
-          [key, socket].map((entry) =>
-            lstat(entry, { bigint: true }).catch((error) => {
-              if (error.code !== "ENOENT") throw error;
-            }),
-          ),
-        );
-        if (
-          keyEntry?.isFile() &&
-          socketEntry?.isSocket() &&
-          (!previousKey ||
-            previousKey.ino !== keyEntry.ino ||
-            previousKey.birthtimeNs !== keyEntry.birthtimeNs)
-        ) {
-          previousKey = keyEntry;
-          break;
-        }
-        await delay(40, undefined, { signal });
-      }
+      previousKey = await waitForSharedEndpoint(child, runtime, key, socket, previousKey, signal);
       const context = { stage, dataDir, profileDir };
       await exercise(context);
       if (stage === crashStage) {

@@ -25,6 +25,8 @@ import {
   openReadDeliveryAuthority,
 } from "../../../packages/backend/src/sessions/read-delivery-coordination";
 
+import * as runtimeLeases from "../../../packages/backend/src/managed-session-lock";
+
 const teardown: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const dispose of teardown.splice(0).reverse()) await dispose();
@@ -247,6 +249,39 @@ describe("delivery order and ownership", () => {
     }
   });
 
+  it("preserves a committed write and its invalidation if guard release reports an error", () => {
+    const { dir, host } = fixture();
+    let body = "body";
+    const earlier = host.register(body, () => body === "body");
+    const acquire = runtimeLeases.acquirePortableFileLease;
+    let injected = false;
+    const lease = vi
+      .spyOn(runtimeLeases, "acquirePortableFileLease")
+      .mockImplementation((file, shared) => {
+        const release = acquire(file, shared);
+        return () => {
+          release();
+          if (!injected && path.basename(file) === "guard.lock") {
+            injected = true;
+            throw new Error("synthetic unlock failure");
+          }
+        };
+      });
+    try {
+      const write = vi.fn(() => {
+        body = "new body";
+        return { outcome: "committed" as const, value: body };
+      });
+      expect(host.write(write)).toBe("new body");
+      expect(write).toHaveBeenCalledOnce();
+      expect(injected).toBe(true);
+      expect(() => consumeReadDelivery(dir, host.instance, earlier, "body", vi.fn())).toThrow();
+      expect(host.observe()()).toBe(true);
+    } finally {
+      lease.mockRestore();
+    }
+  });
+
   it("retires an authority with a corrupt table and reopens only an empty replacement", () => {
     const { dir, host } = fixture();
     const first = host.register("body", host.observe());
@@ -355,7 +390,7 @@ describe("real process coordination", () => {
 
   function peer(dir: string) {
     const child = spawn(process.execPath, [bundle, dir], {
-      stdio: ["ignore", "ignore", "inherit", "ipc"],
+      stdio: ["pipe", "ignore", "inherit", "ipc"],
       env: { ...process.env, NODE_PATH: path.dirname(koffi) },
       windowsHide: true,
     });
@@ -395,7 +430,7 @@ describe("real process coordination", () => {
     expect(business).not.toHaveBeenCalled();
 
     const completed = reply(reader);
-    writeFileSync(path.join(dir, "fixture-release"), "");
+    reader.stdin!.end("continue");
     expect(await completed).toEqual({ value: "body" });
     expect(host.write(business)).toBe("written");
     expect(business).toHaveBeenCalledOnce();

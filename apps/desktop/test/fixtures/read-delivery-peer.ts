@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -30,23 +30,27 @@ process.on(
           process.send?.({ ticket: host.register("body", host.observe()) });
           break;
         case "consume":
-          consumeReadDelivery(dataDir, ticket.instance, ticket, "body", () =>
-            process.send?.({ value: "body" }),
-          );
-          break;
-        case "hold-delivery":
-          consumeReadDelivery(dataDir, ticket.instance, ticket, "body", () => {
-            process.send?.({ value: "entered" });
-            const release = path.join(dataDir, "fixture-release");
-            const deadline = performance.now() + 4_000;
-            const pause = new Int32Array(new SharedArrayBuffer(4));
-            while (!existsSync(release)) {
-              if (performance.now() >= deadline) throw new Error("test barrier timed out");
-              Atomics.wait(pause, 0, 0, 1);
-            }
-            process.send?.({ value: "body" });
+          process.send?.({
+            value: consumeReadDelivery(dataDir, ticket.instance, ticket, "body", () => "body"),
           });
           break;
+        case "hold-delivery": {
+          const value = consumeReadDelivery(dataDir, ticket.instance, ticket, "body", () => {
+            process.send?.({ value: "entered" });
+            const barrier = spawnSync(
+              process.execPath,
+              [
+                "-e",
+                "process.stdin.once('data', () => process.exit(0)); process.stdin.once('end', () => process.exit(1));",
+              ],
+              { stdio: [0, "ignore", "ignore"], timeout: 4_000, windowsHide: true },
+            );
+            if (barrier.status !== 0) throw new Error("test barrier failed");
+            return "body";
+          });
+          process.send?.({ value });
+          break;
+        }
         case "crash-after-commit": {
           if (!host) throw new Error("test authority missing");
           const database = new DatabaseSync(path.join(dataDir, "fixture.sqlite"));

@@ -2914,7 +2914,8 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
           .run('{"rpcId":"1","outcome":"completed","at":1}', permit.requestId);
       }
       before = receipt();
-      return refusal;
+      // A caller may receive an ordinary preflight refusal despite contradictory stored evidence.
+      return { accepted: false, controlOutcome: "not-dispatched", reason: "session-busy" };
     });
     expect(await f.queue.schedule(permit)).toMatchObject({
       accepted: false,

@@ -565,7 +565,8 @@ export class ClaudeHostStateStore {
   read(sessionId: string, observeOnly = false): ClaudeHostState {
     if (observeOnly) return this.peek(sessionId) ?? fresh(this.bootId);
     return this.#transaction(sessionId, (state, database, settle) => {
-      normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
+      if (!this.scheduling.fenceSerialAcp)
+        normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
       return structuredClone(state);
     });
   }
@@ -732,7 +733,8 @@ export class ClaudeHostStateStore {
 
   next(sessionId: string): ClaudeHostWork | null {
     return this.#transaction(sessionId, (state, database, settle) => {
-      normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
+      if (!this.scheduling.fenceSerialAcp)
+        normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
       if (state.work.some(unsettledWork)) return null;
       const now = Date.now();
       const recovery = pendingLoginContinuation(state);

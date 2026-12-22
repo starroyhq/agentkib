@@ -1234,6 +1234,7 @@ export class SerialSessionQueue {
     };
     let attachment: ReturnType<typeof queuedUploadDispatch> | undefined;
     let localUnwritten = true;
+    let registrationObserved = false;
     const beforeNativeDispatch = () => {
       try {
         markDispatch();
@@ -1250,7 +1251,14 @@ export class SerialSessionQueue {
       try {
         dispatchedAt = this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
           assertQueuedDispatchAttempt(item, permit.item);
-          if (!codex) assertSerialQueueWrite(database, sendRequest, scope.workspaceId, mode);
+          if (!codex)
+            assertSerialQueueWrite(
+              database,
+              sendRequest,
+              scope.workspaceId,
+              mode,
+              registrationObserved,
+            );
           checkWorkerTask(database);
           const originRequestId = checkReport(database, item);
           // ACP anchors the native echo to this attempt's request ID.
@@ -1271,7 +1279,6 @@ export class SerialSessionQueue {
       if (!codex) this.#permits.delete(request.permitId);
     };
     let result: State;
-    let registrationObserved = false;
     let adapterReturned = false;
     let sendRequest = queuedSendRequest(request, permit.item.input);
     try {

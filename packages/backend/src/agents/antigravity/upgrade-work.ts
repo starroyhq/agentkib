@@ -3,6 +3,9 @@ import type { AntigravityRecoveryBlocker } from "../../sessions/antigravity-reco
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { managedSessionHasUnknownCommands } from "../../managed-ledger";
+import { scheduledControlAuthority } from "../../sessions/control-claim-observation";
+import type { AntigravityControl } from "./session-host";
+import type { AntigravityTarget } from "./session-target";
 import {
   canContinueAntigravityDefaultControl,
   type AntigravityControlClaim as ActiveControl,
@@ -136,4 +139,18 @@ export function assertAntigravityIdleControl(
       : managedSessionHasUnknownCommands(host.dataDir, sessionId)
   )
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
+}
+
+export function assertAntigravityControlAttachment(
+  host: Host,
+  request: Pick<AntigravityControl, "requestId" | "sessionId">,
+  target: AntigravityTarget,
+  hasRunner: boolean,
+): void {
+  assertAntigravityIdleControl(host, request.sessionId, target.binding);
+  // A queued send has a prompt permit. Opening a cold shared slot requires its own admission.
+  if (!hasRunner && target.binding?.storageScope === "shared-slot") {
+    if (scheduledControlAuthority(request.requestId))
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  }
 }

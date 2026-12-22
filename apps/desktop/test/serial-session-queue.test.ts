@@ -2854,6 +2854,33 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.requests).toEqual([]);
   });
 
+  it("refuses the final queue write when an observed claim disappears", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "No claim at the final write" });
+    const permit = await f.prepare();
+    f.send.mockImplementationOnce(async (request, beforeWrite) => {
+      recordScheduledSendClaim(f, request, "antigravity-acp-managed");
+      const db = openManagedLedger(f.directory, true)!;
+      try {
+        expect(
+          db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(permit.requestId)
+            .changes,
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+      beforeWrite();
+      f.requests.push(request);
+      return { accepted: true, controlOutcome: "accepted" };
+    });
+    expect(await f.queue.schedule(permit)).toMatchObject({ controlOutcome: "unknown" });
+    expect(f.queue.list(f.sessionId).data).toMatchObject([
+      { requestId: permit.requestId, status: "unknown" },
+    ]);
+    expect(await f.queue.scheduleList()).toMatchObject([{ next: null, paused: true }]);
+    expect(f.requests).toEqual([]);
+  });
+
   it("keeps an interrupted serial preflight on the same number after host restart", async () => {
     const f = await fixture("antigravity");
     await f.control()("queue-add", { text: "Interrupted" });
@@ -2866,6 +2893,36 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     await expect(f.control(reopened)("queue-resume")).rejects.toThrow(
       "control-outcome-unconfirmed",
     );
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it("does not use Claude schedule receipts to reopen a serial attempt", async () => {
+    const f = await fixture("antigravity");
+    await f.control()("queue-add", { text: "Interrupted serial input" });
+    const permit = await f.prepare();
+    const key = f.queue.scope(f.sessionId)!.key;
+    claimManagedCommand(f.directory, permit.requestId, key, "wrong-scope", permit.deviceId, {
+      operation: "send",
+      executionMode: "claude-managed",
+    });
+    const db = openManagedLedger(f.directory, true)!;
+    try {
+      expect(
+        db
+          .prepare("UPDATE managed_commands SET phase='resolved', result=? WHERE request_id=?")
+          .run(
+            JSON.stringify({ accepted: false, controlOutcome: "not-dispatched" }),
+            permit.requestId,
+          ).changes,
+      ).toBe(1);
+    } finally {
+      db.close();
+    }
+    const reopened = f.open("new-host");
+    expect(await reopened.scheduleList()).toMatchObject([{ paused: true, next: null }]);
+    expect(reopened.list(f.sessionId).data).toMatchObject([
+      { id: permit.itemId, requestId: permit.requestId, status: "unknown" },
+    ]);
     expect(f.send).not.toHaveBeenCalled();
   });
 

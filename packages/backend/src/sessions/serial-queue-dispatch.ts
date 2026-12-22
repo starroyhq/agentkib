@@ -244,20 +244,22 @@ export function assertSerialQueueWrite(
   request: ScheduledSend,
   workspaceId: string,
   executionMode: string,
+  registrationObserved: boolean,
 ) {
   const row = readScheduledClaim(database, request.requestId);
-  if (!row) return;
   const { operation, deviceId, expectedRevision } = request;
   if (
-    row.phase !== "prepared" ||
-    row.result !== null ||
-    !belongsToScheduledSend(row, parseObject(row.evidence), request, {
-      operation,
-      deviceId,
-      expectedRevision,
-      workspaceId,
-      executionMode,
-    })
+    row
+      ? row.phase !== "prepared" ||
+        row.result !== null ||
+        !belongsToScheduledSend(row, parseObject(row.evidence), request, {
+          operation,
+          deviceId,
+          expectedRevision,
+          workspaceId,
+          executionMode,
+        })
+      : registrationObserved
   )
     throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
 }

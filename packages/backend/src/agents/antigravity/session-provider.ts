@@ -84,6 +84,7 @@ import { AntigravitySharedBindings } from "./shared-binding";
 import { reconcileAntigravityReceipt } from "./recovery-ledger";
 import { claimAntigravityControl, settleAntigravityControlRefusal } from "./control-command";
 import {
+  assertAntigravityControlAttachment,
   assertAntigravityIdleControl,
   assertAntigravityOrdinaryAttachment,
   assertAntigravityUpgradeAdmission,
@@ -1147,10 +1148,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           request.expectedRevision
     )
       throw new Error("stale-or-disabled-control");
-    if (writesIdleSession)
-      assertAntigravityIdleControl(this.host, request.sessionId, target.binding);
-    if (!runner && scheduledControlAuthority(request.requestId))
-      throw new Error("control-outcome-unconfirmed");
+    if (writesIdleSession) assertAntigravityControlAttachment(this.host, request, target, !!runner);
     if (!before && !writesIdleSession) throw new Error("session-not-running");
     if (
       !before &&

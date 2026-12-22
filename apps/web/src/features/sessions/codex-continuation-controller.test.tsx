@@ -310,21 +310,23 @@ it.each(["stale_state", "queue_item_unavailable"])(
       .spyOn(client, "sessionQueue")
       .mockResolvedValueOnce(queuePage("A"))
       .mockReturnValue(refreshed);
-    render(
-      <EmbeddedConversation
-        client={client}
-        locale="zh-CN"
-        sessionId="original"
-        onSessionChange={vi.fn()}
-      />,
-    );
-    const remove = await screen.findByRole("button", { name: "移除" });
+    await act(async () => {
+      render(
+        <EmbeddedConversation
+          client={client}
+          locale="zh-CN"
+          sessionId="original"
+          onSessionChange={vi.fn()}
+        />,
+      );
+    });
+    const remove = screen.getByRole("button", { name: "移除" });
     await act(async () => fireEvent.click(remove));
-    const retry = await screen.findByRole("button", { name: "重试" });
+    const retry = screen.getByRole("button", { name: "重试" });
     expect(writeIds).toEqual(["A"]);
     await act(async () => fireEvent.click(retry));
     expect(writeIds).toEqual(["A", "A"]);
-    const latestRetry = await screen.findByRole("button", { name: "重试" });
+    const latestRetry = screen.getByRole("button", { name: "重试" });
     act(() => {
       publishSessionInvalidation(client, "original", ["queue"]);
       fireEvent.click(latestRetry);
@@ -393,17 +395,19 @@ it("keeps the LAN operations queue locked on the invalidation tick and after a m
     }
     throw new Error(`Unexpected fixture request ${path}`);
   });
-  render(
-    <EmbeddedConversation
-      client={client}
-      locale="zh-CN"
-      sessionId="original"
-      onSessionChange={vi.fn()}
-    />,
-  );
-  await screen.findByText("LAN queue fixture");
-  fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
-  const removeA = await screen.findByRole("button", { name: "移除" });
+  await act(async () => {
+    render(
+      <EmbeddedConversation
+        client={client}
+        locale="zh-CN"
+        sessionId="original"
+        onSessionChange={vi.fn()}
+      />,
+    );
+  });
+  expect(screen.getByText("LAN queue fixture")).toBeVisible();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "会话操作" })));
+  const removeA = screen.getByRole("button", { name: "移除" });
   expect(removeA).toBeEnabled();
   act(() => {
     publishSessionInvalidation(client, "original", ["queue"]);
@@ -422,6 +426,175 @@ it("keeps the LAN operations queue locked on the invalidation tick and after a m
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "移除" })));
   expect(writeIds).toEqual(["B"]);
 });
+
+async function withAdvancedQueueAccess(host: ReturnType<typeof baseFixture>) {
+  const access = await host.client.access();
+  vi.mocked(host.client.access).mockResolvedValue({
+    ...access,
+    device: { ...access.device!, advancedControl: true },
+  });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
+function removalWrites(request: ReturnType<typeof baseFixture>["request"]) {
+  return request.mock.calls.flatMap(([path, body]) =>
+    path === "managed/action" || path === "codex/queue-delete"
+      ? [(body as { queuedSubmissionId: string }).queuedSubmissionId]
+      : [],
+  );
+}
+
+it.each(["queue", "receipts", "no invalidation"] as const)(
+  "rechecks a removal after its in-flight capability read (%s)",
+  async (domain) => {
+    const host = baseFixture(baseIdle("original"), "codex");
+    const { client, request } = host;
+    await withAdvancedQueueAccess(host);
+    const capability = {
+      sessionId: "original",
+      status: "idle",
+      executionMode: "codex-managed",
+      features: { "queue-list": { available: true }, "queue-delete": { available: true } },
+    } as const;
+    const capabilities = vi.mocked(client.sessionCapabilities).mockResolvedValue(capability);
+    const reads = vi
+      .spyOn(client, "sessionQueue")
+      .mockResolvedValueOnce(queuePage("A"))
+      .mockResolvedValue(queuePage("B"));
+    await act(async () => {
+      render(
+        <EmbeddedConversation
+          client={client}
+          locale="zh-CN"
+          sessionId="original"
+          onSessionChange={vi.fn()}
+        />,
+      );
+    });
+    expect(screen.getByText("Queued A")).toBeVisible();
+    const verifying = deferred<void>();
+    const verified = deferred<typeof capability>();
+    capabilities.mockImplementationOnce(() => {
+      verifying.resolve();
+      return verified.promise;
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "移除" }));
+      await verifying.promise;
+    });
+    expect(removalWrites(request)).toEqual([]);
+    if (domain !== "no invalidation") {
+      await act(async () => publishSessionInvalidation(client, "original", [domain]));
+      expect(reads).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("Queued B")).toBeVisible();
+      expect(screen.queryByText("Queued A")).not.toBeInTheDocument();
+    }
+    await act(async () => {
+      verified.resolve(capability);
+      await verified.promise;
+    });
+    expect(removalWrites(request)).toEqual(domain === "no invalidation" ? ["A"] : []);
+  },
+);
+
+it.each(["preflight refusal", "stale_state", "queue_item_unavailable"] as const)(
+  "requires a fresh follower list after capabilities recover from %s",
+  async (firstFailure) => {
+    const state: Live = {
+      ...baseIdle("original"),
+      revision: 4,
+      executionMode: "codex-follower",
+      executionLocation: "external",
+      runtimeBootId: "runtime",
+      connectionGeneration: "follower-connection",
+    };
+    const host = baseFixture(state, "codex");
+    const { client, request } = host;
+    await withAdvancedQueueAccess(host);
+    const available = { available: true };
+    const refused = { available: false, reason: "follower-operation-unverified" };
+    const projection = {
+      sessionId: state.sessionId,
+      status: state.status,
+      executionMode: state.executionMode!,
+      runtimeBootId: state.runtimeBootId,
+      features: { "queue-list": available, "queue-delete": available },
+    };
+    let feature = available;
+    const capabilities = vi.mocked(client.sessionCapabilities).mockImplementation(async () => ({
+      ...projection,
+      features: { "queue-list": feature, "queue-delete": feature },
+    }));
+    const read = vi
+      .spyOn(client, "sessionQueue")
+      .mockResolvedValueOnce(queuePage("A"))
+      .mockResolvedValue(queuePage("B"));
+    request.mockImplementation(async (path, body) => {
+      if (
+        (path === "managed/action" || path === "codex/queue-delete") &&
+        (body as { queuedSubmissionId?: string }).queuedSubmissionId === "A"
+      )
+        throw new ApiError(
+          409,
+          firstFailure === "queue_item_unavailable" ? firstFailure : "stale_state",
+          "not-dispatched",
+        );
+      return { accepted: true };
+    });
+    await act(async () => {
+      render(
+        <EmbeddedConversation
+          client={client}
+          locale="zh-CN"
+          sessionId="original"
+          onSessionChange={vi.fn()}
+        />,
+      );
+    });
+    const open = () =>
+      act(async () => fireEvent.click(screen.getByRole("button", { name: "会话操作" })));
+    await open();
+    expect(screen.getByText("Queued A")).toBeVisible();
+    if (firstFailure === "preflight refusal") feature = refused;
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "移除" })));
+    const firstWrites = firstFailure === "preflight refusal" ? [] : ["A"];
+    expect(removalWrites(request)).toEqual(firstWrites);
+    await act(async () => fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    const notify = () =>
+      act(async () =>
+        publishSessionInvalidation(client, "original", ["capabilities", "ownership"]),
+      );
+    const previousReads = capabilities.mock.calls.length;
+    if (firstFailure !== "preflight refusal") {
+      feature = refused;
+      await notify();
+      expect(capabilities).toHaveBeenCalledTimes(previousReads + 1);
+    }
+    feature = available;
+    const readsWhileClosed = capabilities.mock.calls.length;
+    await notify();
+    expect(capabilities).toHaveBeenCalledTimes(readsWhileClosed + 1);
+    expect(read).toHaveBeenCalledTimes(1);
+    const staleRetry = screen.queryByRole("button", { name: "重试" });
+    if (staleRetry) await act(async () => fireEvent.click(staleRetry));
+    expect(removalWrites(request)).toEqual(firstWrites);
+
+    await open();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("Queued B")).toBeVisible();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "移除" })));
+    expect(removalWrites(request)).toEqual([...firstWrites, "B"]);
+  },
+);
 
 it("dispatches locked queue deletion while an earlier write is still being reconciled", async () => {
   streamFixture.ready = false;

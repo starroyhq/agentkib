@@ -99,6 +99,8 @@ function createQueueReadBoundary(client: WebClient, authority: string) {
   };
   const block = (kind: NonNullable<QueueReadState["blocked"]>["kind"], reason?: string) => {
     if (state.blocked?.kind === kind && state.blocked.reason === reason) return;
+    // Capability recovery reopens reads with a new generation and no list proof.
+    latest = undefined;
     publish({
       generation: state.generation + 1,
       blocked: { kind, since: nextQueueObservationOrder(), reason },

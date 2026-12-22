@@ -17,6 +17,7 @@ export const codexQueuePanel = {
   readBindingRefusals: [
     REMOTE_ERROR_CODES.codexHomeChanged,
     REMOTE_ERROR_CODES.codexHomeUnavailable,
+    REMOTE_ERROR_CODES.followerOperationUnverified,
   ],
   itemStatusReasons: [REMOTE_ERROR_CODES.codexWaitingForOwner, "codex-owner-wait-paused"],
 } as const satisfies QueuePanelDescriptor;

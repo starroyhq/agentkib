@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import { RuntimeRequestError } from "../runtime-host";
 import { WebAccessService, type WebAdminRequest } from "./service";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 let service: WebAccessService;
@@ -224,6 +225,101 @@ it("projects queue contents without host paths", async () => {
     requiresResume: false,
   });
 });
+
+function queueRuntimeFailure(detail: string): RuntimeRequestError {
+  return new RuntimeRequestError({
+    code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+    message: "Backend request failed",
+    data: { detail },
+  });
+}
+
+it.each([true, false])(
+  "projects the released queue reason with the paired control grant %s",
+  async (advancedControl) => {
+    await pair({ advancedControl });
+    const feature = { available: false, reason: REMOTE_ERROR_CODES.sessionReleased };
+    runtime.mockImplementation(async (input) => {
+      if ((input as { operation: string }).operation === "capabilities")
+        return { sessionId: "session", executionMode, features: { "queue-list": feature } };
+      return runtimeHandler(input);
+    });
+    const path = "/codex/capabilities?sessionId=session";
+    expect(await service.localRequest(path)).toMatchObject({
+      status: 200,
+      body: { features: { "queue-list": feature } },
+    });
+    expect(await http(path)).toMatchObject({
+      status: 200,
+      data: {
+        features: {
+          "queue-list": advancedControl
+            ? feature
+            : { available: false, reason: REMOTE_ERROR_CODES.permissionDenied },
+        },
+      },
+    });
+  },
+);
+
+it.each(["/codex/queue", "/managed/queue"])(
+  "preserves the released queue refusal on desktop and paired %s",
+  async (route) => {
+    await pair({ advancedControl: true });
+    runtime.mockImplementation(async (input) => {
+      if ((input as { operation: string }).operation === "queue-list")
+        throw queueRuntimeFailure(REMOTE_ERROR_CODES.sessionReleased);
+      return runtimeHandler(input);
+    });
+    const path = route + "?sessionId=session";
+    expect(await service.localRequest(path)).toEqual({
+      status: 409,
+      body: { error: REMOTE_ERROR_CODES.sessionReleased },
+    });
+    expect(await http(path)).toEqual({
+      status: 409,
+      data: { error: REMOTE_ERROR_CODES.sessionReleased },
+    });
+  },
+);
+
+it.each([
+  { change: "revoked device", status: 401, error: REMOTE_ERROR_CODES.accessEnded },
+  { change: "moved session", status: 403, error: REMOTE_ERROR_CODES.workspaceNotAuthorized },
+  { change: "changed reader scope", status: 409, error: REMOTE_ERROR_CODES.accessChanged },
+])("discards a released queue refusal after $change", async ({ change, status, error }) => {
+  const device = await pair({ advancedControl: true });
+  let changed = false;
+  vi.spyOn(service, "readerScope").mockImplementation(() =>
+    changed && change === "changed reader scope" ? "account:next-reader" : "local",
+  );
+  runtime.mockImplementation(async (input) => {
+    const { operation } = input as { operation: string };
+    if (operation === "catalog" && changed && change === "moved session")
+      return { sessions: [{ id: "session", agent: "codex", workspace_id: "other" }] };
+    if (operation === "queue-list") {
+      if (change === "revoked device") await service.request({ operation: "revoke", id: device });
+      changed = true;
+      throw queueRuntimeFailure(REMOTE_ERROR_CODES.sessionReleased);
+    }
+    return runtimeHandler(input);
+  });
+  expect(await http("/codex/queue?sessionId=session")).toMatchObject({ status, data: { error } });
+});
+
+it("keeps an unrelated queue runtime failure generic", async () => {
+  await pair({ advancedControl: true });
+  runtime.mockImplementation(async (input) => {
+    if ((input as { operation: string }).operation === "queue-list")
+      throw queueRuntimeFailure(REMOTE_ERROR_CODES.sessionRetiring);
+    return runtimeHandler(input);
+  });
+  expect(await http("/codex/queue?sessionId=session")).toMatchObject({
+    status: 500,
+    data: { error: REMOTE_ERROR_CODES.requestFailed },
+  });
+});
+
 it("keeps the operation in the legacy path authoritative", async () => {
   await pair({ advancedControl: true });
   const queued = await http("/codex/queue-add", { ...action(), operation: "delete" });

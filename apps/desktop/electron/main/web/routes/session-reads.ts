@@ -14,6 +14,7 @@ import {
 import { projectQueueActionAck } from "../session-control-reasons";
 import { isFinishedReceipt, type OutcomeReceipt } from "../control-receipt-observation";
 import { HttpError } from "../http-error";
+import { runtimeReadDetail } from "../read-request-errors";
 import { beginScopedSessionRead, supportsScopedHttpReads } from "../session-read-exit";
 import * as sessionReads from "../session-read-routes";
 import {
@@ -382,24 +383,38 @@ export function matchSessionRead(
       const sessionId = svc.field(url.searchParams.get("sessionId"));
       const permission = lan ? "send" : "advancedControl";
       const device = svc.grant(hash, permission);
+      const grantStamp = svc.grantStamp(hash);
       const workspaceId = await queueScope(svc, sessionId, hash, legacyCodex);
       if (svc.grant(hash, permission).id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+      const verifyQueueAccess = async (codexOnly = legacyCodex) => {
+        if ((await queueScope(svc, sessionId, hash, codexOnly)) !== workspaceId)
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+        const current = svc.grant(hash, permission);
+        if (current.id !== device.id)
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+        return current;
+      };
       const result = lan
         ? {
             data: (await ownerWaitQueue(svc, sessionId, workspaceId)).filter(
               (item) => item.ownerWaitDeviceId === device.id,
             ),
           }
-        : ((await svc.runtime({ operation: "queue-list", sessionId })) as {
+        : ((await svc
+            .runtime({ operation: "queue-list", sessionId })
+            .catch(async (error: unknown) => {
+              if (runtimeReadDetail(error) !== REMOTE_ERROR_CODES.sessionReleased) throw error;
+              await verifyQueueAccess(true);
+              if (grantStamp !== svc.grantStamp(hash))
+                throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+              throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionReleased);
+            })) as {
             data?: QueueEntry[];
             reason?: string;
             unconfirmedItemIds?: string[];
           });
-      if ((await queueScope(svc, sessionId, hash, legacyCodex)) !== workspaceId)
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-      const current = svc.grant(hash, permission);
-      if (current.id !== device.id) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+      const current = await verifyQueueAccess();
       if ("reason" in result && result.reason === "queue-too-large")
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueTooLarge);
       const entries = result.data ?? [];

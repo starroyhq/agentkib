@@ -50,6 +50,7 @@ import {
   prepareManagedCodexQueueMutation,
 } from "./codex-native-queue-control";
 import { CodexHostQueue, hostQueueMode, readCodexHostQueueRecord } from "./codex-host-queue";
+import { coldCodexFeatures, projectReleasedCodexQueue } from "./codex-cold-capabilities";
 import {
   managedCommandReconciles,
   managedSettingsEvidenceMatches,
@@ -572,10 +573,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         host.admitControl(value, (request) =>
           this.#dispatchHostQueue(request, restricted, beforeAdd, beforeStart),
         ),
-      (id) =>
-        host.publishConversationEvent?.(id, "invalidate", {
-          domains: ["queue", "receipts", "capabilities"],
-        }),
+      (id, domains = ["queue", "receipts", "capabilities"]) =>
+        host.publishConversationEvent?.(id, "invalidate", { domains }),
       {
         reconcile: (id, requestId) => this.#recoverHostQueue(id, requestId),
         observedStart: (id, _attempt, origin, turnId, itemId) =>
@@ -2104,7 +2103,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             this.#assertManagedHome(current);
             return !this.#managedRunners.has(current.id) && !this.#startingRunners.has(current.id);
           },
-          () => this.#workspaceResume.released(request.sessionId),
+          () => {
+            this.#workspaceResume.released(request.sessionId);
+            this.#hostQueue.ownershipChanged(request.sessionId);
+          },
           () => this.#hostQueue.serial.hasWork(request.sessionId),
         );
       if (!runner.session.connected || runner.retiring)
@@ -2158,6 +2160,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           runtimeBootId: this.host.runtimeBootId,
         };
         finishManagedCommand(this.host.dataDir, request.requestId, result);
+        this.#hostQueue.ownershipChanged(request.sessionId);
         return result;
       } catch (error) {
         if (managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId))
@@ -2426,6 +2429,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         runtimeBootId: this.host.runtimeBootId,
       };
       finishManagedCommand(this.host.dataDir, request.requestId, result);
+      if (
+        this.#managedRunners.get(request.sessionId) === runner &&
+        runner.session.connected &&
+        !runner.retiring
+      )
+        this.#hostQueue.ownershipChanged(request.sessionId);
       return result;
     } catch (error) {
       finalizeFailure(
@@ -3359,41 +3368,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           !managedSessionHasUnknownCommands(this.host.dataDir, source.id) &&
           !!source.native_id &&
           !this.#managedRunners.get(source.id)?.retiring;
-        const features: Record<string, { available: boolean; reason?: string }> = {};
-        for (const operation of [
-          "send",
-          "stop",
-          "approve",
-          "answer",
-          "resume",
-          "steer",
-          "queue-list",
-          "queue-add",
-          "queue-update",
-          "queue-delete",
-          "queue-reorder",
-          "queue-start",
-          "rename",
-          "archive",
-          "unarchive",
-          "fork",
-          "settings",
-          "settings-state",
-          "goal",
-          "goal-set",
-          "goal-pause",
-          "goal-resume",
-          "goal-clear",
-          "usage-limit-cancel",
-          "usage-limit-continue",
-          "resources",
-          "attachments",
-          "worktree-create",
-          "branch-switch",
-          "usage",
-          "terminals-clean",
-        ])
-          features[operation] = { available: false, reason: unavailableReason };
+        const features = coldCodexFeatures(unavailableReason);
         features.send =
           allowed && typeof live.sendDisabledReason !== "string"
             ? { available: true }
@@ -3476,6 +3451,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           features.attachments = { available: true };
         }
         if (!waiting) this.#hostQueue.addCapabilities(features, source.id, live, allowed);
+        if (allowed) projectReleasedCodexQueue(this.host, source, features);
         return {
           sessionId: source.id,
           executionMode: "codex-managed",
@@ -3995,6 +3971,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         },
       );
       this.#managedRunners.set(source.id, runner);
+      if (record.released && runner.session.connected && !runner.retiring)
+        this.#hostQueue.ownershipChanged(source.id);
       return runner;
     } catch (error) {
       if (!this.#managedRunners.has(source.id)) {
@@ -7198,14 +7176,24 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         runner.idleSince ??= Date.now();
         if (!left && Date.now() - runner.idleSince < 60_000) continue;
         runner.retiring = true;
+        let released = false;
         try {
-          await this.#closeManagedRunner(id, runner, () => {
-            if (this.host.isClosing()) return;
-            const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
-              (record) => record.id === id,
-            );
-            if (latest) this.#hostQueue.retireIdle(latest, this.host.hasRegisteredLead);
-          });
+          await this.#closeManagedRunner(
+            id,
+            runner,
+            () => {
+              if (this.host.isClosing()) return;
+              const latest = readManagedRecords(this.host.dataDir, this.host.store).find(
+                (record) => record.id === id,
+              );
+              if (latest)
+                released = this.#hostQueue.retireIdle(latest, this.host.hasRegisteredLead);
+            },
+            undefined,
+            () => {
+              if (released) this.#hostQueue.ownershipChanged(id);
+            },
+          );
         } catch {
           // The closing runner stays fenced until its real process-close event.
         }
@@ -7221,6 +7209,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     runner: ManagedRunner,
     beforeRelease?: () => void,
     afterCheckpoint?: () => void,
+    afterRelease?: () => void,
   ): Promise<void> {
     runner.retiring = true;
     let completed = false;
@@ -7265,6 +7254,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       this.#ownership.delete(id);
       runner.leaseReleased = true;
       runner.release();
+      afterRelease?.();
     };
     let failed = false;
     const closed = () => {

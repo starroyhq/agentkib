@@ -82,7 +82,7 @@ export class CodexHostQueue {
     target: (id: string) => Target | undefined,
     live: (id: string) => Promise<Record<string, unknown>>,
     send: ConstructorParameters<typeof SerialSessionQueue>[4],
-    changed: (id: string) => void,
+    private readonly changed: (id: string, domains?: string[]) => void,
     options: Options,
     private readonly readNative: (id: string) => Promise<NativeQueue>,
     queuedReports?: ConstructorParameters<typeof SerialSessionQueue>[8],
@@ -121,12 +121,23 @@ export class CodexHostQueue {
       features.release = { available: false, reason: REMOTE_ERROR_CODES.hostQueuePending };
   }
 
-  retireIdle(record: ManagedRecord, hasRegisteredLead?: (id: string) => boolean): void {
+  ownershipChanged(id: string): void {
+    // A queue invalidation would also wake the scheduler.
+    try {
+      this.changed(id, ["capabilities", "ownership"]);
+    } catch {
+      // Publication cannot undo a committed lease transition or command receipt.
+      console.warn("AgentKib could not publish a Codex queue ownership change");
+    }
+  }
+
+  retireIdle(record: ManagedRecord, hasRegisteredLead?: (id: string) => boolean): boolean {
     persistIdleCodexRetirement(
       this.serial.stateStore.dataDir,
       record,
       (id) => this.serial.hasWork(id) || hasRegisteredLead?.(id) === true,
     );
+    return record.released;
   }
 
   async scheduleList<T extends { sessionId: string }>(ownerWait: () => T[]) {

@@ -31,6 +31,7 @@ import {
 } from "../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
+import * as promptTerminal from "../../../packages/backend/src/agents/antigravity/prompt-terminal";
 import { AntigravitySharedProcess } from "../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { AntigravitySharedBindings } from "../../../packages/backend/src/agents/antigravity/shared-binding";
@@ -172,6 +173,7 @@ function fixture(
   let duringResume: ((id: string) => void) | undefined;
   let refuseNew = false;
   let holdClose: ((release: () => void) => void) | undefined;
+  let holdCancel = false;
   let holdLoad: ((release: () => void) => void) | undefined;
   let storedReplyId: string | undefined;
   let historyFailure: "load" | "close" | undefined;
@@ -401,10 +403,12 @@ function fixture(
                   break;
                 }
                 case "session/cancel":
-                  respond({
-                    id: promptReplies.get(params.sessionId)?.id,
-                    result: { stopReason: "cancelled" },
-                  });
+                  if (holdCancel) holdCancel = false;
+                  else
+                    respond({
+                      id: promptReplies.get(params.sessionId)?.id,
+                      result: { stopReason: "cancelled" },
+                    });
                   break;
                 default:
                   respond({ id, error: { code: -32601, message: "Unexpected synthetic method" } });
@@ -495,6 +499,9 @@ function fixture(
     });
   return {
     create,
+    holdCancelReply() {
+      holdCancel = true;
+    },
     restartHost,
     trajectoryFile,
     readSlotLease,
@@ -6633,7 +6640,7 @@ async function originalWorkerTurn(
   expect(f.writes.slice(start)).toMatchObject([
     { method: "session/prompt", params: { sessionId: f.nativeId(sessionId) } },
   ]);
-  return { worker, queued };
+  return { worker, queued, dispatch: fields };
 }
 
 async function originalControlRequest(
@@ -6678,7 +6685,9 @@ it.each(
   onTestFinished(() => ledger.close());
   const command = (requestId: string) =>
     ledger
-      .prepare("SELECT phase,evidence,result FROM managed_commands WHERE request_id=?")
+      .prepare(
+        "SELECT session_id,device_id,phase,evidence,result FROM managed_commands WHERE request_id=?",
+      )
       .get(requestId);
 
   const lost = scenario === "lost create receipt";
@@ -6695,6 +6704,7 @@ it.each(
   if (lost) {
     expect(created).toMatchObject({ controlOutcome: "unknown" });
     expect(command(createId)).toMatchObject({ phase: "dispatched", result: null });
+    ledger.exec("DROP TRIGGER fail_original_result");
   } else {
     expect(created).toMatchObject({ accepted: true, sessionId });
   }
@@ -6723,6 +6733,42 @@ it.each(
   const start = f.writes.length;
   const initialReceipt = f.receipt(createId);
   const queueReceipt = scheduled?.queued && f.receipt(scheduled.queued.requestId);
+  const dispatch = scheduled?.dispatch;
+  const queueInFlight =
+    dispatch &&
+    (scenario === "active queue head" || scenario === "controlled queue head then new turn");
+  const originalId = queueInFlight ? dispatch.requestId : lost ? createId : undefined;
+  const original = originalId ? command(originalId) : undefined;
+  const originalEvidence = original ? JSON.parse(String(original.evidence)) : undefined;
+  const dispatchReceipt = () =>
+    dispatch &&
+    readControlReceipt(f.data, { requestId: dispatch.requestId, deviceId: dispatch.deviceId });
+  const originalReceipt = dispatchReceipt();
+  if (dispatch) {
+    expect(command(dispatch.requestId)).toMatchObject({
+      session_id: sessionId,
+      device_id: dispatch.deviceId,
+      phase: "resolved",
+    });
+    expect(originalReceipt).toMatchObject({
+      found: true,
+      status: "accepted",
+      requestId: dispatch.requestId,
+      sessionId,
+      operation: "send",
+      runtimeBootId: dispatch.runtimeBootId,
+      completionObserved: false,
+      ack: { accepted: true, completed: false, requestId: dispatch.requestId, sessionId },
+    });
+  }
+  if (originalId) {
+    expect(originalEvidence).toMatchObject(
+      lost
+        ? { agyCreateSessionId: sessionId, nativeId: f.nativeId(sessionId), operation: "create" }
+        : { nativeId: f.nativeId(sessionId), operation: "send" },
+    );
+    expect(originalEvidence).not.toHaveProperty("agyPromptTerminal");
+  }
   if (scenario.startsWith("wrong target")) {
     const request = await originalControlRequest(f, sessionId, action, true);
     const result = await f.web.managedControl(request, false);
@@ -6744,8 +6790,18 @@ it.each(
     await f.finishTurn(sessionId);
   } else {
     const request = await originalControlRequest(f, sessionId, action);
-    const idle =
-      action === "stop" ? f.observeUpdate(sessionId, () => undefined, "idle") : undefined;
+    const prompt = f.writes.slice(0, start).findLast(({ method }) => method === "session/prompt");
+    if (!prompt) throw new Error("expected a prompt for the original turn");
+    expect(request.turnId).toBe(String(prompt.id));
+    if (action === "stop") f.holdCancelReply();
+    const terminal = Promise.withResolvers<void>();
+    if (queueInFlight) {
+      const record = promptTerminal.recordAntigravityPromptTerminal;
+      vi.spyOn(promptTerminal, "recordAntigravityPromptTerminal").mockImplementation((...args) => {
+        record(...args);
+        if (args[1].requestId === originalId) terminal.resolve();
+      });
+    }
     const result = await f.web.managedControl(request, false);
     expect(result).toMatchObject({ accepted: true, sessionId, requestId: request.requestId });
     expect(f.writes.slice(start)).toMatchObject(
@@ -6761,10 +6817,24 @@ it.each(
     expect(await f.web.managedControl(request, false)).toEqual(result);
     expect(f.writes).toHaveLength(start + 1);
     expect(f.receipt(createId)).toEqual(initialReceipt);
-    if (lost) expect(command(createId)).toMatchObject({ phase: "dispatched", result: null });
     if (scheduled?.queued) expect(f.receipt(scheduled.queued.requestId)).toEqual(queueReceipt);
-    if (idle) await idle;
-    else await f.finishTurn(sessionId);
+    if (dispatch) expect(dispatchReceipt()).toEqual(originalReceipt);
+    if (originalId) expect(command(originalId)).toEqual(original);
+    if (lost) expect(command(createId)).toMatchObject({ phase: "dispatched", result: null });
+
+    await f.finishTurn(sessionId, action === "stop" ? "cancelled" : "end_turn");
+    if (queueInFlight) {
+      await terminal.promise;
+      const settled = command(dispatch.requestId);
+      expect(JSON.parse(String(settled?.evidence)).agyPromptTerminal).toEqual({
+        rpcId: String(prompt.id),
+        outcome: action === "stop" ? "cancelled" : "completed",
+        at: expect.any(Number),
+      });
+      expect(settled?.result).toBe(original?.result);
+      expect(dispatchReceipt()).toEqual(originalReceipt);
+    }
+    if (lost) expect(command(createId)).toEqual(original);
   }
 
   if (scenario.endsWith("then new turn")) {

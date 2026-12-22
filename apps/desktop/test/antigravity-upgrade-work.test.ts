@@ -176,6 +176,7 @@ it("admits only the exact live claim and keeps an unaccounted same-boot attempt 
   expect(
     antigravityUpgradeBlocker(f.host, f.binding, {
       requestId,
+      sessionId: f.binding.sessionId,
       fingerprint: requestId,
       deviceId: "device",
       evidence,
@@ -184,6 +185,7 @@ it("admits only the exact live claim and keeps an unaccounted same-boot attempt 
   expect(
     antigravityUpgradeBlocker(f.host, f.binding, {
       requestId,
+      sessionId: f.binding.sessionId,
       fingerprint: "another-claim",
       deviceId: "device",
       evidence,

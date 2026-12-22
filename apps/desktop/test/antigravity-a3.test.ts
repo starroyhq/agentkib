@@ -2778,7 +2778,8 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(
       await run.direct(f.workerId, "approve", { approvalId: "9", decision: "allow", turnId }),
     ).toMatchObject({ accepted: true });
-    expect(list).toHaveBeenCalledTimes(2);
+    // Active control uses the already matched attachment, avoiding a second lookup.
+    expect(list).toHaveBeenCalledOnce();
     list.mockClear();
     expect(await run.direct(f.workerId, "stop", { turnId })).toMatchObject({ accepted: true });
     expect(list).not.toHaveBeenCalled();
@@ -3089,12 +3090,18 @@ describe("Antigravity A3 over isolated ACP", () => {
     "native model reverts after announcing target",
     "native trajectory change",
     "caller revokes permission after the first setter",
+    "a different unresolved command appears after the first setter",
+    "the current command identity changes after the first setter",
   ] as const)("rechecks every setter after %s", async (scenario) => {
     const f = await fixture();
     const resetsEffort = scenario.startsWith("model resets effort");
     const effortChangesAfterConfirmation = scenario.startsWith("native effort ");
     const includesEffort = resetsEffort || effortChangesAfterConfirmation;
     const changeInLastSetter = scenario === "native conversation change during the last setter";
+    const otherCommand =
+      scenario === "a different unresolved command appears after the first setter";
+    const changedClaim = scenario === "the current command identity changes after the first setter";
+    const requestId = randomUUID();
     if (includesEffort) f.setNativeConfig({ thought_level: "high" });
     let revoked = false;
     const nativeOptions = (model: string, mode: string, effort?: string) => [
@@ -3113,6 +3120,23 @@ describe("Antigravity A3 over isolated ACP", () => {
     f.setConfigureBehavior((id, config) => {
       if (id !== (changeInLastSetter ? "mode" : "model") || config.model !== "new-model") return;
       const peer = f.peer("test-worker");
+      if (otherCommand) {
+        const other = randomUUID();
+        claimManagedCommand(f.root, other, f.workerId, other, deviceId, { operation: "settings" });
+        dispatchManagedCommand(f.root, other);
+      }
+      if (changedClaim) {
+        const ledger = openManagedLedger(f.root)!;
+        try {
+          expect(
+            ledger
+              .prepare("UPDATE managed_commands SET device_id=? WHERE request_id=?")
+              .run("different-device", requestId).changes,
+          ).toBe(1);
+        } finally {
+          ledger.close();
+        }
+      }
       const notifyOptions = () =>
         peer.update({
           sessionUpdate: "config_option_update",
@@ -3161,7 +3185,6 @@ describe("Antigravity A3 over isolated ACP", () => {
       ),
     });
     const clicked = await advanced;
-    const requestId = randomUUID();
     const checkGrant = vi.fn(() => {
       if (revoked) throw new Error("permission_denied");
     });
@@ -3204,13 +3227,28 @@ describe("Antigravity A3 over isolated ACP", () => {
         reason:
           scenario === "native trajectory change"
             ? "session-open-elsewhere"
-            : revoked
-              ? "permission_denied"
-              : "stale-or-disabled-control",
+            : otherCommand || changedClaim
+              ? "control-outcome-unconfirmed"
+              : revoked
+                ? "permission_denied"
+                : "stale-or-disabled-control",
       });
-      expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: result });
+      if (changedClaim) {
+        const ledger = openManagedLedger(f.root)!;
+        try {
+          expect(
+            ledger
+              .prepare("SELECT phase, result FROM managed_commands WHERE request_id=?")
+              .get(requestId),
+          ).toEqual({ phase: "dispatched", result: null });
+        } finally {
+          ledger.close();
+        }
+      } else expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: result });
     }
-    expect(checkGrant).toHaveBeenCalledTimes(writes.length + Number(revoked));
+    expect(checkGrant).toHaveBeenCalledTimes(
+      writes.length + Number(revoked || otherCommand || changedClaim),
+    );
     expect(peer.prompts()).toEqual([]);
   });
 

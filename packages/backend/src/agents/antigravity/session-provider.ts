@@ -1489,7 +1489,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       // A failed readback can follow native writes. Keep that receipt unknown, but the
       // next operation must reconnect and restore the last verified settings before it writes.
       if (settingsReadbackFailed)
-        finishManagedCommand(this.host.dataDir, request.requestId, result);
+        settleAntigravityControlRefusal(this.host.dataDir, identity, result, "dispatched");
       return result;
     }
   }

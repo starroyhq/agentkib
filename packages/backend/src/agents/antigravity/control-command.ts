@@ -2,6 +2,7 @@ import {
   claimManagedCommand,
   notifyManagedCommandResolution,
   openManagedLedger,
+  withManagedLedgerReader,
 } from "../../managed-ledger";
 import { traceAntigravityCommandClaim } from "./admission-trace";
 import { isRecord } from "./antigravity-frame-value";
@@ -34,30 +35,67 @@ export function claimAntigravityControl(
   return { previous, identity: { requestId, sessionId, fingerprint, deviceId, evidence } };
 }
 
-/** Settle a pre-write refusal only while the original command claim is still intact. */
+export type AntigravityControlClaim = {
+  requestId: string;
+  sessionId: string;
+  fingerprint: string;
+  deviceId: string | null;
+  evidence: Record<string, unknown>;
+};
+const claimKey =
+  "request_id=? AND session_id=? AND fingerprint=? AND device_id=? AND claim_version=1 AND evidence=?";
+
+function claimParameters({
+  requestId,
+  sessionId,
+  fingerprint,
+  deviceId,
+  evidence,
+}: AntigravityControlClaim) {
+  return [requestId, sessionId, fingerprint, deviceId ?? "", JSON.stringify(evidence)] as const;
+}
+
+export function canContinueAntigravityDefaultControl(
+  dataDir: string,
+  claim: AntigravityControlClaim,
+): boolean {
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      // Later setters share the original claim. Every other dispatched command still blocks.
+      const row = database
+        .prepare(`SELECT
+        EXISTS(SELECT 1 FROM managed_commands WHERE ${claimKey}
+          AND phase IN ('prepared','dispatched') AND result IS NULL) AND
+        NOT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND request_id<>?
+          AND phase='dispatched') AS allowed`)
+        .get(...claimParameters(claim), claim.sessionId, claim.requestId);
+      return row?.allowed === 1;
+    }) ?? false
+  );
+}
+
+/** Settle a refusal only while the original command claim is still intact. */
 export function settleAntigravityControlRefusal(
   dataDir: string,
-  claim: ReturnType<typeof claimAntigravityControl>["identity"],
+  claim: AntigravityControlClaim,
   result: Record<string, unknown>,
+  phase: "prepared" | "dispatched" = "prepared",
 ): Record<string, unknown> | undefined {
-  const { requestId, sessionId, fingerprint, deviceId, evidence } = claim;
-  const key =
-    "request_id=? AND session_id=? AND fingerprint=? AND device_id=? AND claim_version=1 AND evidence=?";
-  const encodedEvidence = JSON.stringify(evidence);
-  const identity = [requestId, sessionId, fingerprint, deviceId ?? "", encodedEvidence];
+  const identity = claimParameters(claim);
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
     const { changes } = database
       .prepare(`UPDATE managed_commands SET phase='resolved',result=?
-        WHERE ${key} AND phase='prepared' AND result IS NULL`)
-      .run(JSON.stringify(result), ...identity);
+        WHERE ${claimKey} AND phase=? AND result IS NULL`)
+      .run(JSON.stringify(result), ...identity, phase);
     if (changes === 1) {
-      notifyManagedCommandResolution(dataDir, requestId);
+      if (result.controlOutcome !== "unknown")
+        notifyManagedCommandResolution(dataDir, claim.requestId);
       return result;
     }
     const prior = database
-      .prepare(`SELECT result FROM managed_commands WHERE ${key} AND phase='resolved'`)
+      .prepare(`SELECT result FROM managed_commands WHERE ${claimKey} AND phase='resolved'`)
       .get(...identity);
     if (typeof prior?.result !== "string") return;
     const recorded: unknown = JSON.parse(prior.result);

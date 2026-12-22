@@ -75,6 +75,7 @@ export async function restartSharedAntigravityWorker(
       if (record.binding)
         assertAntigravityUpgradeAdmission({ dataDir, runtimeBootId }, record.binding, {
           requestId,
+          sessionId,
           deviceId,
           fingerprint,
           evidence,

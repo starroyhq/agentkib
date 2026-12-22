@@ -10,6 +10,7 @@ import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
 import { isRecord } from "./antigravity-frame-value";
 import { antigravityCreateInProgress } from "./create-first-write";
+import type { AntigravityControlClaim as ActiveControl } from "./control-command";
 import { isDeepStrictEqual } from "node:util";
 import {
   antigravityCommandCandidates,
@@ -21,13 +22,6 @@ import { exactBindingLease, hasNativeWriteAnchor } from "./upgrade-command-proof
 import { currentUnsentAntigravityTask } from "./upgrade-derived-work";
 
 export type Host = { dataDir: string; runtimeBootId: string | undefined };
-export type ActiveControl = {
-  requestId: string;
-  deviceId: string | null;
-  fingerprint: string;
-  evidence: Record<string, unknown>;
-};
-
 type State = "registered" | "zero-write" | "settled" | "resident" | "unresolved";
 type Reason = AntigravityRecoveryBlocker["reason"];
 type Fact = {
@@ -191,6 +185,7 @@ function classify(
     boot &&
     active &&
     row.request_id === active.requestId &&
+    row.session_id === active.sessionId &&
     row.fingerprint === active.fingerprint &&
     row.device_id === active.deviceId &&
     row.evidence === JSON.stringify(active.evidence) &&

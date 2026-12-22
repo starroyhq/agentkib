@@ -4,9 +4,12 @@ import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { managedSessionHasUnknownCommands } from "../../managed-ledger";
 import {
+  canContinueAntigravityDefaultControl,
+  type AntigravityControlClaim as ActiveControl,
+} from "./control-command";
+import {
   commandBlocker,
   withAntigravityUpgradeFacts,
-  type ActiveControl,
   type AntigravityUpgradeSnapshot,
   type Host,
 } from "./upgrade-facts";
@@ -126,6 +129,11 @@ export function assertAntigravityIdleControl(
 ) {
   if (binding?.storageScope === "shared-slot")
     assertAntigravityUpgradeAdmission(host, binding, active);
-  else if (managedSessionHasUnknownCommands(host.dataDir, sessionId))
+  else if (
+    active
+      ? active.sessionId !== sessionId ||
+        !canContinueAntigravityDefaultControl(host.dataDir, active)
+      : managedSessionHasUnknownCommands(host.dataDir, sessionId)
+  )
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }

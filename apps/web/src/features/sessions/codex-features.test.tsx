@@ -1166,12 +1166,16 @@ it.each(["same-origin", "lan-http"] as const)(
     expect(screen.getByRole("button", { name: "修改" })).toBeDisabled();
     const remove = screen.getByRole("button", { name: "移除" });
     expect(remove).toBeEnabled();
+    vi.mocked(state.client.codexQueue).mockResolvedValue({ sessionId: "s", data: [] });
     fireEvent.click(remove);
     await waitFor(() =>
       expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-delete", {
         queuedSubmissionId: "waiting",
       }),
     );
+    await waitFor(() => expect(screen.queryByText("Next message")).not.toBeInTheDocument());
+    if (lan) expect(screen.queryByText("队列为空")).not.toBeInTheDocument();
+    else expect(screen.getByText("队列为空")).toBeVisible();
   },
 );
 

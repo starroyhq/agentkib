@@ -374,7 +374,7 @@ export function SessionSendQueue({
       queueActionAvailable(action)
     );
   async function run(action: QueueControl, fields?: QueueFields) {
-    if (!enabled(action)) return;
+    if (scope.getRelease() || !enabled(action)) return;
     setOperation(true);
     try {
       if (await runSessionAction(`queue-${action}`, fields)) {

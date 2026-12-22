@@ -356,6 +356,7 @@ export function SessionTools({
     attachments: copy.attachment,
   };
   async function run(action: SessionAction, fields: ActionFields = {}): Promise<boolean> {
+    if (action.startsWith("queue-") && queueScope.getRelease()) return false;
     if (!enabled(action, fields)) return false;
     setOperation(true);
     try {
@@ -672,7 +673,8 @@ export function SessionTools({
                   <p role="status">{queueError}</p>
                 </OperationRow>
               )}
-              {!queueReleased &&
+              {!lanWaitQueue &&
+                !queueReleased &&
                 currentQueue?.generation === queueGeneration &&
                 queue?.data?.length === 0 && (
                   <OperationRow>

@@ -9,10 +9,7 @@ import {
 import { useI18n } from "@/core/useI18n";
 import { api } from "@/core/api";
 import type { ConversationSessionSummary } from "@/core/types";
-import {
-  PROJECT_AGENT_WORKER_NOTICE_THRESHOLD,
-  sessionCollection,
-} from "@agentkib/runtime-protocol";
+import { sessionCollection } from "@agentkib/runtime-protocol";
 import { hasCatalogRowsAwaitingRefresh, partitionProjectSessions } from "@agentkib/session-catalog";
 import {
   ProjectSessionOverflow,
@@ -694,8 +691,6 @@ export function SessionDirectory({
                       const leadWorkerActivity = leadWorkers.length
                         ? sessionGroupActivity(leadWorkers, locale)
                         : undefined;
-                      const leadOverThreshold =
-                        leadWorkersCount > PROJECT_AGENT_WORKER_NOTICE_THRESHOLD;
 
                       return (
                         <DirectoryAgentFilterSlot
@@ -815,12 +810,7 @@ export function SessionDirectory({
                             {leadWorkersCount > 0 && (
                               <span
                                 data-lead-worker-count={leadWorkersCount}
-                                data-over-threshold={leadOverThreshold ? "true" : undefined}
-                                title={
-                                  leadOverThreshold
-                                    ? drawerCopy.overTenNotice
-                                    : drawerCopy.leadWorkersCountLabel(leadWorkersCount)
-                                }
+                                title={drawerCopy.leadWorkersCountLabel(leadWorkersCount)}
                                 className="worker-drawer-lead-count inline-flex h-5 shrink-0 items-center gap-1 rounded-full px-1.5 text-[11px] font-medium tabular-nums"
                               >
                                 {leadWorkerActivity?.label && (
@@ -971,7 +961,6 @@ export function SessionDirectory({
         dropState={workerDrop.drawerDropState}
         dropRefusal={workerDrop.dropRefusal}
         operationBusy={workerDrop.operationBusy}
-        transientOverTenNotice={workerDrop.transientOverTenNotice}
         statusRevision={drawerStatusRevision}
         onSelectSession={(id) => hub.select(id)}
         onOpenSettings={(leadSessionId) => {

@@ -1,13 +1,11 @@
 import type { SupportedLocale } from "@/core/types";
 
 export interface WorkerDrawerCopy {
-  titlePrefix: string;
   title: (count: number) => string;
   dropPlaceholder: string;
   addAsWorker: string;
   makeLeadAndAdd: string;
   dropToRemove: string;
-  overTenNotice: string;
   assignLabel: string;
   settingsLabel: string;
   resizeLabel: string;
@@ -24,13 +22,11 @@ export interface WorkerDrawerCopy {
 
 export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
   "zh-CN": {
-    titlePrefix: "Worker",
     title: (count) => `Worker (${count})`,
     dropPlaceholder: "拖入会话",
     addAsWorker: "加入 Worker",
     makeLeadAndAdd: "设为项目 Agent 并添加",
     dropToRemove: "松手移出 Worker",
-    overTenNotice: "超过 10 个 Worker 可能影响电脑性能",
     assignLabel: "指派 Worker",
     settingsLabel: "项目 Agent 设置",
     resizeLabel: "调整 Worker 抽屉高度",
@@ -45,13 +41,11 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     lastReported: (time) => `${time} 汇报`,
   },
   "zh-Hant": {
-    titlePrefix: "Worker",
     title: (count) => `Worker (${count})`,
     dropPlaceholder: "拖入對話",
     addAsWorker: "加入 Worker",
     makeLeadAndAdd: "設為專案 Agent 並新增",
     dropToRemove: "放開移出 Worker",
-    overTenNotice: "超過 10 個 Worker 可能影響電腦效能",
     assignLabel: "指派 Worker",
     settingsLabel: "專案 Agent 設定",
     resizeLabel: "調整 Worker 抽屜高度",
@@ -66,13 +60,11 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     lastReported: (time) => `${time} 回報`,
   },
   "ja-JP": {
-    titlePrefix: "ワーカー",
     title: (count) => `ワーカー (${count})`,
     dropPlaceholder: "会話をドロップ",
     addAsWorker: "ワーカーに追加",
     makeLeadAndAdd: "プロジェクト Agent にして追加",
     dropToRemove: "ドロップして外す",
-    overTenNotice: "ワーカーが 10 件を超えるとコンピューターの性能に影響する場合があります",
     assignLabel: "ワーカーを割り当て",
     settingsLabel: "プロジェクト Agent 設定",
     resizeLabel: "ワーカー抽屜の高さを調整",
@@ -88,13 +80,11 @@ export const workerDrawerCopy: Record<SupportedLocale, WorkerDrawerCopy> = {
     lastReported: (time) => `${time} に報告`,
   },
   "en-US": {
-    titlePrefix: "Workers",
     title: (count) => `Workers (${count})`,
     dropPlaceholder: "Drop session",
     addAsWorker: "Add as Worker",
     makeLeadAndAdd: "Make Project Agent & add",
     dropToRemove: "Drop to remove Worker",
-    overTenNotice: "More than 10 Workers may affect computer performance",
     assignLabel: "Assign Workers",
     settingsLabel: "Project Agent settings",
     resizeLabel: "Resize Worker drawer height",

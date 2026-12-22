@@ -15,9 +15,6 @@
   --worker-drawer-role-bg: #eff4ff;
   --worker-drawer-role-fg: #1e40af;
   --worker-drawer-role-border: transparent;
-  --worker-drawer-amber-bg: #fef3c7;
-  --worker-drawer-amber-fg: #92400e;
-  --worker-drawer-amber-border: #f59e0b;
   --worker-drawer-drop-bg: #f3f7ff;
   --worker-drawer-drop-border: #2563eb;
   --worker-drawer-drop-fg: #1d4ed8;
@@ -52,9 +49,6 @@
   --worker-drawer-role-bg: #1d2842;
   --worker-drawer-role-fg: #93c5fd;
   --worker-drawer-role-border: transparent;
-  --worker-drawer-amber-bg: #3d2d14;
-  --worker-drawer-amber-fg: #fcd34d;
-  --worker-drawer-amber-border: #d97706;
   --worker-drawer-drop-bg: #162036;
   --worker-drawer-drop-border: #60a5fa;
   --worker-drawer-drop-fg: #93c5fd;
@@ -107,9 +101,6 @@
     --worker-drawer-role-bg: #dbeafe;
     --worker-drawer-role-fg: #1e3a8a;
     --worker-drawer-role-border: #1e3a8a;
-    --worker-drawer-amber-bg: #fef3c7;
-    --worker-drawer-amber-fg: #78350f;
-    --worker-drawer-amber-border: #b45309;
     --worker-drawer-drop-bg: #eff6ff;
     --worker-drawer-drop-border: #1d4ed8;
     --worker-drawer-drop-fg: #1e3a8a;
@@ -139,9 +130,6 @@
     --worker-drawer-role-bg: #1e3a5f;
     --worker-drawer-role-fg: #93c5fd;
     --worker-drawer-role-border: #93c5fd;
-    --worker-drawer-amber-bg: #3d2b0d;
-    --worker-drawer-amber-fg: #fde68a;
-    --worker-drawer-amber-border: #f59e0b;
     --worker-drawer-drop-bg: #101b33;
     --worker-drawer-drop-border: #93c5fd;
     --worker-drawer-drop-fg: #bfdbfe;
@@ -323,12 +311,6 @@
   border: 1px solid var(--worker-drawer-role-border);
 }
 
-.worker-drawer-amber-pill {
-  background-color: var(--worker-drawer-amber-bg);
-  color: var(--worker-drawer-amber-fg);
-  border: 1px solid var(--worker-drawer-amber-border);
-}
-
 .worker-drawer-empty-zone {
   border: 1.5px dashed var(--worker-drawer-empty-border);
   color: var(--worker-drawer-muted-fg);
@@ -365,12 +347,6 @@
 .worker-drawer-lead-count {
   background-color: var(--worker-drawer-lead-pill-bg);
   color: var(--worker-drawer-lead-pill-fg);
-}
-
-.worker-drawer-lead-count[data-over-threshold="true"] {
-  background-color: var(--worker-drawer-amber-bg);
-  color: var(--worker-drawer-amber-fg);
-  border: 1px solid var(--worker-drawer-amber-border);
 }
 
 .session-directory-tree[data-worker-remove-drop="active"] {

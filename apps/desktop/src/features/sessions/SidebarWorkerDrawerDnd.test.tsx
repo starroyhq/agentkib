@@ -593,37 +593,6 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
     expect(within(upperTree).getByText("跑任务 Worker")).toBeVisible();
   });
 
-  it("A8 / U290: shows transient amber notice when dropping the 11th worker", async () => {
-    const lead = makeSession({
-      id: "lead-10",
-      title: "十人主控",
-      orchestration: { role: "lead", workers: 10, paused: false },
-    });
-    const tenWorkers = Array.from({ length: 10 }, (_, idx) =>
-      makeSession({
-        id: `w-${idx + 1}`,
-        title: `Worker ${idx + 1}`,
-        orchestration: { role: "worker", leadId: lead.id, name: `w${idx + 1}` },
-      }),
-    );
-    const eleventh = makeSession({ id: "cand-11", title: "第十一个会话" });
-    hub.sessions = [lead, ...tenWorkers, eleventh];
-    hub.selected = lead;
-
-    const { container } = renderDirectory();
-    const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
-    const row11 = screen.getByRole("button", { name: /第十一个会话/ });
-
-    const dt = createDataTransfer();
-    fireEvent.dragStart(row11, { dataTransfer: dt });
-    fireEvent.dragOver(drawer, { dataTransfer: dt });
-    fireEvent.drop(drawer, { dataTransfer: dt });
-
-    await waitFor(() =>
-      expect(within(drawer).getByText(workerDrawerCopy["zh-CN"].overTenNotice)).toBeVisible(),
-    );
-  });
-
   it("A3: hovering over a collapsed drawer bar auto-expands after 350ms", async () => {
     vi.useFakeTimers();
     try {
@@ -910,7 +879,7 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
     await user.click(within(confirm).getByRole("button", { name: "取消" }));
   });
 
-  it("U290: shows transient over-10 notice even when quickly dropping the 11th worker onto a collapsed drawer", async () => {
+  it("adds the eleventh worker on a quick drop without expanding the drawer or showing a warning", async () => {
     const lead = makeSession({
       id: "lead-10",
       title: "十人主控",
@@ -929,7 +898,15 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
     // Drawer starts collapsed and user drops immediately (before 350ms hover-expand timer).
     useSessionViewStore.setState({ workerDrawerOpen: false });
 
-    const { container } = renderDirectory();
+    hub.refresh = vi.fn(async () => {
+      hub.sessions = [
+        { ...lead, orchestration: { role: "lead", workers: 11, paused: false } },
+        ...tenWorkers,
+        { ...eleventh, orchestration: { role: "worker", leadId: lead.id, name: "w11" } },
+      ];
+    });
+
+    const { container, rerender } = renderDirectory();
     const drawer = container.querySelector<HTMLElement>("[data-worker-drawer]")!;
     const candRow = screen.getByRole("button", { name: /第 11 个会话/ });
 
@@ -945,11 +922,14 @@ describe("SidebarWorkerDrawer Drag-and-Drop (T1–T8 / A2–A8)", () => {
         workers: [eleventh.id],
       }),
     );
-    // Transient U290 notice must appear even while drawer stays collapsed.
-    await waitFor(() =>
-      expect(drawer.querySelector("[data-worker-over-ten-notice]")).toHaveTextContent(
-        workerDrawerCopy["zh-CN"].overTenNotice,
-      ),
+    await waitFor(() => expect(hub.refresh).toHaveBeenCalledTimes(1));
+    rerender(
+      <AppDialogProvider>
+        <SessionDirectory />
+      </AppDialogProvider>,
     );
+    const toggle = within(drawer).getByRole("button", { name: "Worker (11)" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(drawer).queryByRole("status")).toBeNull();
   });
 });

@@ -19,7 +19,7 @@ import { serialQueueMode } from "./validate/serial-queue";
 import {
   personalQueueClaim,
   serialPersonalQueueIsVerified,
-  unwrittenQueueClaim,
+  dispatchLineageVerified,
   type QueuedWithdrawalProof,
 } from "./personal-queue-attempt-facts";
 
@@ -178,7 +178,7 @@ export function withdrawQueuedUploads(
     !current ||
     !serialPersonalQueueIsVerified(database, withdrawal.work, current, scope) ||
     personalQueueClaim(database, b.attempt) ||
-    (initial !== b.attempt && !unwrittenQueueClaim(database, initial, scope, b.deviceId))
+    !dispatchLineageVerified(database, b.itemId, [initial], b.attempt, scope, b.deviceId)
   )
     return REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
   const changed = database

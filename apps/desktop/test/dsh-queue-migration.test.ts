@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -20,6 +20,8 @@ import { unconfirmedQueuePause } from "../../../packages/backend/src/agents/clau
 import {
   DshQueueMigration,
   migrateDshQueue,
+  type DshQueueMigrationCopy,
+  type DshQueueMigrationScope,
 } from "../../../packages/backend/src/agents/dsh/dsh-queue-migration";
 import {
   claimManagedCommand,
@@ -47,6 +49,26 @@ const owned = (requestId: string, text = requestId) => ({
 
 type Item = ReturnType<typeof owned>;
 type NativeEvent = { seq: number; type: string; data: Record<string, unknown> };
+
+function signCopy(copy: Omit<DshQueueMigrationCopy, "signature">): DshQueueMigrationCopy {
+  const { id, requestId, content } = copy;
+  const signature = createHash("sha256")
+    .update(JSON.stringify([id, requestId, ...content]))
+    .digest("hex");
+  return { ...copy, signature };
+}
+
+function finishCut(
+  migration: DshQueueMigration,
+  target: DshQueueMigrationScope,
+  copy: DshQueueMigrationCopy,
+  cutCursor: number,
+) {
+  const claim = migration.claimCut(target, copy);
+  expect(claim).not.toBe(false);
+  if (!claim) throw new Error("Could not claim the fixture copy");
+  return (cursor = cutCursor) => migration.finishCut(target, claim, cursor);
+}
 
 function fixture(nextTurn: Item[] = [owned("ours")]) {
   const header = { id: "session", cwd: "/test" };
@@ -216,14 +238,13 @@ describe("DSH queue migration journal", () => {
       workspaceId: "workspace",
       key: `${serialQueuePrefix}session:${"f".repeat(64)}`,
     };
-    const copy = {
+    const copy = signCopy({
       id: "queue-native",
       requestId: randomUUID(),
       cursor: 3,
       position: 0,
-      signature: "a".repeat(64),
       content: [{ type: "text" as const, text: "queued work" }],
-    };
+    });
     let now = 1_000;
     const clock = () => now;
     const store = new ClaudeHostStateStore(root, "before", { requireQueueConfirmation: true });
@@ -232,6 +253,7 @@ describe("DSH queue migration journal", () => {
       overrides: Record<string, unknown> = {},
       outcomes = "accepted",
       requestId = copy.requestId,
+      itemId?: string,
     ) => {
       claimManagedCommand(root, requestId, target.sessionId, "fingerprint", "device-a", {
         operation: "queue-add",
@@ -244,7 +266,7 @@ describe("DSH queue migration journal", () => {
       finishManagedCommand(root, requestId, {
         accepted: outcomes === "accepted",
         controlOutcome: outcomes,
-        queuedSubmission: { id: copy.id },
+        ...(itemId && { queuedSubmission: { id: itemId } }),
       });
     };
     const restart = () => {
@@ -288,10 +310,10 @@ describe("DSH queue migration journal", () => {
     expect(f.store.peek(f.target.key)?.work ?? []).toEqual([]);
     const { reopened, journal: next } = f.restart();
     expect(next.read(f.target, f.copy.requestId)).toMatchObject({ phase: "copied", copy: f.copy });
-    expect(next.claimCut(f.target, f.copy)).toBe(true);
-    expect(next.finishCut(f.target, f.copy, 3)).toBe(false);
-    expect(next.finishCut(f.target, f.copy, 4)).toBe(true);
-    expect(next.finishCut(f.target, f.copy, 4)).toBe(true);
+    const finish = finishCut(next, f.target, f.copy, 4);
+    expect(finish(3)).toBe(false);
+    expect(finish()).toBe(true);
+    expect(finish()).toBe(true);
     expect(reopened.peek(f.target.key)?.work).toMatchObject([
       { originRequestId: f.copy.requestId, originDeviceId: "device-a", input: f.copy.content },
     ]);
@@ -317,8 +339,7 @@ describe("DSH queue migration journal", () => {
       const f = journal();
       f.admit();
       expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
-      expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
-      expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
+      expect(finishCut(f.migration, f.target, f.copy, 4)()).toBe(true);
       const { reopened } = f.restart();
       reopened.update(f.target.key, (state, db) => {
         if (shape === "missing journal")
@@ -357,11 +378,11 @@ describe("DSH queue migration journal", () => {
       expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
       const reserved = f.migration.read(f.target, f.copy.requestId)!.queueId;
       if (phase === "cutting" || phase === "reclaimed")
-        expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
+        expect(f.migration.claimCut(f.target, f.copy)).not.toBe(false);
       if (phase === "reclaimed") {
         const registry = registerDelegatedCopy(f);
         expect(registry.remove("lead")).toBe(true);
-        expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
+        expect(finishCut(f.migration, f.target, f.copy, 4)()).toBe(true);
       }
       if (phase === "consumed" || phase === "discarded")
         f.migration.notePresence(
@@ -372,7 +393,7 @@ describe("DSH queue migration journal", () => {
       const { reopened, journal: next } = f.restart();
       expect(next.read(f.target, f.copy.requestId)).toMatchObject({ phase, queueId: reserved });
       expect(reopened.peek(f.target.key)?.work ?? []).toEqual([]);
-      const nearby = { ...f.copy, id: "native-neighbor", requestId: randomUUID() };
+      const nearby = signCopy({ ...f.copy, id: "native-neighbor", requestId: randomUUID() });
       f.admit({}, "accepted", nearby.requestId);
       vi.mocked(randomUUID).mockReturnValueOnce(reserved as ReturnType<typeof randomUUID>);
 
@@ -409,9 +430,9 @@ describe("DSH queue migration journal", () => {
     f.store.update(otherKey, (_state, db) => {
       db.prepare("DELETE FROM dsh_queue_migrations WHERE scope=?").run(otherKey);
     });
-    expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
+    const finish = finishCut(f.migration, f.target, f.copy, 4);
     addConflict();
-    expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(false);
+    expect(finish()).toBe(false);
     expect(f.store.peek(f.target.key)?.work ?? []).toEqual([]);
     expect(f.migration.read(f.target, f.copy.requestId)).toMatchObject({
       phase: "cutting",
@@ -420,6 +441,319 @@ describe("DSH queue migration journal", () => {
       copy: f.copy,
     });
   });
+
+  const migrationActions = [
+    { name: "valid", boundary: "before cut", source: "none", allowed: true },
+    { name: "no durable copy", boundary: "before cut", source: "missing copy", allowed: false },
+    { name: "replaced body", boundary: "before cut", source: "copy body", allowed: false },
+    {
+      name: "different copy cursor",
+      boundary: "before cut",
+      source: "copy cursor",
+      allowed: false,
+    },
+    {
+      name: "unknown admission version",
+      boundary: "before cut",
+      source: "version",
+      allowed: false,
+    },
+    { name: "valid", boundary: "after cut", source: "none", allowed: true },
+    { name: "no durable copy", boundary: "after cut", source: "missing copy", allowed: false },
+    { name: "no journal row", boundary: "after cut", source: "missing row", allowed: false },
+    {
+      name: "malformed durable copy",
+      boundary: "after cut",
+      source: "invalid copy",
+      allowed: false,
+    },
+    { name: "replaced body", boundary: "after cut", source: "copy body", allowed: false },
+    {
+      name: "different journal owner",
+      boundary: "after cut",
+      source: "header owner",
+      allowed: false,
+    },
+    {
+      name: "different owner and copy",
+      boundary: "after cut",
+      source: "header and copy",
+      allowed: false,
+    },
+    {
+      name: "different copy request",
+      boundary: "after cut",
+      source: "copy request",
+      allowed: false,
+    },
+    { name: "unknown admission version", boundary: "after cut", source: "version", allowed: false },
+    {
+      name: "wrong result request",
+      boundary: "after cut",
+      source: "result request",
+      allowed: false,
+    },
+    { name: "wrong result item", boundary: "after cut", source: "result item", allowed: false },
+    { name: "accepted and unwritten", boundary: "after cut", source: "conflict", allowed: false },
+  ] as const;
+
+  it.each(migrationActions)(
+    "adjudicates $name $boundary and reopens the committed successor",
+    async ({ boundary, source, allowed }) => {
+      const f = journal();
+      const id = f.copy.requestId;
+      const entry = owned(id, "Original native input");
+      entry.content.push({
+        type: "image",
+        attachment: { size: 64, mediaType: "image/png", attachmentId: "sha256:" + "9".repeat(64) },
+      });
+      const n = fixture([entry]);
+      const content = n.list([id])![0];
+      f.admit({}, "accepted", id, content.id);
+      const changeCopy = (field: string, value: string | number | null) =>
+        f.store.update(f.target.key, (_state, db) => {
+          db.prepare(`UPDATE dsh_queue_migrations SET record=json_set(record,?,?)
+            WHERE scope=? AND request_id=?`).run(field, value, f.target.key, id);
+        });
+      const inject = () => {
+        switch (source) {
+          case "header owner":
+            return changeCopy("$.queueId", randomUUID());
+          case "header and copy":
+            changeCopy("$.queueId", randomUUID());
+            return changeCopy("$.copy.content[0].text", "Different owner input");
+          case "missing copy":
+            return changeCopy("$.copy", null);
+          case "missing row":
+            return f.store.update(f.target.key, (_state, db) => {
+              expect(
+                db
+                  .prepare(`DELETE FROM dsh_queue_migrations WHERE scope=? AND request_id=?`)
+                  .run(f.target.key, id).changes,
+              ).toBe(1);
+            });
+          case "invalid copy":
+            return changeCopy("$.copy", "not a copy");
+          case "copy body":
+            return changeCopy("$.copy.content[0].text", "Different native input");
+          case "copy cursor":
+            return changeCopy("$.copy.cursor", content.cursor + 1);
+          case "copy request":
+            return changeCopy("$.copy.requestId", randomUUID());
+          case "version":
+          case "result request":
+          case "result item":
+          case "conflict":
+            return f.store.update(f.target.key, (_state, db) => {
+              const statements = {
+                version: "claim_version=9",
+                "result request": "result=json_set(result,'$.requestId','another-request')",
+                "result item": "result=json_set(result,'$.queuedSubmission.id','different-native')",
+                conflict: "evidence=json_set(evidence,'$.controlOutcome','not-dispatched')",
+              };
+              expect(
+                db
+                  .prepare(`UPDATE managed_commands SET ${statements[source]}
+                WHERE request_id=?`)
+                  .run(id).changes,
+              ).toBe(1);
+            });
+        }
+      };
+      let preparations = 0;
+      let recordedBeforeCut: ReturnType<DshQueueMigration["read"]>;
+      let storedAfterCut: ReturnType<DshQueueMigration["read"]>;
+      const prepare = f.migration.prepare.bind(f.migration);
+      vi.spyOn(f.migration, "prepare").mockImplementationOnce((...args) => {
+        preparations++;
+        const result = prepare(...args);
+        recordedBeforeCut = f.restart().journal.read(f.target, id);
+        if (boundary === "before cut") inject();
+        return result;
+      });
+      const connection = {
+        pendingRequests: async () => n.agent.inbox.nextTurn.map((item) => item.source.rpcId),
+        presence: vi.fn(async (requestId: string, cursor: number) => n.check(requestId, cursor)),
+        copy: vi.fn(async (ids: string[]) => n.list(ids)),
+        cut: vi.fn(async (item) => {
+          expect(f.restart().journal.read(f.target, id)).toMatchObject({ phase: "cutting" });
+          const result = await n.cut(item);
+          if (boundary === "after cut") inject();
+          if (source === "header owner" || source === "header and copy")
+            storedAfterCut = f.restart().journal.read(f.target, id);
+          return result;
+        }),
+      };
+
+      await expect(migrateDshQueue(f.migration, f.target, connection)).resolves.toBe(allowed);
+      const { reopened, journal: next } = f.restart();
+      const cut = allowed || boundary === "after cut";
+      const beforeReplay = next.read(f.target, id);
+      expect(preparations).toBe(1);
+      expect(recordedBeforeCut!).toMatchObject({ phase: "copied", copy: content });
+      expect(connection.cut).toHaveBeenCalledTimes(cut ? 1 : 0);
+      expect(n.updateQueue).toHaveBeenCalledTimes(cut ? 1 : 0);
+      expect(n.agent.inbox.nextTurn.map((item) => item.source.rpcId)).toEqual(cut ? [] : [id]);
+      if (allowed) {
+        expect(beforeReplay).toMatchObject({ phase: "reclaimed", cutCursor: 1, copy: null });
+        expect(reopened.peek(f.target.key)?.work).toMatchObject([
+          { id: recordedBeforeCut!.queueId, originRequestId: id, input: content.content },
+        ]);
+      } else if (source === "header owner" || source === "header and copy") {
+        expect(reopened.peek(f.target.key)?.work ?? []).toEqual([]);
+        expect(beforeReplay).toEqual(
+          source === "header owner" ? { ...storedAfterCut, cutCursor: 1 } : storedAfterCut,
+        );
+      } else {
+        expect(reopened.peek(f.target.key)?.work ?? []).toEqual([]);
+        expect(beforeReplay).toMatchObject({
+          requestId: id,
+          queueId: recordedBeforeCut!.queueId,
+          phase: cut ? "cutting" : "copied",
+          cutCursor: cut ? 1 : null,
+          ...(cut && { copy: content }),
+        });
+      }
+      await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(allowed);
+      expect(next.read(f.target, id)).toEqual(beforeReplay);
+      expect(connection.cut).toHaveBeenCalledTimes(cut ? 1 : 0);
+    },
+  );
+
+  it.each(["same", "same-cursor body change", "new-cursor admission change"] as const)(
+    "rechecks reclaimed custody at the confirmation boundary (%s)",
+    async (change) => {
+      const f = journal();
+      f.admit();
+      expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+      expect(finishCut(f.migration, f.target, f.copy, 4)()).toBe(true);
+      const claim = f.migration.claimCut(f.target, f.copy);
+      if (!claim) throw new Error("Expected to claim the exact reclaimed body");
+      const { reopened, journal: next } = f.restart();
+      reopened.update(f.target.key, (state, db) => {
+        if (change === "same-cursor body change") state.work[0]!.input = "Replacement";
+        if (change === "new-cursor admission change") {
+          db.prepare("UPDATE managed_commands SET claim_version=9 WHERE request_id=?").run(
+            f.copy.requestId,
+          );
+        }
+      });
+      const before = reopened.peek(f.target.key)?.work;
+      expect(
+        next.finishCut(f.target, claim, change === "new-cursor admission change" ? 5 : 4),
+      ).toBe(change === "same");
+      expect(next.read(f.target, f.copy.requestId)?.cutCursor).toBe(4);
+      expect(reopened.peek(f.target.key)?.work).toEqual(before);
+    },
+  );
+
+  it.each(["reordered fields", "different value"] as const)(
+    "revalidates a legacy attachment copy only against a fresh matching native sample (%s)",
+    async (difference) => {
+      const f = journal();
+      const id = f.copy.requestId;
+      const entry = owned(id, "Same native input");
+      const attachmentId = "sha256:" + "a".repeat(64);
+      entry.content.push({
+        type: "image",
+        attachment: { size: 12, attachmentId, mediaType: "image/png" },
+      });
+      const n = fixture([entry]);
+      const original = n.list([id])![0];
+      f.admit();
+      expect(f.migration.prepare(f.target, original)).toBe("copied");
+      f.store.update(f.target.key, (_state, db) => {
+        const attachment = {
+          attachmentId,
+          mediaType: "image/png",
+          size: difference === "reordered fields" ? 12 : 13,
+        };
+        db.prepare(`UPDATE dsh_queue_migrations SET record=json_set(record,'$.copy.content[1].attachment',json(?))
+          WHERE scope=? AND request_id=?`).run(JSON.stringify(attachment), f.target.key, id);
+      });
+      const { reopened, journal: next } = f.restart();
+      const before = next.read(f.target, id);
+      expect(next.claimCut(f.target, original)).toBe(false);
+      const connection = {
+        pendingRequests: async () => n.agent.inbox.nextTurn.map((item) => item.source.rpcId),
+        presence: async (requestId: string, cursor: number) => n.check(requestId, cursor),
+        copy: async (ids: string[]) => n.list(ids),
+        cut: vi.fn(async (item) => n.cut(item)),
+      };
+      const matches = difference === "reordered fields";
+      await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(matches);
+      expect(n.updateQueue).toHaveBeenCalledTimes(matches ? 1 : 0);
+      expect(next.read(f.target, id)).toEqual(
+        matches
+          ? {
+              ...before,
+              phase: "reclaimed",
+              cutCursor: 1,
+              copy: null,
+              unknownSince: null,
+            }
+          : before,
+      );
+      expect(reopened.peek(f.target.key)?.work.map(({ input }) => input) ?? []).toEqual(
+        matches ? [entry.content] : [],
+      );
+    },
+  );
+
+  it.each([
+    { previous: "exact pending copy", canRecut: true },
+    { previous: "missing host copy", canRecut: false },
+    { previous: "edited host copy", canRecut: false },
+    { previous: "finished host copy", canRecut: false },
+  ])(
+    "rechecks $previous before replaying an already reclaimed cut",
+    async ({ previous, canRecut }) => {
+      const f = journal();
+      const id = f.copy.requestId;
+      const entry = owned(id, "Input after downgrade");
+      const n = fixture([structuredClone(entry)]);
+      f.admit();
+      const connection = {
+        pendingRequests: async () => n.agent.inbox.nextTurn.map((item) => item.source.rpcId),
+        copy: async (ids: string[]) => n.list(ids),
+        cut: vi.fn(async (item) => n.cut(item)),
+        presence: async (requestId: string, cursor: number) => n.check(requestId, cursor),
+      };
+      await expect(migrateDshQueue(f.migration, f.target, connection)).resolves.toBe(true);
+      expect(n.updateQueue).toHaveBeenCalledOnce();
+      const reserved = f.migration.read(f.target, id)!.queueId;
+      const { reopened, journal: next } = f.restart();
+      reopened.update(f.target.key, (state) => {
+        const item = state.work[0]!;
+        if (previous === "missing host copy") state.work = [];
+        if (previous === "edited host copy") {
+          item.editedByDeviceId = "device-a";
+          item.input = [{ type: "text", text: "Host revision" }];
+        }
+        if (previous === "finished host copy") {
+          item.status = "succeeded";
+          item.input = "";
+        }
+      });
+      const before = reopened.peek(f.target.key)?.work;
+      n.agent.inbox.nextTurn.push(structuredClone(entry));
+      await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(canRecut);
+      expect(n.updateQueue).toHaveBeenCalledTimes(canRecut ? 2 : 1);
+      expect(n.agent.inbox.nextTurn.map((item) => item.source.rpcId)).toEqual(canRecut ? [] : [id]);
+      const cursor = canRecut ? 2 : 1;
+      expect(next.read(f.target, id)).toMatchObject({ queueId: reserved, cutCursor: cursor });
+      expect(reopened.peek(f.target.key)?.work).toEqual(
+        canRecut
+          ? [
+              {
+                ...before![0],
+                dshQueueMigration: { requestId: id, cursor },
+              },
+            ]
+          : before,
+      );
+    },
+  );
 
   it.each(["original command", "reserved item", "existing command"])(
     "keeps the confirmed native cut and copy when a new dispatch number equals the %s",
@@ -430,7 +764,7 @@ describe("DSH queue migration journal", () => {
       f.admit({}, "accepted", existingRequest);
       expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
       const reserved = f.migration.read(f.target, f.copy.requestId)!.queueId;
-      expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
+      const finish = finishCut(f.migration, f.target, f.copy, 5);
       const occupied =
         collision === "original command"
           ? f.copy.requestId
@@ -439,7 +773,7 @@ describe("DSH queue migration journal", () => {
             : existingRequest;
       vi.mocked(randomUUID).mockReturnValueOnce(occupied);
 
-      expect(f.migration.finishCut(f.target, f.copy, 5)).toBe(false);
+      expect(finish()).toBe(false);
       expect(f.store.peek(f.target.key)?.work ?? []).toEqual([]);
       expect(f.migration.read(f.target, f.copy.requestId)).toMatchObject({
         phase: "cutting",
@@ -448,11 +782,11 @@ describe("DSH queue migration journal", () => {
         copy: f.copy,
       });
       expect(f.migration.claimCut(f.target, f.copy)).toBe(false);
-      expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(false);
-      expect(f.migration.finishCut(f.target, f.copy, 5)).toBe(false);
+      expect(finish(4)).toBe(false);
+      expect(finish()).toBe(false);
 
       const { reopened, journal: next } = f.restart();
-      const nearby = { ...f.copy, id: "native-neighbor", requestId: randomUUID() };
+      const nearby = signCopy({ ...f.copy, id: "native-neighbor", requestId: randomUUID() });
       f.admit({}, "accepted", nearby.requestId);
       const pending = [nearby.requestId, f.copy.requestId];
       const connection = {
@@ -466,7 +800,6 @@ describe("DSH queue migration journal", () => {
       for (const presence of ["queued", "consumed", "unknown", "absent"] as const)
         next.notePresence(f.target, f.copy.requestId, presence);
       await expect(migrateDshQueue(next, f.target, connection)).resolves.toBe(false);
-      expect(next.finishCut(f.target, f.copy, 5)).toBe(false);
       expect(next.claimCut(f.target, f.copy)).toBe(false);
       expect(connection.copy).not.toHaveBeenCalled();
       expect(connection.cut).not.toHaveBeenCalled();
@@ -508,6 +841,57 @@ describe("DSH queue migration journal", () => {
     expect(connection.cut).toHaveBeenCalledTimes(1);
     expect(f.store.peek(f.target.key)?.work ?? []).toEqual([]);
   });
+
+  it.each(["unchanged", "refreshed copy"] as const)(
+    "uses a presence observation only for the original copy across an awaited reply (%s)",
+    async (duringPresence) => {
+      const f = journal();
+      f.admit();
+      expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<string>();
+      const connection = {
+        pendingRequests: async () => [],
+        copy: vi.fn(),
+        cut: vi.fn(),
+        presence: vi.fn(async (_requestId: string, cursor: number) => {
+          if (cursor !== f.copy.cursor) return "queued";
+          entered.resolve();
+          return reply.promise;
+        }),
+      };
+      const pending = migrateDshQueue(f.migration, f.target, connection);
+      await entered.promise;
+      const next = f.restart().journal;
+      const refreshed = { ...f.copy, cursor: f.copy.cursor + 1 };
+      if (duringPresence === "refreshed copy")
+        expect(next.prepare(f.target, refreshed)).toBe("copied");
+      reply.resolve("consumed");
+
+      await expect(pending).resolves.toBe(duringPresence === "unchanged");
+      expect(connection.presence.mock.calls).toEqual(
+        duringPresence === "unchanged"
+          ? [[f.copy.requestId, f.copy.cursor]]
+          : [
+              [f.copy.requestId, f.copy.cursor],
+              [f.copy.requestId, refreshed.cursor],
+            ],
+      );
+      expect(connection.cut).not.toHaveBeenCalled();
+      expect(next.read(f.target, f.copy.requestId)).toMatchObject(
+        duringPresence === "unchanged"
+          ? {
+              phase: "consumed",
+              copy: null,
+            }
+          : {
+              phase: "copied",
+              copy: refreshed,
+            },
+      );
+      expect(f.store.peek(f.target.key)?.work ?? []).toEqual([]);
+    },
+  );
 
   function registerDelegatedCopy(f: ReturnType<typeof journal>) {
     const registry = new LeadRegistry(f.root, "before");
@@ -556,11 +940,11 @@ describe("DSH queue migration journal", () => {
       const settled = vi.fn();
       const unsubscribe = observeManagedCommandResolutions(f.root, settled);
       expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
-      expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
-      if (cutFirst) expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
+      const finish = finishCut(f.migration, f.target, f.copy, 4);
+      if (cutFirst) expect(finish()).toBe(true);
       if (removeWorker) registry.update("lead", (lead) => (lead.lanes = []));
       else expect(registry.remove("lead")).toBe(true);
-      if (!cutFirst) expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
+      if (!cutFirst) expect(finish()).toBe(true);
       expect(
         f.store.peek(f.target.key)?.work.filter(({ status }) => status !== "cancelled"),
       ).toEqual([]);
@@ -598,8 +982,7 @@ describe("DSH queue migration journal", () => {
     f.admit();
     const registry = registerDelegatedCopy(f);
     expect(f.migration.prepare(target, f.copy)).toBe("copied");
-    expect(f.migration.claimCut(target, f.copy)).toBe(true);
-    expect(f.migration.finishCut(target, f.copy, 4)).toBe(true);
+    expect(finishCut(f.migration, target, f.copy, 4)()).toBe(true);
     const itemId = queue.list(target.sessionId).data[0]!.id;
     const receipt = () =>
       readControlReceipt(f.root, { requestId: f.copy.requestId, deviceId: "device-a" });
@@ -633,8 +1016,7 @@ describe("DSH queue migration journal", () => {
       f.admit();
       const registry = registerDelegatedCopy(f);
       expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
-      expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
-      expect(f.migration.finishCut(f.target, f.copy, 4)).toBe(true);
+      expect(finishCut(f.migration, f.target, f.copy, 4)()).toBe(true);
 
       registry.updateReports("lead", (_lead, _keys, db) => {
         if (state === "started") {
@@ -682,7 +1064,7 @@ describe("DSH queue migration journal", () => {
       f.admit({}, "unknown");
       const registry = registerDelegatedCopy(f);
       expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
-      expect(f.migration.claimCut(f.target, f.copy)).toBe(true);
+      expect(f.migration.claimCut(f.target, f.copy)).not.toBe(false);
       const receipt = () =>
         readControlReceipt(f.root, {
           requestId: f.copy.requestId,
@@ -808,12 +1190,14 @@ describe("DSH queue migration journal", () => {
     "keeps native work followed by the reclaimed suffix when a middle cut is %s",
     async (failure) => {
       const f = journal();
-      const original = Array.from({ length: 3 }, (_, position) => ({
-        ...f.copy,
-        id: `native-${position}`,
-        requestId: randomUUID(),
-        position,
-      }));
+      const original = Array.from({ length: 3 }, (_, position) =>
+        signCopy({
+          ...f.copy,
+          id: `native-${position}`,
+          requestId: randomUUID(),
+          position,
+        }),
+      );
       for (const { requestId } of original) f.admit({}, "accepted", requestId);
       const ids = original.map(({ requestId }) => requestId);
       const pending = [...ids];

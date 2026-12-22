@@ -10115,6 +10115,9 @@ it.each([
   "wrong-immediate",
   "result-completion",
   "immediate-completion",
+  "same physical source",
+  "other physical source",
+  "other lease holder",
 ] as const)("Decision callback %s", async (fault) => {
   const { f, db, queue, receipt, permit, methods, attempts } = await preparedSharedQueue();
   const provider = f.web.antigravitySessionProvider();
@@ -10151,7 +10154,19 @@ it.each([
       "completion-value": { completionObserved: "invalid" },
       "wrong-result": { sessionId: "other" },
       "result-completion": { completionObserved: "invalid" },
+      "other physical source": { cliDatabaseIdentity: "different database" },
+      "other lease holder": {
+        agyLease: { ...JSON.parse(row.evidence).agyLease, bindingHostId: randomUUID() },
+      },
     };
+    if (fault === "same physical source") {
+      const original = db
+        .prepare(`SELECT json_extract(evidence,'$.cliDatabaseIdentity') AS source
+        FROM managed_commands WHERE json_extract(evidence,'$.agyCreateSessionId')=?`)
+        .get(sessionId);
+      expect(typeof original?.source).toBe("string");
+      edited[fault] = { cliDatabaseIdentity: original?.source };
+    }
     if (fault === "wrong-immediate") return { ...reply, sessionId: "other" };
     if (fault === "immediate-completion") return { ...reply, completionObserved: "invalid" };
     if (edited[fault]) {
@@ -10191,7 +10206,9 @@ it.each([
   expect
     .soft([out.accepted, out.original, out.body, out.settled, next])
     .toEqual(
-      fault === "clean" ? [true, true, false, true, true] : [false, true, true, false, false],
+      fault === "clean" || fault === "same physical source"
+        ? [true, true, false, true, true]
+        : [false, true, true, false, false],
     );
 });
 it.each(
@@ -10404,7 +10421,7 @@ it.each(
 });
 it.each(
   ["send", "queue-add"].flatMap((operation) =>
-    ["same", "0", "5"].map((target) => ({ operation, target })),
+    ["same", "missing marker", "0", "5"].map((target) => ({ operation, target })),
   ),
 )("Decision T $operation $target", async ({ operation, target }) => {
   const f = fixture(false, false, undefined, false, undefined, true);
@@ -10495,7 +10512,32 @@ it.each(
     status: "completed",
     turnId: actual,
   });
-  if (target !== "same") {
+  const queueItem = () =>
+    JSON.parse(
+      String(
+        db
+          .prepare(
+            "SELECT record FROM claude_host_states WHERE json_extract(record,'$.work[0].id')=?",
+          )
+          .get(item.id)!.record,
+      ),
+    ).work[0];
+  const retained = queueItem();
+  expect(retained).toMatchObject({
+    id: item.id,
+    requestId: item.requestId,
+    status: "succeeded",
+    requiresAttachments: true,
+  });
+  if (target === "missing marker") {
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET evidence=json_remove(evidence,'$.queuedSubmission') WHERE request_id=?",
+        )
+        .run(requestId).changes,
+    ).toBe(1);
+  } else if (target !== "same") {
     expect(actual).not.toBe(target);
     expect(
       db
@@ -10510,7 +10552,10 @@ it.each(
     runtimeBootId: f.web.antigravitySessionProvider().host.runtimeBootId,
   };
   const position = f.writes.length,
-    source = marker().turnId;
+    retainedReceipt = receipt(),
+    sentReceipt = db
+      .prepare("SELECT * FROM managed_commands WHERE request_id=?")
+      .get(item.requestId);
   const checks = process.env.NO_DIAG
     ? null
     : [undefined, requestId].map(
@@ -10529,7 +10574,11 @@ it.each(
   if (outcome.accepted) await f.finishTurn(sessionId);
   expect.soft(outcome.accepted).toBe(target === "same");
   expect.soft(frames).toEqual(target === "same" ? ["session/prompt"] : []);
-  expect.soft(marker().turnId).toBe(source);
+  expect.soft(receipt()).toEqual(retainedReceipt);
+  expect
+    .soft(db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(item.requestId))
+    .toEqual(sentReceipt);
+  expect.soft(queueItem()).toEqual(retained);
   if (checks) expect.soft(checks).toEqual(target === "same" ? [0, 0] : [1, 1]);
 });
 
@@ -10831,3 +10880,226 @@ it.each(["aligned", "other-source"] as const)(
     expect(f.binding(sessionId)).toEqual(active);
   },
 );
+
+const queueOriginSuccessors = [
+  { first: "queue", source: "healthy" },
+  { first: "queue", source: "wrong device" },
+  { first: "queue", source: "wrong client ID" },
+  { first: "queue", source: "wrong receipt ID" },
+  { first: "queue", source: "wrong receipt generation" },
+  { first: "reject and replace", source: "healthy" },
+  { first: "reject and replace", source: "missing predecessor" },
+  { first: "reject twice", source: "healthy" },
+  { first: "reject twice", source: "missing middle" },
+  { first: "edit", source: "healthy" },
+  { first: "edit", source: "missing edit" },
+  { first: "edit", source: "wrong edit device" },
+  { first: "edit", source: "wrong edit scope" },
+] as const;
+
+it.each(
+  (["send", "queue-add"] as const).flatMap((operation) =>
+    queueOriginSuccessors.map((entry) => ({ ...entry, operation })),
+  ),
+)("queue lineage successor $operation / $first / $source", async ({ operation, first, source }) => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const active = f.binding(sessionId);
+  if (active.status !== "active") throw new Error("Missing active binding");
+  const provider = f.web.antigravitySessionProvider();
+  const runtimeBootId = provider.host.runtimeBootId;
+  const host = { dataDir: f.data, runtimeBootId };
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  const origin = randomUUID();
+  const edit = randomUUID();
+  const base = { sessionId, deviceId, runtimeBootId };
+  const command = (id: string) =>
+    db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(id);
+  const control = async (op: string, requestId: string, extras: Record<string, unknown>) =>
+    f.web.managedControl({
+      ...base,
+      operation: op,
+      requestId,
+      ...extras,
+      experimentalEnabled: true,
+      expectedRevision: (await f.live(sessionId)).revision,
+    });
+  const enrolled = await control(operation, origin, {
+    text: "Original",
+    ...(operation === "send" && { allowQueue: true }),
+  });
+  expect(enrolled.accepted).toBe(true);
+  const entry = enrolled.queuedSubmission as { id: string; requestId: string };
+  const read = () =>
+    JSON.parse(
+      String(
+        db
+          .prepare(
+            "SELECT record FROM claude_host_states WHERE json_extract(record,'$.work[0].id')=?",
+          )
+          .get(entry.id)!.record,
+      ),
+    );
+  const offer = async () =>
+    (await f.web.serialScheduleList()).find((row) => row.sessionId === sessionId);
+  const fields = async () => ({
+    ...base,
+    itemId: entry.id,
+    requestId: read().work[0].requestId,
+    expectedRevision: (await f.live(sessionId)).revision,
+  });
+  const prepareAndSend = async () => {
+    const payload = await fields();
+    const permit = await f.web.serialSchedule({ ...payload, operation: "schedule-prepare" });
+    expect(permit.permitId).toEqual(expect.any(String));
+    return f.web.serialSchedule({
+      ...payload,
+      operation: "schedule-dispatch",
+      permitId: permit.permitId,
+      restrictNativePolicy: false,
+    });
+  };
+  await f.finishTurn(sessionId);
+  const frames = f.writes.length;
+  const starts = f.launches();
+  expect((await offer())?.next?.requestId).toBe(entry.requestId);
+  const starting = read();
+  const rejectedIds: string[] = [];
+  if (first === "edit") {
+    const updated = await control("queue-update", edit, {
+      queuedSubmissionId: entry.id,
+      text: "Edited",
+    });
+    expect(updated.accepted).toBe(true);
+    expect(read().work[0]).toMatchObject({
+      id: entry.id,
+      requestId: entry.requestId,
+      originRequestId: edit,
+      input: "Edited",
+      status: "pending",
+    });
+    expect(read().settledRequests).toContain(origin);
+  } else if (first === "reject and replace" || first === "reject twice") {
+    const runs = first === "reject twice" ? 2 : 1;
+    for (let index = 0; index < runs; index++) {
+      const retired = String(read().work[0].requestId);
+      rejectedIds.push(retired);
+      const refusal = vi.spyOn(provider, "control").mockResolvedValueOnce({
+        accepted: false,
+        completed: false,
+        controlOutcome: "not-dispatched",
+        reason: "operation-busy",
+      });
+      try {
+        expect((await prepareAndSend()).controlOutcome).toBe("not-dispatched");
+      } finally {
+        refusal.mockRestore();
+      }
+      expect(read().work[0]).toMatchObject({
+        id: entry.id,
+        originRequestId: origin,
+        input: "Original",
+        status: "pending",
+      });
+      expect(rejectedIds).not.toContain(read().work[0].requestId);
+      expect(JSON.parse(String(command(retired)?.result)).controlOutcome).toBe("not-dispatched");
+      expect(f.writes).toHaveLength(frames);
+    }
+  } else expect(read()).toEqual(starting);
+  expect(f.writes).toHaveLength(frames);
+  const next = read();
+  const current = next.work[0];
+  const corruptions = {
+    "missing predecessor": ["DELETE FROM managed_commands WHERE request_id=?", entry.requestId],
+    "missing middle": ["DELETE FROM managed_commands WHERE request_id=?", rejectedIds[1]!],
+    "missing edit": ["DELETE FROM managed_commands WHERE request_id=?", edit],
+    "wrong device": [
+      "UPDATE managed_commands SET device_id='another-device' WHERE request_id=?",
+      origin,
+    ],
+    "wrong client ID": [
+      "UPDATE managed_commands SET result=json_set(result,'$.queuedSubmission.clientUserMessageId','another-client') WHERE request_id=?",
+      origin,
+    ],
+    "wrong receipt ID": [
+      "UPDATE managed_commands SET result=json_set(result,'$.requestId','another-ID') WHERE request_id=?",
+      origin,
+    ],
+    "wrong receipt generation": [
+      "UPDATE managed_commands SET result=json_set(result,'$.runtimeBootId','another-generation') WHERE request_id=?",
+      origin,
+    ],
+    "wrong edit device": [
+      "UPDATE managed_commands SET device_id='another-device' WHERE request_id=?",
+      edit,
+    ],
+    "wrong edit scope": [
+      "UPDATE managed_commands SET result=json_set(result,'$.sessionId','another-session') WHERE request_id=?",
+      edit,
+    ],
+  } as const;
+  if (source !== "healthy") {
+    const [sql, key] = corruptions[source];
+    expect(db.prepare(sql).run(key).changes).toBe(1);
+  }
+  const previouslyObservedIds = [origin, edit, ...rejectedIds];
+  const receipts = previouslyObservedIds.map(command);
+  const healthy = source === "healthy";
+  if (!process.env.NO_DIAG) {
+    const diagnosis = (requestId?: string) =>
+      readAntigravityUpgradeBlockers(
+        host,
+        active.binding,
+        { receiptDeviceId: deviceId },
+        requestId ? { requestId } : undefined,
+      );
+    const before = diagnosis();
+    const blockerCount = healthy
+      ? 0
+      : source === "wrong edit device" || source === "wrong edit scope"
+        ? 2
+        : 1;
+    expect.soft(before.blockers).toHaveLength(blockerCount);
+    // A poisoned admission can be hidden from this device, but its refusal still applies.
+    if (source !== "wrong device" && source !== "wrong edit device" && source !== "missing edit")
+      expect.soft(diagnosis(origin).blockers).toHaveLength(healthy ? 0 : 1);
+    expect.soft(diagnosis()).toEqual(before);
+    expect(f.writes).toHaveLength(frames);
+  }
+  if (healthy) {
+    expect((await offer())?.next?.requestId).toBe(current.requestId);
+    expect((await prepareAndSend()).accepted).toBe(true);
+    await f.finishTurn(sessionId);
+    expect(read().work[0]).toMatchObject({
+      id: entry.id,
+      requestId: current.requestId,
+      status: "succeeded",
+      input: "",
+    });
+    expect(read().settledRequests).toContain(current.originRequestId);
+  } else {
+    const advertised = (await offer())?.next;
+    expect.soft(advertised).toBeNull();
+    const submitted = f.web.serialSchedule({ ...(await fields()), operation: "schedule-prepare" });
+    const prepared = await submitted.catch(() => undefined);
+    expect.soft(prepared?.permitId).toBeUndefined();
+    // A faulty implementation is driven through its actual successor so the frame oracle fails too.
+    if (prepared?.permitId) {
+      const outcome = await f.web.serialSchedule({
+        ...(await fields()),
+        operation: "schedule-dispatch",
+        permitId: prepared.permitId,
+        restrictNativePolicy: false,
+      });
+      if (outcome.accepted) await f.finishTurn(sessionId);
+    }
+    expect.soft(read()).toEqual(next);
+    expect.soft(command(current.requestId)).toBeUndefined();
+  }
+  expect(previouslyObservedIds.map(command)).toEqual(receipts);
+  expect(f.writes.slice(frames).map(({ method }) => method)).toEqual(
+    healthy ? ["session/prompt"] : [],
+  );
+  expect(f.launches()).toBe(starts);
+});

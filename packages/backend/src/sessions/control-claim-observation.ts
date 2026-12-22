@@ -1,10 +1,17 @@
 import type { DatabaseSync } from "node:sqlite";
-import { queueAttemptOwned, queueClaimOwnership } from "./queue-evidence-snapshot";
+import { queueAttemptOwned } from "./queue-evidence-snapshot";
+import { queueClaimOwnership } from "./personal-queue-attempt-facts";
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { EvidenceAxis } from "./evidence-adjudication";
+
+export type ScheduledSourceProof = (
+  database: DatabaseSync,
+  declarations: unknown[],
+) => EvidenceAxis;
 
 const claimObservation = new AsyncLocalStorage<{
   requestId: string;
-  prepared(): void;
+  prepared: { registered: boolean; source?: ScheduledSourceProof };
   authorize?: () => void;
   dispatch?: ScheduledClaimIdentity;
 }>();
@@ -25,7 +32,7 @@ type ScheduledClaimIdentity = {
 /** A removed or rolled-back claim must never look like a refusal before registration. */
 export function observeControlClaim<T>(
   requestId: string,
-  prepared: () => void,
+  prepared: { registered: boolean; source?: ScheduledSourceProof },
   run: () => T,
   authorize?: () => void,
   dispatch?: ScheduledClaimIdentity,
@@ -33,9 +40,15 @@ export function observeControlClaim<T>(
   return claimObservation.run({ requestId, prepared, authorize, dispatch }, run);
 }
 
+/** A physical source is fixed at the actual write, then checked in the settlement transaction. */
+export function observeScheduledControlSource(requestId: string, proof: ScheduledSourceProof) {
+  const current = claimObservation.getStore();
+  if (current?.requestId === requestId && current.dispatch) current.prepared.source = proof;
+}
+
 export function observeControlClaimPreparation(requestId: string): void {
   const scope = claimObservation.getStore();
-  if (scope?.requestId === requestId) scope.prepared();
+  if (scope?.requestId === requestId) scope.prepared.registered = true;
 }
 
 /** Provider preflight and the final queue mark authorize different effects. */

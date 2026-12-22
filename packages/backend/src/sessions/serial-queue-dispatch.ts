@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import {
   adjudicateAttempt,
   adjudicateEvidence,
@@ -24,20 +23,22 @@ import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-p
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import {
   serialPersonalQueueIsVerified,
+  serialQueueReplacementIsVerifiable,
   type PersonalQueueScope,
 } from "./personal-queue-attempt-facts";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
+import { finishControlReceiptInTransaction } from "./control-receipts";
+import { hasControlRefusalCounterevidence } from "./control-attempt-facts";
+
 import {
-  controlReceiptFingerprint,
-  finishControlReceiptInTransaction,
-  stableDshWireValue,
-  stableJson,
-} from "./control-receipts";
-import {
-  hasControlRefusalCounterevidence,
-  matchesControlAttemptScope,
-  type ControlAttemptScope,
-} from "./control-attempt-facts";
+  belongsToScheduledSend,
+  replacementDispatchId,
+  scheduledSendFingerprint,
+  type ScheduledSend,
+  type ScheduledSendClaim,
+} from "./scheduled-send-proof";
+import type { ScheduledSourceProof } from "./control-claim-observation";
+export { queuedSendRequest, scheduledSendFingerprint } from "./scheduled-send-proof";
 
 export function activeSerialQueueKeys(
   dataDir: string,
@@ -128,50 +129,11 @@ export function sameQueuedDispatchAttempt(item: ClaudeHostWork, expected: Claude
   );
 }
 
-export function queuedSendRequest(
-  {
-    sessionId,
-    requestId,
-    deviceId,
-    runtimeBootId,
-    expectedRevision,
-  }: {
-    sessionId: string;
-    requestId: string;
-    deviceId: string;
-    runtimeBootId: string;
-    expectedRevision: number;
-  },
-  input: unknown,
-) {
-  return {
-    operation: "send",
-    sessionId,
-    requestId,
-    deviceId,
-    runtimeBootId,
-    expectedRevision,
-    experimentalEnabled: true,
-    ...(typeof input === "string" ? { text: input } : { input }),
-  };
-}
-
-type ScheduledSend = ReturnType<typeof queuedSendRequest>;
-type ReceiptClaim = {
-  session_id: string;
-  device_id: string;
-  fingerprint: string;
-  claim_version: number;
-  phase: string;
-  result: string | null;
-  evidence: string | null;
-};
-
 function readScheduledClaim(database: DatabaseSync, requestId: string) {
   return database
     .prepare(`SELECT session_id,device_id,fingerprint,claim_version,phase,result,evidence
       FROM managed_commands WHERE request_id=?`)
-    .get(requestId) as ReceiptClaim | undefined;
+    .get(requestId) as ScheduledSendClaim | undefined;
 }
 
 function requireQueueResume(state: ClaudeHostState, reason: string) {
@@ -233,38 +195,6 @@ function parseObject(value: string | null): Record<string, unknown> | undefined 
   } catch {
     // A malformed receipt cannot prove an unwritten attempt.
   }
-}
-
-function belongsToScheduledSend(
-  row: ReceiptClaim,
-  evidence: Record<string, unknown> | undefined,
-  request: ScheduledSend,
-  scope: ControlAttemptScope,
-): evidence is Record<string, unknown> {
-  return (
-    row.session_id === request.sessionId &&
-    row.device_id === request.deviceId &&
-    row.fingerprint === scheduledSendFingerprint(request, scope.executionMode) &&
-    row.claim_version === 1 &&
-    evidence !== undefined &&
-    matchesControlAttemptScope(evidence, {
-      requestId: request.requestId,
-      sessionId: request.sessionId,
-    }) &&
-    evidence.operation === scope.operation &&
-    evidence.runtimeBootId === request.runtimeBootId &&
-    evidence.expectedRevision === scope.expectedRevision &&
-    evidence.workspaceId === scope.workspaceId &&
-    evidence.executionMode === scope.executionMode
-  );
-}
-
-export function scheduledSendFingerprint(request: ScheduledSend, executionMode: unknown) {
-  return controlReceiptFingerprint(
-    executionMode === "dsh-follower"
-      ? stableDshWireValue({ ...request, runtimeBootId: undefined })
-      : stableJson(request),
-  );
 }
 
 export function assertSerialQueueWrite(
@@ -341,8 +271,8 @@ function scheduledSettlement(
       match(result, !!row && result.accepted === true) ? "P" : "X",
     ),
   ];
+  const receipt = row && parseObject(row.result);
   if (row) {
-    const receipt = parseObject(row.result);
     const scopeMatches = belongsToScheduledSend(row, evidence, request, scope);
     observations.push(
       observeAttempt(
@@ -353,6 +283,13 @@ function scheduledSettlement(
       ),
     );
   }
+  const declarations = [result, evidence, receipt];
+  const physicalClaim =
+    target.executionMode === "antigravity-acp-managed" &&
+    attempt.dispatchedAt !== undefined &&
+    declarations.some(
+      (value) => value?.agyLease !== undefined || value?.cliDatabaseIdentity !== undefined,
+    );
   return {
     row,
     verdict: adjudicateAttempt(
@@ -360,11 +297,13 @@ function scheduledSettlement(
       {
         ...permits,
         H: serialPersonalQueueIsVerified(database, state.work, item, target) ? "P" : "X",
+        B: attempt.source?.(database, declarations) ?? (physicalClaim ? "M" : "P"),
         G: !row && registrationRequired ? "M" : "P",
       },
       replacement === undefined ||
         !observations.some((observation) => observation.result === "unwritten") ||
-        queueIdsAvailable(database, [replacement]),
+        (serialQueueReplacementIsVerifiable(database, state.work, item, target) &&
+          queueIdsAvailable(database, [replacement])),
     ),
   };
 }
@@ -447,6 +386,7 @@ type SettlementObservation = {
   registrationObserved: boolean;
   revoked: boolean;
   noRegistrationProof: boolean;
+  source?: ScheduledSourceProof;
 };
 
 /** A local authorization denial proves no write only with the full surviving attempt evidence. */
@@ -514,7 +454,7 @@ function settleCurrentSerialAttempt(
   )
     return "superseded";
 
-  const nextId = randomUUID();
+  const nextId = replacementDispatchId(item.id, item.requestId);
   const { row, verdict } = scheduledSettlement(
     database,
     state,

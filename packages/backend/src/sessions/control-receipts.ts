@@ -1,6 +1,5 @@
 import { queueAttemptOwned } from "./queue-evidence-snapshot";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { capturePersonStop } from "./person-stop";
 import {
@@ -11,33 +10,8 @@ import {
   replayManagedCommand,
 } from "../managed-ledger";
 
-export function stableJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (typeof value === "object" && value !== null) {
-    const record = value as Record<string, unknown>;
-    return `{${Object.keys(record)
-      .sort()
-      .filter((key) => record[key] !== undefined)
-      .map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value) ?? "null";
-}
-
-export function stableDshWireValue(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableDshWireValue).join(",")}]`;
-  if (value && typeof value === "object")
-    return `{${Object.entries(value)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${JSON.stringify(k)}:${stableDshWireValue(v)}`)
-      .join(",")}}`;
-  return JSON.stringify(value) ?? "null";
-}
-
-export function controlReceiptFingerprint(input: string): string {
-  return createHash("sha256").update(input).digest("hex");
-}
+import { controlReceiptFingerprint, stableJson } from "./control-fingerprint";
+export { controlReceiptFingerprint, stableDshWireValue, stableJson } from "./control-fingerprint";
 
 export function bindControlReceipt(dataDir: string, requestId: string, fingerprintInput: string) {
   const fingerprint = controlReceiptFingerprint(fingerprintInput);

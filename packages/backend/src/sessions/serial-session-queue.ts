@@ -70,7 +70,11 @@ import type { ManagedControlRequest } from "./control-admission";
 import { messageText } from "../session-events";
 import { queueEvidenceSnapshot, queueIdsAvailable } from "./queue-evidence-snapshot";
 import { serialPersonalQueueIsVerified } from "./personal-queue-attempt-facts";
-import { beforeScheduledControlWrite, observeControlClaim } from "./control-claim-observation";
+import {
+  beforeScheduledControlWrite,
+  observeControlClaim,
+  type ScheduledSourceProof,
+} from "./control-claim-observation";
 import { resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
 import {
   activeSerialQueueKeys,
@@ -1228,7 +1232,7 @@ export class SerialSessionQueue {
     };
     let attachment: ReturnType<typeof queuedUploadDispatch> | undefined;
     let localUnwritten = true;
-    let registrationObserved = false;
+    const claimed: { registered: boolean; source?: ScheduledSourceProof } = { registered: false };
     const recordLocalRefusal = () => {
       localUnwritten = dispatchedAt === undefined;
     };
@@ -1256,7 +1260,7 @@ export class SerialSessionQueue {
                 database,
                 sendRequest,
                 serialQueueReceiptScope(scope),
-                registrationObserved,
+                claimed.registered,
                 state,
                 item,
               );
@@ -1303,9 +1307,7 @@ export class SerialSessionQueue {
       localUnwritten = false;
       const response = await observeControlClaim(
         sendRequest.requestId,
-        () => {
-          registrationObserved = true;
-        },
+        claimed,
         () =>
           this.send(
             sendRequest,
@@ -1380,9 +1382,10 @@ export class SerialSessionQueue {
       (dispatchedAt === undefined || (codex && result.controlOutcome === "not-dispatched"));
     const observation = {
       dispatchedAt,
-      registrationObserved,
+      registrationObserved: claimed.registered,
       revoked,
       noRegistrationProof: adapterReturned || localUnwritten,
+      source: claimed.source,
     };
     if (refusedDuringWork) {
       let reportReturnFailed = false;

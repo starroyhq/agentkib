@@ -5033,163 +5033,284 @@ describe("queue action transitions at the stored item", () => {
   );
 });
 
-it("reaches a fixed point for real queue actions, including late and duplicate actions", async () => {
-  // The post-state and allowed effects are an independent oracle for the public actions.
-  const phases = ["absent", "waiting", "claimed", "paused", "delivered", "withdrawn"] as const;
-  type Phase = (typeof phases)[number];
-  const transitions = {
-    add: { absent: "waiting" },
-    prepare: { waiting: "claimed" },
-    release: { claimed: "waiting" },
-    pause: { waiting: "paused", claimed: "paused" },
-    resume: { paused: "waiting" },
-    dispatch: { claimed: "delivered" },
-    edit: { waiting: "waiting", paused: "paused" },
-    withdraw: { waiting: "withdrawn", paused: "withdrawn" },
-    read: {},
-  } satisfies Record<string, Partial<Record<Phase, Phase>>>;
-  type Action = keyof typeof transitions;
-  const effects: Record<Action, Partial<Record<Phase, Phase>>> = transitions;
-  const actions = Object.keys(transitions) as Action[];
-  const paths = new Map<Phase, Action[]>([["absent", []]]);
-  let checked = 0;
-  for (const [phase, path] of paths) {
+it("executes the stored queue transition graph until every reachable state has all successors", async () => {
+  type Stage = "absent" | "pending" | "claimed" | "succeeded" | "withdrawn";
+  type Model = {
+    stage: Stage;
+    paused: boolean;
+    owner: "origin" | "edit";
+    ticket: "none" | "live" | "stale";
+    editorReceipt: "none" | "refused" | "applied";
+  };
+  const actions = [
+    "add",
+    "prepare",
+    "expire",
+    "pause",
+    "resume",
+    "dispatch",
+    "edit",
+    "withdraw",
+    "read",
+  ] as const;
+  type Action = (typeof actions)[number];
+  const initial: Model = {
+    stage: "absent",
+    paused: false,
+    owner: "origin",
+    ticket: "none",
+    editorReceipt: "none",
+  };
+  const modelKey = (state: Model) => JSON.stringify(state);
+  const isEditable = (state: Model) => state.stage === "pending";
+  function step(state: Model, action: Action): Model {
+    switch (action) {
+      case "add":
+        return state.stage === "absent" ? { ...state, stage: "pending" } : state;
+      case "prepare":
+        return state.stage === "pending" && !state.paused
+          ? { ...state, stage: "claimed", ticket: "live" }
+          : state;
+      case "expire":
+        return state.ticket === "live" ? { ...state, stage: "pending", ticket: "stale" } : state;
+      case "pause":
+        return (state.stage === "pending" || state.stage === "claimed") && !state.paused
+          ? {
+              ...state,
+              paused: true,
+              stage: "pending",
+              ticket: state.ticket === "live" ? "stale" : state.ticket,
+            }
+          : state;
+      case "resume":
+        return state.paused ? { ...state, paused: false } : state;
+      case "dispatch":
+        return state.ticket === "live" ? { ...state, stage: "succeeded", ticket: "stale" } : state;
+      case "edit":
+        return state.editorReceipt !== "none"
+          ? state
+          : isEditable(state)
+            ? { ...state, owner: "edit", editorReceipt: "applied" }
+            : { ...state, editorReceipt: "refused" };
+      case "withdraw":
+        return isEditable(state) ? { ...state, stage: "withdrawn" } : state;
+      case "read":
+        return state;
+    }
+  }
+
+  const states = new Map([[modelKey(initial), { state: initial, prefix: [] as Action[] }]]);
+  const executed = new Set<string>();
+  const edges: { from: Model; action: Action; to: Model }[] = [];
+  const entries = Object.fromEntries(actions.map((action) => [action, 0])) as Record<
+    Action,
+    number
+  >;
+  for (const { state, prefix } of states.values()) {
     for (const action of actions) {
       const f = await fixture("antigravity");
       const control = f.control();
-      const origin = { requestId: randomUUID(), text: "Original" };
+      const origin = randomUUID();
+      const editor = randomUUID();
+      const absentItem = randomUUID();
+      const absentAttempt = randomUUID();
+      let submission: { id: string; requestId: string } | undefined;
+      let permit: string | undefined;
+      let editorTarget: string | undefined;
       const key = f.queue.scope(f.sessionId)!.key;
-      let queueItem: { id: string; requestId: string } | undefined;
-      let ticket: Awaited<ReturnType<typeof f.prepare>> | undefined;
-      const view = () => f.queue.stateStore.peek(key);
-      const perform = async (event: Action) => {
-        const itemId = queueItem?.id ?? randomUUID();
-        const prepared = {
+      const receipt = (requestId: string) =>
+        readControlReceipt(f.directory, { requestId, deviceId: "device-a" });
+      const perform = async (event: Action, primary = false) => {
+        const fields = {
           sessionId: f.sessionId,
-          requestId: queueItem?.requestId ?? randomUUID(),
-          itemId,
           deviceId: "device-a",
           runtimeBootId: f.queue.bootId,
+          itemId: submission?.id ?? absentItem,
+          requestId: submission?.requestId ?? absentAttempt,
           expectedRevision: 4,
         };
-        switch (event) {
-          case "add": {
-            const ack = await control("queue-add", origin);
-            expect(ack.accepted).toBe(true);
-            queueItem ??= ack.queuedSubmission;
-            expect(ack.queuedSubmission).toMatchObject(queueItem!);
-            break;
-          }
-          case "prepare": {
-            const ack = await f.queue.schedule({ ...prepared, operation: "schedule-prepare" });
-            if (ack.permitId)
-              ticket = { ...prepared, operation: "schedule-dispatch", permitId: ack.permitId };
-            break;
-          }
-          case "release":
-            if (ticket) {
+        const run = <T>(operation: () => T) => {
+          if (primary) entries[event]++;
+          return operation();
+        };
+        const dispatchRefused =
+          event === "dispatch" && f.queue.stateStore.peek(key)?.work[0]?.status !== "claimed";
+        try {
+          switch (event) {
+            case "add": {
+              const ack = await run(() =>
+                control("queue-add", { requestId: origin, text: "Original" }),
+              );
+              expect(ack.accepted).toBe(true);
+              submission ??= ack.queuedSubmission;
+              expect(ack.queuedSubmission).toMatchObject(submission!);
+              break;
+            }
+            case "prepare": {
+              const ack = await run(() =>
+                f.queue.schedule({ ...fields, operation: "schedule-prepare" }),
+              );
+              if (typeof ack.permitId === "string") permit = ack.permitId;
+              break;
+            }
+            case "expire": {
               const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 15_001);
               try {
-                await f.queue.scheduleList();
+                await run(() => f.queue.scheduleList());
               } finally {
                 clock.mockRestore();
               }
+              break;
             }
-            break;
-          case "pause":
-            // A scoped scheduler pause must still refer to pending work on this attempt.
-            await f.queue.schedule({
-              sessionId: prepared.sessionId,
-              deviceId: prepared.deviceId,
-              runtimeBootId: prepared.runtimeBootId,
-              itemId,
-              requestId: randomUUID(),
-              scheduledRequestId: prepared.requestId,
-              operation: "schedule-pause",
-            });
-            break;
-          case "resume":
-            // Replay the last explicit request once a resume has already applied.
-            if (view()?.paused) await control("queue-resume");
-            break;
-          case "dispatch":
-            if (ticket) await f.queue.schedule(ticket);
-            break;
-          case "edit":
-            await control("queue-update", { queuedSubmissionId: itemId, text: "Edited" });
-            break;
-          case "withdraw":
-            await control("queue-delete", { queuedSubmissionId: itemId });
-            break;
-          case "read":
-            await f.queue.scheduleList();
-            break;
+            case "pause":
+              await run(() =>
+                f.queue.schedule({
+                  sessionId: fields.sessionId,
+                  deviceId: fields.deviceId,
+                  runtimeBootId: fields.runtimeBootId,
+                  operation: "schedule-pause",
+                  requestId: randomUUID(),
+                  itemId: fields.itemId,
+                  scheduledRequestId: fields.requestId,
+                }),
+              );
+              break;
+            case "resume":
+              await run(() => control("queue-resume"));
+              break;
+            case "dispatch": {
+              const permitId = permit ?? randomUUID();
+              const dispatch = () =>
+                f.queue.schedule({ ...fields, operation: "schedule-dispatch", permitId });
+              if (dispatchRefused)
+                await expect(run(dispatch)).rejects.toThrow("schedule-permit-unavailable");
+              else expect(await run(dispatch)).toMatchObject({ accepted: true });
+              break;
+            }
+            case "edit":
+              await run(() =>
+                control("queue-update", {
+                  requestId: editor,
+                  queuedSubmissionId: (editorTarget ??= fields.itemId),
+                  text: "Edited",
+                }),
+              );
+              break;
+            case "withdraw":
+              await run(() => control("queue-delete", { queuedSubmissionId: fields.itemId }));
+              break;
+            case "read":
+              await run(() => f.queue.scheduleList());
+              break;
+          }
+        } catch (error) {
+          if (event !== "prepare") throw error;
+          expect([
+            "stale-schedule-item",
+            "stale-queue-order",
+            "schedule-paused",
+            "schedule-permit-unavailable",
+          ]).toContain((error as Error).message);
         }
       };
-      for (const event of path) await perform(event);
-      const before = view();
-      const previousItem = before?.work.find(({ id }) => id === queueItem?.id);
-      const sentBefore = f.requests.length;
-      const oldReceipt = readControlReceipt(f.directory, {
-        requestId: origin.requestId,
-        deviceId: "device-a",
-      });
-      await perform(action).catch((error) => {
-        // Failures at a stale or absent permit have a separate expected result.
-        if (effects[action][phase]) throw error;
-        expect([
-          "stale-schedule-item",
-          "stale-queue-order",
-          "schedule-paused",
-          "schedule-permit-unavailable",
-        ]).toContain(error.message);
-      });
-      const next = effects[action][phase] ?? phase;
-      if (!paths.has(next)) paths.set(next, [...path, action]);
-      const state = view();
-      const item = state?.work.find(({ id }) => id === queueItem?.id);
-      expect(item?.status, `${phase}/${action}`).toBe(
-        next === "waiting" || next === "paused"
-          ? "pending"
-          : next === "claimed"
-            ? "claimed"
-            : next === "delivered"
-              ? "succeeded"
-              : undefined,
-      );
-      if (item) expect(item.requestId).toBe(queueItem?.requestId);
-      const expectedBody =
-        next === "delivered"
-          ? ""
-          : next === "absent" || next === "withdrawn"
+      const assertView = async (expected: Model, label: string) => {
+        const persisted = f.queue.stateStore.peek(key);
+        const item = persisted?.work[0];
+        const settled = persisted?.settledRequests ?? [];
+        expect(item?.status, label).toBe(
+          expected.stage === "absent" || expected.stage === "withdrawn"
             ? undefined
-            : action === "edit" && !!effects.edit[phase]
-              ? "Edited"
-              : (previousItem?.input ?? "Original");
-      expect(item?.input, `${phase}/${action}`).toBe(expectedBody);
-      expect(state?.settledRequests.includes(origin.requestId) ?? false).toBe(
-        next === "delivered" ||
-          next === "withdrawn" ||
-          (action === "edit" && !!effects.edit[phase]),
-      );
-      expect(f.requests.length - sentBefore).toBe(
-        next === "delivered" && phase === "claimed" ? 1 : 0,
-      );
-      if (phase !== "absent")
+            : expected.stage,
+        );
+        expect(persisted?.paused ?? false, label).toBe(expected.paused);
+        if (item) {
+          expect([item.id, item.requestId, item.originRequestId], label).toEqual([
+            submission?.id,
+            submission?.requestId,
+            expected.owner === "edit" ? editor : origin,
+          ]);
+          expect(item.input, label).toBe(
+            expected.stage === "succeeded" ? "" : expected.owner === "edit" ? "Edited" : "Original",
+          );
+        }
+        expect(settled.includes(origin), label).toBe(
+          expected.owner === "edit" ||
+            expected.stage === "withdrawn" ||
+            expected.stage === "succeeded",
+        );
+        expect(settled.includes(editor), label).toBe(
+          expected.owner === "edit" &&
+            (expected.stage === "withdrawn" || expected.stage === "succeeded"),
+        );
+        expect(receipt(origin).status, label).toBe(
+          expected.stage === "absent" ? undefined : "accepted",
+        );
+        expect(receipt(editor).status, label).toBe(
+          expected.editorReceipt === "applied"
+            ? "accepted"
+            : expected.editorReceipt === "refused"
+              ? "not-dispatched"
+              : undefined,
+        );
+        const nativeText = expected.owner === "edit" ? "Edited" : "Original";
         expect(
-          readControlReceipt(f.directory, { requestId: origin.requestId, deviceId: "device-a" }),
-        ).toEqual(oldReceipt);
-      const rows = await f.queue.scheduleList();
-      const candidate = rows.find(({ sessionId }) => sessionId === f.sessionId)?.next;
-      expect(candidate?.requestId, `${phase}/${action}`).toBe(
-        next === "waiting" ? queueItem?.requestId : undefined,
-      );
-      if (next === "paused") expect(state?.paused).toBe(true);
-      checked++;
+          f.requests.map(({ text, requestId }) => ({ text, requestId })),
+          label,
+        ).toEqual(
+          expected.stage === "succeeded"
+            ? [{ text: nativeText, requestId: submission?.requestId }]
+            : [],
+        );
+        const [row] = await f.queue.scheduleList();
+        expect(row?.next?.requestId, label).toBe(
+          expected.stage === "pending" && !expected.paused ? submission?.requestId : undefined,
+        );
+      };
+      for (const event of prefix) await perform(event);
+      await assertView(state, `before ${modelKey(state)}/${action}`);
+      const beforeCalls = entries[action];
+      const originalReceipt = receipt(origin);
+      await perform(action, true);
+      const next = step(state, action);
+      const edge = `${modelKey(state)}/${action}`;
+      await assertView(next, `after ${edge}`);
+      if (state.stage !== "absent") expect(receipt(origin), edge).toEqual(originalReceipt);
+      expect(entries[action], edge).toBe(beforeCalls + 1);
+      expect(executed.has(edge)).toBe(false);
+      executed.add(edge);
+      edges.push({ from: state, action, to: next });
+      if (!states.has(modelKey(next)))
+        states.set(modelKey(next), { state: next, prefix: [...prefix, action] });
     }
   }
-  expect([...paths.keys()].sort()).toEqual([...phases].sort());
-  expect(checked).toBe(phases.length * actions.length);
+  expect(executed.size).toBe(states.size * actions.length);
+  expect(states.size).toBe(32);
+  expect(executed.size).toBe(288);
+  for (const { to } of edges) {
+    for (const action of actions) expect(executed.has(`${modelKey(to)}/${action}`)).toBe(true);
+  }
+  for (const count of Object.values(entries)) expect(count).toBe(states.size);
+  expect(
+    [...states.values()].some(({ state }) => state.owner === "edit" && state.stage === "succeeded"),
+  ).toBe(true);
+  expect(
+    [...states.values()].some(
+      ({ state }) => state.owner === "origin" && state.stage === "succeeded",
+    ),
+  ).toBe(true);
+  console.info(
+    JSON.stringify({
+      matrix: "stored-queue-successors",
+      states: states.size,
+      executed: executed.size,
+      perAction: entries,
+    }),
+  );
+  const recording = process.env.AGENTKIB_QUEUE_TRANSITION_RECORD;
+  if (recording) {
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(recording, `${JSON.stringify({ entries, edges }, null, 2)}\n`, { flag: "wx" });
+  }
 });
 
 it.each(["erased reservation", "different fingerprint"])(
@@ -5655,6 +5776,12 @@ it.each([
   "unknown mode",
   "unknown phase",
   "claim with another boot",
+  "claim without boot",
+  "claim with mismatched input",
+  "claim with mismatched revision",
+  "claim without mode",
+  "claim without workspace",
+  "exact prepared claim",
 ] as const)(
   "withdraws a delegated queue row only after resolving both sources (%s)",
   async (shape) => {
@@ -5686,7 +5813,14 @@ it.each([
         f.directory,
         attempt,
         f.sessionId,
-        controlReceiptFingerprint(stableJson(queuedSendRequest(envelope, "Delegated content"))),
+        controlReceiptFingerprint(
+          stableJson(
+            queuedSendRequest(
+              envelope,
+              shape === "claim with mismatched input" ? "Other input" : "Delegated content",
+            ),
+          ),
+        ),
         "device-a",
         {
           ...envelope,
@@ -5696,9 +5830,13 @@ it.each([
           ...(shape === "private completion" && { completionObserved: true }),
           ...(shape === "private acceptance" && { accepted: true }),
           ...(shape === "claim with another boot" && { runtimeBootId: "older-runtime" }),
+          ...(shape === "claim without boot" && { runtimeBootId: undefined }),
+          ...(shape === "claim without mode" && { executionMode: undefined }),
+          ...(shape === "claim without workspace" && { workspaceId: undefined }),
+          ...(shape === "claim with mismatched revision" && { expectedRevision: 27 }),
         },
       );
-      if (shape === "claim with another boot") {
+      if (shape.startsWith("claim ") || shape === "exact prepared claim") {
         db.prepare(
           "UPDATE claude_host_states SET record=json_set(record,'$.work[0].status','claimed') WHERE session_id=?",
         ).run(key);
@@ -5723,7 +5861,8 @@ it.each([
     });
     expect(lead.registry.get(lead.leadId)?.lanes).toEqual([]);
     const after = f.queue.stateStore.peek(key)!;
-    const withdraw = shape === "no attempt" || shape === "proven unwritten";
+    const withdraw =
+      shape === "no attempt" || shape === "proven unwritten" || shape === "exact prepared claim";
     if (withdraw) {
       expect(after.work[0]).toMatchObject({
         id,
@@ -5740,7 +5879,9 @@ it.each([
       expect(row(origin)).toEqual(originRow);
       expect(await f.queue.scheduleList()).toMatchObject([{ next: null }]);
     }
-    expect(row(attempt)).toEqual(attemptRow);
+    if (shape === "exact prepared claim")
+      expect(row(attempt)).toMatchObject({ phase: "resolved", evidence: attemptRow?.evidence });
+    else expect(row(attempt)).toEqual(attemptRow);
     expect(f.send).not.toHaveBeenCalled();
   },
 );
@@ -5838,3 +5979,76 @@ it.each(
   );
   expect(f.requests).toEqual([]);
 });
+
+it.each(["dispatch", "replace again"] as const)(
+  "reopens a historical random replacement for %s without inventing its successor",
+  async (decision) => {
+    const f = await fixture("antigravity");
+    const origin = randomUUID();
+    const original = await f.control()("queue-add", { requestId: origin, text: "Original" });
+    const admitted = original.queuedSubmission as { id: string; requestId: string };
+    const key = f.queue.scope(f.sessionId)!.key;
+    f.send.mockResolvedValueOnce({
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+      reason: "session-busy",
+    });
+    const refused = await f.queue.schedule(await f.prepare());
+    expect(refused.controlOutcome).toBe("not-dispatched");
+    const recorded = f.queue.stateStore.peek(key)!.work[0]!;
+    expect(recorded.requestId).not.toBe(admitted.requestId);
+    expect(recorded.requestId[14]).toBe("8");
+    // Old hosts allocated a random v4 without persisting a predecessor link.
+    const oldReplacement = randomUUID();
+    f.queue.stateStore.update(key, (state) => {
+      state.work[0]!.requestId = oldReplacement;
+    });
+    const reopened = f.open("after-downgrade");
+    const read = () => reopened.stateStore.peek(key)!;
+    expect(read().work[0]).toMatchObject({
+      id: admitted.id,
+      requestId: oldReplacement,
+      originRequestId: origin,
+      input: "Original",
+    });
+    expect(await f.control(reopened)("queue-resume")).toMatchObject({ accepted: true });
+    const credential = { requestId: origin, deviceId: "device-a" };
+    if (decision === "replace again")
+      f.send.mockResolvedValueOnce({
+        accepted: false,
+        completed: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-busy",
+      });
+    const permit = await f.prepare(reopened);
+    expect(permit).toMatchObject({ itemId: admitted.id, requestId: oldReplacement });
+    const outcome = await reopened.schedule(permit);
+    if (decision === "dispatch") {
+      expect(outcome.accepted).toBe(true);
+      expect(f.requests.map(({ text }) => text)).toEqual(["Original"]);
+      expect(read().work[0]).toMatchObject({
+        requestId: oldReplacement,
+        input: "",
+        status: "succeeded",
+      });
+      expect(read().settledRequests).toContain(origin);
+    } else {
+      expect(outcome).toMatchObject({
+        accepted: false,
+        controlOutcome: "unknown",
+        schedulePaused: true,
+      });
+      expect(f.requests).toEqual([]);
+      expect(read().work[0]).toMatchObject({
+        id: admitted.id,
+        requestId: oldReplacement,
+        input: "Original",
+        status: "unknown",
+      });
+      expect(read().settledRequests).not.toContain(origin);
+      expect(await reopened.scheduleList()).toMatchObject([{ next: null, paused: true }]);
+    }
+    expect(readControlReceipt(f.directory, credential)).toMatchObject({ ack: original });
+  },
+);

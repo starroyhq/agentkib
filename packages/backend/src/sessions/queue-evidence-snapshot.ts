@@ -88,9 +88,10 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
   const readClaim = db.prepare(
     "SELECT session_id,evidence FROM managed_commands WHERE request_id=?",
   );
-  const readWithdrawal = db.prepare("SELECT * FROM managed_commands WHERE request_id=?");
+  const readEnvelope = db.prepare("SELECT * FROM managed_commands WHERE request_id=?");
   const edges = new Map<string, Association[]>();
   const withdrawals = new Map<string, Withdrawal[]>();
+  const submissions = new Map<string, string[]>();
   const append = <T>(index: Map<string, T[]>, key: string, entry: T) => {
     const entries = index.get(key);
     if (entries) entries.push(entry);
@@ -213,6 +214,8 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
       continue;
     if (!isHostQueueReceipt(evidence, result)) continue;
     const origin = !edit ? row.request_id : undefined;
+    const stableId = asId(submission?.id) ?? asId(custody?.id);
+    if (stableId) append(submissions, stableId, row.request_id);
     const resultAcceptance = admissionEvidence(row.result_flag);
     const privateAcceptance = admissionEvidence(row.evidence_flag);
     const contradictsSubmission = resultAcceptance === "X" || privateAcceptance === "X";
@@ -289,6 +292,11 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
 
   return {
     ownership,
+    submissionsFor(itemId: string) {
+      return (submissions.get(itemId) ?? []).map(
+        (requestId) => readEnvelope.get(requestId) as QueueEvidenceRow,
+      );
+    },
     withdrawalsFor(origin: string, item: unknown) {
       const matches = new Set([
         ...(withdrawals.get(origin) ?? []),
@@ -296,7 +304,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
       ]);
       // Only the affected withdrawal needs its full envelope.
       return [...matches].map(({ requestId }) => ({
-        row: readWithdrawal.get(requestId) as QueueEvidenceRow,
+        row: readEnvelope.get(requestId) as QueueEvidenceRow,
       }));
     },
   };
@@ -350,33 +358,6 @@ function queueCommandNumberReferenced(db: DatabaseSync, id: string) {
       return true;
   }
   return false;
-}
-
-/** The claimant must still own this exact reservation in the same local write transaction. */
-export function queueClaimOwnership(
-  db: DatabaseSync,
-  identity: {
-    key: string;
-    itemId: string;
-    sessionId: string;
-    workspaceId: string;
-    requestId: string;
-  },
-): EvidenceAxis {
-  const row = db
-    .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
-    .get(identity.key);
-  if (typeof row?.record !== "string") return "M";
-  const state = readQueueFact(row.record);
-  if (state?.version !== 1 || !Array.isArray(state.work)) return "M";
-  const items = state.work.map(queueFact).filter((item): item is Fact => item !== undefined);
-  if (items.length !== state.work.length) return "M";
-  const item = items.find((entry) => entry.id === identity.itemId);
-  if (item?.requestId !== identity.requestId || item.status !== "claimed") return "F";
-  return queueEvidenceSnapshot(db, items, identity).ownership(
-    [item.id, item.requestId, item.originRequestId],
-    { requireOrigin: true },
-  );
 }
 
 function queueMigrationNumberReserved(

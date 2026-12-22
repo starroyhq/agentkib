@@ -802,6 +802,7 @@ describe("Codex quit continuation through the backend runtime", () => {
         expect.any(Function),
         expect.stringMatching(/^[a-f0-9-]{36}$/),
         undefined,
+        false,
       ),
     );
     expect(await status()).toMatchObject({ lead: { paused: false, reason: null } });
@@ -904,6 +905,7 @@ describe("Codex quit continuation through the backend runtime", () => {
           expect.any(Function),
           expect.stringMatching(/^[a-f0-9-]{36}$/),
           undefined,
+          false,
         ),
       );
       const continuation = f.nativeRuns[1];

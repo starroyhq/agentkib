@@ -1324,6 +1324,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             verify();
             if (restrictNativePolicy) requireInteractiveMode(record.runner);
             beforeDispatch();
+            this.#dispatchStore.observePromptSource(request.requestId, record);
           },
           {
             requestId: request.requestId,

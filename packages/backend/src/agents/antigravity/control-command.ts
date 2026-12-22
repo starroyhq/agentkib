@@ -7,8 +7,49 @@ import {
 import { traceAntigravityCommandClaim } from "./admission-trace";
 import { isRecord } from "./antigravity-frame-value";
 import { antigravityRecoveryEvidence } from "./recovery-ledger";
+import { observeScheduledControlSource } from "../../sessions/control-claim-observation";
+import { readManagedBindingFrom } from "../../sessions/managed-bindings";
+import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
+import { isDeepStrictEqual } from "node:util";
 import type { AntigravityControl, AntigravitySessionHost } from "./session-host";
-import type { AntigravityRunnerRecord } from "./session-target";
+import { sameManagedBinding, type AntigravityRunnerRecord } from "./session-target";
+
+export function observeAntigravityPromptSource(
+  requestId: string,
+  record: AntigravityRunnerRecord,
+  currentSource: () => string | null,
+) {
+  const { binding, runner, idleCliVersion } = record;
+  const { cliDatabaseIdentity: source } = idleCliVersion;
+  const lease = runner.sharedLease;
+  const expected = { ...antigravityRecoveryEvidence(record), cliDatabaseIdentity: source };
+  observeScheduledControlSource(requestId, (database, declarations) => {
+    for (const declaration of declarations) {
+      if (!isRecord(declaration)) continue;
+      if (
+        Object.entries(expected).some(
+          ([key, value]) =>
+            declaration[key] !== undefined && !isDeepStrictEqual(declaration[key], value),
+        ) ||
+        (!("agyLease" in expected) && declaration.agyLease !== undefined)
+      )
+        return "X";
+    }
+    if (!binding) return "P";
+    try {
+      const current = readManagedBindingFrom(database, binding);
+      if (current.status !== "active" || !sameManagedBinding(current.binding, binding)) return "X";
+      if (
+        binding.storageScope === "shared-slot" &&
+        (!lease || !sharedSlotLeaseMatches(database, lease))
+      )
+        return "X";
+      return source && currentSource() === source ? "P" : "M";
+    } catch {
+      return "M";
+    }
+  });
+}
 
 export function claimAntigravityControl(
   host: AntigravitySessionHost,

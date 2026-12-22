@@ -9,6 +9,7 @@ import {
   unwrittenQueueClaim,
 } from "./personal-queue-attempt-facts";
 import { hasControlRefusalCounterevidence } from "./control-attempt-facts";
+import { belongsToScheduledSend, queuedClaimRequest } from "./scheduled-send-proof";
 import { hasWorkerTasksTable } from "../orchestration-turn-sources";
 
 import { serialQueuePrefix } from "../orchestration/worker-queue-receipt-evidence";
@@ -157,16 +158,35 @@ export function withdrawWorkerQueue(
         deviceId: item.deviceId,
         runtimeBootId: state.bootId,
       };
+      const exactAttempt = (boot: unknown) => {
+        const scheduled =
+          typedScope &&
+          queuedClaimRequest(
+            item,
+            session,
+            boot,
+            privateEvidence?.expectedRevision,
+            typedScope.executionMode,
+          );
+        return (
+          attempt &&
+          scheduled &&
+          belongsToScheduledSend(attempt, privateEvidence, scheduled, {
+            ...scope,
+            expectedRevision: scheduled.expectedRevision,
+          })
+        );
+      };
       const prepared =
         attempt?.phase === "prepared" &&
         attempt.result === null &&
         privateEvidence?.operation === "send" &&
-        (typedScope !== undefined || row.session_id === session) &&
-        (row.session_id === session ||
-          (item.status === "claimed" && privateEvidence.runtimeBootId === state.bootId)) &&
+        (row.session_id === session || (item.status === "claimed" && exactAttempt(state.bootId))) &&
         !hasControlRefusalCounterevidence(privateEvidence, scope);
       const refused =
-        typedScope && unwrittenQueueClaim(database, item.requestId, typedScope, item.deviceId);
+        typedScope &&
+        (row.session_id === session || exactAttempt(privateEvidence?.runtimeBootId)) &&
+        unwrittenQueueClaim(database, item.requestId, typedScope, item.deviceId);
       if (
         attempt &&
         (attempt.session_id !== session ||

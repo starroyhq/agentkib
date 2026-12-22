@@ -16,7 +16,6 @@ import { isDeepStrictEqual } from "node:util";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
 import {
-  personalQueueClaim,
   serialPersonalQueueIsVerified,
   type PersonalQueueScope,
 } from "./personal-queue-attempt-facts";

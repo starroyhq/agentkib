@@ -26,7 +26,7 @@ import {
 import {
   agyReportControlFingerprint,
   hasHeldReportAttempt,
-  matchesHistoricalAgyQueueReport,
+  matchesHistoricalAgyReportCommand,
   reportAttemptScopeMatches,
 } from "./orchestration/report-sources";
 import { adjudicateAttempt, observeAttempt, permits } from "./sessions/evidence-adjudication";
@@ -41,6 +41,7 @@ import {
   appendWorkerReportMessage,
   bindWorkerReportMessage,
   hasWorkerReportRequest,
+  originalWorkerReportQueueText,
   readWorkerReportMessageIds,
   workerReportAttemptProof,
 } from "./worker-report-ledger";
@@ -263,12 +264,20 @@ function adjudicateAcpReportAttempt(
   );
   if (
     !live &&
-    !matchesHistoricalAgyQueueReport(
+    !matchesHistoricalAgyReportCommand(
       evidence!,
       result,
       { ...target, deviceId, fingerprint: row.fingerprint },
-      refusedMerge?.text ?? batch.text,
-      requiredProjection === "exact",
+      refusedMerge?.text ??
+        originalWorkerReportQueueText(
+          database,
+          sessionId,
+          requestId,
+          report,
+          requiredProjection,
+          submission,
+          evidence?.workspaceId,
+        ),
       refusedMerge?.itemId,
     )
   )

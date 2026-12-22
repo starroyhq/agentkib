@@ -33,15 +33,22 @@ import { OrchestrationService } from "../../../packages/backend/src/orchestratio
 import { leadReportTransferAdapter } from "../../../packages/backend/src/agents/lead-report-transfer-adapter";
 import { LeadReportTransfers } from "../../../packages/backend/src/orchestration/lead-report-transfer";
 import {
+  type LeadReportDispatch,
   MessageLeadReports,
   leadReportReceiptReader,
   leadReportTransferReceiptReader,
 } from "../../../packages/backend/src/message-lead-reports";
 import { leadReportRequestId } from "../../../packages/backend/src/orchestration/lead-report-identities";
+import {
+  leadReportDeliveryArgs,
+  reportDeliveryBoundary,
+} from "../../../packages/backend/src/orchestration/lead-report-wait";
+import { agyReportControlFingerprint } from "../../../packages/backend/src/orchestration/report-sources";
 import type { ReportDelivery } from "../../../packages/backend/src/report-delivery";
 import {
   bindWorkerReportMessage,
   rememberWorkerReport,
+  transferWorkerReportViews,
 } from "../../../packages/backend/src/worker-report-ledger";
 import { ProviderPolicy } from "../../../packages/backend/src/sessions/provider-policy";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
@@ -61,6 +68,21 @@ afterEach(() => {
   dir = undefined;
   vi.useRealTimers();
 });
+
+const reportCommandProof = { expectedRevision: 4, runtimeBootId: "prior-runtime" };
+function reportCommandFingerprint(
+  sessionId: string,
+  requestId: string,
+  deviceId: string,
+  text: string,
+  operation = "send",
+  proof = reportCommandProof,
+) {
+  return agyReportControlFingerprint(
+    { sessionId, requestId, deviceId, text, operation, ...proof, experimentalEnabled: true },
+    "ws",
+  );
+}
 
 describe("Provider master switch policy", () => {
   it("is independent of ACP eligibility and only affects the two providers in this release", () => {
@@ -482,9 +504,14 @@ describe("local Provider policy settings", () => {
     } finally {
       db.close();
     }
-    claimManagedCommand(root, "accepted", "lead", "legacy-report", "device-a", {
-      operation: "send",
-    });
+    claimManagedCommand(
+      root,
+      "accepted",
+      "lead",
+      reportCommandFingerprint("lead", "accepted", "device-a", "Already sent"),
+      "device-a",
+      { operation: "send", ...reportCommandProof },
+    );
     finishManagedCommand(root, "accepted", { accepted: true });
     const read = (): Lead => {
       const db = openManagedLedger(root)!;
@@ -604,12 +631,19 @@ it.each(["a-ok", "z-ok", "a-denied", "a-unknown", "z-completed", "a-wrong-id"])(
     }
 
     const acceptance = kind.startsWith("a-");
-    const evidence: Record<string, unknown> = { operation: "send" };
+    const evidence: Record<string, unknown> = { operation: "send", ...reportCommandProof };
     if (kind === "a-denied") evidence.controlOutcome = "not-dispatched";
     if (kind === "a-unknown") evidence.controlOutcome = "unknown";
     if (kind === "z-completed") evidence.completionObserved = true;
     if (kind === "a-wrong-id") evidence.requestId = "other";
-    claimManagedCommand(root, "accepted", "lead", "legacy-report", "device-a", evidence);
+    claimManagedCommand(
+      root,
+      "accepted",
+      "lead",
+      reportCommandFingerprint("lead", "accepted", "device-a", "Already sent"),
+      "device-a",
+      evidence,
+    );
     finishManagedCommand(
       root,
       "accepted",
@@ -775,6 +809,7 @@ describe("Antigravity report activation evidence", () => {
     if (test.receipt !== "none") {
       const evidence = {
         operation: "send",
+        ...reportCommandProof,
         ...(test.origin === "stale-generation" && { projectAgentLeadCreatedAt: "previous-gen" }),
         ...(test.claim === "unknown" && { controlOutcome: "unknown" }),
         ...(test.claim === "accepted" && { controlOutcome: "accepted" }),
@@ -785,7 +820,7 @@ describe("Antigravity report activation evidence", () => {
         root,
         requestId,
         sourceId,
-        "legacy-fingerprint",
+        reportCommandFingerprint(sourceId, requestId, deviceId, report.text),
         test.claim === "wrong-device" ? "other-device" : deviceId,
         evidence,
       );
@@ -942,9 +977,14 @@ it.each(["exact", "appended", "wrong-body", "wrong-member", "malformed-proof", "
         }
       }
     }
-    claimManagedCommand(root, target.requestId, target.sessionId, "legacy-report", "device-a", {
-      operation: "send",
-    });
+    claimManagedCommand(
+      root,
+      target.requestId,
+      target.sessionId,
+      reportCommandFingerprint(target.sessionId, target.requestId, "device-a", report.text),
+      "device-a",
+      { operation: "send", ...reportCommandProof },
+    );
     finishManagedCommand(root, target.requestId, { ...target, accepted: true });
     parkAntigravityActivationWork(root, () => ({
       agent: "antigravity",
@@ -1012,12 +1052,24 @@ it.each([
         test.evidence === "wrong-body" ? "Wrong version of the report" : text,
       ),
     ).toBe(true);
-    claimManagedCommand(root, requestId, sessionId, "report-receipt", deviceId, {
-      operation: test.operation,
-      executionMode: "antigravity-acp-managed",
-      runtimeBootId: device.runtimeBootId,
-      ...(test.evidence === "not-dispatched" && { controlOutcome: "not-dispatched" }),
-    });
+    claimManagedCommand(
+      root,
+      requestId,
+      sessionId,
+      reportCommandFingerprint(sessionId, requestId, deviceId, text, test.operation, {
+        ...reportCommandProof,
+        runtimeBootId: device.runtimeBootId,
+      }),
+      deviceId,
+      {
+        operation: test.operation,
+        ...reportCommandProof,
+        workspaceId: "ws",
+        executionMode: "antigravity-acp-managed",
+        runtimeBootId: device.runtimeBootId,
+        ...(test.evidence === "not-dispatched" && { controlOutcome: "not-dispatched" }),
+      },
+    );
     finishManagedCommand(root, requestId, {
       ...device,
       accepted: test.evidence !== "refusal",
@@ -1559,12 +1611,18 @@ it.each([
       root,
       id,
       sessionId,
-      request ? controlReceiptFingerprint(stableJson(request)) : "fixture",
+      request
+        ? controlReceiptFingerprint(stableJson(request))
+        : reportCommandFingerprint(sessionId, id, deviceId, text, "send", {
+            ...reportCommandProof,
+            runtimeBootId: boot,
+          }),
       deviceId,
       {
         operation: "send",
         executionMode: "antigravity-acp-managed",
         runtimeBootId: boot,
+        expectedRevision: request?.expectedRevision ?? reportCommandProof.expectedRevision,
         ...(test.privateClaim === "unknown" && { controlOutcome: "unknown" }),
         ...(test.privateClaim === "completion" && { completionObserved: true }),
       },
@@ -1721,6 +1779,7 @@ it("does not offer the AGY prompt when the staged report proof is lost before th
 
 it.each([
   "legacy omitted",
+  "legacy revision missing",
   "matching",
   "claim mode",
   "result mode",
@@ -1754,15 +1813,22 @@ it.each([
       variant === "legacy omitted"
         ? {}
         : {
+            ...(variant !== "legacy revision missing" && {
+              expectedRevision: reportCommandProof.expectedRevision,
+            }),
             runtimeBootId: variant === "null boot" ? null : "prior-runtime",
             executionMode: variant === "claim mode" ? "devin-print" : "antigravity-acp-managed",
             workspaceId: variant === "workspace" ? "wrong-workspace" : "ws",
             projectAgentLeadCreatedAt: variant === "lead generation" ? "prior-lead" : createdAt,
           };
-    claimManagedCommand(root, report.reportId, sessionId, "fixture-fingerprint", deviceId, {
-      operation: "send",
-      ...chosen,
-    });
+    claimManagedCommand(
+      root,
+      report.reportId,
+      sessionId,
+      reportCommandFingerprint(sessionId, report.reportId, deviceId, report.text),
+      deviceId,
+      { operation: "send", ...chosen },
+    );
     finishManagedCommand(root, report.reportId, {
       accepted: true,
       ...(variant !== "legacy omitted" && {
@@ -1775,7 +1841,7 @@ it.each([
       close: vi.fn(),
     };
     const environment = { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" };
-    const keep = variant !== "legacy omitted" && variant !== "matching";
+    const keep = variant !== "matching";
     for (const boot of ["first-start", "second-start"]) {
       initializeProviderWork(root, store, environment);
       const current = new LeadRegistry(root, boot).observeLead(sessionId)!;
@@ -2156,3 +2222,242 @@ it.each([
     }
   },
 );
+
+it.each([
+  "one-ok",
+  "one-rev",
+  "one-body",
+  "one-missing-rev",
+  "late-rev",
+  "late-body",
+  "two-ok",
+  "two-rev",
+  "two-body",
+  "tail-rev",
+  "tail-body",
+  "commit-ok",
+  "commit-rev",
+  "commit-body",
+  "commit-missing-rev",
+  "commit-missing-projection",
+  "commit-missing-work",
+  "commit-held",
+])("AGY report original queue proof %s", async (k) => {
+  const root = dataDir();
+  const sessionId = "source-lead";
+  const deviceId = "device-a";
+  const workspaceId = "ws";
+  const boot = "boot";
+  const multi = /two|tail|commit/.test(k);
+  const late = k.startsWith("late");
+  const bad = !k.endsWith("ok");
+  const common = {
+    deviceId,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    scope: defaultLeadScope([workspaceId]),
+  };
+  const registry = new LeadRegistry(root, boot);
+  registry.create({ ...common, sessionId, paused: false, reason: null });
+  const live = vi.fn(async () => ({
+    sessionId,
+    workspaceId,
+    status: "running",
+    revision: 4,
+    runtimeBootId: boot,
+  }));
+  const dispatch = vi.fn(async () => ({ accepted: true }));
+  const queue = new SerialSessionQueue(
+    root,
+    boot,
+    () => ({ agent: "antigravity", workspaceId, nativeId: sessionId }),
+    live,
+    dispatch,
+  );
+  const ids = multi ? [randomUUID(), randomUUID()] : [randomUUID()];
+  const first = ids[0]!;
+  const calls: Record<string, unknown>[] = [];
+  let changed = 0;
+  const contradict = () => {
+    const db = openManagedLedger(root)!;
+    try {
+      const i = /^tail|^commit/.test(k) ? 1 : 0;
+      const ref = calls[i]!;
+      const id = ids[i]!;
+      const row = db.prepare("select * from managed_commands where request_id=?").get(id)!;
+      expect(ref.operation).toBe(i ? "queue-update" : "queue-add");
+      expect(ref.requestId).toBe(id);
+      expect(JSON.parse(String(row.evidence)).expectedRevision).toBe(4);
+      expect(ref.expectedRevision).toBe(4);
+      expect(row.fingerprint).toBe(agyReportControlFingerprint(ref, workspaceId));
+      expect(ref.text).toBe(i ? "First\n\nSecond" : "First");
+      if (!bad || k === "commit-held") return;
+      const alter = agyReportControlFingerprint(
+        { ...ref, text: i ? "Other\n\nSecond" : "Other" },
+        workspaceId,
+      );
+      expect(alter).not.toBe(row.fingerprint);
+      if (k === "commit-missing-work") {
+        changed += Number(db.prepare("DELETE FROM claude_host_states").run().changes);
+        return;
+      }
+      if (k === "commit-missing-projection") {
+        changed += Number(
+          db
+            .prepare(`DELETE FROM worker_report_messages WHERE proof_id=? AND rowid=(
+            SELECT MAX(rowid) FROM worker_report_messages WHERE proof_id=?)`)
+            .run(id, id).changes,
+        );
+        return;
+      }
+      const alteredClaim = k.endsWith("body")
+        ? db.prepare("UPDATE managed_commands SET fingerprint=? WHERE request_id=?").run(alter, id)
+        : k.endsWith("missing-rev")
+          ? db
+              .prepare(
+                "UPDATE managed_commands SET evidence=json_remove(evidence,'$.expectedRevision') WHERE request_id=?",
+              )
+              .run(id)
+          : db
+              .prepare(
+                "UPDATE managed_commands SET evidence=json_set(evidence,'$.expectedRevision',5) WHERE request_id=?",
+              )
+              .run(id);
+      changed += Number(alteredClaim.changes);
+    } finally {
+      db.close();
+    }
+  };
+  const control = async (req: Record<string, unknown>, report?: LeadReportDispatch) => {
+    if (late && req.operation === "queue-delete") contradict();
+    calls.push(structuredClone(req));
+    return queue.control(req, false, report);
+  };
+  const make = () =>
+    new MessageLeadReports({
+      dataDir: () => root,
+      live,
+      queue: async () => queue.list(sessionId),
+      control,
+      receipt: leadReportReceiptReader(() => root),
+      transferReceipt: leadReportTransferReceiptReader(() => root),
+    });
+  const producer = make();
+  for (const [i, id] of ids.entries()) {
+    const text = i ? "Second" : "First";
+    const entry = { reportId: id, text };
+    if (i === 1 && k.startsWith("commit")) {
+      registry.update(sessionId, (lead) => {
+        lead.reportDeliveries = [entry];
+      });
+      const send = async (r: LeadRegistry, service: MessageLeadReports) => {
+        const lead = r.observeLead(sessionId)!;
+        const pending = lead.reportDeliveries![0]!;
+        expect(r.beginReportAttempt(lead, pending)).toBeDefined();
+        rememberWorkerReport(root, sessionId, pending);
+        const gate = reportDeliveryBoundary(r, lead, pending);
+        const args = leadReportDeliveryArgs(
+          sessionId,
+          deviceId,
+          pending,
+          Object.assign(() => r.ownsReportVersion(lead, pending, undefined, true), gate),
+          undefined,
+          lead.createdAt,
+        );
+        const [id, device, body, canSend, reportId] = args;
+        const value = await service.send(id, device, body, canSend, reportId, undefined, true);
+        return { value, gate, lead, pending };
+      };
+      expect((await send(registry, producer)).value).toBe(true);
+      contradict();
+      const reopened = new LeadRegistry(root, boot);
+      const resumed = send(reopened, make());
+      const changedBeforeCommit = k === "commit-held";
+      const corrupted = bad && !changedBeforeCommit;
+      const settle = vi.fn(() => false);
+      if (corrupted) await expect(resumed).rejects.toThrow("control-outcome-unconfirmed");
+      else {
+        const result = await resumed;
+        expect(result.value).toBe(true);
+        if (changedBeforeCommit)
+          expect(
+            reopened.delayReportDelivery(result.lead, result.pending, Date.now(), {
+              phase: "confirmation",
+              code: "legacy-outcome-unknown",
+            }),
+          ).toBe(true);
+        expect(result.gate.settle(settle)).toBe(changedBeforeCommit ? undefined : "delivered");
+      }
+      const adapter = leadReportTransferAdapter(() => ({
+        kind: "message",
+        reports: make(),
+        acp: true,
+      }));
+      const outcome = await adapter.check({ sessionId, requestId: first }, first, deviceId, false, {
+        id: first,
+        mergedIds: ids.slice(1),
+        text: "First\n\nSecond",
+      });
+      const stored = new LeadRegistry(root, boot).observeLead(sessionId)!.reportDeliveries;
+      expect(changed).toBe(Number(corrupted));
+      expect(calls.map(({ operation }) => operation)).toEqual(["queue-add", "queue-update"]);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(outcome).toBe(bad ? "unknown" : "withdrawable");
+      expect(settle).toHaveBeenCalledTimes(Number(!bad));
+      if (bad) expect(stored).toMatchObject([{ reportId: id, text: "Second" }]);
+      else expect(stored).toEqual([]);
+      return;
+    }
+    rememberWorkerReport(root, sessionId, entry);
+    expect(await producer.send(sessionId, deviceId, text, () => true, id, undefined, true)).toBe(
+      i === 1,
+    );
+  }
+  const report: ReportDelivery = {
+    reportId: first,
+    text: multi ? "First\n\nSecond" : "First",
+    ...(multi && { attempted: true }),
+    verifyTarget: { sessionId, requestId: first, ...(multi && { reportIds: ids }) },
+    failure: { phase: "confirmation", code: "control-outcome-unconfirmed" },
+  };
+  const dest = "receiving-lead",
+    destMeta = { ...common, transferredAt: "2026-12-02T00:00:00.000Z" };
+  const db = openManagedLedger(root)!;
+  try {
+    transferWorkerReportViews(
+      db,
+      sessionId,
+      dest,
+      report,
+      ids,
+      leadReportRequestId(first, destMeta),
+    );
+  } finally {
+    db.close();
+  }
+  registry.create({
+    ...destMeta,
+    sessionId: dest,
+    paused: true,
+    reason: "user-paused",
+    reportDeliveries: [report],
+  });
+  if (!late) contradict();
+  const reg = new LeadRegistry(root, boot);
+  const ready = vi.fn();
+  const adapter = leadReportTransferAdapter(() => ({
+    kind: "message",
+    reports: make(),
+    acp: true,
+  }));
+  await new LeadReportTransfers(reg, adapter, ready).recheck(reg.observeLead(dest)!);
+  const stored = new LeadRegistry(root, boot).observeLead(dest)!.reportDeliveries![0]!;
+  const actual = [
+    queue.list(sessionId).data.length,
+    !!stored.verifyTarget,
+    ready.mock.calls.length,
+    dispatch.mock.calls.length,
+  ];
+  expect(changed).toBe(Number(bad));
+  expect(stored.text).toBe(report.text);
+  expect(actual).toEqual(bad ? [1, true, 0, 0] : [0, false, 1, 0]);
+});

@@ -27,7 +27,7 @@ import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
 import { addLeadRecord, retainReportTexts, type Lead } from "../orchestration-registry";
 import { leadReportIdentityKeys, leadReportRequestId } from "../orchestration/report-request-id";
 import {
-  matchesHistoricalAgyQueueReport,
+  matchesHistoricalAgyReportCommand,
   reportAttemptScopeMatches,
 } from "../orchestration/report-sources";
 import { awaitsProviderResume, takeHeldReports, type ReportDelivery } from "../report-delivery";
@@ -267,12 +267,11 @@ function settleActivationReport(
       workspaceId: session(target.sessionId)?.workspace_id,
       createdAt: sameLead ? lead.createdAt : undefined,
     }) &&
-    matchesHistoricalAgyQueueReport(
+    matchesHistoricalAgyReportCommand(
       evidence,
       result ?? undefined,
       { ...target, deviceId: lead.deviceId, fingerprint: row.fingerprint },
       report.text,
-      true,
     );
   const proof =
     targetValid && validMembers && row

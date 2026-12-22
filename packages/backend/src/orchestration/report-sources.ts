@@ -62,64 +62,48 @@ export function agyReportControlFingerprint(
   );
 }
 
-export function matchesHistoricalAgyReportSend(
-  evidence: Record<string, unknown>,
-  scope: { requestId: string; sessionId: string; deviceId: string; fingerprint: string },
-  text: string,
-): boolean {
-  // Compatibility: Older report claims lack the original revision.
-  if (evidence.operation !== "send" || evidence.expectedRevision === undefined) return true;
-  const { requestId, sessionId, deviceId, fingerprint } = scope;
-  return (
-    fingerprint ===
-    agyReportControlFingerprint(
-      {
-        operation: "send",
-        requestId,
-        sessionId,
-        deviceId,
-        text,
-        experimentalEnabled: true,
-        expectedRevision: evidence.expectedRevision,
-        runtimeBootId: evidence.runtimeBootId,
-      },
-      undefined,
-    )
-  );
-}
-
-export function matchesHistoricalAgyQueueReport(
+export function matchesHistoricalAgyReportCommand(
   evidence: Record<string, unknown>,
   result: Record<string, unknown> | undefined,
   scope: { requestId: string; sessionId: string; deviceId: string; fingerprint: string },
-  text: string,
-  completeBody: boolean,
+  text: string | undefined,
   queueItemId?: string,
 ) {
-  if (evidence.operation === "send") return matchesHistoricalAgyReportSend(evidence, scope, text);
-  // Older queue evidence never persisted the revision; the request projection still
-  // needs to match independently. A nested verification with the full body follows a merge.
-  if (evidence.expectedRevision === undefined || !completeBody) return true;
-  const { fingerprint, ...identity } = scope;
+  const { expectedRevision, operation, runtimeBootId } = evidence;
+  // Older report claims can lack the original revision. Without an independent revision
+  // the surviving projection proves ownership, but cannot authorize another effect.
+  if (
+    (operation !== "send" && operation !== "queue-add" && operation !== "queue-update") ||
+    text === undefined ||
+    typeof expectedRevision !== "number" ||
+    !Number.isSafeInteger(expectedRevision) ||
+    expectedRevision < 0 ||
+    typeof runtimeBootId !== "string" ||
+    !runtimeBootId
+  )
+    return false;
+  const { requestId, sessionId, deviceId, fingerprint } = scope;
   const submission = result?.queuedSubmission;
   const item =
     queueItemId ??
     (submission && typeof submission === "object" && "id" in submission
       ? submission.id
       : undefined);
-  if (evidence.operation === "queue-update" && typeof item !== "string") return false;
+  if (operation === "queue-update" && typeof item !== "string") return false;
   try {
     return (
       fingerprint ===
       agyReportControlFingerprint(
         {
-          ...identity,
-          operation: evidence.operation,
+          requestId,
+          sessionId,
+          deviceId,
+          operation,
           experimentalEnabled: true,
-          expectedRevision: evidence.expectedRevision,
-          runtimeBootId: evidence.runtimeBootId,
+          expectedRevision,
+          runtimeBootId,
           text,
-          ...(evidence.operation === "queue-update" && { queuedSubmissionId: item }),
+          ...(operation === "queue-update" && { queuedSubmissionId: item }),
         },
         evidence.workspaceId,
       )

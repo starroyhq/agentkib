@@ -11207,6 +11207,8 @@ it.each(
     if (source !== "wrong device" && source !== "wrong edit device" && source !== "missing edit")
       expect.soft(diagnosis(origin).blockers).toHaveLength(healthy ? 0 : 1);
     if (hasCompetitor) expect.soft(diagnosis(competitor).blockers).toHaveLength(1);
+    if (source === "historical fork foreign role")
+      expect.soft(diagnosis(rejectedIds[1]).blockers).toHaveLength(1);
     expect.soft(diagnosis()).toEqual(before);
     expect(f.writes).toHaveLength(frames);
   }

@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.40.4
+
+### English
+
+- After a Codex conversation is handed back, the last readable queue items can stay visible for reference. AgentKib refreshes the queue automatically when it regains access. Queue actions become available once the current list is verified.
+- The desktop session directory and Worker drawer still show the Worker count. The count-based performance warning was removed in 0.40.3.
+- Desktop web previews opened from conversation links now stop waiting after a timeout, explain why the preview could not load, and offer **Retry** when the failure can be retried.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0404).
+
+### 简体中文
+
+- Codex 会话交还后，上次读到的待发项可只读查看。AgentKib 重新接回后会自动刷新队列，当次列表核实成功后才开放编辑、移除或恢复操作。
+- 延续 0.40.3 的改动，桌面会话目录和 Worker 抽屉继续显示人数，按人数触发的性能提醒已移除。
+- 桌面端从会话链接打开的网页预览增加加载超时、失败原因和「重试」。遇到可重试的失败，可以直接重试当前页面。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0404)。
+
+### 繁體中文
+
+- Codex 對話交還後，上次讀取的待傳項目可唯讀查看。AgentKib 重新接管後會自動重新整理佇列，本次清單核實成功後才開放編輯、移除或恢復操作。
+- 延續 0.40.3 的變更，桌面版對話目錄和 Worker 抽屜仍顯示人數，依人數顯示的效能提醒已移除。
+- 桌面版從對話連結開啟的網頁預覽新增載入逾時、失敗原因和「重試」。遇到可重試的失敗，可以直接重試目前的頁面。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0404)。
+
+### 日本語
+
+- Codex セッションを引き渡した後も、前回取得した送信待ち項目は参照できます。AgentKib がセッションを再取得するとキューが自動更新され、現在の一覧が確認できてから編集、削除、再開が可能になります。
+- デスクトップ版の会話一覧と Worker ドロワーには引き続き人数が表示されます。人数に応じたパフォーマンス警告は 0.40.3 で削除されました。
+- デスクトップ版で会話内のリンクから開くウェブプレビューに、読み込みのタイムアウト、失敗理由、再試行を追加しました。再試行できる場合は、現在のページをその場で読み込み直せます。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0404)をご覧ください。
+
 ## 0.40.3
 
 ### English

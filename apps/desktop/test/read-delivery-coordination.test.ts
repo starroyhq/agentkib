@@ -276,6 +276,9 @@ describe("delivery order and ownership", () => {
     expect(() => consumeReadDelivery(dir, host.instance, old, "body", handoff)).toThrow();
     expect(captured()).toBe(false);
     expect(handoff).not.toHaveBeenCalled();
+    const write = vi.fn(() => ({ outcome: "committed" as const, value: true }));
+    expect(() => host.write(write)).toThrow("read-delivery-unavailable");
+    expect(write).not.toHaveBeenCalled();
     host.recover();
     const fresh = host.register("body", host.observe());
     expect(consumeReadDelivery(dir, host.instance, fresh, "body", () => "body")).toBe("body");

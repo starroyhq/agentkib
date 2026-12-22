@@ -243,10 +243,12 @@ class Authority implements ReadDeliveryAuthority {
   }
 
   write<T>(run: () => ReadDeliveryWrite<T>): T {
-    if (this.#closed) throw new ReadDeliveryError("unavailable");
+    if (this.#closed || !this.#releaseOwner) throw new ReadDeliveryError("unavailable");
     if (this.#activeWrite) return this.#run(this.#activeWrite, run).value;
     try {
       return this.#locked(() => {
+        // A disabled delivery table can coexist with writes only while this host still owns it.
+        this.#assertPhysical();
         const table = this.#ready ? this.#prepareTable() : undefined;
         const frozen: Candidate[] = [];
         if (table) {

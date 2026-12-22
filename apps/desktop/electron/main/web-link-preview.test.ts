@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import type { BrowserWindow, IpcMainInvokeEvent } from "electron";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { WebLinkPreviewRequest, WebLinkPreviewState } from "../api";
 
 vi.mock("electron", async () => {
   const { EventEmitter } = await import("node:events");
@@ -94,8 +95,16 @@ function fixture() {
     event: Pick<IpcMainInvokeEvent, "sender" | "senderFrame">,
     input: unknown,
   ) => unknown;
-  const open = (url: string) => preview.request(owner, { kind: "open", url });
-  return { frame, webContents, contentView, owner, preview, open, dispatch };
+  let nextRequestId = 0;
+  const open = (url: string) =>
+    preview.request(owner, { kind: "open", url, requestId: String(++nextRequestId) });
+  const snapshot = () => webContents.send.mock.lastCall?.[1] as WebLinkPreviewState;
+  const request = (
+    input:
+      | Omit<Extract<WebLinkPreviewRequest, { kind: "bounds" }>, "requestId">
+      | { kind: "close" | "focus" | "back" },
+  ) => preview.request(owner, { ...input, requestId: String(nextRequestId) });
+  return { frame, webContents, contentView, owner, preview, open, dispatch, snapshot, request };
 }
 
 const address = "http://127.0.0.1:53440/vnc.html";
@@ -109,6 +118,104 @@ beforeEach(() => {
 });
 
 describe("isolated desktop link preview", () => {
+  it("ends a stalled load without dispatching work and keeps late navigation events from restoring it", () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture();
+      f.open(address);
+      const { webContents } = native.views[0];
+      vi.advanceTimersByTime(15_000);
+      expect(f.webContents.send).toHaveBeenLastCalledWith(
+        channel,
+        expect.objectContaining({ failure: "timed-out", loading: false }),
+      );
+      expect(webContents.loadURL).toHaveBeenCalledExactlyOnceWith(address);
+      expect(webContents.reload).not.toHaveBeenCalled();
+      expect(webContents.close).not.toHaveBeenCalled();
+      f.webContents.send.mockClear();
+      webContents.emit("did-start-navigation", { url: address, isMainFrame: true });
+      webContents.emit("did-navigate", {}, address, 200);
+      webContents.emit("did-stop-loading");
+      expect(f.webContents.send).not.toHaveBeenCalled();
+      f.preview.close(f.owner);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("isolates a second read of the same address and rejects geometry from the first", () => {
+    const f = fixture();
+    f.open(address);
+    const discarded = native.views[0];
+    f.open(address);
+    const current = native.views[1];
+    expect(discarded.webContents.close).toHaveBeenCalledOnce();
+    f.webContents.send.mockClear();
+    discarded.webContents.emit("did-fail-load", {}, -102, "ERR_CONNECTION_REFUSED", address, true);
+    discarded.webContents.emit("did-navigate", {}, address, 200);
+    discarded.webContents.emit("did-stop-loading");
+    expect(f.webContents.send).not.toHaveBeenCalled();
+
+    current.webContents.emit("did-navigate", {}, address, 200);
+    const revision = f.snapshot().revision;
+    const bounds = { x: 600, y: 110, width: 280, height: 350 };
+    f.preview.request(f.owner, { kind: "bounds", requestId: "1", url: address, revision, bounds });
+    f.request({ kind: "bounds", url: address, revision: revision - 1, bounds });
+    f.preview.request(f.owner, { kind: "close", requestId: "1" });
+    expect(current.setVisible).toHaveBeenLastCalledWith(false);
+    expect(current.webContents.close).not.toHaveBeenCalled();
+    f.request({ kind: "bounds", url: address, revision, bounds });
+    expect(current.setVisible).toHaveBeenLastCalledWith(true);
+  });
+
+  it("keeps the main-frame network failure through later load events and permits a fresh read", () => {
+    const f = fixture();
+    f.open(address);
+    const previous = native.views[0];
+    const { webContents } = previous;
+    webContents.emit("did-fail-load", {}, -102, "ERR_CONNECTION_REFUSED", address, false);
+    expect(f.snapshot().loading).toBe(true);
+    webContents.emit("did-fail-load", {}, -102, "ERR_CONNECTION_REFUSED", address, true);
+    expect(f.snapshot()).toMatchObject({
+      failure: "load-failed",
+      retryUrl: address,
+      loading: false,
+    });
+    expect(webContents.close).not.toHaveBeenCalled();
+    webContents.emit("did-stop-loading");
+    expect(f.snapshot().failure).toBe("load-failed");
+    f.open(address);
+    expect(previous.webContents.close).toHaveBeenCalledOnce();
+    expect(f.snapshot().failure).toBeUndefined();
+    expect(native.views[1].webContents.loadURL).toHaveBeenCalledExactlyOnceWith(address);
+  });
+
+  it("reports authentication and process exit with separate reasons", () => {
+    const f = fixture();
+    f.open(address);
+    native.views[0].webContents.emit("did-navigate", {}, address, 401);
+    expect(f.snapshot()).toMatchObject({ failure: "authentication-required", loading: false });
+    f.open(second);
+    const view = native.views[1];
+    const { webContents } = view;
+    webContents.emit("did-navigate", {}, second, 200);
+    f.request({
+      kind: "bounds",
+      bounds: { x: 600, y: 110, width: 280, height: 350 },
+      url: second,
+      revision: f.snapshot().revision,
+    });
+    expect(view.setVisible).toHaveBeenLastCalledWith(true);
+    webContents.isDestroyed.mockReturnValue(true);
+    webContents.emit("destroyed");
+    expect(f.snapshot()).toMatchObject({
+      failure: "process-exited",
+      retryUrl: second,
+      loading: false,
+    });
+    expect(view.setVisible).toHaveBeenLastCalledWith(false);
+  });
+
   it("requires the real main frame and validates geometry before opening a view", () => {
     const f = fixture();
     const main = {
@@ -116,19 +223,29 @@ describe("isolated desktop link preview", () => {
       senderFrame: f.frame,
     } as unknown as IpcMainInvokeEvent;
     expect(() =>
-      f.dispatch({ ...main, senderFrame: null }, { kind: "open", url: address }),
+      f.dispatch({ ...main, senderFrame: null }, { kind: "open", url: address, requestId: "1" }),
     ).toThrow("Web preview requires the main renderer");
     expect(() =>
-      f.dispatch({ ...main, sender: {} as typeof main.sender }, { kind: "open", url: address }),
+      f.dispatch(
+        { ...main, sender: {} as typeof main.sender },
+        { kind: "open", url: address, requestId: "1" },
+      ),
     ).toThrow("Web preview requires the main renderer");
     expect(() =>
-      f.dispatch(main, { kind: "bounds", bounds: { x: 0, y: 0, width: Infinity, height: 100 } }),
+      f.dispatch(main, {
+        kind: "bounds",
+        requestId: "1",
+        revision: 1,
+        bounds: { x: 0, y: 0, width: Infinity, height: 100 },
+      }),
     ).toThrow("Invalid preview bounds");
-    expect(() => f.dispatch(main, { kind: "open", url: "http://localhost:43219" })).toThrow(
-      "Invalid web preview address",
-    );
+    expect(
+      f.dispatch(main, { kind: "open", requestId: "1", url: "http://localhost:43219" }),
+    ).toMatchObject({ requestId: "1", failure: "address-blocked", loading: false });
     expect(native.views).toHaveLength(0);
-    expect(f.dispatch(main, { kind: "open", url: address })).toMatchObject({ loading: true });
+    expect(f.dispatch(main, { kind: "open", requestId: "2", url: address })).toMatchObject({
+      loading: true,
+    });
     expect(native.views[0].webContents.loadURL).toHaveBeenCalledWith(address);
   });
 
@@ -139,7 +256,7 @@ describe("isolated desktop link preview", () => {
     expect(() =>
       f.dispatch(
         { sender: f.owner.webContents, senderFrame: child },
-        { kind: "open", url: address },
+        { kind: "open", url: address, requestId: "1" },
       ),
     ).toThrow("Web preview requires the main renderer");
     expect(native.views).toHaveLength(0);
@@ -260,10 +377,10 @@ describe("isolated desktop link preview", () => {
       expect.objectContaining({ url: address }),
     );
     expect(view.setVisible).toHaveBeenLastCalledWith(false);
-    f.preview.request(f.owner, { kind: "bounds", bounds, url: address });
+    f.request({ kind: "bounds", bounds, url: address, revision: f.snapshot().revision });
     expect(view.setBounds).toHaveBeenLastCalledWith({ x: 750, y: 138, width: 150, height: 562 });
     expect(view.setVisible).toHaveBeenLastCalledWith(true);
-    f.preview.request(f.owner, { kind: "focus" });
+    f.request({ kind: "focus" });
     expect(view.webContents.focus).toHaveBeenCalledOnce();
     view.webContents.emit("did-start-navigation", { url: second, isMainFrame: true });
     expect(view.setVisible).toHaveBeenLastCalledWith(false);
@@ -273,9 +390,9 @@ describe("isolated desktop link preview", () => {
     );
     view.webContents.emit("did-navigate", {}, second, 200);
     expect(view.setVisible).toHaveBeenLastCalledWith(false);
-    f.preview.request(f.owner, { kind: "bounds", bounds, url: second });
+    f.request({ kind: "bounds", bounds, url: second, revision: f.snapshot().revision });
     expect(view.setVisible).toHaveBeenLastCalledWith(true);
-    f.preview.request(f.owner, { kind: "bounds", bounds: null });
+    f.request({ kind: "bounds", bounds: null });
     expect(view.setVisible).toHaveBeenLastCalledWith(false);
     expect(view.webContents.close).not.toHaveBeenCalled();
   });
@@ -283,8 +400,9 @@ describe("isolated desktop link preview", () => {
   it("removes the view on Escape and does not reuse its destroyed contents", () => {
     const f = fixture();
     f.open(address);
-    f.open(second);
     const [view] = native.views;
+    view.webContents.emit("did-navigate", {}, address, 200);
+    f.open(second);
     expect(native.views).toHaveLength(1);
     const preventDefault = vi.fn();
     view.webContents.emit(
@@ -298,13 +416,13 @@ describe("isolated desktop link preview", () => {
     expect(preventDefault).toHaveBeenCalledOnce();
     expect(f.contentView.removeChildView).toHaveBeenCalledExactlyOnceWith(view);
     expect(view.webContents.close).toHaveBeenCalledExactlyOnceWith({ waitForBeforeUnload: false });
-    expect(f.webContents.send).toHaveBeenLastCalledWith(channel, undefined);
+    expect(f.webContents.send).toHaveBeenLastCalledWith(channel, { requestId: "2", closed: true });
     expect(f.webContents.focus).toHaveBeenCalledOnce();
     f.open(address);
     expect(native.views).toHaveLength(2);
     expect(native.session.fromPartition).toHaveBeenCalledOnce();
     f.webContents.send.mockClear();
-    f.preview.request(f.owner, { kind: "close" });
+    f.request({ kind: "close" });
     expect(f.webContents.send).not.toHaveBeenCalled();
   });
 
@@ -315,7 +433,7 @@ describe("isolated desktop link preview", () => {
     view.webContents.emit("did-stop-loading");
     expect(f.webContents.send).toHaveBeenLastCalledWith(
       channel,
-      expect.objectContaining({ failed: true, loading: false }),
+      expect.objectContaining({ failure: "no-document", loading: false }),
     );
     expect(view.setVisible).toHaveBeenLastCalledWith(false);
   });

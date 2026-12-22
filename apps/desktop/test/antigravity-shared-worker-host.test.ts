@@ -103,6 +103,8 @@ import { projectSettings } from "../electron/main/web/session-projection";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
 
 type Frame = { id: bigint; method: string; params: { cwd: string; sessionId: string } };
+type PermissionOption = { optionId: string; name: string; kind: string };
+type FixturePermissionOptions = { optionId: string; alternatives?: PermissionOption[] };
 const workspaceId = "work";
 const deviceId = "desktop-local";
 
@@ -475,6 +477,7 @@ function fixture(
     id: bigint,
     toolCall: Record<string, unknown>,
     kind: string,
+    options?: FixturePermissionOptions,
   ) =>
     respond({
       method: "session/request_permission",
@@ -482,7 +485,12 @@ function fixture(
       params: {
         sessionId,
         toolCall,
-        options: [{ optionId: "deny", name: "Deny", kind }],
+        options: options
+          ? [
+              { optionId: options.optionId, name: "Synthetic decision", kind },
+              ...(options.alternatives ?? []),
+            ]
+          : [{ optionId: "deny", name: "Deny", kind }],
       },
     });
   return {
@@ -592,6 +600,7 @@ function fixture(
       kind = "reject_once",
       toolCallId = "fixture-tool",
       described = true,
+      options?: FixturePermissionOptions,
     ) => {
       const toolCall = {
         sessionUpdate: "tool_call",
@@ -606,7 +615,7 @@ function fixture(
         }),
       };
       respond({ method: "session/update", params: { sessionId, update: toolCall } });
-      requestPermission(sessionId, id, toolCall, kind);
+      requestPermission(sessionId, id, toolCall, kind, options);
     },
     async awaitApproval(
       sessionId: string,
@@ -614,6 +623,7 @@ function fixture(
       kind?: string,
       toolCallId?: string,
       described?: boolean,
+      options?: FixturePermissionOptions,
     ) {
       const waiting = Promise.withResolvers<void>();
       publish.mockImplementation((target, _type, _payload, live) => {
@@ -624,7 +634,7 @@ function fixture(
         )
           waiting.resolve();
       });
-      this.permission(nativeId(sessionId), id, kind, toolCallId, described);
+      this.permission(nativeId(sessionId), id, kind, toolCallId, described, options);
       await waiting.promise;
     },
     badPromptReply: (sessionId: string) =>
@@ -6579,3 +6589,1245 @@ it.each([
     }
   },
 );
+
+import {
+  antigravityUpgradeBlocker,
+  antigravityResumeBlocker,
+} from "../../../packages/backend/src/agents/antigravity/upgrade-work";
+import { readAntigravityUpgradeBlockers } from "../../../packages/backend/src/agents/antigravity/upgrade-blocker-evidence";
+
+const review1184Cases = [
+  "healthy",
+  "duplicate",
+  "leaseEpoch",
+  "hostInstanceId",
+  "origin-gap",
+  "foreign",
+  "only-receipt",
+  "only-origin",
+  "other",
+  "workspace-null",
+  "workspace-omitted",
+  "F13-good",
+  "F13-wrong",
+  "F13-boot",
+  "F13-store",
+  "lost",
+] as const;
+it.each(
+  review1184Cases.flatMap((kind) =>
+    ["resident", "reopen", "history"].map((route) => ({ kind, route })),
+  ),
+)("R1184 $kind $route", async ({ kind, route }) => {
+  const f = fixture(),
+    original = randomUUID();
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  if (kind === "lost")
+    db.exec(`CREATE TRIGGER fail_create_result BEFORE UPDATE OF result ON managed_commands
+    WHEN NEW.request_id='${original}' BEGIN SELECT RAISE(ABORT,'fixture lost create result'); END`);
+  const c = await f.create(original);
+  const initial = f.writes.filter((t) => t.method === "session/prompt");
+  expect(initial).toHaveLength(1);
+  const sessionId = f.sessionForNative(initial[0]!.params.sessionId);
+  if (kind === "lost") expect(c).toMatchObject({ controlOutcome: "unknown" });
+  else expect(c).toMatchObject({ accepted: true, sessionId });
+  if (kind !== "lost" || route !== "history") await f.finishTurn(sessionId);
+  const getRow = () =>
+    db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(original)!;
+  const row = getRow(),
+    e = JSON.parse(String(row.evidence)),
+    record = f.binding(sessionId);
+  if (record.status !== "active") throw Error("expected active binding");
+  const binding = record.binding;
+  const host = { dataDir: f.data, runtimeBootId: e.runtimeBootId };
+  if (kind === "lost") {
+    expect(row).toMatchObject({ phase: "dispatched", result: null });
+    expect(e.agyPromptTerminal).toBeUndefined();
+    const count = f.writes.length;
+    expect(await f.create(original)).toMatchObject({ controlOutcome: "unknown" });
+    expect(f.writes).toHaveLength(count);
+  }
+  const id = randomUUID(),
+    synth = "antigravity-create:" + id;
+  const old = { executionMode: "antigravity-acp-managed", runtimeBootId: "prior", workspaceId };
+  const ack = {
+    requestId: id,
+    runtimeBootId: "prior",
+    accepted: true,
+    completed: false,
+    sessionId,
+  };
+  const zero = {
+    ...ack,
+    sessionId: undefined,
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+  };
+  function insert(
+    key: string,
+    evidence: Record<string, unknown>,
+    receipt?: Record<string, unknown>,
+  ) {
+    expect(claimManagedCommand(f.data, id, key, id, deviceId, evidence)).toBeNull();
+    dispatchManagedCommand(f.data, id);
+    if (receipt) finishManagedCommand(f.data, id, receipt);
+  }
+  const foreign = { ...old, operation: "send", nativeId: e.nativeId, agyLease: e.agyLease };
+  switch (kind) {
+    case "duplicate":
+      insert(synth, { ...e, agyPromptTerminal: undefined });
+      break;
+    case "origin-gap":
+      insert(synth, {
+        ...e,
+        agyCreateSessionId: "other",
+        agyLease: { ...e.agyLease, leaseEpoch: undefined },
+        agyPromptTerminal: undefined,
+      });
+      break;
+    case "leaseEpoch":
+    case "hostInstanceId":
+      expect(e.agyLease[kind]).toBeTruthy();
+      delete e.agyLease[kind];
+      expect(
+        db
+          .prepare("UPDATE managed_commands SET evidence=? WHERE request_id=?")
+          .run(JSON.stringify(e), original).changes,
+      ).toBe(1);
+      break;
+    case "foreign":
+      insert("another-session", foreign, ack);
+      break;
+    case "only-origin":
+      insert("another-session", foreign);
+      break;
+    case "only-receipt":
+      insert("another-session", { ...old, operation: "send" }, ack);
+      break;
+    case "other":
+      insert(
+        "another-session",
+        { ...foreign, nativeId: "elsewhere" },
+        { ...ack, sessionId: "another-session" },
+      );
+      break;
+    case "workspace-null":
+      insert(synth, { ...old, operation: "create", agyCreateSessionId: null });
+      break;
+    case "workspace-omitted":
+      insert(synth, { ...old, operation: "create" });
+      break;
+    case "F13-good":
+      insert(synth, { ...old, operation: "create" }, zero);
+      break;
+    case "F13-wrong":
+      insert(synth, { ...old, operation: "create" }, { ...zero, requestId: "wrong" });
+      break;
+    case "F13-boot":
+      insert(synth, { ...old, operation: "create" }, { ...zero, runtimeBootId: "mismatch" });
+      break;
+    case "F13-store":
+      insert(synth, { ...old, operation: "create", cliDatabaseIdentity: "prior-source" }, zero);
+      break;
+  }
+  if (route !== "resident") expect(f.confirmExit()).toBe(true);
+  const frames = f.writes.length,
+    launches = f.launches();
+  const rows = () => db.prepare("SELECT * FROM managed_commands ORDER BY rowid").all();
+  const before = rows();
+  const block = antigravityUpgradeBlocker(host, binding);
+  const diag = readAntigravityUpgradeBlockers(host, binding, { receiptDeviceId: deviceId });
+  const gate = antigravityResumeBlocker(
+    host,
+    binding,
+    e.cliDatabaseIdentity,
+    route === "history" ? "read" : "send",
+  );
+  expect(rows()).toEqual(before);
+  expect(f.launches()).toBe(launches);
+  expect(f.writes).toHaveLength(frames);
+  const ok =
+    route === "history"
+      ? await f.readers.events({ sessionId, limit: 10 }).then(
+          () => true,
+          () => false,
+        )
+      : (await sendSharedFixture(f.web, sessionId)).accepted === true;
+  const delta = f.writes.slice(frames).map((x) => x.method);
+  console.log(
+    "R1184",
+    kind,
+    route,
+    block?.reason ?? "-",
+    gate?.reason ?? "-",
+    diag.status,
+    diag.blockers.length,
+    ok,
+    f.launches() - launches,
+    delta.join(",") || "-",
+  );
+  expect(JSON.stringify(diag)).not.toContain(id);
+  if (kind === "lost") expect(getRow()).toMatchObject({ phase: "dispatched", result: null });
+  if (ok && route !== "history") await f.finishTurn(sessionId);
+  if (["healthy", "other", "F13-good"].includes(kind)) {
+    expect(ok).toBe(true);
+    expect(delta).toEqual(
+      route === "resident"
+        ? ["session/prompt"]
+        : route === "history"
+          ? ["initialize", "session/load", "session/close"]
+          : [
+              "initialize",
+              "session/resume",
+              "session/set_config_option",
+              "session/set_config_option",
+              "session/prompt",
+            ],
+    );
+  } else {
+    expect.soft(delta).toEqual([]);
+    expect.soft(ok).toBe(false);
+    expect.soft(f.launches()).toBe(launches);
+    expect.soft(block).not.toBeNull();
+    expect.soft(gate).not.toBeNull();
+    expect.soft(diag.blockers.length).toBeGreaterThan(0);
+    if (["duplicate", "leaseEpoch", "hostInstanceId", "origin-gap"].includes(kind)) {
+      expect(diag.blockers).toMatchObject([{ attribution: "unverified" }]);
+      expect(JSON.stringify(diag)).not.toContain(original);
+      const requestId = kind === "duplicate" || kind === "origin-gap" ? id : original;
+      const summary = readAntigravityUpgradeBlockers(
+        host,
+        binding,
+        { receiptDeviceId: deviceId },
+        { requestId },
+      );
+      expect(summary.blockers).toMatchObject([{ attribution: "unverified" }]);
+      expect(JSON.stringify(summary)).not.toContain(requestId);
+    }
+  }
+});
+it.each(["fresh", "prior-unclaimed", "prior-started", "prior-detached"])(
+  "R1184 worker registration %s",
+  async (kind) => {
+    const f = fixture(),
+      { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+    const lead = "fixture-lead";
+    worker.service.setWorkerRole(lead, sessionId, { label: "Fixture", description: "Synthetic" });
+    const lane = worker.service.status(lead).lanes[0]!;
+    const old = randomUUID(),
+      actual = randomUUID();
+    const db = openManagedLedger(f.data, true)!;
+    onTestFinished(() => db.close());
+    if (kind !== "fresh")
+      expect(worker.service.registry.rememberWorkerTask(lead, lane.id, old)).toBe(true);
+    if (kind === "prior-started" || kind === "prior-detached")
+      expect(
+        db
+          .prepare("UPDATE orchestration_worker_tasks SET turn_id=? WHERE request_id=?")
+          .run(actual, old).changes,
+      ).toBe(1);
+    if (kind === "prior-detached") {
+      claimManagedCommand(f.data, actual, sessionId, actual, deviceId, {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        workspaceId,
+        runtimeBootId: "prior",
+      });
+      dispatchManagedCommand(f.data, actual);
+      await worker.service.removeWorker(lead, sessionId);
+      expect(
+        db
+          .prepare("SELECT count(*) AS n FROM orchestration_worker_tasks WHERE request_id=?")
+          .get(old)?.n,
+      ).toBe(0);
+    }
+    const frames = f.writes.length;
+    const reply =
+      kind === "prior-detached" ? await sendSharedFixture(f.web, sessionId) : await worker.send();
+    const methods = f.writes.slice(frames).map((x) => x.method);
+    console.log("R1184 task", kind, reply.accepted, methods.join(",") || "-");
+    if (reply.accepted) await f.finishTurn(sessionId);
+    if (kind === "fresh") expect(methods).toEqual(["session/prompt"]);
+    else expect(methods).toEqual([]);
+  },
+);
+
+it.each(["known", "removed", "alien", "no-command", "no-command-removed"] as const)(
+  "R1184 queue %s",
+  async (kind) => {
+    const f = fixture(),
+      { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+    worker.service.lanes.workerReads = {
+      antigravity: (...args) => f.web.antigravitySessionProvider().workerReadSnapshot(...args),
+    };
+    const first = await worker.send();
+    expect(first).toMatchObject({ accepted: true, operation: "send" });
+    const queued = await worker.send();
+    expect(queued).toMatchObject({ accepted: true, operation: "queue-add" });
+    const db = openManagedLedger(f.data, true)!;
+    onTestFinished(() => db.close());
+    const lane = worker.service.status("fixture-lead").lanes[0]!;
+    const scope = { leadId: "fixture-lead", laneId: lane.id };
+    const get = (id: string) =>
+      db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(id)!;
+    const queue = JSON.parse(String(get(queued.requestId).result));
+    const { requestId: actual, id: workId } = queue.queuedSubmission;
+    expect(actual).not.toBe(queued.requestId);
+    const workrow = db
+      .prepare("SELECT session_id,record FROM claude_host_states WHERE record LIKE ?")
+      .get("%" + workId + "%")!;
+    const state = JSON.parse(String(workrow.record));
+    const item = state.work.find((i: { id: string }) => i.id === workId);
+    expect(item).toMatchObject({
+      originRequestId: queued.requestId,
+      requestId: actual,
+      status: "pending",
+    });
+    const host = { dataDir: f.data, runtimeBootId: (await f.live(sessionId)).runtimeBootId };
+
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw Error("binding");
+    const b = binding.binding;
+    const e = {
+      operation: "send",
+      runtimeBootId: "previous",
+      workspaceId,
+      executionMode: "antigravity-acp-managed",
+    };
+    item.status = "succeeded";
+    db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+      JSON.stringify(state),
+      workrow.session_id,
+    );
+    if (!kind.startsWith("no-command")) {
+      const claimTarget = kind === "alien" ? "another-session" : sessionId;
+      claimManagedCommand(f.data, actual, claimTarget, actual, item.deviceId, e);
+      dispatchManagedCommand(f.data, actual);
+      finishManagedCommand(f.data, actual, {
+        requestId: actual,
+        runtimeBootId: e.runtimeBootId,
+        sessionId: claimTarget,
+        accepted: true,
+        completed: false,
+      });
+    }
+    db.prepare("UPDATE orchestration_worker_tasks SET turn_id=? WHERE request_id=?").run(
+      actual,
+      queued.requestId,
+    );
+    expect(
+      db
+        .prepare("SELECT turn_id FROM orchestration_worker_tasks WHERE request_id=?")
+        .get(queued.requestId)?.turn_id,
+    ).toBe(actual);
+    if (kind.endsWith("removed")) await worker.service.removeWorker(scope.leadId, sessionId);
+    const before = f.writes.length;
+    const report = readAntigravityUpgradeBlockers(host, b, {
+      receiptDeviceId: item.deviceId,
+      assignment: scope,
+    });
+    const all = readAntigravityUpgradeBlockers(host, b, { receiptDeviceId: item.deviceId });
+    const gate = antigravityUpgradeBlocker(host, b);
+    console.log(
+      "QUEUE",
+      kind,
+      gate?.reason ?? "-",
+      gate?.blockingRequestId === actual,
+      all.status,
+      all.blockers.length,
+      report.status,
+      report.blockers.map((x) => x.source).join(","),
+      JSON.stringify(all).includes(actual),
+      JSON.stringify(all).includes(queued.requestId),
+    );
+    expect(f.writes).toHaveLength(before);
+    expect(JSON.stringify(all)).not.toContain(queued.requestId);
+    if (kind === "known" || kind === "removed") {
+      expect(gate?.blockingRequestId).toEqual(actual);
+      expect(all.blockers).toHaveLength(1);
+      if (kind === "known") expect(report.blockers[0]?.source).toBe("queued-execution");
+      else expect(report.status).toBe("unavailable");
+    } else expect(gate).not.toBeNull();
+  },
+);
+
+it.each(["unchanged", "appended", "replaced"])(
+  "R1185 binding record to prompt %s",
+  async (kind) => {
+    const f = fixture(),
+      req = randomUUID();
+    const register = AntigravitySharedBindings.prototype.register;
+    let original: string | null | undefined;
+    let sampled: string | null | undefined;
+    vi.spyOn(AntigravitySharedBindings.prototype, "register").mockImplementationOnce(
+      async function (this: AntigravitySharedBindings, ...args) {
+        const r = await register.apply(this, args);
+        if (!r) throw Error("no binding");
+        original = r.version.cliDatabaseIdentity;
+        if (kind === "replaced") f.replaceTrajectory(r.binding.nativeId);
+        if (kind === "appended") f.appendTrajectory(r.binding.nativeId);
+        sampled = this.source(r.binding)?.proveSharedWorkspace(
+          r.binding.nativeId,
+          r.binding.verifiedCwd,
+        ).cliDatabaseIdentity;
+        return r;
+      },
+    );
+    const created = await f.create(req);
+    const ledger = openManagedLedger(f.data, true)!;
+    onTestFinished(() => ledger.close());
+    const row = ledger.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(req)!;
+    const e = JSON.parse(String(row.evidence));
+    const prompts = f.writes.filter((t) => t.method === "session/prompt");
+    console.log(
+      "STORE",
+      kind,
+      !!original,
+      !!sampled,
+      original === sampled,
+      !!e.cliDatabaseIdentity,
+      e.cliDatabaseIdentity === original,
+      e.cliDatabaseIdentity === sampled,
+      created.accepted,
+      prompts.length,
+    );
+    expect(original).toBeTruthy();
+    expect(sampled).toBeTruthy();
+    expect(original === sampled).toBe(kind !== "replaced");
+    if (created.accepted) await f.finishTurn(created.sessionId);
+    if (kind === "replaced") {
+      expect.soft(created.accepted).toBe(false);
+      expect.soft(prompts).toHaveLength(0);
+      expect.soft(e.cliDatabaseIdentity === sampled).toBe(false);
+    } else expect(prompts).toHaveLength(1);
+  },
+);
+
+it.each(
+  ["ok", "duplicate", "missing-epoch", "ordinary-conflict", "unresolved"].flatMap((kind) =>
+    ["hot send", "cold send", "hot history", "cold history", "cold create"].map((operation) => ({
+      kind,
+      operation,
+    })),
+  ),
+)("Rslot neighbor $kind $operation", async ({ kind, operation }) => {
+  const f = fixture(),
+    { sessionId: a } = await f.create();
+  await f.finishTurn(a);
+  const rid = randomUUID(),
+    { sessionId: b } = await f.create(rid);
+  await f.finishTurn(b);
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  const original = () =>
+    db.prepare("SELECT evidence FROM managed_commands WHERE request_id=?").get(rid)!;
+  const evidence = JSON.parse(String(original().evidence));
+  const other = randomUUID();
+  const origin = { ...evidence, agyPromptTerminal: undefined };
+  if (kind === "duplicate") {
+    claimManagedCommand(f.data, other, "antigravity-create:" + other, other, deviceId, origin);
+    dispatchManagedCommand(f.data, other);
+  } else if (kind === "missing-epoch") {
+    delete evidence.agyLease.leaseEpoch;
+    db.prepare("UPDATE managed_commands SET evidence=? WHERE request_id=?").run(
+      JSON.stringify(evidence),
+      rid,
+    );
+  } else if (kind === "unresolved") {
+    db.prepare(
+      "UPDATE managed_commands SET phase='dispatched',result=NULL,evidence=? WHERE request_id=?",
+    ).run(JSON.stringify(origin), rid);
+  } else if (kind === "ordinary-conflict") {
+    claimManagedCommand(f.data, other, "another-session", other, deviceId, {
+      ...origin,
+      operation: "send",
+      agyCreateSessionId: undefined,
+      runtimeBootId: "previous",
+    });
+    dispatchManagedCommand(f.data, other);
+  }
+  const left = f.binding(a);
+  const binding = f.binding(b);
+  if (binding.status !== "active") throw Error("expected active binding");
+  if (left.status !== "active") throw Error("expected active left");
+  expect(left.binding.slotId).toBe(binding.binding.slotId);
+  const blocker = antigravityUpgradeBlocker(
+    { dataDir: f.data, runtimeBootId: evidence.runtimeBootId },
+    binding.binding,
+  );
+  const hot = operation.startsWith("hot");
+  if (!hot) expect(f.confirmExit()).toBe(true);
+  const start = f.writes.length,
+    launches = f.launches();
+  const leases = () => db.prepare("SELECT * FROM managed_shared_slot_leases").all();
+  const before = leases();
+  const history = operation.endsWith("history");
+  const created = operation.endsWith("create");
+  const response = history
+    ? await f.readers.events({ sessionId: a, limit: 10 }).then(
+        () => ({ accepted: true }),
+        () => ({ accepted: false }),
+      )
+    : created
+      ? await f.create()
+      : await sendSharedFixture(f.web, a);
+  const methods = f.writes.slice(start).map((w) => w.method);
+  console.log(
+    "NEIGHBOR",
+    kind,
+    operation,
+    blocker?.reason ?? "-",
+    response.accepted,
+    f.launches() - launches,
+    methods.join(",") || "-",
+  );
+  if (response.accepted && !history) {
+    const target = created ? String((response as { sessionId: string }).sessionId) : a;
+    expect(f.binding(target)).toMatchObject({
+      status: "active",
+      binding: { slotId: binding.binding.slotId },
+    });
+    await f.finishTurn(target);
+  }
+  if (hot || kind === "ok") expect(response.accepted).toBe(true);
+  else {
+    expect.soft(methods).toEqual([]);
+    expect.soft(f.launches()).toBe(launches);
+    expect.soft(JSON.stringify(leases()) === JSON.stringify(before)).toBe(true);
+  }
+});
+
+async function r2StartQueue(cold: "warm" | "beforeList" | "afterPermit" | "worker" = "warm") {
+  const f = fixture(),
+    { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+  worker.service.lanes.workerReads = {
+    antigravity: (...args) => f.web.antigravitySessionProvider().workerReadSnapshot(...args),
+  };
+  const p = f.writes.length;
+  expect(await worker.send()).toMatchObject({ accepted: true, operation: "send" });
+  expect(f.writes.slice(p).map((x) => x.method)).toEqual(["session/prompt"]);
+  if (cold === "worker") return { f, sessionId, worker, attempt: null };
+  const q = await worker.send();
+  expect(q).toMatchObject({ accepted: true, operation: "queue-add" });
+  expect(f.writes.length).toBe(p + 1);
+  await f.finishTurn(sessionId);
+  const before = f.writes.length;
+  if (cold === "beforeList") expect(f.confirmExit()).toBe(true);
+  const schedule = (await f.web.serialScheduleList()).find(({ next }) => next);
+  if (!schedule?.next) throw Error("no pending item");
+  const fields = {
+    sessionId,
+    requestId: schedule.next.requestId,
+    deviceId: schedule.next.deviceId,
+    runtimeBootId: schedule.runtimeBootId,
+    expectedRevision: schedule.revision,
+    itemId: schedule.next.itemId,
+  };
+  expect(fields.requestId).not.toBe(q.requestId);
+  const prepared = await f.web.serialSchedule({ ...fields, operation: "schedule-prepare" });
+  expect(prepared).toMatchObject({ accepted: true });
+  if (cold === "afterPermit") expect(f.confirmExit()).toBe(true);
+  const dispatch = {
+    ...fields,
+    operation: "schedule-dispatch",
+    permitId: prepared.permitId,
+    restrictNativePolicy: false,
+  };
+  const r = await f.web.serialSchedule(dispatch);
+  if (cold === "warm") {
+    expect(r.accepted).toBe(true);
+    expect(f.writes.slice(before).map((row) => row.method)).toEqual(["session/prompt"]);
+  }
+  return { f, sessionId, worker, attempt: { before, fields, q, r, dispatch } };
+}
+it.each(["warm", "beforeList", "afterPermit"] as const)("R2 queued %s", async (kind) => {
+  const { f, sessionId, attempt } = await r2StartQueue(kind);
+  if (!attempt) throw Error("queue missing");
+  const { before, fields, r, q, dispatch } = attempt;
+  const host = { dataDir: f.data, runtimeBootId: fields.runtimeBootId };
+  const active = f.binding(sessionId);
+  if (active.status !== "active") throw Error("not active");
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  const getItem = () =>
+    JSON.parse(
+      String(
+        db
+          .prepare("SELECT record FROM claude_host_states WHERE record LIKE ?")
+          .get("%" + fields.itemId + "%")!.record,
+      ),
+    ).work.find((x: { id: string }) => x.id === fields.itemId);
+  const item = getItem();
+  expect(item.originRequestId).toBe(q.requestId);
+
+  const phase = (id: string) =>
+    db.prepare("SELECT phase FROM managed_commands WHERE request_id=?").get(id)?.phase ?? "-";
+  const firstFrames = f.writes.slice(before).map((row) => row.method);
+  const first = antigravityUpgradeBlocker(host, active.binding)?.reason ?? "-";
+  const diag = readAntigravityUpgradeBlockers(host, active.binding, { receiptDeviceId: deviceId });
+  console.log(
+    "R2 queue outcome",
+    kind,
+    r.accepted,
+    r.reason ?? "-",
+    firstFrames.join(",") || "-",
+    item?.status,
+    !!item?.dispatchedAt,
+    item?.requestId === fields.requestId,
+    phase(fields.requestId),
+    item ? phase(item.requestId) : "-",
+    first,
+    diag.blockers.length,
+  );
+  if (r.accepted) {
+    expect(firstFrames.filter((m) => m === "session/prompt")).toHaveLength(1);
+    await f.finishTurn(sessionId);
+    const replay = f.writes.length;
+    await f.web.serialSchedule(dispatch).catch(() => undefined);
+    expect(f.writes).toHaveLength(replay);
+  } else {
+    expect(firstFrames.filter((m) => m === "session/prompt")).toHaveLength(0);
+    expect(item?.status).toBe("pending");
+    if (kind === "beforeList" && item?.requestId !== fields.requestId)
+      expect(phase(item.requestId)).toBe("-");
+  }
+  const blocked = antigravityUpgradeBlocker(host, active.binding);
+  const pos = f.writes.length;
+  const old = db
+    .prepare("SELECT result FROM managed_commands WHERE request_id=?")
+    .get(fields.requestId);
+  if (kind === "beforeList")
+    console.log("R2 first receipt", old ? JSON.parse(String(old.result))?.controlOutcome : "-");
+  const after = await sendSharedFixture(f.web, sessionId);
+  console.log(
+    "R2 queue next",
+    kind,
+    blocked?.reason ?? "-",
+    after.accepted,
+    after.reason ?? "-",
+    f.writes.length - pos,
+  );
+  if (after.accepted) await f.finishTurn(sessionId);
+  expect.soft(blocked).toBeNull();
+  expect.soft(after.accepted).toBe(true);
+  expect(f.writes.slice(pos).filter((x) => x.method === "session/prompt")).toHaveLength(1);
+});
+it.each(["same", "older", "turn", "normal"])("R2 zero receipt %s", async (kind) => {
+  const { f, sessionId, attempt } = await r2StartQueue("warm");
+  if (!attempt) throw Error("queue missing");
+  const { before, fields, r, q, dispatch } = attempt;
+  const host = { dataDir: f.data, runtimeBootId: fields.runtimeBootId };
+  const active = f.binding(sessionId);
+  if (active.status !== "active") throw Error("not active");
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  const getItem = () =>
+    JSON.parse(
+      String(
+        db
+          .prepare("SELECT record FROM claude_host_states WHERE record LIKE ?")
+          .get("%" + fields.itemId + "%")!.record,
+      ),
+    ).work.find((x: { id: string }) => x.id === fields.itemId);
+  const item = getItem();
+  expect(item.originRequestId).toBe(q.requestId);
+
+  expect(r.accepted).toBe(true);
+  expect(item).toMatchObject({
+    requestId: fields.requestId,
+    originRequestId: q.requestId,
+    status: "succeeded",
+  });
+  const cmd = () =>
+    db
+      .prepare("SELECT phase,evidence,result FROM managed_commands WHERE request_id=?")
+      .get(fields.requestId)!;
+  const task = () =>
+    db
+      .prepare("SELECT turn_id FROM orchestration_worker_tasks WHERE request_id=?")
+      .get(q.requestId);
+  const e = JSON.parse(String(cmd().evidence));
+  const ack = JSON.parse(String(cmd().result));
+  expect(ack).toMatchObject({ accepted: true, completed: false, requestId: fields.requestId });
+  expect(e.agyPromptTerminal).toBeUndefined();
+  if (kind === "turn") {
+    expect(
+      db
+        .prepare("UPDATE orchestration_worker_tasks SET turn_id=? WHERE request_id=?")
+        .run(fields.requestId, q.requestId).changes,
+    ).toBe(1);
+    expect(task()?.turn_id).toBe(fields.requestId);
+  }
+  expect(f.writes.slice(before).map((x) => x.method)).toEqual(["session/prompt"]);
+  const beforeBound = task()?.turn_id === fields.requestId;
+  if (kind !== "normal") {
+    const boot = kind !== "older" ? e.runtimeBootId : "prior";
+    const receipt = {
+      ...ack,
+      runtimeBootId: boot,
+      accepted: false,
+      completed: false,
+      controlOutcome: "not-dispatched",
+    };
+    const changes = db
+      .prepare("UPDATE managed_commands SET evidence=?,result=? WHERE request_id=?")
+      .run(
+        JSON.stringify({ ...e, runtimeBootId: boot }),
+        JSON.stringify(receipt),
+        fields.requestId,
+      ).changes;
+    expect(changes).toBe(1);
+  }
+  await f.finishTurn(sessionId);
+  expect(getItem()?.status).toBe("succeeded");
+  const diag = readAntigravityUpgradeBlockers(host, active.binding, { receiptDeviceId: deviceId });
+  const block = antigravityUpgradeBlocker(host, active.binding);
+  const offset = f.writes.length;
+  const sent = await sendSharedFixture(f.web, sessionId);
+  console.log(
+    "R2zero",
+    kind,
+    beforeBound,
+    task()?.turn_id === fields.requestId,
+    !!JSON.parse(String(cmd().evidence)).agyPromptTerminal,
+    diag.blockers.length,
+    block?.reason ?? "-",
+    sent.accepted,
+    f.writes.length - offset,
+  );
+  if (sent.accepted) await f.finishTurn(sessionId);
+  expect.soft(sent.accepted).toBe(kind === "normal");
+  expect.soft(f.writes.length - offset).toBe(kind === "normal" ? 1 : 0);
+  expect.soft(Boolean(block)).toBe(kind !== "normal");
+  expect(diag.blockers.length > 0).toBe(kind !== "normal");
+});
+
+it.each(
+  [
+    "normal",
+    "two-confirmed",
+    "ledger-key",
+    "mixed-keys",
+    "origin-only",
+    "denied-plus-success",
+    "unrelated",
+    "other-workspace",
+    "other-binding",
+    "send-unknown",
+    "send-wrong",
+    "cleared",
+  ].flatMap((kind) => ["hot", "cold", "history"].map((route) => ({ kind, route }))),
+)("R2 identity $kind $route", async ({ kind, route }) => {
+  const f = fixture(),
+    original = randomUUID(),
+    id = randomUUID(),
+    other = "fixture-neighbor";
+  const c = await f.create(original);
+  expect(c.accepted).toBe(true);
+  const { sessionId } = c;
+  await f.finishTurn(sessionId);
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  const record = f.binding(sessionId);
+  if (record.status !== "active") throw Error("binding");
+  const b = record.binding;
+  const get = (rid: string) =>
+    db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(rid)!;
+  const row = get(original),
+    e = JSON.parse(String(row.evidence)),
+    result = JSON.parse(String(row.result));
+  expect(row.session_id).toBe("antigravity-create:" + original);
+  expect(result).toMatchObject({ requestId: original, accepted: true, completed: true, sessionId });
+  expect(e.agyPromptTerminal).toBeTruthy();
+  const host = { dataDir: f.data, runtimeBootId: e.runtimeBootId };
+  function extra(key: string, ev: Record<string, unknown>, r?: Record<string, unknown>) {
+    expect(claimManagedCommand(f.data, id, key, id, deviceId, ev)).toBeNull();
+    dispatchManagedCommand(f.data, id);
+    if (r) finishManagedCommand(f.data, id, r);
+  }
+  const synth = "antigravity-create:" + id;
+  const plain = {
+    workspaceId,
+    operation: "create",
+    runtimeBootId: "prior",
+    executionMode: e.executionMode,
+  };
+  const second = { ...result, requestId: id };
+  const unrelated = {
+    ...e,
+    agyCreateSessionId: other,
+    nativeId: randomUUID(),
+    agyPromptTerminal: undefined,
+  };
+  if (kind === "two-confirmed") extra(synth, e, second);
+  if (kind === "ledger-key" || kind === "mixed-keys") {
+    expect(
+      db
+        .prepare("UPDATE managed_commands SET session_id=? WHERE request_id=?")
+        .run(sessionId, original).changes,
+    ).toBe(1);
+    if (kind === "mixed-keys") extra(synth, e, second);
+  }
+  if (kind === "origin-only") extra(other, { ...plain, agyCreateSessionId: sessionId });
+  if (kind === "denied-plus-success") {
+    expect(e.agyFirstPromptWritten).not.toBe(false);
+    expect(
+      db
+        .prepare("UPDATE managed_commands SET evidence=? WHERE request_id=?")
+        .run(JSON.stringify({ ...e, agyFirstPromptWritten: false }), original).changes,
+    ).toBe(1);
+  }
+  if (kind === "other-workspace") extra(synth, { ...plain, workspaceId: "other" });
+  if (kind === "other-binding") extra(synth, { ...unrelated, agyCreateSessionId: undefined });
+  if (kind === "unrelated") extra(synth, unrelated);
+  if (kind === "send-wrong" || kind === "send-unknown") {
+    const sent = await sendSharedFixture(f.web, sessionId);
+    expect(sent.accepted).toBe(true);
+    await f.finishTurn(sessionId);
+    const r = get(sent.requestId),
+      receipt = JSON.parse(String(r.result));
+    expect(JSON.parse(String(r.evidence)).agyPromptTerminal).toBeTruthy();
+    const updated =
+      kind === "send-wrong"
+        ? { ...receipt, requestId: randomUUID() }
+        : { ...receipt, accepted: false, completed: false, controlOutcome: "unknown" };
+    expect(
+      db
+        .prepare("UPDATE managed_commands SET result=? WHERE request_id=?")
+        .run(JSON.stringify(updated), sent.requestId).changes,
+    ).toBe(1);
+  }
+  if (kind === "cleared")
+    extra(
+      synth,
+      { ...plain, agyCreateSessionId: null },
+      {
+        requestId: id,
+        runtimeBootId: "prior",
+        sessionId: null,
+        controlOutcome: "not-dispatched",
+        accepted: false,
+        completed: false,
+      },
+    );
+  if (route !== "hot") expect(f.confirmExit()).toBe(true);
+  const start = f.writes.length,
+    n = f.launches();
+  const diag = readAntigravityUpgradeBlockers(host, b, { receiptDeviceId: deviceId });
+  const block = antigravityUpgradeBlocker(host, b);
+  const gate = antigravityResumeBlocker(
+    host,
+    b,
+    e.cliDatabaseIdentity,
+    route === "history" ? "read" : "send",
+  );
+  const strict = antigravityResumeBlocker(host, b, e.cliDatabaseIdentity);
+  expect(f.writes).toHaveLength(start);
+  expect(f.launches()).toBe(n);
+  const ok =
+    route === "history"
+      ? await f.readers.events({ sessionId, limit: 10 }).then(
+          () => true,
+          () => false,
+        )
+      : (await sendSharedFixture(f.web, sessionId)).accepted === true;
+  const frames = f.writes.length - start;
+  console.log(
+    "R2identity",
+    kind,
+    route,
+    diag.blockers.length,
+    block?.reason ?? "-",
+    gate?.reason ?? "-",
+    strict?.reason ?? "-",
+    ok,
+    f.launches() - n,
+    frames,
+  );
+  if (ok && route !== "history") await f.finishTurn(sessionId);
+  const healthy = ["normal", "unrelated", "other-workspace", "other-binding", "cleared"].includes(
+    kind,
+  );
+  expect.soft(ok).toBe(healthy);
+  expect.soft(f.launches() - n).toBe(healthy && route !== "hot" ? 1 : 0);
+  expect.soft(frames).toBe(healthy ? (route === "hot" ? 1 : route === "cold" ? 5 : 3) : 0);
+  expect.soft(Boolean(block)).toBe(!healthy);
+  expect.soft(Boolean(gate)).toBe(!healthy);
+  expect(diag.blockers.length > 0).toBe(!healthy);
+});
+
+it.each(["single-zero", "second-origin", "other-origin", "two-zeros", "other-workspace"] as const)(
+  "R2 strict %s",
+  async (kind) => {
+    const f = fixture(),
+      nativeId = randomUUID(),
+      original = randomUUID();
+    f.reuseNextNativeId(nativeId);
+    const refusal = vi
+      .spyOn(AntigravityManagedRunner.prototype, "send")
+      .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
+    expect(await f.create(original)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+    });
+    expect(refusal).toHaveBeenCalledOnce();
+    refusal.mockRestore();
+    const sessionId = f.store.sessions.id("antigravity", nativeId);
+    const b = f.binding(sessionId);
+    if (b.status !== "active") throw Error("missing");
+    const db = openManagedLedger(f.data, true)!;
+    onTestFinished(() => db.close());
+    const row = db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(original)!;
+    const e = JSON.parse(String(row.evidence)),
+      ack = JSON.parse(String(row.result));
+    expect(e.agyFirstPromptWritten).toBe(false);
+    expect(e.cliDatabaseIdentity).toBeTruthy();
+    const id = randomUUID();
+    if (kind === "two-zeros") {
+      expect(
+        claimManagedCommand(f.data, id, "antigravity-create:" + id, id, deviceId, e),
+      ).toBeNull();
+      dispatchManagedCommand(f.data, id);
+      finishManagedCommand(f.data, id, { ...ack, requestId: id });
+    } else if (kind !== "single-zero") {
+      const evidence = {
+        workspaceId: kind === "other-workspace" ? "elsewhere" : workspaceId,
+        executionMode: e.executionMode,
+        runtimeBootId: e.runtimeBootId,
+        operation: "create",
+        agyCreateSessionId: kind === "second-origin" ? sessionId : "other-session",
+      };
+      expect(claimManagedCommand(f.data, id, "other-session", id, deviceId, evidence)).toBeNull();
+      dispatchManagedCommand(f.data, id);
+    }
+    await f.web.closeAsync();
+    f.confirmExit();
+    const web = f.restartHost();
+    onTestFinished(() => web.closeAsync());
+    const worker = await assignedWorker(
+      f,
+      sessionId,
+      new AsyncLocalStorage(),
+      undefined,
+      undefined,
+      web,
+    );
+    worker.service.setWorkerRole("fixture-lead", sessionId, {
+      label: "Fixture",
+      description: "Synthetic",
+    });
+    const before = f.writes.length,
+      host = {
+        dataDir: f.data,
+        runtimeBootId: web.antigravitySessionProvider().host.runtimeBootId,
+      };
+    expect(host.runtimeBootId).not.toBe(e.runtimeBootId);
+    const direct = antigravityUpgradeBlocker(host, b.binding);
+    const strict = antigravityResumeBlocker(host, b.binding, e.cliDatabaseIdentity);
+    const diag = readAntigravityUpgradeBlockers(host, b.binding, { receiptDeviceId: deviceId });
+    console.log(
+      "R2strict",
+      kind,
+      direct?.reason ?? "-",
+      strict?.reason ?? "-",
+      diag.blockers.length,
+    );
+    expect(f.writes.length).toBe(before);
+    const detail = readAntigravityUpgradeBlockers(
+      host,
+      b.binding,
+      { receiptDeviceId: deviceId },
+      { requestId: id },
+    );
+    expect(f.writes.length).toBe(before);
+    const response = await worker.send();
+    console.log(
+      "R2strictFrames",
+      kind,
+      response.accepted,
+      response.operation ?? "-",
+      response.reason ?? "-",
+      detail.blockers.length,
+      f.writes
+        .slice(before)
+        .map((x) => x.method)
+        .join(",") || "-",
+    );
+    if (response.accepted) await f.finishTurn(sessionId);
+    expect.soft(response.accepted).toBe(!["second-origin", "two-zeros"].includes(kind));
+    const blocked = ["second-origin", "two-zeros"].includes(kind);
+    expect
+      .soft(f.writes.slice(before).filter((x) => x.method === "session/prompt"))
+      .toHaveLength(blocked ? 0 : 1);
+    if (blocked) {
+      expect.soft(f.writes.slice(before)).toEqual([]);
+      expect.soft(detail.blockers.length).toBeGreaterThan(0);
+      expect.soft(JSON.stringify(detail)).not.toContain(id);
+    }
+    expect(Boolean(strict)).toBe(["second-origin", "two-zeros"].includes(kind));
+  },
+);
+
+async function originalWorkerTurn(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  queue: boolean,
+) {
+  await f.finishTurn(sessionId);
+  const worker = await assignedWorker(f, sessionId, new AsyncLocalStorage());
+  worker.service.lanes.workerReads = {
+    antigravity: (...args) => f.web.antigravitySessionProvider().workerReadSnapshot(...args),
+  };
+  const first = f.writes.length;
+  expect(await worker.send()).toMatchObject({ accepted: true, operation: "send" });
+  expect(f.writes.slice(first).map(({ method }) => method)).toEqual(["session/prompt"]);
+  if (!queue) return { worker };
+
+  const queued = await worker.send();
+  expect(queued).toMatchObject({ accepted: true, operation: "queue-add" });
+  expect(f.writes).toHaveLength(first + 1);
+  await f.finishTurn(sessionId);
+  const start = f.writes.length;
+  const schedule = (await f.web.serialScheduleList()).find(({ next }) => next);
+  if (!schedule?.next) throw new Error("expected queued Worker send");
+  const fields = {
+    sessionId,
+    requestId: schedule.next.requestId,
+    deviceId: schedule.next.deviceId,
+    runtimeBootId: schedule.runtimeBootId,
+    expectedRevision: schedule.revision,
+    itemId: schedule.next.itemId,
+  };
+  expect(fields.requestId).not.toBe(queued.requestId);
+  const prepared = await f.web.serialSchedule({ ...fields, operation: "schedule-prepare" });
+  expect(prepared).toMatchObject({ accepted: true });
+  const dispatched = await f.web.serialSchedule({
+    ...fields,
+    operation: "schedule-dispatch",
+    permitId: prepared.permitId,
+    restrictNativePolicy: false,
+  });
+  expect(dispatched).toMatchObject({ accepted: true });
+  expect(f.writes.slice(start)).toMatchObject([
+    { method: "session/prompt", params: { sessionId: f.nativeId(sessionId) } },
+  ]);
+  return { worker, queued };
+}
+
+async function originalControlRequest(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  action: "stop" | "reject",
+  wrongTarget = false,
+) {
+  const live = await f.live(sessionId);
+  if (!live.turnId) throw new Error("expected an active original turn");
+  return {
+    sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    turnId: action === "stop" && wrongTarget ? randomUUID() : live.turnId,
+    ...(action === "stop"
+      ? { operation: "stop" }
+      : { operation: "approve", approvalId: wrongTarget ? "888" : "900", decision: "decline" }),
+  };
+}
+
+it.each(
+  (
+    [
+      "create",
+      "lost create receipt",
+      "wrong target then control",
+      "direct Worker send",
+      "active queue head",
+      "new turn after queue head",
+      "wrong target then new turn",
+      "controlled queue head then new turn",
+    ] as const
+  ).flatMap((scenario) => (["stop", "reject"] as const).map((action) => ({ scenario, action }))),
+)("AGY original turn: $scenario ($action)", async ({ scenario, action }) => {
+  const f = fixture();
+  const createId = randomUUID();
+  const ledger = openManagedLedger(f.data, true)!;
+  onTestFinished(() => ledger.close());
+  const command = (requestId: string) =>
+    ledger
+      .prepare("SELECT phase,evidence,result FROM managed_commands WHERE request_id=?")
+      .get(requestId);
+
+  const lost = scenario === "lost create receipt";
+  if (lost)
+    ledger.exec(`
+      CREATE TRIGGER fail_original_result BEFORE UPDATE OF result ON managed_commands
+      WHEN NEW.request_id='${createId}'
+      BEGIN SELECT RAISE(ABORT, 'fixture failed to record create result'); END
+    `);
+  const created = await f.create(createId);
+  const initialPrompt = f.writes.find(({ method }) => method === "session/prompt");
+  if (!initialPrompt) throw new Error("expected an original create prompt");
+  const sessionId = f.sessionForNative(initialPrompt.params.sessionId);
+  if (lost) {
+    expect(created).toMatchObject({ controlOutcome: "unknown" });
+    expect(command(createId)).toMatchObject({ phase: "dispatched", result: null });
+  } else {
+    expect(created).toMatchObject({ accepted: true, sessionId });
+  }
+
+  let scheduled: Awaited<ReturnType<typeof originalWorkerTurn>> | undefined;
+  switch (scenario) {
+    case "direct Worker send":
+      await originalWorkerTurn(f, sessionId, false);
+      break;
+    case "active queue head":
+    case "controlled queue head then new turn":
+    case "new turn after queue head":
+      scheduled = await originalWorkerTurn(f, sessionId, true);
+      if (scenario === "new turn after queue head") {
+        await f.finishTurn(sessionId);
+        expect(await scheduled.worker.send()).toMatchObject({ accepted: true, operation: "send" });
+      }
+      break;
+  }
+  if (action === "reject")
+    await f.awaitApproval(sessionId, 900n, "reject_once", "fixture-tool", true, {
+      optionId: "decline",
+    });
+
+  const launches = f.launches();
+  const start = f.writes.length;
+  const initialReceipt = f.receipt(createId);
+  const queueReceipt = scheduled?.queued && f.receipt(scheduled.queued.requestId);
+  if (scenario.startsWith("wrong target")) {
+    const request = await originalControlRequest(f, sessionId, action, true);
+    const result = await f.web.managedControl(request, false);
+    expect(result).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      requestId: request.requestId,
+    });
+    expect(f.receipt(request.requestId)).toMatchObject({
+      found: true,
+      status: "not-dispatched",
+      requestId: request.requestId,
+    });
+    expect(await f.web.managedControl(request, false)).toEqual(result);
+    expect(f.writes).toHaveLength(start);
+  }
+
+  if (scenario === "wrong target then new turn") {
+    await f.finishTurn(sessionId);
+  } else {
+    const request = await originalControlRequest(f, sessionId, action);
+    const idle =
+      action === "stop" ? f.observeUpdate(sessionId, () => undefined, "idle") : undefined;
+    const result = await f.web.managedControl(request, false);
+    expect(result).toMatchObject({ accepted: true, sessionId, requestId: request.requestId });
+    expect(f.writes.slice(start)).toMatchObject(
+      action === "stop"
+        ? [{ method: "session/cancel", params: { sessionId: f.nativeId(sessionId) } }]
+        : [{ id: 900n, result: { outcome: { outcome: "selected", optionId: "decline" } } }],
+    );
+    expect(f.receipt(request.requestId)).toMatchObject({
+      found: true,
+      status: "accepted",
+      requestId: request.requestId,
+    });
+    expect(await f.web.managedControl(request, false)).toEqual(result);
+    expect(f.writes).toHaveLength(start + 1);
+    expect(f.receipt(createId)).toEqual(initialReceipt);
+    if (lost) expect(command(createId)).toMatchObject({ phase: "dispatched", result: null });
+    if (scheduled?.queued) expect(f.receipt(scheduled.queued.requestId)).toEqual(queueReceipt);
+    if (idle) await idle;
+    else await f.finishTurn(sessionId);
+  }
+
+  if (scenario.endsWith("then new turn")) {
+    const next = f.writes.length;
+    expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({ accepted: true });
+    expect(f.writes.slice(next)).toMatchObject([
+      { method: "session/prompt", params: { sessionId: f.nativeId(sessionId) } },
+    ]);
+    await f.finishTurn(sessionId);
+  }
+  expect(f.launches()).toBe(launches);
+});
+
+it.each(
+  (["stop", "reject"] as const).flatMap((action) =>
+    (["authority revoked", "turn ended", "connection replaced"] as const).map((scenario) => ({
+      action,
+      scenario,
+    })),
+  ),
+)("AGY original turn: $action writes nothing when $scenario", async ({ action, scenario }) => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  if (action === "reject")
+    await f.awaitApproval(sessionId, 900n, "reject_once", "fixture-tool", true, {
+      optionId: "decline",
+    });
+  const request = await originalControlRequest(f, sessionId, action);
+  const authority = vi.fn(() => {
+    throw new AcpUndispatchedError("permission-denied");
+  });
+  if (scenario !== "authority revoked") await f.finishTurn(sessionId);
+  if (scenario === "connection replaced") {
+    expect(f.confirmExit()).toBe(true);
+    expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({ accepted: true });
+    if (action === "reject")
+      await f.awaitApproval(sessionId, 900n, "reject_once", "new-tool", true, {
+        optionId: "decline",
+      });
+  }
+  const live = await f.live(sessionId);
+  if (scenario === "connection replaced") expect(live.turnId).not.toBe(request.turnId);
+  const launches = f.launches();
+  const start = f.writes.length;
+  const result = await f.web.managedControl(
+    { ...request, expectedRevision: live.revision },
+    false,
+    scenario === "authority revoked" ? { delegated: true, beforeWorkerDispatch: authority } : {},
+  );
+  expect(result).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    requestId: request.requestId,
+  });
+  expect(f.writes).toHaveLength(start);
+  expect(f.launches()).toBe(launches);
+  if (scenario === "authority revoked") expect(authority).toHaveBeenCalledOnce();
+  if (scenario !== "turn ended") await f.finishTurn(sessionId);
+});
+
+it("AGY original turn: a reject option requires unambiguous native semantics", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.awaitApproval(sessionId, 900n, "reject_once", "fixture-tool", true, {
+    optionId: "decline",
+    alternatives: [{ optionId: "other-decline", name: "Other decline", kind: "reject_once" }],
+  });
+  const request = await originalControlRequest(f, sessionId, "reject");
+  const launches = f.launches();
+  const start = f.writes.length;
+  const result = await f.web.managedControl(request, false);
+  expect(result).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    requestId: request.requestId,
+  });
+  expect(f.writes).toHaveLength(start);
+  expect(f.launches()).toBe(launches);
+  await f.finishTurn(sessionId);
+});

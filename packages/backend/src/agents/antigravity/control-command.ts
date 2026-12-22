@@ -31,7 +31,8 @@ export function claimAntigravityControl(
   const previous = traceAntigravityCommandClaim(() =>
     claimManagedCommand(host.dataDir, requestId, sessionId, fingerprint, deviceId, evidence),
   );
-  return { previous, identity: { requestId, sessionId, fingerprint, deviceId, evidence } };
+  const identity = { requestId, sessionId, fingerprint, deviceId, evidence };
+  return { previous, identity };
 }
 
 /** Settle a pre-write refusal only while the original command claim is still intact. */

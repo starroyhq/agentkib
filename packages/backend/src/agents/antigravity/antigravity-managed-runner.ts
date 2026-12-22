@@ -70,6 +70,7 @@ type PermissionState = AcpPermission & {
   supported: boolean;
   toolCall: JsonRecord;
   agentDescription?: string;
+  rejectOnce?: string;
   availableDecisions: string[];
   unsupportedReason: string | null;
 };
@@ -870,7 +871,11 @@ export class AntigravityManagedRunner {
     }
   }
 
-  async stop(turnId: string, expectedRevision: number, beforeDispatch?: () => void): Promise<void> {
+  async stop(
+    turnId: string,
+    expectedRevision: number,
+    beforeDispatch?: (originalControl: true) => void,
+  ): Promise<void> {
     this.#checkRevision(expectedRevision);
     if (
       this.#turnId !== turnId ||
@@ -880,9 +885,13 @@ export class AntigravityManagedRunner {
       throw new Error("stale Antigravity turn");
     try {
       const verify = () => {
-        if (this.#turnId !== turnId || this.#cancellingAt !== null)
+        if (
+          this.#turnId !== turnId ||
+          this.#cancellingAt !== null ||
+          this.#revision !== expectedRevision
+        )
           throw new AcpUndispatchedError("session-not-running");
-        beforeDispatch?.();
+        beforeDispatch?.(true);
         this.#cancellingAt = Date.now();
         this.#promptActivity?.discard();
       };
@@ -904,7 +913,7 @@ export class AntigravityManagedRunner {
     turnId: string,
     optionId: string,
     expectedRevision: number,
-    beforeDispatch?: () => void,
+    beforeDispatch?: (originalControl: boolean) => void,
   ) {
     this.#checkRevision(expectedRevision);
     if (this.#turnId !== turnId || this.#cancellingAt !== null)
@@ -920,10 +929,11 @@ export class AntigravityManagedRunner {
         if (
           this.#turnId !== turnId ||
           this.#cancellingAt !== null ||
+          this.#revision !== expectedRevision ||
           this.#approvals.get(requestId) !== permission
         )
           throw new AcpUndispatchedError("approval-not-waiting");
-        beforeDispatch?.();
+        beforeDispatch?.(permission.rejectOnce === optionId);
       };
       await (this.#shared
         ? this.#shared.respondPermission(permission.id, optionId, verify, (inputBoundary) => {
@@ -1346,6 +1356,7 @@ export class AntigravityManagedRunner {
         )
       : [];
     const supported = usable.length > 0;
+    const rejectOnce = unambiguousAcpPermissionOption(request, "reject_once")?.optionId;
     const options = usable.map(({ optionId, name, kind }) => ({
       optionId,
       name: sanitizeHandoffExport(name, "markdown").slice(0, 512),
@@ -1366,6 +1377,7 @@ export class AntigravityManagedRunner {
       id,
       turnId: this.#turnId,
       supported,
+      rejectOnce,
       unsupportedReason: supported
         ? null
         : !projected.supported

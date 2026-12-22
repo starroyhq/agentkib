@@ -352,10 +352,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return this.#options.options();
   }
 
-  /**
-   * Starts an Antigravity session with its first message through the CLI's `agy acp`, with the
-   * chosen model, thought level and mode, and answers once Antigravity stores it.
-   */
+  /** Create with the selected settings and acknowledge after storing the session. */
   async create(value: Record<string, unknown>): Promise<Record<string, unknown>> {
     const request = antigravityCreateSchema.parse(value);
     const fingerprint = createHash("sha256").update(stableJson(value)).digest("hex");
@@ -486,6 +483,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         !binding,
         binding,
       );
+      if (
+        registeredShared &&
+        registeredShared.version.cliDatabaseIdentity !== version.cliDatabaseIdentity
+      )
+        throw new AcpUndispatchedError("session-open-elsewhere");
       record = {
         runner,
         nativeId,
@@ -569,6 +571,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
       return unconfirmed();
     } finally {
+      claim.release();
       settleFirstSend(false);
       if (!registered) {
         if (created) this.#attachments.forget(created, record);
@@ -773,14 +776,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         throw new AcpUndispatchedError("stale-or-disabled-control");
       this.#targets.verifyBinding(sessionId, record);
       assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
-      assertAntigravityUpgradeAdmission(this.host, binding);
       if (
         this.#dispatchStore.version(record.nativeId, false, binding).cliDatabaseIdentity !==
         record.idleCliVersion.cliDatabaseIdentity
       )
         throw new AcpUndispatchedError("session-open-elsewhere");
       beforeDispatch();
-      assertAntigravityUpgradeAdmission(this.host, binding);
     });
   }
   workerAssignment(id: string) {
@@ -1151,22 +1152,23 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const writesIdleSession = request.operation === "send" || request.operation === "settings";
     if (writesIdleSession && target.binding)
       assertAntigravityUpgradeAdmission(this.host, target.binding);
-    if (!before) {
-      if (!writesIdleSession) throw new Error("session-not-running");
-      if (
-        request.operation === "send" &&
-        typeof request.text !== "string" &&
-        !request.input?.length
-      )
-        throw new Error("missing-text");
-    }
+    if (!before && !writesIdleSession) throw new Error("session-not-running");
+    if (
+      !before &&
+      request.operation === "send" &&
+      typeof request.text !== "string" &&
+      !request.input?.length
+    )
+      throw new Error("missing-text");
     const attachment: ControlAttachment = {
       target,
       expectedRevision: request.expectedRevision,
       scopedSettings,
       authorize,
     };
-    const record = await this.#runner(request.sessionId, request.operation, attachment);
+    const record = writesIdleSession
+      ? await this.#runner(request.sessionId, request.operation, attachment)
+      : cached!;
     const live = record.runner.snapshot();
     const opened =
       writesIdleSession &&
@@ -1277,7 +1279,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         }
       }
     };
-    const beforeDispatch = () => {
+    const beforeDispatch = (originalControl = false) => {
       assertActivityAllows(record.runner.snapshot(), request.operation);
       assertAntigravityBeforeWrite(() => {
         verifyDispatchTarget();
@@ -1285,7 +1287,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           this.#settings.saved(record.nativeId);
         queued?.verify(request.input ?? []);
         beforeNativeDispatch?.();
-        if (record.binding) assertAntigravityUpgradeAdmission(this.host, record.binding);
+        if (record.binding && !originalControl)
+          assertAntigravityUpgradeAdmission(this.host, record.binding, identity);
       });
       record.controlStarted = true;
       if (!dispatched) dispatchManagedCommand(this.host.dataDir, request.requestId);

@@ -10,8 +10,24 @@ export type ControlAttemptScope = {
   expectedRevision?: unknown;
 };
 
+/** A legacy outcome is evidence of uncertainty even when a newer field claims success or refusal. */
 export function hasUnconfirmedControlOutcome(result: RecordValue | undefined) {
   return result?.outcome !== undefined || result?.controlOutcome === outcomes.unknown;
+}
+
+/** A claim may gain native execution evidence before the adapter's acceptance is consumed. */
+export function hasControlAcceptanceCounterevidence(
+  evidence: RecordValue,
+  scope: ControlAttemptScope,
+) {
+  return (
+    !matchesControlAttemptScope(evidence, scope) ||
+    hasUnconfirmedControlOutcome(evidence) ||
+    (evidence.controlOutcome !== undefined && evidence.controlOutcome !== "accepted") ||
+    (evidence.status !== undefined && evidence.status !== "accepted") ||
+    (evidence.accepted !== undefined && evidence.accepted !== true) ||
+    evidence.queuedSubmission !== undefined
+  );
 }
 
 export function matchesControlAttemptScope(result: RecordValue, scope: ControlAttemptScope) {

@@ -5,11 +5,7 @@ import {
 } from "../../control-delivery-trace";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import type { AntigravityRecoveryBlocker } from "../../sessions/antigravity-recovery-evidence";
-import {
-  controlAttemptResult,
-  hasControlRefusalCounterevidence,
-  hasUnconfirmedControlOutcome,
-} from "../../sessions/control-attempt-facts";
+import { hasUnconfirmedControlOutcome } from "../../sessions/control-attempt-facts";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
@@ -24,7 +20,6 @@ import {
   type AntigravityCommandCandidate as Candidate,
 } from "./upgrade-command-candidates";
 import {
-  antigravityAttemptScope,
   exactBindingLease,
   hasAntigravityAcceptanceCounterevidence,
   hasAntigravityRefusalCounterevidence,
@@ -67,52 +62,6 @@ export function commandBlocker(candidate: Candidate, binding: ManagedBinding, re
   const numbered =
     controlRequestFingerprint(row.request_id) ?? workerReviewRequestFingerprint(row.request_id);
   return { reason, ...(owned && numbered && { blockingRequestId: row.request_id }) };
-}
-
-function verifiedPersonalQueueOrigin(candidate: Candidate) {
-  const { row, evidence, result, derived, queueOrigin } = candidate;
-  const scope = antigravityAttemptScope(evidence, row.device_id);
-  const queued = result?.queuedSubmission;
-  const origin = row.request_id;
-  if (
-    evidence?.operation !== "send" ||
-    evidence.nativeId !== undefined ||
-    evidence.agyLease !== undefined ||
-    evidence.cliDatabaseIdentity !== undefined ||
-    hasControlRefusalCounterevidence(evidence, scope) ||
-    hasNativeWriteAnchor(evidence) ||
-    hasNativeWriteAnchor(result) ||
-    result?.completed !== false ||
-    result.controlOutcome !== "accepted" ||
-    (result.completionObserved !== undefined && result.completionObserved !== false) ||
-    !isRecord(queued) ||
-    queued.id !== origin ||
-    queued.clientUserMessageId !== origin ||
-    queued.status !== "pending" ||
-    !controlRequestFingerprint(origin) ||
-    typeof queued.requestId !== "string" ||
-    !controlRequestFingerprint(queued.requestId) ||
-    queued.requestId === origin ||
-    !row.device_id ||
-    !/^[a-f0-9]{64}$/.test(row.fingerprint) ||
-    !Number.isSafeInteger(evidence.expectedRevision) ||
-    Number(evidence.expectedRevision) < 0 ||
-    derived ||
-    controlAttemptResult(result, scope, true) !== "queued"
-  )
-    return false;
-
-  // An edit may replace the origin and a proven zero-write may replace the dispatch number.
-  const current = queueOrigin?.item;
-  return (
-    !current ||
-    (!queueOrigin.conflicts &&
-      current.originDeviceId === row.device_id &&
-      current.deviceId === row.device_id &&
-      current.requestId !== origin &&
-      typeof current.requestId === "string" &&
-      !!controlRequestFingerprint(current.requestId))
-  );
 }
 
 function classify(
@@ -165,7 +114,7 @@ function classify(
   const acceptedConflict =
     result?.accepted === true &&
     hasAntigravityAcceptanceCounterevidence(result, evidence, row.device_id, queueControl);
-  const localEnqueue = exactReceipt && verifiedPersonalQueueOrigin(candidate);
+  const localEnqueue = exactReceipt && !derived && candidate.personalQueue === "queued";
   const accepted =
     localEnqueue ||
     !!(
@@ -273,6 +222,7 @@ function classify(
   )
     return fact("zero-write", noLease);
   if (localEnqueue) return fact("settled", true);
+  if (candidate.personalQueue === "unverified") return blocked("old-outcome-unconfirmed");
   if (queueControl && accepted && !anchor && (exactOrigin || noLease)) return fact("settled", true);
   if (evidence.operation === "settings" && businessCompleted && exactOrigin && !anchor)
     return fact("settled");

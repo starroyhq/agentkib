@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { controlAttemptResult, hasControlRefusalCounterevidence } from "./control-attempt-facts";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
+import { personalQueueClaim, serialPersonalQueueIsVerified } from "./personal-queue-attempt-facts";
 import type { DatabaseSync } from "node:sqlite";
 import type { ProviderDisableImpact } from "@agentkib/runtime-protocol";
 import { antigravityAcpEnabled } from "../agents/antigravity/acp-enabled";
@@ -212,27 +213,32 @@ function retireActivationQueue(
   db: DatabaseSync,
   queue: ClaudeHostState,
   id: string,
+  workspaceId: string | undefined,
   unseen: ClaudeHostWork[],
 ) {
   queue.settledRequests ??= [];
   for (const item of unseen) {
-    const row = scheduleReceipt(db, item.requestId);
+    const row = personalQueueClaim(db, item.requestId);
     // A cold reservation is only eligible again if no command could have reached
     // ACP. Keep the old receipt and queue identity when using a new native attempt.
     const evidence = receiptObject(row?.evidence ?? null);
     const result =
       row?.phase === "resolved" &&
+      row.claim_version === 1 &&
       row.session_id === id &&
       row.device_id === item.deviceId &&
       evidence?.operation === "send" &&
-      evidence.executionMode === "antigravity-acp-managed"
+      evidence.executionMode === "antigravity-acp-managed" &&
+      !!workspaceId &&
+      evidence.workspaceId === workspaceId &&
+      typeof row.result === "string"
         ? receiptObject(row.result)
         : null;
     const scope = {
       operation: "send",
       deviceId: item.deviceId,
       executionMode: "antigravity-acp-managed",
-      workspaceId: evidence?.workspaceId,
+      workspaceId,
       expectedRevision: evidence?.expectedRevision,
     };
     const outcome = controlAttemptResult(result ?? undefined, scope);
@@ -243,7 +249,15 @@ function retireActivationQueue(
       (result.runtimeBootId === undefined || result.runtimeBootId === evidence?.runtimeBootId);
     // Compatibility: pre-activation receipts can omit the current request envelope.
     // Their associated receipt still needs a resolved, matching claim and no native counterevidence.
+    const personalOriginVerified =
+      !!workspaceId &&
+      serialPersonalQueueIsVerified(db, queue.work, item, {
+        sessionId: id,
+        workspaceId,
+        executionMode: "antigravity-acp-managed",
+      });
     const unwritten =
+      personalOriginVerified &&
       consistent &&
       evidence &&
       !hasControlRefusalCounterevidence(evidence, scope) &&
@@ -253,6 +267,7 @@ function retireActivationQueue(
     if (
       unwritten ||
       (!row &&
+        personalOriginVerified &&
         item.status === "pending" &&
         item.dispatchedAt === undefined &&
         !item.outcomeUnconfirmed)
@@ -418,7 +433,7 @@ export function parkProviderWork(
       // A native dispatch already recorded in the ledger must still settle on its own receipt.
       if (activation) {
         const previousReason = queue.reason;
-        retireActivationQueue(db, queue, id, unseen);
+        retireActivationQueue(db, queue, id, session(id)?.workspace_id, unseen);
         for (const item of unseen)
           recordActivationWork(db, "queue", session_id, activationQueueKey(item));
         queue.reason = previousReason;

@@ -1,15 +1,20 @@
 import { z } from "zod";
 import { serialQueueInput, serialQueuePreview } from "./serial-queue-input";
-import { scheduleRejection } from "../schedule-rejection";
+import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
 import { withManagedLedgerReader } from "../managed-ledger";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
+import {
+  serialPersonalQueueIsVerified,
+  type PersonalQueueScope,
+} from "./personal-queue-attempt-facts";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
 import { controlReceiptFingerprint, stableDshWireValue, stableJson } from "./control-receipts";
 import {
   controlAttemptResult,
+  hasControlAcceptanceCounterevidence,
   hasControlRefusalCounterevidence,
   type ControlAttemptScope,
 } from "./control-attempt-facts";
@@ -187,6 +192,33 @@ export function releaseSerialQueueItem(
   }
 }
 
+export function recordQueueDispatchPause(
+  state: ClaudeHostState,
+  rejection: ReturnType<typeof scheduleRejection>,
+  reason: unknown,
+  codexRefusal: boolean,
+  heldByLead: boolean,
+) {
+  if (
+    state.paused ||
+    (heldByLead && rejection !== "unknown" && reason === REMOTE_ERROR_CODES.delegationPaused) ||
+    (!codexRefusal && rejection === "transient")
+  )
+    return false;
+  state.paused = true;
+  state.reason =
+    rejection === "unknown"
+      ? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed
+      : scheduleRejectionReason(reason);
+  return true;
+}
+
+export const unconfirmedScheduleDispatch = {
+  accepted: false,
+  controlOutcome: "unknown",
+  reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+} as const;
+
 function parseObject(value: string | null): Record<string, unknown> | undefined {
   if (value === null) return;
   try {
@@ -219,7 +251,7 @@ function belongsToScheduledSend(
   evidence: Record<string, unknown> | undefined,
   request: ScheduledSend,
   scope: ControlAttemptScope,
-) {
+): evidence is Record<string, unknown> {
   const encoded =
     scope.executionMode === "dsh-follower"
       ? stableDshWireValue({ ...request, runtimeBootId: undefined })
@@ -234,66 +266,175 @@ function belongsToScheduledSend(
     evidence.runtimeBootId === request.runtimeBootId &&
     evidence.expectedRevision === scope.expectedRevision &&
     evidence.workspaceId === scope.workspaceId &&
-    evidence.executionMode === scope.executionMode &&
-    !hasControlRefusalCounterevidence(evidence, scope)
+    evidence.executionMode === scope.executionMode
   );
 }
 
 export function assertSerialQueueWrite(
   database: DatabaseSync,
   request: ScheduledSend,
-  workspaceId: string,
-  executionMode: string,
+  { workspaceId, executionMode }: PersonalQueueScope,
   registrationObserved: boolean,
+  state: ClaudeHostState,
+  item: ClaudeHostWork,
 ) {
+  if (
+    !serialPersonalQueueIsVerified(database, state.work, item, {
+      sessionId: request.sessionId,
+      workspaceId,
+      executionMode,
+    })
+  )
+    throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
   const row = readScheduledClaim(database, request.requestId);
   const { operation, deviceId, expectedRevision } = request;
+  const scope = { operation, deviceId, expectedRevision, workspaceId, executionMode };
+  const evidence = row && parseObject(row.evidence);
   if (
     row
       ? row.phase !== "prepared" ||
         row.result !== null ||
-        !belongsToScheduledSend(row, parseObject(row.evidence), request, {
-          operation,
-          deviceId,
-          expectedRevision,
-          workspaceId,
-          executionMode,
-        })
+        !belongsToScheduledSend(row, evidence, request, scope) ||
+        hasControlRefusalCounterevidence(evidence, scope)
       : registrationObserved
   )
     throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
 }
 
+function serialQueueAcceptanceGuard(
+  original: ClaudeHostWork,
+  request: ScheduledSend,
+  target: PersonalQueueScope,
+  result: Record<string, unknown>,
+  attempt: { registrationObserved: boolean; dispatchedAt: number },
+) {
+  return (state: ClaudeHostState, database: DatabaseSync) => {
+    const { workspaceId, executionMode } = target;
+    const item = state.work.find((work) => sameQueuedDispatchAttempt(work, original));
+    if (
+      !item ||
+      item.status !== "dispatched" ||
+      item.dispatchedAt !== attempt.dispatchedAt ||
+      item.withdrawnBy
+    )
+      return false;
+    const { operation, deviceId, expectedRevision, requestId, sessionId, runtimeBootId } = request;
+    const scope = { operation, deviceId, expectedRevision, workspaceId, executionMode };
+    const accepted = (value: Record<string, unknown>, durable: boolean) =>
+      controlAttemptResult(value, scope) === "accepted" &&
+      (value.requestId === requestId || (!durable && value.requestId === undefined)) &&
+      (value.sessionId === sessionId || (!durable && value.sessionId === undefined)) &&
+      (value.runtimeBootId === runtimeBootId || (!durable && value.runtimeBootId === undefined));
+    const row = readScheduledClaim(database, requestId);
+    const receipt = row && parseObject(row.result);
+    const evidence = row && parseObject(row.evidence);
+    if (
+      accepted(result, !!row || attempt.registrationObserved) &&
+      serialPersonalQueueIsVerified(database, state.work, item, {
+        sessionId,
+        workspaceId,
+        executionMode,
+      }) &&
+      (row
+        ? row.phase === "resolved" &&
+          belongsToScheduledSend(row, evidence, request, scope) &&
+          !hasControlAcceptanceCounterevidence(evidence, scope) &&
+          receipt !== undefined &&
+          accepted(receipt, true)
+        : !attempt.registrationObserved)
+    )
+      return true;
+
+    item.status = "unknown";
+    requireQueueResume(state, REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+    return false;
+  };
+}
+
+export function assertSerialPreflight(
+  database: DatabaseSync,
+  key: string,
+  original: ClaudeHostWork,
+  scope: PersonalQueueScope,
+) {
+  const stored = database
+    .prepare("SELECT record FROM claude_host_states WHERE session_id=?")
+    .get(key);
+  const snapshot = stored && parseObject(typeof stored.record === "string" ? stored.record : null);
+  const work =
+    snapshot?.version === 1 && Array.isArray(snapshot.work)
+      ? (snapshot.work as ClaudeHostWork[])
+      : [];
+  const item = work.find((entry) => entry && sameQueuedDispatchAttempt(entry, original));
+  if (item?.status !== "claimed" || !serialPersonalQueueIsVerified(database, work, item, scope))
+    throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+}
+
+export function settleAcceptedSerialQueue(
+  store: Pick<import("../agents/claude/claude-host-state").ClaudeHostStateStore, "complete">,
+  key: string,
+  scope: PersonalQueueScope,
+  item: ClaudeHostWork,
+  request: ScheduledSend,
+  result: Record<string, unknown>,
+  attempt: { registrationObserved: boolean; dispatchedAt: number },
+  codex: boolean,
+) {
+  const settled = store.complete(
+    key,
+    item.requestId,
+    { success: true, usage: null },
+    scope.sessionId,
+    codex ? undefined : serialQueueAcceptanceGuard(item, request, scope, result, attempt),
+  );
+  return settled
+    ? null
+    : { ...unconfirmedScheduleDispatch, completed: false, schedulePaused: true };
+}
+
 function persistedUnwritten(row: ReceiptClaim, request: ScheduledSend, scope: ControlAttemptScope) {
   const receipt = parseObject(row.result);
+  const evidence = parseObject(row.evidence);
   return (
     row.phase === "resolved" &&
-    belongsToScheduledSend(row, parseObject(row.evidence), request, scope) &&
+    belongsToScheduledSend(row, evidence, request, scope) &&
+    !hasControlRefusalCounterevidence(evidence, scope) &&
     receipt !== undefined &&
     matchesRefusal(receipt, request, scope, true)
   );
 }
 
-function unusedSerialAttempt(database: DatabaseSync, item: ClaudeHostWork) {
+function unusedSerialAttempt(
+  database: DatabaseSync,
+  state: ClaudeHostState,
+  item: ClaudeHostWork,
+  scope: PersonalQueueScope | undefined,
+) {
   return (
-    !item.outcomeUnconfirmed && !item.withdrawnBy && !readScheduledClaim(database, item.requestId)
+    !item.outcomeUnconfirmed &&
+    !item.withdrawnBy &&
+    !readScheduledClaim(database, item.requestId) &&
+    scope !== undefined &&
+    serialPersonalQueueIsVerified(database, state.work, item, scope)
   );
 }
 
 export function serialCandidateAvailable(
   database: DatabaseSync,
+  state: ClaudeHostState,
   item: ClaudeHostWork,
-  fence?: true,
+  scope?: PersonalQueueScope,
 ) {
-  return !fence || unusedSerialAttempt(database, item) ? structuredClone(item) : null;
+  return !scope || unusedSerialAttempt(database, state, item, scope) ? structuredClone(item) : null;
 }
 
 export function assertSerialQueueCandidate(
   database: DatabaseSync,
+  state: ClaudeHostState,
   item: ClaudeHostWork,
-  fence?: true,
+  scope?: PersonalQueueScope,
 ) {
-  if (fence && !unusedSerialAttempt(database, item))
+  if (scope && !unusedSerialAttempt(database, state, item, scope))
     throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
 }
 
@@ -328,6 +469,11 @@ export function settleSerialQueueRefusal(
   const row = readScheduledClaim(database, request.requestId);
   const unwritten =
     !item.outcomeUnconfirmed &&
+    serialPersonalQueueIsVerified(database, state.work, item, {
+      sessionId: request.sessionId,
+      workspaceId,
+      executionMode: mode,
+    }) &&
     original.dispatchedAt === undefined &&
     item.dispatchedAt === attempt.dispatchedAt &&
     matchesRefusal(result, request, scope, false) &&

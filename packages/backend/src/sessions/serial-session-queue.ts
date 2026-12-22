@@ -78,6 +78,10 @@ import {
   serialSubmission as submission,
   assertQueuedDispatchAttempt,
   assertSerialQueueWrite,
+  assertSerialPreflight,
+  unconfirmedScheduleDispatch,
+  settleAcceptedSerialQueue,
+  recordQueueDispatchPause,
   releaseSerialQueueItem,
   queuedSendRequest,
   sameQueuedDispatchAttempt,
@@ -98,6 +102,10 @@ export type SerialQueueTarget = {
 };
 
 type QueueScope = SerialQueueTarget & { sessionId: string; key: string };
+const serialQueueReceiptScope = (scope: QueueScope) => ({
+  ...scope,
+  executionMode: executionModes[scope.agent],
+});
 type State = Record<string, unknown>;
 type Permit = {
   scope: QueueScope;
@@ -1008,7 +1016,7 @@ export class SerialSessionQueue {
         this.#assertLive(scope, live);
         const next =
           this.#dispatchReady(scope, live) && nativeQueueEmpty(scope, live)
-            ? this.#store.next(scope.key)
+            ? this.#store.next(scope.key, this.codex ? undefined : serialQueueReceiptScope(scope))
             : null;
         const state = this.#state(scope);
         sessions.push({
@@ -1139,7 +1147,12 @@ export class SerialSessionQueue {
     if (request.operation === "schedule-prepare") {
       this.#assertNoSerialPreflight(scope);
       if (!nativeQueueEmpty(scope, live)) return refusal(REMOTE_ERROR_CODES.workerBusy);
-      const item = this.#store.claim(scope.key, request.itemId, request.deviceId);
+      const item = this.#store.claim(
+        scope.key,
+        request.itemId,
+        request.deviceId,
+        this.codex ? undefined : serialQueueReceiptScope(scope),
+      );
       if (item.requestId !== request.requestId) {
         this.#store.releaseClaim(scope.key, item.id);
         throw new Error("stale-schedule-item");
@@ -1227,6 +1240,8 @@ export class SerialSessionQueue {
           }
           checkWorkerTask(database);
           if (codex) checkReport(database, permit.item);
+          else
+            assertSerialPreflight(database, scope.key, permit.item, serialQueueReceiptScope(scope));
           return true;
         })
       )
@@ -1249,28 +1264,33 @@ export class SerialSessionQueue {
       if (quotaRetry && !this.#dispatchReady(scope, live, quotaRetry))
         throw new Error("session-busy");
       try {
-        dispatchedAt = this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
-          assertQueuedDispatchAttempt(item, permit.item);
-          if (!codex)
-            assertSerialQueueWrite(
-              database,
-              sendRequest,
-              scope.workspaceId,
-              mode,
-              registrationObserved,
-            );
-          checkWorkerTask(database);
-          const originRequestId = checkReport(database, item);
-          // ACP anchors the native echo to this attempt's request ID.
-          if (!codex && originRequestId && typeof item.input === "string")
-            copyWorkerReportRequestProofInTransaction(
-              database,
-              scope.sessionId,
-              originRequestId,
-              item.requestId,
-              item.input,
-            );
-        });
+        dispatchedAt = this.#store.dispatched(
+          scope.key,
+          permit.item.id,
+          (database, item, state) => {
+            assertQueuedDispatchAttempt(item, permit.item);
+            if (!codex)
+              assertSerialQueueWrite(
+                database,
+                sendRequest,
+                serialQueueReceiptScope(scope),
+                registrationObserved,
+                state,
+                item,
+              );
+            checkWorkerTask(database);
+            const originRequestId = checkReport(database, item);
+            // ACP anchors the native echo to this attempt's request ID.
+            if (!codex && originRequestId && typeof item.input === "string")
+              copyWorkerReportRequestProofInTransaction(
+                database,
+                scope.sessionId,
+                originRequestId,
+                item.requestId,
+                item.input,
+              );
+          },
+        );
       } catch (error) {
         heldByLead ||=
           error instanceof Error && error.message === REMOTE_ERROR_CODES.delegationPaused;
@@ -1346,7 +1366,10 @@ export class SerialSessionQueue {
         this.#permits.get(request.permitId) !== permit);
     permit.revoked ||= revoked;
     this.#permits.delete(request.permitId);
-    if (revoked && codex) return refusal("schedule-permit-unavailable");
+    if (revoked && codex) {
+      this.#store.update(scope.key, (state) => releaseSerialQueueItem(state, permit.item, false));
+      return { ...refusal("schedule-permit-unavailable"), schedulePaused: false };
+    }
     if (this.scope(scope.sessionId)?.key !== scope.key && !codex) {
       this.#store.update(scope.key, (state) => releaseSerialQueueItem(state, permit.item, !codex));
       return refusal("schedule-permit-unavailable");
@@ -1400,8 +1423,6 @@ export class SerialSessionQueue {
       wake?.();
       return { ...refusal(REMOTE_ERROR_CODES.accessChanged), completed: true };
     }
-    // Removing an ineligible report or task above did not attempt the model.
-    // All ordinary dispatch outcomes, including a preflight failure, spend this retry.
     if (quotaRetry && this.#quotaRetries.get(scope.key) === quotaRetry)
       this.#quotaRetries.delete(scope.key);
     let schedulePaused = false;
@@ -1413,14 +1434,12 @@ export class SerialSessionQueue {
     ) {
       const busy = structuredQueueOptions[scope.agent]?.busy;
       const reason = result.reason ?? result.error;
-      // A confirmed Codex refusal follows a native write. An expired permit can
-      // carry the same reason without reaching that write.
       const codexRefusal =
         codex &&
         dispatchedAt !== undefined &&
         result.controlOutcome === "not-dispatched" &&
         reason === SCHEDULE_DISPATCH_REFUSED;
-      let rejection =
+      let rejection: ReturnType<typeof scheduleRejection> =
         result.accepted === true ? "unknown" : scheduleRejection(reason, result.controlOutcome);
       this.#store.update(scope.key, (state, database) => {
         const item = state.work.find((work) => sameQueuedDispatchAttempt(work, permit.item));
@@ -1449,33 +1468,25 @@ export class SerialSessionQueue {
           if (rejection === "unknown") item.status = "unknown";
           else resetQueuedDispatchAttempt(database, scope.sessionId, item, true);
         }
-        const held =
-          heldByLead && rejection !== "unknown" && reason === REMOTE_ERROR_CODES.delegationPaused;
-        if (!held && (codexRefusal || rejection !== "transient") && !state.paused) {
+        if (recordQueueDispatchPause(state, rejection, reason, codexRefusal, heldByLead))
           schedulePaused = true;
-          state.paused = true;
-          state.reason =
-            rejection === "unknown"
-              ? "control-outcome-unconfirmed"
-              : scheduleRejectionReason(reason);
-        }
       });
       if (revoked) return { ...refusal("schedule-permit-unavailable"), schedulePaused };
       if (rejection === "transient" && busy !== undefined && reason === busy)
         return refusal(REMOTE_ERROR_CODES.workerBusy);
-      if (rejection === "unknown")
-        result = {
-          accepted: false,
-          controlOutcome: "unknown",
-          reason: "control-outcome-unconfirmed",
-        };
+      if (rejection === "unknown") result = unconfirmedScheduleDispatch;
     } else {
-      this.#store.complete(
+      const unconfirmed = settleAcceptedSerialQueue(
+        this.#store,
         scope.key,
-        permit.item.requestId,
-        { success: true, usage: null },
-        scope.sessionId,
+        serialQueueReceiptScope(scope),
+        permit.item,
+        sendRequest,
+        result,
+        { registrationObserved, dispatchedAt },
+        codex,
       );
+      if (unconfirmed) return unconfirmed;
       attachment?.accepted();
     }
     return {

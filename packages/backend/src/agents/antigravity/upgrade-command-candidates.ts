@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
+import { personalQueueAttemptFacts } from "../../sessions/personal-queue-attempt-facts";
 import { isRecord } from "./antigravity-frame-value";
 import { ANTIGRAVITY_EXECUTION_MODE as EXECUTION_MODE } from "./recovery-ledger";
 import {
@@ -10,11 +11,7 @@ import {
   hasNativeWriteAnchor,
   matchesBindingOrigin,
 } from "./upgrade-command-proof";
-import {
-  antigravityDerivedCandidates,
-  type DerivedCandidate,
-  type QueuedOrigin,
-} from "./upgrade-derived-work";
+import { antigravityDerivedCandidates, type DerivedCandidate } from "./upgrade-derived-work";
 
 type JsonRecord = Record<string, unknown>;
 export type UpgradeCommandRow = {
@@ -101,7 +98,7 @@ export type AntigravityCommandCandidate = {
   conflict: boolean;
   missingCommand: boolean;
   derived?: DerivedCandidate;
-  queueOrigin?: QueuedOrigin;
+  personalQueue?: ReturnType<typeof personalQueueAttemptFacts>;
 };
 
 function hasOtherPhysicalOrigin(evidence: JsonRecord, binding: ManagedBinding) {
@@ -199,7 +196,7 @@ const json = (field: string) => `CASE WHEN json_valid(${field}) THEN ${field} EL
  * are checked only after this union is complete, for both admission and diagnosis.
  */
 export function* antigravityCommandCandidates(database: DatabaseSync, binding: ManagedBinding) {
-  const { derived, queueOrigins } = antigravityDerivedCandidates(database, binding);
+  const { derived, queueItems } = antigravityDerivedCandidates(database, binding);
   const rows = database
     .prepare(`
     SELECT request_id, fingerprint, session_id, device_id, phase, claim_version, evidence, result
@@ -232,7 +229,14 @@ export function* antigravityCommandCandidates(database: DatabaseSync, binding: M
     derived.delete(row.request_id);
     if (!candidate) continue;
     if (!candidate.linkedCreate)
-      yield { ...candidate, queueOrigin: queueOrigins.get(row.request_id) };
+      yield {
+        ...candidate,
+        personalQueue: personalQueueAttemptFacts(database, queueItems, row, {
+          sessionId: binding.sessionId,
+          workspaceId: binding.workspaceId,
+          executionMode: EXECUTION_MODE,
+        }),
+      };
     else if (!firstCreate) firstCreate = candidate;
     else {
       duplicateCreate = true;

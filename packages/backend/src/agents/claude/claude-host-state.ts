@@ -3,6 +3,7 @@ import {
   serialCandidateAvailable,
 } from "../../sessions/serial-queue-dispatch";
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
+import type { PersonalQueueScope } from "../../sessions/personal-queue-attempt-facts";
 import { claudeScheduleCandidateIds } from "./claude-schedule-candidates";
 import {
   claudeTransferQueuedReports,
@@ -90,6 +91,7 @@ import {
 } from "./claude-schedule-recovery";
 import {
   completeClaudeHostWork,
+  dispatchedQueueItem,
   type ClaudeHostWorkCompletion,
 } from "./claude-host-work-completion";
 import { recoverGoalUsage } from "./claude-goal-usage";
@@ -731,7 +733,7 @@ export class ClaudeHostStateStore {
     return result;
   }
 
-  next(sessionId: string): ClaudeHostWork | null {
+  next(sessionId: string, scope?: PersonalQueueScope): ClaudeHostWork | null {
     return this.#transaction(sessionId, (state, database, settle) => {
       if (!this.scheduling.fenceSerialAcp)
         normalizeSchedulePause(database, sessionId, state, (workId) => settle(workId, "sent"));
@@ -754,7 +756,7 @@ export class ClaudeHostStateStore {
       const queued = !claudeScheduleBlocksWork(state, "queue", now)
         ? this.#firstQueue(database, sessionId, state)
         : undefined;
-      if (queued) return serialCandidateAvailable(database, queued, this.scheduling.fenceSerialAcp);
+      if (queued) return serialCandidateAvailable(database, state, queued, scope);
       let item = pending("report") ?? pending("continue");
       const goal =
         state.goal?.status === "active" && !claudeScheduleBlocksWork(state, "goal", now)
@@ -1023,7 +1025,7 @@ export class ClaudeHostStateStore {
     );
   }
 
-  claim(sessionId: string, itemId: string, deviceId: string): ClaudeHostWork {
+  claim(sessionId: string, itemId: string, deviceId: string, scope?: PersonalQueueScope) {
     return this.update(sessionId, (state, database) => {
       if (state.work.some(unsettledWork)) throw new Error("schedule-paused");
       const item = state.work.find((work) => work.id === itemId);
@@ -1050,7 +1052,7 @@ export class ClaudeHostStateStore {
         (first && first.id !== item.id && (recovery || !claudeScheduleBlocksWork(state, "queue")))
       )
         throw new Error("stale-queue-order");
-      assertSerialQueueCandidate(database, item, this.scheduling.fenceSerialAcp);
+      assertSerialQueueCandidate(database, state, item, scope);
       item.status = "claimed";
       return structuredClone(item);
     });
@@ -1059,7 +1061,7 @@ export class ClaudeHostStateStore {
   dispatched(
     sessionId: string,
     itemId: string,
-    authorize?: (database: DatabaseSync, item: ClaudeHostWork) => void,
+    authorize?: (database: DatabaseSync, item: ClaudeHostWork, state: ClaudeHostState) => void,
   ): number {
     return this.update(sessionId, (state, database) => {
       const item = state.work.find((work) => work.id === itemId);
@@ -1084,7 +1086,7 @@ export class ClaudeHostStateStore {
         throw new Error("schedule-paused");
       if (item.kind === "goal" && state.goal?.tokenBudget !== null && state.goal?.usageIncomplete)
         throw new Error("usage-unavailable");
-      authorize?.(database, item);
+      authorize?.(database, item, state);
       item.status = "dispatched";
       item.dispatchedAt = Date.now();
       return item.dispatchedAt;
@@ -1469,17 +1471,14 @@ export class ClaudeHostStateStore {
     requestId: string,
     result: ClaudeHostWorkCompletion,
     queueWorkerId?: string,
-  ): void {
-    this.#transaction(
+    authorize?: (state: ClaudeHostState, database: DatabaseSync) => boolean,
+  ): boolean {
+    return this.#transaction(
       sessionId,
       (state, database, settle) => {
-        if (queueWorkerId && result.success && !result.unknown) {
-          const work = state.work.find(
-            (item) =>
-              item.requestId === requestId && item.kind === "queue" && item.status === "dispatched",
-          );
-          if (work) settle(work.id, "sent", queueWorkerId);
-        }
+        if (authorize?.(state, database) === false) return false;
+        const work = dispatchedQueueItem(state, requestId, queueWorkerId, result);
+        if (work && queueWorkerId) settle(work.id, "sent", queueWorkerId);
         completeClaudeHostWork(
           state,
           database,
@@ -1488,6 +1487,7 @@ export class ClaudeHostStateStore {
           result,
           this.scheduling.requireQueueConfirmation === true,
         );
+        return true;
       },
       undefined,
       true,

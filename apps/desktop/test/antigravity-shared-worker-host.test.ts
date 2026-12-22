@@ -21,6 +21,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
+import { AttachmentStore } from "../electron/main/web/attachments";
+import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { expect, it, vi, onTestFinished } from "vitest";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import { traceAntigravityFrame } from "../../../packages/backend/src/agents/antigravity/admission-trace";
@@ -127,6 +129,7 @@ function fixture(
   efforts?: Record<string, string[]>,
   realWriter = false,
   writerPid = 100,
+  queuedAttachments = false,
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-worker-host-")));
   const home = path.join(root, "home");
@@ -134,7 +137,12 @@ function fixture(
   const data = path.join(root, "data");
   for (const dir of [path.join(home, ".gemini"), workspace, data])
     mkdirSync(dir, { recursive: true });
-  const env = { HOME: home, USERPROFILE: home, AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" };
+  const env = {
+    HOME: home,
+    USERPROFILE: home,
+    AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
+    ...(queuedAttachments && { AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS: "1" }),
+  };
   const commands = new Commands();
   const store = new BackendStore(path.join(data, "catalog.sqlite"));
   store.sql.run(
@@ -286,6 +294,9 @@ function fixture(
                       protocolVersion: 1n,
                       agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
                       agentCapabilities: {
+                        ...(queuedAttachments && {
+                          promptCapabilities: { embeddedContext: true, image: true },
+                        }),
                         loadSession: true,
                         sessionCapabilities: { resume: {}, close: {} },
                       },
@@ -6220,117 +6231,132 @@ async function preparedSharedQueue() {
   return { f, db, queue, receipt, permit, methods, attempts, control, prepare };
 }
 
-it.each(["session pause", "item pause", "expiry", "unresolved", "replacement"] as const)(
-  "reconciles an exact late queue refusal after %s",
-  async (scenario) => {
-    const { f, db, queue, receipt, permit, methods, attempts, control, prepare } =
-      await preparedSharedQueue();
-    const original = structuredClone(queue().state.work[0]);
-    const ready = Promise.withResolvers<void>(),
-      release = Promise.withResolvers<void>();
-    const originalAdmit = AntigravityDispatchStore.prototype.admitPrompt;
-    const gate = vi
-      .spyOn(AntigravityDispatchStore.prototype, "admitPrompt")
-      .mockImplementation(async function (this: AntigravityDispatchStore, ...args) {
-        if (receipt()?.phase === "prepared") {
-          ready.resolve();
-          await release.promise;
-        }
-        return originalAdmit.apply(this, args);
-      });
-    const send = permit.submit();
-    let replaced;
-    try {
+it.each([
+  "session pause",
+  "item pause",
+  "expiry",
+  "unresolved",
+  "replacement",
+  "persisted mode conflict",
+] as const)("reconciles an exact late queue refusal after %s", async (scenario) => {
+  const { f, db, queue, receipt, permit, methods, attempts, control, prepare } =
+    await preparedSharedQueue();
+  const original = structuredClone(queue().state.work[0]);
+  const ready = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  const originalAdmit = AntigravityDispatchStore.prototype.admitPrompt;
+  const gate = vi
+    .spyOn(AntigravityDispatchStore.prototype, "admitPrompt")
+    .mockImplementation(async function (this: AntigravityDispatchStore, ...args) {
+      if (receipt()?.phase === "prepared") {
+        ready.resolve();
+        await release.promise;
+      }
+      return originalAdmit.apply(this, args);
+    });
+  const send = permit.submit();
+  let replaced;
+  try {
+    expect(await Promise.race([ready.promise.then(() => "claimed"), send.then(() => "done")])).toBe(
+      "claimed",
+    );
+    expect(receipt()).toMatchObject({ phase: "prepared", result: null });
+    if (scenario === "item pause")
       expect(
-        await Promise.race([ready.promise.then(() => "claimed"), send.then(() => "done")]),
-      ).toBe("claimed");
-      expect(receipt()).toMatchObject({ phase: "prepared", result: null });
-      if (scenario === "item pause")
-        expect(
-          await f.web.serialSchedule({
-            operation: "schedule-pause",
-            sessionId: permit.sessionId,
-            deviceId: permit.deviceId,
-            runtimeBootId: permit.runtimeBootId,
-            requestId: randomUUID(),
-            itemId: permit.itemId,
-            scheduledRequestId: permit.requestId,
-          }),
-        ).toMatchObject({ accepted: true, schedulePaused: true });
-      else if (scenario === "expiry") {
-        const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16_001);
-        try {
-          await f.web.serialScheduleList();
-        } finally {
-          clock.mockRestore();
-        }
-      } else {
-        expect(await control("queue-pause")).toMatchObject({ accepted: true });
+        await f.web.serialSchedule({
+          operation: "schedule-pause",
+          sessionId: permit.sessionId,
+          deviceId: permit.deviceId,
+          runtimeBootId: permit.runtimeBootId,
+          requestId: randomUUID(),
+          itemId: permit.itemId,
+          scheduledRequestId: permit.requestId,
+        }),
+      ).toMatchObject({ accepted: true, schedulePaused: true });
+    else if (scenario === "expiry") {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16_001);
+      try {
+        await f.web.serialScheduleList();
+      } finally {
+        clock.mockRestore();
       }
-      expect(queue().state.work[0]).toEqual({ ...original, status: "unknown" });
-      expect(await attempts()).toMatchObject({ paused: true, next: null });
-      expect(methods()).toEqual([]);
-      if (scenario === "unresolved") {
-        // Simulate storage losing the refusal, without inventing a new terminal state.
-        db.exec(`CREATE TRIGGER leave_pending BEFORE UPDATE OF result ON managed_commands
-        WHEN OLD.request_id='${permit.requestId}' BEGIN SELECT RAISE(IGNORE); END`);
-        await expect(control("queue-resume")).rejects.toThrow("control-outcome-unconfirmed");
-      }
-      if (scenario === "replacement") {
-        const { key, state } = queue();
-        state.work[0].originRequestId = randomUUID();
-        replaced = state.work[0];
-        db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
-          JSON.stringify(state),
-          key,
-        );
-      }
-    } finally {
-      release.resolve();
+    } else {
+      expect(await control("queue-pause")).toMatchObject({ accepted: true });
     }
-    expect(await send).toMatchObject({ accepted: false, reason: "schedule-permit-unavailable" });
-    gate.mockRestore();
-    expect(methods()).toEqual([]);
-    const before = receipt()!;
-    const resume = () => control("queue-resume");
-    if (scenario === "unresolved" || scenario === "replacement") {
-      expect(before.phase).toBe(scenario === "unresolved" ? "prepared" : "resolved");
-      expect(queue().state.work[0]).toEqual(replaced ?? { ...original, status: "unknown" });
-      await expect(resume()).rejects.toThrow("control-outcome-unconfirmed");
-      expect(await attempts()).toMatchObject({ paused: true, next: null });
-      expect(methods()).toEqual([]);
-      return;
-    }
-    expect(before.phase).toBe("resolved");
-    expect(JSON.parse(String(before.result))).toMatchObject({
-      accepted: false,
-      completed: false,
-      controlOutcome: "not-dispatched",
-      sessionId: permit.sessionId,
-      requestId: permit.requestId,
-      runtimeBootId: permit.runtimeBootId,
-    });
-    const paused = queue().state;
-    expect(paused.paused).toBe(true);
-    const next = paused.work[0];
-    expect(next.requestId).not.toBe(permit.requestId);
-    expect(next).toEqual({ ...original, requestId: next.requestId, status: "pending" });
-    expect(await permit.submit()).toMatchObject({
-      accepted: false,
-      controlOutcome: "not-dispatched",
-    });
-    expect(methods()).toEqual([]);
-    expect(receipt()).toEqual(before);
+    expect(queue().state.work[0]).toEqual({ ...original, status: "unknown" });
     expect(await attempts()).toMatchObject({ paused: true, next: null });
-    expect(await resume()).toMatchObject({ accepted: true });
-    const nextPermit = await prepare((await attempts())!);
-    expect(nextPermit.requestId).toBe(next.requestId);
-    expect(await nextPermit.submit()).toMatchObject({ accepted: true });
-    expect(methods()).toEqual(["session/prompt"]);
-    expect(receipt()).toEqual(before);
-    await f.finishTurn(permit.sessionId);
-  },
-);
+    expect(methods()).toEqual([]);
+    if (scenario === "unresolved") {
+      // Simulate storage losing the refusal, without inventing a new terminal state.
+      db.exec(`CREATE TRIGGER leave_pending BEFORE UPDATE OF result ON managed_commands
+        WHEN OLD.request_id='${permit.requestId}' BEGIN SELECT RAISE(IGNORE); END`);
+      await expect(control("queue-resume")).rejects.toThrow("control-outcome-unconfirmed");
+    }
+    if (scenario === "replacement") {
+      const { key, state } = queue();
+      state.work[0].originRequestId = randomUUID();
+      replaced = state.work[0];
+      db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+        JSON.stringify(state),
+        key,
+      );
+    }
+    if (scenario === "persisted mode conflict")
+      db.exec(`CREATE TRIGGER contradictory_late_mode AFTER UPDATE OF result ON managed_commands
+          WHEN OLD.request_id='${permit.requestId}' AND NEW.phase='resolved'
+          BEGIN UPDATE managed_commands SET result=json_set(result,'$.executionMode','devin-print')
+          WHERE request_id=NEW.request_id; END`);
+  } finally {
+    release.resolve();
+  }
+  expect(await send).toMatchObject({ accepted: false, reason: "schedule-permit-unavailable" });
+  gate.mockRestore();
+  expect(methods()).toEqual([]);
+  const before = receipt()!;
+  const resume = () => control("queue-resume");
+  if (
+    scenario === "unresolved" ||
+    scenario === "replacement" ||
+    scenario === "persisted mode conflict"
+  ) {
+    expect(before.phase).toBe(scenario === "unresolved" ? "prepared" : "resolved");
+    expect(queue().state.work[0]).toEqual(replaced ?? { ...original, status: "unknown" });
+    await expect(resume()).rejects.toThrow("control-outcome-unconfirmed");
+    expect(await attempts()).toMatchObject({ paused: true, next: null });
+    expect(methods()).toEqual([]);
+    if (scenario === "persisted mode conflict")
+      expect(JSON.parse(String(before.result))).toMatchObject({ executionMode: "devin-print" });
+    return;
+  }
+  expect(before.phase).toBe("resolved");
+  expect(JSON.parse(String(before.result))).toMatchObject({
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    sessionId: permit.sessionId,
+    requestId: permit.requestId,
+    runtimeBootId: permit.runtimeBootId,
+  });
+  const paused = queue().state;
+  expect(paused.paused).toBe(true);
+  const next = paused.work[0];
+  expect(next.requestId).not.toBe(permit.requestId);
+  expect(next).toEqual({ ...original, requestId: next.requestId, status: "pending" });
+  expect(await permit.submit()).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  expect(methods()).toEqual([]);
+  expect(receipt()).toEqual(before);
+  expect(await attempts()).toMatchObject({ paused: true, next: null });
+  expect(await resume()).toMatchObject({ accepted: true });
+  const nextPermit = await prepare((await attempts())!);
+  expect(nextPermit.requestId).toBe(next.requestId);
+  expect(await nextPermit.submit()).toMatchObject({ accepted: true });
+  expect(methods()).toEqual(["session/prompt"]);
+  expect(receipt()).toEqual(before);
+  await f.finishTurn(permit.sessionId);
+});
 
 it.each(["preflight", "claimed"] as const)(
   "holds the original queue attempt across permit expiry in %s",
@@ -6409,11 +6435,13 @@ it.each(["preflight", "claimed"] as const)(
 
 it.each(
   (["send", "queue-add"] as const).flatMap((operation) =>
-    (["running", "prior-claimed", "paused"] as const).map((sequence) => ({ operation, sequence })),
+    (["running", "prior-claimed", "paused"] as const).flatMap((sequence) =>
+      [true, false].map((diagnose) => ({ operation, sequence, diagnose })),
+    ),
   ),
 )(
-  "dispatches each $operation after local queue acceptance ($sequence)",
-  async ({ operation, sequence }) => {
+  "dispatches each $operation after local queue acceptance ($sequence, diagnose=$diagnose)",
+  async ({ operation, sequence, diagnose }) => {
     const f = fixture();
     const { sessionId } = await f.create();
     const binding = f.binding(sessionId);
@@ -6469,13 +6497,19 @@ it.each(
     };
 
     let earlier: Awaited<ReturnType<typeof prepare>> | undefined;
+    let firstOrigin: string | undefined;
+    let savedFirst: ReturnType<typeof read>;
     if (sequence !== "running") await f.finishTurn(sessionId);
     if (sequence === "paused") await control("queue-pause");
     if (sequence === "prior-claimed") {
-      expect(await control("queue-add", randomUUID(), "First")).toMatchObject({ accepted: true });
+      firstOrigin = randomUUID();
+      const first = await control("queue-add", firstOrigin, "First");
+      expect(first).toMatchObject({ accepted: true });
+      savedFirst = read(firstOrigin);
       earlier = await prepare();
+      expect(first.queuedSubmission).toMatchObject({ requestId: earlier.requestId });
     }
-    const original = randomUUID();
+    const original = diagnose ? randomUUID() : "019b4307-0412-78a9-91b1-5dc091ee9021";
     const queued = await control(operation, original, "Next");
     expect(queued).toMatchObject({ accepted: true, completed: false, requestId: original });
     if (operation === "send")
@@ -6492,9 +6526,11 @@ it.each(
       dataDir: f.data,
       runtimeBootId: f.web.antigravitySessionProvider().host.runtimeBootId,
     };
-    expect(
-      readAntigravityUpgradeBlockers(host, binding.binding, { receiptDeviceId: deviceId }).blockers,
-    ).toEqual([]);
+    if (diagnose)
+      expect(
+        readAntigravityUpgradeBlockers(host, binding.binding, { receiptDeviceId: deviceId })
+          .blockers,
+      ).toEqual([]);
     if (earlier) {
       expect(await earlier.submit()).toMatchObject({ accepted: true });
       expect(read(earlier.requestId)).toMatchObject({ phase: "resolved" });
@@ -6502,9 +6538,11 @@ it.each(
     }
     const next = await prepare();
     expect(next.requestId).not.toBe(original);
+    expect(queued.queuedSubmission).toMatchObject({ requestId: next.requestId });
     expect(await next.submit()).toMatchObject({ accepted: true });
     expect(read(next.requestId)).toMatchObject({ phase: "resolved" });
     expect(read(original)).toEqual(stored);
+    if (firstOrigin) expect(read(firstOrigin)).toEqual(savedFirst);
     expect(f.launches()).toBe(starts);
     const expected = earlier ? ["First", "Next"] : ["Next"];
     expect(f.writes.slice(offset).map(({ method }) => method)).toEqual(
@@ -6514,6 +6552,198 @@ it.each(
       expected.map((text) => [{ type: "text", text }]),
     );
     await f.finishTurn(sessionId);
+  },
+);
+
+it.each([
+  "other dispatch",
+  "other origin",
+  "other item",
+  "first write",
+  "other device",
+  "between permit and dispatch",
+  "later receipt points to head",
+] as const)("fences a personal queue receipt with %s conflict", async (fault) => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const active = f.binding(sessionId);
+  if (active.status !== "active") throw new Error("Expected a fixture binding");
+  const database = openManagedLedger(f.data, true)!;
+  onTestFinished(() => database.close());
+  const control = async (text: string) =>
+    f.web.managedControl({
+      operation: "send",
+      allowQueue: true,
+      text,
+      sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: f.web.antigravitySessionProvider().host.runtimeBootId,
+      expectedRevision: (await f.live(sessionId)).revision,
+      experimentalEnabled: true,
+    });
+  const first = await control("First");
+  const second = await control("Second");
+  const head = first.queuedSubmission as { id: string; requestId: string };
+  const other = second.queuedSubmission as typeof head;
+  expect(new Set([head.id, head.requestId, other.id, other.requestId]).size).toBe(4);
+  await f.finishTurn(sessionId);
+  const starts = f.launches();
+  const before = f.writes.length;
+  const live = await f.live(sessionId);
+  const fields = {
+    sessionId,
+    itemId: head.id,
+    requestId: head.requestId,
+    deviceId,
+    runtimeBootId: String(live.runtimeBootId),
+    expectedRevision: Number(live.revision),
+  };
+  const prepare = () => f.web.serialSchedule({ ...fields, operation: "schedule-prepare" });
+  const permit = fault === "between permit and dispatch" ? await prepare() : undefined;
+  const resultFault =
+    fault === "other item"
+      ? ["$.queuedSubmission.id", other.id]
+      : fault === "first write"
+        ? ["$.agyFirstPromptWritten", true]
+        : [
+            "$.queuedSubmission.requestId",
+            fault === "other origin"
+              ? other.id
+              : fault === "later receipt points to head"
+                ? head.requestId
+                : other.requestId,
+          ];
+  if (fault === "other device")
+    expect(
+      database
+        .prepare("UPDATE managed_commands SET device_id='other-device' WHERE request_id=?")
+        .run(head.id).changes,
+    ).toBe(1);
+  else
+    expect(
+      database
+        .prepare("UPDATE managed_commands SET result=json_set(result,?,json(?)) WHERE request_id=?")
+        .run(
+          String(resultFault[0]),
+          JSON.stringify(resultFault[1]),
+          fault === "later receipt points to head" ? other.id : head.id,
+        ).changes,
+    ).toBe(1);
+  if (permit)
+    expect(
+      await f.web.serialSchedule({
+        ...fields,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+      }),
+    ).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+  else await expect(prepare()).rejects.toThrow("control-outcome-unconfirmed");
+  expect(
+    (await f.web.serialScheduleList()).find((row) => row.sessionId === sessionId)?.next,
+  ).toBeNull();
+  const snapshot = database
+    .prepare("SELECT record FROM claude_host_states WHERE json_extract(record,'$.work[0].id')=?")
+    .get(head.id)!;
+  expect(
+    JSON.parse(String(snapshot.record)).work.map(({ id, requestId }: typeof head) => [
+      id,
+      requestId,
+    ]),
+  ).toEqual([
+    [head.id, head.requestId],
+    [other.id, other.requestId],
+  ]);
+  const host = { dataDir: f.data, runtimeBootId: fields.runtimeBootId };
+  for (const match of [undefined, { requestId: head.id }])
+    expect(
+      readAntigravityUpgradeBlockers(
+        host,
+        active.binding,
+        { receiptDeviceId: fault === "other device" ? "other-device" : deviceId },
+        match,
+      ).blockers.length,
+    ).toBeGreaterThan(0);
+  expect(f.launches()).toBe(starts);
+  expect(f.writes.slice(before)).toEqual([]);
+});
+
+it.each([
+  "clean",
+  "immediate mode",
+  "result mode",
+  "claim mode",
+  "missing claim",
+  "accepted queue",
+  "replacement",
+] as const)(
+  "settles a successful serial callback only with matching evidence (%s)",
+  async (fault) => {
+    const { f, db, queue, receipt, permit, methods, attempts } = await preparedSharedQueue();
+    const provider = f.web.antigravitySessionProvider();
+    const control = provider.control.bind(provider);
+    const initial = structuredClone(queue().state.work[0]);
+    const { sessionId, deviceId, runtimeBootId, expectedRevision } = permit;
+    expect(
+      await f.web.managedControl({
+        sessionId,
+        deviceId,
+        runtimeBootId,
+        expectedRevision,
+        operation: "queue-add",
+        requestId: randomUUID(),
+        text: "Next",
+        experimentalEnabled: true,
+      }),
+    ).toMatchObject({ accepted: true });
+    const spy = vi.spyOn(provider, "control").mockImplementation(async (...args) => {
+      const reply = await control(...args);
+      if (args[0].requestId !== permit.requestId) return reply;
+      if (fault === "immediate mode") return { ...(reply as object), executionMode: "devin-print" };
+      if (fault === "accepted queue")
+        return { ...(reply as object), status: "queued", queuedSubmission: { id: permit.itemId } };
+      if (fault === "result mode" || fault === "claim mode") {
+        const column = fault === "result mode" ? "result" : "evidence";
+        expect(
+          db
+            .prepare(
+              `UPDATE managed_commands SET ${column}=json_set(${column},'$.executionMode','devin-print') WHERE request_id=?`,
+            )
+            .run(permit.requestId).changes,
+        ).toBe(1);
+      } else if (fault === "missing claim") {
+        expect(
+          db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(permit.requestId)
+            .changes,
+        ).toBe(1);
+      } else if (fault === "replacement") {
+        const { key, state } = queue();
+        state.work[0].input = "Replacement";
+        db.prepare("UPDATE claude_host_states SET record=? WHERE session_id=?").run(
+          JSON.stringify(state),
+          key,
+        );
+      }
+      return reply;
+    });
+    const before = f.launches();
+    const reply = await permit.submit();
+    spy.mockRestore();
+    const state = queue().state;
+    expect(reply).toMatchObject(
+      fault === "clean" ? { accepted: true } : { accepted: false, controlOutcome: "unknown" },
+    );
+    expect(state.work[0]).toMatchObject({
+      requestId: initial.requestId,
+      status: fault === "clean" ? "succeeded" : fault === "replacement" ? "dispatched" : "unknown",
+      input: fault === "clean" ? "" : fault === "replacement" ? "Replacement" : initial.input,
+    });
+    expect(state.settledRequests.includes(initial.originRequestId)).toBe(fault === "clean");
+    expect(receipt()?.phase).toBe(fault === "missing claim" ? undefined : "resolved");
+    await f.finishTurn(permit.sessionId);
+    expect(!!(await attempts())?.next).toBe(fault === "clean");
+    expect(methods()).toEqual(["session/prompt"]);
+    expect(f.launches()).toBe(before);
   },
 );
 
@@ -6624,6 +6854,68 @@ it.each(["edited and retried", "withdrawn and reopened"] as const)(
   },
 );
 
+it("delivers a personal queued send exactly once across scheduler retry passes", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const live = await f.live(sessionId);
+  const origin = randomUUID();
+  const queued = await f.web.managedControl({
+    operation: "send",
+    allowQueue: true,
+    text: "Scheduled",
+    sessionId,
+    requestId: origin,
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+  });
+  expect(queued).toMatchObject({
+    accepted: true,
+    status: "queued",
+    queuedSubmission: { id: origin },
+  });
+  const admission = queued.queuedSubmission as { id: string; requestId: string };
+  await f.finishTurn(sessionId);
+  const requests: unknown[] = [];
+  let scans = 0;
+  const starts = f.launches();
+  const offset = f.writes.length;
+  const scheduler = new ClaudeHostScheduler(async (value) => {
+    if (value.operation === "schedule-list") {
+      scans++;
+      return { sessions: await f.web.serialScheduleList() };
+    }
+    if (value.operation === "schedule-dispatch") requests.push(value.requestId);
+    return f.web.serialSchedule(value);
+  }, true);
+  const unregister = scheduler.register({
+    owns: () => true,
+    authorize: async () => ({ restrictNativePolicy: false }),
+    reserve: () => true,
+    release: () => {},
+    settled: async () => {},
+  });
+  const time = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(time);
+  try {
+    await scheduler.tick();
+    expect(requests).toEqual([admission.requestId]);
+    await f.finishTurn(sessionId);
+    clock.mockReturnValue(time + 7_500);
+    await scheduler.tick();
+    expect(scans).toBe(2);
+    expect(requests).toEqual([admission.requestId]);
+    expect(f.writes.slice(offset)).toMatchObject([
+      { method: "session/prompt", params: { prompt: [{ type: "text", text: "Scheduled" }] } },
+    ]);
+    expect(f.launches()).toBe(starts);
+  } finally {
+    clock.mockRestore();
+    unregister();
+  }
+});
+
 const conflictingQueueReceipts = [
   ["accepted queue item", { queuedSubmission: { status: "pending" } }],
   ["queued status", { status: "queued" }],
@@ -6641,6 +6933,124 @@ const conflictingQueueReceipts = [
   ],
   ["first prompt recorded in the result", { agyFirstPromptWritten: true }],
 ] as const;
+
+it.each(
+  (["send", "queue-add"] as const).flatMap((operation) =>
+    (["withdrawn", "completed", "wrong turn"] as const).map((terminal) => ({
+      operation,
+      terminal,
+    })),
+  ),
+)("checks $operation attachment custody after $terminal", async ({ operation, terminal }) => {
+  const f = fixture(false, false, undefined, false, undefined, true);
+  const { sessionId } = await f.create();
+  const active = f.binding(sessionId);
+  if (active.status !== "active") throw new Error("Expected a fixture binding");
+  const db = openManagedLedger(f.data, true)!;
+  onTestFinished(() => db.close());
+  const store = new AttachmentStore(path.join(f.data, "attachments"));
+  async function* image() {
+    yield Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aE1sAAAAASUVORK5CYII=",
+      "base64",
+    );
+  }
+  const upload = await store.upload(
+    image(),
+    { deviceId, sessionId },
+    "test.png",
+    "image/png",
+    () => {},
+  );
+  const requestId = randomUUID();
+  const input = await store.inputForAgent(
+    deviceId,
+    sessionId,
+    [upload.id],
+    "With attachment",
+    "acp",
+    requestId,
+  );
+  const control = async (request: Record<string, unknown>) => {
+    const live = await f.live(sessionId);
+    return f.web.managedControl({
+      sessionId,
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      requestId: randomUUID(),
+      ...request,
+    });
+  };
+  const queued = await control({
+    operation,
+    requestId,
+    input,
+    ...(operation === "send" && { allowQueue: true }),
+  });
+  expect(queued).toMatchObject({ accepted: true });
+  const item = queued.queuedSubmission as { id: string; requestId: string };
+  const receipt = () =>
+    db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(requestId)!;
+  const original = receipt().result;
+  await f.finishTurn(sessionId);
+  const starts = f.launches();
+  const sent = f.writes.length;
+  if (terminal === "withdrawn") {
+    expect(await control({ operation: "queue-delete", queuedSubmissionId: item.id })).toMatchObject(
+      { accepted: true },
+    );
+  } else {
+    const row = (await f.web.serialScheduleList()).find((row) => row.sessionId === sessionId)!;
+    const fields = {
+      sessionId,
+      requestId: item.requestId,
+      itemId: item.id,
+      deviceId,
+      runtimeBootId: row.runtimeBootId,
+      expectedRevision: row.revision,
+    };
+    expect(row.next).toMatchObject({ requestId: item.requestId });
+    const permit = await f.web.serialSchedule({ ...fields, operation: "schedule-prepare" });
+    const dispatch = await f.web.serialSchedule({
+      ...fields,
+      operation: "schedule-dispatch",
+      permitId: permit.permitId,
+      restrictNativePolicy: false,
+    });
+    expect(dispatch).toMatchObject({ accepted: true });
+    await f.finishTurn(sessionId);
+  }
+  expect(f.writes.slice(sent).map(({ method }) => method)).toEqual(
+    terminal === "withdrawn" ? [] : ["session/prompt"],
+  );
+  const marker = JSON.parse(String(receipt().evidence)).queuedSubmission;
+  expect(marker).toMatchObject({
+    id: item.id,
+    requestId: item.requestId,
+    status: terminal === "withdrawn" ? "cancelled" : "completed",
+  });
+  if (terminal === "wrong turn") {
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET evidence=json_set(evidence,'$.queuedSubmission.turnId','0') WHERE request_id=?",
+        )
+        .run(requestId).changes,
+    ).toBe(1);
+  }
+  const position = f.writes.length;
+  const outcome = await sendSharedFixture(f.web, sessionId);
+  const unsafe = terminal === "wrong turn" && operation === "send";
+  expect(outcome.accepted).toBe(!unsafe);
+  expect(f.writes.slice(position).map(({ method }) => method)).toEqual(
+    unsafe ? [] : ["session/prompt"],
+  );
+  expect(receipt().result).toBe(original);
+  expect(f.launches()).toBe(starts);
+  if (!unsafe) await f.finishTurn(sessionId);
+});
 
 it.each(conflictingQueueReceipts)(
   "keeps the original queued attempt with a %s receipt",

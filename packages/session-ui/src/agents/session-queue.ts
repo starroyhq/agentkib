@@ -114,14 +114,14 @@ export function sessionQueuePlacement(
   },
   provider: SessionProviderDeclaration | undefined,
   hasComposer: boolean,
-  preserveLegacyOperations = false,
+  resumeInComposer = true,
 ) {
   if (current?.id !== selected) return;
   const mode = hasComposer && live?.sessionId === selected ? live.executionMode : undefined;
   const personalOnly =
     client?.connection?.type === "lan-http" && provider?.connection?.kind === "native-app";
   const panel = registeredSessionQueue(current.agent, provider, personalOnly ? undefined : mode);
-  return mode && preserveLegacyOperations && !panel?.preferInlineQueue
+  return mode && !resumeInComposer && !panel?.preferInlineQueue
     ? registeredSessionQueue(current.agent, provider)
     : panel;
 }

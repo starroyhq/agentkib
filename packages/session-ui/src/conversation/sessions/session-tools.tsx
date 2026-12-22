@@ -141,7 +141,7 @@ export function SessionTools({
     session,
     provider,
     !!access && sessionComposerSurface(current, access) === "managed",
-    !stopPausesQueue,
+    stopPausesQueue,
   );
   const operationsQueue =
     provider?.operations.execution && registeredQueue?.surface === "operations"

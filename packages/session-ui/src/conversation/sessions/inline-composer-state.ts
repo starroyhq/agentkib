@@ -159,6 +159,7 @@ export function useInlineComposerState({
         submitted ||
         !experimentalEnabled ||
         blocksQueueResume,
+      isQueueReadCurrent: activeSnapshot?.isCurrent,
       runSessionAction,
     });
   return {

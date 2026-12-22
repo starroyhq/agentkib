@@ -155,6 +155,112 @@ it("stops on a released read, keeps only read-only rows, and refreshes after a n
   expect(state.runSessionAction).not.toHaveBeenCalled();
 });
 
+it.each([true, false])(
+  "retires queue actions across two busy transitions (manual retry: %s)",
+  async (manual) => {
+    const denied = { available: false, reason: "codex-owner-busy" };
+    state = session({ "queue-list": denied, "queue-delete": denied, "queue-resume": denied });
+    state.live = { ...state.live!, status: "idle", executionMode: "codex-managed" };
+    const list = vi.mocked(state.client.sessionQueue);
+    const failedRetry = deferred<SessionQueue>();
+    if (manual) list.mockReturnValueOnce(failedRetry.promise);
+    const first = deferred<SessionQueue>();
+    const second = deferred<SessionQueue>();
+    list.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const view = render(<SessionSendQueue session={state} agent="codex" />);
+    if (manual) {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await act(async () => failedRetry.reject(new ApiError(500, "request_failed")));
+    }
+    const change = (feature: typeof available) => {
+      state = {
+        ...state,
+        capabilities: {
+          ...state.capabilities!,
+          features: { "queue-list": feature, "queue-delete": feature, "queue-resume": feature },
+        },
+      };
+      view.rerender(<SessionSendQueue session={state} agent="codex" />);
+    };
+    change(available);
+    await act(async () =>
+      first.resolve({
+        sessionId: "session",
+        paused: true,
+        requiresResume: true,
+        data: [{ id: "wait-A", status: "pending", text: "Waiting item A" }],
+      }),
+    );
+    expect(screen.getByRole("button", { name: "Remove" })).toBeEnabled();
+    change(denied);
+    act(() => publishSessionInvalidation(state.client, "session", ["queue", "receipts"]));
+    expect(list).toHaveBeenCalledTimes(manual ? 2 : 1);
+    expect(screen.queryByText("Waiting item A")).not.toBeInTheDocument();
+
+    change(available);
+    expect(list).toHaveBeenCalledTimes(manual ? 3 : 2);
+    for (const button of screen.queryAllByRole("button", { name: /^(Remove|Resume queue)$/ })) {
+      fireEvent.click(button);
+      expect(button).toBeDisabled();
+    }
+    expect(state.runSessionAction).not.toHaveBeenCalled();
+
+    await act(async () =>
+      second.resolve({
+        sessionId: "session",
+        data: [{ id: "wait-B", status: "pending", text: "Waiting item B" }],
+      }),
+    );
+    expect(screen.queryByText("Waiting item A")).not.toBeInTheDocument();
+    expect(screen.getByText("Waiting item B")).toBeVisible();
+    const remove = screen.getByRole("button", { name: "Remove" });
+    expect(remove).toBeEnabled();
+    await act(async () => fireEvent.click(remove));
+    expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-delete", {
+      queuedSubmissionId: "wait-B",
+    });
+  },
+);
+
+it("replaces the write grant on a new physical read even when the queue key is unchanged", async () => {
+  const first = deferred<SessionQueue>();
+  const pending = deferred<SessionQueue>();
+  const cleared = deferred<SessionQueue>();
+  const list = vi
+    .mocked(state.client.sessionQueue)
+    .mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(pending.promise)
+    .mockReturnValueOnce(cleared.promise);
+  const view = render(<SessionSendQueue session={state} agent="devin" />);
+  await act(async () =>
+    first.resolve({ data: [{ id: "old", status: "pending", text: "Same-binding snapshot" }] }),
+  );
+  expect(screen.getByRole("button", { name: "Remove" })).toBeEnabled();
+  view.rerender(<SessionSendQueue session={{ ...state, locale: "zh-CN" }} agent="devin" />);
+  expect(list).toHaveBeenCalledOnce();
+  view.rerender(<SessionSendQueue session={{ ...state, online: false }} agent="devin" />);
+  view.rerender(<SessionSendQueue session={state} agent="devin" />);
+  expect(list).toHaveBeenCalledTimes(2);
+  const stale = screen.getByRole("button", { name: "Remove" });
+  fireEvent.click(stale);
+  expect(stale).toBeDisabled();
+  expect(screen.getByText(/Last known queued messages/)).toBeVisible();
+  expect(state.runSessionAction).not.toHaveBeenCalled();
+
+  await act(async () =>
+    pending.resolve({ data: [{ id: "fresh", status: "pending", text: "New physical read" }] }),
+  );
+  const revalidated = screen.getByRole("button", { name: "Remove" });
+  expect(revalidated).toBeEnabled();
+  act(() => {
+    publishSessionInvalidation(state.client, "session", ["queue"]);
+    fireEvent.click(revalidated);
+  });
+  expect(state.runSessionAction).not.toHaveBeenCalled();
+  expect(list).toHaveBeenCalledTimes(3);
+  await act(async () => cleared.resolve({ data: [] }));
+});
+
 it.each(["codex-home-changed", "codex-home-unavailable", "session-archived"])(
   "clears a displayed manual read when authority is lost to %s",
   async (reason) => {

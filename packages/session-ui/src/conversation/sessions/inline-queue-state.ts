@@ -64,6 +64,8 @@ export interface InlineQueueSnapshot {
   retryRead: boolean;
   /** Monotonic read sequence from SessionSendQueue; undefined when unsequenced. */
   readVersion?: number;
+  /** Checked again at dispatch, including invalidations before the next render. */
+  isCurrent?: () => boolean;
 }
 
 export interface QueueResumableInput {

@@ -145,6 +145,7 @@ export function useComposerQueueResume({
   shown,
   cooling,
   disabled,
+  isQueueReadCurrent,
   runSessionAction,
 }: {
   sessionId: string;
@@ -155,6 +156,7 @@ export function useComposerQueueResume({
   shown: boolean;
   cooling: boolean;
   disabled: boolean;
+  isQueueReadCurrent?: () => boolean;
   runSessionAction: (action: "queue-resume") => Promise<unknown>;
 }) {
   const pauseGeneration = useQueuePauseGeneration({
@@ -170,7 +172,8 @@ export function useComposerQueueResume({
   const resumeActionDisabled = disabled || resumingQueue;
   const grant = useQueueResumeGrant(pauseGeneration, shown && !resumeActionDisabled && !cooling);
   async function resumeQueue() {
-    if (grant.current !== pauseGeneration || pending.current) return;
+    if (grant.current !== pauseGeneration || pending.current || isQueueReadCurrent?.() === false)
+      return;
     pending.current = true;
     setResumingQueue(true);
     try {

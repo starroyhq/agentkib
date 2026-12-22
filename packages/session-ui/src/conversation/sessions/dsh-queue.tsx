@@ -1,4 +1,12 @@
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ArrowUp,
   CornerDownRight,
@@ -151,6 +159,8 @@ export function SessionSendQueue({
     sequence: number;
   }>();
   const startedManual = useRef<typeof manual>(undefined);
+  const activeRead = useRef<AbortController>(undefined);
+  const [activeReadVersion, setActiveReadVersion] = useState(0);
   const manualRead =
     !blocked &&
     permitted &&
@@ -160,7 +170,10 @@ export function SessionSendQueue({
     manual.reason === reason
       ? manual
       : undefined;
-  const requestManual = () => setManual({ scope, reason, sequence: nextInlineQueueReadVersion() });
+  const requestManual = () => {
+    activeRead.current?.abort();
+    setManual({ scope, reason, sequence: nextInlineQueueReadVersion() });
+  };
   const mayDisplayRows = blocked ? canRetainReleased : readable || !!manualRead;
   const authority = useMemo(
     () => ({ scope, agent, mayDisplayRows }),
@@ -169,29 +182,26 @@ export function SessionSendQueue({
   const [snapshot, setSnapshot] = useState<{
     authority: typeof authority;
     readKey: string;
-    generation: number;
     readVersion: number;
     queue?: SessionQueue;
-    error?: string;
+    isCurrent?: () => boolean;
+    error?: "too-large" | "unavailable";
     retryable?: boolean;
   }>();
-  const [edit, setEdit] = useState<{ authority: typeof authority; id: string; text: string }>();
-  const editing = !blocked && edit?.authority === authority ? edit.id : undefined;
+  const [edit, setEdit] = useState<{ readVersion: number; id: string; text: string }>();
   const composing = useRef(false);
   const enterSaves = useEnterSends();
-  useEffect(() => {
-    composing.current = false;
-  }, [editing, authority]);
-  const text = edit?.authority === authority ? edit.text : "";
   const [operation, setOperation] = useState(false);
   const [reload, setReload] = useState(0);
   const readEnabled = permitted && !blocked && readable;
   useLayoutEffect(() => {
-    if (blocked) {
-      setManual(undefined);
-      setEdit(undefined);
-    }
-  }, [blocked]);
+    // Returning to the same refusal does not reopen a completed manual read.
+    if (manual && !manualRead) setManual(undefined);
+  }, [manual, manualRead]);
+  const refreshQueue = useCallback(() => {
+    activeRead.current?.abort();
+    setReload((n) => n + 1);
+  }, []);
   const readKey = JSON.stringify([
     generation,
     manualRead
@@ -205,10 +215,18 @@ export function SessionSendQueue({
     panel?.hideDispatchedInline && !locked
       ? queue?.data.filter((item) => item.status !== "dispatched")
       : queue?.data;
-  const error = current?.error;
-  const fresh = !blocked && current?.readKey === readKey;
-  const actionable = readEnabled && fresh && !!current?.queue && !error;
-  const lastKnown = !!rows?.length && (released || current?.generation !== generation);
+  const error =
+    current?.error === "too-large" ? copy.queueTooLarge : current?.error && copy.unavailableQueue;
+  const settled =
+    online && !blocked && current?.readKey === readKey && current.readVersion === activeReadVersion;
+  const queueWrite = readEnabled && settled ? current.isCurrent : undefined;
+  const lastKnown = !!rows?.length && !queueWrite;
+  const activeEdit = queueWrite && edit?.readVersion === current?.readVersion ? edit : undefined;
+  const editing = activeEdit?.id;
+  const text = activeEdit?.text ?? "";
+  useEffect(() => {
+    composing.current = false;
+  }, [editing, authority]);
   // The live state changes with every streamed chunk; the queue is read again only when the
   // host says it changed. DSH reports a queued message before the host has finished the
   // control that queued it, and the host turns reads away until then, so a settled control
@@ -221,27 +239,32 @@ export function SessionSendQueue({
         (!id || id === selected) &&
         (domains.includes("queue") || domains.includes("receipts"))
       )
-        setReload((n) => n + 1);
+        refreshQueue();
     });
-  }, [client, selected, readEnabled, scope, generation]);
+  }, [client, selected, readEnabled, scope, generation, refreshQueue]);
   useLayoutEffect(() => {
     if ((!readEnabled && !manualRead) || !online || !scope.readCurrent(generation)) return;
     if (manualRead && startedManual.current === manualRead) return;
     if (manualRead) startedManual.current = manualRead;
     const abort = new AbortController();
+    activeRead.current = abort;
     const readVersion = nextInlineQueueReadVersion();
+    // A same-key refresh still starts a new observation and must revoke the previous write grant.
+    setActiveReadVersion(readVersion);
+    const isCurrent = () => !abort.signal.aborted && scope.readCurrent(generation);
     retryBusyRead(() => client.sessionQueue(selected, agent, abort.signal), abort.signal).then(
       (value) => {
-        if (
-          abort.signal.aborted ||
-          !scope.readCurrent(generation) ||
-          (value.sessionId && value.sessionId !== selected)
-        )
-          return;
-        setSnapshot({ authority, readKey, generation, readVersion, queue: value });
+        if (!isCurrent() || (value.sessionId && value.sessionId !== selected)) return;
+        setSnapshot({
+          authority,
+          readKey,
+          readVersion,
+          queue: value,
+          isCurrent: readEnabled ? isCurrent : undefined,
+        });
       },
       (reason) => {
-        if (abort.signal.aborted || !scope.readCurrent(generation)) return;
+        if (!isCurrent()) return;
         if (isReleasedQueueRead(reason)) {
           markReleased();
           return;
@@ -254,7 +277,6 @@ export function SessionSendQueue({
         setSnapshot((prior) => ({
           authority,
           readKey,
-          generation: prior?.authority === authority && prior.queue ? prior.generation : generation,
           readVersion,
           queue: prior?.authority === authority ? prior.queue : undefined,
           retryable:
@@ -262,8 +284,8 @@ export function SessionSendQueue({
             (reason.code !== "queue_too_large" && reason.status !== 401 && reason.status !== 403),
           error:
             reason instanceof ApiError && reason.code === "queue_too_large"
-              ? copy.queueTooLarge
-              : copy.unavailableQueue,
+              ? "too-large"
+              : "unavailable",
         }));
       },
     );
@@ -277,8 +299,6 @@ export function SessionSendQueue({
     online,
     readKey,
     authority,
-    copy.queueTooLarge,
-    copy.unavailableQueue,
     markReleased,
     scope,
     generation,
@@ -303,7 +323,7 @@ export function SessionSendQueue({
   const retryRead = !blocked && online && !locked && current?.retryable === true;
   const retry = () => {
     if (manualRead) requestManual();
-    else setReload((value) => value + 1);
+    else refreshQueue();
   };
   const resumeQueue = isQueueResumable({
     sessionId: selected,
@@ -314,7 +334,7 @@ export function SessionSendQueue({
     queueActionAllowed: stopPausesQueue
       ? queueResumeAccessGranted(panel, access)
       : queueActionGranted(panel, "resume", access),
-    readError: !actionable,
+    readError: !queueWrite,
     requireExperimental: stopPausesQueue,
   });
   const queueAction = resumeQueue ? "resume" : "pause";
@@ -336,7 +356,7 @@ export function SessionSendQueue({
     return () => reportInlineRecovery(undefined);
   }, [inlineRecovery, reportInlineRecovery, selected]);
   const hasPanel = Boolean(panel);
-  const snapshotFresh = Boolean(current && fresh);
+  const snapshotFresh = !!queueWrite;
   const snapshotReadVersion = current?.readVersion ?? 0;
   useLayoutEffect(() => {
     onSnapshotChange?.(
@@ -352,6 +372,7 @@ export function SessionSendQueue({
             fresh: snapshotFresh,
             retryRead,
             readVersion: snapshotReadVersion,
+            isCurrent: queueWrite,
           }
         : undefined,
     );
@@ -373,6 +394,7 @@ export function SessionSendQueue({
     snapshotFresh,
     retryRead,
     snapshotReadVersion,
+    queueWrite,
   ]);
   useLayoutEffect(
     () => () => {
@@ -391,12 +413,12 @@ export function SessionSendQueue({
       (locked
         ? action === "delete" && canDeleteLockedQueue(live, capabilities, access)
         : controlReady) &&
-      actionable &&
+      queueWrite &&
       !blocksOutcome?.(`queue-${action}`) &&
       queueActionAvailable(action)
     );
   async function run(action: QueueControl, fields?: QueueFields) {
-    if (!scope.readCurrent(generation) || !enabled(action)) return;
+    if (!queueWrite?.() || !enabled(action)) return;
     setOperation(true);
     try {
       if (await runSessionAction(`queue-${action}`, fields)) {
@@ -407,14 +429,14 @@ export function SessionSendQueue({
           action === "resume" ||
           (action === "reorder" && !panel?.automatic)
         )
-          setReload((n) => n + 1);
+          refreshQueue();
       }
     } finally {
       setOperation(false);
     }
   }
   const releaseNotice = (released || lastKnown) && (
-    <p role="status" className="mx-4 py-1 text-xs text-muted-foreground">
+    <p role={released ? "status" : undefined} className="mx-4 py-1 text-xs text-muted-foreground">
       {released && copy.queueReleased}
       {lastKnown && <> {copy.queueLastKnown}</>}
       {hasRows && queuePaused && <> · {agentCopy.queuePaused}</>}
@@ -458,17 +480,18 @@ export function SessionSendQueue({
       ? agentCopy.resumeQueueAction
       : agentCopy.pauseQueue;
   const compactLabel = retryRead ? actionLabel : agentCopy.queueShort;
-  const actionEnabled = retryRead ? fresh : enabled(queueAction);
+  const actionEnabled = retryRead ? settled : enabled(queueAction);
   const showBay = !stopPausesQueue && (toggleQueue || retryRead);
   const inlineRetryOnly = stopPausesQueue && retryRead;
   const isPausedVisual = released
     ? queuePaused
-    : stopPausesQueue
-      ? hasRows &&
-        schedule?.paused !== false &&
-        !retryRead &&
-        (queuePaused || (schedule?.paused === true && schedule.reason !== "released"))
-      : showResume;
+    : (lastKnown && queuePaused) ||
+      (stopPausesQueue
+        ? hasRows &&
+          schedule?.paused !== false &&
+          !retryRead &&
+          (queuePaused || (schedule?.paused === true && schedule.reason !== "released"))
+        : showResume);
   const showRowNumbers = stopPausesQueue || showBay;
   return (
     // Opaque: the conversation scrolls behind the composer area.
@@ -574,7 +597,12 @@ export function SessionSendQueue({
                         value={text}
                         autoFocus
                         onChange={(event) =>
-                          setEdit({ authority, id: item.id, text: event.target.value })
+                          current &&
+                          setEdit({
+                            readVersion: current.readVersion,
+                            id: item.id,
+                            text: event.target.value,
+                          })
                         }
                         onCompositionStart={() => {
                           composing.current = true;
@@ -690,7 +718,14 @@ export function SessionSendQueue({
                             title={canEdit ? copy.queueEditItem : undefined}
                             disabled={!canEdit}
                             onClick={() =>
-                              canEdit && setEdit({ authority, id: item.id, text: item.text ?? "" })
+                              canEdit &&
+                              queueWrite?.() &&
+                              current &&
+                              setEdit({
+                                readVersion: current.readVersion,
+                                id: item.id,
+                                text: item.text ?? "",
+                              })
                             }
                           >
                             <Pencil size={16} aria-hidden="true" />
@@ -704,8 +739,8 @@ export function SessionSendQueue({
                           size="icon"
                           className="size-7 shrink-0 text-muted-foreground @min-[460px]:size-8"
                           aria-label={retryLabel}
-                          title={fresh ? retryLabel : undefined}
-                          disabled={!fresh}
+                          title={settled ? retryLabel : undefined}
+                          disabled={!settled}
                           onClick={retry}
                         >
                           <RotateCw size={15} aria-hidden="true" />
@@ -728,7 +763,7 @@ export function SessionSendQueue({
                   size="xs"
                   variant="outline"
                   className="h-[26px] shrink-0 gap-1 rounded-[7px] px-2.5 text-xs font-medium"
-                  disabled={!fresh}
+                  disabled={!settled}
                   onClick={retry}
                 >
                   <RotateCw size={12} aria-hidden="true" />

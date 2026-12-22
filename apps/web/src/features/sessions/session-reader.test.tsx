@@ -4,13 +4,21 @@ import {
   SessionPanelsContext,
   SessionSendQueue,
   sessionDegradationMemory,
+  useSessionCapabilities,
 } from "@agentkib/session-ui";
 import { useState } from "react";
 import { NewSessionEntryContext } from "./new-session/new-session-pane";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/features/conversation/web-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, WebClient, type Access, type ConversationEvent } from "@agentkib/web-client";
+import {
+  ApiError,
+  WebClient,
+  type Access,
+  type ConversationEvent,
+  type SessionCapabilities,
+  type SessionQueue,
+} from "@agentkib/web-client";
 import { publishSessionInvalidation } from "@agentkib/conversation-state";
 import { dictionaries } from "@/features/conversation/i18n";
 import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
@@ -32,6 +40,16 @@ function message(id: string, content: string): ConversationEvent {
   return { id, content, kind: "agent-message", attachment_count: 0, truncated: false };
 }
 const latest = webLayoutCopy["zh-CN"].jumpToLatest;
+
+function complete<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((accept, fail) => {
+    resolve = accept;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
 
 beforeEach(() => {
   state = {
@@ -1982,6 +2000,136 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
     expect(runSessionAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("cannot remove or resume a previous pause after a second regain or a same-tick invalidation", async () => {
+    const failedRetry = complete<SessionQueue>();
+    const pageA = complete<SessionQueue>();
+    const pageB = complete<SessionQueue>();
+    const refreshB = complete<SessionQueue>();
+    const list = vi
+      .fn()
+      .mockReturnValueOnce(failedRetry.promise)
+      .mockReturnValueOnce(pageA.promise)
+      .mockReturnValueOnce(pageB.promise)
+      .mockReturnValueOnce(refreshB.promise);
+    const capabilities = vi.fn();
+    const runSessionAction = vi.fn().mockResolvedValue(undefined);
+    state = {
+      ...state,
+      online: true,
+      canSend: true,
+      canStop: false,
+      controlReady: true,
+      busy: false,
+      message: "",
+      setMessage: vi.fn(),
+      current: {
+        ...state.current!,
+        workspace_id: "w",
+        availability: "readable",
+      },
+      access: {
+        status: "approved",
+        protocolVersion: 2,
+        experimentalEnabled: true,
+        bootId: "host",
+        device: {
+          id: "device",
+          name: "Queue fixture",
+          accessMode: "full",
+          advancedControl: true,
+          approve: false,
+          send: true,
+        },
+      },
+      live: {
+        sessionId: "first",
+        executionMode: "codex-managed",
+        status: "idle",
+        revision: 4,
+        sendEnabled: true,
+        approvals: [],
+      },
+      client: { sessionQueue: list, sessionCapabilities: capabilities } as unknown as WebClient,
+      runSessionAction,
+    };
+    const available = { available: true };
+    const busy = { available: false, reason: "codex-owner-busy" };
+    const pausedQueue = (id: string, text: string): SessionQueue => ({
+      sessionId: "first",
+      paused: true,
+      requiresResume: true,
+      data: [{ id, text, status: "pending" }],
+    });
+    const grant = (queue: typeof available): SessionCapabilities => ({
+      sessionId: "first",
+      executionMode: "codex-managed",
+      status: "idle",
+      features: {
+        "queue-list": queue,
+        "queue-delete": queue,
+        "queue-resume": queue,
+        "stop-pauses-queue": available,
+      },
+    });
+    function Reader({ epoch }: { epoch: number }) {
+      const { capabilityView } = useSessionCapabilities({
+        client: state.client,
+        selected: "first",
+        agent: "codex",
+        workspaceId: "w",
+        live: state.live,
+        access: state.access,
+        epoch,
+      });
+      state = { ...state, ...capabilityView };
+      return <SessionReader />;
+    }
+    let epoch = 0;
+    let result = complete<SessionCapabilities>();
+    capabilities.mockReturnValue(result.promise);
+    const view = render(<Reader epoch={epoch} />);
+    await act(async () => result.resolve(grant(busy)));
+    expect(list).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await act(async () => failedRetry.reject(new ApiError(500, "request_failed")));
+
+    const update = async (queue: typeof available) => {
+      result = complete<SessionCapabilities>();
+      capabilities.mockReturnValue(result.promise);
+      view.rerender(<Reader epoch={++epoch} />);
+      await act(async () => result.resolve(grant(queue)));
+    };
+    await update(available);
+    await act(async () => pageA.resolve(pausedQueue("A", "First paused item")));
+    expect(screen.getByRole("button", { name: "恢复队列" })).toBeEnabled();
+
+    await update(busy);
+    expect(list).toHaveBeenCalledTimes(2);
+    await update(available);
+    expect(list).toHaveBeenCalledTimes(3);
+    for (const button of screen.queryAllByRole("button", { name: /^(移除|恢复队列|恢复)$/ })) {
+      fireEvent.click(button);
+      expect(button).toBeDisabled();
+    }
+    expect(runSessionAction).not.toHaveBeenCalled();
+
+    await act(async () => pageB.resolve(pausedQueue("B", "Second paused item")));
+    expect(screen.queryByText("First paused item")).not.toBeInTheDocument();
+    expect(screen.getByText("Second paused item")).toBeVisible();
+    const resume = screen.getByRole("button", { name: "恢复队列" });
+    expect(resume).toBeEnabled();
+    act(() => {
+      publishSessionInvalidation(state.client, "first", ["queue"]);
+      fireEvent.click(resume);
+    });
+    expect(runSessionAction).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledTimes(4);
+
+    await act(async () => refreshB.resolve(pausedQueue("B", "Second paused item")));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "恢复队列" })));
+    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume");
   });
 
   it("handles Slot B cleanly for queue-resume refusal, first queue read failure, and usage-limit pause without continueAt", async () => {

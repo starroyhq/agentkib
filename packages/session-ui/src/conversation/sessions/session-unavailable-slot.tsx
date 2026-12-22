@@ -318,7 +318,12 @@ export function SessionUnavailableSlot({
   if (canResume || (queuePaused && resuming)) {
     const resumeFailed = canResume && resumeFailedRevision === scheduleScope;
     const resumeQueue = async () => {
-      if (resumeGrant.current !== pauseGeneration || pendingResume.current || !runSessionAction)
+      if (
+        resumeGrant.current !== pauseGeneration ||
+        pendingResume.current ||
+        slotQueueSnapshot?.isCurrent?.() === false ||
+        !runSessionAction
+      )
         return;
       pendingResume.current = true;
       setResumingScope(scheduleScope);

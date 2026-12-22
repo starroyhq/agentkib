@@ -1,5 +1,33 @@
 import type { Lead } from "../orchestration-registry";
 import type { ReportDelivery, ReportPart } from "../report-delivery";
+import { isDeepStrictEqual } from "node:util";
+
+/** The report ID alone cannot authorize writes to a replacement body or routing. */
+export function leadReportVersionIndex(
+  owner: Pick<Lead, "createdAt" | "deviceId">,
+  current: Lead | null,
+  original: ReportDelivery,
+): number {
+  if (current?.createdAt !== owner.createdAt || current.deviceId !== owner.deviceId) return -1;
+  const deliveries = current.reportDeliveries ?? [];
+  const index = deliveries.findIndex(({ reportId }) => reportId === original.reportId);
+  const report = deliveries[index];
+  if (
+    !report ||
+    deliveries.findIndex(
+      ({ reportId }, position) => position > index && reportId === original.reportId,
+    ) >= 0
+  )
+    return -1;
+  return report.text === original.text &&
+    report.kind === original.kind &&
+    report.quitLaneId === original.quitLaneId &&
+    isDeepStrictEqual(report.sourceLaneIds, original.sourceLaneIds) &&
+    isDeepStrictEqual(report.verifyTarget, original.verifyTarget) &&
+    isDeepStrictEqual(report.parts, original.parts)
+    ? index
+    : -1;
+}
 
 export function reportPartsSources(parts: readonly ReportPart[]): string[] | undefined {
   if (parts.some(({ sourceLaneIds }) => !sourceLaneIds?.length)) return;

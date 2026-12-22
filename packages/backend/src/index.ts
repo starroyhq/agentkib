@@ -1071,6 +1071,7 @@ export class TypeScriptBackend {
             loadWebIfNeeded: () => (this.#webRead ? undefined : this.#withWebRead(() => undefined)),
             usesDsh: (id) => dshBridge.handles(id),
             usesManagedControl: (id) => codex(id) || devin(id) || antigravity(id),
+            usesAntigravity: antigravity,
             dshReports: this.#dshLeadReports,
             managedReports: this.#codexLeadReports,
           }),

@@ -1596,6 +1596,59 @@ it.each(["all-refused", "earlier-unknown", "refused-then-unknown", "after-restar
   },
 );
 
+it.each(
+  (["same", "changed body", "changed routing", "duplicate ID"] as const).flatMap((change) =>
+    (["accepted", "conflict"] as const).map((outcome) => ({ change, outcome })),
+  ),
+)(
+  "applies $outcome only to the report version whose callback completed ($change)",
+  async ({ change, outcome }) => {
+    const { lanes } = host({ managed: async () => true });
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<boolean>();
+    const send = vi.fn<OrchestrationService["sendReport"]>(async (_session, _device, text) => {
+      expect(text).toBe("Original report");
+      entered.resolve();
+      return finish.promise;
+    });
+    const subject = service(lanes, directory(), "report-commit", send);
+    await subject.assignWorkers({ ...OWNER, workers: [WORKER] });
+    const original = { reportId: randomUUID(), text: "Original report" };
+    subject.registry.update(LEAD, (lead) => {
+      lead.reportDeliveries = [original];
+    });
+    await subject.catchUp();
+    await entered.promise;
+    const before = subject.registry.observeLead(LEAD)!;
+    subject.registry.update(LEAD, (lead) => {
+      if (change === "same") return;
+      lead.paused = true;
+      const item = lead.reportDeliveries![0]!;
+      if (change === "changed body") item.text = "Different current report";
+      if (change === "changed routing") item.sourceLaneIds = [lead.lanes[0]!.id];
+      if (change === "duplicate ID") lead.reportDeliveries!.push({ ...item });
+    });
+    const current = subject.registry.observeLead(LEAD)!;
+    if (outcome === "accepted") finish.resolve(false);
+    else finish.reject(new Error("control-outcome-unconfirmed"));
+    await subject.close();
+    const after = subject.registry.observeLead(LEAD)!;
+    expect(send).toHaveBeenCalledOnce();
+    if (change === "same" && outcome === "accepted") expect(after.reportDeliveries).toEqual([]);
+    else if (change === "same")
+      expect(after.reportDeliveries).toMatchObject([
+        { ...original, attempts: 1, failure: { code: "control-outcome-unconfirmed" } },
+      ]);
+    else {
+      expect(after.reportDeliveries).toEqual(current.reportDeliveries);
+      expect(after.revision).toBe(current.revision);
+    }
+    expect(after.autoTurns).toBe(
+      before.autoTurns + (change === "same" && outcome === "accepted" ? 1 : 0),
+    );
+  },
+);
+
 it.each([false, true])(
   "records a terminal exchange after its participants leave (both: %s)",
   async (both) => {

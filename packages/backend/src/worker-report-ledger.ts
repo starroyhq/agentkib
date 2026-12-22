@@ -259,24 +259,78 @@ export function workerReportAttemptProof(
   sessionId: string,
   requestId: string,
   report: ReportDelivery,
+  role: "exact" | "edit-tail" | "queue-ancestor" = "exact",
 ): "missing" | "matches" | "conflict" {
   if (!hasWorkerReportRequest(database, sessionId, requestId)) return "missing";
-  const row = database
-    .prepare(
-      "SELECT report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?",
-    )
-    .get(sessionId, requestId, fingerprint(report.text));
+  const exact = database.prepare(
+    "SELECT report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint=?",
+  );
+  const key = [sessionId, requestId] as const;
   try {
+    const row = exact.get(...key, fingerprint(report.text));
     const ids: unknown = typeof row?.report_ids === "string" && JSON.parse(row.report_ids);
     if (Array.isArray(ids)) {
       const expected = report.verifyTarget?.reportIds ?? [report.reportId];
       // An empty view can prove an unaliased body, but cannot identify a transferred alias.
       const plain = !report.verifyTarget || report.verifyTarget.requestId === report.reportId;
       if (
-        (!ids.length && expected.length === 1 && plain) ||
-        (ids.length === expected.length && ids.every((id, index) => id === expected[index]))
+        role !== "edit-tail" &&
+        ((!ids.length && expected.length === 1 && plain) || isDeepStrictEqual(ids, expected))
       )
         return "matches";
+      // A queue edit keeps an own-body proof and atomically copies the exact merged
+      // body under the edit's request. Require the own IDs to be a strict tail.
+      if (role === "edit-tail" && isDeepStrictEqual(ids, expected)) {
+        const merged = database
+          .prepare(
+            "SELECT report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? AND fingerprint<>? ORDER BY rowid LIMIT 1",
+          )
+          .get(...key, fingerprint(report.text));
+        if (typeof merged?.report_ids === "string") {
+          const all: unknown = JSON.parse(merged.report_ids);
+          if (
+            Array.isArray(all) &&
+            all.length > ids.length &&
+            new Set(all).size === all.length &&
+            all.every((id) => typeof id === "string") &&
+            isDeepStrictEqual(all.slice(-ids.length), ids)
+          )
+            return "matches";
+        }
+      }
+    }
+    if (role === "queue-ancestor") {
+      // A later edit proves the full batch at the current queue row. The original
+      // admission only had a proper prefix, which must still match that batch.
+      const expected = report.verifyTarget?.reportIds ?? [report.reportId];
+      const first = database
+        .prepare(
+          "SELECT fingerprint,report_ids FROM worker_report_messages WHERE session_id=? AND proof_type='request' AND proof_id=? ORDER BY rowid LIMIT 1",
+        )
+        .get(...key);
+      const members: unknown =
+        typeof first?.report_ids === "string" && JSON.parse(first.report_ids);
+      if (
+        Array.isArray(members) &&
+        members.length > 0 &&
+        members.length < expected.length &&
+        isDeepStrictEqual(members, expected.slice(0, members.length)) &&
+        typeof first?.fingerprint === "string"
+      ) {
+        const body = report.text.replaceAll("\r\n", "\n");
+        // Advance the digest once through the composed body. Every valid prefix ends
+        // at the separator used to coalesce a batch, including paragraphs in reports.
+        const hash = createHash("sha256");
+        const trimStart = body.length - body.trimStart().length;
+        let written = trimStart;
+        for (const separator of body.matchAll(/[^\S\r\n]*(?:\n[^\S\r\n]*){2,}/g)) {
+          const end = separator.index;
+          if (end < written) continue;
+          hash.update(body.slice(written, end));
+          written = end;
+          if (hash.copy().digest("hex") === first.fingerprint) return "matches";
+        }
+      }
     }
   } catch {
     // Damaged existing proof cannot be substituted with the older missing-proof format.

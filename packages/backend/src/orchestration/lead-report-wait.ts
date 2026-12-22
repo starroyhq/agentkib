@@ -1,6 +1,19 @@
 import type { LeadReportCanSend, LeadReportOptions, ReportDelivery } from "../report-delivery";
 import { reportDeliverySources, reportPartsSources } from "./report-sources";
-import type { Lead } from "../orchestration-registry";
+import type { Lead, LeadRegistry } from "../orchestration-registry";
+
+export function settleLeadReportDelivery(
+  registry: LeadRegistry,
+  owner: Lead,
+  report: ReportDelivery,
+  countTurn: (lead: Lead) => boolean,
+): "changed" | "delivered" | undefined {
+  return registry.updateMatchingReport(owner, report, (current, index) => {
+    current.reportDeliveries!.splice(index, 1);
+    const counted = countTurn(current);
+    return counted || report.failure?.code === "session-open-elsewhere" ? "changed" : "delivered";
+  });
+}
 
 export type LeadReportWait = { count: number; since: number; openElsewhere?: true };
 

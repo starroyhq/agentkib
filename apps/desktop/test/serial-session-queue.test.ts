@@ -5408,6 +5408,8 @@ const queueTopologySources = [
   "coherent",
   "independent peer",
   "missing origin",
+  "denied origin",
+  "unknown origin",
   "peer uses tail attempt",
   "peer links tail to head",
 ] as const;
@@ -5441,6 +5443,13 @@ it.each(
     expect(
       db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(tail.origin).changes,
     ).toBe(1);
+  } else if (source === "denied origin") {
+    db.prepare(`UPDATE managed_commands SET result=json_set(result, '$.accepted', json('false'),
+      '$.controlOutcome', 'not-dispatched') WHERE request_id=?`).run(tail.origin);
+  } else if (source === "unknown origin") {
+    db.prepare(
+      "UPDATE managed_commands SET evidence=json_set(evidence,'$.controlOutcome','unknown') WHERE request_id=?",
+    ).run(tail.origin);
   } else if (source !== "coherent") {
     const other = randomUUID();
     persistScheduledClaimFixture(

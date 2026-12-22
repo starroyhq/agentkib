@@ -75,6 +75,7 @@ import {
   type PrepareLeadTransfer,
 } from "./orchestration/lead-transfer";
 import type { WorkerNotice } from "./orchestration/worker-notice";
+import { leadReportVersionIndex } from "./orchestration/report-sources";
 import {
   compactHeldReports,
   removeUnattemptedReportParts,
@@ -359,7 +360,7 @@ export class LeadRegistry {
       lead: Lead | null,
       database: DatabaseSync,
       unsupportedLanes: unknown[],
-    ) => { lead: Lead | null; value: T },
+    ) => { lead: Lead | null; value: T; unchanged?: true },
     deletedSessionId?: string,
   ) {
     const database = this.#open();
@@ -389,7 +390,15 @@ export class LeadRegistry {
         return tasks;
       };
       if (stored) importReportKeys(database, stored.lead);
-      const { lead, value } = fn(stored?.lead ?? null, database, stored?.unsupportedLanes ?? []);
+      const { lead, value, unchanged } = fn(
+        stored?.lead ?? null,
+        database,
+        stored?.unsupportedLanes ?? [],
+      );
+      if (unchanged) {
+        database.exec("ROLLBACK");
+        return value;
+      }
       if (lead === null) {
         if (row) {
           for (const lane of previousLanes) withdraw(lane);
@@ -833,6 +842,21 @@ export class LeadRegistry {
     });
   }
 
+  /** An inactive or replaced report leaves the current report version untouched. */
+  updateMatchingReport<T>(
+    owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
+    original: ReportDelivery,
+    update: (lead: Lead, index: number) => T,
+  ): T | undefined {
+    return this.#transaction(owner.sessionId, (lead) => {
+      const index = leadReportVersionIndex(owner, lead, original);
+      if (!lead || index < 0) return { lead, value: undefined, unchanged: true };
+      const value = update(lead, index);
+      lead.revision++;
+      return { lead, value };
+    });
+  }
+
   /** A local queue return must acquire the report and release the queue row atomically. */
   editReturnedReports(
     database: DatabaseSync,
@@ -932,23 +956,30 @@ export class LeadRegistry {
     return true;
   }
 
-  delayReportDelivery(sessionId: string, reportId: string, now: number, failure: ReportFailure) {
-    this.update(sessionId, (lead) => {
-      const waiting = lead.reportDeliveries?.find((entry) => entry.reportId === reportId);
-      if (!waiting) return;
-      waiting.attempts = (waiting.attempts ?? 0) + 1;
-      waiting.retryAt = Math.max(now, Date.now()) + reportRetryDelay(waiting.attempts);
-      if (waiting.failure?.phase !== failure.phase || waiting.failure.code !== failure.code)
-        addLeadRecord(
-          lead,
-          "report-delivery",
-          waiting.quitLaneId ?? null,
-          reportId,
-          "retrying",
-          failure,
-        );
-      waiting.failure = failure;
-    });
+  delayReportDelivery(
+    owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
+    report: ReportDelivery,
+    now: number,
+    failure: ReportFailure,
+  ): boolean {
+    return (
+      this.updateMatchingReport(owner, report, (lead, index) => {
+        const waiting = lead.reportDeliveries![index]!;
+        waiting.attempts = (waiting.attempts ?? 0) + 1;
+        waiting.retryAt = Math.max(now, Date.now()) + reportRetryDelay(waiting.attempts);
+        if (waiting.failure?.phase !== failure.phase || waiting.failure.code !== failure.code)
+          addLeadRecord(
+            lead,
+            "report-delivery",
+            waiting.quitLaneId ?? null,
+            waiting.reportId,
+            "retrying",
+            failure,
+          );
+        waiting.failure = failure;
+        return true;
+      }) ?? false
+    );
   }
 
   workerRestartWindow(sessionId: string, now = Date.now()): WorkerRestartWindow {

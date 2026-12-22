@@ -27,6 +27,26 @@ export function readQueueFact(value: string | null) {
   }
 }
 
+/** Keep raw JSON types for result evidence without selecting command inputs. */
+const admissionFlags = (column: "result" | "evidence") =>
+  `json_array(${["accepted", "completed", "completionObserved", "outcome", "controlOutcome"]
+    .map((name) => `json_type(${jsonObject(column)},'$.${name}')`)
+    .join(", ")}, json_extract(${jsonObject(column)},'$.controlOutcome'))`;
+
+function admissionEvidence(value: string): EvidenceAxis {
+  const [accepted, completed, observed, prior, outcomeType, outcome] = JSON.parse(value);
+  if (accepted === "false" || outcome === "not-dispatched") return "X";
+  if (
+    prior !== null ||
+    (outcomeType !== null && outcome !== "accepted") ||
+    [accepted, completed, observed].some(
+      (type) => type !== null && type !== "true" && type !== "false",
+    )
+  )
+    return "M";
+  return accepted === "true" ? "P" : "F";
+}
+
 const asId = (value: unknown) => (typeof value === "string" && value ? value : undefined);
 type QueueMigrationOwner = { scope: string; requestId: string };
 
@@ -49,6 +69,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
   // No session, mode or completeness filter before joining positive ownership references.
   const rows = db
     .prepare(`SELECT request_id,session_id,device_id,fingerprint,claim_version,phase,
+      ${admissionFlags("result")} AS result_flag, ${admissionFlags("evidence")} AS evidence_flag,
       CASE WHEN json_type(${jsonObject("result")},'$.queuedSubmission')='object' THEN
         json_object('queuedSubmission',json_extract(result,'$.queuedSubmission'),
           'sessionId',json_extract(result,'$.sessionId'),'status',json_extract(result,'$.status')) END AS result,
@@ -63,7 +84,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
       WHERE json_type(${jsonObject("result")},'$.queuedSubmission')='object'
          OR json_type(${jsonObject("evidence")},'$.queuedWithdrawal')='object'
          OR json_type(${jsonObject("evidence")},'$.queuedSubmission')='object'`)
-    .iterate() as Iterable<QueueEvidenceRow>;
+    .iterate() as Iterable<QueueEvidenceRow & { result_flag: string; evidence_flag: string }>;
   const readClaim = db.prepare(
     "SELECT session_id,evidence FROM managed_commands WHERE request_id=?",
   );
@@ -193,13 +214,19 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     if (!isHostQueueReceipt(evidence, result)) continue;
     if (edit && result?.sessionId != null && result.sessionId !== row.session_id) continue;
     const origin = !edit ? row.request_id : undefined;
+    const resultAcceptance = admissionEvidence(row.result_flag);
+    const privateAcceptance = admissionEvidence(row.evidence_flag);
+    const contradictsSubmission = resultAcceptance === "X" || privateAcceptance === "X";
+    const missingAcceptance = resultAcceptance !== "P" || privateAcceptance === "M";
     const identity =
+      contradictsSubmission ||
       (result?.sessionId != null && result.sessionId !== row.session_id) ||
       (row.session_id === scope.sessionId &&
         evidence?.workspaceId != null &&
         evidence.workspaceId !== scope.workspaceId)
         ? "X"
-        : row.claim_version !== 1 ||
+        : missingAcceptance ||
+            row.claim_version !== 1 ||
             row.phase !== "resolved" ||
             (!edit &&
               operation !== "queue-add" &&

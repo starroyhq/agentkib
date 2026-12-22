@@ -23,7 +23,12 @@ import type { BriefingEvidence } from "./orchestration/lead-transfer-briefing";
 import { leadReportDispatchOptions } from "./orchestration/lead-report-identities";
 import { queuedLeadReportAuthority } from "./orchestration/queued-lead-report";
 import { LeadReportPumps } from "./orchestration/lead-report-pumps";
-import { leadReportDeliveryArgs, type SendLeadReport } from "./orchestration/lead-report-wait";
+import {
+  leadReportDeliveryArgs,
+  settleLeadReportDelivery,
+  type SendLeadReport,
+} from "./orchestration/lead-report-wait";
+import { leadReportVersionIndex } from "./orchestration/report-sources";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
 import { userTodoTool } from "./orchestration/user-todo-input";
 import { UserTodoService } from "./orchestration/user-todo-service";
@@ -335,6 +340,7 @@ const LONG_COMMAND_FACTOR = 6;
 const RESUMED_BY_MESSAGE = new Set(["auto-turn-limit", "auto-turn-runaway", "usage-limit"]);
 
 const text = (value: unknown) => ({ text: JSON.stringify(value) });
+
 /** What decides which tools a lead has: whether it may decide approvals, and which, or answers. */
 const toolSetOf = (scope: Pick<LeadScope, "approvals" | "answers">) =>
   JSON.stringify([[...(scope.approvals ?? [])].sort(), scope.answers === true]);
@@ -1882,11 +1888,10 @@ export class OrchestrationService {
           if (
             this.#closed ||
             !this.#enabledLead(leadId) ||
-            current?.createdAt !== lead.createdAt ||
-            current.deviceId !== lead.deviceId ||
+            !current ||
+            leadReportVersionIndex(lead, current, report) < 0 ||
             current.reason === "authorization-changed" ||
             !allowed(current) ||
-            !current.reportDeliveries?.some(({ reportId }) => reportId === report.reportId) ||
             !this.#enabledReport(current, report)
           )
             return false;
@@ -1930,24 +1935,17 @@ export class OrchestrationService {
             ),
           );
           const merged = typeof result === "boolean" ? result : await result;
-          const stillAssigned = this.registry.get(leadId)?.createdAt === lead.createdAt;
-          if (
-            stillAssigned &&
-            this.registry.update(leadId, (current) => {
-              current.reportDeliveries = current.reportDeliveries?.filter(
-                ({ reportId }) => reportId !== report.reportId,
-              );
-              return (
-                (!merged && countLeadAutoTurn(current)) ||
-                report.failure?.code === "session-open-elsewhere"
-              );
-            })
-          )
-            this.delegationChanged();
+          const settlement = settleLeadReportDelivery(
+            this.registry,
+            lead,
+            report,
+            (current) => !merged && countLeadAutoTurn(current),
+          );
+          if (settlement === "changed") this.delegationChanged();
           traceReportDelivery(started);
-          if (!stillAssigned) return;
+          if (settlement === undefined) return;
         } catch (error) {
-          if (this.registry.get(leadId)?.createdAt !== lead.createdAt) return;
+          if (leadReportVersionIndex(lead, this.registry.observeLead(leadId), report) < 0) return;
           if (priorAttemptsRefused && error instanceof LeadReportNotDispatched)
             this.registry.noteReportRefusal(report);
           const failure = reportFailure(error);
@@ -1981,8 +1979,7 @@ export class OrchestrationService {
     started: number,
     failure: ReportFailure,
   ): void {
-    if (this.registry.get(lead.sessionId)?.createdAt !== lead.createdAt) return;
-    this.registry.delayReportDelivery(lead.sessionId, report.reportId, now, failure);
+    if (!this.registry.delayReportDelivery(lead, report, now, failure)) return;
     if (report.failure?.code !== failure.code || report.failure.resumeWhen !== failure.resumeWhen)
       this.delegationChanged();
     traceReportDelivery(started, failure);

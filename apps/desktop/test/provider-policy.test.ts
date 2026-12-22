@@ -1100,7 +1100,7 @@ it.each(["clear", "delivered"] as const)(
   },
 );
 
-it.each(["unchanged", "edited-at-control", "proof-lost-at-control", "ack-lost"])(
+it.each(["unchanged", "edited-at-control", "proof-lost-at-control", "ack-lost", "three-part"])(
   "rechecks $0 merged AGY report in the host's serial queue withdrawal transaction",
   async (scenario) => {
     const root = dataDir();
@@ -1177,23 +1177,44 @@ it.each(["unchanged", "edited-at-control", "proof-lost-at-control", "ack-lost"])
     const adapter = leadReportTransferAdapter(() => ({ kind: "message", reports, acp: true }));
     const firstId = randomUUID();
     const secondId = randomUUID();
-    for (const [reportId, text] of [
+    const members = [
       [firstId, "First"],
       [secondId, "Second"],
-    ] as const) {
+      ...(scenario === "three-part" ? [[randomUUID(), "Third"]] : []),
+    ] as [string, string][];
+    const offered = vi.fn(control);
+    const producer = new MessageLeadReports({
+      dataDir: () => root,
+      live,
+      queue: async () => queue.list(sessionId),
+      control: offered,
+    });
+    for (const [index, [reportId, text]] of members.entries()) {
       rememberWorkerReport(root, sessionId, { reportId, text });
-      await reports.send(sessionId, deviceId, text, () => true, reportId);
+      expect(
+        await producer.send(sessionId, deviceId, text, () => true, reportId, undefined, true),
+      ).toBe(index !== 0);
     }
+    const last = members.at(-1)!;
+    for (const [id, text] of members.slice(1))
+      expect(await reports.send(sessionId, deviceId, text, () => true, id, undefined, true)).toBe(
+        true,
+      );
+    expect(offered).toHaveBeenCalledTimes(members.length);
     const [batch] = await adapter.queued(sessionId);
-    expect(batch).toEqual({ id: firstId, mergedIds: [secondId], text: "First\n\nSecond" });
+    expect(batch).toEqual({
+      id: firstId,
+      mergedIds: members.slice(1).map(([id]) => id),
+      text: members.map(([, text]) => text).join("\n\n"),
+    });
     const item = queue.list(sessionId).data[0]!;
-    expect(item.clientUserMessageId).toBe(secondId);
+    expect(item.clientUserMessageId).toBe(last[0]);
     const target = { sessionId, requestId: firstId };
     expect(await adapter.check(target, batch!.id, deviceId, false, batch!)).toBe("withdrawable");
     expect(await adapter.check(target, batch!.id, deviceId, true, batch!)).toBe(
-      scenario === "unchanged" ? "clear" : "unknown",
+      scenario === "unchanged" || scenario === "three-part" ? "clear" : "unknown",
     );
-    if (scenario === "unchanged" || scenario === "ack-lost")
+    if (scenario === "unchanged" || scenario === "ack-lost" || scenario === "three-part")
       expect(queue.list(sessionId).data).toEqual([]);
     else
       expect(queue.list(sessionId).data).toMatchObject([
@@ -1204,3 +1225,252 @@ it.each(["unchanged", "edited-at-control", "proof-lost-at-control", "ack-lost"])
     expect(dispatch).not.toHaveBeenCalled();
   },
 );
+
+it.each([
+  {
+    source: "replay",
+    durable: "accepted",
+    privateClaim: "clean",
+    immediate: "unused",
+    success: true,
+    calls: 0,
+  },
+  {
+    source: "replay",
+    durable: "accepted",
+    privateClaim: "unknown",
+    immediate: "unused",
+    success: false,
+    calls: 0,
+  },
+  {
+    source: "replay",
+    durable: "accepted",
+    privateClaim: "wrong-body",
+    immediate: "unused",
+    success: false,
+    calls: 0,
+  },
+  {
+    source: "replay",
+    durable: "refused",
+    privateClaim: "completion",
+    immediate: "unused",
+    success: false,
+    calls: 0,
+  },
+  {
+    source: "replay",
+    durable: "refused",
+    privateClaim: "clean",
+    immediate: "accepted",
+    success: true,
+    calls: 1,
+  },
+  {
+    source: "replay",
+    durable: "missing",
+    privateClaim: "clean",
+    immediate: "unused",
+    success: false,
+    calls: 0,
+  },
+  {
+    source: "live",
+    durable: "accepted",
+    privateClaim: "clean",
+    immediate: "accepted",
+    success: true,
+    calls: 1,
+  },
+  {
+    source: "live",
+    durable: "accepted",
+    privateClaim: "unknown",
+    immediate: "accepted",
+    success: false,
+    calls: 1,
+  },
+  {
+    source: "live",
+    durable: "missing",
+    privateClaim: "clean",
+    immediate: "accepted",
+    success: false,
+    calls: 1,
+  },
+  {
+    source: "live",
+    durable: "refused",
+    privateClaim: "clean",
+    immediate: "accepted",
+    success: false,
+    calls: 1,
+  },
+  {
+    source: "live",
+    durable: "accepted",
+    privateClaim: "clean",
+    immediate: "refused",
+    success: false,
+    calls: 1,
+  },
+])("checks $source AGY report against $durable / $privateClaim / $immediate", async (test) => {
+  const root = dataDir();
+  const sessionId = "current-lead";
+  const deviceId = "fixture-device";
+  const reportId = randomUUID();
+  const text = "Exact report body";
+  const boot = "test-boot";
+  rememberWorkerReport(root, sessionId, { reportId, text });
+  const ack = (kind: string, requestId: string) => ({
+    requestId,
+    sessionId,
+    runtimeBootId: boot,
+    accepted: kind === "accepted",
+    ...(kind === "refused" && { controlOutcome: "not-dispatched" }),
+  });
+  const persist = (id: string) => {
+    if (test.durable === "missing") return;
+    claimManagedCommand(root, id, sessionId, "fixture", deviceId, {
+      operation: "send",
+      executionMode: "antigravity-acp-managed",
+      runtimeBootId: boot,
+      ...(test.privateClaim === "unknown" && { controlOutcome: "unknown" }),
+      ...(test.privateClaim === "completion" && { completionObserved: true }),
+    });
+    finishManagedCommand(root, id, ack(test.durable, id));
+  };
+  if (test.source === "replay") {
+    expect(
+      bindWorkerReportMessage(
+        root,
+        sessionId,
+        { type: "request", id: reportId },
+        [reportId],
+        test.privateClaim === "wrong-body" ? "A different version" : text,
+      ),
+    ).toBe(true);
+    persist(reportId);
+  }
+  const control = vi.fn(async ({ requestId }: Record<string, unknown>) => {
+    const id = String(requestId);
+    if (test.source === "live") persist(id);
+    else if (test.success && test.calls === 1) {
+      expect(id).not.toBe(reportId);
+      claimManagedCommand(root, id, sessionId, "fixture", deviceId, {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        runtimeBootId: boot,
+      });
+      finishManagedCommand(root, id, ack("accepted", id));
+    }
+    return ack(test.immediate, id);
+  });
+  const reports = new MessageLeadReports({
+    dataDir: () => root,
+    live: async () => ({ status: "idle", revision: 4, runtimeBootId: boot }),
+    queue: async () => ({ data: [] }),
+    control,
+    receipt: leadReportReceiptReader(() => root),
+  });
+  const result = reports.send(sessionId, deviceId, text, () => true, reportId, undefined, true);
+  if (test.success) await expect(result).resolves.toBe(false);
+  else await expect(result).rejects.toThrow("control-outcome-unconfirmed");
+  expect(control).toHaveBeenCalledTimes(test.calls);
+});
+
+it.each(["same-process", "reopen", "guard-reached", "new-body"])(
+  "limits an unclaimed AGY report refusal to $0",
+  async (scenario) => {
+    const root = dataDir();
+    const sessionId = "current-lead";
+    const deviceId = "device-a";
+    const reportId = randomUUID();
+    const text = "Report reviewed by the write guard";
+    const boot = "test-boot";
+    rememberWorkerReport(root, sessionId, { reportId, text });
+    const control = vi.fn(
+      async (request: Record<string, unknown>, guard?: { beforeDispatch(): void }) => {
+        const requestId = String(request.requestId);
+        if (control.mock.calls.length === 1) {
+          if (scenario === "guard-reached") guard?.beforeDispatch();
+          return {
+            requestId,
+            sessionId,
+            runtimeBootId: boot,
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: "synthetic preflight refusal",
+          };
+        }
+        guard?.beforeDispatch();
+        const answer = { requestId, sessionId, runtimeBootId: boot, accepted: true };
+        claimManagedCommand(root, requestId, sessionId, "fixture", deviceId, {
+          operation: "send",
+          executionMode: "antigravity-acp-managed",
+          runtimeBootId: boot,
+        });
+        finishManagedCommand(root, requestId, answer);
+        return answer;
+      },
+    );
+    const open = () =>
+      new MessageLeadReports({
+        dataDir: () => root,
+        live: async () => ({ status: "idle", revision: 4, runtimeBootId: boot }),
+        queue: async () => ({ data: [] }),
+        control,
+      });
+    const reports = open();
+    await expect(
+      reports.send(sessionId, deviceId, text, () => true, reportId, undefined, true),
+    ).rejects.toThrow(
+      scenario === "guard-reached" ? "control-outcome-unconfirmed" : "synthetic preflight refusal",
+    );
+    const next = scenario === "reopen" ? open() : reports;
+    const result = next.send(
+      sessionId,
+      deviceId,
+      scenario === "new-body" ? "Replaced body" : text,
+      () => true,
+      reportId,
+      undefined,
+      true,
+    );
+    if (scenario === "same-process") await expect(result).resolves.toBe(false);
+    else await expect(result).rejects.toThrow("control-outcome-unconfirmed");
+    expect(control.mock.calls.map(([call]) => call.requestId)).toEqual(
+      scenario === "same-process" ? [reportId, reportId] : [reportId],
+    );
+  },
+);
+
+it("does not offer the AGY prompt when the staged report proof is lost before the write", async () => {
+  const root = dataDir();
+  const sessionId = "current-lead";
+  const reportId = randomUUID();
+  const text = "Report with original proof";
+  const prompt = vi.fn();
+  rememberWorkerReport(root, sessionId, { reportId, text });
+  const reports = new MessageLeadReports({
+    dataDir: () => root,
+    live: async () => ({ status: "idle", revision: 4, runtimeBootId: "boot" }),
+    queue: async () => ({ data: [] }),
+    control: async (request, report) => {
+      const db = openManagedLedger(root)!;
+      try {
+        db.prepare("DELETE FROM worker_report_messages WHERE proof_id=?").run(reportId);
+      } finally {
+        db.close();
+      }
+      report!.beforeDispatch();
+      prompt(request);
+      return { accepted: true };
+    },
+  });
+  await expect(
+    reports.send(sessionId, "device-a", text, () => true, reportId, undefined, true),
+  ).rejects.toThrow("control-outcome-unconfirmed");
+  expect(prompt).not.toHaveBeenCalled();
+});

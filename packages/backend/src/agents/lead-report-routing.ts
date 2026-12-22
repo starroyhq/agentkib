@@ -12,6 +12,7 @@ type LeadReportRoutes = {
   loadWebIfNeeded: () => Promise<unknown> | undefined;
   usesDsh: (sessionId: string) => boolean;
   usesManagedControl: (sessionId: string) => boolean;
+  usesAntigravity?: (sessionId: string) => boolean;
   dshReports: MessageLeadReports;
   managedReports: MessageLeadReports;
 };
@@ -44,7 +45,15 @@ export function routeLeadReports(routes: LeadReportRoutes): SendLeadReport {
         });
     }
     if (routes.usesManagedControl(sessionId))
-      return routes.managedReports.send(sessionId, deviceId, text, canSend, reportId, options);
+      return routes.managedReports.send(
+        sessionId,
+        deviceId,
+        text,
+        canSend,
+        reportId,
+        options,
+        routes.usesAntigravity?.(sessionId),
+      );
     if (routes.usesDsh(sessionId))
       return routes.dshReports.send(sessionId, deviceId, text, canSend, reportId, options);
     if (!routes.managedClaude.hasManagedSession(sessionId))

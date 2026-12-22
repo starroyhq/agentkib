@@ -3200,6 +3200,34 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
+  it.each(["same attempt", "different attempt"] as const)(
+    "releases only the claimed attempt owned by the expired permit (%s)",
+    async (shape) => {
+      const f = await fixture("antigravity");
+      await f.control()("queue-add", { text: "Keep the claimed input" });
+      const permit = await f.prepare();
+      const { key } = f.queue.scope(f.sessionId)!;
+      const before = f.queue.stateStore.update(key, (state) => {
+        const item = state.work[0]!;
+        expect(item.status).toBe("claimed");
+        if (shape === "different attempt") item.requestId = randomUUID();
+        return structuredClone(item);
+      });
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 15_001);
+      try {
+        expect(await f.queue.scheduleList()).toMatchObject([
+          { next: shape === "same attempt" ? { requestId: permit.requestId } : null },
+        ]);
+      } finally {
+        clock.mockRestore();
+      }
+      expect(f.queue.stateStore.peek(key)?.work).toEqual([
+        { ...before, status: shape === "same attempt" ? "pending" : "claimed" },
+      ]);
+      expect(f.send).not.toHaveBeenCalled();
+    },
+  );
+
   it("keeps an unresolved claim when the sending permit is revoked before the write", async () => {
     const f = await fixture("antigravity");
     await f.control()("queue-add", { text: "Keep the original claim" });

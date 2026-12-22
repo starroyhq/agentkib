@@ -46,7 +46,7 @@ export const consumerEdges = [
     "不发布候选，不授予后续动作。",
     queue,
     "checks candidate, take-table, resume, and receipt replay on a unchanged snapshot",
-    "checks candidate, take-table, resume, and receipt replay on a peer-conflict snapshot",
+    "does not publish or claim a pending ID that already has a command receipt",
   ),
   edge(
     "queue.claim",
@@ -183,8 +183,8 @@ export const consumerEdges = [
     "精确原票、范围、I/D 与派出标记，区分新认领",
     "只能收紧已核实许可，不能清除别次认领或写后事实。",
     queue,
-    "returns only the matching unissued claim and rejects stale permits after a new claim",
-    "never releases a replacement claim on an expired permit's failed live check",
+    "releases only the claimed attempt owned by the expired permit (same attempt)",
+    "releases only the claimed attempt owned by the expired permit (different attempt)",
   ),
   edge(
     "queue.restore-report",

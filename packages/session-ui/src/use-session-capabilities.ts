@@ -9,6 +9,10 @@ import {
 } from "@agentkib/web-client";
 
 import { projectedExecutionMode, settingsAgentForCurrentSession } from "./agents/session-settings";
+import {
+  nextQueueObservationOrder,
+  recordCapabilityRead,
+} from "./conversation/sessions/queue-read-order";
 
 export function capabilityAccessBinding(access: Access | undefined) {
   return JSON.stringify([
@@ -110,10 +114,11 @@ export function useSessionCapabilities({
       return request.current.promise;
     request.current?.abort.abort();
     const abort = new AbortController();
-    const promise = retryBusyRead(
-      () => client.sessionCapabilities(selected, agent, abort.signal),
-      abort.signal,
-    )
+    let readStart: number;
+    const promise = retryBusyRead(() => {
+      readStart = nextQueueObservationOrder();
+      return client.sessionCapabilities(selected, agent, abort.signal);
+    }, abort.signal)
       .then(
         (value) => {
           if (abort.signal.aborted || scope.current.key !== key) return;
@@ -127,6 +132,7 @@ export function useSessionCapabilities({
             setSettled({ binding, key });
             return;
           }
+          recordCapabilityRead(value, readStart);
           setSettled({ binding, key, value });
           return value;
         },

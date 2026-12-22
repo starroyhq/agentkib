@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import { WebClient, type SessionQueue } from "@agentkib/web-client";
 import { RuntimeRequestError } from "../runtime-host";
 import { WebAccessService, type WebAdminRequest } from "./service";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
@@ -452,6 +453,36 @@ it("keeps an unrelated queue runtime failure generic", async () => {
   expect(await http("/codex/queue?sessionId=session")).toMatchObject({
     status: 500,
     data: { error: REMOTE_ERROR_CODES.requestFailed },
+  });
+});
+
+it("keeps paused evidence through the actual Codex queue client route", async () => {
+  await pair({ advancedControl: true });
+  runtime.mockImplementation(async (input) => {
+    if ((input as { operation?: string }).operation === "queue-list")
+      return {
+        paused: true,
+        requiresResume: true,
+        data: [{ id: "q", input: [{ type: "text", text: "Still waiting" }] }],
+      };
+    return runtimeHandler(input);
+  });
+  const client = new WebClient();
+  vi.spyOn(client, "request").mockImplementation(async (path) => {
+    const result = await http(`/${path}`);
+    expect(result.status).toBe(200);
+    return result.data;
+  });
+  const expected: SessionQueue = {
+    sessionId: "session",
+    paused: true,
+    requiresResume: true,
+    data: [{ id: "q", text: "Still waiting", hasAttachments: false }],
+  };
+  expect(await client.sessionQueue("session", "codex")).toEqual(expected);
+  expect(await service.localRequest("/codex/queue?sessionId=session")).toMatchObject({
+    status: 200,
+    body: expected,
   });
 });
 

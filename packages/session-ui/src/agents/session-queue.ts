@@ -2,6 +2,8 @@ import {
   isLiveSessionAgent,
   sessionProviderDeclaration,
   type Access,
+  type ConversationSessionSummary,
+  type WebClient,
   type Live,
   type LiveSessionAgent,
   type SessionCapabilities,
@@ -32,6 +34,9 @@ export type QueuePanelDescriptor = {
   strictItemActions?: true;
   hideDispatchedInline?: true;
   runningSteer?: boolean;
+  partialReads?: true;
+  readBindingRefusals?: readonly string[];
+  itemStatusReasons?: readonly string[];
   title?(locale: InteractionLocale): string;
 };
 
@@ -92,6 +97,28 @@ export function sessionQueuePanel(
 ) {
   const panel = registeredSessionQueue(agent, provider, executionMode);
   return panel?.surface === "operations" ? undefined : panel;
+}
+
+export function sessionQueuePlacement(
+  {
+    selected,
+    current,
+    live,
+    client,
+  }: {
+    selected: string;
+    current?: ConversationSessionSummary;
+    live?: Live;
+    client?: WebClient;
+  },
+  provider: SessionProviderDeclaration | undefined,
+  hasComposer: boolean,
+) {
+  if (current?.id !== selected) return;
+  const mode = hasComposer && live?.sessionId === selected ? live.executionMode : undefined;
+  const personalOnly =
+    client?.connection?.type === "lan-http" && provider?.connection?.kind === "native-app";
+  return registeredSessionQueue(current.agent, provider, personalOnly ? undefined : mode);
 }
 
 export function queueAccessGranted(access?: Access | null) {

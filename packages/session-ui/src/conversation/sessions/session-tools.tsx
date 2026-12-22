@@ -18,7 +18,7 @@ import {
   type SessionSettings,
   type WebClient,
 } from "@agentkib/web-client";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import {
   canReadSessionQueue,
   moveQueuedItemUp,
@@ -26,10 +26,11 @@ import {
   queueAccessGranted,
   queueItemPending,
   queueItemPreview,
-  registeredSessionQueue,
+  sessionQueuePlacement,
   reorderableQueueItems,
 } from "../../agents/session-queue";
 import { ComposerModelPicker } from "../../composer-model-picker";
+import { sessionComposerSurface } from "../../session-composer-access";
 import { sessionTurnStatus } from "../../session-turn-status";
 import { activeSettingsEvidence, settingsTurnLocked } from "../../session-settings-access";
 import type { InteractionLocale } from "../../interaction-model";
@@ -45,7 +46,11 @@ import { CLAUDE_MISSING_HISTORY_REASON } from "../../reason-code-presentation";
 import { sessionDeleteDetail } from "../../agents/session-delete-copy";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { webLayoutCopy } from "./web-layout-copy";
-import { isReleasedQueueRead, useQueueReadAccess } from "./queue-read-access";
+import {
+  isQueueAuthorityFailure,
+  isReleasedQueueRead,
+  useQueueReadAccess,
+} from "./queue-read-access";
 
 type ActionFields = Omit<
   Partial<SessionActionBody>,
@@ -131,22 +136,19 @@ export function SessionTools({
   const agentCopy = sessionAgentCopy[locale];
   const provider = resolveSessionProvider(current, capabilities);
   const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
-  const registeredQueue =
-    current?.id === selected
-      ? registeredSessionQueue(
-          current.agent,
-          provider,
-          stopPausesQueue && live?.sessionId === selected ? live.executionMode : undefined,
-        )
-      : undefined;
+  const lan = client?.connection?.type === "lan-http";
+  const registeredQueue = sessionQueuePlacement(
+    session,
+    provider,
+    !!access && sessionComposerSurface(current, access) === "managed",
+  );
   const operationsQueue =
     provider?.operations.execution && registeredQueue?.surface === "operations"
       ? registeredQueue
       : undefined;
   const queueAgent = operationsQueue?.agent;
   // LAN Codex capabilities only grant queue actions for this device's own waiting item.
-  const lanWaitQueue =
-    client?.connection?.type === "lan-http" && operationsQueue?.connection === "native-app";
+  const lanWaitQueue = lan && operationsQueue?.connection === "native-app";
   const queueReadable = lanWaitQueue
     ? access?.status === "approved" &&
       access.device?.send === true &&
@@ -162,10 +164,12 @@ export function SessionTools({
     scope: queueScope,
     generation: queueGeneration,
     released: queueReleased,
+    blocked: queueBlocked,
+    reason: queueRefusal,
     canRetainReleased,
     markReleased,
-  } = useQueueReadAccess(session, queuePermitted);
-  const mayDisplayQueue = queueReleased ? canRetainReleased : queueReadable;
+  } = useQueueReadAccess(session, queuePermitted, operationsQueue?.readBindingRefusals);
+  const mayDisplayQueue = queueBlocked ? canRetainReleased : queueReadable;
   const queueAuthority = useMemo(
     () => ({ scope: queueScope, mayDisplayQueue }),
     [queueScope, mayDisplayQueue],
@@ -188,15 +192,18 @@ export function SessionTools({
     onOpenChange?.(value);
   }
   const layout = webLayoutCopy[locale];
+  const [revision, setRevision] = useState(0);
   const [queueSnapshot, setQueueSnapshot] = useState<{
     authority: typeof queueAuthority;
     generation: number;
+    revision: number;
     queue?: SessionQueue;
     error?: string;
   }>();
+  const [queuePending, setQueuePending] = useState(false);
   const currentQueue = queueSnapshot?.authority === queueAuthority ? queueSnapshot : undefined;
   const queue = mayDisplayQueue ? currentQueue?.queue : undefined;
-  const queueError = !queueReleased ? currentQueue?.error : undefined;
+  const queueError = !queueBlocked ? currentQueue?.error : undefined;
   const [options, setOptions] = useState<ManagedOptions>();
   const [name, setName] = useState("");
   const [queueEdit, setQueueEdit] = useState<{
@@ -205,9 +212,8 @@ export function SessionTools({
     text: string;
   }>();
   const editing =
-    !queueReleased && queueEdit?.authority === queueAuthority ? queueEdit.id : undefined;
+    !queueBlocked && queueEdit?.authority === queueAuthority ? queueEdit.id : undefined;
   const text = queueEdit?.authority === queueAuthority ? queueEdit.text : "";
-  const [revision, setRevision] = useState(0);
   const [operation, setOperation] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   useEffect(() => {
@@ -219,20 +225,22 @@ export function SessionTools({
     setName(current?.title ?? "");
   }, [selected, current?.title]);
   useEffect(() => {
-    if (queueReleased) setQueueEdit(undefined);
-  }, [queueReleased]);
-  useEffect(() => {
+    if (queueBlocked) setQueueEdit(undefined);
+  }, [queueBlocked]);
+  useLayoutEffect(() => {
     if (!open || !selected || access?.status !== "approved") return;
     const abort = new AbortController();
     let flight = false;
     let dirty = false;
     const load = async () => {
-      if (!queueAgent || !queueReadable || queueReleased || queueScope.getRelease()) return;
+      if (!queueAgent || !queueReadable || queueBlocked || !queueScope.readCurrent(queueGeneration))
+        return;
       if (flight) {
         dirty = true;
         return;
       }
       flight = true;
+      setQueuePending(true);
       try {
         do {
           dirty = false;
@@ -240,23 +248,30 @@ export function SessionTools({
             const result = await client.sessionQueue(selected, queueAgent, abort.signal);
             if (
               !abort.signal.aborted &&
-              !queueScope.getRelease() &&
+              !dirty &&
+              queueScope.readCurrent(queueGeneration) &&
               (!result.sessionId || result.sessionId === selected)
             )
               setQueueSnapshot({
                 authority: queueAuthority,
                 generation: queueGeneration,
+                revision,
                 queue: result,
               });
           } catch (error) {
-            if (!abort.signal.aborted && !queueScope.getRelease()) {
+            if (!abort.signal.aborted && queueScope.readCurrent(queueGeneration)) {
               if (isReleasedQueueRead(error)) {
                 markReleased();
+                return;
+              }
+              if (isQueueAuthorityFailure(error, operationsQueue?.readBindingRefusals)) {
+                queueScope.block("unverified");
                 return;
               }
               setQueueSnapshot({
                 authority: queueAuthority,
                 generation: queueGeneration,
+                revision,
                 error:
                   error instanceof ApiError && error.code === "queue_too_large"
                     ? copy.queueTooLarge
@@ -264,9 +279,10 @@ export function SessionTools({
               });
             }
           }
-        } while (dirty && !abort.signal.aborted && !queueScope.getRelease());
+        } while (dirty && !abort.signal.aborted && queueScope.readCurrent(queueGeneration));
       } finally {
         flight = false;
+        if (!abort.signal.aborted) setQueuePending(false);
       }
     };
     void load();
@@ -280,11 +296,7 @@ export function SessionTools({
           if (!abort.signal.aborted) setOptions(undefined);
         });
     const unsubscribe = subscribeSessionInvalidation(client, (id, domains) => {
-      if (
-        (!id || id === selected) &&
-        domains.some((domain) => ["queue", "ownership"].includes(domain))
-      )
-        void load();
+      if ((!id || id === selected) && domains.includes("queue")) void load();
     });
     return () => {
       abort.abort();
@@ -303,7 +315,8 @@ export function SessionTools({
     limitedSettings,
     queueAgent,
     queueReadable,
-    queueReleased,
+    queueBlocked,
+    operationsQueue?.readBindingRefusals,
     queueScope,
     queueGeneration,
     markReleased,
@@ -356,7 +369,8 @@ export function SessionTools({
     attachments: copy.attachment,
   };
   async function run(action: SessionAction, fields: ActionFields = {}): Promise<boolean> {
-    if (action.startsWith("queue-") && queueScope.getRelease()) return false;
+    if (action.startsWith("queue-") && (!queueScope.readCurrent(queueGeneration) || !queueFresh))
+      return false;
     if (!enabled(action, fields)) return false;
     setOperation(true);
     try {
@@ -416,10 +430,16 @@ export function SessionTools({
   const reorderable = operationsQueue ? reorderableQueueItems(queue?.data, operationsQueue) : [];
   const offeredQueueAction = (action: SessionQueueAction) =>
     operationsQueue?.actions.includes(action) === true;
-  const queueActionAllowed = (action: SessionQueueAction) =>
+  const queueFresh =
     queueReadable &&
-    !queueReleased &&
+    !queueBlocked &&
+    !queuePending &&
     currentQueue?.generation === queueGeneration &&
+    currentQueue.revision === revision &&
+    !!currentQueue.queue &&
+    !queueError;
+  const queueActionAllowed = (action: SessionQueueAction) =>
+    queueFresh &&
     (lanWaitQueue
       ? action === "delete" && offeredQueueAction(action)
       : queueActionGranted(operationsQueue, action, access));
@@ -634,6 +654,12 @@ export function SessionTools({
                     {!!queue?.data.length && <> {copy.queueLastKnown}</>}
                   </p>
                 </OperationRow>
+              ) : queueBlocked ? (
+                <OperationRow>
+                  <p role="status">
+                    {queueRefusal ? explainReason(queueRefusal).text : copy.queueReadFailed}
+                  </p>
+                </OperationRow>
               ) : (
                 !queueReadable && (
                   <OperationRow>
@@ -642,6 +668,13 @@ export function SessionTools({
                     </Button>
                   </OperationRow>
                 )
+              )}
+              {!queueReleased && !queueFresh && !!queue?.data.length && (
+                <OperationRow>
+                  <p role="status" className="text-xs text-muted-foreground">
+                    {copy.queueLastKnown}
+                  </p>
+                </OperationRow>
               )}
               {(queuePaused || !stopPausesQueue) && (
                 <OperationRow className="flex-wrap gap-2">
@@ -673,14 +706,13 @@ export function SessionTools({
                   <p role="status">{queueError}</p>
                 </OperationRow>
               )}
-              {!lanWaitQueue &&
-                !queueReleased &&
-                currentQueue?.generation === queueGeneration &&
-                queue?.data?.length === 0 && (
-                  <OperationRow>
-                    <p className="text-muted-foreground">{copy.queueEmpty}</p>
-                  </OperationRow>
-                )}
+              {!lanWaitQueue && queueFresh && queue?.data.length === 0 && (
+                <OperationRow>
+                  <p className="text-muted-foreground">
+                    {operationsQueue.partialReads ? copy.queueCompletenessUnknown : copy.queueEmpty}
+                  </p>
+                </OperationRow>
+              )}
               {queue?.data?.map((item) => {
                 const pending = queueItemPending(item, operationsQueue);
                 const reorderIndex = reorderable.findIndex((entry) => entry.id === item.id);

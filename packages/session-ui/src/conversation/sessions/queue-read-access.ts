@@ -4,7 +4,6 @@ import {
   useContext,
   useLayoutEffect,
   useMemo,
-  useRef,
   useSyncExternalStore,
 } from "react";
 import {
@@ -17,6 +16,7 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 import { capabilityAccessBinding } from "../../use-session-capabilities";
+import { capabilityReadStart, nextQueueObservationOrder } from "./queue-read-order";
 
 type QueueSource = {
   selected: string;
@@ -36,17 +36,30 @@ export function isReleasedQueueRead(error: unknown) {
   );
 }
 
-export function isQueueAuthorityFailure(error: unknown) {
+export function isQueueBindingRefusal(
+  reason: string | undefined,
+  providerReasons?: readonly string[],
+) {
+  return (
+    reason !== undefined &&
+    (reason === REMOTE_ERROR_CODES.accessChanged ||
+      reason === REMOTE_ERROR_CODES.accessEnded ||
+      reason === REMOTE_ERROR_CODES.workspaceNotAuthorized ||
+      reason === REMOTE_ERROR_CODES.permissionDenied ||
+      reason === REMOTE_ERROR_CODES.sessionWorkspaceMismatch ||
+      reason === REMOTE_ERROR_CODES.sessionUnavailable ||
+      reason === "session-archived" ||
+      providerReasons?.includes(reason) === true)
+  );
+}
+
+export function isQueueAuthorityFailure(error: unknown, providerReasons?: readonly string[]) {
   return (
     error instanceof ApiError &&
     (error.status === 401 ||
       error.status === 403 ||
-      error.code === REMOTE_ERROR_CODES.accessChanged ||
-      error.code === REMOTE_ERROR_CODES.sessionUnavailable ||
-      error.code === REMOTE_ERROR_CODES.codexHomeChanged ||
-      error.reason === REMOTE_ERROR_CODES.codexHomeChanged ||
-      error.code === REMOTE_ERROR_CODES.codexHomeUnavailable ||
-      error.reason === REMOTE_ERROR_CODES.codexHomeUnavailable)
+      isQueueBindingRefusal(error.code, providerReasons) ||
+      isQueueBindingRefusal(error.reason, providerReasons))
   );
 }
 
@@ -69,14 +82,24 @@ function queueAuthority({ selected, current, access, live, capabilities }: Queue
   ]);
 }
 
+type QueueReadState = {
+  generation: number;
+  blocked?: { kind: "released" | "unverified"; since: number; reason?: string };
+};
+
 function createQueueReadBoundary(client: WebClient, authority: string) {
-  type Release = { capabilities?: SessionCapabilities };
-  let release: Release | undefined;
-  let generation = 0;
+  let state: QueueReadState = { generation: 0 };
   const listeners = new Set<() => void>();
-  const publish = (next?: Release) => {
-    release = next;
+  const publish = (next: QueueReadState) => {
+    state = next;
     for (const listener of listeners) listener();
+  };
+  const block = (kind: NonNullable<QueueReadState["blocked"]>["kind"], reason?: string) => {
+    if (state.blocked?.kind === kind && state.blocked.reason === reason) return;
+    publish({
+      generation: state.generation + 1,
+      blocked: { kind, since: nextQueueObservationOrder(), reason },
+    });
   };
   return {
     client,
@@ -87,15 +110,19 @@ function createQueueReadBoundary(client: WebClient, authority: string) {
         listeners.delete(listener);
       };
     },
-    getRelease: () => release,
-    getGeneration: () => generation,
-    markReleased(capabilities?: SessionCapabilities) {
-      if (release) return;
-      generation += 1;
-      publish({ capabilities });
-    },
-    observeReadable(capabilities: SessionCapabilities) {
-      if (release && release.capabilities !== capabilities) publish();
+    getSnapshot: () => state,
+    readCurrent: (generation: number) => !state.blocked && state.generation === generation,
+    block,
+    observe(
+      feature: { available: boolean; reason?: string },
+      started: number | undefined,
+      invalid: boolean,
+    ) {
+      if (state.blocked && (started ?? 0) <= state.blocked.since) return;
+      if (!feature.available && feature.reason === REMOTE_ERROR_CODES.sessionReleased)
+        block("released");
+      else if (invalid) block("unverified", feature.reason);
+      else if (state.blocked) publish({ generation: state.generation });
     },
   };
 }
@@ -111,12 +138,16 @@ export function useQueueReadBoundary(source: QueueSource) {
 }
 
 // Both queue surfaces and the status probe share a refusal before the next capability read.
-export function useQueueReadAccess(source: QueueSource, permitted: boolean) {
+export function useQueueReadAccess(
+  source: QueueSource,
+  permitted: boolean,
+  providerReasons?: readonly string[],
+) {
   const parent = useContext(QueueReadBoundary);
   const local = useQueueReadBoundary(source);
   const scope =
     parent?.client === local.client && parent.authority === local.authority ? parent : local;
-  const observed = useSyncExternalStore(scope.subscribe, scope.getRelease, scope.getRelease);
+  const observed = useSyncExternalStore(scope.subscribe, scope.getSnapshot, scope.getSnapshot);
   const { capabilities, live, selected } = source;
   const runtime = live?.sessionId === selected ? live.runtimeBootId : undefined;
   const verified =
@@ -125,23 +156,32 @@ export function useQueueReadAccess(source: QueueSource, permitted: boolean) {
       ? capabilities
       : undefined;
   const feature = verified?.features["queue-list"];
-  const projectedRelease =
-    feature?.available === false && feature.reason === REMOTE_ERROR_CODES.sessionReleased;
-  const latestCapabilities = useRef(verified);
-  useLayoutEffect(() => {
-    latestCapabilities.current = verified;
-  }, [verified]);
+  const started = capabilityReadStart(verified);
+  const newer = !observed.blocked || (started ?? 0) > observed.blocked.since;
+  const refusal = feature?.available === false ? feature.reason : undefined;
+  const reason = newer ? refusal : observed.blocked?.reason;
+  const projectedRelease = refusal === REMOTE_ERROR_CODES.sessionReleased;
+  const invalid = isQueueBindingRefusal(refusal, providerReasons);
   const markReleased = useCallback(() => {
-    if (permitted) scope.markReleased(latestCapabilities.current);
+    if (permitted) scope.block("released");
   }, [permitted, scope]);
   useLayoutEffect(() => {
-    if (!permitted || !verified) return;
-    if (projectedRelease) markReleased();
-    else if (feature?.available === true) scope.observeReadable(verified);
-  }, [feature?.available, markReleased, permitted, projectedRelease, scope, verified]);
+    if (permitted && feature) scope.observe(feature, started, invalid);
+  }, [feature, invalid, permitted, scope, started]);
 
-  const released = permitted && (projectedRelease || observed !== undefined);
-  const canRetainReleased =
-    released && !!verified && (projectedRelease || feature?.available === true);
-  return { scope, generation: scope.getGeneration(), released, canRetainReleased, markReleased };
+  const released =
+    permitted &&
+    !(newer && invalid) &&
+    ((newer && projectedRelease) || observed.blocked?.kind === "released");
+  const blocked = permitted && (released || (newer && invalid) || observed.blocked !== undefined);
+  const canRetainReleased = released && (projectedRelease || feature?.available === true);
+  return {
+    scope,
+    generation: observed.generation,
+    blocked,
+    released,
+    reason,
+    canRetainReleased,
+    markReleased,
+  };
 }

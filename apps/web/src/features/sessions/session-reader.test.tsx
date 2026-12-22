@@ -1956,9 +1956,22 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
         device: { id: "device", accessMode: "limited", advancedControl: true, send: false },
       },
     });
+    let finishReadOnlyQueue!: (value: Awaited<ReturnType<typeof queueRead>>) => void;
+    const readOnlyQueue = new Promise<Awaited<ReturnType<typeof queueRead>>>((resolve) => {
+      finishReadOnlyQueue = resolve;
+    });
+    queueRead.mockReturnValueOnce(readOnlyQueue);
     rerender(<SessionReader />);
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
-    expect(await screen.findByRole("button", { name: "恢复" })).toBeEnabled();
+    await act(async () =>
+      finishReadOnlyQueue({
+        sessionId: "first",
+        paused: true,
+        requiresResume: true,
+        data: queueItems,
+      }),
+    );
+    expect(screen.getByRole("button", { name: "恢复" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
 
     state = buildState({

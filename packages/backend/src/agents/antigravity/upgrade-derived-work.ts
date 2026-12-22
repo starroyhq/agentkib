@@ -20,6 +20,7 @@ export type DerivedCandidate = {
   task?: Task;
   queue: boolean;
   attempt?: AttemptEvidence;
+  deviceId?: string;
   invalid?: true;
   currentReleasedTask?: true;
 };
@@ -38,7 +39,14 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
   const add = (candidate: DerivedCandidate) => {
     const prior = derived.get(candidate.requestId);
     if (!prior) derived.set(candidate.requestId, candidate);
-    else if (prior.originId !== candidate.originId || prior.invalid || candidate.invalid)
+    else if (
+      prior.originId !== candidate.originId ||
+      prior.invalid ||
+      candidate.invalid ||
+      (prior.deviceId !== undefined &&
+        candidate.deviceId !== undefined &&
+        prior.deviceId !== candidate.deviceId)
+    )
       derived.set(candidate.requestId, { ...prior, invalid: true });
     else {
       if (candidate.task) prior.task = candidate.task;
@@ -67,8 +75,11 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
         if (!item || typeof item !== "object" || typeof item.kind !== "string")
           throw new Error("Invalid Antigravity queue item evidence");
         if (item.kind !== "queue") continue;
+        if (!["pending", "claimed", "dispatched", "succeeded", "failed", "cancelled", "unknown"].includes(String(item.status)))
+          throw new Error("Invalid Antigravity queue attempt status");
         const execution = identifier(item.requestId);
         const origin = identifier(item.originRequestId);
+        const deviceId = identifier(item.deviceId);
         // A claimed item can still be preparing. Its native attempt is checked at the write point.
         const inFlight =
           ["pending", "claimed", "cancelled"].includes(String(item.status)) &&
@@ -81,6 +92,8 @@ export function antigravityDerivedCandidates(db: DatabaseSync, binding: ManagedB
           requestId: execution,
           originId: origin,
           queue: true,
+          deviceId,
+          ...(!deviceId && { invalid: true as const }),
           attempt: item.status === "succeeded" ? "started" : "possibly-dispatched",
         });
       }

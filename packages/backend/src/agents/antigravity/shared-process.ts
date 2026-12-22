@@ -549,7 +549,11 @@ export class AntigravitySharedProcess {
       cancel: (verify?: () => void) =>
         this.#operation(connection, async () => {
           checked();
-          return connection.client.cancel(id, verify);
+          return connection.client.cancel(id, () => {
+            this.#assertAttachmentLease(connection);
+            checked();
+            verify?.();
+          });
         }),
       setConfigOption: (key: string, value: string, verify?: () => void) =>
         this.#operation(connection, async () => {
@@ -567,7 +571,17 @@ export class AntigravitySharedProcess {
       ) =>
         this.#operation(connection, async () => {
           checked();
-          return connection.client.respondPermission(request, option, verify, id, onWrite);
+          return connection.client.respondPermission(
+            request,
+            option,
+            () => {
+              this.#assertAttachmentLease(connection);
+              checked();
+              verify?.();
+            },
+            id,
+            onWrite,
+          );
         }),
       close: (verify?: Parameters<AntigravityAcp["closeSession"]>[1], onLateReceipt?: () => void) =>
         change(async () => {

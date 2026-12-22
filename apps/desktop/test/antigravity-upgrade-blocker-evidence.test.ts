@@ -32,7 +32,7 @@ const allGaps = [
   "resume-no-revival",
 ];
 
-function fixture() {
+function fixture(sessionId = "worker-session", nativeId = "native-session") {
   const dataDir = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-blocker-evidence-")));
   onTestFinished(() => rmSync(dataDir, { recursive: true, force: true }));
   const host = { dataDir, runtimeBootId: "current-boot" };
@@ -54,8 +54,8 @@ function fixture() {
   const recorded = registerSharedManagedBinding(
     dataDir,
     {
-      sessionId: "worker-session",
-      nativeId: "native-session",
+      sessionId,
+      nativeId,
       workspaceId: "workspace",
       slotId: lease.slotId,
       provider: "antigravity",
@@ -309,13 +309,9 @@ it.each(["leaseEpoch", "hostInstanceId", "duplicate"] as const)(
     expect(report.blockers).toHaveLength(2);
     expect(report.blockers.every(({ attribution }) => attribution === "unverified")).toBe(true);
     expect(JSON.stringify(report)).not.toContain(second);
-    expect(
-      antigravityUpgradeBlocker(host, {
-        ...binding,
-        sessionId: "unrelated",
-        nativeId: "unrelated-native",
-      }),
-    ).toBeNull();
+    expect(antigravityUpgradeBlocker(host, { ...binding, nativeId: "unregistered" })).toEqual({
+      reason: "old-binding-unverified",
+    });
   },
 );
 

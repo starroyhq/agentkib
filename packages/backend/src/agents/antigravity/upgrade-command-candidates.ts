@@ -84,23 +84,6 @@ export function confirmedCreateReceipt(
   );
 }
 
-export function confirmedCreateInCurrentBoot(
-  candidate: AntigravityCommandCandidate,
-  runtimeBootId: string | undefined,
-  sessionId: string,
-) {
-  const { row, linkedCreate, conflict, evidence, result } = candidate;
-  return !!(
-    linkedCreate &&
-    !conflict &&
-    evidence &&
-    runtimeBootId &&
-    evidence.runtimeBootId === runtimeBootId &&
-    (verifiedCreateWithoutPrompt(row, evidence, result, true) ||
-      confirmedCreateReceipt(row, evidence, result, sessionId))
-  );
-}
-
 export type AntigravityCommandCandidate = {
   row: UpgradeCommandRow;
   evidence: JsonRecord | undefined;
@@ -171,7 +154,11 @@ function commandBindingCandidate(
     (receiptTarget && receiptTarget !== binding.sessionId) ||
     (originTarget && originTarget !== binding.sessionId) ||
     conflictsWithBindingOrigin(evidence, binding) ||
-    (derived && (!direct || (derived.queue && evidence?.operation !== "send"))) ||
+    (derived &&
+      (!direct ||
+        (derived.queue &&
+          (evidence?.operation !== "send" ||
+            (derived.deviceId !== undefined && row.device_id !== derived.deviceId))))) ||
     (derived?.attempt === "started" && result?.controlOutcome === "not-dispatched") ||
     (!direct && !syntheticCreate) ||
     (linkedCreate &&

@@ -10,7 +10,7 @@ import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { isSerialQueueControl } from "../../sessions/serial-session-queue";
 import { isRecord } from "./antigravity-frame-value";
 import { antigravityCreateInProgress } from "./create-first-write";
-import { sameManagedBinding } from "./session-target";
+import { isDeepStrictEqual } from "node:util";
 import {
   antigravityCommandCandidates,
   confirmedCreateReceipt,
@@ -98,10 +98,15 @@ function classify(
     result?.requestId === row.request_id &&
     result.runtimeBootId === boot &&
     receiptTarget;
+  // Older internal review refusals omit `completed`. Their execution receipt still supplies the
+  // same original request, host, target, and explicit pre-write outcome.
+  const noCompletion = result?.completed === false ||
+    (workerReviewRequestFingerprint(row.request_id) && result?.completed === undefined);
   const accepted = !!(
     exactReceipt &&
     result?.accepted === true &&
     typeof result.completed === "boolean" &&
+    result.outcome === undefined &&
     (result.controlOutcome === undefined || result.controlOutcome === "accepted")
   );
   const terminal = evidence?.agyPromptTerminal;
@@ -199,8 +204,7 @@ function classify(
     exactReceipt &&
     result?.controlOutcome === "not-dispatched" &&
     result.accepted === false &&
-    (result.completed === false ||
-      (workerReviewRequestFingerprint(row.request_id) && result.completed === undefined)) &&
+    noCompletion &&
     result.outcome === undefined &&
     !anchor &&
     (exactOrigin || noLease)
@@ -217,8 +221,9 @@ function classify(
     return fact("settled");
   if (evidence.operation === "send" && accepted && exactOrigin && source && parentTerminal)
     return fact("settled");
-  if (sameBoot && accepted && exactOrigin && (originalControl || evidence.operation === "send"))
-    return fact(evidence.operation === "send" ? "resident" : "settled");
+  if (sameBoot && accepted && exactOrigin && originalControl) return fact("settled");
+  if (sameBoot && accepted && exactOrigin && evidence.operation === "send" && terminal == null)
+    return fact("resident");
   if (
     sameBoot &&
     restart &&
@@ -231,31 +236,32 @@ function classify(
   return blocked("old-outcome-unconfirmed");
 }
 
-type Snapshot = { database: DatabaseSync; facts: Fact[] };
+export type AntigravityUpgradeSnapshot = { database: DatabaseSync; facts: Fact[] };
 type Unavailable = { reason: "ledger-unavailable" | "old-binding-unverified" };
 
 /** Every consumer uses one binding, candidate union, and classification from one read snapshot. */
 export function withAntigravityUpgradeFacts<T>(
   host: Host,
   binding: ManagedBinding,
-  consume: (snapshot: Snapshot) => T,
+  consume: (snapshot: AntigravityUpgradeSnapshot) => T,
   active?: ActiveControl,
 ): T | Unavailable {
   try {
     const result = withManagedLedgerReader<{ value: T } | Unavailable>(
       host.dataDir,
       (database) => {
-        database.exec("BEGIN");
+        const ownSnapshot = !database.isTransaction;
+        if (ownSnapshot) database.exec("BEGIN");
         try {
           const current = readManagedBindingFrom(database, binding);
-          if (current.status !== "active" || !sameManagedBinding(current.binding, binding))
+          if (current.status !== "active" || !isDeepStrictEqual(current.binding, binding))
             return { reason: "old-binding-unverified" } as const;
           const facts = [...antigravityCommandCandidates(database, current.binding)].map(
             (candidate) => classify(candidate, current.binding, host, active),
           );
           return { value: consume({ database, facts }) };
         } finally {
-          database.exec("ROLLBACK");
+          if (ownSnapshot) database.exec("ROLLBACK");
         }
       },
       "no-wait",

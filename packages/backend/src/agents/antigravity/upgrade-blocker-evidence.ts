@@ -6,7 +6,7 @@ import {
   managedBindingRowSchema,
   type ManagedBinding,
 } from "../../sessions/managed-binding-record";
-import { withAntigravityUpgradeFacts } from "./upgrade-facts";
+import { withAntigravityUpgradeFacts, type AntigravityUpgradeSnapshot } from "./upgrade-facts";
 import type { UpgradeCommandRow } from "./upgrade-command-candidates";
 import {
   assignedAntigravityBlockerTarget,
@@ -68,10 +68,8 @@ function unavailable(
   return { status: "unavailable", problem, blockers: [], waitFor: [] };
 }
 
-type FactsSnapshot = Parameters<Parameters<typeof withAntigravityUpgradeFacts>[2]>[0];
-
 function inspect(
-  { database, facts }: FactsSnapshot,
+  { database, facts }: AntigravityUpgradeSnapshot,
   binding: ManagedBinding,
   scope: AntigravityUpgradeBlockerScope,
   target?: CandidateTarget,

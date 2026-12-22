@@ -2,6 +2,7 @@ import { traceAntigravityRecoveryBlocker } from "./admission-trace";
 import type { AntigravityRecoveryBlocker } from "../../sessions/antigravity-recovery-evidence";
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import { managedSessionHasUnknownCommands } from "../../managed-ledger";
 import {
   commandBlocker,
   withAntigravityUpgradeFacts,
@@ -104,4 +105,16 @@ export function assertAntigravityUpgradeAdmission(
     started,
   );
   throw new AcpUndispatchedError("control-outcome-unconfirmed");
+}
+
+export function assertAntigravityIdleControl(
+  host: Host,
+  sessionId: string,
+  binding: ManagedBinding | undefined,
+  active?: ActiveControl,
+) {
+  if (binding?.storageScope === "shared-slot")
+    assertAntigravityUpgradeAdmission(host, binding, active);
+  else if (managedSessionHasUnknownCommands(host.dataDir, sessionId))
+    throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }

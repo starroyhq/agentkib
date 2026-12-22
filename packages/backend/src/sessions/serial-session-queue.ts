@@ -65,7 +65,7 @@ import {
 } from "./queue-personal-send";
 import type { ManagedControlRequest } from "./control-admission";
 import { messageText } from "../session-events";
-import { resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
+import { requeueUnwrittenAttempt, resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
 import {
   SCHEDULE_DISPATCH_REFUSED,
   scheduleRejection,
@@ -1006,9 +1006,8 @@ export class SerialSessionQueue {
       if (item?.requestId !== permit.item.requestId || item.deviceId !== permit.item.deviceId)
         return;
       if (item.status !== "claimed" && !(permit.sending && item.status === "pending")) return;
-      item.status = "pending";
       // The old send may have opened a receipt while waiting at native preflight.
-      if (permit.sending) item.requestId = randomUUID();
+      requeueUnwrittenAttempt(item, !!permit.sending);
     });
     this.#permits.delete(id);
   }
@@ -1451,14 +1450,16 @@ export class SerialSessionQueue {
       const held =
         heldByLead && rejection !== "unknown" && reason === REMOTE_ERROR_CODES.delegationPaused;
       this.#store.update(scope.key, (state, database) => {
-        const item = state.work.find(({ requestId }) => requestId === permit.item.requestId);
+        const item = state.work.find(
+          ({ id, requestId, deviceId }) =>
+            id === permit.item.id &&
+            requestId === permit.item.requestId &&
+            deviceId === permit.item.deviceId,
+        );
         if (item && ["claimed", "dispatched"].includes(item.status)) {
           if (rejection === "unknown") item.status = "unknown";
           else if (codex) resetQueuedDispatchAttempt(database, scope.sessionId, item, true);
-          else {
-            item.status = "pending";
-            item.requestId = randomUUID();
-          }
+          else requeueUnwrittenAttempt(item, true);
         }
         if (
           !held &&

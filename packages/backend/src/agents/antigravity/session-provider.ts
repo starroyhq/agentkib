@@ -83,6 +83,7 @@ import { AntigravitySharedBindings } from "./shared-binding";
 import { reconcileAntigravityReceipt } from "./recovery-ledger";
 import { claimAntigravityControl, settleAntigravityControlRefusal } from "./control-command";
 import {
+  assertAntigravityIdleControl,
   assertAntigravityOrdinaryAttachment,
   assertAntigravityUpgradeAdmission,
 } from "./upgrade-work";
@@ -352,7 +353,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     return this.#options.options();
   }
 
-  /** Create with the selected settings and acknowledge after storing the session. */
   async create(value: Record<string, unknown>): Promise<Record<string, unknown>> {
     const request = antigravityCreateSchema.parse(value);
     const fingerprint = createHash("sha256").update(stableJson(value)).digest("hex");
@@ -1128,8 +1128,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId)
       throw new Error("stale-or-disabled-control");
     if (request.operation === "send") await this.#targets.waitForIdleReplay(request.sessionId);
-    if (managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId))
-      throw new Error("control-outcome-unconfirmed");
+    const writesIdleSession = request.operation === "send" || request.operation === "settings";
     const target =
       request.operation === "send"
         ? await this.#targets.lookup(request.sessionId, false, "send")
@@ -1149,9 +1148,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           request.expectedRevision
     )
       throw new Error("stale-or-disabled-control");
-    const writesIdleSession = request.operation === "send" || request.operation === "settings";
-    if (writesIdleSession && target.binding)
-      assertAntigravityUpgradeAdmission(this.host, target.binding);
+    if (writesIdleSession)
+      assertAntigravityIdleControl(this.host, request.sessionId, target.binding);
     if (!before && !writesIdleSession) throw new Error("session-not-running");
     if (
       !before &&
@@ -1287,8 +1285,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           this.#settings.saved(record.nativeId);
         queued?.verify(request.input ?? []);
         beforeNativeDispatch?.();
-        if (record.binding && !originalControl)
-          assertAntigravityUpgradeAdmission(this.host, record.binding, identity);
+        if (!originalControl)
+          assertAntigravityIdleControl(this.host, request.sessionId, record.binding, identity);
       });
       record.controlStarted = true;
       if (!dispatched) dispatchManagedCommand(this.host.dataDir, request.requestId);

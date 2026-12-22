@@ -148,7 +148,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   #controlFlights = new Map<string, { fingerprint: string; result: Promise<unknown> }>();
   readonly #options: AntigravityOptions;
   #leadEndpoint: ((sessionId: string) => Promise<LeadToolRegistration | null>) | undefined;
-  /** Where a Project Agent's worker tools are served (`OrchestrationService.leadTools`). */
   leadEndpoints(
     source: ((sessionId: string) => Promise<LeadToolRegistration | null>) | undefined,
   ): void {
@@ -978,14 +977,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     passiveRead = false,
     originalDatabase: string | null = null,
   ): Promise<AntigravityRunnerRecord> {
-    const {
-      nativeId,
-      workspaceId,
-      workspace,
-      registeredWorkspace,
-      catalogWorkspace,
-      attachmentVersion,
-    } = target;
+    const { nativeId, workspaceId, workspace, attachmentVersion } = target;
     const launchRevision = this.host.launchRevision?.();
     const { binding } = target;
     const shared = binding?.storageScope === "shared-slot";
@@ -1007,7 +999,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const verifyAttachment = () => {
       this.#targets.verifyBinding(sessionId, target);
       if (binding) assertAntigravityUpgradeAdmission(this.host, binding);
-      if (this.host.launchRevision?.() !== launchRevision)
+      if (
+        !this.acpEnabled ||
+        this.#deletion.active(sessionId) ||
+        this.host.launchRevision?.() !== launchRevision
+      )
         throw new AcpUndispatchedError("stale-or-disabled-control");
       const current = this.#dispatchStore.version(nativeId, false, binding, "dispatch-check");
       if (current.cliDatabaseIdentity !== version.cliDatabaseIdentity) {
@@ -1092,9 +1088,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         nativeId,
         workspaceId,
         workspace,
-        registeredWorkspace,
-        catalogWorkspace,
-        binding: target.binding,
+        registeredWorkspace: target.registeredWorkspace,
+        catalogWorkspace: target.catalogWorkspace,
+        binding,
         lease,
         runner,
         leadUrl: leadTools?.url ?? null,

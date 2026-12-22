@@ -88,7 +88,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     const submission = queueFact(result?.queuedSubmission);
     if (!submission) continue;
     const operation = evidence?.operation;
-    // Older native queue acknowledgements have a native item ID and no host-attempt ID.
+    // Compatibility: DSH native queue acknowledgements lack a host attempt ID.
     // DSH cut/transfer is validated against the migration journal before creating host work.
     if (!asId(submission.requestId)) continue;
     const edit = operation === "queue-update";

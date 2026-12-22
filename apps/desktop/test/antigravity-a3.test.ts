@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
+import { prepareAntigravityControlLaunch } from "../../../packages/backend/src/agents/acp/native-launch";
 import { EventEmitter } from "node:events";
+import { copyFileSync, renameSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2946,6 +2948,51 @@ describe("Antigravity A3 over isolated ACP", () => {
       }
     },
   );
+
+  it("checks the proven source again after preparing the target executable", async () => {
+    const { f, settings, replace } = await settingsSourceFixture();
+    await replace();
+    const preparing = Promise.withResolvers<void>();
+    const launch =
+      Promise.withResolvers<Awaited<ReturnType<typeof prepareAntigravityControlLaunch>>>();
+    const prepare = vi.mocked(prepareAntigravityControlLaunch);
+    prepare.mockImplementationOnce(() => {
+      preparing.resolve();
+      return launch.promise;
+    });
+    const pending = settings();
+    try {
+      await Promise.race([
+        preparing.promise,
+        pending.then(() => {
+          throw new Error("fixture never reached target launch preparation");
+        }),
+      ]);
+      expect(f.wire).toEqual(queryFrames);
+      await replace();
+    } finally {
+      launch.resolve({} as Awaited<ReturnType<typeof prepareAntigravityControlLaunch>>);
+    }
+    expect(await pending).toMatchObject({ available: false, reason: "session-open-elsewhere" });
+    expect(f.wire).toEqual(queryFrames);
+  });
+
+  it("rechecks the physical source before each restored setting on an unbound target", async () => {
+    const { f, settings, nativeId, replace } = await settingsSourceFixture();
+    await replace();
+    // Use real file identities for the directory and replace the file synchronously between frames.
+    const file = join(f.root, ".gemini", "antigravity-cli", "conversations", nativeId + ".db");
+    f.setConfigureBehavior((id) => {
+      if (id !== "model") return;
+      return () => {
+        renameSync(file, file + ".old");
+        copyFileSync(file + ".old", file);
+      };
+    });
+    const result = await settings();
+    expect(result).toMatchObject({ available: false, reason: "session-open-elsewhere" });
+    expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 4)]);
+  });
 
   it.each(["warm", "cold with target", "cold with empty directory", "cold without hint"] as const)(
     "observes worker settings without starting ACP: %s",

@@ -364,6 +364,25 @@ export class AntigravityTargets {
     throw new AcpUndispatchedError("session-unavailable");
   }
 
+  async joinAttachment(
+    sessionId: string,
+    target: LookupTarget,
+    pending: Promise<AntigravityRunnerRecord>,
+  ) {
+    const record = await pending;
+    if (target.binding || !target.attachmentVersion) return record;
+    this.verifyBinding(sessionId, target);
+    const current = this.checks.checkTrajectory(target.nativeId, target.binding, "dispatch-check");
+    const identity = target.attachmentVersion?.cliDatabaseIdentity;
+    if (
+      !identity ||
+      identity !== current.cliDatabaseIdentity ||
+      identity !== record.idleCliVersion.cliDatabaseIdentity
+    )
+      throw new AcpUndispatchedError("session-open-elsewhere");
+    return record;
+  }
+
   captureWorkerQueueBinding(sessionId: string, workspaceId: string) {
     try {
       const binding = this.#managedBinding(sessionId);
@@ -563,7 +582,7 @@ export class AntigravityTargets {
       throw new Error("session-read-only");
     if (resolved.native.sidechain) throw new Error("auxiliary-session-not-controllable");
     const nativeId = resolved.native.native_ref;
-    const workspace = canonicalize(resolved.workspace);
+    const workspace = canonicalize(resolved.native.cwd ?? resolved.workspace);
     const workspaceId = summary.workspace_id;
     if (!within(workspace, registeredWorkspace)) throw new Error("session-workspace-mismatch");
     const target = {
@@ -649,49 +668,25 @@ export class AntigravityTargets {
 
   async observeSettings(sessionId: string) {
     const check = "initial-live";
-    const summary = this.host.store.sessions.get(sessionId);
+    const resident = this.checks.runner(sessionId);
+    if (!resident || !this.checks.enabled()) return;
+    await this.checks.checkWritable(resident.binding, check);
     if (
       !this.checks.enabled() ||
-      summary?.agent !== "antigravity" ||
-      summary.availability !== "readable"
+      this.checks.runner(sessionId) !== resident ||
+      resident.launchRevision !== this.host.launchRevision?.()
     )
       return;
-    const binding = this.#managedBinding(sessionId, check);
-    const resident = this.checks.runner(sessionId);
-    const hint = this.host.store.sessions.nativeRefHint(sessionId);
-    const nativeId = binding?.nativeId ?? hint ?? resident?.nativeId;
-    if (!nativeId || this.host.sessions.antigravityIsAppIdeReference(nativeId)) return;
-    const registeredWorkspace = this.#registeredWorkspace(summary.workspace_id, check);
-    const target = binding
-      ? this.#boundTarget(binding, check)
-      : (resident ?? {
-          nativeId,
-          workspaceId: summary.workspace_id,
-          workspace: this.catalogWorkspace(sessionId) ?? registeredWorkspace,
-          registeredWorkspace,
-          catalogWorkspace: this.catalogWorkspace(sessionId),
-        });
-    await this.checks.checkWritable(binding, check);
-    if (!this.checks.enabled()) return;
-    this.verifyBinding(sessionId, target, check);
+    this.verifyBinding(sessionId, resident, check);
+    const { nativeId, binding } = resident;
     const version = this.checks.checkTrajectory(nativeId, binding, check);
-    if (
-      resident &&
-      this.checks.runner(sessionId) === resident &&
-      resident.launchRevision === this.host.launchRevision?.() &&
-      version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity
-    ) {
-      const runner = readableRunner(resident, target);
-      if (runner) return { nativeId, runner };
-    }
-    // Saved values alone do not carry a physical source through a cold attach.
-    if (resident?.idleCliVersion.cliDatabaseIdentity === version.cliDatabaseIdentity)
-      return { nativeId };
+    if (version.cliDatabaseIdentity !== resident.idleCliVersion.cliDatabaseIdentity) return;
+    return readableRunner(resident, resident);
   }
 
   async readSettings(
     sessionId: string,
-    connect: (target?: LookupTarget) => Promise<AntigravityRunnerRecord>,
+    connect: (target: LookupTarget) => Promise<AntigravityRunnerRecord>,
   ) {
     const read = (target: LookupTarget) => {
       const resident = target.residentRead;

@@ -333,10 +333,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   }
 
   async workerSettingsObservation(sessionId: string): Promise<Record<string, unknown>> {
-    const observed = await this.#targets.observeSettings(sessionId).catch(() => undefined);
-    if (observed?.runner) return projectAntigravitySettings(observed.runner);
-    const saved = observed && this.#settings.saved(observed.nativeId);
-    return { available: false, selected: { model: saved?.model, effort: saved?.thought_level } };
+    const runner = await this.#targets.observeSettings(sessionId).catch(() => undefined);
+    return runner ? projectAntigravitySettings(runner) : { available: false };
   }
 
   /**
@@ -916,7 +914,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (current.status !== "idle" || (sameDatabase && !reloadForTurn)) return cached;
     }
     const pending = this.#attachments.pending(sessionId);
-    if (pending && !this.#deletion.active(sessionId)) return pending;
+    if (pending && !this.#deletion.active(sessionId))
+      return this.#targets.joinAttachment(sessionId, target, pending);
     if (
       target.binding?.storageScope === "shared-slot" &&
       passiveRead &&
@@ -924,7 +923,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       database() !== cached.idleCliVersion.cliDatabaseIdentity
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
-    if (this.#deletion.active(sessionId)) throw new AcpUndispatchedError("session-busy");
     const launchRevision = this.host.launchRevision?.();
     const source = cached?.idleCliVersion.cliDatabaseIdentity ?? null;
     if (target.binding?.storageScope === "shared-slot" && source !== null) {
@@ -1006,13 +1004,16 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       assertAntigravityOrdinaryAttachment(this.host, binding, identity, send && !passiveRead);
     };
     authorizeAttachment();
-    const verifyAttachment = () => {
+    const verifyAttachment = (verifyVersion?: true) => {
       this.#targets.verifyBinding(sessionId, target);
       if (binding) assertAntigravityUpgradeAdmission(this.host, binding);
       if (this.host.launchRevision?.() !== launchRevision)
         throw new AcpUndispatchedError("stale-or-disabled-control");
       const current = this.#dispatchStore.version(nativeId, false, binding, "dispatch-check");
-      if (current.cliDatabaseIdentity !== version.cliDatabaseIdentity) {
+      if (
+        current.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
+        (verifyVersion && current.cli !== version.cli)
+      ) {
         traceAntigravityStoreCheck(version, current, "dispatch-check");
         throw new AcpUndispatchedError("session-open-elsewhere");
       }
@@ -1056,8 +1057,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               if (attachmentAuthority) assertAntigravityBeforeWrite(attachmentAuthority);
             }
           : undefined,
-        beforeNativeStart: !binding && attachmentVersion ? verifyAttachment : undefined,
-        verifyManagedWrite: binding ? verifyManagedWrite : attachmentVersion && verifyAttachment,
+        beforeNativeStart: !binding && attachmentVersion ? () => verifyAttachment(true) : undefined,
+        verifyManagedWrite: binding
+          ? verifyManagedWrite
+          : attachmentVersion && (() => verifyAttachment()),
         canRetireForLogin: () =>
           this.#attachments.get(sessionId) === record &&
           record !== undefined &&

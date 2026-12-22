@@ -9484,14 +9484,21 @@ describe("Codex automatic CLI continuation", () => {
     expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
       status: "unknown",
     });
-    const [live, capabilities] = await Promise.all([
-      f.live(),
+    const readCapabilities = () =>
       f.web.managedQuery({
         operation: "capabilities",
         sessionId: f.summary.id,
         experimentalEnabled: true,
-      }),
-    ]);
+      });
+    expect(await readCapabilities()).toMatchObject({
+      features: { send: { available: false }, settings: { available: false } },
+    });
+    expect(f.requests.filter(({ method }) => method === "thread/read")).toEqual([]);
+    expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+      status: "unknown",
+    });
+    const live = await f.live();
+    const capabilities = await readCapabilities();
     expect(live).toMatchObject({ sendEnabled: true, executionLocation: null });
     expect(capabilities).toMatchObject({
       features: { send: { available: true }, settings: { available: true } },
@@ -9537,18 +9544,25 @@ describe("Codex automatic CLI continuation", () => {
         PATH: f.bin,
       });
       cleanups.push(() => restarted.closeAsync());
-      const [live, capabilities] = await Promise.all([
-        restarted.request({
-          operation: "live",
-          sessionId: f.summary.id,
-          experimentalEnabled: true,
-        }),
+      const readCapabilities = () =>
         restarted.managedQuery({
           operation: "capabilities",
           sessionId: f.summary.id,
           experimentalEnabled: true,
-        }),
-      ]);
+        });
+      expect(await readCapabilities()).toMatchObject({
+        features: { send: { available: false }, settings: { available: false } },
+      });
+      expect(f.requests.slice(readStart)).toEqual([]);
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "unknown",
+      });
+      const live = await restarted.request({
+        operation: "live",
+        sessionId: f.summary.id,
+        experimentalEnabled: true,
+      });
+      const capabilities = await readCapabilities();
       expect(live).toMatchObject({
         executionLocation: null,
         sendEnabled: matches,

@@ -506,6 +506,14 @@ export function recoverClaudeScheduleBoot(
   state.revision++;
 }
 
+/** Project the restart hold on a detached queue state without claiming its generation. */
+export function projectClaudeScheduleRestart(state: ClaudeHostState, bootId: string): void {
+  const { bootId: storedBoot, revision } = state;
+  recoverClaudeScheduleBoot(state, bootId, () => false, true);
+  state.bootId = storedBoot;
+  state.revision = revision;
+}
+
 export function claudeScheduleQuitPaused(state: ClaudeHostState): boolean {
   return state.paused && state.reason !== null && bootPauseReasons.has(state.reason);
 }

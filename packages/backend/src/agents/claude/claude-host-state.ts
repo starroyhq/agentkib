@@ -71,6 +71,7 @@ import {
   clearObservedClaudeSchedulePause,
   normalizeClaudeScheduleStop,
   normalizeSchedulePause,
+  projectClaudeScheduleRestart,
   recoverClaudeScheduleBoot,
   retireLegacyArchive,
   retireScheduleWork,
@@ -578,7 +579,7 @@ export class ClaudeHostStateStore {
     queueReadFactsChanged(this.dataDir, "queue", [this.scheduling.workerSessionId?.(id) ?? id]);
 
   /** Catalog readers must not take over another process's recovery generation. */
-  peek(sessionId: string, mode?: "no-wait"): ClaudeHostState | null {
+  peek(sessionId: string, mode?: "no-wait", projectRestart = false): ClaudeHostState | null {
     const read = (database: DatabaseSync) => {
       const state = peekClaudeHostState(database, sessionId);
       if (state) {
@@ -588,6 +589,7 @@ export class ClaudeHostStateStore {
           this.scheduling.requireQueueConfirmation,
           this.scheduling.turnMayHitLimit?.(sessionId),
         );
+        if (projectRestart) projectClaudeScheduleRestart(state, this.bootId);
       }
       return state;
     };

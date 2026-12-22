@@ -518,7 +518,7 @@ export class SerialSessionQueue {
     const scope = this.scope(sessionId);
     const readable = !!scope && live.status !== "unsupported";
     const state =
-      scope && (this.codex ? this.#store.peek(scope.key, "no-wait") : this.#state(scope));
+      scope && (this.codex ? this.#store.peek(scope.key, "no-wait", true) : this.#state(scope));
     const mayControl = readable && experimentalEnabled;
     const writable = mayControl && (!this.codex || !state || state.bootId === this.bootId);
     const kinds =
@@ -559,7 +559,7 @@ export class SerialSessionQueue {
   }
 
   list(sessionId: string, limit = 100, scope = this.#requireScope(sessionId)) {
-    const state = this.codex ? this.#store.peek(scope.key, "no-wait") : this.#state(scope);
+    const state = this.codex ? this.#store.peek(scope.key, "no-wait", true) : this.#state(scope);
     const codex = this.codex !== undefined;
     const stale = !!(codex && state && state.bootId !== this.bootId);
     const structured = codex || structuredQueueOptions[scope.agent] !== undefined;

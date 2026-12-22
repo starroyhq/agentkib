@@ -32,7 +32,7 @@ import { DevinManagedRunner } from "../../../packages/backend/src/agents/devin/d
 import { DevinRoleLogin } from "../../../packages/backend/src/agents/devin/devin-role-login";
 import { DEVIN_USAGE_TIMEOUT_MS } from "../../../packages/backend/src/agents/devin/devin-usage";
 import { DevinWorkspaceTrust } from "../../../packages/backend/src/agents/devin/devin-workspace-trust";
-import type { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
+import { DevinSessionProvider } from "../../../packages/backend/src/agents/devin/session-provider";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
 import { ACP_INLINE_ATTACHMENT_LIMIT } from "../../../packages/backend/src/acp-prompt-attachments";
 import { Commands } from "../../../packages/backend/src/commands";
@@ -67,6 +67,8 @@ import {
   type WorkerRestartRequest,
 } from "../../../packages/backend/src/orchestration-service";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { ScopeVersions } from "../../../packages/backend/src/scope-versions";
+import { watchScopeTarget } from "../../../packages/backend/src/sessions/scope-target-watch";
 import type { ConversationEvent } from "../../../packages/backend/src/session-events";
 import { SessionSentAttachments } from "../../../packages/backend/src/session-sent-attachments";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
@@ -134,11 +136,13 @@ function fixture(
     catalogChanged,
     observeEvent,
     serialLeadReports,
+    scopeVersions,
   }: {
     sessionGone?: (sessionId: string) => Promise<void>;
     catalogChanged?: () => void;
     observeEvent?: (event: Event) => void;
     serialLeadReports?: () => OrchestrationService["serialLeadReports"] | undefined;
+    scopeVersions?: ScopeVersions;
   } = {},
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-devin-web-")));
@@ -359,7 +363,9 @@ process.on("SIGHUP", () => process.exit(0));
     writeFileSync(path.join(bin, "models.json"), JSON.stringify({ families }));
   const log = (name: string) =>
     existsSync(path.join(bin, name)) ? readFileSync(path.join(bin, name), "utf8") : "";
-  const store = new BackendStore(path.join(root, "agentkib.db"));
+  const store = new BackendStore(path.join(root, "agentkib.db"), {
+    onSessionAttributionChanged: scopeVersions?.attributionChanged,
+  });
   cleanups.push(() => store.close());
   store.sql.run(
     "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
@@ -1600,6 +1606,158 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
     expect(f.log("prompts.log").trim().split("\n")).toEqual(["Already running"]);
     expect(await f.control("queue-resume")).toMatchObject({ accepted: true });
   }, 15_000);
+
+  it.each(["send", "send with queue", "queue-add"] as const)(
+    "checks the current binding before a Devin %s changes the queue or sends a prompt",
+    async (action) => {
+      const versions = new ScopeVersions(() => {});
+      const f = fixture(undefined, { scopeVersions: versions });
+      const other = path.join(f.root, "other-workspace");
+      mkdirSync(other);
+      f.store.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,'healthy',0)",
+        "other-workspace",
+        other,
+        "Other workspace",
+      );
+      const { native } = await f.readers.resolve(f.id);
+      const moveAwayAndBack = () => {
+        f.store.sessions.sync("other-workspace", "devin", [native]);
+        expect(f.store.sessions.get(f.id)?.workspace_id).toBe("other-workspace");
+        f.store.sessions.sync("workspace", "devin", [native]);
+        expect(f.store.sessions.get(f.id)?.workspace_id).toBe("workspace");
+      };
+      if (action === "send with queue") await f.control("queue-pause");
+      const live = await f.live();
+      const guarded = () => {
+        const watch = watchScopeTarget(
+          versions,
+          f.store,
+          f.root,
+          () => f.workspace,
+          {
+            requested: f.id,
+            canonical: f.id,
+            agent: "devin",
+            workspaceId: "workspace",
+            registered: true,
+          },
+          native.native_ref,
+          () => null,
+        );
+        cleanups.push(watch.release);
+        const request = {
+          operation: action === "queue-add" ? action : "send",
+          sessionId: f.id,
+          requestId: randomUUID(),
+          deviceId: "phone",
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          text: "Only send to the original workspace",
+          ...(action === "send with queue" && { allowQueue: true }),
+        };
+        const check = vi.fn(() => {
+          if (!watch.current()) throw new Error("binding-changed");
+        });
+        const attempt = f.web.managedControl(request, false, { beforePersonSend: check });
+        return { attempt, check };
+      };
+      if (action === "send") {
+        const prompt = AntigravityAcp.prototype.prompt;
+        vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(function (
+          this: AntigravityAcp,
+          ...args
+        ) {
+          moveAwayAndBack();
+          return prompt.apply(this, args);
+        });
+      } else {
+        const readLive = DevinSessionProvider.prototype.live;
+        vi.spyOn(DevinSessionProvider.prototype, "live").mockImplementationOnce(
+          async function (this: DevinSessionProvider, sessionId) {
+            const snapshot = await readLive.call(this, sessionId);
+            moveAwayAndBack();
+            return snapshot;
+          },
+        );
+      }
+      const refused = guarded();
+      if (action === "send") {
+        await expect(refused.attempt).resolves.toMatchObject({
+          accepted: false,
+          reason: "binding-changed",
+          controlOutcome: "not-dispatched",
+        });
+      } else {
+        await expect(refused.attempt).rejects.toThrow("binding-changed");
+      }
+      expect(refused.check).toHaveBeenCalledOnce();
+      const queue = () => f.web.managedQueueList({ operation: "queue-list", sessionId: f.id });
+      expect(await queue()).toMatchObject({ data: [] });
+      expect(f.log("prompts.log")).toBe("");
+
+      if (action === "send") {
+        await runTurn(f, () => guarded().attempt);
+        expect(f.log("prompts.log")).toBe("Only send to the original workspace\n");
+        expect(await queue()).toMatchObject({ data: [] });
+      } else {
+        const accepted = guarded();
+        await expect(accepted.attempt).resolves.toMatchObject({ accepted: true });
+        expect(accepted.check).toHaveBeenCalledOnce();
+        expect(await queue()).toMatchObject({
+          data: [{ text: "Only send to the original workspace" }],
+        });
+        expect(f.log("prompts.log")).toBe("");
+      }
+    },
+  );
+
+  it.each(["codex", "claude-code"] as const)(
+    "refuses beforePersonSend on non-ACP %s sessions without dispatching to the provider",
+    async (agent) => {
+      const f = fixture();
+      expect(await f.live()).not.toHaveProperty("sendScope");
+      f.store.sessions.sync("workspace", agent, [
+        {
+          native_ref: `${agent}-non-acp`,
+          agent,
+          title: `Non-ACP ${agent} session`,
+          origin: "interactive",
+          created_at: "2026-11-16T00:00:00.000Z",
+          updated_at: "2026-11-16T00:00:00.000Z",
+          message_count: null,
+          git_branch: null,
+          archived: false,
+          sidechain: false,
+          availability: "readable",
+        },
+      ]);
+      const sessionId = f.store.sessions.id(agent, `${agent}-non-acp`);
+      const providerControl = vi
+        .spyOn(f.web.sessionProviders.require(agent), "control")
+        .mockResolvedValue({ accepted: true } as never);
+      const check = vi.fn();
+      await expect(
+        f.web.managedControl(
+          {
+            operation: "send",
+            sessionId,
+            requestId: randomUUID(),
+            deviceId: "phone",
+            runtimeBootId: "fixture-boot",
+            expectedRevision: 0,
+            experimentalEnabled: true,
+            text: "Must not silently drop beforePersonSend",
+          },
+          false,
+          { beforePersonSend: check },
+        ),
+      ).rejects.toThrow("runtime_unavailable");
+      expect(providerControl).not.toHaveBeenCalled();
+      expect(check).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["idle backlog", "paused queue", "running turn"])(
     "queues a negotiated Devin send once with its original receipt (%s)",

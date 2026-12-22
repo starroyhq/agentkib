@@ -24,6 +24,7 @@ import {
   ACP_SEND_QUEUE_CAPABILITY,
   REMOTE_CAPABILITIES,
   REMOTE_FEATURE_VERSIONS,
+  SESSION_SEND_SCOPE_CAPABILITY,
 } from "@agentkib/runtime-protocol";
 import { ClaudeHostScheduler, type ClaudeScheduledSession } from "./claude-scheduler";
 import { CLAUDE_LOCAL_OWNER } from "./local-claude";
@@ -45,6 +46,11 @@ const providers = [
 ] as const;
 const lanAddress = "192.168.20.10";
 const claudeQueueAppendScope = "a".repeat(64);
+const sendScope = {
+  workspaceId: "allowed",
+  runtimeBootId: "fixture-runtime",
+  bindingId: "fixture-binding",
+};
 type ProviderCase = (typeof providers)[number];
 type ResponseBody = {
   bootId?: string;
@@ -86,6 +92,8 @@ async function fixture({
   onSettingsRead,
   onAcpCapabilityRead,
   onSendWait,
+  sendScopeSupported,
+  readReceipt,
   onDispatch,
   liveObservation,
   claudeQueueRefusal,
@@ -117,6 +125,8 @@ async function fixture({
   onSettingsRead?: () => Promise<void>;
   onAcpCapabilityRead?: () => Promise<void>;
   onSendWait?: (input: HostSessionRequest["host"]["request"]) => Promise<void>;
+  sendScopeSupported?: boolean;
+  readReceipt?: (requestId: string, deviceId: string) => Record<string, unknown> | undefined;
   onDispatch?: (
     input: HostSessionRequest["host"]["request"],
   ) => Promise<Record<string, unknown> | void> | undefined;
@@ -149,6 +159,7 @@ async function fixture({
     })),
   );
   const hostDispatches: HostSessionRequest["host"][] = [];
+  const hostWaits: HostSessionRequest["host"][] = [];
   let settingsReads = 0;
   let acpCapabilityReads = 0;
   const queues = new Map<string, Record<string, unknown>[]>();
@@ -167,14 +178,15 @@ async function fixture({
     sharedControl,
     enableSerialSessionScheduler: !!scheduler,
     traceRequest,
-    ...((onSendWait || acpSendQueue) && {
+    ...((onSendWait || acpSendQueue || sendScopeSupported !== undefined) && {
       scopeRuntime: () => ({
-        boot: "fixture-runtime",
+        boot: sendScopeSupported !== undefined ? "fixture-host-scope" : "fixture-runtime",
         capabilities: [
           ...(onSendWait ? [CLAUDE_SEND_ADMISSION_PHASES] : []),
           ...(acpSendQueue
             ? [REMOTE_CAPABILITIES.access.sendQueueVersion, ACP_SEND_QUEUE_CAPABILITY]
             : []),
+          ...(sendScopeSupported ? [SESSION_SEND_SCOPE_CAPABILITY] : []),
         ],
       }),
     }),
@@ -186,6 +198,8 @@ async function fixture({
     verifiedDevinManaged: true,
     verifiedAntigravityManaged: true,
     receiptRequest: async ({ requestId, deviceId }) => {
+      const provided = readReceipt?.(requestId, deviceId);
+      if (provided) return provided;
       const receipt = queueReceipts.get(requestId);
       if (!receipt || receipt.deviceId !== deviceId) return { found: false, requestId };
       return {
@@ -203,8 +217,25 @@ async function fixture({
     sessionRequest: async ({ host }) => {
       const input = host.request;
       if (host.claudeSendPhase === "wait") {
+        hostWaits.push(host);
         await onSendWait?.(input);
-        return { ready: true, grant: "0:0" };
+        const result = { ready: true, grant: "0:0" };
+        if (!host.scope) return result;
+        return {
+          scope: {
+            boot: "fixture-host-scope",
+            registry: 1,
+            attribution: 1,
+            session: {
+              requested: input.sessionId,
+              canonical: input.sessionId,
+              agent: "claude-code",
+              workspaceId: "allowed",
+              registered: true,
+            },
+          },
+          result,
+        };
       }
       if (input.operation === "catalog") return { sessions, workspaces };
       if (input.operation === "catalog-scope")
@@ -286,6 +317,9 @@ async function fixture({
           sendEnabled: true,
           ...(session.executionMode === "devin-print" &&
             devinSettings && { status: "running", sendEnabled: false, turnId: "devin-turn" }),
+          ...(sendScopeSupported && {
+            sendScope: { ...sendScope, workspaceId: session.workspace_id },
+          }),
           ...liveObservation?.(),
           ...(session.executionMode === "claude-managed" && {
             executionLocation: "agentkib",
@@ -309,6 +343,27 @@ async function fixture({
       hostDispatches.push(host);
       const directed = await onDispatch?.(input);
       if (directed !== undefined) return directed;
+      if (host.scope && input.expectedSendScope !== undefined)
+        return {
+          scope: {
+            boot: "fixture-host-scope",
+            registry: 1,
+            attribution: 1,
+            session: {
+              requested: session.id,
+              canonical: session.id,
+              agent: session.agent,
+              workspaceId: session.workspace_id,
+              registered: true,
+            },
+          },
+          result: {
+            accepted: true,
+            requestId: input.requestId,
+            sessionId: session.id,
+            runtimeBootId: input.runtimeBootId,
+          },
+        };
       if (
         session.executionMode === "claude-managed" &&
         input.operation === "queue-add" &&
@@ -494,6 +549,7 @@ async function fixture({
     service,
     sharedControl,
     hostDispatches,
+    hostWaits,
     queues,
     pausedQueues,
     queueReads,
@@ -1441,6 +1497,445 @@ describe("host session-control admission by provider and device", () => {
   });
 
   const stale = { status: 409, body: { error: "stale_state", controlOutcome: "not-dispatched" } };
+
+  it.each(["desktop", "paired", "claude-direct"] as const)(
+    "forwards the click send scope and host authorization through %s",
+    async (entry) => {
+      const host = await fixture({ sendScopeSupported: true });
+      const sessionId = entry === "claude-direct" ? "claude-code:allowed" : "devin:allowed";
+      const expectedSendScope = { ...sendScope };
+      const content = { sessionId, expectedSendScope, requestId: randomUUID(), text: "scope" };
+      const desktopGrant = { workspaces: "registered", expect: { workspaceId: "allowed" } };
+      let result: unknown;
+      if (entry === "claude-direct") {
+        result = await host.service.localClaude({
+          ...content,
+          operation: "send",
+          expectedRevision: 4,
+        });
+        expect(result).toMatchObject({ accepted: true });
+      } else if (entry === "paired") {
+        const device = await host.device("restricted");
+        result = await device.control(providers[3], "allowed", "send", "/send", content);
+        expect(result).toMatchObject({ status: 200, body: { accepted: true } });
+      } else {
+        result = await host.service.localRequest("/managed/action", {
+          ...content,
+          operation: "queue-add",
+          bootId: host.service.bootId,
+          expectedRevision: 4,
+        });
+        expect(result).toMatchObject({ status: 200, body: { accepted: true } });
+      }
+      expect(host.hostDispatches).toEqual([
+        expect.objectContaining({
+          scope: entry === "paired" ? { ...desktopGrant, workspaces: ["allowed"] } : desktopGrant,
+          request: expect.objectContaining({ sessionId, expectedSendScope }),
+        }),
+      ]);
+    },
+  );
+
+  it.each(["desktop", "paired"] as const)(
+    "carries the same click scope through the Claude wait and final dispatch from %s",
+    async (entry) => {
+      const host = await fixture({
+        sendScopeSupported: true,
+        claudeLive: { sendAdmissionVersion: 1, sendClaimSequence: 0 },
+        onSendWait: async () => {},
+      });
+      const requestId = randomUUID();
+      const expectedSendScope = { ...sendScope };
+      if (entry === "desktop") {
+        expect(
+          await host.service.localClaude({
+            operation: "send",
+            sessionId: "claude-code:allowed",
+            expectedRevision: 4,
+            requestId,
+            text: "Scoped after Claude wait",
+            expectedSendScope,
+          }),
+        ).toMatchObject({ accepted: true });
+      } else {
+        const device = await host.device("full");
+        expect(
+          await device.control(providers[1], "allowed", "send", undefined, {
+            requestId,
+            expectedSendScope,
+          }),
+        ).toMatchObject({ status: 200, body: { accepted: true } });
+      }
+      expect(host.hostWaits).toHaveLength(1);
+      expect(host.hostDispatches).toHaveLength(1);
+      expect(host.hostWaits[0]).toMatchObject({
+        claudeSendPhase: "wait",
+        scope: { workspaces: "registered", expect: { workspaceId: "allowed" } },
+        request: { operation: "send", requestId, expectedSendScope },
+      });
+      expect(host.hostDispatches[0]).toMatchObject({
+        claudeSendPhase: { grant: "0:0" },
+        scope: host.hostWaits[0].scope!,
+        request: { operation: "send", requestId, expectedSendScope },
+      });
+    },
+  );
+
+  it("refuses a pinned send before dispatch when the runtime does not negotiate it", async () => {
+    const host = await fixture({
+      sendScopeSupported: false,
+      // Provide live sendScope so refusal must come from the handshake capability gate.
+      liveObservation: () => ({ sendScope }),
+    });
+    const device = await host.device("full");
+    expect(
+      await device.control(providers[3], "allowed", "send", "/send", {
+        expectedSendScope: sendScope,
+      }),
+    ).toMatchObject({
+      status: 503,
+      body: { error: "runtime_unavailable", controlOutcome: "not-dispatched" },
+    });
+    expect(host.hostDispatches).toEqual([]);
+    expect(await device.control(providers[3], "allowed", "send")).toMatchObject({
+      status: 200,
+      body: { accepted: true },
+    });
+  });
+
+  it("refuses a pinned send before dispatch when the live snapshot omits sendScope", async () => {
+    const host = await fixture({
+      sendScopeSupported: true,
+      liveObservation: () => ({ sendScope: undefined }),
+    });
+    const device = await host.device("full");
+    expect(
+      await device.control(providers[3], "allowed", "send", "/send", {
+        expectedSendScope: sendScope,
+      }),
+    ).toMatchObject({
+      status: 503,
+      body: { error: "runtime_unavailable", controlOutcome: "not-dispatched" },
+    });
+    expect(host.hostDispatches).toEqual([]);
+  });
+
+  it("does not advertise sendScopeVersion on /access even when the runtime supports it", async () => {
+    const host = await fixture({ sendScopeSupported: true });
+    const device = await host.device("full");
+    const paired = await device.http("/access");
+    const local = await host.service.localRequest("/access");
+    expect(paired.status).toBe(200);
+    expect(paired.body).not.toHaveProperty(REMOTE_CAPABILITIES.access.sendScopeVersion);
+    expect(local.status).toBe(200);
+    expect(local.body).not.toHaveProperty(REMOTE_CAPABILITIES.access.sendScopeVersion);
+  });
+
+  it.each(["epoch", "reader-scope"] as const)(
+    "refuses claiming a pinned send when authorization changes before claim (%s)",
+    async (change) => {
+      let readerScope = "local";
+      let service!: WebAccessService;
+      const host = await fixture({
+        sendScopeSupported: true,
+        liveObservation: () => {
+          if (change === "epoch") service.serviceGrantEpoch += 1;
+          else readerScope = "account:other";
+          return {};
+        },
+      });
+      service = host.service;
+      if (change === "reader-scope")
+        vi.spyOn(service, "readerScope").mockImplementation(() => readerScope);
+      const device = await host.device("full");
+      expect(
+        await device.control(providers[3], "allowed", "send", "/send", {
+          expectedSendScope: sendScope,
+        }),
+      ).toMatchObject({
+        status: 409,
+        body: { error: "access_changed", controlOutcome: "not-dispatched" },
+      });
+      expect(host.hostDispatches).toEqual([]);
+    },
+  );
+
+  it("refuses claiming a pinned send when a restricted device loses workspace access before claim", async () => {
+    const host = await fixture({ sendScopeSupported: true });
+    const device = await host.device("restricted");
+    const checkSnapshot = host.service.controlsEnabledForSnapshot.bind(host.service);
+    vi.spyOn(host.service, "controlsEnabledForSnapshot").mockImplementationOnce(async (...args) => {
+      const allowed = await checkSnapshot(...args);
+      host.service.config.allowedWorkspaceIds = ["other"];
+      return allowed;
+    });
+    expect(
+      await device.control(providers[3], "allowed", "send", "/send", {
+        expectedSendScope: sendScope,
+      }),
+    ).toMatchObject({
+      status: 403,
+      body: { error: "workspace_not_authorized", controlOutcome: "not-dispatched" },
+    });
+    expect(host.hostDispatches).toEqual([]);
+  });
+
+  it.each([null, { ...sendScope, extra: true }, { ...sendScope, bindingId: "" }])(
+    "rejects malformed expectedSendScope %j without dispatch",
+    async (value) => {
+      const host = await fixture({ sendScopeSupported: true });
+      const device = await host.device("restricted");
+      expect(
+        await device.control(providers[3], "allowed", "send", "/send", {
+          expectedSendScope: value,
+        }),
+      ).toMatchObject({ status: 400, body: { controlOutcome: "not-dispatched" } });
+      expect(host.hostDispatches).toEqual([]);
+    },
+  );
+
+  it.each([
+    { field: "bindingId", expected: "binding-changed" },
+    { field: "runtimeBootId", expected: "runtime-restarted" },
+  ] as const)(
+    "refuses an obsolete scope with the original reason: $field",
+    async ({ field, expected }) => {
+      const host = await fixture({ sendScopeSupported: true });
+      const device = await host.device("full");
+      expect(
+        await device.control(providers[3], "allowed", "send", "/send", {
+          expectedSendScope: { ...sendScope, [field]: "old" },
+        }),
+      ).toMatchObject({
+        status: 409,
+        body: { error: "stale_state", reason: expected, controlOutcome: "not-dispatched" },
+      });
+      expect(host.hostDispatches).toEqual([]);
+    },
+  );
+
+  it.each(["send", "queue-add"] as const)(
+    "replays a %s receipt in its original workspace after the current session has moved",
+    async (operation) => {
+      const requestId = randomUUID();
+      let known: Record<string, unknown> | undefined;
+      let deviceId: string | undefined;
+      const host = await fixture({
+        sendScopeSupported: true,
+        readReceipt: (id, owner) => (id === requestId && owner === deviceId ? known : undefined),
+      });
+      const device = await host.device("restricted");
+      deviceId = device.id;
+      const provider = providers[3];
+      const route = operation === "send" ? "/send" : "/managed/action";
+      const body = { requestId, expectedSendScope: sendScope };
+      const first = await device.control(provider, "allowed", operation, route, body);
+      expect(first).toMatchObject({ status: 200, body: { accepted: true } });
+      const { publicInputHash, sessionId } = host.hostDispatches[0].request;
+      expect(publicInputHash).toMatch(/^[a-f0-9]{64}$/);
+      known = {
+        found: true,
+        requestId,
+        sessionId,
+        operation,
+        publicInputHash,
+        executionMode: provider.executionMode,
+        workspaceId: "allowed",
+        runtimeBootId: sendScope.runtimeBootId,
+        status: "accepted",
+        ack: first.body,
+      };
+      host.moveSession(String(sessionId), "other");
+      expect(await device.control(provider, "allowed", operation, route, body)).toEqual(first);
+      expect(
+        await device.control(provider, "allowed", operation, route, {
+          ...body,
+          expectedSendScope: { ...sendScope, bindingId: "changed" },
+        }),
+      ).toMatchObject({ status: 409, body: { error: "request_id_conflict" } });
+      expect(host.hostDispatches).toHaveLength(1);
+    },
+  );
+
+  it("returns outcome_unknown instead of replaying an accepted scoped receipt with an uncorrelated ack", async () => {
+    const requestId = randomUUID();
+    let known: Record<string, unknown> | undefined;
+    let deviceId: string | undefined;
+    const host = await fixture({
+      sendScopeSupported: true,
+      readReceipt: (id, owner) => (id === requestId && owner === deviceId ? known : undefined),
+    });
+    const device = await host.device("restricted");
+    deviceId = device.id;
+    const provider = providers[3];
+    const body = { requestId, expectedSendScope: sendScope };
+    const first = await device.control(provider, "allowed", "send", "/send", body);
+    expect(first).toMatchObject({ status: 200, body: { accepted: true } });
+    const { publicInputHash, sessionId } = host.hostDispatches[0].request;
+    known = {
+      found: true,
+      requestId,
+      sessionId,
+      operation: "send",
+      publicInputHash,
+      executionMode: provider.executionMode,
+      workspaceId: "allowed",
+      runtimeBootId: sendScope.runtimeBootId,
+      status: "accepted",
+      ack: {
+        accepted: true,
+        requestId,
+        sessionId,
+        runtimeBootId: "other-runtime",
+      },
+    };
+    expect(await device.control(provider, "allowed", "send", "/send", body)).toMatchObject({
+      body: { error: "outcome_unknown", controlOutcome: "unknown" },
+    });
+    expect(host.hostDispatches).toHaveLength(1);
+  });
+
+  it("rejects unscoped replay of a scoped send receipt and keeps unscoped sends unhashed", async () => {
+    const requestId = randomUUID();
+    let known: Record<string, unknown> | undefined;
+    let deviceId: string | undefined;
+    const host = await fixture({
+      sendScopeSupported: true,
+      readReceipt: (id, owner) => (id === requestId && owner === deviceId ? known : undefined),
+    });
+    const device = await host.device("restricted");
+    deviceId = device.id;
+    const provider = providers[3];
+    // Prerequisite for downgrade detection: only scoped sends record publicInputHash.
+    expect(await device.control(provider, "allowed", "send", "/send")).toMatchObject({
+      status: 200,
+      body: { accepted: true },
+    });
+    expect(host.hostDispatches[0].request).not.toHaveProperty("publicInputHash");
+    const first = await device.control(provider, "allowed", "send", "/send", {
+      requestId,
+      expectedSendScope: sendScope,
+    });
+    expect(first).toMatchObject({ status: 200, body: { accepted: true } });
+    const { publicInputHash, sessionId } = host.hostDispatches[1].request;
+    expect(publicInputHash).toMatch(/^[a-f0-9]{64}$/);
+    known = {
+      found: true,
+      requestId,
+      sessionId,
+      operation: "send",
+      publicInputHash,
+      executionMode: provider.executionMode,
+      workspaceId: "allowed",
+      runtimeBootId: sendScope.runtimeBootId,
+      status: "accepted",
+      ack: first.body,
+    };
+    expect(await device.control(provider, "allowed", "send", "/send", { requestId })).toMatchObject(
+      {
+        status: 409,
+        body: { error: "request_id_conflict", controlOutcome: "unknown" },
+      },
+    );
+    expect(host.hostDispatches).toHaveLength(2);
+  });
+
+  it.each(["send", "queue-add"] as const)(
+    "does not take a raw or unproved %s reply as success after forwarding the pinned request",
+    async (operation) => {
+      const host = await fixture({
+        sendScopeSupported: true,
+        onDispatch: async (input) => ({
+          accepted: true,
+          requestId: input.requestId,
+          sessionId: input.sessionId,
+          runtimeBootId: input.runtimeBootId,
+        }),
+      });
+      const device = await host.device("restricted");
+      expect(
+        await device.control(providers[3], "allowed", operation, undefined, {
+          expectedSendScope: sendScope,
+        }),
+      ).toMatchObject({ body: { error: "outcome_unknown", controlOutcome: "unknown" } });
+      expect(host.hostDispatches).toHaveLength(1);
+    },
+  );
+
+  it("returns outcome_unknown when a scoped reply carries a mismatched host scope boot", async () => {
+    const sessionId = "devin:allowed";
+    const host = await fixture({
+      sendScopeSupported: true,
+      onDispatch: async (input) => ({
+        scope: {
+          boot: "wrong-host-scope",
+          registry: 1,
+          attribution: 1,
+          session: {
+            requested: sessionId,
+            canonical: sessionId,
+            workspaceId: "allowed",
+            registered: true,
+          },
+        },
+        result: {
+          accepted: true,
+          requestId: input.requestId,
+          sessionId: input.sessionId,
+          runtimeBootId: input.runtimeBootId,
+        },
+      }),
+    });
+    const device = await host.device("restricted");
+    expect(
+      await device.control(providers[3], "allowed", "send", "/send", {
+        expectedSendScope: sendScope,
+      }),
+    ).toMatchObject({ body: { error: "outcome_unknown", controlOutcome: "unknown" } });
+    expect(host.hostDispatches).toHaveLength(1);
+  });
+
+  it.each(["send", "queue-add"] as const)(
+    "preserves a definitive binding refusal returned by the scoped %s endpoint",
+    async (operation) => {
+      const sessionId = "devin:allowed";
+      const host = await fixture({
+        sendScopeSupported: true,
+        onDispatch: async (input) => ({
+          scope: {
+            boot: "fixture-host-scope",
+            registry: 1,
+            attribution: 1,
+            session: {
+              requested: sessionId,
+              canonical: sessionId,
+              workspaceId: "allowed",
+              registered: true,
+            },
+          },
+          result: {
+            accepted: false,
+            completed: false,
+            requestId: input.requestId,
+            sessionId: input.sessionId,
+            runtimeBootId: input.runtimeBootId,
+            controlOutcome: "not-dispatched",
+            reason: "binding-changed",
+          },
+        }),
+      });
+      const device = await host.device("restricted");
+      expect(
+        await device.control(providers[3], "allowed", operation, undefined, {
+          expectedSendScope: sendScope,
+        }),
+      ).toMatchObject({
+        status: 409,
+        body: { error: "stale_state", reason: "binding-changed", controlOutcome: "not-dispatched" },
+      });
+      expect(host.hostDispatches).toHaveLength(1);
+    },
+  );
 
   it("admits a scoped Claude queue append across live revisions without relaxing other controls", async () => {
     const host = await fixture({ claudeLive: { status: "running" } });

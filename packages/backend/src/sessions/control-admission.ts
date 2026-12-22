@@ -7,6 +7,8 @@ import {
 } from "@agentkib/runtime-protocol";
 import { DEVIN_PERMISSION_MODES } from "../agents/devin/devin-managed-runner";
 import { historyReferenceSchema, validHistoryControl } from "../history-control-schema";
+import type { LeadReportDispatch } from "../message-lead-reports";
+import { withPersonStopEffect } from "./person-stop";
 import type { SerialSessionQueue } from "./serial-session-queue";
 import { admitControlReceipt, stableJson } from "./control-receipts";
 
@@ -121,6 +123,26 @@ export type ApplyManagedControl<Request = z.infer<typeof managedControlSchema>> 
   request: Request,
   fingerprint: string,
 ) => Promise<unknown>;
+
+export type ManagedControlOptions = {
+  delegated?: boolean;
+  beforeWorkerDispatch?: () => void;
+  beforePersonSend?: () => void;
+  report?: LeadReportDispatch;
+};
+
+export function managedControlEffects(
+  value: Record<string, unknown>,
+  sessionId: string,
+  queue: SerialSessionQueue,
+  stop: (id: string) => void,
+) {
+  return {
+    withQueueStop: <T>(run: () => T) => withPersonStopEffect(value, run, stop),
+    observeSettings: (reply: Promise<unknown>) =>
+      value.operation === "settings" ? queue.observeSettings(sessionId, reply) : reply,
+  };
+}
 
 /** The scheduler uses its own permit. New ACP sends recheck the queue at the native write. */
 export function admitAcpSend(

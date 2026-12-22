@@ -32,13 +32,22 @@ import {
   type SessionTurnSnapshot,
 } from "../session-control-reasons";
 import { workspaceResumeConfirmation } from "../codex-workspace-resume";
+import {
+  beginSendScopeAdmission,
+  readExpectedSendScope,
+  replayPinnedSend,
+} from "../send-scope-admission";
 import { HttpError, WebAdmissionBusyError } from "../http-error";
 import { continuationRuntimeRefusal } from "../continuation-reason";
 import { replayClaudeAttachments, serialAttachmentResult } from "../claude-attachment-receipts";
 import { workspaceFileScope } from "../workspace-file-scope";
 import { isCodexMode, serialQueueAttachmentKinds } from "../session-capability-projection";
 import { resolvePendingInteractionDecision } from "../pending-interactions";
-import { isProjectAgentAssignmentControl, liveMessageLimitBytes } from "../conversation-transport";
+import {
+  isProjectAgentAssignmentControl,
+  liveMessageLimitBytes,
+  managedActionInputHash,
+} from "../conversation-transport";
 import { correlatedHandledElsewhere, interactionTarget } from "../interaction-decision-evidence";
 import { snapshotField } from "../catalog-stream";
 import {
@@ -219,6 +228,7 @@ export async function handleControlPost(
   )
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.notFound);
   const operation = path.slice(1);
+  const expectedSendScope = readExpectedSendScope(operation, body);
   if (body.allowQueue !== undefined && (operation !== "send" || body.allowQueue !== true))
     throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.invalidInput);
   const permission = operation === "approve" ? "approve" : "send";
@@ -267,6 +277,18 @@ export async function handleControlPost(
   const attachmentStamp = svc.grantStamp(hash);
   const prior = await svc.controlReceipt(requestId, deviceId, control);
   const sessionId = svc.field(body.sessionId);
+  const pinnedReplay = await replayPinnedSend(
+    svc,
+    hash,
+    permission,
+    operation,
+    body,
+    expectedSendScope,
+    prior,
+    control,
+  );
+  if (pinnedReplay) return svc.json(res, 200, pinnedReplay.ack);
+  const sendScope = beginSendScopeAdmission(svc, hash, permission, expectedSendScope);
   const target = interactionTarget(operation, sessionId, body);
   const replayedExpiry = () =>
     target && interactionRuntimeBootId && interactionDecisionId
@@ -404,6 +426,10 @@ export async function handleControlPost(
     deviceId: svc.grant(hash, permission).id,
     expectedRevision: body.expectedRevision,
     experimentalEnabled: true,
+    ...(expectedSendScope && {
+      expectedSendScope,
+      publicInputHash: managedActionInputHash(operation, body),
+    }),
   };
   let frozenText = readSessionTurnInput(
     operation,
@@ -418,7 +444,7 @@ export async function handleControlPost(
   let historyScopeKey: string | undefined;
   if (svc.admission && !parallelStop) throw new WebAdmissionBusyError(svc.admissionHolder);
   svc.rate(`control:${hash}`, 30);
-  if (!interactionDecisionId) rememberRequest(svc.requests, requestId);
+  if (!interactionDecisionId && !expectedSendScope) rememberRequest(svc.requests, requestId);
   const slot = parallelStop ? undefined : reserveTurnAdmission(svc, operation, sessionId);
   const boot = svc.bootId;
   let dispatched = false;
@@ -436,6 +462,7 @@ export async function handleControlPost(
     }
     if (!(await svc.controlsEnabledForSnapshot(sessionId, snapshot, svc.grant(hash))))
       throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.providerControlNotAllowed);
+    sendScope?.snapshot(snapshot);
     let approvalAudit =
       svc.options.sessionRequest && (operation === "approve" || operation === "answer")
         ? approvalAuditSource(
@@ -790,6 +817,7 @@ export async function handleControlPost(
     params.runtimeBootId = snapshot.runtimeBootId;
     carryClaudeSendAdmission(params, snapshot);
     const dispatch = async (phase?: Exclude<ClaudeSendPhase, "wait">) => {
+      const scope = sendScope?.claim();
       rememberRequest(svc.requests, requestId);
       dispatched = control.dispatched = true;
       svc.requestTraces.get(res)?.markDispatched();
@@ -798,7 +826,8 @@ export async function handleControlPost(
         requestId,
         operation,
         deviceId: device.id,
-        workspaceId: optionalString(snapshotField(snapshot, "workspaceId")),
+        workspaceId:
+          expectedSendScope?.workspaceId ?? optionalString(snapshotField(snapshot, "workspaceId")),
       });
       const claude = ["claude-managed", "claude-follower"].includes(String(snapshot.executionMode));
       const invoke = (value: unknown) =>
@@ -807,7 +836,7 @@ export async function handleControlPost(
           phase ? "claude-code" : undefined,
           !claude && restrictCodexNativePolicy,
           approvalAudit,
-          { claudeSendPhase: phase, workspaceResume },
+          { claudeSendPhase: phase, workspaceResume, scope },
         );
       const result = await (claude && svc.options.receiptRequest
         ? dispatchClaude(invoke, svc.options.receiptRequest, params)
@@ -823,15 +852,22 @@ export async function handleControlPost(
     };
     const pending = (
       semanticSend && slot
-        ? sendThroughAdmission(svc, params, slot, dispatch, async () => {
-            const current = svc.grant(hash, permission);
-            if (!(await svc.controlsEnabledForSnapshot(sessionId, snapshot, current)))
-              throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.providerControlNotAllowed);
-            if (historyScopeKey) await assertHistoryScope(svc, hash, historyScopeKey);
-            svc.grant(hash, permission);
-            if (stamp !== svc.grantStamp(hash))
-              throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
-          })
+        ? sendThroughAdmission(
+            svc,
+            params,
+            slot,
+            dispatch,
+            async () => {
+              const current = svc.grant(hash, permission);
+              if (!(await svc.controlsEnabledForSnapshot(sessionId, snapshot, current)))
+                throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.providerControlNotAllowed);
+              if (historyScopeKey) await assertHistoryScope(svc, hash, historyScopeKey);
+              svc.grant(hash, permission);
+              if (stamp !== svc.grantStamp(hash))
+                throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+            },
+            sendScope,
+          )
         : dispatch()
     ).finally(release);
     const result = await svc.runtime(params, pending).finally(release);

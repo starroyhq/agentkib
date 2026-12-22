@@ -184,16 +184,18 @@ export function queueAttemptReserved(db: DatabaseSync, requestId: string): boole
     .get(requestId);
 }
 
-/** A withdrawn item can lose its live reservation while its admission still owns the number. */
+/** A removed serial item can still own a number. Claude's native schedule has its own claim path. */
 export function queueAttemptOwned(db: DatabaseSync, requestId: string): boolean {
   return (
     queueAttemptReserved(db, requestId) ||
     !!db
       .prepare(`SELECT 1 FROM managed_commands
-    WHERE json_extract(${jsonObject("result")},'$.queuedSubmission.id')=?
+    WHERE json_extract(${jsonObject("evidence")},'$.executionMode') IN (
+      'acp-managed','antigravity-acp-managed','devin-print','dsh-follower'
+    ) AND (json_extract(${jsonObject("result")},'$.queuedSubmission.id')=?
       OR json_extract(${jsonObject("result")},'$.queuedSubmission.requestId')=?
       OR json_extract(${jsonObject("evidence")},'$.queuedSubmission.requestId')=?
-      OR json_extract(${jsonObject("evidence")},'$.queuedWithdrawal.attemptRequestId')=?
+      OR json_extract(${jsonObject("evidence")},'$.queuedWithdrawal.attemptRequestId')=?)
     LIMIT 1`)
       .get(requestId, requestId, requestId, requestId)
   );

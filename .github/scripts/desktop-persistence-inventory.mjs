@@ -117,6 +117,11 @@ async function countRegistered(root, scope, rules) {
         }
       }
       const relative = directory ? `${directory}/${entry.name}` : entry.name;
+      const unregistered = `Unregistered persistence entry ${scope}/${JSON.stringify(relative)}`;
+      if (scope === "runtime" && directory === "read-delivery") {
+        const stat = await lstat(path.join(root, relative));
+        assert(stat.isFile() && stat.nlink === 1, unregistered);
+      }
       if (entry.isDirectory()) {
         if (rules.some((rule) => rule.directory && rule.match.test(relative)))
           result.opaqueDirectories++;
@@ -124,7 +129,7 @@ async function countRegistered(root, scope, rules) {
       } else {
         assert(
           entry.isFile() && rules.some((rule) => !rule.directory && rule.match.test(relative)),
-          `Unregistered persistence entry ${scope}/${JSON.stringify(relative)}`,
+          unregistered,
         );
         result.files++;
       }

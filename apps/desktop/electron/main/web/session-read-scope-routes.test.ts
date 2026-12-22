@@ -8,7 +8,7 @@ import {
   type SessionScopeRefusalReason,
 } from "@agentkib/runtime-protocol";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, request, Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,8 @@ import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import { HostScopeReplica } from "./scope-replica";
 import { HOSTED_ORIGIN, WebAccessService, type HostSessionRequest } from "./service";
 import { SessionScopeShadow } from "./session-scope-shadow";
+import { scopedSessionReadsEnabled } from "./session-scope-rollout";
+import { prepareSessionSourceLinks } from "./session-source-links";
 
 const boot = "scope-fixture-runtime";
 const sessionId = "s";
@@ -62,7 +64,12 @@ function scopeFault(
   });
 }
 
-async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [allowed]) {
+async function fixture(
+  tier: Tier,
+  withShadow = false,
+  allowedWorkspaceIds = [allowed],
+  pairingAccess: "read" | "full" = "read",
+) {
   const dir = await mkdtemp(join(tmpdir(), "agentkib-scoped-read-route-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const lan = tier === "lan";
@@ -120,7 +127,7 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
     const { operation } = input;
     const requested = typeof input.sessionId === "string" ? input.sessionId : sessionId;
     const row =
-      requested === "dispatch-peer"
+      requested === "dispatch-peer" || requested.startsWith("dispatch-peer:")
         ? {
             id: requested,
             workspace_id: peer.workspaceId,
@@ -306,7 +313,7 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
   if (tier === "restricted") {
     await approveLegacyBrowser(service, cookie!, { send: true });
   } else {
-    const pairing = await service.request({ operation: "generate-code", access: "read" });
+    const pairing = await service.request({ operation: "generate-code", access: pairingAccess });
     const paired = await http("/pair", { code: pairing.code?.value, name: "Synthetic device" });
     expect(paired.status).toBe(200);
     if (lan) {
@@ -333,6 +340,7 @@ async function fixture(tier: Tier, withShadow = false, allowedWorkspaceIds = [al
     replica,
     probe,
     sampled: sampled.promise,
+    deviceId: device.id,
     revoke: () => service.request({ operation: "revoke", id: device.id }),
   };
 }
@@ -361,6 +369,147 @@ it("reads unread state with one request on a cold replica", async () => {
   expect(host.calls.mock.calls[0]?.[0].host.scope).toEqual({ workspaces: "registered" });
   expect(host.readVersion).not.toHaveBeenCalled();
 });
+
+async function trackRollout(host: Awaited<ReturnType<typeof fixture>>) {
+  const dir = host.service.options.dataDir;
+  const reads: boolean[] = [];
+  const write = (value: "legacy" | "scoped") =>
+    writeFile(join(dir, "session-scope-rollout.json"), JSON.stringify({ reads: value }));
+  await write("legacy");
+  vi.spyOn(host.service.options, "scopedSessionReads").mockImplementation(async () => {
+    const enabled = await scopedSessionReadsEnabled(dir);
+    reads.push(enabled);
+    return enabled;
+  });
+  return { reads, write };
+}
+
+it.each([false, true])(
+  "holds the capability rollout across a control downgrade (switch: %s)",
+  async (toggle) => {
+    const host = await fixture("full", false, [allowed], "full");
+    const rollout = await trackRollout(host);
+    const entered = deferred<void>();
+    const finish = deferred<void>();
+    const execute = host.calls.getMockImplementation()!;
+    let unscopedReads = 0;
+    host.calls.mockImplementation(async (call) => {
+      if (
+        call.host.request.operation === "capabilities" &&
+        !call.host.scope &&
+        ++unscopedReads === 1
+      ) {
+        entered.resolve();
+        await finish.promise;
+        return {
+          status: "old-capabilities",
+          executionMode: "codex-managed",
+          features: { send: { available: true } },
+        };
+      }
+      return execute(call);
+    });
+    const pending = host.get("capabilities");
+    try {
+      await expect(Promise.race([entered.promise, pending])).resolves.toBeUndefined();
+      await rollout.write(toggle ? "scoped" : "legacy");
+      await host.service.request({ operation: "set-access", id: host.deviceId, access: "read" });
+    } finally {
+      finish.resolve();
+    }
+    const result = await pending;
+    const readModes = () =>
+      host.calls.mock.calls
+        .filter(([call]) => call.host.request.operation === "capabilities")
+        .map(([call]) => !!call.host.scope);
+    expect(result.status).toBe(200);
+    expect(JSON.parse(result.body)).toMatchObject({
+      status: "idle",
+      features: { send: { available: false } },
+    });
+    expect.soft(rollout.reads).toEqual([false]);
+    expect.soft(readModes()).toEqual([false, false]);
+    expect((await host.get("capabilities")).status).toBe(200);
+    expect(rollout.reads).toEqual([false, toggle]);
+    expect(readModes()).toEqual([false, false, toggle]);
+  },
+);
+
+it("holds the event read rollout while projecting all dispatch peer links", async () => {
+  const host = await fixture("full", false, [allowed, alsoAllowed]);
+  const rollout = await trackRollout(host);
+  const events = ["dispatch-peer", sessionId].map((id, index) => ({
+    id: `event-${index}`,
+    kind: "tool-summary",
+    worker_dispatch: {
+      dispatchId: `dispatch-${index}`,
+      direction: "sent",
+      source: "worker-send",
+      peer: { label: "Worker", sessionId: id, messageId: "first-message" },
+    },
+  }));
+  host.setEvents(events);
+  const execute = host.calls.getMockImplementation()!;
+  let toggled = false;
+  host.calls.mockImplementation(async (call) => {
+    const result = await execute(call);
+    if (!toggled && call.host.request.operation === "events") {
+      toggled = true;
+      await rollout.write("scoped");
+    }
+    return result;
+  });
+  const readModes = () =>
+    host.calls.mock.calls
+      .filter(([call]) => ["events", "catalog-scope"].includes(String(call.host.request.operation)))
+      .map(([call]) => !!call.host.scope);
+  const old = await host.get("events");
+  expect(old.status).toBe(200);
+  expect(JSON.parse(old.body).events).toEqual(events);
+  expect.soft(rollout.reads).toEqual([false]);
+  expect.soft(readModes()).not.toContain(true);
+
+  host.calls.mockClear();
+  const next = await host.get("events");
+  expect(next.status).toBe(200);
+  expect(JSON.parse(next.body).events).toEqual(events);
+  expect(rollout.reads).toEqual([false, true]);
+  expect(readModes()).toEqual([true, true, true]);
+});
+
+it.each(["legacy", "scoped"] as const)(
+  "holds the %s source rollout across multiple batches",
+  async (initial) => {
+    const host = await fixture("full", false, [allowed, alsoAllowed]);
+    const rollout = await trackRollout(host);
+    await rollout.write(initial);
+    const initialScoped = initial === "scoped";
+    const ids = Array.from({ length: 9 }, (_, index) => `dispatch-peer:${index}`);
+    const execute = host.calls.getMockImplementation()!;
+    let sources = 0;
+    host.calls.mockImplementation(async (call) => {
+      const result = await execute(call);
+      if (call.host.request.operation === "catalog-scope" && ++sources === 8)
+        await rollout.write(initialScoped ? "legacy" : "scoped");
+      return result;
+    });
+    const readModes = () =>
+      host.calls.mock.calls
+        .filter(([call]) => call.host.request.operation === "catalog-scope")
+        .map(([call]) => !!call.host.scope);
+    const readLinks = async () =>
+      (await prepareSessionSourceLinks(host.service, "desktop-local", ids))();
+
+    expect(await readLinks()).toEqual(new Set(ids));
+    expect.soft(rollout.reads).toEqual([initialScoped]);
+    expect.soft(readModes()).toEqual(ids.map(() => initialScoped));
+
+    host.calls.mockClear();
+    expect(await readLinks()).toEqual(new Set(ids));
+    expect(rollout.reads).toEqual([initialScoped, !initialScoped]);
+    expect(readModes()).toEqual(ids.map(() => !initialScoped));
+  },
+);
 
 it.each(tiers)(
   "preserves the five %s route responses and the old request sequence",

@@ -86,3 +86,24 @@ export function codexCanSetNextTurn(status: unknown): boolean {
     status === "waiting-input"
   );
 }
+
+export function changesCodexModel(request: SettingsControl): boolean {
+  return (
+    request.model !== undefined ||
+    request.effort !== undefined ||
+    request.serviceTier !== undefined ||
+    request.resetDefaults === true
+  );
+}
+
+export function codexPolicyOnly(request: SettingsControl): SettingsControl["policyId"] {
+  return request.operation === "settings" &&
+    request.mode === undefined &&
+    !changesCodexModel(request)
+    ? request.policyId
+    : undefined;
+}
+
+export function hasStagedCodexModelSettings(record: ManagedRecord): boolean {
+  return record.snapshot?.settingsStaged === true && record.snapshot.policyOnlyStaged !== true;
+}

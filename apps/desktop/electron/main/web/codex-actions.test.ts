@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { REMOTE_ERROR_CODES, REMOTE_ERROR_CONTRACT } from "@agentkib/runtime-protocol";
+import { RuntimeRequestError } from "../runtime-host";
 import { WebAccessService, type WebAdminRequest } from "./service";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 let service: WebAccessService;
@@ -224,6 +225,236 @@ it("projects queue contents without host paths", async () => {
     requiresResume: false,
   });
 });
+
+function queueRuntimeFailure(detail: string): RuntimeRequestError {
+  return new RuntimeRequestError({
+    code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+    message: "Backend request failed",
+    data: { detail },
+  });
+}
+
+it.each([true, false])(
+  "projects the released queue reason with the paired control grant %s",
+  async (advancedControl) => {
+    await pair({ advancedControl });
+    const feature = { available: false, reason: REMOTE_ERROR_CODES.sessionReleased };
+    runtime.mockImplementation(async (input) => {
+      if ((input as { operation: string }).operation === "capabilities")
+        return { sessionId: "session", executionMode, features: { "queue-list": feature } };
+      return runtimeHandler(input);
+    });
+    const path = "/codex/capabilities?sessionId=session";
+    expect(await service.localRequest(path)).toMatchObject({
+      status: 200,
+      body: { features: { "queue-list": feature } },
+    });
+    expect(await http(path)).toMatchObject({
+      status: 200,
+      data: {
+        features: {
+          "queue-list": advancedControl
+            ? feature
+            : { available: false, reason: REMOTE_ERROR_CODES.permissionDenied },
+        },
+      },
+    });
+  },
+);
+
+it.each(["/codex/queue", "/managed/queue"])(
+  "preserves the released queue refusal on desktop and paired %s",
+  async (route) => {
+    await pair({ advancedControl: true });
+    runtime.mockImplementation(async (input) => {
+      if ((input as { operation: string }).operation === "queue-list")
+        throw queueRuntimeFailure(REMOTE_ERROR_CODES.sessionReleased);
+      return runtimeHandler(input);
+    });
+    const path = route + "?sessionId=session";
+    expect(await service.localRequest(path)).toEqual({
+      status: 409,
+      body: { error: REMOTE_ERROR_CODES.sessionReleased },
+    });
+    expect(await http(path)).toEqual({
+      status: 409,
+      data: { error: REMOTE_ERROR_CODES.sessionReleased },
+    });
+  },
+);
+
+it.each([
+  { change: "revoked device", status: 401, error: REMOTE_ERROR_CODES.accessEnded },
+  { change: "moved session", status: 403, error: REMOTE_ERROR_CODES.workspaceNotAuthorized },
+  { change: "changed reader scope", status: 409, error: REMOTE_ERROR_CODES.accessChanged },
+])("discards a released queue refusal after $change", async ({ change, status, error }) => {
+  const device = await pair({ advancedControl: true });
+  let changed = false;
+  vi.spyOn(service, "readerScope").mockImplementation(() =>
+    changed && change === "changed reader scope" ? "account:next-reader" : "local",
+  );
+  runtime.mockImplementation(async (input) => {
+    const { operation } = input as { operation: string };
+    if (operation === "catalog" && changed && change === "moved session")
+      return { sessions: [{ id: "session", agent: "codex", workspace_id: "other" }] };
+    if (operation === "queue-list") {
+      if (change === "revoked device") await service.request({ operation: "revoke", id: device });
+      changed = true;
+      throw queueRuntimeFailure(REMOTE_ERROR_CODES.sessionReleased);
+    }
+    return runtimeHandler(input);
+  });
+  expect(await http("/codex/queue?sessionId=session")).toMatchObject({ status, data: { error } });
+});
+
+describe.each(["desktop", "paired"] as const)("%s queue read delivery", (transport) => {
+  describe.each(["codex", "managed"] as const)("%s routes", (route) => {
+    const changes = ["same authority", "changed reader scope", "restarted runtime"] as const;
+    const reads = ["paused queue", "owner wait", "capabilities"] as const;
+
+    it.each(changes.flatMap((change) => reads.map((read) => ({ change, read }))))(
+      "checks $change before publishing $read",
+      async ({ change, read }) => {
+        const pairedDevice = await pair({ advancedControl: true });
+        const ownerWait = read === "owner wait";
+        const capabilities = read === "capabilities";
+        const operation = capabilities ? "capabilities" : "queue-list";
+        const feature = { available: false, reason: REMOTE_ERROR_CODES.sessionReleased };
+        const oldText = "synthetic queue text";
+        const enteredRuntime = deferred();
+        const releaseReply = deferred();
+        let nextReader = false;
+        vi.spyOn(service, "readerScope").mockImplementation(() =>
+          nextReader ? "account:next-reader" : "local",
+        );
+        runtime.mockImplementation(async (input) => {
+          if ((input as { operation: string }).operation !== operation)
+            return runtimeHandler(input);
+          enteredRuntime.resolve();
+          await releaseReply.promise;
+          if (capabilities)
+            return { sessionId: "session", executionMode, features: { "queue-list": feature } };
+          return {
+            paused: !ownerWait,
+            data: [
+              {
+                id: "queued-item",
+                status: "pending",
+                input: [{ type: "text", text: oldText }],
+                ...(ownerWait && {
+                  reason: "codex-waiting-for-owner",
+                  ownerWait: true,
+                  ownerWaitWorkspaceId: "workspace",
+                  ownerWaitDeviceId: transport === "desktop" ? "desktop-local" : pairedDevice,
+                  actions: { delete: { available: true } },
+                }),
+              },
+            ],
+          };
+        });
+        const path = `/${route}/${capabilities ? "capabilities" : "queue"}?sessionId=session`;
+        const response =
+          transport === "desktop"
+            ? service.localRequest(path)
+            : http(path).then(({ status, data }) => ({ status, body: data }));
+        try {
+          await enteredRuntime.promise;
+          if (change === "changed reader scope") nextReader = true;
+          if (change === "restarted runtime") service.runtimeUnavailable();
+        } finally {
+          releaseReply.resolve();
+        }
+        const result = await response;
+        if (change !== "same authority") {
+          expect(result).toEqual({
+            status: 409,
+            body: { error: REMOTE_ERROR_CODES.accessChanged },
+          });
+        } else if (capabilities) {
+          expect(result).toMatchObject({
+            status: 200,
+            body: { features: { "queue-list": feature } },
+          });
+        } else {
+          expect(result).toMatchObject({
+            status: 200,
+            body: {
+              ...(route === "managed" && { paused: !ownerWait }),
+              data: [
+                {
+                  id: "queued-item",
+                  text: oldText,
+                  ...(ownerWait && { actions: { delete: { available: true } } }),
+                },
+              ],
+            },
+          });
+        }
+      },
+    );
+  });
+});
+
+it("refreshes capabilities under the read-only grant after a paired control downgrade", async () => {
+  const code = (await service.request({ operation: "generate-code" })).code!.value;
+  const paired = await http("/pair", { code, name: "Capability reader" });
+  expect(paired.status).toBe(200);
+  const entered = deferred();
+  const finish = deferred();
+  let reads = 0;
+  runtime.mockImplementation(async (input) => {
+    if ((input as { operation: string }).operation !== "capabilities") return runtimeHandler(input);
+    if (++reads === 1) {
+      entered.resolve();
+      await finish.promise;
+      return {
+        sessionId: "session",
+        executionMode,
+        status: "old-capabilities",
+        features: {
+          "queue-list": { available: false, reason: REMOTE_ERROR_CODES.sessionReleased },
+        },
+      };
+    }
+    return {
+      sessionId: "session",
+      executionMode,
+      status: "idle",
+      features: { "queue-list": { available: true } },
+    };
+  });
+  const pending = http("/managed/capabilities?sessionId=session");
+  try {
+    await entered.promise;
+    await service.request({ operation: "set-access", id: paired.data.device.id, access: "read" });
+  } finally {
+    finish.resolve();
+  }
+  expect(await pending).toMatchObject({
+    status: 200,
+    data: {
+      status: "idle",
+      features: {
+        "queue-list": { available: false, reason: REMOTE_ERROR_CODES.permissionDenied },
+      },
+    },
+  });
+  expect(reads).toBe(2);
+});
+
+it("keeps an unrelated queue runtime failure generic", async () => {
+  await pair({ advancedControl: true });
+  runtime.mockImplementation(async (input) => {
+    if ((input as { operation: string }).operation === "queue-list")
+      throw queueRuntimeFailure(REMOTE_ERROR_CODES.sessionRetiring);
+    return runtimeHandler(input);
+  });
+  expect(await http("/codex/queue?sessionId=session")).toMatchObject({
+    status: 500,
+    data: { error: REMOTE_ERROR_CODES.requestFailed },
+  });
+});
+
 it("keeps the operation in the legacy path authoritative", async () => {
   await pair({ advancedControl: true });
   const queued = await http("/codex/queue-add", { ...action(), operation: "delete" });

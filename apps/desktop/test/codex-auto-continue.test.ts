@@ -1,3 +1,13 @@
+import {
+  consumeReadDelivery,
+  type ReadDeliveryTicket,
+} from "@agentkib/backend/read-delivery-coordination";
+import {
+  READ_DELIVERY_PREPARE,
+  READ_DELIVERY_READ,
+  type ReadDeliveryReply,
+} from "@agentkib/backend/read-delivery-ipc";
+import { openReadDeliveryService } from "@agentkib/backend/read-delivery-service";
 import { unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
@@ -12,6 +22,7 @@ import {
   openSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -57,6 +68,7 @@ import {
 } from "../../../packages/backend/src/agents/codex/codex-follower-connection";
 import { CodexFollowerState } from "../../../packages/backend/src/agents/codex/codex-follower-state";
 import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/codex-desktop-app";
+import { CodexDesktopFollower } from "../../../packages/backend/src/agents/codex/desktop-follower";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import * as codexFollowerLocks from "../../../packages/backend/src/agents/codex/codex-follower-operation-lock";
@@ -158,6 +170,31 @@ function hasOwnerWait(root: string, sessionId: string): boolean {
   } finally {
     database.close();
   }
+}
+
+async function reopenHostQueue(
+  f: ReturnType<typeof fixture>,
+  publish?: ConstructorParameters<typeof WebReadRequests>[5],
+) {
+  await f.web.closeAsync();
+  const web = new WebReadRequests(
+    f.store,
+    f.readers,
+    f.root,
+    () => 0n,
+    { HOME: f.root, CODEX_HOME: f.home, PATH: f.bin },
+    publish,
+  );
+  cleanups.push(() => web.closeAsync());
+  return web;
+}
+
+function holdWriterLock(f: ReturnType<typeof fixture>) {
+  const directory = path.join(f.home, "thread-writer-locks");
+  mkdirSync(directory, { recursive: true });
+  const release = acquirePortableFileLease(path.join(directory, `${nativeId}.lock`));
+  cleanups.push(release);
+  return release;
 }
 
 function dispatchLegacyAdoption(f: ReturnType<typeof fixture>) {
@@ -4407,16 +4444,115 @@ describe("Codex queued messages", () => {
     return { f, sessionId, server, itemId: queued.queuedSubmission.id };
   }
 
-  async function reopenHostQueue(f: ReturnType<typeof fixture>) {
-    await f.web.closeAsync();
-    const web = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {
-      HOME: f.root,
-      CODEX_HOME: f.home,
-      PATH: f.bin,
-    });
-    cleanups.push(() => web.closeAsync());
-    return web;
-  }
+  it.each(["queue text", "managed archive"] as const)(
+    "discards a paused queue after a committed %s change even when the value was restored",
+    async (change) => {
+      const { f, sessionId, itemId } = await pausedHostQueue();
+      const bootId = String((await f.live()).runtimeBootId);
+      const store = new ClaudeHostStateStore(f.root, bootId, { workerSessionId: () => sessionId });
+      const [queueKey] = store.keysWithPrefix(`serial-session-queue:${sessionId}:`);
+      expect(queueKey).toBeDefined();
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<unknown>();
+      f.intercept((method) => {
+        if (method !== "thread/queue/list") return;
+        entered.resolve();
+        return reply.promise;
+      });
+      const read = () => f.web.managedQueueList({ operation: "queue-list", sessionId });
+      const pending = read();
+      try {
+        await entered.promise;
+        if (change === "queue text") {
+          const original = store.peek(queueKey!)!.work.find(({ id }) => id === itemId)!.input;
+          const edit = (input: unknown) =>
+            store.update(queueKey!, (state) => {
+              state.work.find(({ id }) => id === itemId)!.input = input;
+            });
+          edit([{ type: "text", text: "Edited while reading" }]);
+          edit(original);
+          expect(store.peek(queueKey!)!.work.find(({ id }) => id === itemId)!.input).toEqual(
+            original,
+          );
+        } else {
+          const record = readManagedRecord(f.root, sessionId)!;
+          saveManagedRecord(f.root, { ...record, archived: true });
+          saveManagedRecord(f.root, record);
+        }
+      } finally {
+        reply.resolve({ data: [], nextCursor: null });
+      }
+      await expect(pending).rejects.toThrow("session-unavailable");
+      f.intercept(() => undefined);
+      expect(await read()).toMatchObject({ paused: true, data: [{ id: itemId }] });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    },
+  );
+
+  it.each(["reply", "native failure", "replaced directory", "missing directory"] as const)(
+    "discards a paused host queue across an in-flight HOME change (%s)",
+    async (outcome) => {
+      const { f, sessionId, itemId } = await pausedHostQueue();
+      const read = () => f.web.managedQueueList({ operation: "queue-list", sessionId });
+      const alternate = path.join(f.root, "alternate-home");
+      const selected = path.join(f.root, "selected-home");
+      mkdirSync(alternate);
+      symlinkSync(f.home, selected, "junction");
+      vi.spyOn(f.readers, "codexHome").mockReturnValue(selected);
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<unknown>();
+      f.intercept((method) => {
+        if (method !== "thread/queue/list") return;
+        entered.resolve();
+        return reply.promise;
+      });
+      const pending = read();
+      await entered.promise;
+      let changed: string;
+      if (outcome === "replaced directory") {
+        changed = f.home;
+        renameSync(f.home, path.join(f.root, "original-home"));
+        mkdirSync(f.home);
+      } else {
+        changed = selected;
+        unlinkSync(selected);
+        if (outcome !== "missing directory") symlinkSync(alternate, selected, "junction");
+      }
+      try {
+        if (outcome === "native failure") reply.reject(new Error("synthetic native list failure"));
+        else reply.resolve({ data: [{ id: "old-native-item" }], nextCursor: null });
+        const reason =
+          outcome === "missing directory" ? "codex-home-unavailable" : "codex-home-changed";
+        await expect(pending).rejects.toThrow(reason);
+      } finally {
+        if (outcome === "replaced directory") {
+          rmSync(changed, { recursive: true });
+          renameSync(path.join(f.root, "original-home"), f.home);
+        } else {
+          if (outcome !== "missing directory") unlinkSync(changed);
+          symlinkSync(f.home, changed, "junction");
+        }
+      }
+      f.intercept(() => undefined);
+      expect(await read()).toMatchObject({ paused: true, data: [{ id: itemId }] });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    },
+  );
+
+  it("does not read a paused host queue under a different Codex home", async () => {
+    const { f, sessionId, itemId } = await pausedHostQueue();
+    const read = () => f.web.managedQueueList({ operation: "queue-list", sessionId });
+    const original = readManagedRecord(f.root, sessionId);
+    const nextHome = path.join(f.root, "another-codex-home");
+    mkdirSync(nextHome);
+    const home = vi.spyOn(f.readers, "codexHome").mockReturnValue(nextHome);
+    const methods = [...f.methods];
+    await expect(read()).rejects.toThrow(/^codex-home-changed$/);
+    expect(f.methods).toEqual(methods);
+    expect(readManagedRecord(f.root, sessionId)).toEqual(original);
+    home.mockRestore();
+    expect(await read()).toMatchObject({ paused: true, data: [{ id: itemId }] });
+  });
 
   it.each(["idle retirement", "host restart"] as const)(
     "retains the stopped queue and resumes on the same native thread after %s",
@@ -8762,6 +8898,39 @@ describe("Codex automatic CLI continuation", () => {
     },
   );
 
+  it.each(["resident", "temporary reader"] as const)(
+    "discards an in-flight native queue after a binding change with a %s",
+    async (mode) => {
+      const f = fixture();
+      const sessionId = f.summary.id;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      let web = f.web;
+      if (mode === "temporary reader") web = await reopenHostQueue(f);
+      const alternate = path.join(f.root, "another-home");
+      mkdirSync(alternate);
+      const home = vi.spyOn(f.readers, "codexHome");
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<unknown>();
+      f.intercept((method) => {
+        if (method !== "thread/queue/list") return;
+        entered.resolve();
+        return reply.promise;
+      });
+      const reading = web.managedQueueList({ operation: "queue-list", sessionId });
+      await entered.promise;
+      home.mockReturnValue(alternate);
+      reply.resolve({ data: [{ id: "old-native-item" }], nextCursor: null });
+      await expect(reading).rejects.toThrow(/^codex-home-changed$/);
+      home.mockRestore();
+      f.intercept(() => undefined);
+      expect(await web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+        data: [],
+        complete: true,
+      });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    },
+  );
+
   it.each([false, true])(
     "shares overlapping cold Codex queue reads with host rows %s",
     async (hostRows) => {
@@ -8911,14 +9080,17 @@ describe("Codex automatic CLI continuation", () => {
           allowClose.resolve();
         }
         await expect(send).resolves.toMatchObject({ accepted: true });
-        await expect(second).resolves.toMatchObject({
-          complete: true,
-          data: [{ id: "after-write" }],
-        });
-        await expect(later).resolves.toMatchObject({
-          complete: true,
-          data: [{ id: "after-write" }],
-        });
+        const afterWrite = { complete: true, data: [{ id: "after-write" }] };
+        if (userAgent) {
+          // The hosted queue changes eligibility during dispatch. A read already
+          // in progress must not claim the post-write result under its old witness.
+          await expect(second).rejects.toThrow("session-unavailable");
+          await expect(later).rejects.toThrow("session-unavailable");
+        } else {
+          await expect(second).resolves.toMatchObject(afterWrite);
+          await expect(later).resolves.toMatchObject(afterWrite);
+        }
+        await expect(f.web.managedQueueList(request)).resolves.toMatchObject(afterWrite);
         expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(2);
         expect(f.servers).toHaveLength(3);
       } finally {
@@ -9332,14 +9504,21 @@ describe("Codex automatic CLI continuation", () => {
     expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
       status: "unknown",
     });
-    const [live, capabilities] = await Promise.all([
-      f.live(),
+    const readCapabilities = () =>
       f.web.managedQuery({
         operation: "capabilities",
         sessionId: f.summary.id,
         experimentalEnabled: true,
-      }),
-    ]);
+      });
+    expect(await readCapabilities()).toMatchObject({
+      features: { send: { available: false }, settings: { available: false } },
+    });
+    expect(f.requests.filter(({ method }) => method === "thread/read")).toEqual([]);
+    expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+      status: "unknown",
+    });
+    const live = await f.live();
+    const capabilities = await readCapabilities();
     expect(live).toMatchObject({ sendEnabled: true, executionLocation: null });
     expect(capabilities).toMatchObject({
       features: { send: { available: true }, settings: { available: true } },
@@ -9385,18 +9564,25 @@ describe("Codex automatic CLI continuation", () => {
         PATH: f.bin,
       });
       cleanups.push(() => restarted.closeAsync());
-      const [live, capabilities] = await Promise.all([
-        restarted.request({
-          operation: "live",
-          sessionId: f.summary.id,
-          experimentalEnabled: true,
-        }),
+      const readCapabilities = () =>
         restarted.managedQuery({
           operation: "capabilities",
           sessionId: f.summary.id,
           experimentalEnabled: true,
-        }),
-      ]);
+        });
+      expect(await readCapabilities()).toMatchObject({
+        features: { send: { available: false }, settings: { available: false } },
+      });
+      expect(f.requests.slice(readStart)).toEqual([]);
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "unknown",
+      });
+      const live = await restarted.request({
+        operation: "live",
+        sessionId: f.summary.id,
+        experimentalEnabled: true,
+      });
+      const capabilities = await readCapabilities();
       expect(live).toMatchObject({
         executionLocation: null,
         sendEnabled: matches,
@@ -9619,6 +9805,674 @@ describe("Codex automatic CLI continuation", () => {
       ]),
     );
   });
+
+  it.each(["idle", "leave", "explicit", "cold release"] as const)(
+    "projects the released queue after %s without reclaiming it on read",
+    async (cause) => {
+      vi.useFakeTimers();
+      const publish = vi.fn();
+      const f = fixture(false, undefined, {}, publish);
+      f.setServerUserAgent("agentkib/0.167.0");
+      const sessionId = f.summary.id;
+      let web = f.web;
+      const capabilities = () =>
+        web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true });
+      const queue = () => web.managedQueueList({ operation: "queue-list", sessionId });
+      expect(await capabilities()).not.toMatchObject({
+        features: { "queue-list": { reason: REMOTE_ERROR_CODES.sessionReleased } },
+      });
+      expect(await f.send()).toMatchObject({ accepted: true });
+      expect(await queue()).toMatchObject({ data: [], complete: true });
+      f.servers[0]!.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      publish.mockClear();
+      if (cause === "cold release") web = await reopenHostQueue(f, publish);
+      if (cause === "explicit" || cause === "cold release") {
+        expect(
+          await web.managedLifecycle({
+            operation: "release",
+            sessionId,
+            requestId: randomUUID(),
+            deviceId: "fixture",
+          }),
+        ).toMatchObject({ accepted: true, released: true });
+      } else {
+        if (cause === "leave") f.leave();
+        await vi.advanceTimersByTimeAsync(cause === "leave" ? 1_000 : 61_000);
+        f.observe();
+      }
+      expect(f.servers[0]!.closed).toBe(true);
+      const durable = readManagedRecord(f.root, sessionId);
+      expect(durable?.released).toBe(true);
+      const methods = [...f.methods];
+      expect(await capabilities()).toMatchObject({
+        features: {
+          "queue-list": { available: false, reason: REMOTE_ERROR_CODES.sessionReleased },
+          send: { available: true },
+        },
+      });
+      await expect(queue()).rejects.toThrow(/^session-released$/);
+      await expect(queue()).rejects.toThrow(/^session-released$/);
+      expect(f.methods).toEqual(methods);
+      expect(f.start).toHaveBeenCalledTimes(1);
+      expect(readManagedRecord(f.root, sessionId)).toEqual(durable);
+      expect(publish.mock.calls.filter(([, type]) => type === "invalidate")).toEqual([
+        [sessionId, "invalidate", { domains: ["capabilities", "ownership"] }],
+      ]);
+    },
+  );
+
+  it.each(["cold restart", "in-flight probe"] as const)(
+    "refuses release evidence from a different current Codex home after %s",
+    async (timing) => {
+      const f = fixture();
+      const sessionId = f.summary.id;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers[0]!.complete();
+      await f.live();
+      await f.web.managedLifecycle({
+        operation: "release",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      });
+      const web = await reopenHostQueue(f);
+      const nextHome = path.join(f.root, "another-codex-home");
+      mkdirSync(nextHome);
+      const home = vi.spyOn(f.readers, "codexHome");
+      const checking = Promise.withResolvers<void>();
+      const resumeCheck = Promise.withResolvers<boolean>();
+      if (timing === "in-flight probe") {
+        vi.spyOn(CodexDesktopFollower.prototype, "handoffLive").mockImplementationOnce(() => {
+          checking.resolve();
+          return resumeCheck.promise;
+        });
+      } else home.mockReturnValue(nextHome);
+      // Both homes can resolve the same original native ID and directory in this fixture.
+      expect(f.readers.verifiedCodexControlDirectory(nativeId)).toMatchObject({
+        id: nativeId,
+        cwd: f.workspace,
+      });
+      const record = readManagedRecord(f.root, sessionId);
+      const methods = [...f.methods];
+      const response = web.managedQuery({
+        operation: "capabilities",
+        sessionId,
+        experimentalEnabled: true,
+      });
+      if (timing === "in-flight probe") {
+        try {
+          await checking.promise;
+          home.mockReturnValue(nextHome);
+        } finally {
+          resumeCheck.resolve(false);
+        }
+      }
+      expect(await response).toMatchObject({
+        features: { "queue-list": { available: false, reason: "codex-home-changed" } },
+      });
+      await expect(web.managedQueueList({ operation: "queue-list", sessionId })).rejects.toThrow(
+        /^codex-home-changed$/,
+      );
+      expect(readManagedRecord(f.root, sessionId)).toEqual(record);
+      expect(f.methods).toEqual(methods);
+      expect(f.start).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([true, false])(
+    "reproves a missing legacy cwd from native evidence (%s)",
+    async (proven) => {
+      const f = fixture();
+      const sessionId = f.summary.id;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers[0]!.complete();
+      await f.live();
+      await f.web.managedLifecycle({
+        operation: "release",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      });
+      const record = readManagedRecord(f.root, sessionId)!;
+      delete record.cwd;
+      saveManagedRecord(f.root, record);
+      const web = await reopenHostQueue(f);
+      if (!proven) vi.spyOn(f.readers, "verifiedCodexControlDirectory").mockReturnValue(undefined);
+      const reason = proven
+        ? REMOTE_ERROR_CODES.sessionReleased
+        : "codex-session-directory-unverified";
+      expect(
+        await web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true }),
+      ).toMatchObject({ features: { "queue-list": { available: false, reason } } });
+      await expect(web.managedQueueList({ operation: "queue-list", sessionId })).rejects.toThrow(
+        reason,
+      );
+      expect(readManagedRecord(f.root, sessionId)).toEqual(record);
+      expect(f.start).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["explicit", "idle", "closing", "unknown close"] as const)(
+    "rechecks hot queue capabilities after a preflight crosses %s",
+    async (transition) => {
+      vi.useFakeTimers();
+      const f = fixture();
+      f.setServerUserAgent("agentkib/0.167.0");
+      const sessionId = f.summary.id;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const runner = f.servers[0]!;
+      runner.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      const query = () =>
+        f.web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true });
+      expect(await query()).toMatchObject({ features: { "queue-list": { available: true } } });
+      if (transition === "idle") await vi.advanceTimersByTimeAsync(59_999);
+
+      const checking = Promise.withResolvers<void>();
+      const preflight = Promise.withResolvers<Awaited<ReturnType<typeof f.version>>>();
+      f.version.mockImplementationOnce(() => {
+        checking.resolve();
+        return preflight.promise;
+      });
+      const delayed = query();
+      const startedClose = Promise.withResolvers<void>();
+      const allowClose = Promise.withResolvers<void>();
+      let release: Promise<unknown> | undefined;
+      try {
+        await checking.promise;
+        if (transition === "idle") {
+          await vi.advanceTimersByTimeAsync(1_001);
+          expect(runner.closed).toBe(true);
+        } else {
+          if (transition === "closing") {
+            const close = runner.close.bind(runner);
+            vi.spyOn(runner, "close").mockImplementationOnce(async () => {
+              startedClose.resolve();
+              await allowClose.promise;
+              await close();
+            });
+          }
+          if (transition === "unknown close")
+            runner.closeFailure = new Error("native close failed");
+          release = f.web.managedLifecycle({
+            operation: "release",
+            sessionId,
+            requestId: randomUUID(),
+            deviceId: "fixture",
+          });
+          if (transition === "closing") await startedClose.promise;
+          else if (transition === "unknown close")
+            expect(await release).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+          else expect(await release).toMatchObject({ accepted: true, released: true });
+        }
+        const reason =
+          transition === "closing"
+            ? "session-retiring"
+            : transition === "unknown close"
+              ? "control-outcome-unconfirmed"
+              : "session-released";
+        expect(readManagedRecord(f.root, sessionId)?.released).toBe(
+          transition === "idle" || transition === "explicit",
+        );
+        preflight.resolve({ executable: "fixture", reason: null });
+        expect(await delayed).toMatchObject({
+          features: {
+            "queue-list": { available: false, reason },
+            "queue-delete": { available: false, reason },
+          },
+        });
+        expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+      } finally {
+        preflight.resolve({ executable: "fixture", reason: null });
+        allowClose.resolve();
+        await release;
+        if (transition === "unknown close") {
+          runner.closeFailure = undefined;
+          await runner.close();
+        }
+      }
+    },
+  );
+
+  it("rejects a held queue capability observation if its physical HOME is replaced", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    const sessionId = f.summary.id;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const checking = Promise.withResolvers<void>();
+    const preflight = Promise.withResolvers<Awaited<ReturnType<typeof f.version>>>();
+    f.version.mockImplementationOnce(() => {
+      checking.resolve();
+      return preflight.promise;
+    });
+    const capabilities = () =>
+      f.web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true });
+    const pending = capabilities();
+    await checking.promise;
+    const saved = path.join(f.root, "original-home");
+    renameSync(f.home, saved);
+    mkdirSync(f.home);
+    try {
+      preflight.resolve({ executable: "fixture", reason: null });
+      expect(await pending).toMatchObject({
+        features: {
+          "queue-list": { available: false, reason: "codex-home-changed" },
+          "queue-delete": { available: false, reason: "codex-home-changed" },
+        },
+      });
+    } finally {
+      rmSync(f.home, { recursive: true });
+      renameSync(saved, f.home);
+    }
+    expect(await capabilities()).toMatchObject({ features: { "queue-list": { available: true } } });
+  });
+
+  it("does not apply release evidence from an earlier binding after a capability probe", async () => {
+    const f = fixture();
+    const sessionId = f.summary.id;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.servers[0]!.complete();
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    await f.web.managedLifecycle({
+      operation: "release",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId: "fixture",
+    });
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<boolean>();
+    vi.spyOn(CodexDesktopFollower.prototype, "handoffLive").mockImplementationOnce(() => {
+      entered.resolve();
+      return finish.promise;
+    });
+    const reply = f.web.managedQuery({
+      operation: "capabilities",
+      sessionId,
+      experimentalEnabled: true,
+    });
+    try {
+      await entered.promise;
+      const record = readManagedRecord(f.root, sessionId)!;
+      expect(record.released).toBe(true);
+      saveManagedRecord(f.root, { ...record, native_id: forkId });
+    } finally {
+      finish.resolve(false);
+    }
+    expect(await reply).not.toMatchObject({
+      features: { "queue-list": { reason: REMOTE_ERROR_CODES.sessionReleased } },
+    });
+  });
+
+  it.each(["send", "resume", "refused resume", "resume with observer failure"] as const)(
+    "publishes queue ownership only after a settled Codex %s",
+    async (operation) => {
+      const publish = vi.fn();
+      const f = fixture(false, undefined, {}, publish);
+      f.setServerUserAgent("agentkib/0.167.0");
+      const sessionId = f.summary.id;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers[0]!.complete();
+      const before = await f.live();
+      expect(before.status).toBe("idle");
+      await f.web.managedLifecycle({
+        operation: "release",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      });
+      const live = await f.live();
+      const started = Promise.withResolvers<void>();
+      const rpcReply = Promise.withResolvers<void>();
+      type Server = (typeof f.servers)[number];
+      const protocol = Object.getPrototypeOf(f.servers[0]) as Pick<Server, "request">;
+      const nativeRequest = protocol.request;
+      vi.spyOn(protocol, "request").mockImplementation(
+        async function (this: Server, method, params, dispatch) {
+          const response = await nativeRequest.call(this, method, params, dispatch);
+          if (method === "thread/resume") {
+            started.resolve();
+            await rpcReply.promise;
+          }
+          return response;
+        },
+      );
+      publish.mockClear();
+      if (operation === "resume with observer failure") {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        publish.mockImplementation((_, type, payload) => {
+          if (type === "invalidate" && payload.domains.includes("ownership"))
+            throw new Error("observer failed");
+        });
+      }
+      const changes = () =>
+        publish.mock.calls.filter(
+          ([, type, payload]) => type === "invalidate" && payload.domains.includes("ownership"),
+        );
+      const request = {
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+      };
+      const pending =
+        operation === "send"
+          ? f.sendWithState(live, request)
+          : f.web.managedResume({ ...request, operation: "resume" });
+      try {
+        await started.promise;
+        expect(changes()).toEqual([]);
+      } finally {
+        if (operation === "refused resume") rpcReply.reject(new Error("resume result lost"));
+        else rpcReply.resolve();
+      }
+      if (operation === "refused resume") {
+        expect(await pending).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+        expect(changes()).toEqual([]);
+        expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+      } else {
+        expect(await pending).toMatchObject({ accepted: true });
+        expect(changes()).toEqual([
+          [sessionId, "invalidate", { domains: ["capabilities", "ownership"] }],
+        ]);
+        expect(readManagedRecord(f.root, sessionId)?.released).toBe(false);
+        expect(await f.web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+          data: [],
+          complete: true,
+        });
+        expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(
+          operation === "send" ? 2 : 1,
+        );
+      }
+    },
+  );
+
+  it.each(["current", "native ID", "Codex home", "waiting home"] as const)(
+    "checks %s before publishing an owner-wait queue",
+    async (binding) => {
+      const f = fixture();
+      const sessionId = f.summary.id;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers[0]!.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      await f.web.managedLifecycle({
+        operation: "release",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      });
+      holdWriterLock(f);
+      const requestId = randomUUID();
+      const live = await f.live();
+      expect(live).toMatchObject({ ownerWaitAvailable: true });
+      expect(await f.sendWithState(live, { deviceId: "desktop-local", requestId })).toMatchObject({
+        accepted: true,
+        status: "waiting-for-owner",
+      });
+      expect(readManagedRecord(f.root, sessionId)?.released).toBe(true);
+      const methods = [...f.methods];
+      if (binding === "native ID")
+        saveManagedRecord(f.root, { ...readManagedRecord(f.root, sessionId)!, native_id: forkId });
+      if (binding === "Codex home" || binding === "waiting home") {
+        const nextHome = path.join(f.root, "another-codex-home");
+        mkdirSync(nextHome);
+        vi.spyOn(f.readers, "codexHome").mockReturnValue(nextHome);
+        if (binding === "waiting home")
+          saveManagedRecord(f.root, { ...readManagedRecord(f.root, sessionId)!, home: nextHome });
+      }
+      const caps = await f.web.managedQuery({
+        operation: "capabilities",
+        sessionId,
+        experimentalEnabled: true,
+      });
+      const queue = f.web.managedQueueList({ operation: "queue-list", sessionId });
+      if (binding !== "current") {
+        expect.soft(caps).not.toHaveProperty("ownerWaitQueue");
+        expect.soft(caps).toMatchObject({
+          features: {
+            "queue-list": { available: false },
+            "queue-delete": { available: false },
+            send: { available: false },
+          },
+        });
+        await expect(queue).rejects.toThrow(
+          binding === "native ID" ? "session-unavailable" : "codex-home-changed",
+        );
+        await expect(
+          f.sendWithState(live, {
+            operation: "queue-delete",
+            deviceId: "desktop-local",
+            queuedSubmissionId: requestId,
+          }),
+        ).rejects.toThrow(binding === "native ID" ? "session-unavailable" : "codex-home-changed");
+        expect(hasOwnerWait(f.root, sessionId)).toBe(true);
+        expect(f.methods).toEqual(methods);
+        return;
+      }
+      expect(caps).toMatchObject({
+        ownerWaitQueue: true,
+        features: { "queue-list": { available: true } },
+      });
+      expect(await queue).toMatchObject({
+        data: [{ id: requestId, ownerWait: true, status: "pending" }],
+      });
+      expect(f.methods).toEqual(methods);
+    },
+  );
+
+  it.each(["queue", "capabilities"] as const)(
+    "pins the HOME before resolving an indexed owner-wait %s",
+    async (operation) => {
+      vi.useFakeTimers();
+      const f = fixture();
+      const sessionId = f.summary.id;
+      const unlock = holdWriterLock(f);
+      const requestId = randomUUID();
+      expect(await f.send({ deviceId: "desktop-local", requestId })).toMatchObject({
+        accepted: true,
+        status: "waiting-for-owner",
+      });
+      expect(readManagedRecord(f.root, sessionId)).toBeNull();
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<void>();
+      const resolve = f.readers.resolve.bind(f.readers);
+      vi.spyOn(f.readers, "resolve").mockImplementationOnce(async (id) => {
+        entered.resolve();
+        await reply.promise;
+        return resolve(id);
+      });
+      const displacedHome = path.join(f.root, "displaced-indexed-home");
+      const read = () =>
+        operation === "queue"
+          ? f.web.managedQueueList({ operation: "queue-list", sessionId })
+          : f.web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true });
+      const methods = [...f.methods];
+      const pending = read();
+      try {
+        await entered.promise;
+        unlock();
+        renameSync(f.home, displacedHome);
+        mkdirSync(f.home);
+      } finally {
+        reply.resolve();
+      }
+      if (operation === "queue") await expect(pending).rejects.toThrow("codex-home-changed");
+      else {
+        const capabilities = await pending;
+        expect(capabilities).not.toHaveProperty("ownerWaitQueue");
+        expect(capabilities).toMatchObject({
+          features: { "queue-list": { available: false }, "queue-delete": { available: false } },
+        });
+      }
+      rmSync(f.home, { recursive: true });
+      renameSync(displacedHome, f.home);
+      holdWriterLock(f);
+      expect(await read()).toMatchObject(
+        operation === "queue" ? { data: [{ id: requestId }] } : { ownerWaitQueue: true },
+      );
+      expect(f.methods).toEqual(methods);
+    },
+  );
+
+  it.each(
+    (["queue", "owner-only queue", "capabilities"] as const).flatMap((operation) =>
+      (["archive", "remove", "archive and restore", "identical scan"] as const).map((change) => ({
+        operation,
+        change,
+      })),
+    ),
+  )(
+    "checks the indexed owner observation during $operation after $change",
+    async ({ operation, change }) => {
+      const f = fixture(true);
+      const sessionId = f.summary.id;
+      const summary = f.store.sessions.get(sessionId);
+      expect(summary).toBeTruthy();
+      const indexed = { ...summary!, native_ref: nativeId };
+      holdWriterLock(f);
+      const requestId = randomUUID();
+      expect(await f.send({ deviceId: "desktop-local", requestId })).toMatchObject({
+        accepted: true,
+        status: "waiting-for-owner",
+      });
+      expect(readManagedRecord(f.root, sessionId)).toBeNull();
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<void>();
+      const resolve = f.readers.resolve.bind(f.readers);
+      vi.spyOn(f.readers, "resolve").mockImplementationOnce(async (id) => {
+        try {
+          return await resolve(id);
+        } finally {
+          entered.resolve();
+          await reply.promise;
+        }
+      });
+      const read = () =>
+        operation === "capabilities"
+          ? f.web.managedQuery({ operation, sessionId, experimentalEnabled: true })
+          : f.web.managedQueueList({
+              operation: "queue-list",
+              sessionId,
+              ...(operation === "owner-only queue" && { ownerWaitOnly: true }),
+            });
+      const methods = [...f.methods];
+      const pending = read();
+      try {
+        await entered.promise;
+        if (change === "remove") f.store.sessions.sync("workspace", "codex", []);
+        else if (change !== "identical scan")
+          f.store.sessions.sync("workspace", "codex", [{ ...indexed, archived: true }]);
+        if (change === "identical scan" || change === "archive and restore")
+          f.store.sessions.sync("workspace", "codex", [indexed]);
+      } finally {
+        reply.resolve();
+      }
+      if (change === "identical scan") {
+        expect(await pending).toMatchObject(
+          operation === "capabilities" ? { ownerWaitQueue: true } : { data: [{ id: requestId }] },
+        );
+      } else if (operation === "capabilities") {
+        const result = await pending;
+        expect(result).not.toHaveProperty("ownerWaitQueue");
+        expect(result).toMatchObject({
+          features: { "queue-list": { available: false }, "queue-delete": { available: false } },
+        });
+      } else await expect(pending).rejects.toThrow(/session-(unavailable|archived)/);
+      expect(f.methods).toEqual(methods);
+      expect(hasOwnerWait(f.root, sessionId)).toBe(true);
+      f.store.sessions.sync("workspace", "codex", [indexed]);
+      expect(await read()).toMatchObject(
+        operation === "capabilities" ? { ownerWaitQueue: true } : { data: [{ id: requestId }] },
+      );
+    },
+  );
+
+  it.each(
+    (["before preparation", "before handoff"] as const).flatMap((stage) =>
+      (["archive", "remove", "archive and restore", "identical scan"] as const).map((change) => ({
+        stage,
+        change,
+      })),
+    ),
+  )(
+    "preserves the indexed owner-wait proof through $stage after $change",
+    async ({ stage, change }) => {
+      const f = fixture(true);
+      const sessionId = f.summary.id;
+      const indexed = { ...f.store.sessions.get(sessionId)!, native_ref: nativeId };
+      holdWriterLock(f);
+      const requestId = randomUUID();
+      expect(await f.send({ deviceId: "desktop-local", requestId })).toMatchObject({
+        accepted: true,
+        status: "waiting-for-owner",
+      });
+      expect(readManagedRecord(f.root, sessionId)).toBeNull();
+      const client = {};
+      const input = { operation: "queue-list", sessionId, ownerWaitOnly: true };
+      const service = openReadDeliveryService(f.root);
+      const unchanged = [...f.methods];
+      const binding = "a".repeat(43);
+      try {
+        const reply = await service.request(
+          client,
+          READ_DELIVERY_READ,
+          { host: { request: input } },
+          () => true,
+          async () => ({ result: await f.web.managedQueueList(input) }),
+        );
+        const { candidate } = reply.result as ReadDeliveryReply<unknown>;
+        expect(reply.result).toMatchObject({
+          result: { data: [{ id: requestId, ownerWait: true }] },
+          candidate: { source: { homeEntry: f.home } },
+        });
+        expect(candidate).toBeDefined();
+        const prepare = () =>
+          service.request(
+            client,
+            READ_DELIVERY_PREPARE,
+            { candidate: candidate!.id, binding },
+            () => true,
+            async () => ({}),
+          );
+        let prepared = stage === "before handoff" ? await prepare() : undefined;
+        if (prepared) expect(prepared).toHaveProperty("result.slot");
+        if (change === "remove") f.store.sessions.sync("workspace", "codex", []);
+        else if (change !== "identical scan")
+          f.store.sessions.sync("workspace", "codex", [{ ...indexed, archived: true }]);
+        if (change === "identical scan" || change === "archive and restore")
+          f.store.sessions.sync("workspace", "codex", [indexed]);
+
+        prepared ??= await prepare();
+        const receive = vi.fn();
+        const handoff = () =>
+          consumeReadDelivery(
+            f.root,
+            candidate!.instance,
+            prepared.result as ReadDeliveryTicket,
+            binding,
+            receive,
+          );
+        if (change === "identical scan") {
+          expect(prepared).toHaveProperty("result.slot");
+          handoff();
+          expect(receive).toHaveBeenCalledOnce();
+        } else {
+          if (stage === "before preparation") {
+            expect(prepared).toMatchObject({ error: { data: { detail: "session-unavailable" } } });
+          } else {
+            expect(handoff).toThrow();
+          }
+          expect(receive).not.toHaveBeenCalled();
+        }
+        expect(hasOwnerWait(f.root, sessionId)).toBe(true);
+        expect(f.methods).toEqual(unchanged);
+      } finally {
+        service.close();
+      }
+    },
+  );
 
   it("releases after a completed turn is idle and automatically resumes an old released adoption", async () => {
     vi.useFakeTimers();
@@ -10276,14 +11130,6 @@ describe("Codex automatic CLI continuation", () => {
 });
 
 describe("Codex Desktop follow", () => {
-  function holdWriterLock(f: ReturnType<typeof fixture>) {
-    const directory = path.join(f.home, "thread-writer-locks");
-    mkdirSync(directory, { recursive: true });
-    const release = acquirePortableFileLease(path.join(directory, `${nativeId}.lock`));
-    cleanups.push(release);
-    return release;
-  }
-
   function followerFixture(
     options: {
       deferred?: boolean;

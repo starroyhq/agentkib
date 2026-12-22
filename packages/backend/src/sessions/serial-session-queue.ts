@@ -1,4 +1,4 @@
-import { controlRequest, identifiers, refusal } from "./serial-queue-requests";
+import { controlRequest, refusal, scheduleRequest } from "./serial-queue-requests";
 export { isSerialQueueControl } from "./serial-queue-requests";
 import type { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -43,6 +43,9 @@ import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-dele
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "../orchestration/worker-queue-receipt-evidence";
 import {
   acpQueueInput,
+  codexQueueInput,
+  codexQueueParts,
+  codexQueuePreview,
   assertQueuedAcpAttachments,
   replaceQueueText,
   serialQueueInput,
@@ -72,9 +75,6 @@ import { beforeScheduledControlWrite, observeControlClaim } from "./control-clai
 import { resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
 import {
   activeSerialQueueKeys,
-  codexQueueInput,
-  codexQueueParts,
-  codexQueuePreview,
   isActionPause,
   clearResolvedPause,
   workerQueuePause,
@@ -158,27 +158,6 @@ const uploadSupport = z.object({
     attachmentKinds: z.object({ image: z.boolean(), files: z.boolean() }),
   }),
 });
-const scheduleTarget = {
-  ...identifiers,
-  expectedRevision: z.number().int().nonnegative(),
-  itemId: z.uuid(),
-};
-const scheduleRequest = z.discriminatedUnion("operation", [
-  z.strictObject({ ...scheduleTarget, operation: z.literal("schedule-prepare") }),
-  z.strictObject({
-    ...scheduleTarget,
-    operation: z.literal("schedule-dispatch"),
-    permitId: z.uuid(),
-    restrictNativePolicy: z.boolean().optional(),
-  }),
-  z.strictObject({
-    ...identifiers,
-    operation: z.literal("schedule-pause"),
-    reason: z.string().max(256).optional(),
-    itemId: z.uuid().optional(),
-    scheduledRequestId: z.uuid().optional(),
-  }),
-]);
 const sessionForQueueKey = (key: string) =>
   key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":"));
 
@@ -443,7 +422,10 @@ export class SerialSessionQueue {
   ) {
     const scope = this.scope(sessionId);
     const readable = !!scope && live.status !== "unsupported";
-    const writable = readable && experimentalEnabled;
+    const state =
+      scope && (this.codex ? this.#store.peek(scope.key, "no-wait", true) : this.#state(scope));
+    const mayControl = readable && experimentalEnabled;
+    const writable = mayControl && (!this.codex || !state || state.bootId === this.bootId);
     const kinds =
       attachmentQueue &&
       queuedAcpUploadsEnabled(this.environment) &&
@@ -452,7 +434,6 @@ export class SerialSessionQueue {
       serialQueueMode(executionModes[scope.agent])
         ? uploadSupport.safeParse(live.features).data?.attachments.attachmentKinds
         : undefined;
-    const state = scope && this.#state(scope);
     const unresolved = state?.work.some(
       ({ status }) => status === "unknown" || status === "dispatched",
     );
@@ -461,7 +442,7 @@ export class SerialSessionQueue {
     return {
       queue: grant(writable),
       ...(stopPausesQueue &&
-        writable && { [REMOTE_CAPABILITIES.session.stopPausesQueue]: { available: true } }),
+        mayControl && { [REMOTE_CAPABILITIES.session.stopPausesQueue]: { available: true } }),
       "queue-list": grant(readable),
       "queue-add": {
         ...grant(writable),
@@ -473,16 +454,19 @@ export class SerialSessionQueue {
       "queue-steer": grant(false, "unsupported-operation"),
       "queue-pause": grant(writable && !state?.paused),
       "queue-resume": grant(
-        writable && state?.paused === true && !unresolved,
+        mayControl &&
+          state?.paused === true &&
+          !unresolved &&
+          !state.work.some(({ status }) => status === "claimed"),
         unresolved ? "control-outcome-unconfirmed" : "queue-unavailable",
       ),
     };
   }
 
-  list(sessionId: string, limit = 100) {
-    const scope = this.#requireScope(sessionId);
-    const state = this.#state(scope);
+  list(sessionId: string, limit = 100, scope = this.#requireScope(sessionId)) {
+    const state = this.codex ? this.#store.peek(scope.key, "no-wait", true) : this.#state(scope);
     const codex = this.codex !== undefined;
+    const stale = !!(codex && state && state.bootId !== this.bootId);
     const structured = codex || structuredQueueOptions[scope.agent] !== undefined;
     return {
       sessionId,
@@ -500,14 +484,15 @@ export class SerialSessionQueue {
             ...(codex ? codexQueuePreview(item.input) : serialQueuePreview(item.input)),
             actions: {
               update:
-                item.status === "pending" && !access.protectedUpload
+                !stale && item.status === "pending" && !access.protectedUpload
                   ? { available: true }
                   : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
-              delete: access.unconfirmed
-                ? { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }
-                : item.status === "pending" || item.status === "unknown"
-                  ? { available: true }
-                  : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
+              delete:
+                stale || access.unconfirmed
+                  ? { available: false, reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }
+                  : item.status === "pending" || item.status === "unknown"
+                    ? { available: true }
+                    : { available: false, reason: REMOTE_ERROR_CODES.queueItemUnavailableDetail },
             },
           };
         }),

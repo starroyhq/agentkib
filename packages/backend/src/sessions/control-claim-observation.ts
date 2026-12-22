@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { queueClaimOwnership } from "./queue-evidence-snapshot";
+import { queueAttemptOwned, queueClaimOwnership } from "./queue-evidence-snapshot";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const claimObservation = new AsyncLocalStorage<{
@@ -43,7 +43,7 @@ export function scheduledControlAuthority(requestId: string): (() => void) | und
 }
 
 /** A scheduled send may claim its own reserved number, using its exact in-flight identity. */
-export function ownsScheduledControlClaim(
+function ownsScheduledControlClaim(
   database: DatabaseSync,
   requestId: string,
   sessionId: string,
@@ -64,6 +64,20 @@ export function ownsScheduledControlClaim(
     dispatch.runtimeBootId === evidence.runtimeBootId &&
     queueClaimOwnership(database, { ...dispatch, requestId }) === "P"
   );
+}
+
+export function assertScheduledControlClaim(
+  database: DatabaseSync,
+  requestId: string,
+  sessionId: string,
+  deviceId: string | null,
+  evidence: Record<string, unknown>,
+): void {
+  if (
+    queueAttemptOwned(database, requestId) &&
+    !ownsScheduledControlClaim(database, requestId, sessionId, deviceId, evidence)
+  )
+    throw new Error("request-id-reused-with-different-input");
 }
 
 export function beforeScheduledControlWrite(authorize: () => void, onRefused: () => void) {

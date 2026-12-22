@@ -52,3 +52,25 @@ export const controlRequest = z
     ({ operation, queuedSubmissionIds }) =>
       (operation === "queue-reorder") === (queuedSubmissionIds !== undefined),
   );
+
+const scheduleTarget = {
+  ...identifiers,
+  expectedRevision: z.number().int().nonnegative(),
+  itemId: z.uuid(),
+};
+export const scheduleRequest = z.discriminatedUnion("operation", [
+  z.strictObject({ ...scheduleTarget, operation: z.literal("schedule-prepare") }),
+  z.strictObject({
+    ...scheduleTarget,
+    operation: z.literal("schedule-dispatch"),
+    permitId: z.uuid(),
+    restrictNativePolicy: z.boolean().optional(),
+  }),
+  z.strictObject({
+    ...identifiers,
+    operation: z.literal("schedule-pause"),
+    reason: z.string().max(256).optional(),
+    itemId: z.uuid().optional(),
+    scheduledRequestId: z.uuid().optional(),
+  }),
+]);

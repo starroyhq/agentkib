@@ -7,8 +7,6 @@ import {
   permits,
 } from "./evidence-adjudication";
 import { queueIdsAvailable, queueAttemptOwned } from "./queue-evidence-snapshot";
-import { z } from "zod";
-import { serialQueueInput, serialQueuePreview } from "./serial-queue-input";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
 import { withManagedLedgerReader } from "../managed-ledger";
 import type { DatabaseSync } from "node:sqlite";
@@ -87,34 +85,6 @@ export function serialSubmission(item: ClaudeHostWork) {
     requestId: item.requestId,
     clientUserMessageId: item.originRequestId,
     status: item.status,
-  };
-}
-
-export const codexQueueParts = z
-  .array(z.looseObject({ type: z.string().min(1).max(64) }))
-  .min(1)
-  .max(32);
-
-export function codexQueueInput(input: unknown, text: string | undefined) {
-  if (input === undefined) return serialQueueInput(undefined, text, false);
-  if (text !== undefined) throw new Error("invalid-queue-input");
-  const parts = codexQueueParts.parse(input);
-  if (Buffer.byteLength(JSON.stringify(parts), "utf8") > 256 * 1024)
-    throw new Error("invalid-queue-input");
-  return parts;
-}
-
-export function codexQueuePreview(input: unknown) {
-  if (typeof input === "string") return serialQueuePreview(input);
-  const parts = codexQueueParts.safeParse(input).data ?? [];
-  const content = parts.map(({ type, text }) =>
-    type === "text" && typeof text === "string"
-      ? { type, text }
-      : { type: ["localImage", "computerPath", "skill"].includes(type) ? type : "file" },
-  );
-  return {
-    text: content.flatMap((part) => ("text" in part ? [part.text] : [])).join("\n"),
-    input: content,
   };
 }
 

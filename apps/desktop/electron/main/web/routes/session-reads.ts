@@ -14,6 +14,7 @@ import {
 import { projectQueueActionAck } from "../session-control-reasons";
 import { isFinishedReceipt, type OutcomeReceipt } from "../control-receipt-observation";
 import { HttpError } from "../http-error";
+import { runtimeReadDetail } from "../read-request-errors";
 import { beginScopedSessionRead, supportsScopedHttpReads } from "../session-read-exit";
 import * as sessionReads from "../session-read-routes";
 import {
@@ -91,6 +92,62 @@ export function claimedSessionRead(
   });
 }
 
+/** Share the first rollout choice across every read contributing to one response. */
+export function createScopedSessionReadPlan(svc: WebAccessService, hash: string) {
+  const { scopeRuntime, scopeReplica, scopedSessionReads, sessionRequest } = svc.options;
+  const runtime = scopeRuntime?.();
+  const boot = runtime?.boot;
+  const supportsScopedReads = supportsScopedHttpReads(runtime);
+  let rollout: Promise<boolean> | undefined;
+  return (
+    res: ConversationResponse | undefined,
+    sessionId: string,
+    registeredLan = false,
+    codexOnly = false,
+  ) => {
+    if (!sessionRequest || !scopedSessionReads || !scopeRuntime || !supportsScopedReads) return;
+    const authorize = () => {
+      const device = svc.grant(hash);
+      return {
+        stamp: svc.grantStamp(hash),
+        claim: {
+          workspaces:
+            svc.isFullAccess(device) || (registeredLan && svc.options.mode === "lan")
+              ? ("registered" as const)
+              : (svc.config.allowedWorkspaceIds ?? []),
+          ...(codexOnly && { agents: ["codex"] }),
+        },
+      };
+    };
+    svc.grant(hash);
+    const requestedGrant = svc.grantStamp(hash);
+    rollout ??= scopedSessionReads();
+    return rollout.then((enabled) => {
+      if (!enabled) return;
+      // Only responses admitted by the old path can count toward observation.
+      if (res) svc.options.scopeShadow?.cancel(res);
+      svc.grant(hash);
+      const current = scopeRuntime();
+      if (current?.boot !== boot || !supportsScopedHttpReads(current))
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+      if (requestedGrant !== svc.grantStamp(hash))
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+      const selection = beginScopedSessionRead({
+        enabled,
+        sessionId,
+        authorize,
+        runtime: scopeRuntime,
+        watermark: () => scopeReplica?.()?.watermark(),
+        observe: (stamp) => scopeReplica?.()?.observeProof(stamp),
+      });
+      if (!selection) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+      return selection;
+    });
+  };
+}
+
+export type ScopedSessionReadPlan = ReturnType<typeof createScopedSessionReadPlan>;
+
 export function scopedSessionRead(
   svc: WebAccessService,
   res: ConversationResponse | undefined,
@@ -99,44 +156,7 @@ export function scopedSessionRead(
   registeredLan = false,
   codexOnly = false,
 ) {
-  const { scopeRuntime, scopeReplica, scopedSessionReads, sessionRequest } = svc.options;
-  const runtime = scopeRuntime?.();
-  if (!sessionRequest || !scopedSessionReads || !scopeRuntime || !supportsScopedHttpReads(runtime))
-    return;
-  const authorize = () => {
-    const device = svc.grant(hash);
-    return {
-      stamp: svc.grantStamp(hash),
-      claim: {
-        workspaces:
-          svc.isFullAccess(device) || (registeredLan && svc.options.mode === "lan")
-            ? ("registered" as const)
-            : (svc.config.allowedWorkspaceIds ?? []),
-        ...(codexOnly && { agents: ["codex"] }),
-      },
-    };
-  };
-  svc.grant(hash);
-  const requestedGrant = svc.grantStamp(hash);
-  return scopedSessionReads().then((enabled) => {
-    if (!enabled) return;
-    // Only responses admitted by the old path can count toward observation.
-    if (res) svc.options.scopeShadow?.cancel(res);
-    svc.grant(hash);
-    const current = scopeRuntime();
-    if (current?.boot !== runtime?.boot || !supportsScopedHttpReads(current))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-    if (requestedGrant !== svc.grantStamp(hash))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
-    return beginScopedSessionRead({
-      enabled,
-      sessionId,
-      authorize,
-      runtime: scopeRuntime,
-      watermark: () => scopeReplica?.()?.watermark(),
-      observe: (stamp) => scopeReplica?.()?.observeProof(stamp),
-    });
-  });
+  return createScopedSessionReadPlan(svc, hash)(res, sessionId, registeredLan, codexOnly);
 }
 
 export async function catalogSession(svc: WebAccessService, sessionId: string) {
@@ -382,24 +402,48 @@ export function matchSessionRead(
       const sessionId = svc.field(url.searchParams.get("sessionId"));
       const permission = lan ? "send" : "advancedControl";
       const device = svc.grant(hash, permission);
+      const grantStamp = svc.grantStamp(hash);
       const workspaceId = await queueScope(svc, sessionId, hash, legacyCodex);
       if (svc.grant(hash, permission).id !== device.id)
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+      const verifyQueueWorkspace = async (codexOnly = legacyCodex) => {
+        if ((await queueScope(svc, sessionId, hash, codexOnly)) !== workspaceId)
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+      };
+      const currentQueueGrant = () => {
+        const current = svc.grant(hash, permission);
+        if (current.id !== device.id)
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+        if (grantStamp !== svc.grantStamp(hash))
+          throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+        return current;
+      };
       const result = lan
         ? {
             data: (await ownerWaitQueue(svc, sessionId, workspaceId)).filter(
               (item) => item.ownerWaitDeviceId === device.id,
             ),
           }
-        : ((await svc.runtime({ operation: "queue-list", sessionId })) as {
+        : ((await svc
+            .runtime({ operation: "queue-list", sessionId })
+            .catch(async (error: unknown) => {
+              const reason = runtimeReadDetail(error);
+              const homeChanged =
+                reason === REMOTE_ERROR_CODES.codexHomeChanged ||
+                reason === REMOTE_ERROR_CODES.codexHomeUnavailable;
+              if (!homeChanged && reason !== REMOTE_ERROR_CODES.sessionReleased) throw error;
+              await verifyQueueWorkspace(true);
+              currentQueueGrant();
+              if (homeChanged)
+                throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState, reason);
+              throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionReleased);
+            })) as {
             data?: QueueEntry[];
             reason?: string;
             unconfirmedItemIds?: string[];
           });
-      if ((await queueScope(svc, sessionId, hash, legacyCodex)) !== workspaceId)
-        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-      const current = svc.grant(hash, permission);
-      if (current.id !== device.id) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+      await verifyQueueWorkspace();
+      const current = currentQueueGrant();
       if ("reason" in result && result.reason === "queue-too-large")
         throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.queueTooLarge);
       const entries = result.data ?? [];

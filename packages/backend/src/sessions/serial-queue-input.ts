@@ -157,3 +157,31 @@ export function serialQueuePreview(input: unknown) {
     input: content,
   };
 }
+
+export const codexQueueParts = z
+  .array(z.looseObject({ type: z.string().min(1).max(64) }))
+  .min(1)
+  .max(32);
+
+export function codexQueueInput(input: unknown, text: string | undefined) {
+  if (input === undefined) return serialQueueInput(undefined, text, false);
+  if (text !== undefined) throw new Error("invalid-queue-input");
+  const parts = codexQueueParts.parse(input);
+  if (Buffer.byteLength(JSON.stringify(parts), "utf8") > 256 * 1024)
+    throw new Error("invalid-queue-input");
+  return parts;
+}
+
+export function codexQueuePreview(input: unknown) {
+  if (typeof input === "string") return serialQueuePreview(input);
+  const parts = codexQueueParts.safeParse(input).data ?? [];
+  const content = parts.map(({ type, text }) =>
+    type === "text" && typeof text === "string"
+      ? { type, text }
+      : { type: ["localImage", "computerPath", "skill"].includes(type) ? type : "file" },
+  );
+  return {
+    text: content.flatMap((part) => ("text" in part ? [part.text] : [])).join("\n"),
+    input: content,
+  };
+}

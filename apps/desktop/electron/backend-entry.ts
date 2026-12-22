@@ -16,6 +16,13 @@ import {
   serveLocalRuntime,
 } from "@agentkib/backend/local-runtime-service";
 import { BACKEND_INITIALIZE } from "@agentkib/backend/migration";
+import {
+  isDirectReadDelivery,
+  openReadDeliveryService,
+  readDeliveryDataDir,
+  readDeliveryFrame,
+  type ReadDeliveryService,
+} from "@agentkib/backend/read-delivery-service";
 import { NativeHistoryWork } from "@agentkib/backend/native-history-work";
 import {
   finalizeScopedSubscriptionReply,
@@ -80,6 +87,10 @@ function startAttachedBackend() {
   );
   let diagnostics: ReturnType<typeof initializeLocalRuntimeDiagnostics>;
   const pending = new Set<Promise<void>>();
+  const deliveryClient = {};
+  let delivery: ReadDeliveryService | undefined;
+  let deliveryRoot: string | undefined;
+  let deliveryReady = false;
   const scopeShadow = new LocalRuntimeScopeShadow();
   /** "Backend is closing" replies still being written. */
   const closingReplies = new Set<Promise<unknown>>();
@@ -179,6 +190,57 @@ function startAttachedBackend() {
           await send(reply);
           return;
         }
+        const privateRead = readDeliveryFrame(request);
+        if (privateRead && delivery) {
+          const { id, method, params } = privateRead;
+          reply = {
+            jsonrpc: "2.0",
+            id,
+            ...(await delivery.request(
+              deliveryClient,
+              method,
+              params,
+              () => deliveryReady && !closing,
+              () =>
+                backend.handleAsync({
+                  jsonrpc: "2.0",
+                  id,
+                  method: RUNTIME_METHODS.sessionRequest,
+                  params,
+                }),
+            )),
+          };
+          await send(reply);
+          return;
+        }
+        const dataDir = readDeliveryDataDir(request, BACKEND_INITIALIZE);
+        if (dataDir && path.isAbsolute(dataDir)) {
+          if (deliveryRoot && deliveryRoot !== dataDir)
+            throw new Error("Attached runtime data directory does not match");
+          deliveryReady = false;
+          delivery?.disconnect(deliveryClient);
+          delivery ??= openReadDeliveryService(dataDir);
+          deliveryRoot = dataDir;
+        }
+        if (
+          delivery &&
+          typeof request === "object" &&
+          request !== null &&
+          "method" in request &&
+          typeof request.method === "string" &&
+          "params" in request &&
+          isDirectReadDelivery(request.method, request.params)
+        ) {
+          await delivery.direct(
+            () => deliveryReady && !closing,
+            () => backend.handleAsync(request),
+            (value) => {
+              reply = { jsonrpc: "2.0", id: "id" in request ? request.id : null, ...value };
+              return send(reply);
+            },
+          );
+          return;
+        }
         const upgrading = stopping && applicationUpdateShutdown(request);
         // Prepare while the providers are still live, then keep the normal RPC drain.
         const decision = upgrading ? await backend.prepareUpgradeQuitWork() : undefined;
@@ -201,6 +263,7 @@ function startAttachedBackend() {
             backend.finalizeScopedSubscription(seed),
           );
         reply = response;
+        if (dataDir) deliveryReady = !response.error;
         await send(response);
         if (
           !response.error &&
@@ -217,6 +280,7 @@ function startAttachedBackend() {
         finish?.(reply, observation);
       }
       if (!shouldExit) return;
+      delivery?.close();
       await diagnostics?.close();
       process.exit(0);
     })()
@@ -228,6 +292,7 @@ function startAttachedBackend() {
           process.exitCode = 1;
           return;
         } finally {
+          delivery?.close();
           await diagnostics?.close();
         }
         process.exit(1);
@@ -271,6 +336,7 @@ function startAttachedBackend() {
           process.exitCode = 1;
           return;
         } finally {
+          delivery?.close();
           await diagnostics?.close();
         }
         process.exit(0);

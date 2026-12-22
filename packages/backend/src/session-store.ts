@@ -166,6 +166,7 @@ export class SessionStore {
       workspace: string,
       candidates: readonly IndexedCodexCandidate[],
     ) => boolean,
+    private readonly onQueueReadFactsChanged?: (ids?: readonly string[]) => void,
   ) {}
   request(method: string, value: unknown) {
     const { workspaceId } = parameters(z.object({ workspaceId: z.string() }), value);
@@ -290,6 +291,33 @@ export class SessionStore {
       this.sql.one(`SELECT ${columns} FROM conversation_collection_sessions WHERE id=?`, id);
     return row ? sessionRow(row) : null;
   }
+  /** Indexed identity and readability used by queue observations, including missing rows. */
+  queueReadFacts(id: string) {
+    const rows = this.sql.rows(
+      `SELECT 'workspace' AS source,agent,workspace_id,archived,sidechain,availability,origin,cwd,
+        ${visibleClassification("s")} AS visible FROM conversation_sessions s WHERE id=?
+       UNION ALL SELECT 'collection',agent,workspace_id,archived,sidechain,availability,origin,cwd,
+        ${visibleClassification("s")} FROM conversation_collection_sessions s WHERE id=?`,
+      id,
+      id,
+    );
+    // A row in both tables has no single proved index source.
+    const [row] = rows;
+    if (rows.length > 1) return undefined;
+    if (!row) return null;
+    return {
+      source: String(row.source),
+      workspaceId: String(row.workspace_id),
+      agent: String(row.agent),
+      archived: Boolean(row.archived),
+      sidechain: Boolean(row.sidechain),
+      availability: String(row.availability),
+      visible: Boolean(row.visible),
+      origin: String(row.origin),
+      cwd: typeof row.cwd === "string" ? row.cwd : null,
+      nativeRef: this.nativeRefHint(id) ?? null,
+    };
+  }
   status(id: string) {
     const now = Date.now();
     return this.sql
@@ -366,7 +394,7 @@ export class SessionStore {
         )
           changed = true;
       }
-      return changed;
+      return { changed, afterCommit: () => this.onQueueReadFactsChanged?.() };
     });
   }
   id(agent: Agent, nativeRef: string): string {
@@ -456,6 +484,15 @@ export class SessionStore {
     const probe = this.newlyIndexedChangesScope;
     const observers = [...this.#activityObservers].filter(([, agents]) => agents.has(agent));
     const activity: string[] = [];
+    const afterCommit = () => {
+      for (const { id, native_ref } of prepared) {
+        this.#nativeRefs.delete(id);
+        this.#nativeRefs.set(id, native_ref);
+        if (this.#nativeRefs.size > 20_000)
+          this.#nativeRefs.delete(this.#nativeRefs.keys().next().value!);
+      }
+      if (isCodex) this.onQueueReadFactsChanged?.();
+    };
     this.#writeAttribution(() => {
       const owner = ["open-claw", "hermes", "grok-build"].includes(agent)
         ? (normalizedOwner ?? this.owner(workspace))
@@ -704,18 +741,14 @@ export class SessionStore {
             workspace,
           );
       }
-      return changed || checkCommitted;
+      return { changed: changed || checkCommitted, afterCommit };
     });
-    for (const { id, native_ref } of prepared) {
-      this.#nativeRefs.delete(id);
-      this.#nativeRefs.set(id, native_ref);
-      if (this.#nativeRefs.size > 20_000)
-        this.#nativeRefs.delete(this.#nativeRefs.keys().next().value!);
-    }
     if (activity.length) for (const [observe] of observers) observe(activity);
   }
-  #writeAttribution(operation: () => boolean | (() => boolean)): void {
-    const changed = this.sql.transaction(operation);
+  #writeAttribution(
+    operation: () => { changed: boolean | (() => boolean); afterCommit: () => void },
+  ): void {
+    const { changed } = this.sql.transaction(operation, ({ afterCommit }) => afterCommit());
     if (typeof changed === "function" ? changed() : changed) this.onAttributionChanged?.();
   }
   #replaceRows(
@@ -781,7 +814,7 @@ export class SessionStore {
           );
         }
       }
-      return changed;
+      return { changed, afterCommit: () => this.onQueueReadFactsChanged?.(ids) };
     });
   }
   failure(workspace: string, agent: Agent, detail: string, retryable = true): void {

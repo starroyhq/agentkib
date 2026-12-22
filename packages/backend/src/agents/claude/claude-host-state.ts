@@ -1,12 +1,13 @@
 import { validClaudeDeviceId } from "../../sessions/managed-control-device";
 export { validClaudeDeviceId } from "../../sessions/managed-control-device";
-import { claudeSessionTitle } from "./claude-session-title";
-export { claudeSessionTitle } from "./claude-session-title";
 import {
   assertSerialQueueCandidate,
   serialCandidateAvailable,
   reservedQueueCommandRefusal,
 } from "../../sessions/serial-queue-dispatch";
+import { claudeSessionTitle, isClaudeCatalogRow } from "./claude-host-title";
+import { queueReadFactsChanged } from "../../sessions/queue-read-world";
+import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
 import { resetQueuedDispatchAttempt } from "../../sessions/queue-dispatch-attempt";
 import type { PersonalQueueScope } from "../../sessions/personal-queue-attempt-facts";
 import { claudeScheduleCandidateIds } from "./claude-schedule-candidates";
@@ -78,6 +79,7 @@ import {
   clearObservedClaudeSchedulePause,
   normalizeClaudeScheduleStop,
   normalizeSchedulePause,
+  projectClaudeScheduleRestart,
   recoverClaudeScheduleBoot,
   retireLegacyArchive,
   retireScheduleWork,
@@ -139,16 +141,7 @@ export type ClaudeLocalTitleScope = {
   executionMode: "claude-follower" | "claude-managed";
 };
 
-function isClaudeCatalogRow(row: unknown): row is Record<string, unknown> & { id: string } {
-  return (
-    !!row &&
-    typeof row === "object" &&
-    "id" in row &&
-    typeof row.id === "string" &&
-    "agent" in row &&
-    row.agent === "claude-code"
-  );
-}
+export { claudeSessionTitle } from "./claude-host-title";
 
 export type ClaudeSettings = {
   model?: string;
@@ -532,10 +525,10 @@ export class ClaudeHostStateStore {
         scheduleChanged =
           !!before && record !== row?.record && changedClaudeSchedule(before, state);
       }
-      database.exec("COMMIT");
+      commitReadDeliveryFacts(database, this.dataDir, () => this.#queueReadChanged(sessionId));
     } catch (error) {
       try {
-        database.exec("ROLLBACK");
+        if (database.isTransaction) database.exec("ROLLBACK");
       } catch {
         /* Preserve the operation failure. */
       }
@@ -573,14 +566,21 @@ export class ClaudeHostStateStore {
       database.exec(
         "CREATE TABLE IF NOT EXISTS claude_host_states(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",
       );
+      beginManagedLedgerWrite(database);
       database.prepare("DELETE FROM claude_host_states WHERE session_id=?").run(sessionId);
+      commitReadDeliveryFacts(database, this.dataDir, () => this.#queueReadChanged(sessionId));
     } finally {
       database.close();
     }
   }
 
-  peek(sessionId: string, mode?: "no-wait") {
-    return observeClaudeHostState(this.dataDir, sessionId, this.scheduling, mode);
+  #queueReadChanged = (id: string) =>
+    queueReadFactsChanged(this.dataDir, "queue", [this.scheduling.workerSessionId?.(id) ?? id]);
+
+  peek(sessionId: string, mode?: "no-wait", projectRestart = false) {
+    const state = observeClaudeHostState(this.dataDir, sessionId, this.scheduling, mode);
+    if (state && projectRestart) projectClaudeScheduleRestart(state, this.bootId);
+    return state;
   }
 
   observeTaskStart(sessionId: string, requestId: string, notify?: TaskStartObserver): void {

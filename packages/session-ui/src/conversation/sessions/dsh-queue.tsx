@@ -1,3 +1,4 @@
+import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import { nextQueueObservationOrder } from "./queue-read-order";
 import {
   useCallback,
@@ -32,7 +33,6 @@ import {
   type SessionQueue,
   type WebClient,
 } from "@agentkib/web-client";
-import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import {
   canDeleteLockedQueue,
   canReadSessionQueue,
@@ -56,11 +56,7 @@ import { sessionCopy, sessionCopyForSurface, sessionReason } from "./session-cop
 import { sessionAgentCopy } from "./session-agent-copy";
 import { composerLayoutCopy } from "./composer-layout-copy";
 import { InlineQueueRecoveryContext } from "./inline-queue-context";
-import {
-  isQueueAuthorityFailure,
-  isReleasedQueueRead,
-  useQueueReadAccess,
-} from "./queue-read-access";
+import { useQueueReadAccess } from "./queue-read-access";
 export { InlineQueueRecoveryContext } from "./inline-queue-context";
 import { latestSessionSchedule } from "./session-unavailable-slot";
 import {
@@ -155,8 +151,11 @@ export function SessionSendQueue({
     canReadSessionQueue(panel, selected, capabilities, access) &&
     (!panel?.automatic || queueList?.available === true);
   const permitted = !!panel && queueAccessGranted(access);
-  const { scope, generation, blocked, released, reason, canRetainReleased, markReleased } =
-    useQueueReadAccess(session, permitted, panel?.readBindingRefusals);
+  const { scope, generation, blocked, released, reason, canRetainReleased } = useQueueReadAccess(
+    session,
+    permitted,
+    panel?.readBindingRefusals,
+  );
   const bootId = access?.bootId;
   const deviceId = access?.device?.id;
   const runtimeBootId = live?.sessionId === selected ? live.runtimeBootId : undefined;
@@ -261,11 +260,13 @@ export function SessionSendQueue({
     const started = nextQueueObservationOrder();
     // A same-key refresh still starts a new observation and must revoke the previous write grant.
     setActiveReadVersion(readVersion);
-    const isCurrent = () => !abort.signal.aborted && scope.readCurrent(generation);
+    const isCurrent = (read?: number) =>
+      !abort.signal.aborted && scope.readCurrent(generation, read);
     retryBusyRead(() => client.sessionQueue(selected, agent, abort.signal), abort.signal).then(
       (value) => {
-        if (!isCurrent()) return;
+        if (!isCurrent(started)) return;
         if (!matchesQueueRead(value, selected)) {
+          scope.invalidateQueue();
           setSnapshot((prior) => ({
             authority,
             readKey,
@@ -288,14 +289,7 @@ export function SessionSendQueue({
       },
       (reason) => {
         if (!isCurrent()) return;
-        if (isReleasedQueueRead(reason)) {
-          markReleased();
-          return;
-        }
-        if (isQueueAuthorityFailure(reason, panel?.readBindingRefusals)) {
-          scope.block("unverified");
-          return;
-        }
+        if (scope.rejectQueueRead(reason, started, panel?.readBindingRefusals)) return;
         // Keep the last known items in view; the note says they may be out of date.
         setSnapshot((prior) => ({
           authority,
@@ -322,7 +316,6 @@ export function SessionSendQueue({
     online,
     readKey,
     authority,
-    markReleased,
     scope,
     generation,
     panel?.readBindingRefusals,

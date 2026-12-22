@@ -3,8 +3,12 @@ import type { SessionAction, SessionQueue, WebClient } from "@agentkib/web-clien
 type WriteFields = { queuedSubmissionId?: string; queuedSubmissionIds?: string[] };
 type ReadBoundary = {
   client: WebClient;
-  readCurrent(generation: number): boolean;
-  confirmQueue(started: number, queue: SessionQueue): object | undefined;
+  confirmQueue(
+    sessionId: string,
+    generation: number,
+    started: number,
+    queue: SessionQueue,
+  ): object | undefined;
   queueCurrent(token: object | undefined): boolean;
   subscribe(listener: () => void): () => void;
 };
@@ -38,12 +42,15 @@ export function queueWriteGrant(
   signal: AbortSignal,
   queue: SessionQueue,
 ): QueueWriteGrant {
-  const token = scope.confirmQueue(started, queue);
+  const token =
+    matchesQueueRead(queue, sessionId) && !signal.aborted
+      ? scope.confirmQueue(sessionId, generation, started, queue)
+      : undefined;
   return {
     client: scope.client,
     sessionId,
     queue,
-    isCurrent: () => !signal.aborted && scope.readCurrent(generation) && scope.queueCurrent(token),
+    isCurrent: () => !signal.aborted && scope.queueCurrent(token),
     subscribe(listener) {
       const unsubscribe = scope.subscribe(listener);
       signal.addEventListener("abort", listener);

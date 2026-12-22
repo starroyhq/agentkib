@@ -1,14 +1,6 @@
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
+import { createContext, useContext, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 import {
-  createContext,
-  useCallback,
-  useContext,
-  useLayoutEffect,
-  useMemo,
-  useSyncExternalStore,
-} from "react";
-import {
-  ApiError,
   REMOTE_ERROR_CODES,
   type Access,
   type ConversationSessionSummary,
@@ -18,7 +10,16 @@ import {
   type WebClient,
 } from "@agentkib/web-client";
 import { capabilityAccessBinding } from "../../use-session-capabilities";
-import { capabilityReadStart, nextQueueObservationOrder } from "./queue-read-order";
+import {
+  capabilityReadStart,
+  nextQueueObservationOrder,
+  subscribeQueueReadRevocation,
+} from "./queue-read-order";
+import {
+  isQueueAuthorityFailure,
+  isQueueBindingRefusal,
+  isReleasedQueueRead,
+} from "./queue-read-authority";
 
 type QueueSource = {
   selected: string;
@@ -28,42 +29,6 @@ type QueueSource = {
   live?: Live;
   capabilities?: SessionCapabilities;
 };
-
-export function isReleasedQueueRead(error: unknown) {
-  return (
-    error instanceof ApiError &&
-    error.status === 409 &&
-    (error.code === REMOTE_ERROR_CODES.sessionReleased ||
-      error.reason === REMOTE_ERROR_CODES.sessionReleased)
-  );
-}
-
-export function isQueueBindingRefusal(
-  reason: string | undefined,
-  providerReasons?: readonly string[],
-) {
-  return (
-    reason !== undefined &&
-    (reason === REMOTE_ERROR_CODES.accessChanged ||
-      reason === REMOTE_ERROR_CODES.accessEnded ||
-      reason === REMOTE_ERROR_CODES.workspaceNotAuthorized ||
-      reason === REMOTE_ERROR_CODES.permissionDenied ||
-      reason === REMOTE_ERROR_CODES.sessionWorkspaceMismatch ||
-      reason === REMOTE_ERROR_CODES.sessionUnavailable ||
-      reason === "session-archived" ||
-      providerReasons?.includes(reason) === true)
-  );
-}
-
-export function isQueueAuthorityFailure(error: unknown, providerReasons?: readonly string[]) {
-  return (
-    error instanceof ApiError &&
-    (error.status === 401 ||
-      error.status === 403 ||
-      isQueueBindingRefusal(error.code, providerReasons) ||
-      isQueueBindingRefusal(error.reason, providerReasons))
-  );
-}
 
 function queueAuthority({ selected, current, access, live, capabilities }: QueueSource) {
   const state = live?.sessionId === selected ? live : undefined;
@@ -89,23 +54,29 @@ type QueueReadState = {
   blocked?: { kind: "released" | "unverified"; since: number; reason?: string };
 };
 
-function createQueueReadBoundary(client: WebClient, authority: string) {
+function createQueueReadBoundary(client: WebClient, sessionId: string, authority: string) {
   let state: QueueReadState = { generation: 0 };
   const listeners = new Set<() => void>();
+  let revokedAt = 0;
   let latest: { started: number; after: number; fingerprint: string; token: object } | undefined;
   const publish = (next: QueueReadState) => {
     state = next;
     for (const listener of listeners) listener();
   };
+  const invalidateQueue = (next: QueueReadState = state) => {
+    revokedAt = nextQueueObservationOrder();
+    latest = undefined;
+    publish({ ...next });
+  };
   const block = (kind: NonNullable<QueueReadState["blocked"]>["kind"], reason?: string) => {
     if (state.blocked?.kind === kind && state.blocked.reason === reason) return;
-    // Capability recovery reopens reads with a new generation and no list proof.
-    latest = undefined;
-    publish({
+    invalidateQueue({
       generation: state.generation + 1,
       blocked: { kind, since: nextQueueObservationOrder(), reason },
     });
   };
+  const readCurrent = (generation: number, started = Number.POSITIVE_INFINITY) =>
+    !state.blocked && state.generation === generation && started > revokedAt;
   return {
     client,
     authority,
@@ -116,8 +87,10 @@ function createQueueReadBoundary(client: WebClient, authority: string) {
       };
     },
     getSnapshot: () => state,
-    readCurrent: (generation: number) => !state.blocked && state.generation === generation,
-    confirmQueue(started: number, queue: SessionQueue) {
+    readCurrent,
+    confirmQueue(selected: string, generation: number, started: number, queue: SessionQueue) {
+      // The only issuer is a successful list begun after the last revocation.
+      if (selected !== sessionId || !readCurrent(generation, started)) return;
       const fingerprint = JSON.stringify([
         queue.paused === true,
         queue.requiresResume === true,
@@ -133,12 +106,17 @@ function createQueueReadBoundary(client: WebClient, authority: string) {
       return token;
     },
     queueCurrent: (token: object | undefined) => token !== undefined && token === latest?.token,
-    invalidateQueue() {
-      if (!latest) return;
-      latest = undefined;
-      publish({ ...state });
+    invalidateQueue: () => invalidateQueue(),
+    rejectQueueRead(error: unknown, started: number, providerReasons?: readonly string[]) {
+      if (started <= revokedAt) return false;
+      if (isReleasedQueueRead(error)) block("released");
+      else if (isQueueAuthorityFailure(error, providerReasons)) block("unverified");
+      else {
+        invalidateQueue();
+        return false;
+      }
+      return true;
     },
-    block,
     observe(
       feature: { available: boolean; reason?: string },
       started: number | undefined,
@@ -148,6 +126,7 @@ function createQueueReadBoundary(client: WebClient, authority: string) {
       if (!feature.available && feature.reason === REMOTE_ERROR_CODES.sessionReleased)
         block("released");
       else if (invalid) block("unverified", feature.reason);
+      else if (!feature.available) invalidateQueue({ generation: state.generation });
       else if (state.blocked) publish({ generation: state.generation });
     },
   };
@@ -163,16 +142,22 @@ export function useQueueReadBoundary(
 ) {
   const { client, selected } = source;
   const authority = queueAuthority(source);
-  const local = useMemo(() => createQueueReadBoundary(client, authority), [client, authority]);
+  const local = useMemo(
+    () => createQueueReadBoundary(client, selected, authority),
+    [client, selected, authority],
+  );
   const inherited = parent && parent.client === client && parent.authority === authority;
   useLayoutEffect(() => {
     if (inherited || !client) return;
-    const unsubscribe = subscribeSessionInvalidation(client, (id, domains) => {
-      if ((!id || id === selected) && (domains.includes("queue") || domains.includes("receipts")))
-        local.invalidateQueue();
+    const unsubscribe = subscribeSessionInvalidation(client, (id) => {
+      if (!id || id === selected) local.invalidateQueue();
+    });
+    const unsubscribeRevocation = subscribeQueueReadRevocation(client, (id) => {
+      if (id === selected) local.invalidateQueue();
     });
     return () => {
       unsubscribe();
+      unsubscribeRevocation();
       local.invalidateQueue();
     };
   }, [client, inherited, local, selected]);
@@ -202,9 +187,6 @@ export function useQueueReadAccess(
   const reason = newer ? refusal : observed.blocked?.reason;
   const projectedRelease = refusal === REMOTE_ERROR_CODES.sessionReleased;
   const invalid = isQueueBindingRefusal(refusal, providerReasons);
-  const markReleased = useCallback(() => {
-    if (permitted) scope.block("released");
-  }, [permitted, scope]);
   useLayoutEffect(() => {
     if (permitted && feature) scope.observe(feature, started, invalid);
   }, [feature, invalid, permitted, scope, started]);
@@ -222,6 +204,5 @@ export function useQueueReadAccess(
     released,
     reason,
     canRetainReleased,
-    markReleased,
   };
 }

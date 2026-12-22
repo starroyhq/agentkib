@@ -123,6 +123,7 @@ import {
   type SessionRefresh,
 } from "../../session-read-retry";
 import { queueWriteAllowed } from "./queue-write-grant";
+import { revokeQueueReadAfterAuthorityFailure } from "./queue-read-authority";
 import { capabilityAccessBinding, useSessionCapabilities } from "../../use-session-capabilities";
 import { catalogCopy } from "../../catalog-copy";
 import { sessionLiveText } from "../live-status";
@@ -2558,6 +2559,7 @@ export function useSessionController<Words extends ControllerWords>(
       else await refresh(true);
       return result;
     } catch (error) {
+      if (stillCurrent()) revokeQueueReadAfterAuthorityFailure(client, id, sessionAgent, error);
       activeReceipts.current.delete(requestId);
       const refusal =
         error instanceof ApiError && error.controlOutcome === "not-dispatched" ? error : undefined;

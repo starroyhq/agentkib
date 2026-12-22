@@ -1,5 +1,5 @@
-import { nextQueueObservationOrder } from "./queue-read-order";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
+import { nextQueueObservationOrder } from "./queue-read-order";
 import type { SessionQueue } from "@agentkib/web-client";
 import { sessionMessageLimit } from "@agentkib/web-client";
 import {
@@ -89,13 +89,7 @@ import type { SessionWriteRefusal } from "./session-control-notice";
 import type { ProjectAgentPanelClient } from "./project-agent-panel";
 import { matchesQueueRead, queueWriteGrant } from "./queue-write-grant";
 import { InlineQueueRecoveryContext, InlineQueueSnapshotContext } from "./inline-queue-context";
-import {
-  isReleasedQueueRead,
-  isQueueAuthorityFailure,
-  QueueReadBoundary,
-  useQueueReadAccess,
-  useQueueReadBoundary,
-} from "./queue-read-access";
+import { QueueReadBoundary, useQueueReadAccess, useQueueReadBoundary } from "./queue-read-access";
 import { sessionAgentCopy } from "./session-agent-copy";
 import {
   isNonRetryableQueueReadError,
@@ -403,7 +397,6 @@ function SessionReaderContent({
     scope: queueScope,
     generation: queueGeneration,
     blocked: queueBlocked,
-    markReleased,
   } = useQueueReadAccess(
     session,
     access?.status === "approved" && access.device?.advancedControl === true,
@@ -460,8 +453,9 @@ function SessionReaderContent({
     const started = nextQueueObservationOrder();
     void client.sessionQueue?.(selected, queueAgent, abort.signal).then(
       (queue) => {
-        if (abort.signal.aborted || !queueScope.readCurrent(queueGeneration)) return;
+        if (abort.signal.aborted || !queueScope.readCurrent(queueGeneration, started)) return;
         if (!matchesQueueRead(queue, selected)) {
+          queueScope.invalidateQueue();
           setQueueEvidence({ probe: queueProbe, error: true });
           return;
         }
@@ -482,10 +476,8 @@ function SessionReaderContent({
       },
       (reason) => {
         if (abort.signal.aborted || !queueScope.readCurrent(queueGeneration)) return;
-        if (isReleasedQueueRead(reason)) markReleased();
-        else if (isQueueAuthorityFailure(reason, probeQueue?.readBindingRefusals))
-          queueScope.block("unverified");
-        else if (p31 || isNonRetryableQueueReadError(reason))
+        if (queueScope.rejectQueueRead(reason, started, probeQueue?.readBindingRefusals)) return;
+        if (p31 || isNonRetryableQueueReadError(reason))
           setQueueEvidence({ probe: queueProbe, error: true });
       },
     );
@@ -497,7 +489,6 @@ function SessionReaderContent({
     queueProbe,
     p31,
     queueScope,
-    markReleased,
     queueGeneration,
     probeQueue?.readBindingRefusals,
   ]);

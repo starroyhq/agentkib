@@ -11,15 +11,18 @@ import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
+  REMOTE_ERROR_CODES,
   WebClient,
   type ConversationEventPage,
   type ConversationSessionSummary,
   type Live,
   type ResolvedHistoryReference,
   type SessionQueue,
+  type SessionCapabilities,
 } from "@agentkib/web-client";
 import { useSessionController } from "@/features/conversation/web-session-controller";
 import { useQueueReadBoundary } from "../../../../../packages/session-ui/src/conversation/sessions/queue-read-access";
+import { nextQueueObservationOrder } from "../../../../../packages/session-ui/src/conversation/sessions/queue-read-order";
 import {
   bindQueueAction,
   queueWriteAllowed,
@@ -593,6 +596,166 @@ it.each(["preflight refusal", "stale_state", "queue_item_unavailable"] as const)
     expect(screen.getByText("Queued B")).toBeVisible();
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "移除" })));
     expect(removalWrites(request)).toEqual([...firstWrites, "B"]);
+  },
+);
+
+it.each([
+  {
+    title: "workspace refusal during preflight",
+    error: new ApiError(403, "workspace_not_authorized"),
+    moment: "preflight",
+  },
+  {
+    title: "workspace refusal after closing",
+    error: new ApiError(403, "workspace_not_authorized"),
+    moment: "closed",
+  },
+  {
+    title: "permission denied",
+    error: new ApiError(403, "permission_denied"),
+    moment: "preflight",
+  },
+  { title: "pairing ended", error: new ApiError(401, "access_ended"), moment: "preflight" },
+  { title: "access changed", error: new ApiError(409, "access_changed"), moment: "preflight" },
+  {
+    title: "native home changed",
+    error: new ApiError(409, "stale_state", undefined, REMOTE_ERROR_CODES.codexHomeChanged),
+    moment: "preflight",
+  },
+  {
+    title: "a future capability refusal",
+    error: new ApiError(409, "new-precondition"),
+    moment: "preflight",
+  },
+  {
+    title: "structured list refusal without a reason",
+    error: undefined,
+    moment: "structured",
+  },
+  {
+    title: "unverifiable capability response",
+    error: undefined,
+    moment: "malformed",
+  },
+  {
+    title: "control refusal",
+    error: new ApiError(403, "workspace_not_authorized", "not-dispatched"),
+    moment: "dispatch",
+  },
+  {
+    title: "temporary preflight error",
+    error: new ApiError(500, "request_failed"),
+    moment: "transient",
+  },
+] as const)("$title requires current list evidence", async ({ error, moment }) => {
+  const host = baseFixture(
+    {
+      ...baseIdle("original"),
+      revision: 4,
+      executionMode: "codex-follower",
+      executionLocation: "external",
+    },
+    "codex",
+  );
+  const { client, request } = host;
+  await withAdvancedQueueAccess(host);
+  let fail = false;
+  const capabilities = vi.mocked(client.sessionCapabilities).mockImplementation(async () => {
+    if (fail && error) throw error;
+    if (fail && moment === "malformed") return null as unknown as SessionCapabilities;
+    return {
+      sessionId: "original",
+      status: "idle",
+      executionMode: "codex-follower",
+      features: {
+        "queue-list": { available: !fail },
+        "queue-delete": { available: true },
+        "queue-update": { available: false, reason: "follower-operation-unverified" },
+      },
+    };
+  });
+  const read = vi
+    .spyOn(client, "sessionQueue")
+    .mockResolvedValueOnce(queuePage("A"))
+    .mockResolvedValue(queuePage("B"));
+  request.mockImplementation(async (path, body) => {
+    if (
+      path === "managed/action" &&
+      (body as { queuedSubmissionId?: string }).queuedSubmissionId === "A"
+    )
+      throw moment === "dispatch" ? error : new ApiError(409, "stale_state", "not-dispatched");
+    return { accepted: true };
+  });
+  const renderSession = (refreshRevision?: number) => (
+    <EmbeddedConversation
+      client={client}
+      locale="zh-CN"
+      sessionId="original"
+      refreshRevision={refreshRevision}
+      onSessionChange={vi.fn()}
+    />
+  );
+  let view!: ReturnType<typeof render>;
+  await act(async () => {
+    view = render(renderSession());
+  });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "会话操作" })));
+  expect(screen.getByText("Queued A")).toBeVisible();
+  fail = moment !== "closed" && moment !== "dispatch";
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "移除" })));
+  const firstWrites = moment === "closed" || moment === "dispatch" ? ["A"] : [];
+  expect(removalWrites(request)).toEqual(firstWrites);
+  await act(async () => fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" }));
+
+  let revision = 0;
+  const refresh = async () => {
+    const previous = capabilities.mock.calls.length;
+    await act(async () => view.rerender(renderSession(++revision)));
+    expect(capabilities).toHaveBeenCalledTimes(previous + 1);
+  };
+  if (moment === "closed") {
+    fail = true;
+    await refresh();
+  }
+  fail = false;
+  await refresh();
+  expect(read).toHaveBeenCalledTimes(1);
+  const retry = screen.queryByRole("button", { name: "重试" });
+  if (retry) await act(async () => fireEvent.click(retry));
+  const expected = moment === "transient" ? ["A"] : firstWrites;
+  expect(removalWrites(request)).toEqual(expected);
+
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "会话操作" })));
+  expect(screen.getByText("Queued B")).toBeVisible();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "移除" })));
+  expect(removalWrites(request)).toEqual([...expected, "B"]);
+});
+
+it.each(["queue", "receipts", "capabilities", "ownership", "settings", "catalog", "future-domain"])(
+  "revokes both issued and in-flight list evidence on a %s invalidation",
+  (domain) => {
+    const client = new WebClient();
+    const { result } = renderHook(() => useQueueReadBoundary({ client, selected: "original" }));
+    const scope = result.current;
+    const confirm = (id: string, started: number) =>
+      bindQueueAction(
+        "queue-delete",
+        queueWriteGrant(scope, "original", 0, started, new AbortController().signal, queuePage(id)),
+        { queuedSubmissionId: id },
+      )!;
+    const allowed = (fields: ReturnType<typeof confirm>) =>
+      queueWriteAllowed("queue-delete", fields, "original", client);
+    const original = confirm("A", nextQueueObservationOrder());
+    const inFlight = nextQueueObservationOrder();
+    expect(allowed(original)).toBe(true);
+    act(() => publishSessionInvalidation(client, "other", [domain]));
+    expect(allowed(original)).toBe(true);
+    act(() => publishSessionInvalidation(client, "original", [domain]));
+    expect(allowed(original)).toBe(false);
+    expect(allowed(confirm("A", inFlight))).toBe(false);
+    const fresh = confirm("B", nextQueueObservationOrder());
+    expect(allowed(original)).toBe(false);
+    expect(allowed(fresh)).toBe(true);
   },
 );
 

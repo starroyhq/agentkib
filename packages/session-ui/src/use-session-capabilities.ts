@@ -12,7 +12,9 @@ import { projectedExecutionMode, settingsAgentForCurrentSession } from "./agents
 import {
   nextQueueObservationOrder,
   recordCapabilityRead,
+  revokeQueueReadEvidence,
 } from "./conversation/sessions/queue-read-order";
+import { revokeQueueReadAfterCapabilityFailure } from "./conversation/sessions/queue-read-authority";
 
 export function capabilityAccessBinding(access: Access | undefined) {
   return JSON.stringify([
@@ -123,21 +125,33 @@ export function useSessionCapabilities({
         (value) => {
           if (abort.signal.aborted || scope.current.key !== key) return;
           if (
+            !value ||
             value.sessionId !== selected ||
             !value.features ||
+            typeof value.features !== "object" ||
+            Array.isArray(value.features) ||
             (mode && value.executionMode && mode !== value.executionMode) ||
             (runtime && value.runtimeBootId && runtime !== value.runtimeBootId) ||
             (owner !== undefined && value.execution && owner !== value.execution.owner)
           ) {
+            revokeQueueReadEvidence(client, selected);
             setSettled({ binding, key });
             return;
           }
+          if (
+            Object.hasOwn(value.features, "queue-list") &&
+            value.features["queue-list"]?.available !== true
+          )
+            revokeQueueReadEvidence(client, selected);
           recordCapabilityRead(value, readStart);
           setSettled({ binding, key, value });
           return value;
         },
-        () => {
-          if (!abort.signal.aborted && scope.current.key === key) setSettled({ binding, key });
+        (error: unknown) => {
+          if (!abort.signal.aborted && scope.current.key === key) {
+            revokeQueueReadAfterCapabilityFailure(client, selected, agent, error);
+            setSettled({ binding, key });
+          }
           return undefined;
         },
       )

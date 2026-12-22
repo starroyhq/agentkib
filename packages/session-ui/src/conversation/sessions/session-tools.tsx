@@ -1,3 +1,4 @@
+import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import { nextQueueObservationOrder } from "./queue-read-order";
 import {
   bindQueueAction,
@@ -6,7 +7,6 @@ import {
   queueWriteGrant,
 } from "./queue-write-grant";
 import { permanentDeleteButtonClassName, SessionDeleteImpact } from "./session-delete-impact";
-import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import {
   ApiError,
   sessionMessageFits,
@@ -53,11 +53,7 @@ import { CLAUDE_MISSING_HISTORY_REASON } from "../../reason-code-presentation";
 import { sessionDeleteDetail } from "../../agents/session-delete-copy";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { webLayoutCopy } from "./web-layout-copy";
-import {
-  isQueueAuthorityFailure,
-  isReleasedQueueRead,
-  useQueueReadAccess,
-} from "./queue-read-access";
+import { useQueueReadAccess } from "./queue-read-access";
 
 type ActionFields = Omit<
   Partial<SessionActionBody>,
@@ -175,7 +171,6 @@ export function SessionTools({
     blocked: queueBlocked,
     reason: queueRefusal,
     canRetainReleased,
-    markReleased,
   } = useQueueReadAccess(session, queuePermitted, operationsQueue?.readBindingRefusals);
   const mayDisplayQueue = queueBlocked ? canRetainReleased : queueReadable;
   const queueAuthority = useMemo(
@@ -263,7 +258,7 @@ export function SessionTools({
             if (
               !abort.signal.aborted &&
               !read.signal.aborted &&
-              queueScope.readCurrent(queueGeneration)
+              queueScope.readCurrent(queueGeneration, started)
             ) {
               if (matchesQueueRead(result, selected))
                 setQueueSnapshot({
@@ -278,12 +273,14 @@ export function SessionTools({
                     result,
                   ),
                 });
-              else
+              else {
+                queueScope.invalidateQueue();
                 setQueueSnapshot((prior) => ({
                   authority: queueAuthority,
                   queue: prior?.authority === queueAuthority ? prior.queue : undefined,
                   error: copy.unavailableQueue,
                 }));
+              }
             }
           } catch (error) {
             if (
@@ -291,14 +288,8 @@ export function SessionTools({
               !read.signal.aborted &&
               queueScope.readCurrent(queueGeneration)
             ) {
-              if (isReleasedQueueRead(error)) {
-                markReleased();
+              if (queueScope.rejectQueueRead(error, started, operationsQueue?.readBindingRefusals))
                 return;
-              }
-              if (isQueueAuthorityFailure(error, operationsQueue?.readBindingRefusals)) {
-                queueScope.block("unverified");
-                return;
-              }
               setQueueSnapshot({
                 authority: queueAuthority,
                 error:
@@ -348,7 +339,6 @@ export function SessionTools({
     operationsQueue?.readBindingRefusals,
     queueScope,
     queueGeneration,
-    markReleased,
     queueAuthority,
   ]);
   if (!current || !provider?.operations.execution) return null;

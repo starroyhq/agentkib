@@ -1,7 +1,11 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { managedSessionHasUnknownCommands } from "../../managed-ledger";
 import type { BackendStore } from "../../store";
-import { pathIdentity } from "../../paths";
+import {
+  codexQueueHome,
+  codexQueueLocation,
+  type QueueDirectoryChecks,
+} from "./codex-queue-read-binding";
 import { managedRecordInWorkspace, type ManagedRecord } from "./managed-records";
 import { ownerWaitBindingReason, type CodexOwnerWait } from "./owner-wait";
 
@@ -67,10 +71,43 @@ const codexQueueBindingReasons = new Set<string>([
   REMOTE_ERROR_CODES.codexContextOutsideWorkspace,
 ]);
 
-export function codexQueueDeliveryReason(
+function observeCodexQueueLocation(
   host: QueueHost,
   source: ManagedRecord,
-  checkedDirectory: (record: ManagedRecord) => string,
+  checks: QueueDirectoryChecks,
+) {
+  try {
+    return { location: codexQueueLocation(host, source, checks) };
+  } catch (error) {
+    const reason =
+      error instanceof Error && codexQueueBindingReasons.has(error.message)
+        ? error.message
+        : REMOTE_ERROR_CODES.sessionUnavailable;
+    return { reason };
+  }
+}
+
+type CodexQueueObservation = ReturnType<typeof observeCodexQueueLocation>;
+
+function queueLocationChange(
+  host: QueueHost,
+  source: ManagedRecord,
+  checks: QueueDirectoryChecks,
+  before: CodexQueueObservation,
+): string | undefined {
+  if (!before.location) return before.reason;
+  const after = observeCodexQueueLocation(host, source, checks);
+  if (!after.location) return after.reason;
+  if (before.location.homeIdentity !== after.location.homeIdentity)
+    return REMOTE_ERROR_CODES.codexHomeChanged;
+  if (before.location.key !== after.location.key) return REMOTE_ERROR_CODES.sessionUnavailable;
+}
+
+function codexQueueDeliveryReason(
+  host: QueueHost,
+  source: ManagedRecord,
+  checks: QueueDirectoryChecks,
+  before: CodexQueueObservation,
   observed: QueueConnection | undefined,
   current: QueueConnection | undefined,
 ): string | undefined {
@@ -84,19 +121,8 @@ export function codexQueueDeliveryReason(
   )
     return "session-unavailable";
   if (latest.archived) return "session-archived";
-  try {
-    const cwd = checkedDirectory(latest);
-    if (
-      pathIdentity(latest.workspace) !== pathIdentity(source.workspace) ||
-      ((latest.home !== source.home || latest.cwd !== source.cwd) &&
-        pathIdentity(cwd) !== pathIdentity(checkedDirectory(source)))
-    )
-      return "session-unavailable";
-  } catch (error) {
-    // The directory check can also fail in the filesystem. Do not publish an OS error or path.
-    if (error instanceof Error && codexQueueBindingReasons.has(error.message)) return error.message;
-    return REMOTE_ERROR_CODES.sessionUnavailable;
-  }
+  const changed = queueLocationChange(host, latest, checks, before);
+  if (changed) return changed;
   if (current?.retiring)
     return current.retirementFailed
       ? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed
@@ -108,22 +134,57 @@ export function codexQueueDeliveryReason(
   if (superseded) return REMOTE_ERROR_CODES.sessionUnavailable;
 }
 
-export function verifiedPersonalCodexWait(
+export function captureIndexedCodexWait(
+  waiting: ReturnType<CodexOwnerWait["read"]>,
+  checks: QueueDirectoryChecks,
+) {
+  if (waiting && !waiting.worker) {
+    try {
+      return { requestId: waiting.request.requestId, ...codexQueueHome(waiting, checks) };
+    } catch {
+      // Without the original HOME identity, the indexed wait cannot be advertised.
+    }
+  }
+}
+
+function verifiedPersonalCodexWait(
   host: QueueHost,
   source: ManagedRecord,
   waiting: ReturnType<CodexOwnerWait["read"]>,
   persisted: boolean,
-  assertHome: (record: ManagedRecord) => string,
+  checks: QueueDirectoryChecks,
+  before: CodexQueueObservation,
+  indexedWait: ReturnType<typeof captureIndexedCodexWait>,
 ): ReturnType<CodexOwnerWait["read"]> {
   if (!waiting || waiting.worker) return;
   const latest = managedRecordInWorkspace(host.dataDir, host.store, source.id);
   if (
-    (!latest && persisted) ||
-    ownerWaitBindingReason(waiting, source, assertHome) ||
-    (latest && ownerWaitBindingReason(waiting, latest, assertHome))
+    (persisted
+      ? !latest
+      : !indexedWait ||
+        indexedWait.requestId !== waiting.request.requestId ||
+        indexedWait.homeIdentity !== before.location?.homeIdentity) ||
+    ownerWaitBindingReason(waiting, source, checks.assertHome) ||
+    (latest && ownerWaitBindingReason(waiting, latest, checks.assertHome)) ||
+    queueLocationChange(host, latest ?? source, checks, before)
   )
     return;
   return waiting;
+}
+
+export function captureCodexQueueCapabilities(
+  host: QueueHost,
+  source: ManagedRecord,
+  checks: QueueDirectoryChecks,
+  indexedWait?: ReturnType<typeof captureIndexedCodexWait>,
+) {
+  const before = observeCodexQueueLocation(host, source, checks);
+  return {
+    ownerWait: (waiting: ReturnType<CodexOwnerWait["read"]>, persisted: boolean) =>
+      verifiedPersonalCodexWait(host, source, waiting, persisted, checks, before, indexedWait),
+    deliveryReason: (current: QueueConnection | undefined, observed?: QueueConnection) =>
+      codexQueueDeliveryReason(host, source, checks, before, observed, current),
+  };
 }
 
 export function restrictCodexQueueFeatures(

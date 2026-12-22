@@ -27,6 +27,7 @@ import {
 import type { ConversationTaskSummary } from "@agentkib/web-client";
 import { readUserTodos } from "./user-todos";
 import { prepareWorkerDispatchLinks } from "../worker-dispatch-links";
+import { createScopedSessionReadPlan } from "./session-reads";
 import { projectTaskSummary } from "../task-summary";
 import { catalogDeadline, type CatalogHttpProjection } from "../catalog-read";
 import {
@@ -104,10 +105,11 @@ export async function handleStreams(
   const eventsLimit = Number(url.searchParams.get("limit") || 50);
   const eventsCursor = url.searchParams.get("cursor");
   const validLimit = Number.isInteger(eventsLimit) && eventsLimit >= 1 && eventsLimit <= 50;
-  const pendingRead =
-    sessionId &&
-    (liveRead || (eventsRead && validLimit && (eventsCursor?.length ?? 0) <= 1024)) &&
-    svc.scopedSessionRead(res, hash, sessionId, true);
+  const readPlan =
+    sessionId && (liveRead || (eventsRead && validLimit && (eventsCursor?.length ?? 0) <= 1024))
+      ? createScopedSessionReadPlan(svc, hash)
+      : undefined;
+  const pendingRead = sessionId && readPlan?.(res, sessionId, true);
   const scopedRead = pendingRead && (await pendingRead);
   const scopedDenial = (error: unknown) => {
     if (
@@ -717,7 +719,7 @@ export async function handleStreams(
   if (eventsRead && !claudeUpdates) result = withoutClaudeUpdateSummaries(result);
   const dispatchLinksAtWrite =
     eventsRead && !localEvents && !historyFailure
-      ? await prepareWorkerDispatchLinks(svc, hash, result)
+      ? await prepareWorkerDispatchLinks(svc, hash, result, readPlan)
       : undefined;
   if (recheckReadScope && (await recheckReadScope(!!historyFailure).catch(scopedDenial)) === null)
     return svc.json(res, 200, unavailableLive(sessionId!));

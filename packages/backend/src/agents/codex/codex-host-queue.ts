@@ -19,6 +19,7 @@ import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
 import type { CodexUsageLimits } from "./usage-limits";
 import type { ManagedCodexState } from "./managed-codex-state";
 import { codexTurnMeta } from "./codex-turn-end";
+import type { HostedCodexQueueRead } from "./codex-native-queue-control";
 
 type DispatchState = Pick<
   ManagedCodexState,
@@ -152,17 +153,36 @@ export class CodexHostQueue {
     ];
   }
 
-  async list(id: string, limit = 100, noNativeQueue: boolean, quotaHeld: () => boolean) {
-    const native = noNativeQueue ? { data: [], complete: true } : await this.#nativeQueue(id);
-    const host = this.serial.list(id);
-    const data = [...visibleNativeRows(native, host.data), ...host.data];
+  readPlan(
+    id: string,
+    limit: number | undefined,
+    runner: Parameters<typeof hostQueueMode>[0] | undefined,
+    quotaHeld: () => boolean,
+  ): HostedCodexQueueRead | undefined {
+    const scope = this.serial.scope(id);
+    if (!scope) return;
+    const noNativeQueue = !!runner && hostQueueMode(runner) === "no-native-queue";
     return {
-      ...host,
-      ...(quotaHeld() &&
-        (!host.paused || host.reason === "cancelled") && { paused: true, reason: "usage-limit" }),
-      data: data.slice(0, limit),
-      complete: native.complete && data.length <= limit,
-      nextCursor: null,
+      scope,
+      list: async (readNative) => {
+        const host = this.serial.list(id, 100, scope);
+        const held = quotaHeld();
+        const native = noNativeQueue
+          ? { data: [], complete: true }
+          : await readNative().catch(() => ({ data: [], complete: false }));
+        const data = [...visibleNativeRows(native, host.data), ...host.data];
+        return {
+          ...host,
+          ...(held &&
+            (!host.paused || host.reason === "cancelled") && {
+              paused: true,
+              reason: "usage-limit",
+            }),
+          data: data.slice(0, limit ?? 100),
+          complete: native.complete && data.length <= (limit ?? 100),
+          nextCursor: null,
+        };
+      },
     };
   }
 

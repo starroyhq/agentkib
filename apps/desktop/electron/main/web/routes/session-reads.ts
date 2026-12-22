@@ -92,6 +92,62 @@ export function claimedSessionRead(
   });
 }
 
+/** Share the first rollout choice across every read contributing to one response. */
+export function createScopedSessionReadPlan(svc: WebAccessService, hash: string) {
+  const { scopeRuntime, scopeReplica, scopedSessionReads, sessionRequest } = svc.options;
+  const runtime = scopeRuntime?.();
+  const boot = runtime?.boot;
+  const supportsScopedReads = supportsScopedHttpReads(runtime);
+  let rollout: Promise<boolean> | undefined;
+  return (
+    res: ConversationResponse | undefined,
+    sessionId: string,
+    registeredLan = false,
+    codexOnly = false,
+  ) => {
+    if (!sessionRequest || !scopedSessionReads || !scopeRuntime || !supportsScopedReads) return;
+    const authorize = () => {
+      const device = svc.grant(hash);
+      return {
+        stamp: svc.grantStamp(hash),
+        claim: {
+          workspaces:
+            svc.isFullAccess(device) || (registeredLan && svc.options.mode === "lan")
+              ? ("registered" as const)
+              : (svc.config.allowedWorkspaceIds ?? []),
+          ...(codexOnly && { agents: ["codex"] }),
+        },
+      };
+    };
+    svc.grant(hash);
+    const requestedGrant = svc.grantStamp(hash);
+    rollout ??= scopedSessionReads();
+    return rollout.then((enabled) => {
+      if (!enabled) return;
+      // Only responses admitted by the old path can count toward observation.
+      if (res) svc.options.scopeShadow?.cancel(res);
+      svc.grant(hash);
+      const current = scopeRuntime();
+      if (current?.boot !== boot || !supportsScopedHttpReads(current))
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+      if (requestedGrant !== svc.grantStamp(hash))
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+      const selection = beginScopedSessionRead({
+        enabled,
+        sessionId,
+        authorize,
+        runtime: scopeRuntime,
+        watermark: () => scopeReplica?.()?.watermark(),
+        observe: (stamp) => scopeReplica?.()?.observeProof(stamp),
+      });
+      if (!selection) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
+      return selection;
+    });
+  };
+}
+
+export type ScopedSessionReadPlan = ReturnType<typeof createScopedSessionReadPlan>;
+
 export function scopedSessionRead(
   svc: WebAccessService,
   res: ConversationResponse | undefined,
@@ -100,44 +156,7 @@ export function scopedSessionRead(
   registeredLan = false,
   codexOnly = false,
 ) {
-  const { scopeRuntime, scopeReplica, scopedSessionReads, sessionRequest } = svc.options;
-  const runtime = scopeRuntime?.();
-  if (!sessionRequest || !scopedSessionReads || !scopeRuntime || !supportsScopedHttpReads(runtime))
-    return;
-  const authorize = () => {
-    const device = svc.grant(hash);
-    return {
-      stamp: svc.grantStamp(hash),
-      claim: {
-        workspaces:
-          svc.isFullAccess(device) || (registeredLan && svc.options.mode === "lan")
-            ? ("registered" as const)
-            : (svc.config.allowedWorkspaceIds ?? []),
-        ...(codexOnly && { agents: ["codex"] }),
-      },
-    };
-  };
-  svc.grant(hash);
-  const requestedGrant = svc.grantStamp(hash);
-  return scopedSessionReads().then((enabled) => {
-    if (!enabled) return;
-    // Only responses admitted by the old path can count toward observation.
-    if (res) svc.options.scopeShadow?.cancel(res);
-    svc.grant(hash);
-    const current = scopeRuntime();
-    if (current?.boot !== runtime?.boot || !supportsScopedHttpReads(current))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleBoot);
-    if (requestedGrant !== svc.grantStamp(hash))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
-    return beginScopedSessionRead({
-      enabled,
-      sessionId,
-      authorize,
-      runtime: scopeRuntime,
-      watermark: () => scopeReplica?.()?.watermark(),
-      observe: (stamp) => scopeReplica?.()?.observeProof(stamp),
-    });
-  });
+  return createScopedSessionReadPlan(svc, hash)(res, sessionId, registeredLan, codexOnly);
 }
 
 export async function catalogSession(svc: WebAccessService, sessionId: string) {
@@ -408,9 +427,15 @@ export function matchSessionRead(
         : ((await svc
             .runtime({ operation: "queue-list", sessionId })
             .catch(async (error: unknown) => {
-              if (runtimeReadDetail(error) !== REMOTE_ERROR_CODES.sessionReleased) throw error;
+              const reason = runtimeReadDetail(error);
+              const homeChanged =
+                reason === REMOTE_ERROR_CODES.codexHomeChanged ||
+                reason === REMOTE_ERROR_CODES.codexHomeUnavailable;
+              if (!homeChanged && reason !== REMOTE_ERROR_CODES.sessionReleased) throw error;
               await verifyQueueWorkspace(true);
               currentQueueGrant();
+              if (homeChanged)
+                throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState, reason);
               throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.sessionReleased);
             })) as {
             data?: QueueEntry[];

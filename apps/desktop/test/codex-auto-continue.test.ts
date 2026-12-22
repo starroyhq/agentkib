@@ -12,6 +12,7 @@ import {
   openSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -4433,6 +4434,56 @@ describe("Codex queued messages", () => {
     return { f, sessionId, server, itemId: queued.queuedSubmission.id };
   }
 
+  it.each(["reply", "native failure", "replaced directory", "missing directory"] as const)(
+    "discards a paused host queue across an in-flight HOME change (%s)",
+    async (outcome) => {
+      const { f, sessionId, itemId } = await pausedHostQueue();
+      const read = () => f.web.managedQueueList({ operation: "queue-list", sessionId });
+      const alternate = path.join(f.root, "alternate-home");
+      const selected = path.join(f.root, "selected-home");
+      mkdirSync(alternate);
+      symlinkSync(f.home, selected, "junction");
+      vi.spyOn(f.readers, "codexHome").mockReturnValue(selected);
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<unknown>();
+      f.intercept((method) => {
+        if (method !== "thread/queue/list") return;
+        entered.resolve();
+        return reply.promise;
+      });
+      const pending = read();
+      await entered.promise;
+      let changed: string;
+      if (outcome === "replaced directory") {
+        changed = f.home;
+        renameSync(f.home, path.join(f.root, "original-home"));
+        mkdirSync(f.home);
+      } else {
+        changed = selected;
+        unlinkSync(selected);
+        if (outcome !== "missing directory") symlinkSync(alternate, selected, "junction");
+      }
+      try {
+        if (outcome === "native failure") reply.reject(new Error("synthetic native list failure"));
+        else reply.resolve({ data: [{ id: "old-native-item" }], nextCursor: null });
+        const reason =
+          outcome === "missing directory" ? "codex-home-unavailable" : "codex-home-changed";
+        await expect(pending).rejects.toThrow(reason);
+      } finally {
+        if (outcome === "replaced directory") {
+          rmSync(changed, { recursive: true });
+          renameSync(path.join(f.root, "original-home"), f.home);
+        } else {
+          if (outcome !== "missing directory") unlinkSync(changed);
+          symlinkSync(f.home, changed, "junction");
+        }
+      }
+      f.intercept(() => undefined);
+      expect(await read()).toMatchObject({ paused: true, data: [{ id: itemId }] });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    },
+  );
+
   it("does not read a paused host queue under a different Codex home", async () => {
     const { f, sessionId, itemId } = await pausedHostQueue();
     const read = () => f.web.managedQueueList({ operation: "queue-list", sessionId });
@@ -8792,6 +8843,39 @@ describe("Codex automatic CLI continuation", () => {
     },
   );
 
+  it.each(["resident", "temporary reader"] as const)(
+    "discards an in-flight native queue after a binding change with a %s",
+    async (mode) => {
+      const f = fixture();
+      const sessionId = f.summary.id;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      let web = f.web;
+      if (mode === "temporary reader") web = await reopenHostQueue(f);
+      const alternate = path.join(f.root, "another-home");
+      mkdirSync(alternate);
+      const home = vi.spyOn(f.readers, "codexHome");
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<unknown>();
+      f.intercept((method) => {
+        if (method !== "thread/queue/list") return;
+        entered.resolve();
+        return reply.promise;
+      });
+      const reading = web.managedQueueList({ operation: "queue-list", sessionId });
+      await entered.promise;
+      home.mockReturnValue(alternate);
+      reply.resolve({ data: [{ id: "old-native-item" }], nextCursor: null });
+      await expect(reading).rejects.toThrow(/^codex-home-changed$/);
+      home.mockRestore();
+      f.intercept(() => undefined);
+      expect(await web.managedQueueList({ operation: "queue-list", sessionId })).toMatchObject({
+        data: [],
+        complete: true,
+      });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    },
+  );
+
   it.each([false, true])(
     "shares overlapping cold Codex queue reads with host rows %s",
     async (hostRows) => {
@@ -9879,6 +9963,39 @@ describe("Codex automatic CLI continuation", () => {
     },
   );
 
+  it("rejects a held queue capability observation if its physical HOME is replaced", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    const sessionId = f.summary.id;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const checking = Promise.withResolvers<void>();
+    const preflight = Promise.withResolvers<Awaited<ReturnType<typeof f.version>>>();
+    f.version.mockImplementationOnce(() => {
+      checking.resolve();
+      return preflight.promise;
+    });
+    const capabilities = () =>
+      f.web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true });
+    const pending = capabilities();
+    await checking.promise;
+    const saved = path.join(f.root, "original-home");
+    renameSync(f.home, saved);
+    mkdirSync(f.home);
+    try {
+      preflight.resolve({ executable: "fixture", reason: null });
+      expect(await pending).toMatchObject({
+        features: {
+          "queue-list": { available: false, reason: "codex-home-changed" },
+          "queue-delete": { available: false, reason: "codex-home-changed" },
+        },
+      });
+    } finally {
+      rmSync(f.home, { recursive: true });
+      renameSync(saved, f.home);
+    }
+    expect(await capabilities()).toMatchObject({ features: { "queue-list": { available: true } } });
+  });
+
   it("does not apply release evidence from an earlier binding after a capability probe", async () => {
     const f = fixture();
     const sessionId = f.summary.id;
@@ -10069,6 +10186,51 @@ describe("Codex automatic CLI continuation", () => {
       expect(await queue).toMatchObject({
         data: [{ id: requestId, ownerWait: true, status: "pending" }],
       });
+      expect(f.methods).toEqual(methods);
+    },
+  );
+
+  it.each(["queue", "capabilities"] as const)(
+    "pins the HOME before resolving an indexed owner-wait %s",
+    async (operation) => {
+      const f = fixture();
+      const sessionId = f.summary.id;
+      holdWriterLock(f);
+      const requestId = randomUUID();
+      expect(await f.send({ deviceId: "desktop-local", requestId })).toMatchObject({
+        accepted: true,
+        status: "waiting-for-owner",
+      });
+      expect(readManagedRecord(f.root, sessionId)).toBeNull();
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<void>();
+      const resolve = f.readers.resolve.bind(f.readers);
+      vi.spyOn(f.readers, "resolve").mockImplementationOnce(async (id) => {
+        entered.resolve();
+        await reply.promise;
+        return resolve(id);
+      });
+      const displacedHome = path.join(f.root, "displaced-indexed-home");
+      const read = () =>
+        operation === "queue"
+          ? f.web.managedQueueList({ operation: "queue-list", sessionId })
+          : f.web.managedQuery({ operation: "capabilities", sessionId, experimentalEnabled: true });
+      const methods = [...f.methods];
+      const pending = read();
+      try {
+        await entered.promise;
+        renameSync(f.home, displacedHome);
+        mkdirSync(f.home);
+      } finally {
+        reply.resolve();
+      }
+      if (operation === "queue") await expect(pending).rejects.toThrow("codex-home-changed");
+      else expect(await pending).not.toHaveProperty("ownerWaitQueue");
+      rmSync(f.home, { recursive: true });
+      renameSync(displacedHome, f.home);
+      expect(await read()).toMatchObject(
+        operation === "queue" ? { data: [{ id: requestId }] } : { ownerWaitQueue: true },
+      );
       expect(f.methods).toEqual(methods);
     },
   );

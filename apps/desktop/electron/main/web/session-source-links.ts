@@ -1,6 +1,6 @@
 import type { ScopeStamp } from "@agentkib/runtime-protocol";
 import type { WebAccessService } from "./service";
-import { scopedSessionRead } from "./routes/session-reads";
+import { createScopedSessionReadPlan, type ScopedSessionReadPlan } from "./routes/session-reads";
 import { sessionScope } from "./session-history";
 
 const sourceReadBatchSize = 8;
@@ -39,16 +39,18 @@ export async function prepareSessionSourceLinks(
   hash: string,
   ids: string[],
   catalogRead = (id: string): Promise<unknown> => sessionScope(svc, id, hash, false),
+  readPlan?: ScopedSessionReadPlan,
 ): Promise<() => ReadonlySet<string>> {
   if (!ids.length) return () => new Set();
   const replica = svc.options.scopeReplica?.();
   if (!replica) return () => new Set();
   const grant = svc.grantStamp(hash);
+  const selectScope = readPlan ?? createScopedSessionReadPlan(svc, hash);
   const before =
     replica.watermark() ?? (await replica.verifiedCatalogScope().catch(() => undefined));
   const proofs = await inBatches(ids, async (id): Promise<SourceProof | undefined> => {
     try {
-      const scoped = await scopedSessionRead(svc, undefined, hash, id, true);
+      const scoped = await selectScope(undefined, id, true);
       if (scoped)
         return await scoped.execute((claim) =>
           svc.runtime({ operation: "catalog-scope", sessionId: id }, undefined, claim),

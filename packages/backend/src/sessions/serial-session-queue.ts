@@ -578,8 +578,7 @@ export class SerialSessionQueue {
     };
   }
 
-  list(sessionId: string, limit = 100) {
-    const scope = this.#requireScope(sessionId);
+  list(sessionId: string, limit = 100, scope = this.#requireScope(sessionId)) {
     const state = this.#state(scope);
     const codex = this.codex !== undefined;
     const structured = codex || structuredQueueOptions[scope.agent] !== undefined;

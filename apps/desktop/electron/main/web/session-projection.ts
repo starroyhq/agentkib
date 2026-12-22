@@ -884,7 +884,6 @@ export async function readSessionCapabilities(
   url: URL,
   codexOnly: boolean,
   operation: "capabilities" | "inspect" = "capabilities",
-  allowReadOnlyRefresh = true,
 ) {
   const sessionId = svc.field(url.searchParams.get("sessionId"));
   const permission = operation === "inspect" ? "manage" : undefined;
@@ -925,67 +924,76 @@ export async function readSessionCapabilities(
       throw sessionReads.mapScopeFailure(error);
     }
   }
-  const session = await svc.catalogSession(sessionId);
-  const codex = session?.agent === "codex";
-  if (!session || (codexOnly && !codex))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-  const allowed = (device: WebDevice) =>
-    svc.options.mode === "lan" && codex
-      ? lanCodexScopeAllowed(svc, sessionId, session.workspace_id)
-      : svc.workspaceAllowed(session.workspace_id, device);
-  const currentDevice = svc.grant(hash, permission);
-  if (!(await allowed(currentDevice)) && (!codex || svc.isFullAccess(currentDevice)))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-  const request = {
-    operation,
-    sessionId,
-    experimentalEnabled: svc.controlsEnabled(sessionId, svc.grant(hash, permission)),
-  };
-  const claude = session.agent === "claude-code";
-  const claudeRequest = claude ? svc.claudeSessionRequest : undefined;
-  if (claude && !claudeRequest) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
-  const result = await svc.runtime(request, claudeRequest?.(request));
-  const latest = svc.grant(hash, permission);
-  const stillAllowed = await allowed(latest);
-  const assertDevice = () => {
-    const current = svc.grant(hash, permission);
-    if (current.id !== device.id) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
-    return current;
-  };
-  const assertCurrent = () => {
-    assertDevice();
-    if (stamp !== svc.grantStamp(hash))
-      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
-  };
-  const current = assertDevice();
-  if (!stillAllowed && (!codex || operation === "inspect" || svc.isFullAccess(current)))
-    throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
-  if (
-    allowReadOnlyRefresh &&
-    operation === "capabilities" &&
-    stillAllowed &&
-    device.advancedControl === true &&
-    current.advancedControl !== true &&
-    stamp !== svc.grantStamp(hash) &&
-    boot === svc.bootId &&
-    reader === svc.readerScope() &&
-    serviceEpoch === svc.serviceGrantEpoch
-  )
-    // Keep the authorized read working after a control downgrade with a fresh result.
-    return readSessionCapabilities(svc, res, hash, url, codexOnly, operation, false);
-  assertCurrent();
-  if (operation === "inspect") return svc.json(res, 200, result);
-  return respondSessionCapabilities(
-    svc,
-    res,
-    hash,
-    sessionId,
-    session,
-    latest,
-    result,
-    stillAllowed,
-    assertCurrent,
-  );
+  return readCatalogCapabilities(device, stamp, true);
+
+  async function readCatalogCapabilities(
+    device: WebDevice,
+    stamp: string,
+    allowReadOnlyRefresh: boolean,
+  ): Promise<void> {
+    const session = await svc.catalogSession(sessionId);
+    const codex = session?.agent === "codex";
+    if (!session || (codexOnly && !codex))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    const allowed = (device: WebDevice) =>
+      svc.options.mode === "lan" && codex
+        ? lanCodexScopeAllowed(svc, sessionId, session.workspace_id)
+        : svc.workspaceAllowed(session.workspace_id, device);
+    const currentDevice = svc.grant(hash, permission);
+    if (!(await allowed(currentDevice)) && (!codex || svc.isFullAccess(currentDevice)))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    const request = {
+      operation,
+      sessionId,
+      experimentalEnabled: svc.controlsEnabled(sessionId, svc.grant(hash, permission)),
+    };
+    const claude = session.agent === "claude-code";
+    const claudeRequest = claude ? svc.claudeSessionRequest : undefined;
+    if (claude && !claudeRequest)
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.unsupportedHost);
+    const result = await svc.runtime(request, claudeRequest?.(request));
+    const latest = svc.grant(hash, permission);
+    const stillAllowed = await allowed(latest);
+    const assertDevice = () => {
+      const current = svc.grant(hash, permission);
+      if (current.id !== device.id) throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessEnded);
+      return current;
+    };
+    const assertCurrent = () => {
+      assertDevice();
+      if (stamp !== svc.grantStamp(hash))
+        throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.accessChanged);
+    };
+    const current = assertDevice();
+    if (!stillAllowed && (!codex || operation === "inspect" || svc.isFullAccess(current)))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+    if (
+      allowReadOnlyRefresh &&
+      operation === "capabilities" &&
+      stillAllowed &&
+      device.advancedControl === true &&
+      current.advancedControl !== true &&
+      stamp !== svc.grantStamp(hash) &&
+      boot === svc.bootId &&
+      reader === svc.readerScope() &&
+      serviceEpoch === svc.serviceGrantEpoch
+    )
+      // Keep the authorized read working after a control downgrade with a fresh result.
+      return readCatalogCapabilities(current, svc.grantStamp(hash), false);
+    assertCurrent();
+    if (operation === "inspect") return svc.json(res, 200, result);
+    return respondSessionCapabilities(
+      svc,
+      res,
+      hash,
+      sessionId,
+      session,
+      latest,
+      result,
+      stillAllowed,
+      assertCurrent,
+    );
+  }
 }
 
 async function respondSessionCapabilities(

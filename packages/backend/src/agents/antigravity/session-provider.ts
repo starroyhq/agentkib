@@ -1,4 +1,8 @@
-import type { AntigravityControl, AntigravitySessionHost } from "./session-host";
+import {
+  antigravityNativePublisher,
+  type AntigravityControl,
+  type AntigravitySessionHost,
+} from "./session-host";
 import { readAntigravityWorkerQueue, readAntigravityWorkerSnapshot } from "./worker-read-snapshot";
 import {
   antigravityPermissionRequiresFullAccess,
@@ -20,6 +24,7 @@ import {
   assertResidentRepairScope,
   residentAntigravitySendVersion,
   type RepairCheck,
+  type ResidentRepair,
 } from "./resident-repair";
 import {
   prepareAcpPrompt,
@@ -418,17 +423,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         workspace,
         "",
         { ...process.env, ...this.host.environment },
-        (type, payload, live) => {
-          if (!created) return;
-          const current = {
-            ...live,
-            sessionId: created,
-            runtimeBootId: this.host.runtimeBootId,
-            workspaceId: request.workspaceId,
-          };
-          const eventPayload = isObject(payload.live) ? { ...payload, live: current } : payload;
-          this.host.publishConversationEvent?.(created, type, eventPayload, current);
-        },
+        antigravityNativePublisher(this.host, () => created, request.workspaceId),
         undefined,
         this.#attachments.initialRevision,
         undefined,
@@ -528,7 +523,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           : undefined,
       );
       void this.#observeDispatch(record);
-      // Antigravity lists a session once it has a message; index it so that its ID resolves.
       for (let attempt = 0; attempt < 60 && !created; attempt++) {
         const listed = await this.host.sessions.list("antigravity", workspace);
         if (listed.sessions.some((session) => session.native_ref === nativeId)) {
@@ -871,8 +865,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let target = settingsReadTarget;
     let residentVersion: AntigravityTrajectoryVersion | undefined;
     if (operation === "send") {
-      // Reuse the result of preflight. A resident invalidated while awaiting lead tools
-      // needs a fresh directory proof before we can reconnect or send.
+      // Recheck resident authority after awaiting lead tools.
       target = attachment?.target;
       const resident = attachment?.target.residentSend;
       if (resident) {
@@ -941,13 +934,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const flight = this.#attachments.startReplacement(
       sessionId,
       cached,
-      (initialRevision, verifyRepair) =>
+      (initialRevision, repair) =>
         this.#connectRunner(
           sessionId,
           target,
           initialRevision,
           leadTools,
-          verifyRepair,
+          repair,
           attachment?.authorize,
           operation === "send",
           passiveRead,
@@ -981,7 +974,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     target: LookupTarget,
     initialRevision: number,
     leadTools: LeadToolRegistration | null,
-    verifyRepair?: RepairCheck,
+    repair?: ResidentRepair,
     attachmentAuthority?: () => void,
     send = false,
     passiveRead = false,
@@ -1025,12 +1018,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
       return current;
     };
+    const verifyAuthority = () => {
+      authorizeAttachment();
+      attachmentAuthority?.();
+      return verifyAttachment();
+    };
     const verifyManagedWrite: RepairCheck = (operation) => {
       verifyAttachment();
       if (operation === "attach" || (shared && send)) authorizeAttachment();
       if (operation === "attach") verify();
       attachmentAuthority?.();
-      if (verifyRepair) verifyRepair(operation);
+      if (repair) repair.verify(operation);
       else if (shared) assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
     };
     let record: AntigravityRunnerRecord | undefined;
@@ -1042,11 +1040,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       workspace,
       nativeId,
       { ...process.env, ...this.host.environment },
-      (type, payload, live) => {
-        const current = { ...live, sessionId, runtimeBootId: this.host.runtimeBootId, workspaceId };
-        const eventPayload = isObject(payload.live) ? { ...payload, live: current } : payload;
-        this.host.publishConversationEvent?.(sessionId, type, eventPayload, current);
-      },
+      antigravityNativePublisher(
+        this.host,
+        () =>
+          !repair || (record && this.#attachments.get(sessionId) === record) ? sessionId : null,
+        workspaceId,
+      ),
       shared ? undefined : () => recoverUnboundAntigravityHistory(this.host.sessions, nativeId),
       initialRevision,
       this.host.observeTurn(sessionId),
@@ -1056,6 +1055,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         leadTools: leadTools ?? undefined,
         config: this.#settings.saved(nativeId),
         confirmSettings: true,
+        onResumeRefused: repair && (() => repair.refuse(verifyAuthority)),
         beforeSharedStart: shared
           ? () => {
               authorizeAttachment();
@@ -1087,7 +1087,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     );
     try {
       await this.#checkWritable(true, shared);
-      const idleCliVersion = verifyAttachment();
+      const idleCliVersion = repair
+        ? repair.publish(verifyAuthority, () => runner.connected && this.acpEnabled)
+        : verifyAttachment();
       record = {
         nativeId,
         workspaceId,
@@ -1105,9 +1107,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       this.#settings.save(nativeId, runner.confirmedSettings);
       this.#attachments.register(sessionId, record);
       this.#observeActivity(record);
+      if (repair) runner.publishAttachmentSnapshot();
       return record;
     } catch (error) {
-      if (!verifyRepair) runner.close();
+      if (!repair) runner.close();
       throw error;
     }
   }

@@ -105,6 +105,7 @@ export type AntigravityAttachOptions = {
   /** ACP option values the session should run with, set before its next turn. */
   config?: Record<string, string>;
   confirmSettings?: boolean;
+  onResumeRefused?(): boolean;
   onIdle?(): void;
   onNativeMode?(mode: string): void;
   canRetireForLogin?(runner: AntigravityManagedRunner): boolean;
@@ -334,6 +335,7 @@ export class AntigravityManagedRunner {
             nativeId,
             slotId: shared.slotId,
             beforeStart: options.beforeSharedStart,
+            onResumeRefused: options.onResumeRefused,
           })
     ).catch((error: unknown) => {
       const code = (error as { code?: unknown })?.code;
@@ -440,6 +442,10 @@ export class AntigravityManagedRunner {
     this.#legacyMessageIndex = 0;
     this.#status = "idle";
     this.#settingsRevisionFloor = this.#revision = initialRevision;
+    this.#publishSnapshot();
+  }
+
+  publishAttachmentSnapshot() {
     this.#publishSnapshot();
   }
 

@@ -158,6 +158,9 @@ function fixture(
   let slotDir = "";
   let beforeSpawn: (() => void) | undefined;
   let duringResume: ((id: string) => void) | undefined;
+  let resumeReply:
+    | ((id: bigint, reply: (value: Record<string, unknown>) => void) => void)
+    | undefined;
   let refuseNew = false;
   let holdClose: ((release: () => void) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
@@ -335,6 +338,12 @@ function fixture(
                   break;
                 case "session/resume":
                   duringResume?.(params.sessionId);
+                  if (resumeReply) {
+                    const reply = resumeReply;
+                    resumeReply = undefined;
+                    reply(id!, (value) => respond(value));
+                    break;
+                  }
                   respond({
                     id,
                     result: {
@@ -469,6 +478,18 @@ function fixture(
     store,
     duringResume(callback: (id: string) => void) {
       duringResume = callback;
+    },
+    holdResume() {
+      const pending = Promise.withResolvers<(code: bigint | null, offset?: bigint) => void>();
+      resumeReply = (id, reply) =>
+        pending.resolve((code, offset = 0n) =>
+          reply(
+            code === null
+              ? { id: id + offset, result: {} }
+              : { id: id + offset, error: { code, message: "Synthetic repair refusal" } },
+          ),
+        );
+      return pending.promise;
     },
     recordedActivity(sessionId: string) {
       const current = binding(sessionId);
@@ -4887,6 +4908,77 @@ it("reports the current local review refusal and withdraws that conclusion while
     vi.useRealTimers();
   }
 });
+
+it("does not publish a shared replacement whose repair settlement fails", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  f.appendTrajectory(f.nativeId(sessionId));
+  f.duringResume(() => {
+    const db = openManagedLedger(f.data)!;
+    try {
+      db.exec(`CREATE TRIGGER synthetic_repair_settlement_failure
+        BEFORE UPDATE OF state ON managed_antigravity_repairs_v1
+        WHEN NEW.state='settled' BEGIN SELECT RAISE(ABORT, 'fixture refused settlement'); END`);
+    } finally {
+      db.close();
+    }
+  });
+  f.publish.mockClear();
+  const start = f.writes.length;
+  const reply = await sendSharedFixture(f.web, sessionId);
+  expect(reply).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual([
+    "session/close",
+    "session/resume",
+    "session/set_config_option",
+    "session/set_config_option",
+  ]);
+  expect(sharedSlotRows(f).repairs).toMatchObject([{ state: "attaching" }]);
+  expect(
+    f.publish.mock.calls.filter(([id, type]) => id === sessionId && type === "snapshot"),
+  ).toEqual([]);
+});
+
+it.each([
+  ["on-time login", -32000n, true],
+  ["late login", -32000n, true],
+  ["late unavailable", -32002n, true],
+  ["adjacent code", -32001n, false],
+  ["internal error", -32603n, false],
+  ["wrong ID", -32000n, false],
+  ["retired lease", -32000n, false],
+  ["replaced database", -32000n, false],
+  ["first answer success", -32000n, false],
+  ["first answer unknown", -32000n, false],
+] as const)(
+  "settles only the original confirmed repair refusal (%s)",
+  async (shape, code, settled) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const peer = (await f.create()).sessionId;
+    await f.finishTurn(sessionId);
+    f.appendTrajectory(f.nativeId(sessionId));
+    const held = f.holdResume();
+    const start = f.writes.length;
+    const send = sendSharedFixture(f.web, sessionId);
+    const respond = await held;
+    if (shape === "on-time login") respond(code);
+    expect(await send).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    if (shape === "retired lease") f.retireSlotLease();
+    if (shape === "replaced database") f.replaceTrajectory(f.nativeId(sessionId));
+    if (shape === "first answer success") respond(null);
+    if (shape === "first answer unknown") respond(-32603n);
+    if (shape !== "on-time login") respond(code, shape === "wrong ID" ? -1n : 0n);
+    // The peer's later terminal is an event-pump barrier for all preceding replies.
+    await f.finishTurn(peer);
+    expect(sharedSlotRows(f).repairs).toMatchObject([{ state: settled ? "settled" : "attaching" }]);
+    expect(f.writes.slice(start).map(({ method }) => method)).toEqual([
+      "session/close",
+      "session/resume",
+    ]);
+  },
+);
 
 it.each(["on time", "late"] as const)(
   "reserves a shared Worker repair before close and settles the %s original receipt",

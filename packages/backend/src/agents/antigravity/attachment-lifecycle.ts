@@ -1,4 +1,4 @@
-import { replaceAntigravityResident, type RepairCheck } from "./resident-repair";
+import { replaceAntigravityResident, type ResidentRepair } from "./resident-repair";
 import { closeBoundAntigravityRunners } from "./session-lease";
 import type { AntigravityRunnerRecord } from "./session-target";
 
@@ -47,16 +47,13 @@ export class AntigravityAttachmentLifecycle {
   startReplacement(
     sessionId: string,
     cached: AntigravityRunnerRecord | undefined,
-    connect: (
-      initialRevision: number,
-      verifyRepair?: RepairCheck,
-    ) => Promise<AntigravityRunnerRecord>,
+    connect: (initialRevision: number, repair?: ResidentRepair) => Promise<AntigravityRunnerRecord>,
     verifyClose: (record: AntigravityRunnerRecord) => void,
   ) {
     const initialRevision = this.inactiveRevision(sessionId, cached);
-    const flight = replaceAntigravityResident(this.dataDir, cached, verifyClose, (verifyRepair) => {
+    const flight = replaceAntigravityResident(this.dataDir, cached, verifyClose, (repair) => {
       if (cached) this.retire(sessionId, cached);
-      return connect(initialRevision, verifyRepair);
+      return connect(initialRevision, repair);
     });
     this.#flights.set(sessionId, flight);
     return flight;

@@ -3052,6 +3052,249 @@ describe("Antigravity A3 over isolated ACP", () => {
     };
   }
 
+  it.each(
+    (["resume", "load"] as const).flatMap((method) =>
+      (["send", "settings"] as const).flatMap((operation) =>
+        (["writer check", "ACP queue", "unrelated library", "same inode"] as const).map(
+          (stage) => ({
+            method,
+            operation,
+            stage,
+          }),
+        ),
+      ),
+    ),
+  )(
+    "checks $method $operation at the $stage after publishing",
+    async ({ method, operation, stage }) => {
+      const { f, run, root, directory, nativeId, file } = await settingsSourceFixture(
+        false,
+        lowercaseId,
+      );
+      directory.setCapabilities(
+        { loadSession: true, resume: true },
+        { loadSession: true, resume: method === "resume" },
+      );
+      f.setNativeConfig({ thought_level: "high" });
+      const { addConflict, fixturePath } = await sameIdConflict(root, file, mixedId);
+      const conflict = stage === "writer check" || stage === "ACP queue";
+      // Adding a hard link changes ctime even though the physical library is the same.
+      // Establish its baseline before the request so this case does not waive the version fence.
+      if (stage === "same inode") {
+        await link(file, fixturePath);
+        expect(lstatSync(join(root, mixedId + ".db")).ino).toBe(lstatSync(file).ino);
+      }
+      const source = new AntigravityLocalStore(f.environment);
+      const original = source.trajectoryVersion(nativeId);
+      const reached = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const wait = async () => {
+        reached.resolve();
+        await release.promise;
+      };
+      if (stage === "writer check") {
+        f.outsideWriter.mockImplementation(async (fresh) => {
+          if (fresh && run.snapshots(f.workerId).length === 1) await wait();
+          return null;
+        });
+      } else if (operation === "send") {
+        const prompt = AntigravityAcp.prototype.prompt;
+        vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(async function (
+          this: AntigravityAcp,
+          ...args
+        ) {
+          await wait();
+          return prompt.apply(this, args);
+        });
+      } else {
+        const configure = AntigravityAcp.prototype.setConfigOption;
+        vi.spyOn(AntigravityAcp.prototype, "setConfigOption").mockImplementationOnce(
+          async function (this: AntigravityAcp, ...args) {
+            await wait();
+            return configure.apply(this, args);
+          },
+        );
+      }
+      const requestId = randomUUID();
+      const changes = { model: "fresh", effort: "low", permissionMode: "plan" };
+      const live = await run.live(f.workerId);
+      f.wire.length = 0;
+      const pending = run.control({
+        operation,
+        sessionId: f.workerId,
+        deviceId,
+        requestId,
+        experimentalEnabled: true,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        ...(operation === "send" ? { text: "Fixture prompt" } : changes),
+      });
+      const safePrefix = [
+        ...queryFrames,
+        "start:target",
+        "target:initialize",
+        `target:session/${method}`,
+      ];
+      const settingsPath = join(f.root, "antigravity-session-settings.json");
+      let saved: string;
+      try {
+        await Promise.race([
+          reached.promise,
+          pending.then(() => {
+            throw new Error("Fixture never reached the explicit write");
+          }),
+        ]);
+        expect(f.wire).toEqual(safePrefix);
+        expect(run.snapshots(f.workerId).length).toBeGreaterThan(0);
+        saved = await readFile(settingsPath, "utf8");
+        if (stage === "unrelated library")
+          writeFileSync(join(root, `${randomUUID()}.db`), "fixture");
+        else if (conflict) {
+          addConflict();
+          expect(() => source.trajectoryVersion(nativeId, true, true)).toThrow(
+            "session-unavailable",
+          );
+        }
+        expect(source.trajectoryVersion(nativeId)).toEqual(original);
+      } finally {
+        release.resolve();
+      }
+      const result = await pending;
+      const expectedFrames =
+        operation === "send"
+          ? ["target:session/prompt"]
+          : Array<string>(3).fill("target:session/set_config_option");
+      const targetFrames = () =>
+        f.wire.slice(safePrefix.length).filter((frame) => frame.startsWith("target:"));
+      if (!conflict) {
+        expect(result).toMatchObject({ accepted: true, requestId });
+        expect(targetFrames()).toEqual(expectedFrames);
+      } else {
+        expect
+          .soft(result)
+          .toMatchObject({ accepted: false, controlOutcome: "not-dispatched", requestId });
+        expect.soft(receipt(f.root, requestId)).toMatchObject({ status: "not-dispatched" });
+        expect.soft(f.wire).toEqual(safePrefix);
+        expect.soft(await readFile(settingsPath, "utf8")).toBe(saved);
+        if (result.accepted) return;
+        await rm(fixturePath);
+        const retry = await run.direct(
+          f.workerId,
+          operation,
+          operation === "send" ? { text: "Independent prompt" } : changes,
+        );
+        expect(retry).toMatchObject({ accepted: true });
+        expect(targetFrames()).toEqual(expectedFrames);
+      }
+      const target = f.peers.find((peer) => peer.sessionId() === nativeId)!;
+      const writes = target.frames.filter(
+        ({ method }) => method === "session/prompt" || method === "session/set_config_option",
+      );
+      expect(writes).toHaveLength(expectedFrames.length);
+      for (const frame of writes) expect(frame.params?.sessionId).toBe(nativeId);
+      for (const frame of target.prompts()) target.finish(frame.id);
+    },
+  );
+
+  it.each(
+    (["resume", "load"] as const).flatMap((method) =>
+      (["scoped mode", "model", "thought_level", "mode", "same-file append"] as const).map(
+        (stage) => ({ method, stage }),
+      ),
+    ),
+  )("keeps the verified settings baseline for $method at $stage", async ({ method, stage }) => {
+    const { f, run, settings, root, directory, file, nativeId } = await settingsSourceFixture(
+      false,
+      lowercaseId,
+    );
+    directory.setCapabilities(
+      { loadSession: true, resume: true },
+      { loadSession: true, resume: method === "resume" },
+    );
+    f.setNativeConfig({ thought_level: "high" });
+    const { addConflict } = await sameIdConflict(root, file, mixedId);
+    const held =
+      stage === "scoped mode"
+        ? null
+        : f.holdTargetReply(
+            (frame) =>
+              frame.method === "session/set_config_option" &&
+              frame.params?.configId === (stage === "same-file append" ? "mode" : stage),
+          );
+    const current = await settings();
+    expect(current).toMatchObject({ available: true, settingsScope: expect.any(String) });
+    const offset = f.wire.length;
+    const target = f.peers.at(-1)!;
+    const settingsPath = join(f.root, "antigravity-session-settings.json");
+    const saved = await readFile(settingsPath, "utf8");
+    const requestId = randomUUID();
+    const reached = Promise.withResolvers<() => void>();
+    if (!held) {
+      const release = Promise.withResolvers<void>();
+      f.outsideWriter.mockImplementation(async (fresh) => {
+        if (fresh) {
+          reached.resolve(release.resolve);
+          await release.promise;
+        }
+        return null;
+      });
+    }
+    const pending = run.direct(f.workerId, "settings", {
+      requestId,
+      ...(stage === "scoped mode"
+        ? { permissionMode: "plan", expectedSettingsScope: current.settingsScope }
+        : { model: "fresh", effort: "low", permissionMode: "plan" }),
+    });
+    const release = await Promise.race([
+      held ?? reached.promise,
+      pending.then(() => {
+        throw new Error(`Fixture never reached ${stage}`);
+      }),
+    ]);
+    try {
+      if (stage === "same-file append") {
+        const db = new DatabaseSync(file);
+        try {
+          db.exec("INSERT INTO fixture VALUES (1)");
+        } finally {
+          db.close();
+        }
+      } else addConflict();
+    } finally {
+      release();
+    }
+    const result = await pending;
+    const prefix =
+      stage === "scoped mode" ? 0 : stage === "model" ? 1 : stage === "thought_level" ? 2 : 3;
+    const remaining = target.frames.filter(({ method }) => method === "session/set_config_option");
+    expect
+      .soft(f.wire.slice(offset).filter((frame) => frame.startsWith("target:")))
+      .toEqual(Array<string>(prefix).fill("target:session/set_config_option"));
+    expect
+      .soft(remaining.map(({ params }) => params?.configId))
+      .toEqual(["model", "thought_level", "mode"].slice(0, prefix));
+    expect.soft(receipt(f.root, requestId)).toMatchObject({
+      status: prefix === 0 ? "not-dispatched" : prefix === 3 ? "accepted" : "unknown",
+    });
+    expect.soft(result).toMatchObject(
+      prefix === 3
+        ? { accepted: true, completed: true, requestId }
+        : {
+            accepted: false,
+            controlOutcome: prefix === 0 ? "not-dispatched" : "unknown",
+            requestId,
+          },
+    );
+    const after = await readFile(settingsPath, "utf8");
+    if (stage === "same-file append")
+      expect(JSON.parse(after)[nativeId]).toEqual({
+        model: "fresh",
+        thought_level: "low",
+        mode: "plan",
+      });
+    else expect.soft(after).toBe(saved);
+  });
+
   it.each([
     ["lowercase exact", lowercaseId, lowercaseId],
     ["uppercase alias", uppercaseId, lowercaseId],
@@ -4190,7 +4433,9 @@ describe("Antigravity A3 over isolated ACP", () => {
       });
       expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: result });
     }
-    expect(checkGrant).toHaveBeenCalledTimes(writes.length + Number(revoked));
+    // This authority check runs before the final source check and can pass without a frame.
+    const rejectedAtTheWriteGate = revoked || scenario === "native trajectory change";
+    expect(checkGrant).toHaveBeenCalledTimes(writes.length + Number(rejectedAtTheWriteGate));
     expect(peer.prompts()).toEqual([]);
   });
 

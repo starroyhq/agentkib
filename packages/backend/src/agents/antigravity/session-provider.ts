@@ -1271,7 +1271,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         }
       }
     };
-    const beforeDispatch = () => {
+    const beforeDispatch = (verifySource?: () => void) => {
       assertActivityAllows(record.runner.snapshot(), request.operation);
       assertAntigravityBeforeWrite(() => {
         verifyDispatchTarget();
@@ -1280,6 +1280,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         queued?.verify(request.input ?? []);
         beforeNativeDispatch?.();
         if (record.binding) assertAntigravityUpgradeAdmission(this.host, record.binding);
+        verifySource?.();
       });
       record.controlStarted = true;
       if (!dispatched) dispatchManagedCommand(this.host.dataDir, request.requestId);
@@ -1315,9 +1316,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           prompt,
           writeRevision(),
           () => {
-            verify();
             if (restrictNativePolicy) requireInteractiveMode(record.runner);
-            beforeDispatch();
+            beforeDispatch(verify);
           },
           {
             requestId: request.requestId,
@@ -1393,7 +1393,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             changes,
             revision,
             (id, value) => {
-              verify();
               const summary = this.host.store.sessions.get(request.sessionId);
               const nativeRef = this.host.store.sessions.nativeRefHint(request.sessionId);
               if (
@@ -1420,7 +1419,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
                       ? REMOTE_ERROR_CODES.unsupportedModel
                       : REMOTE_ERROR_CODES.unsupportedEffort,
                 );
-              beforeDispatch();
+              beforeDispatch(verify);
             },
             opened || request.expectedSettingsScope !== undefined,
           );
@@ -1434,8 +1433,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           }
           throw error;
         }
-        this.#settings.save(record.nativeId, record.runner.confirmedSettings);
-        this.#rememberIdleVersion(record);
+        if (this.#dispatchStore.canRememberSettings(record.nativeId, record.binding, version)) {
+          this.#settings.save(record.nativeId, record.runner.confirmedSettings);
+          this.#rememberIdleVersion(record);
+        } else record.reloadBeforeNextTurn = true;
       } else {
         throw new Error("control-unavailable");
       }

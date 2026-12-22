@@ -63,11 +63,15 @@ export class AntigravityDispatchStore {
 
   async admitPrompt(nativeId: string, creating = false, binding?: ManagedBinding) {
     await this.checkWritable(binding?.storageScope === "shared-slot");
-    const version = this.version(nativeId, creating, binding, "dispatch-check");
+    // A published attachment does not prove ownership of the next default-library write.
+    const requireUniqueCli = !creating && !binding;
+    const sample = () =>
+      this.version(nativeId, creating, binding, "dispatch-check", requireUniqueCli);
+    const version = sample();
     return {
       version,
       verify: () => {
-        const current = this.version(nativeId, creating, binding, "dispatch-check");
+        const current = sample();
         if (
           current.cli !== version.cli ||
           current.cliDatabaseIdentity !== version.cliDatabaseIdentity
@@ -77,6 +81,21 @@ export class AntigravityDispatchStore {
         }
       },
     };
+  }
+
+  canRememberSettings(
+    nativeId: string,
+    binding: ManagedBinding | undefined,
+    baseline: AntigravityTrajectoryVersion,
+  ): boolean {
+    if (binding) return true;
+    try {
+      this.verifyAttachmentSource(nativeId, binding, baseline, "attached");
+      return true;
+    } catch (error) {
+      if (error instanceof AcpUndispatchedError) return false;
+      throw error;
+    }
   }
 
   verifyAttachmentSource(

@@ -18,6 +18,7 @@ import {
 import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setImmediate as yieldDirectoryScan } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ConversationEventPage } from "../../session-events";
 import type { SessionListingIssue } from "../../sessions/history-provider";
@@ -45,6 +46,8 @@ export interface AntigravityLocalRecord {
 const MAX_METADATA = 2 * 1024 * 1024;
 const MAX_TOTAL = 32 * 1024 * 1024;
 const MAX_RECORDS = 10_000;
+const MAX_TRAJECTORY_ENTRIES = MAX_RECORDS * 4;
+const TRAJECTORY_SCAN_BATCH = 512;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 type Field = { number: number; value: Buffer | bigint };
@@ -327,6 +330,11 @@ function storageBytes(value: unknown): number {
 
 /** Offline search projections are partial history, never a writable/resumable native session. */
 export class AntigravitySharedWorkspacePending extends Error {}
+class AntigravityTrajectoryScanLimit extends Error {
+  constructor() {
+    super(REMOTE_ERROR_CODES.antigravityAcpList);
+  }
+}
 
 export class AntigravityLocalStore {
   constructor(
@@ -374,30 +382,37 @@ export class AntigravityLocalStore {
   }
 
   /** Recover a cold target's identifier without trusting the contents of its trajectory. */
-  cliTrajectoryRef(matches: (nativeRef: string) => boolean): string | undefined {
-    const root = this.#cliRoot();
-    const directory = root && path.join(root, "conversations");
-    if (!directory) return;
-    let entries;
+  async cliTrajectoryRef(matches: (nativeRef: string) => boolean): Promise<string | undefined> {
     try {
+      const root = this.#cliRoot();
+      if (!root) return;
+      const directory = path.join(root, "conversations");
       const info = lstatSync(directory);
-      if (info.isSymbolicLink() || !info.isDirectory())
-        throw new Error("Unsafe Antigravity trajectory directory");
-      entries = opendirSync(directory);
-    } catch (error) {
-      if (!absent(error)) throw error;
-      return;
-    }
-    try {
-      for (let seen = 0; seen < MAX_RECORDS; seen++) {
-        const entry = entries.readSync();
-        if (!entry) return;
-        if (!entry.isFile() || !entry.name.endsWith(".db")) continue;
-        const nativeRef = entry.name.slice(0, -3);
-        if (UUID.test(nativeRef) && matches(nativeRef)) return nativeRef;
+      if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("session-unavailable");
+      const entries = opendirSync(directory);
+      try {
+        let candidates = 0;
+        for (let seen = 0; ; seen++) {
+          if (seen && seen % TRAJECTORY_SCAN_BATCH === 0) await yieldDirectoryScan();
+          const entry = entries.readSync();
+          if (!entry) return;
+          if (seen === MAX_TRAJECTORY_ENTRIES) throw new AntigravityTrajectoryScanLimit();
+          if (!entry.isFile() || !entry.name.endsWith(".db")) continue;
+          const stem = entry.name.slice(0, -3);
+          if (!UUID.test(stem) || stem !== stem.toLowerCase()) continue;
+          if (++candidates > MAX_RECORDS) throw new AntigravityTrajectoryScanLimit();
+          if (matches(stem)) return stem;
+          // Older ACP catalogs could register the all-uppercase spelling for this same file.
+          const uppercase = stem.toUpperCase();
+          if (uppercase !== stem && matches(uppercase)) return uppercase;
+        }
+      } finally {
+        entries.closeSync();
       }
-    } finally {
-      entries.closeSync();
+    } catch (error) {
+      if (absent(error)) return;
+      if (error instanceof AntigravityTrajectoryScanLimit) throw error;
+      throw new Error("session-unavailable");
     }
   }
 

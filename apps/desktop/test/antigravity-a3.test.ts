@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { prepareAntigravityControlLaunch } from "../../../packages/backend/src/agents/acp/native-launch";
 import { EventEmitter } from "node:events";
-import { copyFileSync, renameSync } from "node:fs";
+import { copyFileSync, lstatSync, opendirSync, renameSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import {
   type SessionActionSnapshot,
 } from "../electron/main/web/session-control-reasons";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
+import { projectSettings } from "../electron/main/web/session-projection";
 import {
   AcpUndispatchedError,
   AntigravityAcp,
@@ -74,6 +75,11 @@ vi.mock(import("../../../packages/backend/src/agents/acp/native-launch"), async 
   prepareAntigravityControlLaunch: vi.fn(async () => ({})),
   prepareAntigravityLaunch: vi.fn(async () => ({})),
 }));
+
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, lstatSync: vi.fn(fs.lstatSync), opendirSync: vi.fn(fs.opendirSync) };
+});
 
 type Frame = {
   method?: string;
@@ -534,6 +540,7 @@ async function fixture(
       resumeFailure = error;
     },
     root,
+    environment,
     store,
     natives,
     trajectory,
@@ -2786,13 +2793,12 @@ describe("Antigravity A3 over isolated ACP", () => {
     "target:session/set_config_option",
   ];
 
-  async function settingsSourceFixture(mount = true) {
-    const nativeId = randomUUID();
+  async function settingsSourceFixture(mount = true, nativeId = randomUUID()) {
     const f = await fixture({ offlineLead: true, workerRef: nativeId });
     f.trajectory.mockRestore();
     const directory = await f.useDirectoryPeer();
     const root = join(f.root, ".gemini", "antigravity-cli", "conversations");
-    const file = join(root, nativeId + ".db");
+    const file = join(root, nativeId.toLowerCase() + ".db");
     await mkdir(root, { recursive: true });
     let replacements = 0;
     const replace = async () => {
@@ -2831,8 +2837,202 @@ describe("Antigravity A3 over isolated ACP", () => {
       expect(await settings()).toEqual(first);
       expect(f.wire).toEqual([]);
     }
-    return { f, run, settings, first, directory, nativeId, firstSource, replace, sibling };
+    return {
+      f,
+      run,
+      settings,
+      first,
+      directory,
+      nativeId,
+      firstSource,
+      replace,
+      sibling,
+      root,
+      file,
+    };
   }
+
+  it.each(["inaccessible root", "inaccessible directory", "non-directory"] as const)(
+    "projects a stable cold settings refusal with %s",
+    async (failure) => {
+      const { f, settings, root } = await settingsSourceFixture(false);
+      vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+      const denied = (file: string) =>
+        Object.assign(new Error(`EACCES: fixture path '${file}'`), { code: "EACCES" });
+      const stat = vi.mocked(lstatSync);
+      const open = vi.mocked(opendirSync);
+      if (failure === "non-directory") {
+        await rename(root, `${root}-saved`);
+        await writeFile(root, "fixture");
+      } else if (failure === "inaccessible root") {
+        stat.mockImplementation(((file, options) => {
+          if (file === join(root, "..")) throw denied(file);
+          return actual.lstatSync(file, options);
+        }) as typeof lstatSync);
+      } else {
+        open.mockImplementation((file, options) => {
+          if (file === root) throw denied(file);
+          return actual.opendirSync(file, options);
+        });
+      }
+      try {
+        const result = await settings();
+        expect(f.peers).toHaveLength(0);
+        expect(f.wire).toEqual([]);
+        expect.soft(result).toMatchObject({ available: false, reason: "session-unavailable" });
+        expect(JSON.stringify(result)).not.toContain(f.root);
+        for (const fullAccess of [false, true]) {
+          const projection = projectSettings(result, undefined, fullAccess);
+          expect
+            .soft(projection)
+            .toMatchObject({ available: false, reason: "session-unavailable" });
+          expect(JSON.stringify(projection)).not.toContain(f.root);
+        }
+      } finally {
+        stat.mockImplementation(actual.lstatSync);
+        open.mockImplementation(actual.opendirSync);
+      }
+    },
+  );
+
+  it.each(["complete", "partial", "metadata"] as const)(
+    "reuses verified resident settings with no catalog hint when the directory becomes %s",
+    async (coverage) => {
+      const { f, directory, nativeId } = await settingsSourceFixture(false);
+      const reopened = new BackendStore(join(f.root, "test.sqlite"));
+      cleanups.push(() => reopened.close());
+      const commands = new Commands();
+      cleanups.push(() => commands.close());
+      const readers = new SessionReaders(
+        reopened.sessions,
+        commands,
+        f.environment,
+        { profiles: () => [] },
+        undefined,
+        undefined,
+        new ProviderPolicy(f.root, f.environment),
+      );
+      vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
+      vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(
+        join(f.root, "unexecutable-fake-agy"),
+      );
+      cleanups.push(() => readers.close());
+      const web = new WebReadRequests(reopened, readers, f.root, () => 0n, f.environment);
+      cleanups.push(() => web.closeAsync());
+      const settings = () =>
+        web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.workerId });
+      expect(reopened.sessions.get(f.workerId)?.availability).toBe("readable");
+      expect(reopened.sessions.nativeRefHint(f.workerId)).toBeUndefined();
+      const first = await settings();
+      expect(first, JSON.stringify({ first, wire: f.wire })).toMatchObject({ available: true });
+      expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      if (coverage === "partial")
+        directory.setListing((cwd) => [{ sessionId: nativeId, cwd }, { cwd }]);
+      if (coverage === "metadata") directory.setCapabilities({ loadSession: false, resume: true });
+      f.wire.length = 0;
+      for (let repeat = 0; repeat < 3; repeat++) {
+        expect.soft(await settings()).toEqual(first);
+        expect(await web.workerSettingsObservation(f.workerId, "antigravity")).toMatchObject({
+          available: true,
+        });
+        expect.soft(f.wire).toEqual([]);
+        f.wire.length = 0;
+      }
+      expect(f.peers).toHaveLength(2);
+    },
+  );
+
+  it.each([
+    "legacy uppercase",
+    "modern lowercase",
+    "ambiguous case",
+    "replaced during lookup",
+  ] as const)(
+    "verifies canonical trajectory filenames independently of ACP identifiers: %s",
+    async (scenario) => {
+      const nativeId = "a6d1b011-b14e-4ac2-8fcb-fa09bdaaf110";
+      const id =
+        scenario === "modern lowercase" || scenario === "ambiguous case"
+          ? nativeId
+          : nativeId.toUpperCase();
+      const { f, settings, directory, replace } = await settingsSourceFixture(false, id);
+      vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      if (scenario === "ambiguous case")
+        directory.setListing((cwd) => [
+          { sessionId: nativeId.toUpperCase(), cwd },
+          { sessionId: nativeId, cwd },
+        ]);
+      if (scenario === "replaced during lookup") {
+        const list = AntigravitySessions.prototype.list;
+        vi.spyOn(AntigravitySessions.prototype, "list").mockImplementationOnce(async function (
+          ...args
+        ) {
+          const response = await list.apply(this, args);
+          await replace();
+          return response;
+        });
+      }
+      const result = await settings();
+      if (scenario === "ambiguous case" || scenario === "replaced during lookup") {
+        expect(result).toMatchObject({ available: false });
+        expect(f.wire).toEqual(queryFrames);
+        return;
+      }
+      expect(result).toMatchObject({ available: true });
+      expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      expect(
+        f.peer(id).frames.find(({ method }) => method === "session/resume")?.params,
+      ).toMatchObject({ sessionId: id, cwd: join(f.root, "workspace") });
+    },
+  );
+
+  it.each(["late target", "candidate limit", "entry limit", "absent target"] as const)(
+    "distinguishes physical candidates, directory noise and exhausted scans: %s",
+    async (scenario) => {
+      const { f, settings, root, nativeId, file } = await settingsSourceFixture(false);
+      vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      if (scenario === "absent target") await rm(file);
+      const open = (await vi.importActual<typeof import("node:fs")>("node:fs")).opendirSync;
+      let returned = 0;
+      const limit = scenario === "entry limit" ? 40_001 : 10_001;
+      const mock = vi.mocked(opendirSync).mockImplementation((...args) => {
+        const dir = open(...args);
+        if (args[0] === root) {
+          const read = dir.readSync.bind(dir);
+          vi.spyOn(dir, "readSync").mockImplementation(() => {
+            if (returned === limit) return read();
+            const stem = `10000000-0000-0000-0000-${(++returned).toString(16).padStart(12, "0")}`;
+            const name = scenario === "candidate limit" ? `${stem}.db` : `${stem}.db-wal`;
+            return { name, isFile: () => true } as ReturnType<typeof dir.readSync>;
+          });
+        }
+        return dir;
+      });
+      try {
+        const result = await settings();
+        if (scenario === "candidate limit" || scenario === "entry limit") {
+          expect(returned).toBe(scenario === "candidate limit" ? 10_001 : 40_001);
+          expect.soft(result).toMatchObject({ available: false, reason: "antigravity-acp-list" });
+          expect(f.wire).toEqual([]);
+          expect(f.peers).toHaveLength(0);
+        } else if (scenario === "late target") {
+          expect(returned).toBe(limit);
+          expect(result).toMatchObject({ available: true });
+          expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+          expect(f.peer(nativeId).frames.some(({ method }) => method === "session/resume")).toBe(
+            true,
+          );
+        } else {
+          expect(returned).toBe(limit);
+          expect(result).toMatchObject({ available: false, reason: "session-unavailable" });
+          expect(f.wire).toEqual(queryFrames);
+        }
+      } finally {
+        mock.mockImplementation(open);
+      }
+    },
+  );
 
   it.each([
     "empty",

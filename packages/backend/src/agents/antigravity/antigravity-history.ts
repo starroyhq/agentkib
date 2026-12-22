@@ -133,7 +133,7 @@ export class AntigravityHistory {
   async list(
     workspace: string,
     matches?: (nativeRef: string) => boolean,
-    resolve?: { hint: string | undefined },
+    resolve?: { hint: string | undefined; trajectoryRef?: string },
   ): Promise<NativeListing & { retainUnlisted?: true; noExecutable?: true; localOnly?: true }> {
     const hint = resolve?.hint;
     const listing = await this.#history.read("records", [workspace]);
@@ -207,6 +207,16 @@ export class AntigravityHistory {
     }
     try {
       const acp = await this.#acp.list(workspace);
+      const trajectory = resolve?.trajectoryRef?.toLowerCase();
+      if (
+        trajectory &&
+        /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(trajectory) &&
+        acp.sessions.some(
+          ({ native_ref }) =>
+            native_ref !== resolve?.trajectoryRef && native_ref.toLowerCase() === trajectory,
+        )
+      )
+        throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
       if (matches)
         traceAntigravityAdmission(
           {

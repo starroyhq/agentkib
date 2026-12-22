@@ -538,11 +538,9 @@ export class AntigravityTargets {
     )
       return read ? { ...resident, residentRead: resident, activeRead: true } : resident;
     await this.checks.checkWritable(binding, check);
-    const candidate = bound
-      ? undefined
-      : (hint ??
-        (observing ? undefined : this.host.sessions.antigravityCliTrajectoryRef(sessionId)));
-    const version = candidate && this.checks.checkTrajectory(candidate, undefined, check);
+    // A verified settings-only reuse does not provide authority for a later send or control.
+    const checkedHint =
+      !bound && hint ? this.checks.checkTrajectory(hint, undefined, check) : undefined;
     if (purpose === "send" && resident && this.canReuseForSend(sessionId, resident)) {
       traceAntigravityAdmission({ stage: "runner-path", result: "resident", check }, started);
       return { ...resident, residentSend: resident };
@@ -552,7 +550,7 @@ export class AntigravityTargets {
       resident?.runner.connected &&
       resident.runner.client.transportOpen &&
       resident.runner.snapshot().status !== "failed" &&
-      hint === resident.nativeId &&
+      (hint === resident.nativeId || (purpose === "settings" && hint === undefined)) &&
       resident.workspaceId === summary.workspace_id &&
       within(resident.workspace, registeredWorkspace) &&
       (!bound || sameTarget(resident, bound)) &&
@@ -575,10 +573,17 @@ export class AntigravityTargets {
         throw new AcpUndispatchedError("session-unavailable");
       return { ...bound, attachmentVersion };
     }
+    const candidate =
+      hint ?? (observing ? undefined : await this.#coldTrajectoryRef(sessionId, check));
+    const version =
+      checkedHint ?? (candidate && this.checks.checkTrajectory(candidate, undefined, check));
+    if (!this.checks.enabled()) throw new AcpUndispatchedError(ANTIGRAVITY_ACP_DISABLED);
     // Compatibility: unbound default sessions still require the native directory.
     const resolved = await this.host.sessions.resolve(
       sessionId,
-      observing ? undefined : { requireCompleteSource: true },
+      observing
+        ? undefined
+        : { requireCompleteSource: true, ...(candidate && { trajectoryRef: candidate }) },
     );
     if (resolved.native.agent !== "antigravity") throw new Error("session-not-antigravity");
     if (resolved.native.native_ref.startsWith("antigravity-local-v1-"))
@@ -611,6 +616,16 @@ export class AntigravityTargets {
     )
       throw new AcpUndispatchedError("session-open-elsewhere");
     return { ...target, attachmentVersion };
+  }
+
+  async #coldTrajectoryRef(sessionId: string, check: AntigravityAdmissionCheck) {
+    const started = performance.now();
+    try {
+      return await this.host.sessions.antigravityCliTrajectoryRef(sessionId);
+    } catch (error) {
+      traceAntigravityAdmission({ stage: "store-evidence", result: "unverified", check }, started);
+      throw error;
+    }
   }
 
   snapshotHistoryVersion(
@@ -680,11 +695,18 @@ export class AntigravityTargets {
       resident.launchRevision !== this.host.launchRevision?.()
     )
       return;
-    this.verifyBinding(sessionId, resident, check);
-    const { nativeId, binding } = resident;
-    const version = this.checks.checkTrajectory(nativeId, binding, check);
-    if (version.cliDatabaseIdentity !== resident.idleCliVersion.cliDatabaseIdentity) return;
+    if (!this.#sameSettingsSource(sessionId, resident)) return;
     return readableRunner(resident, resident);
+  }
+
+  #sameSettingsSource(sessionId: string, resident: AntigravityRunnerRecord) {
+    this.verifyBinding(sessionId, resident, "initial-live");
+    const { nativeId, binding } = resident;
+    const version = this.checks.checkTrajectory(nativeId, binding, "initial-live");
+    return (
+      version.cliDatabaseIdentity !== null &&
+      version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity
+    );
   }
 
   async readSettings(
@@ -696,10 +718,8 @@ export class AntigravityTargets {
       if (!resident) return connect(target);
       const pending = resident.runner.pendingHistory;
       if (pending) throw new AntigravityHistoryBusy(pending);
-      if (!resident.runner.snapshot().sendEnabled) return resident;
-      const version = this.checks.checkTrajectory(target.nativeId, target.binding);
-      if (version.cliDatabaseIdentity === resident.idleCliVersion.cliDatabaseIdentity)
-        return resident;
+      if (target.binding && !resident.runner.snapshot().sendEnabled) return resident;
+      if (this.#sameSettingsSource(sessionId, resident)) return resident;
       // A stale resident cannot provide fresh source authority for an independent ACP reconnect.
       if (target.binding?.storageScope === "shared-slot")
         throw new AcpUndispatchedError("session-open-elsewhere");
@@ -743,6 +763,7 @@ export class AntigravityTargets {
     const resident = target.residentRead;
     if (resident) {
       const current = this.#readInitialCatalogRow(sessionId, false);
+      const hint = this.host.store.sessions.nativeRefHint(sessionId);
       if (
         this.checks.runner(sessionId) !== resident ||
         !readableRunner(resident, target) ||
@@ -752,7 +773,7 @@ export class AntigravityTargets {
         (target.activeRead
           ? !resident.runner.running
           : resident.launchRevision !== this.host.launchRevision?.() ||
-            this.host.store.sessions.nativeRefHint(sessionId) !== target.nativeId) ||
+            (hint !== target.nativeId && (purpose !== "settings" || hint !== undefined))) ||
         !this.#residentWithinRegisteredWorkspace(target)
       ) {
         // Use fresh directory evidence after invalidating a resident read.

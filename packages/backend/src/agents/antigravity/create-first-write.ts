@@ -158,7 +158,11 @@ function dispatchAntigravityFirstWrite(
         !sharedSlotLeaseMatches(database, lease)
       )
         throw refuse();
-      association = JSON.stringify(sharedCreateEvidence(record, workspaceId));
+      if (!record.idleCliVersion.cliDatabaseIdentity) throw refuse();
+      association = JSON.stringify({
+        ...sharedCreateEvidence(record, workspaceId),
+        cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
+      });
     }
     const updated = database
       .prepare(`UPDATE managed_commands SET phase='dispatched', evidence=json_patch(evidence,$association)

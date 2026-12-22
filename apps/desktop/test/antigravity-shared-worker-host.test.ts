@@ -1,5 +1,7 @@
 // @vitest-environment node
 import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import {
   copyFileSync,
@@ -10,6 +12,7 @@ import {
   renameSync,
   rmSync,
   existsSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -108,6 +111,7 @@ function fixture(
   resetOnResume = false,
   efforts?: Record<string, string[]>,
   realWriter = false,
+  writerPid = 100,
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-worker-host-")));
   const home = path.join(root, "home");
@@ -156,6 +160,12 @@ function fixture(
   let respond!: (value: unknown) => void;
   let launches = 0;
   let slotDir = "";
+  const trajectoryFile = (nativeId: string) =>
+    path.join(slotDir, "conversations", nativeId + ".db");
+  const readSlotLease = () => readSharedSlotLease(data, path.join(home, ".gemini"));
+  let journalMode: "delete" | "wal" = "delete";
+  let observeFirstPrompt: ((nativeId: string) => void) | undefined;
+  let omitSettingsReadback = false;
   let beforeSpawn: (() => void) | undefined;
   let duringResume: ((id: string) => void) | undefined;
   let refuseNew = false;
@@ -207,8 +217,8 @@ function fixture(
         scanOwnership: () => {},
         inspect: () => ({
           kind: "live",
-          pid: 100,
-          pgid: 100,
+          pid: writerPid,
+          pgid: writerPid,
           executable: options.executable,
           startTime: "1797000000:000001",
         }),
@@ -277,8 +287,16 @@ function fixture(
                   const trajectory = new DatabaseSync(
                     path.join(slot, "conversations", sessionId + ".db"),
                   );
-                  trajectory.exec("CREATE TABLE IF NOT EXISTS proof(id INT)");
-                  trajectory.close();
+                  try {
+                    if (journalMode === "wal") {
+                      expect(
+                        trajectory.prepare("PRAGMA journal_mode=WAL").get()?.journal_mode,
+                      ).toBe("wal");
+                    }
+                    trajectory.exec("CREATE TABLE IF NOT EXISTS proof(id INT)");
+                  } finally {
+                    trajectory.close();
+                  }
                   summary
                     .prepare("INSERT OR REPLACE INTO conversation_summaries VALUES(?,?)")
                     .run(
@@ -294,6 +312,9 @@ function fixture(
                   expect(store.sessions.get(session)?.workspace_id).toBe(workspaceId);
                   confirmed.delete(params.sessionId);
                   promptReplies.set(params.sessionId, frame);
+                  const observe = observeFirstPrompt;
+                  observeFirstPrompt = undefined;
+                  observe?.(params.sessionId);
                   break;
                 }
                 case "session/load": {
@@ -365,6 +386,11 @@ function fixture(
                     break;
                   }
                   expect(available).toContainEqual(expect.objectContaining({ value }));
+                  if (omitSettingsReadback) {
+                    omitSettingsReadback = false;
+                    respond({ id, result: { configOptions: [] } });
+                    break;
+                  }
                   selections.set(params.sessionId, {
                     ...selections.get(params.sessionId),
                     [configId]: value,
@@ -390,7 +416,7 @@ function fixture(
             traceRequest: traceAntigravityFrame,
           });
           disconnect = () => acp.shutdown();
-          vi.spyOn(acp, "childPid", "get").mockReturnValue(100);
+          vi.spyOn(acp, "childPid", "get").mockReturnValue(writerPid);
           input.once("close", () => summary.close());
           return acp;
         },
@@ -462,6 +488,17 @@ function fixture(
   return {
     create,
     restartHost,
+    trajectoryFile,
+    readSlotLease,
+    useWal() {
+      journalMode = "wal";
+    },
+    onFirstPrompt(callback: (nativeId: string) => void) {
+      observeFirstPrompt = callback;
+    },
+    omitNextSettingsReadback() {
+      omitSettingsReadback = true;
+    },
     refuseNextCreate() {
       refuseNew = true;
     },
@@ -4239,14 +4276,14 @@ it.each(["unchanged", "identity-changed", "version-changed"] as const)(
     try {
       const reply = await worker.send();
       expect(reply).toMatchObject({
-        accepted: true,
-        controlOutcome: "accepted",
+        accepted: change !== "identity-changed",
+        controlOutcome: change === "identity-changed" ? "not-dispatched" : "accepted",
         requestId: worker.traceId(),
       });
       await expect(worker.read(reply.requestId)).resolves.toMatchObject({
-        receipt: { requestId: reply.requestId, controlOutcome: "accepted" },
+        receipt: { requestId: reply.requestId, controlOutcome: reply.controlOutcome },
       });
-      await f.finishTurn(sessionId);
+      if (reply.accepted) await f.finishTurn(sessionId);
     } finally {
       await diagnostics.close();
     }
@@ -4254,13 +4291,15 @@ it.each(["unchanged", "identity-changed", "version-changed"] as const)(
     expect(frames.map(({ method }) => method)).toEqual(
       change === "unchanged"
         ? ["session/prompt"]
-        : [
-            "session/close",
-            "session/resume",
-            "session/set_config_option",
-            "session/set_config_option",
-            "session/prompt",
-          ],
+        : change === "identity-changed"
+          ? []
+          : [
+              "session/close",
+              "session/resume",
+              "session/set_config_option",
+              "session/set_config_option",
+              "session/prompt",
+            ],
     );
     expect(frames.every(({ params }) => params.sessionId === nativeId)).toBe(true);
     const trace = readAdmissionTrace(f.data, worker.traceId());
@@ -4268,14 +4307,19 @@ it.each(["unchanged", "identity-changed", "version-changed"] as const)(
     expect(evidence.map(({ check, result }) => [check, result])).toEqual(
       change === "unchanged"
         ? [["dispatch-check", "unchanged"]]
-        : [
-            ["dispatch-check", change],
-            ["reattach-check", change],
-            ["dispatch-check", "unchanged"],
-            ["dispatch-check", "unchanged"],
-          ],
+        : change === "identity-changed"
+          ? [
+              ["dispatch-check", change],
+              ["reattach-check", change],
+            ]
+          : [
+              ["dispatch-check", change],
+              ["reattach-check", change],
+              ["dispatch-check", "unchanged"],
+              ["dispatch-check", "unchanged"],
+            ],
     );
-    if (change !== "unchanged") {
+    if (change === "version-changed") {
       expect(evidence[0]).toMatchObject({ check: "dispatch-check" });
       expect(trace.indexOf(evidence[0]!)).toBeLessThan(
         trace.findIndex(
@@ -4283,6 +4327,285 @@ it.each(["unchanged", "identity-changed", "version-changed"] as const)(
         ),
       );
     }
+  },
+);
+
+it.each(["main database", "WAL only"] as const)(
+  "reattaches once after the original lease holder advances the %s",
+  async (journal) => {
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `
+        const { DatabaseSync } = require("node:sqlite");
+        let db;
+        process.on("message", ({ file }) => {
+          if (file) {
+            db = new DatabaseSync(file);
+            db.exec("PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE");
+            db.prepare("INSERT INTO proof VALUES(?)").run(process.pid);
+            process.send({ locked: process.pid });
+          } else {
+            db.exec("COMMIT");
+            process.send({ committed: db.prepare("SELECT id FROM proof").get().id });
+          }
+        });
+        process.once("disconnect", () => db?.close());
+      `,
+      ],
+      { detached: true, stdio: ["ignore", "ignore", "inherit", "ipc"] },
+    );
+    const exited = once(child, "exit");
+    const requestWriter = (message: { file?: string }) => {
+      const response = Promise.race([
+        once(child, "message").then(([reply]) => reply),
+        exited.then(() => {
+          throw new Error("fixture SQLite writer exited before replying");
+        }),
+      ]);
+      child.send(message);
+      return response;
+    };
+    const sourceVersion = (file: string) => {
+      const { dev, ino, size, ctimeNs, mtimeNs } = statSync(file, { bigint: true });
+      return { identity: `${dev}:${ino}`, size, ctimeNs, mtimeNs };
+    };
+    try {
+      const pid = child.pid;
+      if (!pid) throw new Error("fixture SQLite writer has no PID");
+      const f = fixture(false, false, undefined, false, pid);
+      if (journal === "WAL only") f.useWal();
+      const createId = randomUUID();
+      const firstWrite = vi.fn((nativeId: string) => {
+        const row = managedLedger.withManagedLedgerReader(f.data, (db) =>
+          db
+            .prepare("SELECT phase,evidence FROM managed_commands WHERE request_id=?")
+            .get(createId),
+        );
+        const lease = f.readSlotLease();
+        const binding = f.binding(f.sessionForNative(nativeId));
+        if (binding.status !== "active" || lease?.state !== "active")
+          throw new Error("fixture binding or lease was not active at first write");
+        expect(lease.process).toMatchObject({ pid, pgid: pid });
+        expect(lease.slotId).toBe(binding.binding.slotId);
+        const file = f.trajectoryFile(nativeId);
+        const original = sourceVersion(file);
+        expect(row).toMatchObject({ phase: "dispatched" });
+        expect(JSON.parse(String(row?.evidence))).toMatchObject({
+          nativeId,
+          agyCreateSessionId: binding.binding.sessionId,
+          cliDatabaseIdentity: original.identity,
+          agyLease: {
+            slotId: lease.slotId,
+            leaseEpoch: lease.leaseEpoch,
+            hostInstanceId: lease.hostInstanceId,
+            bindingHostId: binding.binding.hostId,
+            bindingCreatedAt: binding.binding.createdAt,
+          },
+        });
+        return { lease, binding, original, file };
+      });
+      f.onFirstPrompt(firstWrite);
+      const { sessionId } = await f.create(createId);
+      await f.finishTurn(sessionId);
+      expect(firstWrite).toHaveBeenCalledOnce();
+      const { lease, binding, original, file } = firstWrite.mock.results[0]!.value;
+      if (journal === "WAL only") expect(existsSync(file + "-wal")).toBe(false);
+
+      expect(await requestWriter({ file })).toEqual({ locked: pid });
+      const contender = new DatabaseSync(file);
+      try {
+        contender.exec("PRAGMA busy_timeout=0");
+        expect(() => contender.exec("BEGIN IMMEDIATE")).toThrow(/locked/);
+      } finally {
+        contender.close();
+      }
+      expect(f.readSlotLease()).toEqual(lease);
+      expect(await requestWriter({})).toEqual({ committed: pid });
+      const updated = sourceVersion(file);
+      expect(updated.identity).toBe(original.identity);
+      if (journal === "WAL only") {
+        expect(updated).toEqual(original);
+        expect(sourceVersion(file + "-wal").size).toBeGreaterThan(0n);
+      } else {
+        expect(updated).not.toEqual(original);
+      }
+
+      const start = f.writes.length;
+      const launches = f.launches();
+      const live = await f.live(sessionId);
+      const send = {
+        operation: "send",
+        sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: "Synthetic continuation after a SQLite commit",
+      };
+      const accepted = await f.web.managedControl(send);
+      expect(accepted).toMatchObject({ accepted: true, requestId: send.requestId });
+      await f.finishTurn(sessionId);
+      const end = f.writes.length;
+      expect(await f.web.managedControl(send)).toEqual(accepted);
+      expect(f.writes).toHaveLength(end);
+      const frames = f.writes.slice(start);
+      expect(frames.map(({ method }) => method)).toEqual([
+        "session/close",
+        "session/resume",
+        "session/set_config_option",
+        "session/set_config_option",
+        "session/prompt",
+      ]);
+      expect(frames.every(({ params }) => params.sessionId === binding.binding.nativeId)).toBe(
+        true,
+      );
+      expect(f.binding(sessionId)).toEqual(binding);
+      expect(f.readSlotLease()).toEqual(lease);
+      expect(f.launches()).toBe(launches);
+      expect(sharedSlotRows(f).repairs).toMatchObject([{ state: "settled" }]);
+    } finally {
+      if (child.connected) child.disconnect();
+      expect(await exited).toEqual([0, null]);
+    }
+  },
+);
+
+it.each([
+  { scenario: "failed readback on the original database", replaced: false, omitReadback: true },
+  { scenario: "failed readback on a replacement database", replaced: true, omitReadback: true },
+  { scenario: "replacement before the next option", replaced: true, omitReadback: false },
+])("settles settings cleanup and its receipt: $scenario", async ({ replaced, omitReadback }) => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const nativeId = f.nativeId(sessionId);
+  const cleanup = vi.spyOn(AntigravityManagedRunner.prototype, "closeShared");
+  const request = {
+    operation: "settings",
+    sessionId,
+    requestId: randomUUID(),
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    model: "second",
+    ...(!omitReadback && { permissionMode: "request-review" }),
+  };
+  const heldClose = replaced ? undefined : f.holdNextClose();
+  if (omitReadback) f.omitNextSettingsReadback();
+  if (replaced) {
+    const setConfig = AntigravityAcp.prototype.setConfigOption;
+    vi.spyOn(AntigravityAcp.prototype, "setConfigOption").mockImplementationOnce(async function (
+      ...args
+    ) {
+      const rpcId = await setConfig.apply(this, args);
+      f.replaceTrajectory(nativeId);
+      return rpcId;
+    });
+  }
+  const start = f.writes.length;
+  const reply = await f.web.managedControl(request);
+  expect(cleanup).toHaveBeenCalledOnce();
+  expect(cleanup.mock.contexts[0]?.sessionId).toBe(nativeId);
+  const completion = cleanup.mock.results[0]!.value;
+  if (heldClose) {
+    const acknowledge = await heldClose;
+    acknowledge();
+    await expect(completion).resolves.toBeUndefined();
+  } else {
+    await expect(completion).rejects.toMatchObject({ reason: "session-open-elsewhere" });
+  }
+
+  expect(reply).toMatchObject({
+    accepted: false,
+    completed: false,
+    controlOutcome: "unknown",
+    requestId: request.requestId,
+    sessionId,
+  });
+  expect(f.receipt(request.requestId)).toMatchObject({
+    found: true,
+    operation: "settings",
+    requestId: request.requestId,
+    status: "unknown",
+    ack: reply,
+  });
+  const end = f.writes.length;
+  expect(await f.web.managedControl(request)).toEqual(reply);
+  expect(f.writes).toHaveLength(end);
+  expect(cleanup).toHaveBeenCalledOnce();
+  expect(f.writes.slice(start).map(({ method, params }) => [method, params.sessionId])).toEqual(
+    replaced
+      ? [["session/set_config_option", nativeId]]
+      : [
+          ["session/set_config_option", nativeId],
+          ["session/close", nativeId],
+        ],
+  );
+});
+
+it.each(["send", "settings", "read settings", "neighbor holds connection", "cold slot"] as const)(
+  "keeps the original physical store across ordinary reattachment (%s)",
+  async (operation) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const nativeId = f.nativeId(sessionId);
+    await f.finishTurn(sessionId);
+
+    f.appendTrajectory(nativeId);
+    const beforeRepair = f.writes.length;
+    expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({ accepted: true });
+    expect(f.writes.slice(beforeRepair).map(({ method }) => method)).toEqual([
+      "session/close",
+      "session/resume",
+      "session/set_config_option",
+      "session/set_config_option",
+      "session/prompt",
+    ]);
+    await f.finishTurn(sessionId);
+    let peer: string | undefined;
+    if (operation === "neighbor holds connection" || operation === "cold slot") {
+      expect(f.confirmExit()).toBe(true);
+      if (operation === "neighbor holds connection") {
+        peer = (await f.create()).sessionId;
+        expect(peer).not.toBe(sessionId);
+      }
+    }
+    f.replaceTrajectory(nativeId);
+
+    const start = f.writes.length;
+    const launches = f.launches();
+    const repairs = sharedSlotRows(f).repairs;
+    if (operation === "read settings") {
+      expect(await f.settings(sessionId)).toMatchObject({ available: false });
+    } else if (operation === "settings") {
+      const live = await f.live(sessionId);
+      expect(
+        await f.web.managedControl({
+          operation: "settings",
+          sessionId,
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          model: "b",
+        }),
+      ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    } else {
+      expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+    }
+    expect(f.writes.slice(start)).toEqual([]);
+    expect(f.launches()).toBe(launches);
+    expect(sharedSlotRows(f).repairs).toEqual(repairs);
+    if (peer) await f.finishTurn(peer);
   },
 );
 
@@ -4356,6 +4679,7 @@ it.each([
     await f.finishTurn(sessionId);
     const phase = new AsyncLocalStorage<"initial-live" | "eligibility" | "control">();
     const losesSource = scenario.endsWith("after target lookup");
+    const replaced = evidence === "identity-changed";
     const worker = await assignedWorker(f, sessionId, phase, () => {
       if (scenario.startsWith("launch revision")) {
         vi.spyOn(ProviderPolicy.prototype, "launchRevision").mockReturnValue(42);
@@ -4386,19 +4710,25 @@ it.each([
               reason:
                 evidence === "unverified" ? "session-unavailable" : "antigravity-acp-disabled",
             }
-          : { accepted: true, controlOutcome: "accepted" },
+          : replaced
+            ? {
+                accepted: false,
+                controlOutcome: "not-dispatched",
+                reason: "session-open-elsewhere",
+              }
+            : { accepted: true, controlOutcome: "accepted" },
       );
       expect(result.requestId).toBe(worker.traceId());
       await expect(worker.read(result.requestId)).resolves.toMatchObject({
         receipt: { requestId: result.requestId, controlOutcome: result.controlOutcome },
       });
-      if (!losesSource) await f.finishTurn(sessionId);
+      if (result.accepted) await f.finishTurn(sessionId);
     } finally {
       await diagnostics.close();
     }
     const frames = f.writes.slice(start);
     expect(frames.map(({ method }) => method)).toEqual(
-      losesSource
+      losesSource || replaced
         ? []
         : [
             "session/close",
@@ -4415,6 +4745,14 @@ it.each([
         stage === "store-evidence" && check === "reattach-check" && result === evidence,
     );
     expect(observed).toBeGreaterThanOrEqual(0);
+    if (replaced) {
+      expect(
+        trace.some(
+          ({ stage, result }) => stage === "management-frame" && result === "possibly-written",
+        ),
+      ).toBe(false);
+      return;
+    }
     const boundary = trace.findIndex(({ stage, result }) =>
       losesSource
         ? stage === "dispatch-check" && result === "refused"

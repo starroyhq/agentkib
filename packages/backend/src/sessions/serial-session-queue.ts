@@ -67,6 +67,13 @@ import type { ManagedControlRequest } from "./control-admission";
 import { messageText } from "../session-events";
 import { requeueUnwrittenAttempt, resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
 import {
+  assertQueuedDispatchAttempt,
+  queuedSendHasClaim,
+  queuedSendProvesUnwritten,
+  queuedSendRequest,
+  sameQueuedDispatchAttempt,
+} from "./serial-queue-dispatch";
+import {
   SCHEDULE_DISPATCH_REFUSED,
   scheduleRejection,
   scheduleRejectionReason,
@@ -1001,13 +1008,17 @@ export class SerialSessionQueue {
   }
 
   #releasePermit(id: string, permit: Permit): void {
-    this.#store.update(permit.scope.key, (state) => {
-      const item = state.work.find(({ id }) => id === permit.item.id);
-      if (item?.requestId !== permit.item.requestId || item.deviceId !== permit.item.deviceId)
-        return;
-      if (item.status !== "claimed" && !(permit.sending && item.status === "pending")) return;
-      // The old send may have opened a receipt while waiting at native preflight.
-      requeueUnwrittenAttempt(item, !!permit.sending);
+    this.#store.update(permit.scope.key, (state, database) => {
+      const item = state.work.find((work) => sameQueuedDispatchAttempt(work, permit.item));
+      if (item?.status !== "claimed" && !(permit.sending && item?.status === "pending")) return;
+      item.status = "pending";
+      if (!permit.sending || item.dispatchedAt !== undefined) return;
+      if (!queuedSendHasClaim(database, item.requestId)) requeueUnwrittenAttempt(item, true);
+      else {
+        item.status = "unknown";
+        state.paused = true;
+        state.reason ??= REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
+      }
     });
     this.#permits.delete(id);
   }
@@ -1215,9 +1226,10 @@ export class SerialSessionQueue {
     if (!permit) throw new Error("schedule-permit-unavailable");
     permit.sending = true;
     const quotaRetry = this.#quotaRetries.get(scope.key);
+    const mode = executionModes[scope.agent];
     const codex = this.codex !== undefined;
     if (codex) this.#codexDispatches.add(permit.item.requestId);
-    let dispatched = false;
+    let dispatchedAt: number | undefined;
     let heldByLead = false;
     let workerTaskRefused = false;
     let reportRefused = false;
@@ -1286,17 +1298,8 @@ export class SerialSessionQueue {
       if (quotaRetry && !this.#dispatchReady(scope, live, quotaRetry))
         throw new Error("session-busy");
       try {
-        this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
-          if (
-            attachment &&
-            (item.requestId !== permit.item.requestId ||
-              item.originRequestId !== permit.item.originRequestId ||
-              item.deviceId !== permit.item.deviceId ||
-              item.originDeviceId !== permit.item.originDeviceId ||
-              !item.requiresAttachments ||
-              JSON.stringify(item.input) !== JSON.stringify(permit.item.input))
-          )
-            throw new Error("attachment_changed");
+        dispatchedAt = this.#store.dispatched(scope.key, permit.item.id, (database, item) => {
+          assertQueuedDispatchAttempt(item, permit.item);
           checkWorkerTask(database);
           const originRequestId = checkReport(database, item);
           // ACP anchors the native echo to this attempt's request ID.
@@ -1315,34 +1318,27 @@ export class SerialSessionQueue {
         throw error;
       }
       if (!codex) this.#permits.delete(request.permitId);
-      dispatched = true;
     };
     let result: State;
+    let sendRequest = queuedSendRequest(request, permit.item.input);
     try {
+      if (!codex && permit.item.dispatchedAt !== undefined)
+        throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
       // Never downgrade a damaged attachment item to a text-only attempt.
-      const prompt = serialQueueMode(executionModes[scope.agent])
+      const prompt = serialQueueMode(mode)
         ? assertQueuedAcpAttachments(permit.item.input, permit.item.requiresAttachments)
         : undefined;
-      if (prompt)
+      if (prompt) {
+        sendRequest = queuedSendRequest(request, prompt);
         attachment = queuedUploadDispatch(
           this.#store.dataDir,
           this.environment,
-          queuedUploadBinding(scope, executionModes[scope.agent], permit.item),
+          queuedUploadBinding(scope, mode, permit.item),
           prompt,
         );
+      }
       const response = await this.send(
-        {
-          operation: "send",
-          sessionId: scope.sessionId,
-          requestId: request.requestId,
-          deviceId: request.deviceId,
-          runtimeBootId: request.runtimeBootId,
-          expectedRevision: request.expectedRevision,
-          experimentalEnabled: true,
-          ...(typeof permit.item.input === "string"
-            ? { text: permit.item.input }
-            : { input: prompt ?? permit.item.input }),
-        },
+        sendRequest,
         beforeNativeDispatch,
         // An edit by a different device cannot inherit the queue owner's full access.
         request.restrictNativePolicy !== false ||
@@ -1353,13 +1349,14 @@ export class SerialSessionQueue {
       );
       result = response && typeof response === "object" ? (response as State) : {};
     } catch (error) {
-      result = dispatched
-        ? { accepted: false, controlOutcome: "unknown", reason: "control-outcome-unconfirmed" }
-        : {
-            accepted: false,
-            controlOutcome: "not-dispatched",
-            reason: scheduleRejectionReason(error instanceof Error ? error.message : error),
-          };
+      result =
+        dispatchedAt !== undefined
+          ? { accepted: false, controlOutcome: "unknown", reason: "control-outcome-unconfirmed" }
+          : {
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              reason: scheduleRejectionReason(error instanceof Error ? error.message : error),
+            };
     } finally {
       if (codex) {
         this.#codexDispatches.delete(permit.item.requestId);
@@ -1367,7 +1364,7 @@ export class SerialSessionQueue {
           result = { accepted: true, controlOutcome: "accepted" };
       }
     }
-    if (!dispatched && this.#permits.get(request.permitId) !== permit)
+    if (dispatchedAt === undefined && this.#permits.get(request.permitId) !== permit)
       return {
         accepted: false,
         controlOutcome: "not-dispatched",
@@ -1375,7 +1372,7 @@ export class SerialSessionQueue {
       };
     this.#permits.delete(request.permitId);
     if (
-      !dispatched &&
+      dispatchedAt === undefined &&
       this.#store
         .peek(scope.key)
         ?.work.some(
@@ -1388,7 +1385,7 @@ export class SerialSessionQueue {
     // native add, settle only when the adapter can prove it withdrew the input.
     if (
       (workerTaskRefused || reportRefused) &&
-      (!dispatched || result.controlOutcome === "not-dispatched")
+      (dispatchedAt === undefined || result.controlOutcome === "not-dispatched")
     ) {
       let wake: (() => void) | void = undefined;
       if (reportToReturn) {
@@ -1397,19 +1394,15 @@ export class SerialSessionQueue {
           if (!authority) throw new Error("report-pump-unavailable");
           wake = authority.return(reportToReturn);
         } catch {
-          if (dispatched)
+          if (dispatchedAt !== undefined)
             this.#settleCodexDispatch(scope, permit.item, "not-dispatched", "dispatched");
           else this.#store.releaseClaim(scope.key, permit.item.id);
           return refusal(REMOTE_ERROR_CODES.workerBusy);
         }
       }
       const settledLead = this.#store.update(scope.key, (state, database) => {
-        const item = state.work.find(({ id }) => id === permit.item.id);
-        if (
-          workerTaskRefused &&
-          (item?.requestId !== permit.item.requestId || !isPendingWork(item))
-        )
-          return;
+        const item = state.work.find((work) => sameQueuedDispatchAttempt(work, permit.item));
+        if (!item || (workerTaskRefused && !isPendingWork(item))) return;
         state.work = state.work.filter(({ id }) => id !== permit.item.id);
         if (permit.item.originRequestId)
           state.settledRequests = [...state.settledRequests, permit.item.originRequestId].slice(
@@ -1431,7 +1424,7 @@ export class SerialSessionQueue {
       this.#quotaRetries.delete(scope.key);
     let schedulePaused = false;
     if (
-      !dispatched ||
+      dispatchedAt === undefined ||
       result.accepted !== true ||
       result.controlOutcome === "unknown" ||
       result.controlOutcome === "not-dispatched"
@@ -1442,25 +1435,26 @@ export class SerialSessionQueue {
       // carry the same reason without reaching that write.
       const codexRefusal =
         codex &&
-        dispatched &&
+        dispatchedAt !== undefined &&
         result.controlOutcome === "not-dispatched" &&
         reason === SCHEDULE_DISPATCH_REFUSED;
-      const rejection =
+      let rejection =
         result.accepted === true ? "unknown" : scheduleRejection(reason, result.controlOutcome);
-      const held =
-        heldByLead && rejection !== "unknown" && reason === REMOTE_ERROR_CODES.delegationPaused;
       this.#store.update(scope.key, (state, database) => {
-        const item = state.work.find(
-          ({ id, requestId, deviceId }) =>
-            id === permit.item.id &&
-            requestId === permit.item.requestId &&
-            deviceId === permit.item.deviceId,
-        );
-        if (item && ["claimed", "dispatched"].includes(item.status)) {
-          if (rejection === "unknown") item.status = "unknown";
-          else if (codex) resetQueuedDispatchAttempt(database, scope.sessionId, item, true);
-          else requeueUnwrittenAttempt(item, true);
-        }
+        const item = state.work.find((work) => sameQueuedDispatchAttempt(work, permit.item));
+        if (item?.status !== "claimed" && item?.status !== "dispatched") return;
+        if (
+          !codex &&
+          (permit.item.dispatchedAt !== undefined ||
+            item.dispatchedAt !== dispatchedAt ||
+            !queuedSendProvesUnwritten(database, sendRequest, scope.workspaceId, mode, result))
+        )
+          rejection = "unknown";
+        if (rejection === "unknown") item.status = "unknown";
+        else if (codex) resetQueuedDispatchAttempt(database, scope.sessionId, item, true);
+        else requeueUnwrittenAttempt(item, true);
+        const held =
+          heldByLead && rejection !== "unknown" && reason === REMOTE_ERROR_CODES.delegationPaused;
         if (
           !held &&
           ((rejection === "unknown" && !codex) ||
@@ -1494,7 +1488,7 @@ export class SerialSessionQueue {
     return {
       ...result,
       schedulePaused,
-      scheduleNative: dispatched && result.controlOutcome !== "unknown",
+      scheduleNative: dispatchedAt !== undefined && result.controlOutcome !== "unknown",
     };
   }
 }

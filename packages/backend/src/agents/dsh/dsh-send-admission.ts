@@ -4,17 +4,6 @@ import {
   type PersonalSendAdmission,
 } from "../../sessions/queue-personal-send";
 
-export function stableDshWireValue(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableDshWireValue).join(",")}]`;
-  if (value && typeof value === "object")
-    return `{${Object.entries(value)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${JSON.stringify(k)}:${stableDshWireValue(v)}`)
-      .join(",")}}`;
-  return JSON.stringify(value) ?? "null";
-}
-
 export type DshPersonalSendQueue = (
   admission: PersonalSendAdmission,
   input: { input: unknown; requiresAttachments: boolean },

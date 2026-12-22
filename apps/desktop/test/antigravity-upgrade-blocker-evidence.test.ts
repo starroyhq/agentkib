@@ -385,10 +385,12 @@ it.each(["admission", "diagnosis", "ordinary resume", "strict resume"] as const)
         if (writer.isTransaction) writer.exec("ROLLBACK");
       }
     });
+    let sawOpenSnapshot: boolean | undefined;
     const spy = vi
       .spyOn(DatabaseSync.prototype, "prepare")
       .mockImplementation(function (this: DatabaseSync, sql) {
         if (sql.includes("FROM managed_commands") && sql.includes("json_each($derived)")) {
+          sawOpenSnapshot = this.isTransaction;
           spy.mockRestore();
           change();
         }
@@ -409,6 +411,7 @@ it.each(["admission", "diagnosis", "ordinary resume", "strict resume"] as const)
     // Both a missing command and a conflicting present command block. Their diagnostic evidence differs.
     const initial = read();
     expect(change).toHaveBeenCalledOnce();
+    expect(sawOpenSnapshot).toBe(true);
     if (consumer === "diagnosis")
       expect(initial).toMatchObject({
         status: "readable",

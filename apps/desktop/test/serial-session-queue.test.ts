@@ -1204,10 +1204,13 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       database.close();
     }
     lead.hold(true);
-    const unreadableAdd =
-      mismatch === "malformed add evidence" || mismatch === "malformed add result";
+    // A mismatched edit cannot prove delegation, but still contradicts the item's ownership.
+    const unprovenOwnership =
+      mismatch === "malformed add evidence" ||
+      mismatch === "malformed add result" ||
+      mismatch === "different edit session";
     expect(await f.queue.scheduleList()).toMatchObject([
-      { next: unreadableAdd ? null : { itemId: personal!.id } },
+      { next: unprovenOwnership ? null : { itemId: personal!.id } },
     ]);
   });
 

@@ -10,17 +10,24 @@ type QueuedDispatchWork = {
   input: unknown;
 };
 
+/** Return a proven unwritten attempt to the same queue position. */
+export function requeueUnwrittenAttempt(
+  work: Pick<QueuedDispatchWork, "status" | "requestId" | "dispatchedAt">,
+  rotateRequestId: boolean,
+): void {
+  work.status = "pending";
+  delete work.dispatchedAt;
+  if (rotateRequestId) work.requestId = randomUUID();
+}
+
 export function resetQueuedDispatchAttempt(
   database: DatabaseSync,
   sessionId: string,
   work: QueuedDispatchWork,
   rotateRequestId: boolean,
 ): void {
-  work.status = "pending";
-  delete work.dispatchedAt;
+  requeueUnwrittenAttempt(work, rotateRequestId);
   if (!rotateRequestId) return;
-  // Retain the original refusal and assign a new native attempt to the same queued item.
-  work.requestId = randomUUID();
   if (work.workerReportIds?.length && typeof work.input === "string")
     bindWorkerReportMessageInTransaction(
       database,

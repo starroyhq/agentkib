@@ -3,6 +3,14 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { api } from "@/core/api";
 import { desktopApi } from "@/core/desktop";
 import type { InsightsQuery } from "@/core/types";
+import {
+  bumpInsightsRefreshGeneration,
+  getInsightsRefreshGeneration,
+  insightsKeys,
+} from "./insights-keys";
+import { insightsQuerySignature } from "./insights-range";
+
+export { getInsightsRefreshGeneration, insightsKeys } from "./insights-keys";
 
 const queryDefaults = {
   retry: false,
@@ -10,21 +18,26 @@ const queryDefaults = {
   refetchOnReconnect: false,
 };
 
-export const insightsKeys = {
-  all: ["insights"] as const,
-  views: () => [...insightsKeys.all, "view"] as const,
-  view: (query: InsightsQuery) => [...insightsKeys.views(), query] as const,
-  refreshJob: () => [...insightsKeys.all, "refresh-job"] as const,
-};
-
 export function useInsightsView(query: InsightsQuery) {
-  return useQuery({
+  const queryClient = useQueryClient();
+  const signature = insightsQuerySignature(query);
+  const result = useQuery({
     ...queryDefaults,
     queryKey: insightsKeys.view(query),
-    queryFn: () => api.insightsView(query),
+    queryFn: async () => {
+      const generation = getInsightsRefreshGeneration(queryClient);
+      const view = await api.insightsView(query);
+      return { view, generation, key: signature };
+    },
     placeholderData: keepPreviousData,
     staleTime: 30_000,
   });
+  return {
+    ...result,
+    data: result.data?.view,
+    generation: result.data?.generation,
+    resultKey: result.data?.key,
+  };
 }
 
 export function useInsightsRefreshJob(enabled = true) {
@@ -55,9 +68,8 @@ export function useInsightsRefreshMutation() {
 }
 
 /**
- * 刷新成功时让统计视图失效的唯一入口（挂在 AppRuntimeBridge 上，打开页面和手动刷新都会经过这里）。
- * 之前 mutation、事件和每个 useInsightsRefreshJob 实例都各自失效一次，而且挂载时看到
- * 上一次的 succeeded 也会失效，一次刷新会让 runtime 重算整份视图好几遍。
+ * 刷新成功时让统计视图与所有伴生查询同步失效的唯一入口（挂在 AppRuntimeBridge 上）。
+ * 同步递增刷新代次，防止主视图、上期对比与 14 日基线在重查交错窗口内混拼不同版本数据。
  */
 export function useInsightsQueryEvents() {
   const queryClient = useQueryClient();
@@ -66,7 +78,10 @@ export function useInsightsQueryEvents() {
       if (status.kind !== "insights") return;
       queryClient.setQueryData(insightsKeys.refreshJob(), status);
       if (status.state === "succeeded") {
+        bumpInsightsRefreshGeneration(queryClient);
         void queryClient.invalidateQueries({ queryKey: insightsKeys.views() });
+        void queryClient.invalidateQueries({ queryKey: insightsKeys.previousAgentsAll() });
+        void queryClient.invalidateQueries({ queryKey: insightsKeys.baselineHeatmaps() });
       }
     });
     return unlisten;

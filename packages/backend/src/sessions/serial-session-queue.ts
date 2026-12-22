@@ -1,4 +1,4 @@
-import { controlRequest, refusal, scheduleRequest } from "./serial-queue-requests";
+import { controlRequest, refusal, scheduleRequest, serialQueueKey } from "./serial-queue-requests";
 export { isSerialQueueControl } from "./serial-queue-requests";
 import type { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -219,10 +219,7 @@ export class SerialSessionQueue {
 
   scope(sessionId: string, target = this.target(sessionId)): QueueScope | undefined {
     if (!target || !target.workspaceId || !target.nativeId) return;
-    const identity = createHash("sha256")
-      .update(JSON.stringify([target.agent, target.workspaceId, target.nativeId]))
-      .digest("hex");
-    return { ...target, sessionId, key: `${SERIAL_QUEUE_PREFIX}${sessionId}:${identity}` };
+    return { ...target, sessionId, key: serialQueueKey(sessionId, target) };
   }
 
   #requireScope(sessionId: string): QueueScope {
@@ -646,6 +643,7 @@ export class SerialSessionQueue {
       sessionId: scope.sessionId,
       executionMode: executionModes[scope.agent],
       runtimeBootId: request.runtimeBootId,
+      expectedRevision: report?.canQueueReport ? request.expectedRevision : undefined,
     };
     let mutated = false;
     let addedItemId: string | undefined;
@@ -672,7 +670,8 @@ export class SerialSessionQueue {
           report &&
           (refused ||
             !leadGeneration ||
-            retainedLeadGeneration(database, scope.sessionId) !== leadGeneration)
+            retainedLeadGeneration(database, scope.sessionId) !== leadGeneration ||
+            report.canQueueReport?.(database) === false)
         )
           return refusal(REMOTE_ERROR_CODES.accessChanged);
         if (
@@ -1328,6 +1327,7 @@ export class SerialSessionQueue {
               itemId: permit.item.id,
               fingerprint: scheduledSendFingerprint(sendRequest, mode),
               workspaceId: scope.workspaceId,
+              nativeId: scope.nativeId,
               executionMode: mode,
               assertPermit: beforeScheduledControlWrite(assertPermit, recordLocalRefusal),
             },

@@ -1,31 +1,14 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { EvidenceAxis } from "./evidence-adjudication";
-import { serialQueuePrefix } from "../orchestration/worker-queue-receipt-evidence";
+import { serialQueuePrefix } from "./serial-queue-requests";
+import { dshQueueDispatchAnchor } from "./dsh-queue-origin";
 
-type Fact = Record<string, unknown>;
+import { queueFact, readQueueFact, type Fact, type QueueEvidenceRow } from "./queue-evidence-row";
+import { validReplacementVersion, walkDispatchLineage } from "./queue-dispatch-lineage";
+
+export { queueFact, readQueueFact, type QueueEvidenceRow } from "./queue-evidence-row";
+
 type Scope = { sessionId: string; workspaceId: string; key?: string };
-export type QueueEvidenceRow = {
-  request_id: string;
-  session_id: string;
-  device_id: string | null;
-  fingerprint: string;
-  claim_version: number;
-  phase: string;
-  result: string | null;
-  evidence: string | null;
-};
-
-export function queueFact(value: unknown): Fact | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Fact) : undefined;
-}
-
-export function readQueueFact(value: string | null) {
-  try {
-    return value === null ? undefined : queueFact(JSON.parse(value));
-  } catch {
-    return undefined;
-  }
-}
 
 /** Keep raw JSON types for result evidence without selecting command inputs. */
 const admissionFlags = (column: "result" | "evidence") =>
@@ -55,8 +38,15 @@ type Association = {
   ids: string[];
   origin?: string;
   attempt?: string;
+  predecessor?: string;
   binding: EvidenceAxis;
   session: string;
+};
+type LineageAnchor = {
+  item: string;
+  attempt: string;
+  device: string;
+  scope: { sessionId: string; workspaceId: string; executionMode: string };
 };
 type Withdrawal = { requestId: string };
 const jsonObject = (name: "result" | "evidence" | "record") =>
@@ -90,6 +80,10 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
   );
   const readEnvelope = db.prepare("SELECT * FROM managed_commands WHERE request_id=?");
   const edges = new Map<string, Association[]>();
+  const terminals = new Map<string, Set<string>>();
+  const historyTerminals = new Map<string, Set<string>>();
+  const anchors: LineageAnchor[] = [];
+  const lineageIds = new Set<string>();
   const withdrawals = new Map<string, Withdrawal[]>();
   const submissions = new Map<string, string[]>();
   const append = <T>(index: Map<string, T[]>, key: string, entry: T) => {
@@ -104,19 +98,27 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     attempt?: unknown,
     binding: EvidenceAxis = "P",
     session = scope.sessionId,
+    predecessor?: string,
   ) => {
     const id = asId(item);
     const ids = [
       ...new Set([id, ...references, origin, attempt].flatMap((value) => asId(value) ?? [])),
     ];
-    const entry = { item: id, ids, origin, attempt: asId(attempt), binding, session };
+    const entry = { item: id, ids, origin, attempt: asId(attempt), predecessor, binding, session };
     for (const key of ids) append(edges, key, entry);
+  };
+  const addTerminal = (index: Map<string, Set<string>>, item: unknown, attempt: unknown) => {
+    if (typeof item !== "string" || typeof attempt !== "string") return;
+    const set = index.get(item) ?? new Set<string>();
+    set.add(attempt);
+    index.set(item, set);
   };
 
   for (const item of work) {
     if (item.kind !== "queue") continue;
     const binding = asId(item.id) && asId(item.requestId) ? "P" : "M";
     connect(item.id, [item.originRequestId], undefined, item.requestId, binding);
+    addTerminal(terminals, item.id, item.requestId);
   }
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='claude_host_states'").get()) {
     const peers = db
@@ -139,16 +141,20 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
         const binding =
           session === scope.sessionId ? "X" : asId(item.id) && asId(item.requestId) ? "P" : "M";
         connect(item.id, [item.originRequestId], undefined, item.requestId, binding, session);
+        addTerminal(terminals, item.id, item.requestId);
       }
     }
   }
   if (hasQueueMigrationJournal(db)) {
     const copies = db
-      .prepare(`SELECT scope,request_id,
+      .prepare(`SELECT scope,migration.request_id,
       json_extract(${jsonObject("record")},'$.queueId') AS item,
       json_extract(${jsonObject("record")},'$.requestId') AS origin,
-      json_extract(${jsonObject("record")},'$.phase') AS phase
-      FROM dsh_queue_migrations`)
+      json_extract(${jsonObject("record")},'$.phase') AS phase,
+      json_extract(${jsonObject("record")},'$.deviceId') AS device,
+      CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.workspaceId') END AS workspace
+      FROM dsh_queue_migrations AS migration
+      LEFT JOIN managed_commands AS claim ON claim.request_id=migration.request_id`)
       .iterate();
     for (const copy of copies) {
       const key = String(copy.scope);
@@ -162,6 +168,30 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
             ? "X"
             : "P";
       connect(item, [origin], origin, undefined, binding, session);
+      if (
+        copy.phase === "reclaimed" &&
+        copy.origin === origin &&
+        item &&
+        typeof copy.device === "string" &&
+        typeof copy.workspace === "string"
+      ) {
+        const attempt = dshQueueDispatchAnchor(item, origin);
+        // A recomputable first host ID is only live on modern rows. Historical v4
+        // rows are owned through their actual item or saved editing receipts.
+        if (terminals.get(item)?.has(attempt) || readClaim.get(attempt)) {
+          connect(item, [], undefined, attempt, "P", session);
+          anchors.push({
+            item,
+            attempt,
+            device: copy.device,
+            scope: {
+              sessionId: session,
+              workspaceId: copy.workspace,
+              executionMode: "dsh-follower",
+            },
+          });
+        }
+      }
     }
   }
   for (const row of rows) {
@@ -186,6 +216,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
         row.session_id,
       );
       const entry = { requestId: row.request_id };
+      addTerminal(historyTerminals, withdrawal.itemId, withdrawal.attemptRequestId);
       for (const key of new Set([withdrawal.originRequestId, withdrawal.itemId]))
         if (typeof key === "string") append(withdrawals, key, entry);
     }
@@ -216,6 +247,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     const origin = !edit ? row.request_id : undefined;
     const stableId = asId(submission?.id) ?? asId(custody?.id);
     if (stableId) append(submissions, stableId, row.request_id);
+    if (custody) addTerminal(historyTerminals, stableId, custody.requestId);
     const resultAcceptance = admissionEvidence(row.result_flag);
     const privateAcceptance = admissionEvidence(row.evidence_flag);
     const contradictsSubmission = resultAcceptance === "X" || privateAcceptance === "X";
@@ -245,6 +277,54 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
       identity,
       row.session_id,
     );
+    if (
+      stableId &&
+      attempt &&
+      row.device_id &&
+      typeof evidence?.workspaceId === "string" &&
+      typeof evidence.executionMode === "string"
+    ) {
+      anchors.push({
+        item: stableId,
+        attempt,
+        device: row.device_id,
+        scope: {
+          sessionId: row.session_id,
+          workspaceId: evidence.workspaceId,
+          executionMode: evidence.executionMode,
+        },
+      });
+    }
+  }
+
+  for (const { item, attempt, device, scope: anchorScope } of anchors) {
+    const current = terminals.get(item);
+    const historical = historyTerminals.get(item);
+    const ends = current ?? historical;
+    if (ends && ends.size > 1)
+      connect(item, [...ends], undefined, undefined, "X", anchorScope.sessionId);
+    const candidate = ends?.size === 1 ? [...ends][0] : undefined;
+    const target =
+      candidate && (candidate === attempt || validReplacementVersion(candidate))
+        ? candidate
+        : undefined;
+    // A v4 link is known only when its terminal is anchored by a current item or withdrawal.
+    // Otherwise a retired attempt can grow a v8 edge only by consuming a stored refusal.
+    walkDispatchLineage(
+      db,
+      item,
+      attempt,
+      target,
+      anchorScope,
+      device,
+      (predecessor, successor) => {
+        lineageIds.add(predecessor);
+        lineageIds.add(successor);
+        connect(item, [predecessor], undefined, successor, "P", anchorScope.sessionId, predecessor);
+      },
+      undefined,
+      !!ends,
+    );
   }
 
   function ownership(
@@ -258,6 +338,8 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     const items = new Set<string>();
     const attempts = new Set<string>();
     const sessions = new Set<string>();
+    const successors = new Map<string, string>();
+    const predecessors = new Map<string, string>();
     let missing = false;
     while (pending.length) {
       const id = pending.pop()!;
@@ -273,9 +355,27 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
         if (edge.binding === "X") return "X";
         if (edge.binding === "M") missing = true;
         if (edge.attempt) attempts.add(edge.attempt);
+        if (edge.predecessor && edge.attempt) {
+          const next = successors.get(edge.predecessor);
+          const prior = predecessors.get(edge.attempt);
+          if (next && next !== edge.attempt) return "X";
+          // Independent edit anchors reconnect to an existing suffix. A v8 cannot have two parents.
+          if (edge.attempt[14] === "8" && prior && prior !== edge.predecessor) return "X";
+          successors.set(edge.predecessor, edge.attempt);
+          predecessors.set(edge.attempt, edge.predecessor);
+        }
       }
     }
     if (items.size > 1 || owners.size > 1 || sessions.size > 1) return "X";
+    const walked = new Set<string>();
+    for (const first of successors.keys()) {
+      const pending = new Set<string>();
+      for (let id: string | undefined = first; id && !walked.has(id); id = successors.get(id)) {
+        if (pending.has(id)) return "X";
+        pending.add(id);
+      }
+      for (const id of pending) walked.add(id);
+    }
     for (const attempt of attempts) {
       if (owners.has(attempt) || items.has(attempt)) return "X";
       const claim = checkClaimRoles ? readClaim.get(attempt) : undefined;
@@ -292,6 +392,7 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
 
   return {
     ownership,
+    lineageOwns: (requestId: string) => lineageIds.has(requestId),
     submissionsFor(itemId: string) {
       return (submissions.get(itemId) ?? []).map(
         (requestId) => readEnvelope.get(requestId) as QueueEvidenceRow,
@@ -378,7 +479,9 @@ export function queueAttemptOwned(db: DatabaseSync, requestId: string): boolean 
   return (
     queueAttemptReserved(db, requestId) ||
     queueCommandNumberReferenced(db, requestId) ||
-    queueMigrationNumberReserved(db, requestId)
+    queueMigrationNumberReserved(db, requestId) ||
+    (requestId[14] === "8" &&
+      queueEvidenceSnapshot(db, [], { sessionId: "", workspaceId: "" }).lineageOwns(requestId))
   );
 }
 
@@ -390,11 +493,17 @@ export function queueIdsAvailable(
 ): boolean {
   if (new Set(ids).size !== ids.length) return false;
   const commands = db.prepare("SELECT 1 FROM managed_commands WHERE request_id=?");
-  return ids.every(
+  const unoccupied = ids.every(
     (id) =>
       !commands.get(id) &&
       !queueAttemptReserved(db, id) &&
       !queueCommandNumberReferenced(db, id) &&
       !queueMigrationNumberReserved(db, id, excluding),
   );
+  // A reconstructible old number can be reserved even once its queue row has gone.
+  if (!unoccupied) return false;
+  const derived = ids.filter((id) => id[14] === "8");
+  if (!derived.length) return true;
+  const history = queueEvidenceSnapshot(db, [], { sessionId: "", workspaceId: "" });
+  return derived.every((id) => !history.lineageOwns(id));
 }

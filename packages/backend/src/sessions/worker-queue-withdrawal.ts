@@ -3,11 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeHostState, ClaudeHostWork } from "../agents/claude/claude-host-state";
 import { readNativeQueueOrigin } from "../agents/dsh/queue-migration-origin";
-import {
-  personalQueueClaim,
-  serialPersonalQueueIsVerified,
-  unwrittenQueueClaim,
-} from "./personal-queue-attempt-facts";
+import { serialPersonalQueueIsVerified } from "./personal-queue-attempt-facts";
+import { personalQueueClaim, unwrittenQueueClaim } from "./queue-dispatch-lineage";
 import { hasControlRefusalCounterevidence } from "./control-attempt-facts";
 import { belongsToScheduledSend, queuedClaimRequest } from "./scheduled-send-proof";
 import { hasWorkerTasksTable } from "../orchestration-turn-sources";
@@ -83,11 +80,15 @@ export function withdrawWorkerQueue(
     managed: 0 | 1;
     workspaceId?: string;
     executionMode?: string;
+    nativeId?: string;
   }[];
   const byItem = new Map(origins.map((origin) => [origin.itemId, origin]));
   const nativeOrigin = review
     ? undefined
-    : database.prepare(`SELECT task.request_id AS requestId, command.device_id AS deviceId, 0 AS managed
+    : database.prepare(`SELECT task.request_id AS requestId, command.device_id AS deviceId, 0 AS managed,
+      json_extract(command.evidence,'$.workspaceId') AS workspaceId,
+      json_extract(command.evidence,'$.executionMode') AS executionMode,
+      json_extract(command.evidence,'$.nativeId') AS nativeId
       FROM orchestration_worker_tasks task JOIN managed_commands command ON command.request_id=task.request_id
       WHERE task.lead_id=? AND task.lane_id=? AND task.request_id=? AND task.turn_id IS NULL
         AND task.source='worker-send' AND command.session_id=? AND command.phase IN ('dispatched','resolved')
@@ -114,7 +115,7 @@ export function withdrawWorkerQueue(
         ? (nativeOrigin?.get(leadId, lane.id, migrated.requestId, session) as
             | Pick<
                 (typeof origins)[number],
-                "requestId" | "deviceId" | "managed" | "workspaceId" | "executionMode"
+                "requestId" | "deviceId" | "managed" | "workspaceId" | "executionMode" | "nativeId"
               >
             | undefined)
         : byItem.get(item.id);
@@ -125,13 +126,14 @@ export function withdrawWorkerQueue(
         !canWithdraw(item)
       )
         continue;
-      if (row.session_id !== session && !migrated) {
+      if (row.session_id !== session) {
         if (!origin.workspaceId || !origin.executionMode) continue;
         const scope = {
           key: row.session_id,
           sessionId: session,
           workspaceId: origin.workspaceId,
           executionMode: origin.executionMode,
+          ...(migrated && { nativeId: origin.nativeId }),
         };
         let facts = snapshots.get(origin.workspaceId);
         if (!facts) {

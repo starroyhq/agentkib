@@ -108,8 +108,9 @@ describe("Worker report projection after Lead transfer", () => {
   }
 
   function attempt() {
-    const delivery = registry.get(source)!.reportDeliveries![0]!;
-    registry.beginReportAttempt(source, delivery);
+    const owner = registry.get(source)!;
+    const delivery = owner.reportDeliveries![0]!;
+    registry.beginReportAttempt(owner, delivery);
     rememberWorkerReport(root, source, delivery);
     expect(
       bindWorkerReportMessage(

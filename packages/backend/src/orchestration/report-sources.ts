@@ -3,15 +3,29 @@ import type { ReportDelivery, ReportPart } from "../report-delivery";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { leadReportIdentityKeys } from "./report-request-id";
+import {
+  claudeCommandFingerprintInput,
+  controlReceiptFingerprint,
+  stableJson,
+} from "../sessions/control-fingerprint";
+import { controlRequest, serialQueueKey } from "../sessions/serial-queue-requests";
 
 export function reportAttemptScopeMatches(
   evidence: Record<string, unknown> | undefined,
   result: Record<string, unknown> | undefined,
-  expected: { runtimeBootId?: unknown; workspaceId?: unknown; createdAt?: string },
+  expected: {
+    runtimeBootId?: unknown;
+    workspaceId?: unknown;
+    createdAt?: string;
+    expectedRevision?: unknown;
+  },
 ): boolean {
   const boot = Object.hasOwn(expected, "runtimeBootId")
     ? expected.runtimeBootId
     : evidence?.runtimeBootId;
+  const revision = Object.hasOwn(expected, "expectedRevision")
+    ? expected.expectedRevision
+    : evidence?.expectedRevision;
   return [evidence, result].every(
     (record) =>
       (record?.runtimeBootId === undefined ||
@@ -20,7 +34,125 @@ export function reportAttemptScopeMatches(
         (typeof expected.workspaceId === "string" &&
           record.workspaceId === expected.workspaceId)) &&
       (record?.projectAgentLeadCreatedAt === undefined ||
-        record.projectAgentLeadCreatedAt === expected.createdAt),
+        record.projectAgentLeadCreatedAt === expected.createdAt) &&
+      (record?.expectedRevision === undefined ||
+        (typeof revision === "number" &&
+          Number.isSafeInteger(revision) &&
+          revision >= 0 &&
+          record.expectedRevision === revision)),
+  );
+}
+
+/** AGY reports use the managed control encoder for a send and the serial command encoder for edits and local admission. */
+export function agyReportControlFingerprint(
+  request: Record<string, unknown>,
+  workspaceId: unknown,
+): string {
+  if (request.operation === "send") return controlReceiptFingerprint(stableJson(request));
+  if (typeof workspaceId !== "string" || !workspaceId)
+    throw new Error("report-receipt-unavailable");
+  const parsed = controlRequest.parse(request);
+  const key = serialQueueKey(parsed.sessionId, {
+    agent: "antigravity",
+    workspaceId,
+    nativeId: parsed.sessionId,
+  });
+  return controlReceiptFingerprint(
+    claudeCommandFingerprintInput({ ...parsed, serialQueueTarget: key }),
+  );
+}
+
+export function matchesHistoricalAgyReportSend(
+  evidence: Record<string, unknown>,
+  scope: { requestId: string; sessionId: string; deviceId: string; fingerprint: string },
+  text: string,
+): boolean {
+  // Compatibility: Older report claims lack the original revision.
+  if (evidence.operation !== "send" || evidence.expectedRevision === undefined) return true;
+  const { requestId, sessionId, deviceId, fingerprint } = scope;
+  return (
+    fingerprint ===
+    agyReportControlFingerprint(
+      {
+        operation: "send",
+        requestId,
+        sessionId,
+        deviceId,
+        text,
+        experimentalEnabled: true,
+        expectedRevision: evidence.expectedRevision,
+        runtimeBootId: evidence.runtimeBootId,
+      },
+      undefined,
+    )
+  );
+}
+
+export function matchesHistoricalAgyQueueReport(
+  evidence: Record<string, unknown>,
+  result: Record<string, unknown> | undefined,
+  scope: { requestId: string; sessionId: string; deviceId: string; fingerprint: string },
+  text: string,
+  completeBody: boolean,
+  queueItemId?: string,
+) {
+  if (evidence.operation === "send") return matchesHistoricalAgyReportSend(evidence, scope, text);
+  // Older queue evidence never persisted the revision; the request projection still
+  // needs to match independently. A nested verification with the full body follows a merge.
+  if (evidence.expectedRevision === undefined || !completeBody) return true;
+  const { fingerprint, ...identity } = scope;
+  const submission = result?.queuedSubmission;
+  const item =
+    queueItemId ??
+    (submission && typeof submission === "object" && "id" in submission
+      ? submission.id
+      : undefined);
+  if (evidence.operation === "queue-update" && typeof item !== "string") return false;
+  try {
+    return (
+      fingerprint ===
+      agyReportControlFingerprint(
+        {
+          ...identity,
+          operation: evidence.operation,
+          experimentalEnabled: true,
+          expectedRevision: evidence.expectedRevision,
+          runtimeBootId: evidence.runtimeBootId,
+          text,
+          ...(evidence.operation === "queue-update" && { queuedSubmissionId: item }),
+        },
+        evidence.workspaceId,
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function hasHeldReportAttempt(
+  database: DatabaseSync,
+  target: { sessionId: string; requestId: string },
+  batch: { id: string; mergedIds?: readonly string[] },
+) {
+  if (!database.prepare("SELECT 1 FROM sqlite_schema WHERE name='orchestration_leads'").get())
+    return false;
+  const ids = JSON.stringify([batch.id, ...(batch.mergedIds ?? [])]);
+  return (
+    database
+      .prepare(`WITH retained AS (
+    SELECT lead.session_id, report.value FROM orchestration_leads AS lead,
+      json_each(lead.record,'$.reportDeliveries') AS report
+    UNION ALL SELECT lead.session_id, report.value FROM orchestration_leads AS lead,
+      json_each(lead.record,'$.providerParkedReports') AS report)
+    SELECT 1 FROM retained WHERE json_extract(value,'$.failure.code')='legacy-outcome-unknown'
+      AND (json_extract(value,'$.verifyTarget.sessionId')=? AND
+           json_extract(value,'$.verifyTarget.requestId')=? OR
+        (session_id=? OR json_extract(value,'$.verifyTarget.sessionId')=?) AND (
+          json_extract(value,'$.reportId') IN (SELECT value FROM json_each(?)) OR EXISTS (
+            SELECT 1 FROM json_each(retained.value,'$.verifyTarget.reportIds') AS member
+            WHERE member.value IN (SELECT value FROM json_each(?))))) LIMIT 1`)
+      .get(target.sessionId, target.requestId, target.sessionId, target.sessionId, ids, ids) !==
+    undefined
   );
 }
 

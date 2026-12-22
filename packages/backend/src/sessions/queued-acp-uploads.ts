@@ -16,10 +16,9 @@ import { readBytes } from "../files";
 import { openManagedLedger, withManagedLedgerReader } from "../managed-ledger";
 
 import { serialQueueMode } from "./validate/serial-queue";
+import { dispatchLineageVerified, personalQueueClaim } from "./queue-dispatch-lineage";
 import {
-  personalQueueClaim,
   serialPersonalQueueIsVerified,
-  dispatchLineageVerified,
   type QueuedWithdrawalProof,
 } from "./personal-queue-attempt-facts";
 

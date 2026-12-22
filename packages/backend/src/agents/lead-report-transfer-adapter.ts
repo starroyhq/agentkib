@@ -40,6 +40,7 @@ export function leadReportTransferAdapter(
       withdraw,
       expected,
       mayWithdraw,
+      onVerification,
     ): Promise<LeadReportTransferState> {
       try {
         const route = resolve(target.sessionId);
@@ -53,6 +54,7 @@ export function leadReportTransferAdapter(
             expected,
             route.acp,
             mayWithdraw,
+            onVerification,
           );
         const terminal = route.bridge?.reportTransferBinding(target.sessionId);
         const managed = route.managed.reportTransferBinding(target.sessionId);

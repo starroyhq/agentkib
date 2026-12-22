@@ -21,6 +21,7 @@ type ScheduledClaimIdentity = {
   itemId: string;
   sessionId: string;
   workspaceId: string;
+  nativeId?: string;
   runtimeBootId: string;
   deviceId: string;
   expectedRevision: number;

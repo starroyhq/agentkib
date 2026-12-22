@@ -11,6 +11,11 @@ import {
   defaultLeadScope,
 } from "../../../packages/backend/src/orchestration-registry";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
+import { serialQueueKey } from "../../../packages/backend/src/sessions/serial-queue-requests";
+import { dshQueueDispatchAnchor } from "../../../packages/backend/src/sessions/dsh-queue-origin";
+import { DshIdleAdmission } from "../../../packages/backend/src/agents/dsh/dsh-idle-admission";
+import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
+import { queuedSendRequest } from "../../../packages/backend/src/sessions/serial-queue-dispatch";
 import { serialPersonalQueueIsVerified } from "../../../packages/backend/src/sessions/personal-queue-attempt-facts";
 import {
   serialQueuePrefix,
@@ -236,7 +241,11 @@ describe("DSH queue migration journal", () => {
       sessionId: "session",
       nativeId: "native",
       workspaceId: "workspace",
-      key: `${serialQueuePrefix}session:${"f".repeat(64)}`,
+      key: serialQueueKey("session", {
+        agent: "deepseek-harness",
+        workspaceId: "workspace",
+        nativeId: "native",
+      }),
     };
     const copy = signCopy({
       id: "queue-native",
@@ -620,6 +629,233 @@ describe("DSH queue migration journal", () => {
     },
   );
 
+  const migrationBoundaries = [
+    "before publication",
+    "before reopen",
+    "after listing",
+    "after preparation",
+    "before authorization",
+    "after authorization",
+  ] as const;
+
+  it.each([
+    ...migrationBoundaries.flatMap((boundary) =>
+      (["accepted", "not-dispatched"] as const).map((outcome) => ({
+        boundary,
+        outcome,
+        peer: false,
+      })),
+    ),
+    ...(["accepted", "not-dispatched"] as const).map((outcome) => ({
+      boundary: "after preparation" as const,
+      outcome,
+      peer: true,
+    })),
+  ])(
+    "re-adjudicates migration at $boundary with original $outcome and peer=$peer",
+    async ({ boundary, outcome, peer }) => {
+      const f = journal();
+      const id = randomUUID();
+      const original = owned(id, "Preserve the migrated input");
+      const native = fixture([original]);
+      const copy = native.list([id])![0];
+      const originalAccepted = outcome === "accepted";
+      const allowed = originalAccepted && !peer;
+      const write = vi.fn();
+      const reviseOrigin = (point: (typeof migrationBoundaries)[number]) => {
+        if (boundary !== point) return;
+        finishManagedCommand(f.root, id, {
+          accepted: originalAccepted,
+          completed: false,
+          requestId: id,
+          sessionId: f.target.sessionId,
+          controlOutcome: outcome,
+          ...(originalAccepted && { queuedSubmission: { id: copy.id } }),
+        });
+      };
+      const open = (boot: string) =>
+        new SerialSessionQueue(
+          f.root,
+          boot,
+          () => ({ ...f.target, agent: "deepseek-harness" }),
+          async () => ({
+            sessionId: f.target.sessionId,
+            workspaceId: f.target.workspaceId,
+            runtimeBootId: boot,
+            revision: 4,
+            queuedCount: 0,
+            status: "idle",
+            sendEnabled: true,
+          }),
+          async (request, beforeWrite) =>
+            acceptScheduledFixture(
+              f.root,
+              queuedSendRequest(
+                {
+                  sessionId: String(request.sessionId),
+                  requestId: String(request.requestId),
+                  deviceId: String(request.deviceId),
+                  runtimeBootId: String(request.runtimeBootId),
+                  expectedRevision: Number(request.expectedRevision),
+                },
+                request.input ?? request.text,
+              ),
+              f.target.workspaceId,
+              "dsh-follower",
+              () => {
+                reviseOrigin("before authorization");
+                const permit = {
+                  id: randomUUID(),
+                  generation: randomUUID(),
+                  expiresAt: Date.now() + 10000,
+                };
+                const admission = new DshIdleAdmission(
+                  "device-a",
+                  {
+                    type: "idle-prompt",
+                    commandId: randomUUID(),
+                    sessionId: f.target.nativeId,
+                    requestId: String(request.requestId),
+                    content: original.content as [{ type: "text"; text: string }],
+                    permit,
+                  },
+                  beforeWrite,
+                );
+                if (!admission.authorize(permit)) throw new Error("not-dispatched");
+                expect(admission.authorize(permit)).toBe(false);
+              },
+              () => {
+                write(request);
+                reviseOrigin("after authorization");
+              },
+            ),
+        );
+      const initial = open("original-boot");
+      const target = initial.scope(f.target.sessionId)!;
+      const migration = new DshQueueMigration(initial.stateStore);
+      claimManagedCommand(f.root, id, target.sessionId, "original-native-queue", "device-a", {
+        operation: "queue-add",
+        executionMode: "dsh-follower",
+        nativeId: target.nativeId,
+        workspaceId: target.workspaceId,
+      });
+      dispatchManagedCommand(f.root, id);
+      const connection = {
+        pendingRequests: async () => native.agent.inbox.nextTurn.map((item) => item.source.rpcId),
+        presence: async (requestId: string, cursor: number) => native.check(requestId, cursor),
+        copy: async (ids: string[]) => native.list(ids),
+        cut: async (item: DshQueueMigrationCopy) => {
+          const result = await native.cut(item);
+          reviseOrigin("before publication");
+          return result;
+        },
+      };
+      const published = allowed || boundary !== "before publication";
+      expect(await migrateDshQueue(migration, target, connection)).toBe(published);
+      const first = migration.read(target, id);
+      expect(first).toMatchObject({ phase: published ? "reclaimed" : "cutting", cutCursor: 1 });
+      const stored = () => initial.stateStore.peek(target.key);
+      const item = stored()?.work[0];
+      expect(Boolean(item)).toBe(published);
+      reviseOrigin("before reopen");
+      const reopened = open("reopened-boot");
+      const reopenedJournal = new DshQueueMigration(reopened.stateStore);
+      expect(await migrateDshQueue(reopenedJournal, target, connection)).toBe(
+        allowed || (boundary !== "before publication" && boundary !== "before reopen"),
+      );
+      const control = (operation: string, fields = {}) =>
+        reopened.control({
+          operation,
+          sessionId: target.sessionId,
+          deviceId: "device-a",
+          requestId: randomUUID(),
+          runtimeBootId: reopened.bootId,
+          expectedRevision: 4,
+          experimentalEnabled: true,
+          ...fields,
+        });
+      if (item) {
+        const resume = await control("queue-resume");
+        expect(resume.accepted).toBe(allowed || boundary !== "before reopen");
+        const listed = (await reopened.scheduleList()).find((row) => row.next)?.next;
+        expect(Boolean(listed)).toBe(allowed || boundary !== "before reopen");
+        reviseOrigin("after listing");
+        const fields = {
+          sessionId: target.sessionId,
+          requestId: item.requestId,
+          itemId: item.id,
+          deviceId: "device-a",
+          runtimeBootId: reopened.bootId,
+          expectedRevision: 4,
+        };
+        const canPrepare =
+          allowed || (boundary !== "before reopen" && boundary !== "after listing");
+        const prepare = () => reopened.schedule({ ...fields, operation: "schedule-prepare" });
+        if (canPrepare) {
+          const ticket = await prepare();
+          expect(ticket.permitId).toEqual(expect.any(String));
+          reviseOrigin("after preparation");
+          if (peer) {
+            const peerKey = `${serialQueuePrefix}peer:${"a".repeat(64)}`;
+            const peerItem = {
+              ...item,
+              id: randomUUID(),
+              originRequestId: randomUUID(),
+              input: "Independent peer",
+            };
+            reopened.stateStore.update(peerKey, (state) => {
+              state.work = [peerItem];
+            });
+          }
+
+          const dispatchRequest = {
+            ...fields,
+            operation: "schedule-dispatch",
+            permitId: ticket.permitId,
+          };
+          const dispatch = await reopened
+            .schedule(dispatchRequest)
+            .catch((error: Error) => ({ accepted: false, reason: error.message }));
+          expect(dispatch.accepted).toBe(allowed);
+          await expect(reopened.schedule(dispatchRequest)).rejects.toThrow(
+            "schedule-permit-unavailable",
+          );
+        } else {
+          await expect(prepare()).rejects.toThrow();
+        }
+      }
+      expect(write).toHaveBeenCalledTimes(allowed || boundary === "after authorization" ? 1 : 0);
+      expect(native.updateQueue).toHaveBeenCalledOnce();
+      expect(first?.cutCursor).toBe(1);
+      expect(reopenedJournal.read(target, id)).toEqual(first);
+      expect(stored()?.settledRequests.includes(id) ?? false).toBe(allowed);
+      if (item) {
+        expect(stored()?.work[0]).toMatchObject({
+          requestId: item.requestId,
+          input: allowed ? "" : copy.content,
+          ...(allowed && { status: "succeeded" }),
+          ...(boundary === "after authorization" &&
+            !allowed && { status: "unknown", dispatchedAt: expect.any(Number) }),
+        });
+      } else {
+        expect(first?.copy).toEqual(copy);
+      }
+      if (!allowed) {
+        expect(
+          await migrateDshQueue(
+            new DshQueueMigration(open("third-boot").stateStore),
+            target,
+            connection,
+          ),
+        ).toBe(false);
+        expect(
+          (await open("third-boot").scheduleList()).find((row) => row.next)?.next,
+        ).toBeUndefined();
+        expect(native.updateQueue).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
   it.each(["same", "same-cursor body change", "new-cursor admission change"] as const)(
     "rechecks reclaimed custody at the confirmation boundary (%s)",
     async (change) => {
@@ -755,23 +991,44 @@ describe("DSH queue migration journal", () => {
     },
   );
 
-  it.each(["original command", "reserved item", "existing command"])(
-    "keeps the confirmed native cut and copy when a new dispatch number equals the %s",
+  it.each(["existing command", "another migration item", "another live attempt"])(
+    "keeps the confirmed native cut and copy when its derived dispatch number is held by %s",
     async (collision) => {
       const f = journal();
       f.admit();
-      const existingRequest = randomUUID();
-      f.admit({}, "accepted", existingRequest);
       expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
       const reserved = f.migration.read(f.target, f.copy.requestId)!.queueId;
       const finish = finishCut(f.migration, f.target, f.copy, 5);
-      const occupied =
-        collision === "original command"
-          ? f.copy.requestId
-          : collision === "reserved item"
-            ? (reserved as ReturnType<typeof randomUUID>)
-            : existingRequest;
-      vi.mocked(randomUUID).mockReturnValueOnce(occupied);
+      const proposed = dshQueueDispatchAnchor(reserved, f.copy.requestId);
+      let otherMigration: string | undefined;
+      if (collision === "existing command") f.admit({}, "accepted", proposed);
+      if (collision === "another migration item") {
+        const another = signCopy({ ...f.copy, id: "native-other", requestId: randomUUID() });
+        f.admit({}, "accepted", another.requestId);
+        otherMigration = another.requestId;
+        vi.mocked(randomUUID).mockReturnValueOnce(proposed as ReturnType<typeof randomUUID>);
+        expect(f.migration.prepare(f.target, another)).toBe("copied");
+      }
+      if (collision === "another live attempt") {
+        const peerKey = `${serialQueuePrefix}other:${"a".repeat(64)}`;
+        f.store.update(peerKey, (state) => {
+          state.work = [
+            {
+              id: randomUUID(),
+              requestId: proposed,
+              deviceId: "device-b",
+              originDeviceId: "device-b",
+              kind: "queue",
+              status: "pending",
+              input: "Another queue input",
+              createdAt: new Date(0).toISOString(),
+              requiresAttachments: false,
+              report: null,
+              usage: null,
+            },
+          ];
+        });
+      }
 
       expect(finish()).toBe(false);
       expect(f.store.peek(f.target.key)?.work ?? []).toEqual([]);
@@ -791,7 +1048,7 @@ describe("DSH queue migration journal", () => {
       const pending = [nearby.requestId, f.copy.requestId];
       const connection = {
         pendingRequests: async () => pending,
-        presence: vi.fn(async () => "absent"),
+        presence: vi.fn(async (_requestId: string, _cursor: number) => "absent"),
         copy: vi.fn(async () => [nearby, f.copy]),
         cut: vi.fn(),
       };
@@ -803,7 +1060,7 @@ describe("DSH queue migration journal", () => {
       expect(next.claimCut(f.target, f.copy)).toBe(false);
       expect(connection.copy).not.toHaveBeenCalled();
       expect(connection.cut).not.toHaveBeenCalled();
-      expect(connection.presence).not.toHaveBeenCalled();
+      expect(connection.presence.mock.calls).toEqual(otherMigration ? [[otherMigration, 3]] : []);
       expect(reopened.peek(f.target.key)?.work ?? []).toEqual([]);
       expect(next.read(f.target, f.copy.requestId)).toMatchObject({
         phase: "cutting",
@@ -824,7 +1081,8 @@ describe("DSH queue migration journal", () => {
       copy: vi.fn(async () => [f.copy]),
       cut: vi.fn(async () => {
         pending.pop();
-        vi.mocked(randomUUID).mockReturnValueOnce(f.copy.requestId);
+        const itemId = f.migration.read(f.target, f.copy.requestId)!.queueId;
+        f.admit({}, "accepted", dshQueueDispatchAnchor(itemId, f.copy.requestId));
         return { status: "removed", cursor: 4 };
       }),
     };
@@ -890,6 +1148,51 @@ describe("DSH queue migration journal", () => {
             },
       );
       expect(f.store.peek(f.target.key)?.work ?? []).toEqual([]);
+    },
+  );
+
+  it.each(["matching", "late refusal", "missing admission", "changed migration scope"] as const)(
+    "withdraws a migrated Worker item only with current custody and original authority (%s)",
+    (origin) => {
+      const f = journal();
+      const registry = registerDelegatedCopy(f);
+      f.admit();
+      expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+      expect(finishCut(f.migration, f.target, f.copy, 4)()).toBe(true);
+      const before = f.store.peek(f.target.key)!.work[0]!;
+      if (origin === "late refusal")
+        finishManagedCommand(f.root, f.copy.requestId, {
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "session-busy",
+        });
+      if (origin === "missing admission" || origin === "changed migration scope")
+        f.store.update(f.target.key, (_state, db) => {
+          const proof =
+            origin === "missing admission"
+              ? db.prepare("UPDATE managed_commands SET evidence=NULL WHERE request_id=?")
+              : db.prepare(
+                  `UPDATE managed_commands SET evidence=json_set(evidence,'$.nativeId','other') WHERE request_id=?`,
+                );
+          expect(proof.run(f.copy.requestId).changes).toBe(1);
+        });
+      const receipt = () =>
+        readControlReceipt(f.root, { requestId: f.copy.requestId, deviceId: "device-a" });
+      const actualReceipt = receipt();
+      expect(registry.remove("lead")).toBe(true);
+      const after = f.store.peek(f.target.key)!;
+      if (origin === "matching") {
+        expect(after.work[0]).toMatchObject({ status: "cancelled", input: "" });
+        expect(after.settledRequests).toContain(f.copy.requestId);
+      } else {
+        expect(after.work[0]).toEqual(before);
+        expect(after.settledRequests).not.toContain(f.copy.requestId);
+        expect(receipt()).toEqual(actualReceipt);
+      }
+      expect(f.migration.read(f.target, f.copy.requestId)).toMatchObject({
+        phase: "reclaimed",
+        cutCursor: 4,
+      });
     },
   );
 

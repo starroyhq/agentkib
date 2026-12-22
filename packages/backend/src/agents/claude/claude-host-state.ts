@@ -24,6 +24,11 @@ import {
 import type { LeadReportOptions, QueuedReportRouting } from "../../report-delivery";
 import { randomUUID } from "node:crypto";
 import {
+  claudeCommandFingerprintInput,
+  stableClaudeHostValue,
+} from "../../sessions/control-fingerprint";
+export { claudeCommandFingerprintInput } from "../../sessions/control-fingerprint";
+import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
   type ClaudePermissionMode,
@@ -331,21 +336,6 @@ function importTerminalReportBatches(
   return imported;
 }
 
-const stable = (value: unknown): string => {
-  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
-  if (value && typeof value === "object")
-    return `{${Object.keys(value)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${stable((value as Record<string, unknown>)[key])}`)
-      .join(",")}}`;
-  return JSON.stringify(value) ?? "null";
-};
-export function claudeCommandFingerprintInput(value: Record<string, unknown>): string {
-  const copy = { ...value };
-  delete copy.runtimeBootId;
-  return stable(copy);
-}
-
 export function assertClaudeHostRevision(
   request: Record<string, unknown>,
   workspaceId: string,
@@ -638,6 +628,7 @@ export class ClaudeHostStateStore {
       sessionId: string;
       executionMode: string;
       runtimeBootId?: string;
+      expectedRevision?: number;
       projectAgentLeadCreatedAt?: string | null;
       projectAgentReportRouting?: QueuedReportRouting;
       queuedWithdrawal?: import("../../sessions/personal-queue-attempt-facts").QueuedWithdrawalProof;
@@ -709,6 +700,9 @@ export class ClaudeHostStateStore {
           workspaceId,
           executionMode: receipt?.executionMode ?? "claude-managed",
           runtimeBootId,
+          ...(receipt?.expectedRevision !== undefined && {
+            expectedRevision: receipt.expectedRevision,
+          }),
           ...(receipt?.queuedWithdrawal && { queuedWithdrawal: receipt.queuedWithdrawal }),
           ...(receipt?.projectAgentLeadCreatedAt !== undefined && {
             projectAgentLeadCreatedAt: receipt.projectAgentLeadCreatedAt,
@@ -1461,7 +1455,7 @@ export class ClaudeHostStateStore {
           : !report.remainingWork.length)
       )
         throw new Error("invalid-goal-report");
-      if (item.report && stable(item.report) !== stable(report))
+      if (item.report && stableClaudeHostValue(item.report) !== stableClaudeHostValue(report))
         throw new Error("goal-report-conflict");
       item.report = structuredClone(report);
     });

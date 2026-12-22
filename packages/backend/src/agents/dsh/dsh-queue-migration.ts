@@ -1,88 +1,40 @@
 import { withdrawReleasedQueueSubmission } from "../../orchestration/released-worker-tasks";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import {
-  ClaudeHostStateStore,
-  validClaudeDeviceId,
-  type ClaudeHostState,
-} from "../claude/claude-host-state";
+import { ClaudeHostStateStore, type ClaudeHostState } from "../claude/claude-host-state";
 import { unconfirmedQueuePause } from "../claude/claude-schedule-recovery";
-import { queueIdsAvailable, readQueueFact } from "../../sessions/queue-evidence-snapshot";
-import { dshNativeQueueContent } from "../../sessions/serial-queue-input";
+import { queueEvidenceSnapshot, queueIdsAvailable } from "../../sessions/queue-evidence-snapshot";
 import { notifyManagedCommandResolution, withManagedLedgerReader } from "../../managed-ledger";
+import { serialPersonalQueueIsVerified } from "../../sessions/personal-queue-attempt-facts";
 import {
-  controlAttemptResult,
-  hasControlAcceptanceCounterevidence,
-  hasMalformedCompletionEvidence,
-  matchesControlAttemptScope,
-} from "../../sessions/control-attempt-facts";
+  migrationSignature,
+  dshQueueMigrationCopy,
+  dshQueueDispatchAnchor,
+  hasJournal,
+  journalRow,
+  reclaimedDshQueueOriginVerified,
+  reclaimedDshQueueWork,
+  originalDshQueueOwner,
+  readJournalRecord,
+  type JournalRow,
+  type DshQueueMigrationCopy,
+  type DshQueueMigrationScope,
+} from "../../sessions/dsh-queue-origin";
+export { dshQueueMigrationCopy } from "../../sessions/dsh-queue-origin";
+export type {
+  DshQueueMigrationScope,
+  DshQueueMigrationCopy,
+} from "../../sessions/dsh-queue-origin";
 
-export type DshQueueMigrationScope = {
-  sessionId: string;
-  nativeId: string;
-  workspaceId: string;
-  key: string;
-};
-
-const id = z.string().min(1).max(256);
 const cursor = z.number().int().nonnegative();
-const signature = z.string().regex(/^[a-f0-9]{64}$/);
-const nativeQueueReceipt = z.object({
-  id,
-  requestId: z.never().optional(),
-  clientUserMessageId: z.never().optional(),
-});
 const cutReceipt = z.object({ status: z.literal("removed"), cursor });
-const copyShape = z
-  .strictObject({
-    id,
-    requestId: z.uuid(),
-    position: z.number().int().nonnegative(),
-    cursor,
-    signature,
-    content: dshNativeQueueContent,
-  })
-  .refine(({ content }) => Buffer.byteLength(JSON.stringify(content)) <= 256 * 1024);
-export type DshQueueMigrationCopy = z.infer<typeof copyShape>;
-// Native attachment field order is part of the existing wire signature.
-export const dshQueueMigrationCopy = z.custom<DshQueueMigrationCopy>(
-  (value) => copyShape.safeParse(value).success,
-);
-
-const rowShape = z.object({
-  requestId: z.uuid(),
-  queueId: z.uuid(),
-  nativeItemId: id,
-  deviceId: z.string().refine(validClaudeDeviceId),
-  signature,
-  phase: z.enum(["copied", "cutting", "reclaimed", "consumed", "discarded"]),
-  copy: z.unknown().transform((value) => dshQueueMigrationCopy.safeParse(value).data ?? null),
-  absentSince: cursor.nullable(),
-  unknownSince: cursor.nullable().optional(),
-  cutCursor: cursor.nullable(),
-});
-type JournalRow = z.infer<typeof rowShape>;
 type CutClaim = { key: string; row: JournalRow; copy: DshQueueMigrationCopy };
 const createJournal = `CREATE TABLE IF NOT EXISTS dsh_queue_migrations (
   scope TEXT NOT NULL, request_id TEXT NOT NULL, record TEXT NOT NULL,
   PRIMARY KEY (scope,request_id)
 ) WITHOUT ROWID`;
-
-const hasJournal = (db: DatabaseSync) =>
-  db.prepare("SELECT 1 FROM sqlite_schema WHERE name='dsh_queue_migrations'").get() !== undefined;
-
-function readJournalRecord(value: unknown) {
-  return rowShape.parse(readQueueFact(typeof value === "string" ? value : null));
-}
-
-function journalRow(db: DatabaseSync, key: string, requestId: string): JournalRow | null {
-  const raw = db
-    .prepare("SELECT record FROM dsh_queue_migrations WHERE scope=? AND request_id=?")
-    .get(key, requestId);
-  return raw ? readJournalRecord(raw.record) : null;
-}
 
 function save(db: DatabaseSync, key: string, record: JournalRow) {
   db.prepare(`INSERT INTO dsh_queue_migrations(scope,request_id,record) VALUES(?,?,?)
@@ -102,12 +54,7 @@ function sameNativeCopy(row: JournalRow, copy: DshQueueMigrationCopy) {
 }
 
 function copyMatchesSignature({ id, requestId, content, signature }: DshQueueMigrationCopy) {
-  // Use the format of the already shipped DSH migration protocol.
-  return (
-    createHash("sha256")
-      .update(JSON.stringify([id, requestId, ...content]))
-      .digest("hex") === signature
-  );
+  return migrationSignature(id, requestId, content) === signature;
 }
 
 function verifiedJournalCopy(row: JournalRow) {
@@ -117,7 +64,13 @@ function verifiedJournalCopy(row: JournalRow) {
   return copy && sameNativeCopy(row, copy) && copyMatchesSignature(copy) ? copy : null;
 }
 
-function hasReclaimedCopy(state: ClaudeHostState, row: JournalRow, copy: DshQueueMigrationCopy) {
+function hasReclaimedCopy(
+  db: DatabaseSync,
+  state: ClaudeHostState,
+  target: DshQueueMigrationScope,
+  row: JournalRow,
+  copy: DshQueueMigrationCopy,
+) {
   const items = state.work.filter(({ id }) => id === row.queueId);
   const item = items[0];
   return (
@@ -128,66 +81,12 @@ function hasReclaimedCopy(state: ClaudeHostState, row: JournalRow, copy: DshQueu
     item.deviceId === row.deviceId &&
     item.dshQueueMigration?.requestId === row.requestId &&
     item.dshQueueMigration.cursor === row.cutCursor &&
-    isDeepStrictEqual(item.input, copy.content)
+    isDeepStrictEqual(item.input, copy.content) &&
+    serialPersonalQueueIsVerified(db, state.work, item, {
+      ...target,
+      executionMode: "dsh-follower",
+    })
   );
-}
-
-/** The native inbox proves presence. The original host admission independently proves ownership. */
-function originalOwner(
-  db: DatabaseSync,
-  target: DshQueueMigrationScope,
-  requestId: string,
-  nativeItemId?: string,
-) {
-  const row = db
-    .prepare(`SELECT device_id,phase,evidence,result FROM managed_commands
-      WHERE request_id=? AND session_id=? AND claim_version=1`)
-    .get(requestId, target.sessionId);
-  if (!row || typeof row.device_id !== "string" || !validClaudeDeviceId(row.device_id)) return null;
-  const evidence = readQueueFact(typeof row.evidence === "string" ? row.evidence : null);
-  const runtimeBootId = evidence?.runtimeBootId;
-  const expectedRevision = evidence?.expectedRevision;
-  const scope = {
-    operation: "queue-add",
-    requestId,
-    sessionId: target.sessionId,
-    deviceId: row.device_id,
-    workspaceId: target.workspaceId,
-    executionMode: "dsh-follower",
-    runtimeBootId,
-    expectedRevision,
-  };
-  if (
-    evidence?.operation !== scope.operation ||
-    evidence.executionMode !== scope.executionMode ||
-    evidence.workspaceId !== scope.workspaceId ||
-    evidence.nativeId !== target.nativeId ||
-    (runtimeBootId !== undefined && (typeof runtimeBootId !== "string" || !runtimeBootId)) ||
-    (expectedRevision !== undefined && !cursor.safeParse(expectedRevision).success) ||
-    hasControlAcceptanceCounterevidence(evidence, scope)
-  )
-    return null;
-  if (row.phase === "dispatched" && row.result === null) return row.device_id;
-  const result = readQueueFact(typeof row.result === "string" ? row.result : null);
-  if (row.phase !== "resolved" || !result) return null;
-  const { queuedSubmission, nativeId, ...receipt } = result;
-  if (nativeId !== undefined && nativeId !== target.nativeId) return null;
-  if (queuedSubmission !== undefined) {
-    // Old native acknowledgements can carry the inbox item ID, but never a host attempt ID.
-    const item = nativeQueueReceipt.safeParse(queuedSubmission);
-    if (!item.success || (nativeItemId !== undefined && item.data.id !== nativeItemId)) return null;
-  }
-  const accepted = controlAttemptResult(receipt, scope) === "accepted";
-  const observedNativeQueue =
-    receipt.controlOutcome === "unknown" &&
-    receipt.accepted === false &&
-    receipt.outcome === undefined &&
-    (receipt.status === undefined || receipt.status === "unknown") &&
-    receipt.completed !== true &&
-    receipt.completionObserved !== true &&
-    !hasMalformedCompletionEvidence(receipt) &&
-    matchesControlAttemptScope(receipt, scope);
-  return accepted || observedNativeQueue ? row.device_id : null;
 }
 
 const ABSENCE_CONFIRMATION_MS = 10_000;
@@ -226,7 +125,7 @@ export async function migrateDshQueue(
   const pending = await connection.pendingRequests();
   if (!pending) {
     await reconcileCopies(journal, target, connection);
-    return journal.copies(target).length === 0;
+    return journal.copies(target).length === 0 && journal.reclaimed(target);
   }
   const nativeIds = new Set(pending);
   await reconcileCopies(journal, target, connection, nativeIds);
@@ -272,7 +171,7 @@ export async function migrateDshQueue(
     if (unsettled) break;
   }
   await reconcileCopies(journal, target, connection);
-  return !unsettled && journal.copies(target).length === 0;
+  return !unsettled && journal.copies(target).length === 0 && journal.reclaimed(target);
 }
 
 /** Copy and promotion live in the same ledger as the serial queue, independently of the plugin. */
@@ -300,10 +199,33 @@ export class DshQueueMigration {
           if (!z.uuid().safeParse(id).success) return false;
           return (
             (opened && journalRow(db, target.key, id)?.phase === "reclaimed") ||
-            originalOwner(db, target, id) !== null
+            originalDshQueueOwner(db, target, id) !== null
           );
         });
       }) ?? []
+    );
+  }
+
+  reclaimed(target: DshQueueMigrationScope) {
+    if (!this.store.peek(target.key)) return true;
+    const scope = { ...target, executionMode: "dsh-follower" };
+    return (
+      withManagedLedgerReader(this.store.dataDir, (db) => {
+        const work = reclaimedDshQueueWork(db, target);
+        if (!work) return false;
+        const facts = queueEvidenceSnapshot(db, work, scope);
+        return work.every((item) => {
+          if (item.kind !== "queue" || item.status === "succeeded" || item.status === "cancelled")
+            return true;
+          if (!reclaimedDshQueueOriginVerified(db, work, item, scope)) return false;
+          return (
+            item.dshQueueMigration === undefined ||
+            facts.ownership([item.id, item.originRequestId, item.requestId], {
+              requireOrigin: true,
+            }) === "P"
+          );
+        });
+      }) ?? false
     );
   }
 
@@ -345,7 +267,7 @@ export class DshQueueMigration {
         )
           return null;
       }
-      const deviceId = originalOwner(db, target, copy.requestId, copy.id);
+      const deviceId = originalDshQueueOwner(db, target, copy.requestId, copy.id);
       if (!deviceId || (row && row.deviceId !== deviceId)) return null;
       const queueId = row?.queueId ?? randomUUID();
       if (!queueIdsAvailable(db, [queueId], { scope: target.key, requestId: copy.requestId }))
@@ -372,11 +294,11 @@ export class DshQueueMigration {
         !row ||
         !sameNativeCopy(row, copy) ||
         !copyMatchesSignature(copy) ||
-        originalOwner(db, target, copy.requestId, copy.id) !== row.deviceId
+        originalDshQueueOwner(db, target, copy.requestId, copy.id) !== row.deviceId
       )
         return false;
       if (row.phase === "reclaimed") {
-        if (!hasReclaimedCopy(state, row, copy)) return false;
+        if (!hasReclaimedCopy(db, state, target, row, copy)) return false;
         return { key: target.key, row, copy: structuredClone(copy) };
       }
       if (row.cutCursor !== null || (row.phase !== "copied" && row.phase !== "cutting"))
@@ -385,7 +307,10 @@ export class DshQueueMigration {
         !row.copy ||
         !copyMatchesSignature(row.copy) ||
         !isDeepStrictEqual(row.copy, copy) ||
-        !queueIdsAvailable(db, [row.queueId], { scope: target.key, requestId: copy.requestId })
+        !queueIdsAvailable(db, [row.queueId, dshQueueDispatchAnchor(row.queueId, row.requestId)], {
+          scope: target.key,
+          requestId: copy.requestId,
+        })
       )
         return false;
       const claimed = { ...row, phase: "cutting" } as const;
@@ -430,8 +355,8 @@ export class DshQueueMigration {
         if (claimed.phase !== "reclaimed")
           return row.cutCursor === cutCursor ? "published" : "blocked";
         if (
-          !hasReclaimedCopy(state, row, copy) ||
-          originalOwner(db, target, copy.requestId, copy.id) !== row.deviceId
+          !hasReclaimedCopy(db, state, target, row, copy) ||
+          originalDshQueueOwner(db, target, copy.requestId, copy.id) !== row.deviceId
         )
           return "blocked";
         if (row.cutCursor !== null && cutCursor < row.cutCursor) return "blocked";
@@ -473,7 +398,7 @@ export class DshQueueMigration {
       if (!row || row.cutCursor !== null) return;
       const copy = verifiedJournalCopy(row);
       if (!copy || (observedCopy && !isDeepStrictEqual(copy, observedCopy))) return;
-      if (originalOwner(db, target, row.requestId, copy.id) !== row.deviceId) return;
+      if (originalDshQueueOwner(db, target, row.requestId, copy.id) !== row.deviceId) return;
       const at = this.now();
       if (presence === "unknown" && row.phase === "cutting") {
         const since = row.unknownSince;
@@ -517,7 +442,7 @@ export class DshQueueMigration {
     const { key, sessionId } = target;
     const { cutCursor } = row;
     const copy = verifiedJournalCopy(row);
-    if (!copy || originalOwner(db, target, row.requestId, copy.id) !== row.deviceId)
+    if (!copy || originalDshQueueOwner(db, target, row.requestId, copy.id) !== row.deviceId)
       return "blocked";
     const owner = { scope: key, requestId: row.requestId };
     if (
@@ -535,7 +460,7 @@ export class DshQueueMigration {
       });
       return "withdrawn";
     }
-    const attemptId = randomUUID();
+    const attemptId = dshQueueDispatchAnchor(row.queueId, row.requestId);
     if (!queueIdsAvailable(db, [row.queueId, attemptId], owner)) return "blocked";
     state.work.unshift({
       id: row.queueId,

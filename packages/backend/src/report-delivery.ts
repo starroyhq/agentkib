@@ -1,4 +1,5 @@
 import type { LeadReportTarget } from "./orchestration/lead-report-transfer-types";
+import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
@@ -108,6 +109,8 @@ export type QueuedReportRouting = Pick<
 export type LeadReportCanSend = (() => boolean) & {
   queueRouting?: QueuedReportRouting;
   leadCreatedAt?: string;
+  canCommit?(database: DatabaseSync): boolean;
+  onSettlement?(verify: (database: DatabaseSync) => void): void;
 };
 
 export type LeadReportOptions = {

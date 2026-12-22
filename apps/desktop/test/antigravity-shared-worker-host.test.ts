@@ -10891,6 +10891,19 @@ const queueOriginSuccessors = [
   { first: "reject and replace", source: "missing predecessor" },
   { first: "reject twice", source: "healthy" },
   { first: "reject twice", source: "missing middle" },
+  { first: "reject twice", source: "reclaim missing middle" },
+  { first: "reject twice", source: "first owner collision" },
+  { first: "reject twice", source: "middle owner collision" },
+  { first: "reject twice", source: "last owner collision" },
+  { first: "reject twice", source: "withdrawn middle owner collision" },
+  { first: "reject four times", source: "second middle owner collision" },
+  { first: "reject four times", source: "third middle owner collision" },
+  { first: "reject and replace", source: "unrecognized v1" },
+  { first: "reject and replace", source: "unrecognized v6" },
+  { first: "reject and replace", source: "unrecognized v7" },
+  { first: "reject and replace", source: "unlinked v8" },
+  { first: "reject and replace", source: "historical v4" },
+  { first: "reject twice", source: "user v7" },
   { first: "edit", source: "healthy" },
   { first: "edit", source: "missing edit" },
   { first: "edit", source: "wrong edit device" },
@@ -10911,7 +10924,8 @@ it.each(
   const host = { dataDir: f.data, runtimeBootId };
   const db = openManagedLedger(f.data, true)!;
   onTestFinished(() => db.close());
-  const origin = randomUUID();
+  const newId = randomUUID();
+  const origin = source === "user v7" ? `${newId.slice(0, 14)}7${newId.slice(15)}` : newId;
   const edit = randomUUID();
   const base = { sessionId, deviceId, runtimeBootId };
   const command = (id: string) =>
@@ -10980,8 +10994,8 @@ it.each(
       status: "pending",
     });
     expect(read().settledRequests).toContain(origin);
-  } else if (first === "reject and replace" || first === "reject twice") {
-    const runs = first === "reject twice" ? 2 : 1;
+  } else if (first !== "queue") {
+    const runs = first === "reject four times" ? 4 : first === "reject twice" ? 2 : 1;
     for (let index = 0; index < runs; index++) {
       const retired = String(read().work[0].requestId);
       rejectedIds.push(retired);
@@ -11008,11 +11022,57 @@ it.each(
     }
   } else expect(read()).toEqual(starting);
   expect(f.writes).toHaveLength(frames);
+  const competitor = randomUUID();
+  const competingIndex = {
+    "first owner collision": 0,
+    "middle owner collision": 1,
+    "last owner collision": rejectedIds.length,
+    "withdrawn middle owner collision": 1,
+    "second middle owner collision": 2,
+    "third middle owner collision": 3,
+  } as const;
+  const hasCompetitor = Object.hasOwn(competingIndex, source);
+  const replaceVersion = {
+    "unrecognized v1": "1",
+    "unrecognized v6": "6",
+    "unrecognized v7": "7",
+    "unlinked v8": "8",
+    "historical v4": "4",
+  } as const;
+  if (hasCompetitor) {
+    const peer = (await control("queue-add", competitor, { text: "Independent input" }))
+      .queuedSubmission!;
+    if (source === "withdrawn middle owner collision")
+      expect(
+        await control("queue-delete", randomUUID(), { queuedSubmissionId: peer.id }),
+      ).toMatchObject({ accepted: true });
+    const index = competingIndex[source as keyof typeof competingIndex];
+    const shared = rejectedIds[index] ?? read().work[0].requestId;
+    expect(
+      db
+        .prepare(
+          "UPDATE managed_commands SET result=json_set(result,'$.queuedSubmission.requestId',?) WHERE request_id=?",
+        )
+        .run(shared, competitor).changes,
+    ).toBe(1);
+  } else if (Object.hasOwn(replaceVersion, source)) {
+    const version = replaceVersion[source as keyof typeof replaceVersion];
+    const candidate = randomUUID();
+    const attempt = `${candidate.slice(0, 14)}${version}${candidate.slice(15)}`;
+    expect(
+      db
+        .prepare(
+          "UPDATE claude_host_states SET record=json_set(record,'$.work[0].requestId',?) WHERE json_extract(record,'$.work[0].id')=?",
+        )
+        .run(attempt, entry.id).changes,
+    ).toBe(1);
+  }
   const next = read();
   const current = next.work[0];
   const corruptions = {
     "missing predecessor": ["DELETE FROM managed_commands WHERE request_id=?", entry.requestId],
     "missing middle": ["DELETE FROM managed_commands WHERE request_id=?", rejectedIds[1]!],
+    "reclaim missing middle": ["DELETE FROM managed_commands WHERE request_id=?", rejectedIds[1]!],
     "missing edit": ["DELETE FROM managed_commands WHERE request_id=?", edit],
     "wrong device": [
       "UPDATE managed_commands SET device_id='another-device' WHERE request_id=?",
@@ -11039,13 +11099,22 @@ it.each(
       edit,
     ],
   } as const;
-  if (source !== "healthy") {
-    const [sql, key] = corruptions[source];
+  if (Object.hasOwn(corruptions, source)) {
+    const [sql, key] = corruptions[source as keyof typeof corruptions];
     expect(db.prepare(sql).run(key).changes).toBe(1);
   }
-  const previouslyObservedIds = [origin, edit, ...rejectedIds];
+  if (source === "reclaim missing middle") {
+    // Only the predecessor and the current item survive. Deriving the missing
+    // interior number still prevents treating it as an independent submission.
+    const middle = rejectedIds[1]!;
+    const reply = await control("queue-add", middle, { text: "Foreign input" }).catch(() => null);
+    expect(reply?.accepted).not.toBe(true);
+    expect(command(middle)).toBeUndefined();
+    expect(read()).toEqual(next);
+  }
+  const previouslyObservedIds = [origin, edit, competitor, ...rejectedIds];
   const receipts = previouslyObservedIds.map(command);
-  const healthy = source === "healthy";
+  const healthy = source === "healthy" || source === "historical v4" || source === "user v7";
   if (!process.env.NO_DIAG) {
     const diagnosis = (requestId?: string) =>
       readAntigravityUpgradeBlockers(
@@ -11057,13 +11126,14 @@ it.each(
     const before = diagnosis();
     const blockerCount = healthy
       ? 0
-      : source === "wrong edit device" || source === "wrong edit scope"
+      : hasCompetitor || source === "wrong edit device" || source === "wrong edit scope"
         ? 2
         : 1;
     expect.soft(before.blockers).toHaveLength(blockerCount);
     // A poisoned admission can be hidden from this device, but its refusal still applies.
     if (source !== "wrong device" && source !== "wrong edit device" && source !== "missing edit")
       expect.soft(diagnosis(origin).blockers).toHaveLength(healthy ? 0 : 1);
+    if (hasCompetitor) expect.soft(diagnosis(competitor).blockers).toHaveLength(1);
     expect.soft(diagnosis()).toEqual(before);
     expect(f.writes).toHaveLength(frames);
   }

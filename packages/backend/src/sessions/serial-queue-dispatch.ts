@@ -200,7 +200,7 @@ function parseObject(value: string | null): Record<string, unknown> | undefined 
 export function assertSerialQueueWrite(
   database: DatabaseSync,
   request: ScheduledSend,
-  { workspaceId, executionMode, key }: PersonalQueueScope,
+  { workspaceId, executionMode, key, nativeId }: PersonalQueueScope,
   registrationObserved: boolean,
   state: ClaudeHostState,
   item: ClaudeHostWork,
@@ -208,6 +208,7 @@ export function assertSerialQueueWrite(
   const H = serialPersonalQueueIsVerified(database, state.work, item, {
     key,
     sessionId: request.sessionId,
+    nativeId,
     workspaceId,
     executionMode,
   })

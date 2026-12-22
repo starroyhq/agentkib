@@ -1,18 +1,26 @@
 import type { LeadReportCanSend, LeadReportOptions, ReportDelivery } from "../report-delivery";
 import { reportDeliverySources, reportPartsSources } from "./report-sources";
 import type { Lead, LeadRegistry } from "../orchestration-registry";
+import type { DatabaseSync } from "node:sqlite";
 
 export function settleLeadReportDelivery(
   registry: LeadRegistry,
   owner: Lead,
   report: ReportDelivery,
   countTurn: (lead: Lead) => boolean,
+  verify?: (database: DatabaseSync) => void,
 ): "changed" | "delivered" | undefined {
-  return registry.updateMatchingReport(owner, report, (current, index) => {
-    current.reportDeliveries!.splice(index, 1);
-    const counted = countTurn(current);
-    return counted || report.failure?.code === "session-open-elsewhere" ? "changed" : "delivered";
-  });
+  return registry.updateMatchingReport(
+    owner,
+    report,
+    (current, index, database) => {
+      verify?.(database);
+      current.reportDeliveries!.splice(index, 1);
+      const counted = countTurn(current);
+      return counted || report.failure?.code === "session-open-elsewhere" ? "changed" : "delivered";
+    },
+    true,
+  );
 }
 
 export type LeadReportWait = { count: number; since: number; openElsewhere?: true };
@@ -48,7 +56,7 @@ export function leadReportDeliveryArgs(
   sessionId: string,
   deviceId: string,
   report: ReportDelivery,
-  canSend: () => boolean,
+  canSend: LeadReportCanSend,
   options?: LeadReportOptions,
   leadCreatedAt?: string,
 ): Parameters<SendLeadReport> {
@@ -65,6 +73,18 @@ export function leadReportDeliveryArgs(
   });
   const args = [sessionId, deviceId, report.text, guard, report.reportId] as const;
   return options ? [...args, timing, options] : timing ? [...args, timing] : [...args];
+}
+
+export function reportDeliveryBoundary(registry: LeadRegistry, lead: Lead, report: ReportDelivery) {
+  let verify: ((database: DatabaseSync) => void) | undefined;
+  return {
+    canCommit: (database: DatabaseSync) => registry.ownsReportVersion(lead, report, database, true),
+    onSettlement: (guard: NonNullable<typeof verify>) => {
+      verify = guard;
+    },
+    settle: (countTurn: (current: Lead) => boolean) =>
+      settleLeadReportDelivery(registry, lead, report, countTurn, verify),
+  };
 }
 
 export type LeadReportWaitTiming = ReportDeliveryTiming & { openElsewhere?: true };

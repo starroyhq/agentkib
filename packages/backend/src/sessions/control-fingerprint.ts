@@ -13,6 +13,24 @@ export function stableJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+export function stableClaudeHostValue(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableClaudeHostValue).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.keys(value)
+      .sort()
+      .map(
+        (key) =>
+          `${JSON.stringify(key)}:${stableClaudeHostValue((value as Record<string, unknown>)[key])}`,
+      )
+      .join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+
+export function claudeCommandFingerprintInput(value: Record<string, unknown>): string {
+  const { runtimeBootId: _runtimeBootId, ...command } = value;
+  return stableClaudeHostValue(command);
+}
+
 export function stableDshWireValue(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableDshWireValue).join(",")}]`;
   if (value && typeof value === "object")

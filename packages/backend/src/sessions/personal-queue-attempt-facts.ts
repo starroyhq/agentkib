@@ -1,12 +1,20 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
+  dshQueueReplacementIsVerifiable,
+  reclaimedDshQueueOriginVerified,
+} from "./dsh-queue-origin";
+import {
   controlAttemptResult,
   hasControlAcceptanceCounterevidence,
   hasControlRefusalCounterevidence,
   hasNativeWriteAnchor,
 } from "./control-attempt-facts";
-import { replacementDispatchId } from "./scheduled-send-proof";
+import {
+  dispatchLineageVerified,
+  personalQueueClaim,
+  unwrittenQueueClaim,
+} from "./queue-dispatch-lineage";
 
 import { adjudicateEvidence, permits, type EvidenceAxis } from "./evidence-adjudication";
 import {
@@ -24,91 +32,9 @@ export type PersonalQueueScope = {
   workspaceId: string;
   executionMode: string;
   key?: string;
+  nativeId?: string;
 };
 const uuid = z.uuid();
-
-export function personalQueueClaim(db: DatabaseSync, id: string) {
-  return db
-    .prepare(`SELECT request_id,session_id,device_id,fingerprint,claim_version,phase,result,evidence
-    FROM managed_commands WHERE request_id=?`)
-    .get(id) as PersonalQueueClaim | undefined;
-}
-
-export function unwrittenQueueClaim(
-  db: DatabaseSync,
-  requestId: string,
-  scope: PersonalQueueScope,
-  deviceId: string | null,
-) {
-  const row = personalQueueClaim(db, requestId);
-  const evidence = row && readRecord(row.evidence);
-  const result = row && readRecord(row.result);
-  const identity = {
-    operation: "send",
-    requestId,
-    sessionId: scope.sessionId,
-    runtimeBootId: evidence?.runtimeBootId,
-    executionMode: scope.executionMode,
-    workspaceId: scope.workspaceId,
-    deviceId,
-    expectedRevision: evidence?.expectedRevision,
-  };
-  if (
-    row?.session_id !== scope.sessionId ||
-    row.device_id !== deviceId ||
-    row.claim_version !== 1 ||
-    row.phase !== "resolved" ||
-    evidence?.operation !== "send" ||
-    evidence.workspaceId !== scope.workspaceId ||
-    evidence.executionMode !== scope.executionMode ||
-    controlAttemptResult(result, identity) !== "unwritten" ||
-    hasControlRefusalCounterevidence(evidence, identity)
-  )
-    return false;
-  // Compatibility: Pre-activation AGY refusals can omit the versioned request envelope.
-  const hasEnvelope =
-    evidence.expectedRevision !== undefined ||
-    evidence.runtimeBootId !== undefined ||
-    result?.runtimeBootId !== undefined ||
-    /^[a-f0-9]{64}$/.test(row.fingerprint);
-  if (!hasEnvelope) return scope.executionMode === "antigravity-acp-managed";
-  return (
-    /^[a-f0-9]{64}$/.test(row.fingerprint) &&
-    typeof evidence.runtimeBootId === "string" &&
-    evidence.runtimeBootId.length > 0 &&
-    Number.isSafeInteger(evidence.expectedRevision) &&
-    Number(evidence.expectedRevision) >= 0 &&
-    result?.requestId === requestId &&
-    result.sessionId === scope.sessionId &&
-    result.runtimeBootId === evidence.runtimeBootId
-  );
-}
-
-/** Compute each replacement edge from the admitted stable item and immutable attempt ID. */
-export function dispatchLineageVerified(
-  db: DatabaseSync,
-  itemId: string,
-  attempts: Iterable<string>,
-  current: string,
-  scope: PersonalQueueScope,
-  deviceId: string | null,
-) {
-  const proven = new Set([current]);
-  for (const first of attempts) {
-    const seen = new Set<string>();
-    for (let attempt = first; !proven.has(attempt);) {
-      if (seen.has(attempt)) return false;
-      seen.add(attempt);
-      if (!unwrittenQueueClaim(db, attempt, scope, deviceId)) return false;
-      // Previously saved random v4 replacements have only the independently
-      // linked predecessor receipt. Never use that exception for a v8 successor.
-      if (current[14] !== "8") break;
-      attempt = replacementDispatchId(itemId, attempt);
-    }
-    for (const attempt of seen) proven.add(attempt);
-  }
-  return true;
-}
 
 export type QueuedWithdrawalProof = {
   originRequestId: string;
@@ -467,7 +393,7 @@ export function serialQueueReplacementIsVerifiable(
   item: RecordValue,
   scope: PersonalQueueScope,
 ) {
-  if (!verifiesAcpLineage(scope)) return true;
+  if (!verifiesAcpLineage(scope)) return dshQueueReplacementIsVerifiable(db, work, item, scope);
   if (typeof item.id !== "string") return false;
   const history = queueEvidenceSnapshot(db, work, scope);
   const lineage = verifiedQueueLineage(db, item, scope, history.submissionsFor(item.id));
@@ -579,6 +505,7 @@ export function serialPersonalQueueIsVerified(
   history = queueEvidenceSnapshot(db, work, scope),
 ) {
   if (typeof item.id !== "string") return false;
+  if (!reclaimedDshQueueOriginVerified(db, work, item, scope)) return false;
   // A current item by itself cannot replace its original local admission.
   // Reclaimed DSH items are instead anchored by the native migration journal.
   const H = history.ownership([item.id, item.requestId, item.originRequestId], {

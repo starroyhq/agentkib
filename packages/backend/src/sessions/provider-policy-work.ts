@@ -9,8 +9,8 @@ import {
 } from "./scheduled-send-proof";
 import { assertQueuedAcpAttachments } from "./serial-queue-input";
 import type { ControlAttemptScope } from "./control-attempt-facts";
+import { personalQueueClaim } from "./queue-dispatch-lineage";
 import {
-  personalQueueClaim,
   serialPersonalQueueIsVerified,
   serialQueueReplacementIsVerifiable,
 } from "./personal-queue-attempt-facts";
@@ -26,7 +26,10 @@ import {
 import { beginManagedLedgerWrite, openManagedLedger } from "../managed-ledger";
 import { addLeadRecord, retainReportTexts, type Lead } from "../orchestration-registry";
 import { leadReportIdentityKeys, leadReportRequestId } from "../orchestration/report-request-id";
-import { reportAttemptScopeMatches } from "../orchestration/report-sources";
+import {
+  matchesHistoricalAgyQueueReport,
+  reportAttemptScopeMatches,
+} from "../orchestration/report-sources";
 import { awaitsProviderResume, takeHeldReports, type ReportDelivery } from "../report-delivery";
 import type { UsageLimit } from "../usage-limit";
 import { workerReportAttemptProof } from "../worker-report-ledger";
@@ -263,7 +266,14 @@ function settleActivationReport(
     reportAttemptScopeMatches(evidence ?? undefined, result ?? undefined, {
       workspaceId: session(target.sessionId)?.workspace_id,
       createdAt: sameLead ? lead.createdAt : undefined,
-    });
+    }) &&
+    matchesHistoricalAgyQueueReport(
+      evidence,
+      result ?? undefined,
+      { ...target, deviceId: lead.deviceId, fingerprint: row.fingerprint },
+      report.text,
+      true,
+    );
   const proof =
     targetValid && validMembers && row
       ? workerReportAttemptProof(db, target.sessionId, target.requestId, report)

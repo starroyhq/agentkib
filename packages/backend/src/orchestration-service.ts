@@ -25,7 +25,7 @@ import { queuedLeadReportAuthority } from "./orchestration/queued-lead-report";
 import { LeadReportPumps } from "./orchestration/lead-report-pumps";
 import {
   leadReportDeliveryArgs,
-  settleLeadReportDelivery,
+  reportDeliveryBoundary,
   type SendLeadReport,
 } from "./orchestration/lead-report-wait";
 import { LeadEndpointRegistry } from "./orchestration-lead-endpoints";
@@ -1888,7 +1888,7 @@ export class OrchestrationService {
             this.#closed ||
             !this.#enabledLead(leadId) ||
             !current ||
-            !this.registry.ownsReportVersion(lead, report) ||
+            !this.registry.ownsReportVersion(lead, report, undefined, true) ||
             current.reason === "authorization-changed" ||
             !allowed(current) ||
             !this.#enabledReport(current, report)
@@ -1921,26 +1921,24 @@ export class OrchestrationService {
         let priorAttemptsRefused = false;
         try {
           if (!canSend()) return;
-          priorAttemptsRefused = this.registry.beginReportAttempt(leadId, report);
+          const attempt = this.registry.beginReportAttempt(lead, report);
+          if (!attempt) return;
+          priorAttemptsRefused = attempt.fresh;
           if (!report.quitLaneId) this.#reservingReportTurn.add(leadId);
           rememberWorkerReport(this.registry.dataDir, leadId, report);
+          const boundary = reportDeliveryBoundary(this.registry, lead, report);
           const result = this.sendReport(
             ...leadReportDeliveryArgs(
               leadId,
               lead.deviceId,
               report,
-              canSend,
+              Object.assign(canSend, boundary),
               leadReportDispatchOptions(this.registry.dataDir, lead, report)[0],
               lead.createdAt,
             ),
           );
           const merged = typeof result === "boolean" ? result : await result;
-          const settlement = settleLeadReportDelivery(
-            this.registry,
-            lead,
-            report,
-            (current) => !merged && countLeadAutoTurn(current),
-          );
+          const settlement = boundary.settle((current) => !merged && countLeadAutoTurn(current));
           if (settlement === "changed") this.delegationChanged();
           traceReportDelivery(started);
           if (settlement === undefined) return;

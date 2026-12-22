@@ -77,6 +77,7 @@ import {
 import type { WorkerNotice } from "./orchestration/worker-notice";
 import { uniqueReportVersionIndex } from "./orchestration/report-sources";
 import {
+  awaitsProviderResume,
   compactHeldReports,
   removeUnattemptedReportParts,
   reportRetryDelay,
@@ -846,12 +847,19 @@ export class LeadRegistry {
   updateMatchingReport<T>(
     owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
     original: ReportDelivery,
-    update: (lead: Lead, index: number) => T,
+    update: (lead: Lead, index: number, database: DatabaseSync) => T | undefined,
+    requireProgress = false,
   ): T | undefined {
     return this.#transaction(owner.sessionId, (lead, database) => {
       const index = uniqueReportVersionIndex(database, owner, lead, original);
-      if (!lead || index < 0) return { lead, value: undefined, unchanged: true };
-      const value = update(lead, index);
+      if (
+        !lead ||
+        index < 0 ||
+        (requireProgress && !awaitsProviderResume(lead.reportDeliveries![index]!))
+      )
+        return { lead, value: undefined, unchanged: true };
+      const value = update(lead, index, database);
+      if (value === undefined) return { lead, value, unchanged: true };
       lead.revision++;
       return { lead, value };
     });
@@ -862,14 +870,15 @@ export class LeadRegistry {
     owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
     report: ReportDelivery,
     snapshot?: DatabaseSync,
+    requireProgress = false,
   ): boolean {
-    const check = (database: DatabaseSync) =>
-      uniqueReportVersionIndex(
-        database,
-        owner,
-        this.observeLead(owner.sessionId, database),
-        report,
-      ) >= 0;
+    const check = (database: DatabaseSync) => {
+      const current = this.observeLead(owner.sessionId, database);
+      const index = uniqueReportVersionIndex(database, owner, current, report);
+      return (
+        index >= 0 && (!requireProgress || awaitsProviderResume(current!.reportDeliveries![index]!))
+      );
+    };
     return snapshot
       ? check(snapshot)
       : withManagedLedgerReader(this.dataDir, check, "no-wait") === true;
@@ -912,13 +921,18 @@ export class LeadRegistry {
     );
   }
 
-  beginReportAttempt(sessionId: string, report: ReportDelivery): boolean {
+  beginReportAttempt(
+    owner: Pick<Lead, "sessionId" | "createdAt" | "deviceId">,
+    report: ReportDelivery,
+  ): { fresh: boolean } | undefined {
     // A pending attempt cannot count as a refusal. After a restart or an unknown
     // result, later explicit refusals cannot establish the outcome of earlier attempts.
-    if (report.attempted) return this.#refusedReports.delete(report.reportId);
-    this.updateReports(sessionId, (lead, _keys, database) => {
-      const entry = lead.reportDeliveries?.find(({ reportId }) => reportId === report.reportId);
-      if (entry) {
+    return this.updateMatchingReport(
+      owner,
+      report,
+      (lead, index, database) => {
+        const entry = lead.reportDeliveries![index]!;
+        if (entry.attempted) return { fresh: this.#refusedReports.delete(report.reportId) };
         if (lead.transferredAt)
           reconcileTransferredView(
             database,
@@ -927,9 +941,10 @@ export class LeadRegistry {
             leadReportRequestId(entry.reportId, lead),
           );
         entry.attempted = true;
-      }
-    });
-    return true;
+        return { fresh: true };
+      },
+      true,
+    );
   }
 
   noteReportRefusal(report: ReportDelivery): void {
@@ -949,7 +964,7 @@ export class LeadRegistry {
     const refused = this.#refusedReports.has(id);
     this.update(lead.sessionId, (current) => {
       const entry = current.reportDeliveries?.find(({ reportId }) => reportId === id);
-      if (!entry) return;
+      if (!entry || !awaitsProviderResume(entry)) return;
       if (!entry.attempted) return pruneUnattemptedReports(current, departed);
       if (!refused) {
         current.reportDeliveries = current.reportDeliveries!.filter((item) => item !== entry);
@@ -983,8 +998,9 @@ export class LeadRegistry {
     return (
       this.updateMatchingReport(owner, report, (lead, index) => {
         const waiting = lead.reportDeliveries![index]!;
-        waiting.attempts = (waiting.attempts ?? 0) + 1;
+        if (!awaitsProviderResume(waiting)) return;
         const retained = failure.code === "legacy-outcome-unknown";
+        waiting.attempts = (waiting.attempts ?? 0) + 1;
         if (retained) delete waiting.retryAt;
         else waiting.retryAt = Math.max(now, Date.now()) + reportRetryDelay(waiting.attempts);
         if (waiting.failure?.phase !== failure.phase || waiting.failure.code !== failure.code)

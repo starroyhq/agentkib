@@ -1,6 +1,10 @@
 // @vitest-environment node
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import {
+  controlReceiptFingerprint,
+  stableJson,
+} from "../../../packages/backend/src/sessions/control-fingerprint";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1066,6 +1070,10 @@ it.each(
     (
       [
         "same",
+        "already held",
+        "hold after decision",
+        "ordinary delay after hold",
+        "unrelated hold",
         "body",
         "device",
         "routing",
@@ -1109,9 +1117,41 @@ it.each(
     },
     ready,
   );
+  const hold = { phase: "confirmation", code: "legacy-outcome-unknown" } as const;
+  const retain = () =>
+    expect(registry.delayReportDelivery(lead, lead.reportDeliveries![0]!, Date.now(), hold)).toBe(
+      true,
+    );
+  if (change === "already held") {
+    retain();
+    const held = registry.observeLead(lead.sessionId)!;
+    await transfer.recheck(held);
+    expect(registry.observeLead(lead.sessionId)).toEqual(held);
+    expect(ready).not.toHaveBeenCalled();
+    return;
+  }
   const recheck = transfer.recheck(lead);
   await entered.promise;
-  if (change === "other lead") registry.create({ ...lead, sessionId: "second-current-owner" });
+  if (change === "hold after decision" || change === "ordinary delay after hold") {
+    retain();
+    if (change === "ordinary delay after hold") {
+      const retained = registry.observeLead(lead.sessionId)!;
+      registry.delayReportDelivery(lead, lead.reportDeliveries![0]!, Date.now(), {
+        phase: "availability",
+        code: "session-unavailable",
+      });
+      expect.soft(registry.observeLead(lead.sessionId)).toEqual(retained);
+    }
+  } else if (change === "unrelated hold") {
+    registry.update(lead.sessionId, (current) => {
+      current.reportDeliveries!.push({
+        reportId: randomUUID(),
+        text: "Independent hold",
+        failure: hold,
+      });
+    });
+  } else if (change === "other lead")
+    registry.create({ ...lead, sessionId: "second-current-owner" });
   else if (change !== "same")
     registry.update(lead.sessionId, (current) => {
       const report = current.reportDeliveries![0]!;
@@ -1143,10 +1183,11 @@ it.each(
   checked.resolve(result);
   await recheck;
   const after = registry.observeLead(lead.sessionId)!;
-  if (change === "same") {
-    expect(after.reportDeliveries).toEqual(
-      result === "clear" ? [{ reportId, text: "Before checking" }] : [],
-    );
+  if (change === "same" || change === "unrelated hold") {
+    expect(after.reportDeliveries).toEqual([
+      ...(result === "clear" ? [{ reportId, text: "Before checking" }] : []),
+      ...(change === "unrelated hold" ? before.reportDeliveries!.slice(1) : []),
+    ]);
     expect(ready).toHaveBeenCalledOnce();
   } else {
     expect(after).toEqual(before);
@@ -1159,6 +1200,10 @@ it.each([
   "edited-at-control",
   "proof-lost-at-control",
   "recipient-changed-at-control",
+  "recipient-held-before-withdrawal",
+  "recipient-held-after-withdrawal",
+  "proof-edited-before-readback",
+  "merge refused before update",
   "ack-lost",
   "three-part",
 ])(
@@ -1182,12 +1227,20 @@ it.each([
       () => ({
         agent: "antigravity",
         workspaceId,
-        nativeId: "fixture-native",
+        nativeId: sessionId,
       }),
       live,
       dispatch,
     );
     const registry = new LeadRegistry(root, "boot");
+    let recipient: Lead | undefined;
+    const holdRecipient = () =>
+      expect(
+        registry.delayReportDelivery(recipient!, recipient!.reportDeliveries![0]!, Date.now(), {
+          phase: "confirmation",
+          code: "legacy-outcome-unknown",
+        }),
+      ).toBe(true);
     registry.create({
       sessionId,
       deviceId,
@@ -1200,7 +1253,20 @@ it.each([
       request: Record<string, unknown>,
       report?: Parameters<SerialSessionQueue["control"]>[2],
     ) => {
+      if (request.operation === "queue-update" && scenario === "merge refused before update") {
+        const row = queue.list(sessionId).data[0]!;
+        expect(
+          await queue.control({
+            ...request,
+            operation: "queue-update",
+            requestId: randomUUID(),
+            queuedSubmissionId: row.id,
+            text: "Independent edit",
+          }),
+        ).toMatchObject({ accepted: true });
+      }
       if (request.operation === "queue-delete" && scenario !== "unchanged") {
+        if (scenario === "recipient-held-before-withdrawal") holdRecipient();
         if (scenario === "edited-at-control") {
           const row = queue.list(sessionId).data[0]!;
           expect(
@@ -1228,6 +1294,20 @@ it.each([
         }
       }
       const result = await queue.control(request, false, report);
+      if (request.operation === "queue-update" && scenario === "proof-edited-before-readback") {
+        const db = openManagedLedger(root)!;
+        try {
+          expect(
+            db
+              .prepare("UPDATE managed_commands SET fingerprint='wrong' WHERE request_id=?")
+              .run(String(request.requestId)).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+      }
+      if (request.operation === "queue-delete" && scenario === "recipient-held-after-withdrawal")
+        holdRecipient();
       if (request.operation === "queue-delete" && scenario === "ack-lost")
         throw new Error("synthetic reply loss after queue control committed");
       return result;
@@ -1257,9 +1337,45 @@ it.each([
     });
     for (const [index, [reportId, text]] of members.entries()) {
       rememberWorkerReport(root, sessionId, { reportId, text });
-      expect(
-        await producer.send(sessionId, deviceId, text, () => true, reportId, undefined, true),
-      ).toBe(index !== 0);
+      const written = producer.send(
+        sessionId,
+        deviceId,
+        text,
+        () => true,
+        reportId,
+        undefined,
+        true,
+      );
+      if (index > 0 && scenario === "proof-edited-before-readback") {
+        await expect(written).rejects.toThrow("control-outcome-unconfirmed");
+        const [batch] = await adapter.queued(sessionId);
+        expect(batch).toMatchObject({ id: firstId, text: "First\n\nSecond" });
+        expect(
+          await adapter.check({ sessionId, requestId: firstId }, firstId, deviceId, false, batch!),
+        ).toBe("unknown");
+        await expect(
+          reports.send(sessionId, deviceId, text, () => true, reportId, undefined, true),
+        ).rejects.toThrow("control-outcome-unconfirmed");
+        expect(offered).toHaveBeenCalledTimes(2);
+        expect(dispatch).not.toHaveBeenCalled();
+        return;
+      }
+      if (index > 0 && scenario === "merge refused before update") {
+        await expect(written).resolves.toBe(false);
+        expect(queue.list(sessionId).data.map(({ text }) => text)).toEqual([
+          "Independent edit",
+          "Second",
+        ]);
+        expect(offered.mock.calls.map(([request]) => request.operation)).toEqual([
+          "queue-add",
+          "queue-update",
+          "queue-add",
+        ]);
+        expect(offered.mock.calls[2]?.[0].requestId).not.toBe(reportId);
+        expect(dispatch).not.toHaveBeenCalled();
+        return;
+      }
+      expect(await written).toBe(index !== 0);
     }
     const last = members.at(-1)!;
     for (const [id, text] of members.slice(1))
@@ -1276,7 +1392,7 @@ it.each([
     const item = queue.list(sessionId).data[0]!;
     expect(item.clientUserMessageId).toBe(last[0]);
     const target = { sessionId, requestId: firstId };
-    if (scenario === "recipient-changed-at-control") {
+    if (scenario === "recipient-changed-at-control" || scenario.startsWith("recipient-held")) {
       const current = registry.create({
         sessionId: "receiving-lead",
         deviceId,
@@ -1292,14 +1408,28 @@ it.each([
           },
         ],
       });
+      recipient = current;
       const ready = vi.fn();
       const transfer = new LeadReportTransfers(registry, adapter, ready);
       await transfer.recheck(current);
       expect(registry.observeLead(current.sessionId)?.reportDeliveries).toEqual([
-        { ...current.reportDeliveries?.[0], sourceLaneIds: ["new-route"] },
+        {
+          ...current.reportDeliveries?.[0],
+          ...(scenario === "recipient-changed-at-control"
+            ? { sourceLaneIds: ["new-route"] }
+            : { attempts: 1, failure: { phase: "confirmation", code: "legacy-outcome-unknown" } }),
+        },
       ]);
       expect(ready).not.toHaveBeenCalled();
-      expect(queue.list(sessionId).data).toEqual([item]);
+      expect(queue.list(sessionId).data).toEqual(
+        scenario === "recipient-held-after-withdrawal" ? [] : [item],
+      );
+      if (scenario === "recipient-changed-at-control") return;
+      await transfer.recheck(new LeadRegistry(root, "reopened").observeLead(current.sessionId));
+      expect(queue.list(sessionId).data).toEqual(
+        scenario === "recipient-held-after-withdrawal" ? [] : [item],
+      );
+      expect(ready).not.toHaveBeenCalled();
       expect(dispatch).not.toHaveBeenCalled();
       return;
     }
@@ -1423,15 +1553,22 @@ it.each([
     accepted: kind === "accepted",
     ...(kind === "refused" && { controlOutcome: "not-dispatched" }),
   });
-  const persist = (id: string) => {
+  const persist = (id: string, request?: Record<string, unknown>) => {
     if (test.durable === "missing") return;
-    claimManagedCommand(root, id, sessionId, "fixture", deviceId, {
-      operation: "send",
-      executionMode: "antigravity-acp-managed",
-      runtimeBootId: boot,
-      ...(test.privateClaim === "unknown" && { controlOutcome: "unknown" }),
-      ...(test.privateClaim === "completion" && { completionObserved: true }),
-    });
+    claimManagedCommand(
+      root,
+      id,
+      sessionId,
+      request ? controlReceiptFingerprint(stableJson(request)) : "fixture",
+      deviceId,
+      {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        runtimeBootId: boot,
+        ...(test.privateClaim === "unknown" && { controlOutcome: "unknown" }),
+        ...(test.privateClaim === "completion" && { completionObserved: true }),
+      },
+    );
     finishManagedCommand(root, id, ack(test.durable, id));
   };
   if (test.source === "replay") {
@@ -1446,16 +1583,23 @@ it.each([
     ).toBe(true);
     persist(reportId);
   }
-  const control = vi.fn(async ({ requestId }: Record<string, unknown>) => {
-    const id = String(requestId);
-    if (test.source === "live") persist(id);
+  const control = vi.fn(async (request: Record<string, unknown>) => {
+    const id = String(request.requestId);
+    if (test.source === "live") persist(id, request);
     else if (test.success && test.calls === 1) {
       expect(id).not.toBe(reportId);
-      claimManagedCommand(root, id, sessionId, "fixture", deviceId, {
-        operation: "send",
-        executionMode: "antigravity-acp-managed",
-        runtimeBootId: boot,
-      });
+      claimManagedCommand(
+        root,
+        id,
+        sessionId,
+        controlReceiptFingerprint(stableJson(request)),
+        deviceId,
+        {
+          operation: "send",
+          executionMode: "antigravity-acp-managed",
+          runtimeBootId: boot,
+        },
+      );
       finishManagedCommand(root, id, ack("accepted", id));
     }
     return ack(test.immediate, id);
@@ -1499,11 +1643,18 @@ it.each(["same-process", "reopen", "guard-reached", "new-body"])(
         }
         guard?.beforeDispatch();
         const answer = { requestId, sessionId, runtimeBootId: boot, accepted: true };
-        claimManagedCommand(root, requestId, sessionId, "fixture", deviceId, {
-          operation: "send",
-          executionMode: "antigravity-acp-managed",
-          runtimeBootId: boot,
-        });
+        claimManagedCommand(
+          root,
+          requestId,
+          sessionId,
+          controlReceiptFingerprint(stableJson(request)),
+          deviceId,
+          {
+            operation: "send",
+            executionMode: "antigravity-acp-managed",
+            runtimeBootId: boot,
+          },
+        );
         finishManagedCommand(root, requestId, answer);
         return answer;
       },
@@ -1656,10 +1807,17 @@ it.each(
       guard.beforeDispatch();
       const id = String(request.requestId);
       const reply = { accepted: true, requestId: id, sessionId, runtimeBootId: boot };
-      claimManagedCommand(root, id, sessionId, "fixture", deviceId, {
-        operation: "send",
-        runtimeBootId: boot,
-      });
+      claimManagedCommand(
+        root,
+        id,
+        sessionId,
+        controlReceiptFingerprint(stableJson(request)),
+        deviceId,
+        {
+          operation: "send",
+          runtimeBootId: boot,
+        },
+      );
       finishManagedCommand(root, id, reply);
       if (point === "before settlement") placeDuplicate();
       return reply;
@@ -1738,6 +1896,28 @@ it.each([
   { durable: true, immediate: true, variant: "other workspace", settled: false, calls: 1 },
   { durable: true, immediate: true, variant: "immediate workspace", settled: false, calls: 1 },
   { durable: true, immediate: true, variant: "old lead", settled: false, calls: 1 },
+  ...[true, false].flatMap((accepted) =>
+    ["stored revision", "result revision", "immediate revision", "different body"].map(
+      (variant) => ({
+        durable: accepted,
+        immediate: accepted,
+        variant,
+        settled: false,
+        calls: 1,
+      }),
+    ),
+  ),
+  { durable: true, immediate: true, variant: "advanced live", settled: true, calls: 1 },
+  { durable: true, immediate: true, variant: "after verified reply", settled: false, calls: 1 },
+  { durable: false, immediate: false, variant: "predecessor changed", settled: false, calls: 2 },
+  {
+    durable: true,
+    immediate: true,
+    variant: "stale transfer after conflict",
+    settled: false,
+    calls: 1,
+  },
+  { durable: true, immediate: true, variant: "hold during callback", settled: false, calls: 1 },
 ])(
   "AGY live report transition durable=$durable immediate=$immediate scope=$variant",
   async ({ durable, immediate, variant, settled, calls }) => {
@@ -1749,9 +1929,20 @@ it.each([
     const text = "Exact report body";
     const boot = "test-boot";
     const currentBoot = variant === "other boot" ? "other-boot" : boot;
+    const releaseReply = Promise.withResolvers<void>();
+    const enteredControl = Promise.withResolvers<void>();
+    const alterClaim = (sql: string, id = reportId) => {
+      const database = openManagedLedger(root)!;
+      try {
+        expect(database.prepare(sql).run(id).changes).toBe(1);
+      } finally {
+        database.close();
+      }
+    };
+    let revision = 4;
     const live = async () => ({
       status: "idle",
-      revision: 4,
+      revision,
       runtimeBootId: currentBoot,
       workspaceId: "ws",
     });
@@ -1766,7 +1957,13 @@ it.each([
       async (request: Record<string, unknown>, guard: { beforeDispatch(): void }) => {
         const id = String(request.requestId);
         guard.beforeDispatch();
-        claimManagedCommand(root, id, sessionId, "fixture", deviceId, {
+        expect(request.expectedRevision).toBe(4);
+        expect(request.text).toBe(text);
+        const fingerprint = controlReceiptFingerprint(
+          stableJson(variant === "different body" ? { ...request, text: "Another body" } : request),
+        );
+        claimManagedCommand(root, id, sessionId, fingerprint, deviceId, {
+          expectedRevision: variant === "stored revision" ? 3 : request.expectedRevision,
           operation: "send",
           executionMode: "antigravity-acp-managed",
           runtimeBootId: boot,
@@ -1775,8 +1972,11 @@ it.each([
         });
         finishManagedCommand(root, id, {
           ...answer(id, id === reportId ? durable : true),
+          ...(variant === "result revision" && { expectedRevision: 3 }),
           ...(variant === "other mode" && { executionMode: "devin-print" }),
         });
+        if (variant === "predecessor changed" && id !== reportId)
+          alterClaim("UPDATE managed_commands SET fingerprint='other-request' WHERE request_id=?");
         if (variant === "attempt write blocked") {
           const db = openManagedLedger(root)!;
           try {
@@ -1787,8 +1987,26 @@ it.each([
             db.close();
           }
         }
+        if (variant === "advanced live") revision++;
+        if (variant === "hold during callback") {
+          const registry = new LeadRegistry(root, "report-host");
+          const current = registry.observeLead(sessionId)!;
+          expect(
+            registry.delayReportDelivery(current, current.reportDeliveries![0]!, Date.now(), {
+              phase: "confirmation",
+              code: "legacy-outcome-unknown",
+            }),
+          ).toBe(true);
+        }
+        if (variant === "stale transfer after conflict") {
+          enteredControl.resolve();
+          await releaseReply.promise;
+        }
         return {
           ...answer(id, id === reportId ? immediate : true),
+          ...((variant === "immediate revision" || variant === "stale transfer after conflict") && {
+            expectedRevision: 3,
+          }),
           ...(variant === "immediate workspace" && { workspaceId: "another-workspace" }),
         };
       },
@@ -1815,7 +2033,14 @@ it.each([
           workspaces: () => [{ id: "ws", name: "Workspace" }],
         },
         () => true,
-        (s, d, body, guard, id, options) => reports.send(s, d, body, guard, id, options, true),
+        async (s, d, body, guard, id, options) => {
+          const merged = await reports.send(s, d, body, guard, id, options, true);
+          if (variant === "after verified reply")
+            alterClaim(
+              "UPDATE managed_commands SET fingerprint='other-request' WHERE request_id=?",
+            );
+          return merged;
+        },
       );
     };
     const first = open();
@@ -1828,7 +2053,64 @@ it.each([
       scope: defaultLeadScope(["ws"]),
       reportDeliveries: [{ reportId, text }],
     });
-    await first.catchUp();
+    const transferReady = vi.fn();
+    const catchUp = first.catchUp();
+    if (variant === "stale transfer after conflict") {
+      await enteredControl.promise;
+      const source = { sessionId, requestId: reportId };
+      const real = leadReportTransferAdapter(() => ({
+        kind: "message",
+        acp: true,
+        reports: adapter(),
+      }));
+      // The source leaves before the original callback returns, then the report
+      // copy at the recipient checks the original request. It must preserve the
+      // contradiction attached to the original request even though ownership moved.
+      first.registry.update(sessionId, (lead) => {
+        lead.reportDeliveries = [];
+      });
+      const recipient = first.registry.create({
+        sessionId: "next-lead",
+        deviceId,
+        createdAt,
+        paused: true,
+        reason: "user-paused",
+        scope: defaultLeadScope(["ws"]),
+        reportDeliveries: [{ reportId, text, verifyTarget: source }],
+      });
+      const observed = Promise.withResolvers<void>();
+      let checkedBefore = false;
+      const transfer = new LeadReportTransfers(
+        first.registry,
+        {
+          ...real,
+          async check(...args) {
+            const stale = await real.check(...args);
+            if (checkedBefore) return stale;
+            checkedBefore = true;
+            expect(stale).toBe("delivered");
+            observed.resolve();
+            await catchUp;
+            expect(await real.check(...args)).toBe("unknown");
+            return stale;
+          },
+        },
+        transferReady,
+      );
+      const recheck = transfer.recheck(recipient);
+      await observed.promise;
+      releaseReply.resolve();
+      await recheck;
+      const after = new LeadRegistry(root, "reopened").observeLead(recipient.sessionId);
+      expect(after?.reportDeliveries).toEqual(recipient.reportDeliveries);
+      expect(after?.autoTurns).toBe(0);
+      await transfer.recheck(after ?? null);
+      expect(transferReady).not.toHaveBeenCalled();
+      expect(control).toHaveBeenCalledOnce();
+      await first.close();
+      return;
+    }
+    await catchUp;
     await first.close();
     const assertRetained = (lead: Lead | null) => {
       expect(lead?.reportDeliveries).toMatchObject([{ reportId, text }]);
@@ -1858,7 +2140,7 @@ it.each([
       await transfer.check({ sessionId, requestId: reportId }, reportId, deviceId, false, batch),
     ).toBe(settled ? "delivered" : "unknown");
     expect(control).toHaveBeenCalledTimes(calls);
-    if (!settled) {
+    if (!settled && variant !== "predecessor changed" && variant !== "after verified reply") {
       const read = openManagedLedger(root)!;
       try {
         const row = read

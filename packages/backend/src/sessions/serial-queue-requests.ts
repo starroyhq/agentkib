@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { REMOTE_CONTROL_OUTCOMES, type RemoteErrorCode } from "@agentkib/runtime-protocol";
 import { validClaudeDeviceId } from "./managed-control-device";
+
+export const serialQueuePrefix = "serial-session-queue:";
 
 const operations = [
   "queue-add",
@@ -52,6 +55,14 @@ export const controlRequest = z
     ({ operation, queuedSubmissionIds }) =>
       (operation === "queue-reorder") === (queuedSubmissionIds !== undefined),
   );
+
+export function serialQueueKey(
+  sessionId: string,
+  { agent, workspaceId, nativeId }: { agent: string; workspaceId: string; nativeId: string },
+) {
+  const identity = createHash("sha256").update(JSON.stringify([agent, workspaceId, nativeId]));
+  return `${serialQueuePrefix}${sessionId}:${identity.digest("hex")}`;
+}
 
 const scheduleTarget = {
   ...identifiers,

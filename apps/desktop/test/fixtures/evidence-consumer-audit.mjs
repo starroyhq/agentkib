@@ -36,7 +36,7 @@ export const consumerEdges = [
     "拒绝新提案。原项、原回执与已有约束一并保留。",
     agy,
     "queue lineage successor send / queue / healthy",
-    "queue lineage successor send / queue / wrong device",
+    "queue lineage successor send / reject twice / reclaim missing middle",
   ),
   edge(
     "queue.publish",

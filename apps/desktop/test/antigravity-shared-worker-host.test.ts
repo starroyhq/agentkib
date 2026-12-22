@@ -162,6 +162,7 @@ function fixture(
     | ((id: bigint, reply: (value: Record<string, unknown>) => void) => void)
     | undefined;
   let refuseNew = false;
+  let cliVersion = "1.5.27";
   let holdClose: ((release: () => void) => void) | undefined;
   let holdLoad: ((release: () => void) => void) | undefined;
   let storedReplyId: string | undefined;
@@ -261,7 +262,7 @@ function fixture(
                     id,
                     result: {
                       protocolVersion: 1n,
-                      agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+                      agentInfo: { name: "Antigravity ACP Server", version: cliVersion },
                       agentCapabilities: {
                         loadSession: true,
                         sessionCapabilities: { resume: {}, close: {} },
@@ -478,6 +479,9 @@ function fixture(
     store,
     duringResume(callback: (id: string) => void) {
       duringResume = callback;
+    },
+    setCliVersion: (version: string) => {
+      cliVersion = version;
     },
     holdResume() {
       const pending = Promise.withResolvers<(code: bigint | null, offset?: bigint) => void>();
@@ -4940,12 +4944,50 @@ it("does not publish a shared replacement whose repair settlement fails", async 
   ).toEqual([]);
 });
 
+it("keeps a committed repair unpublished if its binding changes at settlement", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  f.appendTrajectory(f.nativeId(sessionId));
+  f.duringResume(() => {
+    const db = openManagedLedger(f.data)!;
+    try {
+      db.exec(`CREATE TRIGGER synthetic_retirement_after_settlement
+        AFTER UPDATE OF state ON managed_antigravity_repairs_v1
+        WHEN NEW.state='settled' BEGIN
+          UPDATE managed_bindings SET retired_at=9999999999999
+          WHERE session_id=NEW.session_id;
+        END`);
+    } finally {
+      db.close();
+    }
+  });
+  f.publish.mockClear();
+  const start = f.writes.length;
+  expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+  });
+  expect(sharedSlotRows(f).repairs).toMatchObject([{ state: "settled" }]);
+  expect(f.binding(sessionId).status).toBe("retired");
+  expect(f.writes.slice(start).map(({ method }) => method)).toEqual([
+    "session/close",
+    "session/resume",
+    "session/set_config_option",
+    "session/set_config_option",
+  ]);
+  expect(
+    f.publish.mock.calls.filter(([id, type]) => id === sessionId && type === "snapshot"),
+  ).toEqual([]);
+});
+
 it.each([
   ["on-time login", -32000n, true],
   ["late login", -32000n, true],
   ["late unavailable", -32002n, true],
   ["adjacent code", -32001n, false],
   ["internal error", -32603n, false],
+  ["unverified refusal semantics", -32000n, false],
   ["wrong ID", -32000n, false],
   ["retired lease", -32000n, false],
   ["replaced database", -32000n, false],
@@ -4955,6 +4997,7 @@ it.each([
   "settles only the original confirmed repair refusal (%s)",
   async (shape, code, settled) => {
     const f = fixture();
+    if (shape === "unverified refusal semantics") f.setCliVersion("1.5.31");
     const { sessionId } = await f.create();
     const peer = (await f.create()).sessionId;
     await f.finishTurn(sessionId);

@@ -1060,7 +1060,7 @@ export function SessionComposer({
     !session.blocksOutcome?.(action) &&
     (action === "queue-add" ? queueAddReady : !compacting && steerReady);
   const followUpRequired = followUp || queueHeld || (serialQueue && !canSubmit);
-  const queueDraftPending = followUp && uploads.some(({ result, failed }) => !result && !failed);
+  const queueDraftBlocked = followUp && uploads.some(({ result }) => !result);
   const checkingFollowUp = followUpRequired && steerOffered && followUpPreference === undefined;
   const runningReady =
     !localCommandReady && followUpRequired && !checkingFollowUp && canFollowUp(runningAction);
@@ -1088,7 +1088,6 @@ export function SessionComposer({
   const stopping =
     !localCommandReady &&
     !runningReady &&
-    !queueDraftPending &&
     (stopAllowed || serialStopTarget || !!session.stopVisible);
   const sendTarget = !localCommandReady && followUpRequired ? runningAction : "send";
   useEffect(() => {
@@ -1181,7 +1180,8 @@ export function SessionComposer({
   });
   const showResuming = useDelayedBusy(resumingQueue);
   const standardPrimaryAction = renderComposerPrimaryAction({
-    stopping,
+    stopping: stopping && !queueDraftBlocked,
+    separateStop: queueDraftBlocked,
     writeLockLabel,
     showResumePrimary,
     stopAllowed,

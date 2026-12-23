@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.40.5
+
+### English
+
+- Fixed a delay when returning to the desktop window with a large Codex session catalog. Conversation history and the message composer recover sooner.
+- Codex now shows a consistent reason when a conversation action is unavailable, without exposing internal diagnostic details.
+- AgentKib now verifies that an Antigravity session comes from the default CLI store before reconnecting. Sessions remain read-only when their source cannot be verified.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0405).
+
+### 简体中文
+
+- 修复 Codex 会话较多时切回桌面窗口后，历史和消息输入长时间等待的问题。
+- 统一 Codex 会话操作不可用时的提示，去除其中的内部诊断细节。
+- 修复 Antigravity 接回时的来源核验。只有确认会话来自默认 CLI 会话库才会接回，无法核实来源时保留只读。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0405)。
+
+### 繁體中文
+
+- 修正 Codex 對話較多時，切回桌面視窗後歷史和訊息輸入長時間等待的問題。
+- 統一 Codex 對話操作無法使用時的提示，移除其中的內部診斷細節。
+- 修正 Antigravity 重新接管時的來源驗證。確認對話來自預設 CLI 對話資料庫後才會重新接管，無法驗證來源時維持唯讀。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0405)。
+
+### 日本語
+
+- Codex のセッションが多いとき、デスクトップウィンドウに戻ると履歴の表示やメッセージ入力が長時間待たされる問題を修正しました。
+- Codex のセッション操作を利用できない場合の案内を統一し、内部診断の詳細を取り除きました。
+- Antigravity のセッションを再取得する際に、既定の CLI セッションストアが保存元であることを確認するよう修正しました。保存元を確認できない場合は読み取り専用のままになります。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0405)をご覧ください。
+
 ## 0.40.4
 
 ### English

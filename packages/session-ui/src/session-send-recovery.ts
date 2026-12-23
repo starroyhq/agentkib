@@ -10,7 +10,6 @@ import {
   matchesAcceptedSend,
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
-  type Approval,
   type SessionActionResult,
   type ControlReceipt,
   sessionTurnInProgress,
@@ -130,22 +129,6 @@ export async function explainRefusedStructuredSend({
     : queue?.structuredInput;
   if (input.attachmentIds?.length && !acceptsAttachments && !queue?.structuredInput)
     return textOnly;
-}
-
-export function matchesManagedClaudeApproval(previous: Live, next: Live, approval: Approval) {
-  return (
-    next.sessionId === previous.sessionId &&
-    next.executionMode === "claude-managed" &&
-    next.executionLocation === "agentkib" &&
-    next.runtimeBootId === previous.runtimeBootId &&
-    next.turnId === approval.turnId &&
-    (next.status === "waiting-approval" || next.status === "waiting-input") &&
-    (next.execution == null || next.execution.owner === "agentkib") &&
-    !next.ownershipReason &&
-    !next.reconciliation &&
-    !next.cancelling &&
-    next.approvals?.some((item) => JSON.stringify(item) === JSON.stringify(approval))
-  );
 }
 
 /** Keep the observed revision from the click and anchor the preview at handoff. */

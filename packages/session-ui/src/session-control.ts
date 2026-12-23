@@ -52,6 +52,7 @@ import {
 import {
   hostAdmitsManagedSend,
   isUnexecutedStaleControl,
+  matchesManagedClaudeApproval,
   sameModelSendState,
   sessionControlAvailability,
   sessionStopCapabilityAllows,
@@ -71,7 +72,6 @@ import type {
 import {
   assertAcceptedSend,
   explainRefusedStructuredSend,
-  matchesManagedClaudeApproval,
   needsAttachmentUpload,
   isHostQueuedSend,
   type SendAcknowledgement,

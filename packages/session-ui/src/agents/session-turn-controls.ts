@@ -12,6 +12,8 @@ import {
 import { claudeTurnControls, isLegacyClaudeFollower } from "./claude-code/turn-controls";
 import { dshTurnControls } from "./deepseek-harness/turn-controls";
 
+export { matchesManagedClaudeApproval } from "./claude-code/turn-controls";
+
 export function isUnexecutedStaleControl(error: unknown, hostAdmission: boolean) {
   return (
     error instanceof ApiError &&

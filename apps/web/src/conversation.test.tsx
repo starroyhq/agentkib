@@ -1220,6 +1220,26 @@ describe("direct send draft", () => {
     expect(f.bridge.uploadAttachment).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps the submitted draft cleared after a late accepted receipt", async () => {
+    const f = await openImageDraft();
+    await act(async () => f.reply.reject(new TypeError("connection closed")));
+    expect(readPending(f.scope)).toMatchObject([{ requestId: f.requestId }]);
+    f.receipts.mockResolvedValue({
+      found: true,
+      requestId: f.requestId,
+      sessionId: "first",
+      operation: "send",
+      status: "accepted",
+      completionObserved: false,
+      ack: { accepted: true, requestId: f.requestId, sessionId: "first" },
+    });
+    await act(async () => publishSessionInvalidation(f.client, "first", ["receipts"]));
+    expect(readPending(f.scope)).toEqual([]);
+    expect(f.input).toHaveValue("");
+    for (const name of f.ids) expect(f.chip(name)).toBeNull();
+    expect(f.writes).toHaveLength(1);
+  });
+
   it("offers recovery without replacing a newer draft", async () => {
     const f = await openImageDraft();
     await act(async () => f.reply.reject(new TypeError("connection closed")));

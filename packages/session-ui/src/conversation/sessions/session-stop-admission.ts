@@ -39,7 +39,10 @@ export function guardedStopAdmission(
   blocked: () => boolean,
 ): SessionStopAdmission {
   return {
-    capture: (live, entries) => (blocked() ? undefined : admission.capture(live, entries)),
+    capture(live, entries) {
+      const ticket = blocked() ? undefined : admission.capture(live, entries);
+      return ticket && { ...ticket, begin: (requestId) => !blocked() && ticket.begin(requestId) };
+    },
     refuse: admission.refuse,
   };
 }

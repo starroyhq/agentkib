@@ -270,7 +270,6 @@ export function useSessionController<Words extends ControllerWords>(
     publishHistoryReferences(references);
   }, []);
   useHistoryReferenceValidity();
-  const [capabilitiesEpoch, setCapabilitiesEpoch] = useState(0);
   const [client] = useState(
     () => providedClient ?? new WebClient(undefined, connection ?? legacyOrigin),
   );
@@ -382,12 +381,15 @@ export function useSessionController<Words extends ControllerWords>(
   );
   const current = sessions.find((s) => s.id === selected);
   const selectedAgent = current?.agent;
+  const turnProvider = sessionProviderDeclaration(selectedAgent);
   const {
     capabilityView,
     capabilityScope,
     verifyCapabilities,
     clearCapabilities,
     verifiedCapabilities,
+    invalidateCapabilities,
+    canUseVerifiedStop,
   } = useSessionCapabilities({
     client,
     selected,
@@ -395,7 +397,6 @@ export function useSessionController<Words extends ControllerWords>(
     workspaceId: current?.workspace_id,
     access,
     live,
-    epoch: capabilitiesEpoch,
     revisionBound: !!sessionDegradationMemory(client).parked(current)?.refusal,
   });
   const { capabilities } = capabilityView;
@@ -1213,7 +1214,7 @@ export function useSessionController<Words extends ControllerWords>(
       if (manual) {
         setPairingError(undefined);
         retryCatalogObservation.current?.();
-        setCapabilitiesEpoch((value) => value + 1);
+        invalidateCapabilities();
       }
       let g = generation.current;
       const epoch = ++readinessEpoch.current;
@@ -1854,9 +1855,9 @@ export function useSessionController<Words extends ControllerWords>(
         }
         if (id && id !== selection.current) return;
         if (domains.some((domain) => ["capabilities", "settings", "ownership"].includes(domain)))
-          setCapabilitiesEpoch((value) => value + 1);
+          invalidateCapabilities();
       }),
-    [client, checkPendingOutcomes, fail, reconcilePending],
+    [client, checkPendingOutcomes, fail, invalidateCapabilities, reconcilePending],
   );
   const streamReconnecting = useSessionLive({
     surface,
@@ -2417,7 +2418,7 @@ export function useSessionController<Words extends ControllerWords>(
         await readBack();
         if (!stillCurrent()) return;
         rememberModelSettingsRead(committedModel, written, liveValue.current);
-        if (!desktop) setCapabilitiesEpoch((value) => value + 1);
+        if (!desktop) invalidateCapabilities();
         return outcome.status === "accepted" ? outcome.result : undefined;
       } catch (error) {
         if (!desktop) throw error;
@@ -2621,7 +2622,10 @@ export function useSessionController<Words extends ControllerWords>(
     settingsRevisionForSend(committedModel.current, liveValue.current, generation.current);
   const stopWrite = stopAdmissionModel.guardedStopAdmission(
     stopAdmission,
-    () => blocksOutcome(selected, "stop") || hasWriteRefusal("stop"),
+    () =>
+      isSettingsWriteActive(selected) ||
+      !!controlReconciliationPending.current ||
+      !canUseVerifiedStop(),
   );
   const control = createSessionControl({
     ...sendDraftContext,
@@ -2802,7 +2806,6 @@ export function useSessionController<Words extends ControllerWords>(
       if (forkNavigation.current === intent) forkNavigation.current = undefined;
     }
   }
-  const turnProvider = sessionProviderDeclaration(current?.agent);
   const currentWorkspace = workspaces?.find((w) => w.id === current?.workspace_id);
   const currentTitle = displaySessionTitle(current?.title, t.untitled);
   const formatCatalogTime = (value?: string | null) =>
@@ -2822,7 +2825,14 @@ export function useSessionController<Words extends ControllerWords>(
     : selectedSettingsNotice?.status === "writing";
   const modelWriting = selectedSettingsFeedback?.modelDraftWrite === true;
   const { canSend, canStop } = turnControls.sessionControlAvailability({
-    ...turnControls.sessionTurnReadiness(access, live, controlReady, online, busyMutation),
+    ...turnControls.sessionTurnReadiness(
+      access,
+      live,
+      controlReady,
+      online,
+      busyMutation,
+      !!stopWrite.capture(live, durablePending.current),
+    ),
     access,
     live,
     capabilities,

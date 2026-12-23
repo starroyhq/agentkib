@@ -78,15 +78,6 @@ export function validateManagedModelSelection(
     throw new Error("unsupported-service-tier");
 }
 
-export function codexCanSetNextTurn(status: unknown): boolean {
-  return (
-    status === "idle" ||
-    status === "running" ||
-    status === "awaiting-approval" ||
-    status === "waiting-input"
-  );
-}
-
 export function changesCodexModel(request: SettingsControl): boolean {
   return (
     request.model !== undefined ||

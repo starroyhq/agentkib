@@ -14,6 +14,10 @@ import { canonicalize, lexicalPathIdentity, pathIdentity } from "../paths";
 import { rereadBoundedNativeHistory } from "./native-history-fields";
 import type { CodexNativePolicy } from "./native-history-policy";
 import {
+  assertReadDeliveryDirectoryRelations,
+  type ReadDeliveryDirectoryRelation,
+} from "./read-delivery-directory-relations";
+import {
   captureNativeHistoryPaths,
   nativeHistoryPathsCurrent,
   type NativeHistoryPaths,
@@ -47,6 +51,7 @@ type RolloutProof = {
 export type ReadDeliveryHistory = {
   readonly index: IndexProof;
   readonly alternateFiles: ReadDeliveryExecutables;
+  readonly directoryRelations?: readonly ReadDeliveryDirectoryRelation[];
   readonly rollout?: RolloutProof;
 };
 
@@ -173,6 +178,7 @@ export function assertReadDeliveryHistory(proof: ReadDeliveryHistory): void {
     const index = observeReadDeliveryHistoryIndex(proof.index.home);
     if (JSON.stringify(index.files) !== JSON.stringify(proof.index.files)) throw unavailable();
     assertReadDeliveryExecutables(proof.alternateFiles);
+    if (proof.directoryRelations) assertReadDeliveryDirectoryRelations(proof.directoryRelations);
     if (proof.rollout) verifyRollout(proof.rollout);
   } catch {
     throw unavailable();

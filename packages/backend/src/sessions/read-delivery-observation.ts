@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { CapabilityReadClaim } from "./read-delivery-capability";
 import type { QueueReadWitness } from "./queue-read-world";
 import type { ReadDeliveryDatabase } from "./read-delivery-database";
+import type { ReadDeliveryDirectoryRelation } from "./read-delivery-directory-relations";
 import type { ReadDeliveryHistory } from "./read-delivery-history";
 import type { ReadDeliveryLease } from "./read-delivery-lease";
 import {
@@ -21,9 +23,13 @@ type ExternalReadEvidence<T> = { proof: T; current: () => boolean };
 
 export type ReadDeliveryObservation = {
   witness?: QueueReadWitness;
+  capability?: CapabilityReadClaim;
+  capabilityRequired?: true;
+  collectionDeadline?: number;
   required?: true;
   scope?: { sessionId: string; workspaceId: string };
   directories?: Map<ReadDeliveryDirectory["role"], ReadDeliveryDirectory>;
+  directoryRelations?: ExternalReadEvidence<readonly ReadDeliveryDirectoryRelation[]>;
   storage?: readonly ReadDeliveryDatabase[];
   kind?: ReadDeliverySourceKind;
   executables?: ExternalReadEvidence<ReadDeliveryExecutables>;
@@ -50,9 +56,11 @@ export function closeOrTransferQueueRead(witness: QueueReadWitness): void {
   else observation.witness = witness;
 }
 
-export function requireReadDeliveryObservation(): void {
+export function requireReadDeliveryObservation(kind?: "capabilities"): void {
   const observation = readDeliveryObservation.getStore();
-  if (observation) observation.required = true;
+  if (!observation) return;
+  observation.required = true;
+  if (kind === "capabilities") observation.capabilityRequired = true;
 }
 
 export function captureReadDeliveryScope(sessionId: string, workspaceId: string): void {
@@ -74,6 +82,19 @@ export function captureReadDeliveryDirectories(...directories: ReadDeliveryDirec
     else if (previous.entry !== directory.entry || !sameReadDeliveryDirectory(previous, directory))
       throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
   }
+}
+
+export function originalReadDeliveryDirectory(role: ReadDeliveryDirectory["role"]) {
+  return readDeliveryObservation.getStore()?.directories?.get(role);
+}
+
+export function captureReadDeliveryDirectoryRelations(
+  evidence: NonNullable<ReadDeliveryObservation["directoryRelations"]>,
+): void {
+  const observation = readDeliveryObservation.getStore();
+  if (!observation) return;
+  if (observation.directoryRelations) throw executableEvidenceUnavailable();
+  observation.directoryRelations = evidence;
 }
 
 export function captureReadDeliveryStorage(storage: readonly ReadDeliveryDatabase[]): void {
@@ -176,13 +197,19 @@ export function captureReadDeliveryDeadline(until: number, blocked: boolean): vo
   observation.deadline = { until, blocked };
 }
 
-export function readDeliveryObservationCurrent(observation: ReadDeliveryObservation): boolean {
+export function readDeliveryObservationCurrent(
+  observation: ReadDeliveryObservation,
+  retainedOnly = false,
+): boolean {
   return (
-    observation.witness?.current() === true &&
+    (retainedOnly && observation.capability
+      ? observation.witness?.retained()
+      : observation.witness?.current()) === true &&
     observation.executables?.current() !== false &&
     observation.credentials?.current() !== false &&
     observation.deleteProtection?.current() !== false &&
     observation.history?.current() !== false &&
+    observation.directoryRelations?.current() !== false &&
     observation.settings?.current() !== false
   );
 }
@@ -203,6 +230,9 @@ export function readDeliverySource(
       ...(observation.settings && { settingsFiles: observation.settings.proof }),
       ...(observation.credentials?.proof && { credentialFiles: observation.credentials.proof }),
       ...(observation.history?.proof && { nativeHistory: observation.history.proof }),
+      ...(observation.directoryRelations && {
+        directoryRelations: observation.directoryRelations.proof,
+      }),
       ...(observation.deleteProtection?.aliasHistory && {
         aliasHistory: observation.deleteProtection.aliasHistory,
       }),

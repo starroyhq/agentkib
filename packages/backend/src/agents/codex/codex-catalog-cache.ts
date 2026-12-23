@@ -1,6 +1,8 @@
 import { statSync } from "node:fs";
 import { codexCredentialVersion } from "./codex-send-auth";
 
+type LoadCatalog<T> = (observed: (value: T) => void) => Promise<T>;
+
 /**
  * The last model catalog Codex returned, per CLI build, login file version and directory.
  *
@@ -36,8 +38,8 @@ export class CodexCatalogCache<T> {
 
   read(
     key: string,
-    load: () => Promise<T>,
-    publish?: (store: () => void) => Promise<void> | undefined,
+    load: LoadCatalog<T>,
+    publish?: (store: () => void, value: T) => Promise<void> | undefined,
   ): Promise<T> {
     const entry = this.#entries.get(key);
     if (!entry) return this.#load(key, load, publish);
@@ -51,37 +53,66 @@ export class CodexCatalogCache<T> {
     return Promise.resolve(entry.value);
   }
 
+  /** A control preflight waits its turn and always makes a new native request. */
+  refresh(
+    key: string,
+    load: LoadCatalog<T>,
+    publish: (store: () => void, value: T) => Promise<void> | undefined,
+  ): Promise<T> {
+    return this.#load(key, load, publish, true);
+  }
+
   clear(): void {
     this.#entries.clear();
   }
 
   #load(
     key: string,
-    load: () => Promise<T>,
-    publish: ((store: () => void) => Promise<void> | undefined) | undefined,
+    load: LoadCatalog<T>,
+    publish: ((store: () => void, value: T) => Promise<void> | undefined) | undefined,
+    force = false,
   ): Promise<T> {
     const running = this.#loading.get(key);
-    if (running) return running;
-    const pending = Promise.resolve()
-      .then(() => this.#readWithSlot(load))
-      .then((value) => {
-        const store = () => {
-          this.#entries.delete(key);
-          this.#entries.set(key, { value, at: this.now() });
-          while (this.#entries.size > this.maxEntries) {
-            const oldest = this.#entries.keys().next().value;
-            if (oldest === undefined) break;
-            this.#entries.delete(oldest);
-          }
-        };
-        if (!publish) {
-          store();
-          return value;
+    if (running && !force) return running;
+    // Queue a forced read behind the current load and publication, including a failed load.
+    const ready = running
+      ? running.then(
+          () => {},
+          () => {},
+        )
+      : Promise.resolve();
+    const settle = (value: T) => {
+      const store = () => {
+        this.#entries.delete(key);
+        this.#entries.set(key, { value, at: this.now() });
+        while (this.#entries.size > this.maxEntries) {
+          const oldest = this.#entries.keys().next().value;
+          if (oldest === undefined) break;
+          this.#entries.delete(oldest);
         }
-        const pending = publish(store);
-        return pending ? pending.then(() => value) : value;
-      })
-      .finally(() => this.#loading.delete(key));
+      };
+      if (!publish) store();
+      return Promise.resolve(publish?.(store, value)).then(() => value);
+    };
+    let observation: Promise<T> | undefined;
+    const observe = (value: T) => {
+      // A native observation can be conclusive before process cleanup.
+      // The next forced load still waits for both cleanup and publication.
+      observation ??= settle(value);
+      void observation.catch(() => {});
+    };
+    const pending = ready
+      .then(() => this.#readWithSlot(() => load(observe)))
+      .then(
+        (value) => observation ?? settle(value),
+        (error: unknown) => {
+          if (observation) return observation;
+          throw error;
+        },
+      )
+      .finally(() => {
+        if (this.#loading.get(key) === pending) this.#loading.delete(key);
+      });
     this.#loading.set(key, pending);
     return pending;
   }

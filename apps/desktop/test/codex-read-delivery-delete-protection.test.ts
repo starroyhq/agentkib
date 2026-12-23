@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
@@ -291,6 +291,48 @@ it("retires native selector and rollout header proof before PREPARE", async () =
     native.close();
   }
   expect((await f.prepare(recovered)).error).toBeDefined();
+});
+
+it("retires a native alias directory comparison without a selector or transcript edit", async () => {
+  const f = await runtime();
+  const entry = join(f.root, "fixture-alias-cwd");
+  const other = join(f.root, "fixture-other-cwd");
+  const linkKind = process.platform === "win32" ? "junction" : "dir";
+  mkdirSync(other);
+  symlinkSync(f.workspace, entry, linkKind);
+  const native = new DatabaseSync(join(f.home, "state_5.sqlite"));
+  try {
+    expect(native.prepare("UPDATE threads SET cwd=?").run(entry).changes).toBe(1);
+  } finally {
+    native.close();
+  }
+  const reply = candidate(await f.read());
+  expect(reply.candidate?.deleteProof?.decision).toBe("independent");
+  expect(reply.candidate?.source?.aliasHistory?.directoryRelations).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        relation: "native-alias-cwd-agreement",
+        right: expect.objectContaining({ entry }),
+        matches: true,
+      }),
+    ]),
+  );
+  const ticket = await f.prepare(reply);
+  expect(ticket.error).toBeUndefined();
+  rmSync(entry);
+  symlinkSync(other, entry, linkKind);
+  const handoff = vi.fn();
+  expect(() =>
+    handoffReadDelivery(
+      f.root,
+      reply.candidate!,
+      ticket.result as ReadDeliveryTicket,
+      f.binding,
+      () => {},
+      handoff,
+    ),
+  ).toThrow();
+  expect(handoff).not.toHaveBeenCalled();
 });
 
 it("rechecks a second native alias after spending the ticket and before handing off", async () => {

@@ -343,10 +343,16 @@ export class SessionReaders {
     sessionId: string,
     nativeId: string,
     workspace: string,
+    containsDirectory?: (left: string, right: string) => boolean,
   ): SubagentParent {
     const identity = this.verifiedCodexControlDirectory(nativeId);
     const root = canonicalize(workspace);
-    if (!identity || !within(canonicalize(identity.cwd), root))
+    if (
+      !identity ||
+      !(containsDirectory
+        ? containsDirectory(workspace, identity.cwd)
+        : within(canonicalize(identity.cwd), root))
+    )
       throw new Error("session-workspace-mismatch");
     const source = this.#codex
       .list(null, { nativeRef: nativeId })
@@ -424,8 +430,11 @@ export class SessionReaders {
     nativeRefs: Iterable<string>,
     rolloutHome: string,
     onTranscript?: (recorded: string, transcript: string) => void,
+    sameDirectory?: (left: string, right: string) => boolean,
   ) {
-    return this.#codex.verifiedIndexedIdentities(nativeRefs, rolloutHome, onTranscript);
+    return sameDirectory
+      ? this.#codex.verifiedIndexedIdentities(nativeRefs, rolloutHome, onTranscript, sameDirectory)
+      : this.#codex.verifiedIndexedIdentities(nativeRefs, rolloutHome, onTranscript);
   }
   verifiedCodexResumeIdentity(nativeRef: string): { id: string; cwd: string } | undefined {
     if (!this.#codex.verifiedControlIds([nativeRef]).has(nativeRef.toLowerCase())) return;

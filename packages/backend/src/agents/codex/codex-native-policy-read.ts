@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { SessionReaders } from "../../session-readers";
 import { ReadDeliveryError } from "../../sessions/read-delivery-coordination";
+import { beginReadDeliveryDirectoryRelations } from "../../sessions/read-delivery-directory-relations";
 import { observeReadDeliveryExecutables } from "../../sessions/read-delivery-executable";
 import {
   observeExactReadDeliveryRollout,
@@ -53,12 +54,17 @@ export class CodexNativePolicyReader {
       return;
 
     const observe = readDeliveryObservation.getStore() !== undefined;
+    let current = this.#decisions.get(record.id)?.deref();
+    const track = observe || current !== undefined;
+    if (observe && this.workspaceResume.attachmentPending(record.id)) throw unavailable();
     const confirmed = record.snapshot?.confirmedTurnPolicy;
     const needsVersion = Boolean(confirmed || this.workspaceResume.hasAttachment(record.id));
-    const version = needsVersion ? this.#version(record) : undefined;
+    const directories = needsVersion && track ? beginReadDeliveryDirectoryRelations() : undefined;
+    const version = needsVersion ? this.#version(record, observe, directories) : undefined;
     let policy: CodexNativePolicy | undefined;
     let proof: ReadDeliveryHistory | undefined;
     const attached = this.workspaceResume.holds(record, version?.value);
+    if (observe && this.workspaceResume.attachmentPending(record.id)) throw unavailable();
     const exact = attached
       ? "workspace-write-on-request"
       : confirmed !== null &&
@@ -85,16 +91,30 @@ export class CodexNativePolicyReader {
         };
       }
     } else if (this.sessions.codexHistoricalSettings) {
-      const history = this.sessions.codexHistoricalSettings(
-        record.native_id,
-        record.workspace,
-        observe ? (observed) => (proof = observed) : undefined,
-      );
-      policy = history ? history.nativePolicy : unconfirmedCodexNativePolicy;
+      try {
+        const history = this.sessions.codexHistoricalSettings(
+          record.native_id,
+          record.workspace,
+          track ? (observed) => (proof = observed) : undefined,
+        );
+        policy = history ? history.nativePolicy : unconfirmedCodexNativePolicy;
+      } catch (error) {
+        if (observe) throw error;
+        policy = unconfirmedCodexNativePolicy;
+      }
     }
 
-    const fingerprint = JSON.stringify([record.native_id, record.workspace_id, policy ?? null]);
-    let current = this.#decisions.get(record.id)?.deref();
+    const directoryRelations = [
+      ...(directories?.proof() ?? []),
+      ...(proof?.directoryRelations ?? []),
+    ];
+    if (proof && directories) proof = { ...proof, directoryRelations };
+    const fingerprint = JSON.stringify([
+      record.native_id,
+      record.workspace_id,
+      policy ?? null,
+      directoryRelations,
+    ]);
     if (!current && observe) {
       current = { fingerprint, latest: fingerprint, generation: Symbol() };
       const reference = new WeakRef(current);
@@ -111,6 +131,7 @@ export class CodexNativePolicyReader {
         proof,
         current: () =>
           !decision.pending &&
+          !this.workspaceResume.attachmentPending(record.id) &&
           this.#decisions.get(record.id)?.deref() === decision &&
           generation === decision.generation &&
           fingerprint === decision.fingerprint,
@@ -121,19 +142,26 @@ export class CodexNativePolicyReader {
 
   attachmentChanged(id: string): void {
     const current = this.#decisions.get(id)?.deref();
-    if (current) this.#publish(current);
+    if (current) current.generation = Symbol();
   }
 
-  #version(record: ManagedRecord) {
-    const index = readDeliveryObservation.getStore()
-      ? observeReadDeliveryHistoryIndex(this.sessions.codexHome())
-      : undefined;
+  #version(
+    record: ManagedRecord,
+    observe: boolean,
+    directories?: ReturnType<typeof beginReadDeliveryDirectoryRelations>,
+  ) {
+    const index = observe ? observeReadDeliveryHistoryIndex(this.sessions.codexHome()) : undefined;
     try {
-      const file = this.sessions.verifiedCodexSubagentParent(
-        record.id,
-        record.native_id!,
-        record.workspace,
-      ).transcript;
+      const parent = directories
+        ? this.sessions.verifiedCodexSubagentParent(
+            record.id,
+            record.native_id!,
+            record.workspace,
+            (left, right) =>
+              directories.compare("native-confirmation-in-workspace", left, right).matches,
+          )
+        : this.sessions.verifiedCodexSubagentParent(record.id, record.native_id!, record.workspace);
+      const file = parent.transcript;
       const value = codexRolloutVersion(record, file);
       return value ? { value, file, index } : undefined;
     } catch {

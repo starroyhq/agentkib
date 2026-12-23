@@ -1,10 +1,6 @@
 import type { SessionReaders } from "../../session-readers";
 import { observeCodexDeleteTarget } from "./codex-delete-protection";
-import {
-  HostReadRefusal,
-  REMOTE_CAPABILITIES,
-  REMOTE_ERROR_CODES,
-} from "@agentkib/runtime-protocol";
+import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import {
   captureReadDeliveryDirectories,
   setReadDeliverySourceKind,
@@ -26,48 +22,6 @@ import {
 import { assertResidentQueueBinding } from "./codex-native-queue-control";
 import { managedRecordInWorkspace, type ManagedRecord } from "./managed-records";
 import { assertOwnerWaitBinding, type CodexOwnerWait } from "./owner-wait";
-
-const coldOperations = [
-  "send",
-  "stop",
-  "approve",
-  "answer",
-  "resume",
-  "steer",
-  "queue-list",
-  "queue-add",
-  "queue-update",
-  "queue-delete",
-  "queue-reorder",
-  "queue-start",
-  "rename",
-  "archive",
-  "unarchive",
-  "fork",
-  "settings",
-  "settings-state",
-  "goal",
-  "goal-set",
-  "goal-pause",
-  "goal-resume",
-  "goal-clear",
-  "usage-limit-cancel",
-  "usage-limit-continue",
-  "resources",
-  "attachments",
-  "worktree-create",
-  "branch-switch",
-  "usage",
-  "terminals-clean",
-];
-
-type Features = Record<string, { available: boolean; reason?: string }>;
-
-export function coldCodexFeatures(reason: string): Features {
-  return Object.fromEntries(
-    coldOperations.map((operation) => [operation, { available: false, reason }]),
-  );
-}
 
 type QueueHost = { dataDir: string; store: BackendStore };
 
@@ -342,58 +296,4 @@ export function captureCodexQueueCapabilities(
       return refusal;
     },
   };
-}
-
-const queueDependentCapabilities = [
-  "queue",
-  "queue-list",
-  "queue-add",
-  "queue-update",
-  "queue-delete",
-  "queue-reorder",
-  "queue-start",
-  "queue-pause",
-  "queue-resume",
-  "queue-steer",
-  REMOTE_CAPABILITIES.session.stopPausesQueue,
-];
-
-export function restrictCodexQueueFeatures(
-  features: Record<string, unknown>,
-  refusal: HostReadRefusal,
-  sendDependsOnWaiting = false,
-): void {
-  const unavailable = { available: false, reason: refusal.refusal.code };
-  for (const operation of queueDependentCapabilities)
-    if (operation in features) features[operation] = unavailable;
-  if (sendDependsOnWaiting) features.send = unavailable;
-}
-
-const unavailableFollowerOperations = [
-  "answer",
-  "resume",
-  "steer",
-  "queue-list",
-  "queue-add",
-  "queue-update",
-  "queue-delete",
-  "queue-reorder",
-  "queue-start",
-  "archive",
-  "unarchive",
-  "goal-set",
-  "goal-pause",
-  "goal-resume",
-  "goal-clear",
-  "worktree-create",
-  "branch-switch",
-  "terminals-clean",
-  "compact",
-];
-
-export function followerUnavailableFeatures() {
-  return unavailableFollowerOperations.map(
-    (operation) =>
-      [operation, { available: false, reason: "follower-operation-unverified" }] as const,
-  );
 }

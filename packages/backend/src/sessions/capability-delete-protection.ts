@@ -103,7 +103,7 @@ export async function queryWithDeleteProtection(
       decision,
       current: () => roles.current() && orchestration() === service,
       close: roles.close,
-      ...(decision === "independent" && aliasHistory && { aliasHistory }),
+      ...(aliasHistory && { aliasHistory }),
     });
     transferred = true;
     return result;

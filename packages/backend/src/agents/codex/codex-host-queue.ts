@@ -129,16 +129,14 @@ export class CodexHostQueue {
     };
   }
 
-  addCapabilities(
-    features: Record<string, unknown>,
-    id: string,
-    live: Record<string, unknown>,
-    controls: boolean,
-  ): void {
-    if (live.ownershipReason !== "codex-owner-busy" && this.serial.scope(id))
-      Object.assign(features, this.serial.features(id, live, controls));
-    if (this.observe(id)?.work?.length)
-      features.release = { available: false, reason: REMOTE_ERROR_CODES.hostQueuePending };
+  capabilityObservation(id: string, live: Record<string, unknown>, controls: boolean) {
+    const features =
+      live.ownershipReason !== "codex-owner-busy" && this.serial.scope(id)
+        ? this.serial.features(id, live, controls)
+        : {};
+    return this.observe(id)?.work?.length
+      ? { ...features, release: { available: false, reason: REMOTE_ERROR_CODES.hostQueuePending } }
+      : features;
   }
 
   ownershipChanged(id: string): void {

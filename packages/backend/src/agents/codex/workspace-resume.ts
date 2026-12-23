@@ -39,11 +39,18 @@ export type WorkspaceResumeTicket = {
   expiresAt: number;
 };
 
+type AttachmentPublication = (id: string, change: () => void) => Promise<void> | void;
+type PendingAttachment = { version: string | undefined; settled: Promise<void> };
+
 export class CodexWorkspaceResumeTickets {
   readonly #pending = new Map<string, WorkspaceResumeTicket>();
   readonly #attached = new Map<string, string>();
 
-  constructor(private readonly onAttachmentChange?: (id: string) => void) {}
+  readonly #pendingAttachments = new Map<string, PendingAttachment>();
+
+  constructor(
+    private readonly publishAttachment: AttachmentPublication = (_, change) => change(),
+  ) {}
 
   issue(record: ManagedRecord, version: string, intent: string) {
     const now = Date.now();
@@ -81,11 +88,12 @@ export class CodexWorkspaceResumeTickets {
       throw new Error("stale-or-disabled-control");
   }
 
-  attached(id: string, version: string | undefined): void {
-    if (version && this.#attached.get(id) !== version) {
-      this.#attached.set(id, version);
-      this.onAttachmentChange?.(id);
-    }
+  attached(id: string, version: string | undefined): Promise<void> | void {
+    if (version) return this.#replaceAttachment(id, version);
+  }
+
+  attachmentPending(id: string): boolean {
+    return this.#pendingAttachments.has(id);
   }
 
   hasAttachment(id: string): boolean {
@@ -94,6 +102,7 @@ export class CodexWorkspaceResumeTickets {
 
   holds(record: ManagedRecord, version: string | undefined): boolean {
     const held = this.#attached.get(record.id);
+    if (!held) return false;
     if (record.released || !version || held !== version) {
       this.released(record.id);
       return false;
@@ -101,8 +110,25 @@ export class CodexWorkspaceResumeTickets {
     return true;
   }
 
-  released(id: string): void {
-    if (this.#attached.delete(id)) this.onAttachmentChange?.(id);
+  released(id: string): Promise<void> | void {
+    return this.#replaceAttachment(id, undefined);
+  }
+
+  #replaceAttachment(id: string, version: string | undefined): Promise<void> | void {
+    const pending = this.#pendingAttachments.get(id);
+    if (version === (pending ? pending.version : this.#attached.get(id))) return pending?.settled;
+    const update = this.publishAttachment(id, () => {
+      if (version) this.#attached.set(id, version);
+      else this.#attached.delete(id);
+    });
+    if (update) {
+      const settled = update.finally(() => {
+        if (this.#pendingAttachments.get(id)?.settled === settled)
+          this.#pendingAttachments.delete(id);
+      });
+      this.#pendingAttachments.set(id, { version, settled });
+      return settled;
+    }
   }
 }
 

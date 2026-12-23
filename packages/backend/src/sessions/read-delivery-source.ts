@@ -1,10 +1,15 @@
-import { statSync } from "node:fs";
 import path from "node:path";
 import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { canonicalize, lexicalPathIdentity } from "../paths";
+import { lexicalPathIdentity } from "../paths";
 import { assertReadDeliveryDatabase, type ReadDeliveryDatabase } from "./read-delivery-database";
 import { assertReadDeliveryHistory, type ReadDeliveryHistory } from "./read-delivery-history";
 import { assertReadDeliveryLease, type ReadDeliveryLease } from "./read-delivery-lease";
+import {
+  assertReadDeliveryDirectoryRelations,
+  sampleReadDeliveryDirectory,
+  type ReadDeliveryDirectoryRelation,
+  type ReadDeliveryDirectoryState,
+} from "./read-delivery-directory-relations";
 import {
   assertReadDeliveryExecutables,
   type ReadDeliveryExecutables,
@@ -20,9 +25,7 @@ const directoryRoles = [
   "native-confirmation",
 ] as const;
 type DirectoryRole = (typeof directoryRoles)[number];
-type DirectoryState =
-  | { readonly state: "directory"; readonly canonical: string; readonly identity: string }
-  | { readonly state: "absent" | "not-directory" | "unverifiable" | "probe-failed" };
+type DirectoryState = ReadDeliveryDirectoryState;
 export type ReadDeliveryDirectory = DirectoryState & {
   readonly role: DirectoryRole;
   readonly entry: string;
@@ -51,6 +54,7 @@ export type ReadDeliverySource = {
   readonly workspaceId: string;
   readonly kind: ReadDeliverySourceKind;
   readonly directories: readonly ReadDeliveryDirectory[];
+  readonly directoryRelations?: readonly ReadDeliveryDirectoryRelation[];
   readonly storage: readonly ReadDeliveryDatabase[];
   readonly executables?: ReadDeliveryExecutables;
   readonly settingsFiles?: ReadDeliveryExecutables;
@@ -65,23 +69,6 @@ function unavailable() {
   return new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
 }
 
-function sampleDirectory(entry: string): DirectoryState {
-  const physical = canonicalize(entry);
-  const info = statSync(physical, { bigint: true });
-  if (!info.isDirectory()) return { state: "not-directory" };
-  if (canonicalize(entry) !== physical) return { state: "unverifiable" };
-  return {
-    state: "directory",
-    canonical: physical,
-    identity: JSON.stringify([
-      physical,
-      String(info.dev),
-      String(info.ino),
-      String(info.birthtimeNs),
-    ]),
-  };
-}
-
 function readDirectory(
   role: DirectoryRole,
   entry: string,
@@ -91,7 +78,7 @@ function readDirectory(
 } {
   if (!path.isAbsolute(entry)) throw unavailable();
   try {
-    return { directory: { role, entry, ...sampleDirectory(entry) } };
+    return { directory: { role, entry, ...sampleReadDeliveryDirectory(entry) } };
   } catch (error) {
     const code = error instanceof Error && "code" in error ? error.code : undefined;
     if (code === "ENOENT" || code === "ENOTDIR")
@@ -216,6 +203,10 @@ export function assertReadDeliverySource(
       throw unavailable();
   }
   if (source.directories.length > directoryRoles.length) throw unavailable();
+  if (source.directoryRelations !== undefined) {
+    if (target && target.role !== "capabilities") throw unavailable();
+    assertReadDeliveryDirectoryRelations(source.directoryRelations);
+  }
   const observed = new Map<DirectoryRole, ReadDeliveryDirectory>();
   for (const directory of source.directories) {
     if (!directory || !directoryRoles.includes(directory.role) || observed.has(directory.role))

@@ -789,7 +789,7 @@ export class WebReadRequests {
       const provider = this.#sessionProviderForSession(request.sessionId);
       if (!provider) throw new Error("unsupported-session-provider");
       if (request.operation === "capabilities" && provider === this.#codex)
-        requireReadDeliveryObservation();
+        requireReadDeliveryObservation("capabilities");
       const result = await provider.query(request);
       if (
         request.operation !== "capabilities" ||

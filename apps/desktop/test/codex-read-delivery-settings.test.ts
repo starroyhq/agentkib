@@ -1,145 +1,22 @@
 // @vitest-environment node
-import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { CodexCatalogCache } from "../../../packages/backend/src/agents/codex/codex-catalog-cache";
+import { CodexFollowerSettingsEvidence } from "../../../packages/backend/src/agents/codex/codex-follower-settings-evidence";
 import {
-  CODEX_FOLLOWER_READ_MODEL_SETTINGS,
-  CodexFollowerConnection,
-} from "../../../packages/backend/src/agents/codex/codex-follower-connection";
-import { saveManagedRecord } from "../../../packages/backend/src/managed-ledger";
-import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
-import { cleanups, fixture, nativeId } from "./fixtures/codex-auto-continue";
+  readDeliveryObservation,
+  type ReadDeliveryObservation,
+} from "../../../packages/backend/src/sessions/read-delivery-observation";
+import { settingsFixture, supportedModel } from "./fixtures/codex-follower-settings";
 import { withDestination } from "./fixtures/codex-read-delivery-destination";
 
-const supportedModel = { model: "model-a", isDefault: true };
 const liveSettings = (available: boolean) => ({
   status: 200,
   body: { executionMode: "codex-follower", features: { settings: { available } } },
 });
 const retired = { status: 409, body: { error: "session-unavailable" } };
-
-function settingsFixture() {
-  const realTime = Date.now;
-  let elapsed = 0;
-  const now = vi.spyOn(Date, "now").mockImplementation(() => realTime() + elapsed);
-  const f = fixture(true);
-  const executable = join(f.root, "tools", "Codex.app", "Contents", "Resources", "codex");
-  mkdirSync(dirname(executable), { recursive: true });
-  writeFileSync(executable, "catalog-program fixture");
-  chmodSync(executable, 0o700);
-  saveManagedRecord(f.root, {
-    id: f.summary.id,
-    title: f.summary.title,
-    cwd: f.workspace,
-    workspace: f.workspace,
-    workspace_id: f.summary.workspace_id,
-    home: f.home,
-    native_id: nativeId,
-    created_at: "2026-12-23T00:00:00.000Z",
-    adopted: true,
-    released: false,
-    archived: false,
-  });
-  const locks = join(f.home, "thread-writer-locks");
-  mkdirSync(locks);
-  cleanups.push(acquirePortableFileLease(join(locks, nativeId + ".lock")));
-  let effort = "low";
-  let provider = "openai";
-  let models: unknown = { data: [supportedModel] };
-  f.intercept((method) => {
-    if (method === "config/read") return { config: { model_provider: provider } };
-    if (method === "model/list") return models;
-  });
-  const snapshot = {
-    type: "broadcast",
-    sourceClientId: "fixture-owner",
-    method: "thread-stream-state-changed",
-    version: 11,
-    params: {
-      conversationId: nativeId,
-      hostId: "local",
-      change: {
-        type: "snapshot",
-        revision: 1,
-        conversationState: {
-          id: nativeId,
-          hostId: "local",
-          cwd: f.workspace,
-          requests: [],
-          threadRuntimeStatus: { type: "idle" },
-          latestModel: "model-a",
-          latestReasoningEffort: "low",
-          modelProvider: "openai",
-          turns: [],
-        },
-      },
-    },
-  };
-  let connected = true;
-  const frames: unknown[] = [];
-  f.follower.mockRestore();
-  vi.spyOn(CodexFollowerConnection, "supported").mockReturnValue(true);
-  vi.spyOn(CodexFollowerConnection, "connectInstalled").mockResolvedValue({
-    get connected() {
-      return connected;
-    },
-    endpoint: join(f.home, "ipc", "ipc.sock"),
-    clientId: "fixture-follower",
-    desktopVersion: "26.1121.1",
-    supportsThreadSettings: true,
-    settingsCatalogExecutable: executable,
-    get hasPendingMessages() {
-      return frames.length > 0;
-    },
-    async broadcast(_method: string, params: { following?: boolean }) {
-      if (params.following) frames.push(snapshot);
-    },
-    async request(method: string) {
-      return {
-        method,
-        handledByClientId: "fixture-owner",
-        result:
-          method === CODEX_FOLLOWER_READ_MODEL_SETTINGS
-            ? { settings: { model: "model-a", reasoningEffort: effort, modelProvider: "openai" } }
-            : {},
-      };
-    },
-    async receive() {
-      return frames.shift() ?? null;
-    },
-    onReadable() {
-      return () => {};
-    },
-    disconnect() {
-      connected = false;
-    },
-  } as unknown as CodexFollowerConnection);
-
-  return {
-    ...f,
-    executable,
-    setEffort(value: string) {
-      effort = value;
-    },
-    setCatalog(value: unknown, selectedProvider = "openai") {
-      provider = selectedProvider;
-      models = value;
-    },
-    advanceCatalogAge() {
-      elapsed += 301_000;
-    },
-    restoreClock() {
-      now.mockRestore();
-    },
-    current: () =>
-      f.web.managedQuery({
-        operation: "capabilities",
-        sessionId: f.summary.id,
-        experimentalEnabled: true,
-      }),
-  };
-}
 
 describe.each(["paired HTTP", "paired WebSocket", "desktop direct"] as const)(
   "protected follower settings via %s",
@@ -177,6 +54,95 @@ describe.each(["paired HTTP", "paired WebSocket", "desktop direct"] as const)(
           expect(await cap()).toEqual(retired);
           expect(action).toBeUndefined();
           expect(await cap()).toMatchObject(liveSettings(true));
+          expect(f.methods).not.toContain("turn/start");
+        },
+      );
+    });
+
+    it.each(
+      (["read", "prepare"] as const).flatMap((stage) =>
+        (["managed", "codex"] as const).flatMap((route) =>
+          (["empty", "provider-change", "removed-model", "temporarily-failed"] as const).map(
+            (change) => ({ stage, route, change }),
+          ),
+        ),
+      ),
+    )("shares forced catalog $change after $stage on $route", async ({ stage, route, change }) => {
+      const f = settingsFixture();
+      const selectable = { model: "model-b", isDefault: false };
+      f.setCatalog({ data: [supportedModel, selectable] });
+      const settingsState = () =>
+        f.web.sessionProviderSettingsState({
+          operation: "settings-state",
+          sessionId: f.summary.id,
+        });
+      const stillAvailable = change !== "empty" && change !== "provider-change";
+      let armed = false;
+      await withDestination(
+        f,
+        transport,
+        (when) => {
+          if (when !== stage || !armed) return;
+          armed = false;
+          return (async () => {
+            if (change === "temporarily-failed") f.setCatalog(new Error("fixture transient load"));
+            else
+              f.setCatalog(
+                { data: change === "empty" ? [] : [supportedModel] },
+                change === "provider-change" ? "other-provider" : "openai",
+              );
+            const prior = await f.live();
+            const form = await settingsState();
+            const rejection = await f.web.managedControl({
+              operation: "settings",
+              sessionId: f.summary.id,
+              requestId: randomUUID(),
+              deviceId: "fixture",
+              runtimeBootId: prior.runtimeBootId,
+              expectedRevision: prior.revision,
+              expectedSettingsScope: form.writeScope,
+              experimentalEnabled: true,
+              model: "model-b",
+            });
+            expect(rejection).toMatchObject({
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              ...(change !== "temporarily-failed" && {
+                reason:
+                  change === "provider-change"
+                    ? "follower-operation-unverified"
+                    : "unsupported-model",
+              }),
+            });
+            expect(f.methods.filter((method) => method === "model/list")).toHaveLength(2);
+          })();
+        },
+        async (read) => {
+          const cap = () => read("/" + route + "/capabilities?sessionId=" + f.summary.id);
+          expect(await cap()).toMatchObject(liveSettings(true));
+          expect(await settingsState()).toMatchObject({
+            models: [{ id: "model-a" }, { id: "model-b" }],
+          });
+          armed = true;
+          const held = await cap();
+          expect(armed).toBe(false);
+          if (stillAvailable) expect(held).toMatchObject(liveSettings(true));
+          else expect(held).toEqual(retired);
+          expect(await cap()).toMatchObject(liveSettings(stillAvailable));
+          const form = await settingsState();
+          if (stillAvailable)
+            expect(form).toMatchObject({
+              models:
+                change === "removed-model"
+                  ? [{ id: "model-a" }]
+                  : [{ id: "model-a" }, { id: "model-b" }],
+              settings: { writable: { model: true } },
+            });
+          else {
+            expect(form).not.toHaveProperty("models");
+            expect(form).toMatchObject({ settings: { writable: { model: { available: false } } } });
+          }
+          expect(f.methods.filter((method) => method === "model/list")).toHaveLength(2);
           expect(f.methods).not.toContain("turn/start");
         },
       );
@@ -228,6 +194,10 @@ it.each(["empty", "provider-change", "same", "failed"] as const)(
     const result = Promise.withResolvers<unknown>();
     const published = Promise.withResolvers<void>();
     const failed = Promise.withResolvers<void>();
+    const modelEntered = Promise.withResolvers<void>();
+    const finishModel = Promise.withResolvers<unknown>();
+    const duringModel = Promise.withResolvers<unknown>();
+    void finishModel.promise.catch(() => {});
     let refreshing = false;
     const readCatalog = CodexCatalogCache.prototype.read;
     vi.spyOn(CodexCatalogCache.prototype, "read").mockImplementation(
@@ -235,17 +205,17 @@ it.each(["empty", "provider-change", "same", "failed"] as const)(
         return readCatalog.call(
           this,
           key,
-          () =>
-            load().catch((error: unknown) => {
+          (observed) =>
+            load(observed).catch((error: unknown) => {
               if (refreshing) failed.resolve();
               throw error;
             }),
           publish &&
-            ((store) =>
+            ((store, value) =>
               publish(() => {
                 store();
                 if (refreshing) published.resolve();
-              })),
+              }, value)),
         );
       },
     );
@@ -260,6 +230,17 @@ it.each(["empty", "provider-change", "same", "failed"] as const)(
           if (outcome === "failed") {
             result.resolve(Promise.reject(new Error("fixture catalog refresh failed")));
             await failed.promise;
+          } else if (outcome === "provider-change") {
+            result.resolve({ config: { model_provider: version } });
+            await modelEntered.promise;
+            try {
+              duringModel.resolve(await f.current());
+            } finally {
+              finishModel.reject(new Error("fixture model load failed later"));
+              await failed.promise;
+              refreshing = false;
+            }
+            return;
           } else {
             result.resolve({ data: outcome === "empty" ? [] : [supportedModel] });
             await published.promise;
@@ -275,14 +256,26 @@ it.each(["empty", "provider-change", "same", "failed"] as const)(
         f.advanceCatalogAge();
         refreshing = true;
         f.intercept((method) => {
-          if (method === "config/read") return { config: { model_provider: version } };
+          if (method === "config/read") {
+            if (outcome !== "provider-change") return { config: { model_provider: version } };
+            entered.resolve();
+            return result.promise;
+          }
           if (method === "model/list") {
+            if (outcome === "provider-change") {
+              modelEntered.resolve();
+              return finishModel.promise;
+            }
             entered.resolve();
             return result.promise;
           }
         });
         const delivered = await cap();
         f.restoreClock();
+        if (outcome === "provider-change") {
+          // The config already contradicts the old capability while listing is still pending.
+          expect(await duringModel.promise).toMatchObject(liveSettings(false).body);
+        }
         const available = outcome === "same" || outcome === "failed";
         if (available) expect(delivered).toMatchObject(liveSettings(true));
         else expect(delivered).toEqual(retired);
@@ -342,4 +335,173 @@ it("retires a failed initial catalog after the first successful read", async () 
       expect(await cap()).toMatchObject(liveSettings(true));
     },
   );
+});
+
+it("serializes forced preflight after an in-flight same-key refresh and uses its own response", async () => {
+  const f = settingsFixture();
+  const selectable = { model: "model-b", isDefault: false };
+  f.setCatalog({ data: [supportedModel, selectable] });
+  expect(await f.current()).toMatchObject(liveSettings(true).body);
+  const form = await f.web.sessionProviderSettingsState({
+    operation: "settings-state",
+    sessionId: f.summary.id,
+  });
+  const live = await f.live();
+  const entered = Promise.withResolvers<void>();
+  const pendingResponse = Promise.withResolvers<unknown>();
+  const queued = Promise.withResolvers<void>();
+  const refresh = CodexCatalogCache.prototype.refresh;
+  vi.spyOn(CodexCatalogCache.prototype, "refresh").mockImplementation(
+    function (this: CodexCatalogCache<unknown>, key, load, publish) {
+      queued.resolve();
+      return refresh.call(this, key, load, publish);
+    },
+  );
+  f.advanceCatalogAge();
+  let samples = 0;
+  f.intercept((method) => {
+    if (method === "config/read") return { config: { model_provider: "openai" } };
+    if (method === "model/list") {
+      if (++samples === 1) {
+        entered.resolve();
+        return pendingResponse.promise;
+      }
+      return { data: [] };
+    }
+  });
+  try {
+    expect(await f.current()).toMatchObject(liveSettings(true).body);
+    await entered.promise;
+    const writing = f.web.managedControl({
+      operation: "settings",
+      sessionId: f.summary.id,
+      requestId: randomUUID(),
+      deviceId: "fixture",
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      expectedSettingsScope: form.writeScope,
+      experimentalEnabled: true,
+      model: "model-b",
+    });
+    await Promise.race([
+      queued.promise,
+      writing.then((result) => {
+        throw new Error(
+          `Forced preflight did not join the publish order: ${JSON.stringify(result)}`,
+        );
+      }),
+    ]);
+    expect(samples).toBe(1);
+    pendingResponse.resolve({ data: [supportedModel, selectable] });
+    expect(await writing).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "unsupported-model",
+    });
+    expect(samples).toBe(2);
+    expect(await f.current()).toMatchObject(liveSettings(false).body);
+    expect(f.methods).not.toContain("turn/start");
+  } finally {
+    pendingResponse.resolve({ data: [supportedModel] });
+    f.restoreClock();
+  }
+});
+
+it("retires every matching thread and preserves other keys and live evidence across catalog eviction", async () => {
+  const f = settingsFixture();
+  const input = {
+    executable: f.executable,
+    home: f.home,
+    cwd: f.workspace,
+    settings: { modelProvider: "openai" },
+  };
+  const lists = new Map<string, (typeof supportedModel)[]>();
+  const requestMany = vi.fn(async (_executable: string, cwd: string) => [
+    { config: { model_provider: "openai" } },
+    { data: lists.get(cwd) ?? [supportedModel] },
+  ]);
+  const catalog = new CodexFollowerSettingsEvidence(f.root, { requestMany });
+  const read = async (cwd: string, sessionId: string) => {
+    const observed: ReadDeliveryObservation = {};
+    const bridge = {
+      async readModelSettings(sample?: () => void) {
+        sample?.();
+        return { model: "model-a", effort: "low", modelProvider: "openai" };
+      },
+    };
+    const [, models] = await readDeliveryObservation.run(observed, () =>
+      catalog.capture(catalog.source({ ...input, cwd }), bridge, sessionId)(),
+    );
+    expect(observed.settings).toBeDefined();
+    return { models, current: () => observed.settings?.current() };
+  };
+  const other = join(f.root, "catalog-other");
+  mkdirSync(other);
+  const first = await read(input.cwd, "thread-one");
+  const second = await read(input.cwd, "thread-two");
+  const independent = await read(other, "another-source");
+  expect(requestMany).toHaveBeenCalledTimes(2);
+  expect(first.models).toMatchObject([{ id: "model-a" }]);
+  expect(second.models).toMatchObject([{ id: "model-a" }]);
+  for (let i = 0; i < 32; i++) {
+    const cwd = join(f.root, `catalog-evict-${i}`);
+    mkdirSync(cwd);
+    await catalog.refresh(catalog.source({ ...input, cwd }));
+  }
+  expect(first.current()).toBe(true);
+  expect(second.current()).toBe(true);
+  expect(independent.current()).toBe(true);
+  lists.set(input.cwd, []);
+  expect((await catalog.refresh(catalog.source(input))).models).toEqual([]);
+  expect(first.current()).toBe(false);
+  expect(second.current()).toBe(false);
+  expect(independent.current()).toBe(true);
+  const empty = await read(input.cwd, "thread-one");
+  expect(empty.models).toEqual([]);
+  expect(empty.current()).toBe(true);
+
+  lists.delete(input.cwd);
+  expect((await catalog.refresh(catalog.source(input))).models).toMatchObject([{ id: "model-a" }]);
+  expect(empty.current()).toBe(false);
+  expect(first.current()).toBe(false);
+  expect(second.current()).toBe(false);
+  expect(independent.current()).toBe(true);
+});
+
+it("discards a late refresh from a replaced source without poisoning a fresh physical generation", async () => {
+  const f = settingsFixture();
+  const input = {
+    executable: f.executable,
+    home: f.home,
+    cwd: f.workspace,
+    settings: { modelProvider: "openai" },
+  };
+  const blocked = Promise.withResolvers<void>();
+  const old = Promise.withResolvers<unknown[]>();
+  const healthy = [{ config: { model_provider: "openai" } }, { data: [supportedModel] }];
+  const server = { requestMany: vi.fn(async () => [...healthy]) };
+  const catalog = new CodexFollowerSettingsEvidence(f.root, server);
+  const first = catalog.source(input);
+  expect((await catalog.refresh(first)).models).toMatchObject([{ id: "model-a" }]);
+  server.requestMany.mockImplementationOnce(() => {
+    blocked.resolve();
+    return old.promise;
+  });
+  const late = catalog.refresh(first);
+  try {
+    await blocked.promise;
+    const config = join(f.home, "config.toml");
+    writeFileSync(config, "new source edition");
+    expect((await catalog.refresh(catalog.source(input))).models).toMatchObject([
+      { id: "model-a" },
+    ]);
+    old.resolve([{ config: { model_provider: "openai" } }, { data: [] }]);
+    await expect(late).rejects.toMatchObject({ message: "session-unavailable" });
+    expect((await catalog.refresh(catalog.source(input))).models).toMatchObject([
+      { id: "model-a" },
+    ]);
+    expect(server.requestMany).toHaveBeenCalledTimes(4);
+  } finally {
+    old.resolve(healthy);
+  }
 });

@@ -60,6 +60,10 @@ const historyCase = (title, transport) => [
   "test/codex-read-delivery-history.test.ts",
   transport ? `protected Codex history policy via ${transport} > ${title}` : title,
 ];
+const policySelectionCase = (title, transport) => [
+  "test/codex-read-delivery-policy-selection.test.ts",
+  transport ? `Codex policy selection via ${transport} > ${title}` : title,
+];
 const diskPolicy = (stage, route = "managed") =>
   historyCase(`checks the effective on-disk policy at ${stage} on ${route}`, "paired HTTP");
 const settingsCase = (title, transport) => [
@@ -111,6 +115,11 @@ const credentialHandoff = residentCredential(
   "paired HTTP",
 );
 
+const capabilityConstruction = (title) => ["test/codex-capability-construction.test.ts", title];
+const relationCase = (title, destination = "paired HTTP") => [
+  "test/codex-read-delivery-directory-relations.test.ts",
+  `protected directory relations via ${destination} > ${title}`,
+];
 function edge(id, dimension, consumer, binding, onLoss, allow, withhold, exception) {
   return {
     id,
@@ -398,16 +407,49 @@ export const consumerEdges = [
   edge(
     "version.follower-settings-catalog",
     "G",
-    [followerSettings, "this.#catalog.peek(key)?.epoch === catalog.epoch"],
+    [followerSettings, "source.state.result === catalog.verdict"],
     "The effective model catalog comes from the exact source key and its published nonempty or confirmed-empty epoch.",
     "A successfully refreshed empty catalog invalidates the previously offered settings capability. An identical refresh keeps it current.",
     settingsRefresh("same"),
     settingsRefresh("empty"),
   ),
   edge(
+    "version.follower-settings-forced-preflight",
+    "G",
+    [followerSettings, "this.#catalog.refresh(source.key, load, publish)"],
+    "A settings preflight always reads its own native catalog and publishes its same-source result.",
+    "A confirmed empty catalog or different provider retracts the prior offer; an unsupported model alone does not.",
+    settingsCase("shares forced catalog removed-model after prepare on managed", "paired HTTP"),
+    settingsCase("shares forced catalog empty after prepare on managed", "paired HTTP"),
+  ),
+  edge(
+    "version.follower-settings-catalog-order",
+    "G",
+    [codex + "codex-catalog-cache.ts", "if (running && !force) return running;"],
+    "A forced load waits its turn behind an earlier same-key refresh but must make an independent native read.",
+    "The first reply cannot answer the forced preflight or overwrite a new physical generation.",
+    settingsCase(
+      "serializes forced preflight after an in-flight same-key refresh and uses its own response",
+    ),
+    settingsCase(
+      "discards a late refresh from a replaced source without poisoning a fresh physical generation",
+    ),
+  ),
+  edge(
+    "version.follower-settings-eviction",
+    "G",
+    [followerSettings, "#sources = new Map<string, WeakRef<CatalogOwner>>()"],
+    "Cache entries and live observations retain their semantic owners independently of catalog eviction.",
+    "Eviction cannot restore a previously retired qualifier or invalidate unrelated source keys.",
+    settingsRefresh("same"),
+    settingsCase(
+      "retires every matching thread and preserves other keys and live evidence across catalog eviction",
+    ),
+  ),
+  edge(
     "version.follower-settings-provider",
     "G",
-    [followerSettings, "provider !== modelProvider"],
+    [followerSettings, "provider !== expectedProvider"],
     "The actual catalog program's config must agree with the selected native model provider separately from model count.",
     "A confirmed provider contradiction withdraws the original offer even if every model identifier is unchanged.",
     settingsRefresh("same"),
@@ -476,7 +518,7 @@ export const consumerEdges = [
   edge(
     "version.cli-preflight",
     "G",
-    [service, "!readDeliveryObservationCurrent(evidence)"],
+    [service, "!readDeliveryObservationCurrent(evidence, true)"],
     "The capability read retains its own preflight evidence and rejects a retired result before any ticket is offered.",
     "Reject a changed CLI without substituting the result of a newer preflight into the original capability response.",
     executableCase("read", "cold"),
@@ -624,9 +666,35 @@ export const consumerEdges = [
     historyCase("retires an exactly confirmed policy when its rollout version changes"),
   ),
   edge(
+    "source.native-history-policy-selection",
+    "S",
+    [target, "readCodexPolicyReselection("],
+    "One staged, authorized and valid local choice can resolve uncertain history; compare the same pure selection meaning before publishing.",
+    "A reselected or withdrawn permission invalidates an older snapshot. Pure revision changes preserve its verdict.",
+    policySelectionCase(
+      "keeps confirmed native policy eligible when an unused local choice changes",
+    ),
+    policySelectionCase(
+      "invalidates a changed effective ledger policy at prepare on codex",
+      "paired WebSocket",
+    ),
+  ),
+  edge(
+    "version.native-history-workspace-attachment",
+    "G",
+    [policy, "attachmentPending(record.id)"],
+    "The policy's in-memory attachment publishes under the existing guard with its bound generation.",
+    "Completed attach and release revoke related evidence, while same-value attachment leaves a healthy ticket. An earlier handoff wins over a queued change.",
+    policySelectionCase("publishes attachments only after the earlier handoff releases its guard"),
+    policySelectionCase(
+      "orders completed policy attachments at prepare on managed",
+      "desktop direct",
+    ),
+  ),
+  edge(
     "source.follower-settings-executable",
     "S",
-    [followerSettings, "captureReadDeliverySettings({ proof"],
+    [followerSettings, "captureReadDeliverySettings({"],
     "Settings evidence captures the actual catalog executable as selected by the follower, including a missing entry distinct from CLI preflight.",
     "A replacement, removal or reappearance of the actual catalog program cancels the captured positive or negative projection.",
     settingsExecutable("read", "codex"),
@@ -644,7 +712,7 @@ export const consumerEdges = [
   edge(
     "source.follower-settings-credential",
     "S",
-    [followerSettings, 'path.join(home, "auth.json")'],
+    [followerSettings, "sampleCodexCredentialFile(home)"],
     "The catalog is bound to local credential-file identity and absence, without reading secret contents.",
     "An account file appearing or changing prevents use of a response produced against the old observation.",
     settingsExecutable("prepare", "codex"),
@@ -1019,7 +1087,7 @@ export const consumerEdges = [
   edge(
     "source.resident-credentials",
     "S",
-    [codex + "session-provider.ts", "runner.credentials.restrictAvailable(features, this)"],
+    [codex + "session-provider.ts", "runner.credentials.capabilityRefusal(this)"],
     "Original resident launch credentials and a coherent current file sample, including legitimate absence.",
     "A changed version restricts send and settings. Failed samples use session-unavailable. Stop and queue controls stay independent.",
     residentCredential(
@@ -1042,7 +1110,7 @@ export const consumerEdges = [
   edge(
     "version.resident-credential-pending",
     "G",
-    [codex + "codex-runner-credentials.ts", "restrictAvailable("],
+    [codex + "codex-runner-credentials.ts", "capabilityRefusal("],
     "Protected capability publication respects an already occupied delivery guard and pending known credential changes.",
     "Refuse the protected read promptly. The internal read can show the changed restrictions and preserve stop and queue controls.",
     residentCredential(
@@ -1078,6 +1146,82 @@ export const consumerEdges = [
       "paired WebSocket",
     ),
     credentialHandoff,
+  ),
+  edge(
+    "request.capability-construction",
+    "I",
+    [backend + "sessions/read-delivery-capability.ts", "claim.output !== output"],
+    "The original protected provider route seals its computed object. The scope envelope may carry exactly that object.",
+    "Reject a raw, copied, or substituted capability body before it can register or consume a ticket.",
+    capabilityConstruction(
+      "admits only the exact capability result produced by the original observation",
+    ),
+    capabilityConstruction("refuses a required capability produced outside the constructor"),
+  ),
+  edge(
+    "version.capability-observation",
+    "G",
+    [backend + "sessions/queue-read-world.ts", "original: meaning(value)"],
+    "The same controlled source sample supplies the projection input and its publication predicate.",
+    "Only the original retained epoch reaches the guard. A visible A→B→A does not restore the discharged observation.",
+    capabilityConstruction("checks the retained capability epoch without rereading its source"),
+    capabilityConstruction(
+      "retains same-meaning commits and retires pending capability reads across two published changes",
+    ),
+  ),
+  edge(
+    "request.capability-collection-budget",
+    "T",
+    [
+      backend + "sessions/read-delivery-capability.ts",
+      "observation.collectionDeadline - readDeliveryNow()",
+    ],
+    "The protected read spends the original admission budget across native reads, preparation and delivery.",
+    "Return a refusal once the original budget expires; an eventual native answer cannot seal that response.",
+    capabilityConstruction(
+      "admits only the exact capability result produced by the original observation",
+    ),
+    capabilityConstruction(
+      "expires the capability observation before a slow native result can seal it",
+    ),
+  ),
+  edge(
+    "source.indexed-directory-relation",
+    "S",
+    [codex + "codex-sessions.ts", '"indexed-history-in-workspace"'],
+    "The indexed cwd and workspace are original physical operands. A second containment relation admits creation inside its indexed parent.",
+    "Retire changed or unverifiable operands even if the native selector and transcript are physically unchanged.",
+    relationCase("binds indexed history cwd at prepare on codex", "paired WebSocket"),
+    relationCase("binds indexed history cwd at handoff on managed"),
+  ),
+  edge(
+    "source.follower-directory-relation",
+    "S",
+    [codex + "codex-follower-directory.ts", "matchCodexFollowerDirectory("],
+    "Actual follower snapshot cwd and registered execution directory each retain their entry; equality is required.",
+    "Reject a changed or negative-to-positive relation through the final guard without widening to containment.",
+    relationCase("binds follower snapshot cwd at prepare on codex", "desktop direct"),
+    relationCase("binds follower snapshot cwd at handoff on managed"),
+  ),
+  edge(
+    "source.follower-project-config",
+    "S",
+    [followerSettings, 'path.join(cwd, ".codex", "config.toml")'],
+    "The project configuration file is an independent catalog operand from the HOME configuration.",
+    "Lose the old catalog ticket when only the project file appears, changes, or disappears.",
+    relationCase("binds the project config independently at prepare on codex", "paired WebSocket"),
+    relationCase("binds the project config independently at handoff on managed"),
+  ),
+  edge(
+    "source.delete-native-alias-directory",
+    "S",
+    [codex + "managed-session-catalog.ts", '"native-alias-cwd-agreement"'],
+    "The same-ticket standalone verdict depends on the actual native alias directory comparison.",
+    "Withhold successful delivery if one original directory entry redirects even with a stable selector and transcript.",
+    deleteHost(
+      "proves target independence and persisted hidden roles through the generic host route",
+    ),
+    deleteHost("retires a native alias directory comparison without a selector or transcript edit"),
   ),
 ];
 

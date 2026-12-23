@@ -1,3 +1,4 @@
+import { restrictCodexQueueFeatures } from "../../../packages/backend/src/agents/codex/codex-capability-projection";
 import {
   consumeReadDelivery,
   type ReadDeliveryTicket,
@@ -42,10 +43,7 @@ import {
   removeSupersededHistoryRows,
 } from "@agentkib/conversation-state";
 import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import {
-  captureCodexQueueCapabilities,
-  restrictCodexQueueFeatures,
-} from "../../../packages/backend/src/agents/codex/codex-cold-capabilities";
+import { captureCodexQueueCapabilities } from "../../../packages/backend/src/agents/codex/codex-cold-capabilities";
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { validateEmbeddedControl } from "@agentkib/backend/session-control-validation";
 import {
@@ -9142,7 +9140,7 @@ describe("Codex automatic CLI continuation", () => {
     const observed = queues.deliveryRefusal(undefined);
     expect(observed).toBe(refusal);
     const features = { "queue-list": { available: true }, "queue-delete": { available: true } };
-    restrictCodexQueueFeatures(features, observed!);
+    restrictCodexQueueFeatures(features, observed!.refusal.code);
     expect(features).toEqual({
       "queue-list": { available: false, reason: "fixture-new-capability-refusal" },
       "queue-delete": { available: false, reason: "fixture-new-capability-refusal" },

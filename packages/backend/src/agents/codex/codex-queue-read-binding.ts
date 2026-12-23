@@ -26,6 +26,7 @@ import {
 } from "../../sessions/read-delivery-database";
 import type { BackendStore } from "../../store";
 import { codexGoalCapabilityFacts } from "./codex-goal-capabilities";
+import { hasCodexPolicyReselection } from "./managed-policy";
 import { managedRecordInWorkspace, type ManagedRecord } from "./managed-records";
 
 type QueueReadHost = { dataDir: string; store: BackendStore; indexGeneration(): bigint };
@@ -199,7 +200,6 @@ export function observeCodexQueueTarget(
         row?.snapshot?.status === "starting",
         row?.snapshot?.settingsStaged === true,
         row?.snapshot?.confirmedTurnPolicy,
-        row?.policy_id,
         codexGoalCapabilityFacts(row?.goal),
         readUnknownManagedCommands(host.dataDir, id, "no-wait").some(
           (command) => command.evidence?.operation !== "delete",
@@ -207,6 +207,20 @@ export function observeCodexQueueTarget(
       ]);
     });
   }
+}
+
+/** Read the effective local choice only once this branch needs it. */
+export function readCodexPolicyReselection(
+  dataDir: string,
+  record: ManagedRecord,
+  witness?: QueueReadWitness,
+): boolean {
+  if (!witness) return hasCodexPolicyReselection(record);
+  return witness.read(
+    "ledger",
+    () => hasCodexPolicyReselection(readManagedRecord(dataDir, record.id, "no-wait")),
+    (value) => value,
+  );
 }
 
 export function indexedCodexQueueSource(store: BackendStore, id: string) {

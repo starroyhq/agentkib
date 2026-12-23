@@ -85,8 +85,8 @@ export class CodexRunnerCredentials {
     session.once("close", release);
   }
 
-  restrictAvailable(features: Record<string, Record<string, unknown>>, owner: object): void {
-    if (!this.resident || (!features.send?.available && !features.settings?.available)) return;
+  capabilityRefusal(owner: object): string | undefined {
+    if (!this.resident) return;
     const evidence = this.#observe(this.resident);
     if (readDeliveryObservation.getStore()) {
       if (this.#published !== evidence || pendingAccountIdentity.has(owner))
@@ -97,16 +97,11 @@ export class CodexRunnerCredentials {
         current: () => this.#published === evidence && currentAccount(),
       });
     }
-    const reason =
-      !this.#startupVerified || !evidence.verified
-        ? REMOTE_ERROR_CODES.sessionUnavailable
-        : evidence.version !== this.#version
-          ? REMOTE_ERROR_CODES.sessionRetiring
-          : undefined;
-    if (reason)
-      for (const operation of ["send", "settings"])
-        if (features[operation]?.available === true)
-          features[operation] = { available: false, reason };
+    return !this.#startupVerified || !evidence.verified
+      ? REMOTE_ERROR_CODES.sessionUnavailable
+      : evidence.version !== this.#version
+        ? REMOTE_ERROR_CODES.sessionRetiring
+        : undefined;
   }
 
   accountUpdated(owner: object, session: object, reason: unknown, publishUsage: () => void): void {

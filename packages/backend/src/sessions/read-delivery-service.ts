@@ -5,6 +5,7 @@ import {
   REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
 } from "@agentkib/runtime-protocol";
+import { assertProjectedCapability, readDeliveryNow as now } from "./read-delivery-capability";
 import { protectPrivateDataDirectory } from "../private-data-path";
 import { isDeclaredRpcFailure, rpcFailure } from "../rpc";
 import {
@@ -68,10 +69,6 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
-}
-
-function now(): number {
-  return Number(process.hrtime.bigint() / 1_000_000n);
 }
 
 function requireCurrent(current: () => boolean): void {
@@ -171,6 +168,8 @@ export class ReadDeliveryService {
       try {
         requireCurrent(() => sameReadDeliveryDeleteProof(input.deleteProof, handoff.deleteProof));
         assertReadDeliverySource(handoff.source, handoff.target);
+        if (handoff.evidence.capability)
+          requireCurrent(() => readDeliveryObservationCurrent(handoff.evidence));
         requireCurrent(handoff.current);
         const ticket = this.authority.register(
           binding,
@@ -200,7 +199,7 @@ export class ReadDeliveryService {
   ): Promise<T | undefined> {
     const originalAuthority = this.authority.observe();
     const instance = this.authority.instance;
-    const evidence: ReadDeliveryObservation = {};
+    const evidence: ReadDeliveryObservation = { collectionDeadline: now() + readDeliveryTtlMs };
     let handingOff = false;
     try {
       const reply = await readDeliveryObservation.run(evidence, dispatch);
@@ -212,8 +211,10 @@ export class ReadDeliveryService {
       const authorize = () => requireCurrent(() => admitted() && (outbox.current?.() ?? true));
       authorize();
       if (!reply.error && protectedRead) {
-        const observed = () => readDeliveryObservationCurrent(evidence);
-        requireCurrent(observed);
+        const scoped = record(reply.result)?.scope !== undefined;
+        assertProjectedCapability(evidence, reply.result, scoped);
+        requireCurrent(() => readDeliveryObservationCurrent(evidence));
+        const observed = () => readDeliveryObservationCurrent(evidence, true);
         const source = readDeliverySource(evidence);
         assertReadDeliverySource(source);
         const id = randomUUID();
@@ -222,7 +223,12 @@ export class ReadDeliveryService {
           outbox.bytes,
         );
         const current = () => originalAuthority() && admitted() && observed();
-        const ticket = this.authority.register(binding, current);
+        const ticket = this.authority.register(
+          binding,
+          current,
+          undefined,
+          evidence.capability ? evidence.collectionDeadline : undefined,
+        );
         return handoffReadDelivery(
           this.dataDir,
           { id, instance, source },
@@ -261,6 +267,7 @@ export class ReadDeliveryService {
     const instance = this.authority.instance;
     const expire = now() + readDeliveryTtlMs;
     const evidence: ReadDeliveryObservation = {
+      collectionDeadline: expire,
       ...(target.deleteProtection === "same-ticket-v1" && { needsDeleteProtection: true }),
     };
     let retained = false;
@@ -287,6 +294,7 @@ export class ReadDeliveryService {
           throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
         return { result: { result: reply.result, target } };
       }
+      assertProjectedCapability(evidence, reply.result, scoped);
       const id = randomUUID();
       const needsProof =
         target.deleteProtection === "same-ticket-v1" &&
@@ -304,9 +312,12 @@ export class ReadDeliveryService {
           !admitted() ||
           now() >= expire ||
           !originalAuthority() ||
-          !readDeliveryObservationCurrent(evidence)
+          !readDeliveryObservationCurrent(evidence, true)
         )
           return false;
+        // Prepared protected capabilities carry the physical source to the actual
+        // delivery guard. Ordinary writes need only inspect published semantics.
+        if (evidence.capability) return true;
         try {
           assertReadDeliverySource(source);
           return true;
@@ -314,6 +325,7 @@ export class ReadDeliveryService {
           return false;
         }
       };
+      requireCurrent(() => readDeliveryObservationCurrent(evidence));
       requireCurrent(current);
       const handoff = { client, instance, expire, evidence, current, target, source, deleteProof };
       this.#candidates.set(id, handoff);

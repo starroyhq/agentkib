@@ -94,6 +94,7 @@ function findDirectoryIdentities(
           if (typeof salt === "string") ids.add(sessionIdentity(salt, "codex", ref));
         },
         transcript: selected.observe,
+        directory: selected.directory,
       },
     );
     verifiedAliases = projected.aliases.get(possible[0].id) ?? verifiedAliases;

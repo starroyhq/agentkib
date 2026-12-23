@@ -19,6 +19,18 @@ type Pending = {
 type WriteGuard = { tables: Set<ManagedRecordTable>; pending?: Pending };
 
 const guardedTables = ["orchestration_leads", "claude_host_states"] as const;
+const rowWrites = {
+  orchestration_leads: {
+    insert: "INSERT INTO orchestration_leads(session_id,record) VALUES(?,?)",
+    update: "UPDATE orchestration_leads SET record=? WHERE session_id=? AND record=?",
+    delete: "DELETE FROM orchestration_leads WHERE session_id=? AND record=?",
+  },
+  claude_host_states: {
+    insert: "INSERT INTO claude_host_states(session_id,record) VALUES(?,?)",
+    update: "UPDATE claude_host_states SET record=? WHERE session_id=? AND record=?",
+    delete: "DELETE FROM claude_host_states WHERE session_id=? AND record=?",
+  },
+} satisfies Record<ManagedRecordTable, Record<"insert" | "update" | "delete", string>>;
 const guards = new WeakMap<DatabaseSync, WriteGuard>();
 const owners = new Map<ManagedRecordTable, ConsumeTicket>();
 
@@ -111,14 +123,13 @@ function commitManagedRecord(
   if (guard.pending) throw new Error("managed-record-permit-required");
   guard.pending = { table, id, before, after, ticket };
   try {
+    const sql = rowWrites[table];
     const result =
       after === null
-        ? database.prepare(`DELETE FROM ${table} WHERE session_id=? AND record=?`).run(id, before)
+        ? database.prepare(sql.delete).run(id, before)
         : before === null
-          ? database.prepare(`INSERT INTO ${table}(session_id,record) VALUES(?,?)`).run(id, after)
-          : database
-              .prepare(`UPDATE ${table} SET record=? WHERE session_id=? AND record=?`)
-              .run(after, id, before);
+          ? database.prepare(sql.insert).run(id, after)
+          : database.prepare(sql.update).run(after, id, before);
     if (result.changes !== 1 || guard.pending) throw new Error("control-outcome-unconfirmed");
   } finally {
     guard.pending = undefined;

@@ -3,6 +3,8 @@ import path from "node:path";
 import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { canonicalize, lexicalPathIdentity } from "../paths";
 import { assertReadDeliveryDatabase, type ReadDeliveryDatabase } from "./read-delivery-database";
+import { assertReadDeliveryHistory, type ReadDeliveryHistory } from "./read-delivery-history";
+import { assertReadDeliveryLease, type ReadDeliveryLease } from "./read-delivery-lease";
 import {
   assertReadDeliveryExecutables,
   type ReadDeliveryExecutables,
@@ -51,6 +53,10 @@ export type ReadDeliverySource = {
   readonly directories: readonly ReadDeliveryDirectory[];
   readonly storage: readonly ReadDeliveryDatabase[];
   readonly executables?: ReadDeliveryExecutables;
+  readonly settingsFiles?: ReadDeliveryExecutables;
+  readonly nativeHistory?: ReadDeliveryHistory;
+  readonly nativeLease?: ReadDeliveryLease;
+  readonly deadline?: { readonly until: number; readonly blocked: boolean };
 };
 
 function unavailable() {
@@ -184,9 +190,27 @@ export function assertReadDeliverySource(
   )
     throw unavailable();
   for (const database of storage) assertReadDeliveryDatabase(database);
-  if (source.executables !== undefined) {
+  for (const proof of [source.executables, source.settingsFiles]) {
+    if (proof === undefined) continue;
     if (target && target.role !== "capabilities") throw unavailable();
-    assertReadDeliveryExecutables(source.executables);
+    assertReadDeliveryExecutables(proof);
+  }
+  if (source.nativeHistory !== undefined) {
+    if (target && target.role !== "capabilities") throw unavailable();
+    assertReadDeliveryHistory(source.nativeHistory);
+  }
+  if (source.nativeLease !== undefined) {
+    if (target && target.role !== "capabilities") throw unavailable();
+    assertReadDeliveryLease(source.nativeLease);
+  }
+  if (source.deadline !== undefined) {
+    if (
+      (target && target.role !== "capabilities") ||
+      !Number.isFinite(source.deadline?.until) ||
+      typeof source.deadline?.blocked !== "boolean" ||
+      Date.now() < source.deadline.until !== source.deadline.blocked
+    )
+      throw unavailable();
   }
   if (source.directories.length > directoryRoles.length) throw unavailable();
   const observed = new Map<DirectoryRole, ReadDeliveryDirectory>();

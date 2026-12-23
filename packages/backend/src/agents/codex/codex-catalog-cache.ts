@@ -34,14 +34,18 @@ export class CodexCatalogCache<T> {
     return this.#entries.get(key)?.value;
   }
 
-  read(key: string, load: () => Promise<T>): Promise<T> {
+  read(
+    key: string,
+    load: () => Promise<T>,
+    publish?: (store: () => void) => Promise<void> | undefined,
+  ): Promise<T> {
     const entry = this.#entries.get(key);
-    if (!entry) return this.#load(key, load);
+    if (!entry) return this.#load(key, load, publish);
     // Keep the most recently used key last, so eviction drops the oldest one.
     this.#entries.delete(key);
     this.#entries.set(key, entry);
     if (this.now() - entry.at >= this.freshMs)
-      this.#load(key, load).catch(() => {
+      this.#load(key, load, publish).catch(() => {
         // The last catalog stays in place until a refresh succeeds.
       });
     return Promise.resolve(entry.value);
@@ -51,20 +55,31 @@ export class CodexCatalogCache<T> {
     this.#entries.clear();
   }
 
-  #load(key: string, load: () => Promise<T>): Promise<T> {
+  #load(
+    key: string,
+    load: () => Promise<T>,
+    publish: ((store: () => void) => Promise<void> | undefined) | undefined,
+  ): Promise<T> {
     const running = this.#loading.get(key);
     if (running) return running;
     const pending = Promise.resolve()
       .then(() => this.#readWithSlot(load))
       .then((value) => {
-        this.#entries.delete(key);
-        this.#entries.set(key, { value, at: this.now() });
-        while (this.#entries.size > this.maxEntries) {
-          const oldest = this.#entries.keys().next().value;
-          if (oldest === undefined) break;
-          this.#entries.delete(oldest);
+        const store = () => {
+          this.#entries.delete(key);
+          this.#entries.set(key, { value, at: this.now() });
+          while (this.#entries.size > this.maxEntries) {
+            const oldest = this.#entries.keys().next().value;
+            if (oldest === undefined) break;
+            this.#entries.delete(oldest);
+          }
+        };
+        if (!publish) {
+          store();
+          return value;
         }
-        return value;
+        const pending = publish(store);
+        return pending ? pending.then(() => value) : value;
       })
       .finally(() => this.#loading.delete(key));
     this.#loading.set(key, pending);

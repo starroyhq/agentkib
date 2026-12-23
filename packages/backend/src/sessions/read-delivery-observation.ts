@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { QueueReadWitness } from "./queue-read-world";
 import type { ReadDeliveryDatabase } from "./read-delivery-database";
+import type { ReadDeliveryHistory } from "./read-delivery-history";
+import type { ReadDeliveryLease } from "./read-delivery-lease";
 import {
   executableEvidenceUnavailable,
   type ReadDeliveryExecutables,
@@ -13,6 +15,8 @@ import {
   type ReadDeliverySourceKind,
 } from "./read-delivery-source";
 
+type ExternalReadEvidence<T> = { proof: T; current: () => boolean };
+
 export type ReadDeliveryObservation = {
   witness?: QueueReadWitness;
   required?: true;
@@ -20,7 +24,11 @@ export type ReadDeliveryObservation = {
   directories?: Map<ReadDeliveryDirectory["role"], ReadDeliveryDirectory>;
   storage?: readonly ReadDeliveryDatabase[];
   kind?: ReadDeliverySourceKind;
-  executables?: { proof: ReadDeliveryExecutables; current: () => boolean };
+  executables?: ExternalReadEvidence<ReadDeliveryExecutables>;
+  settings?: ExternalReadEvidence<ReadDeliveryExecutables>;
+  history?: ExternalReadEvidence<ReadDeliveryHistory | undefined>;
+  lease?: ReadDeliveryLease;
+  deadline?: ReadDeliverySource["deadline"];
 };
 
 export const readDeliveryObservation = new AsyncLocalStorage<ReadDeliveryObservation>();
@@ -69,11 +77,67 @@ export function captureReadDeliveryExecutables(
   const observation = readDeliveryObservation.getStore();
   if (!observation) return;
   if (
-    !executables.current() ||
+    executables.current() === false ||
     (observation.executables && observation.executables !== executables)
   )
     throw executableEvidenceUnavailable();
   observation.executables = executables;
+}
+
+export function captureReadDeliverySettings(
+  evidence: NonNullable<ReadDeliveryObservation["settings"]>,
+): void {
+  const observation = readDeliveryObservation.getStore();
+  if (!observation) return;
+  if (observation.settings) throw executableEvidenceUnavailable();
+  observation.settings = evidence;
+}
+
+export function captureReadDeliveryHistory(evidence: {
+  proof?: ReadDeliveryHistory;
+  current: () => boolean;
+}): void {
+  const observation = readDeliveryObservation.getStore();
+  if (!observation) return;
+  const previous = observation.history;
+  if (
+    previous?.proof &&
+    evidence.proof &&
+    JSON.stringify(previous.proof) !== JSON.stringify(evidence.proof)
+  )
+    throw executableEvidenceUnavailable();
+  observation.history = {
+    proof: previous?.proof ?? evidence.proof,
+    current: () => previous?.current() !== false && evidence.current(),
+  };
+}
+
+export function captureReadDeliveryLease(lease: ReadDeliveryLease): void {
+  const observation = readDeliveryObservation.getStore();
+  if (!observation) return;
+  if (observation.lease && JSON.stringify(observation.lease) !== JSON.stringify(lease))
+    throw executableEvidenceUnavailable();
+  observation.lease = lease;
+}
+
+export function captureReadDeliveryDeadline(until: number, blocked: boolean): void {
+  const observation = readDeliveryObservation.getStore();
+  if (!observation) return;
+  if (
+    observation.deadline &&
+    (observation.deadline.until !== until || observation.deadline.blocked !== blocked)
+  )
+    throw executableEvidenceUnavailable();
+  observation.deadline = { until, blocked };
+}
+
+export function readDeliveryObservationCurrent(observation: ReadDeliveryObservation): boolean {
+  return (
+    observation.witness?.current() === true &&
+    observation.executables?.current() !== false &&
+    observation.history?.current() !== false &&
+    observation.settings?.current() !== false
+  );
 }
 
 export function setReadDeliverySourceKind(kind: ReadDeliverySourceKind): void {
@@ -89,6 +153,10 @@ export function readDeliverySource(
       ...observation.scope,
       kind: observation.kind,
       ...(observation.executables && { executables: observation.executables.proof }),
+      ...(observation.settings && { settingsFiles: observation.settings.proof }),
+      ...(observation.history?.proof && { nativeHistory: observation.history.proof }),
+      ...(observation.lease && { nativeLease: observation.lease }),
+      ...(observation.deadline && { deadline: observation.deadline }),
       storage: Object.freeze(observation.storage.map((database) => Object.freeze({ ...database }))),
       directories: Object.freeze(
         [...(observation.directories?.values() ?? [])].map((directory) =>

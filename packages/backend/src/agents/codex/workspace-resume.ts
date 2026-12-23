@@ -43,6 +43,8 @@ export class CodexWorkspaceResumeTickets {
   readonly #pending = new Map<string, WorkspaceResumeTicket>();
   readonly #attached = new Map<string, string>();
 
+  constructor(private readonly onAttachmentChange?: (id: string) => void) {}
+
   issue(record: ManagedRecord, version: string, intent: string) {
     const now = Date.now();
     for (const [key, ticket] of this.#pending)
@@ -80,7 +82,10 @@ export class CodexWorkspaceResumeTickets {
   }
 
   attached(id: string, version: string | undefined): void {
-    if (version) this.#attached.set(id, version);
+    if (version && this.#attached.get(id) !== version) {
+      this.#attached.set(id, version);
+      this.onAttachmentChange?.(id);
+    }
   }
 
   hasAttachment(id: string): boolean {
@@ -90,14 +95,14 @@ export class CodexWorkspaceResumeTickets {
   holds(record: ManagedRecord, version: string | undefined): boolean {
     const held = this.#attached.get(record.id);
     if (record.released || !version || held !== version) {
-      this.#attached.delete(record.id);
+      this.released(record.id);
       return false;
     }
     return true;
   }
 
   released(id: string): void {
-    this.#attached.delete(id);
+    if (this.#attached.delete(id)) this.onAttachmentChange?.(id);
   }
 }
 

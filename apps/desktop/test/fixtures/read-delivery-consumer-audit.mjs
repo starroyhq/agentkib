@@ -12,6 +12,11 @@ const native = codex + "codex-native-queue-control.ts";
 const capabilities = codex + "codex-cold-capabilities.ts";
 const followerEvidence = codex + "codex-follower-read-evidence.ts";
 const followerBridge = codex + "codex-follower-bridge.ts";
+const follower = codex + "desktop-follower.ts";
+const followerSettings = codex + "codex-follower-settings-evidence.ts";
+const policy = codex + "codex-native-policy-read.ts";
+const leaseProof = backend + "sessions/read-delivery-lease.ts";
+const historyProof = backend + "sessions/read-delivery-history.ts";
 
 const routeCase = (title) => ["test/codex-queue-read-route.test.ts", title];
 const endToEnd = (title) => ["test/queue-read-egress-regressions.test.ts", title];
@@ -51,6 +56,24 @@ const followerCase = (title) => [
 ];
 const stableFollower = (stage) =>
   followerCase(`keeps capabilities for an unchanged or unrelated follower update at ${stage}`);
+const historyCase = (title, transport) => [
+  "test/codex-read-delivery-history.test.ts",
+  transport ? `protected Codex history policy via ${transport} > ${title}` : title,
+];
+const diskPolicy = (stage, route = "managed") =>
+  historyCase(`checks the effective on-disk policy at ${stage} on ${route}`, "paired HTTP");
+const settingsCase = (title, transport) => [
+  "test/codex-read-delivery-settings.test.ts",
+  transport ? `protected follower settings via ${transport} > ${title}` : title,
+];
+const settingsExecutable = (stage, route = "managed") =>
+  settingsCase(`binds the actual catalog executable at ${stage} on ${route}`, "paired HTTP");
+const settingsReadback = (stage) =>
+  settingsCase(`retires changed and restored settings readback after ${stage}`, "paired HTTP");
+const settingsRefresh = (outcome) =>
+  settingsCase(`carries the published catalog refresh outcome across PREPARE: ${outcome}`);
+const stableExternalLease = (stage) =>
+  followerCase(`keeps writer evidence at ${stage} for an unrelated native lease`);
 const sizeCase = (scenario) => [
   "test/codex-mixed-queue-size.test.ts",
   `Codex hosted queue size over paired HTTP > preserves native oversize with ${scenario} hosted queue`,
@@ -207,8 +230,29 @@ export const consumerEdges = [
     [target, "function observeCodexQueueTarget("],
     "Relevant managed row, native and workspace identities, released/archived state, and unresolved commands in the session's write order.",
     noOldBody,
-    indexCase("identical scan"),
-    indexCase("remove"),
+    fact("checks the managed binding at prepare: same"),
+    fact("checks the managed binding at prepare: native binding"),
+  ),
+  edge(
+    "version.managed-starting-admission",
+    "G",
+    [
+      codex + "session-provider.ts",
+      'witness?.observe("queue", () => this.host.controlSessions.has(record.id));',
+    ],
+    "The cold starting status combines the stored starting snapshot with admission of a live control.",
+    "A completed control admission cannot revive an offer that predated a change in membership.",
+    fact("checks the managed binding at prepare: same"),
+    followerCase("retires persisted startup capabilities at prepare during control admission"),
+  ),
+  edge(
+    "version.managed-starting-publication",
+    "G",
+    [codex + "session-provider.ts", "publishControlPresence ="],
+    "Control admission entry and exit publish to the same guard when a Codex candidate observes starting.",
+    "An intervening request can retire an old offer even if it ultimately declines without a storage or native write.",
+    fact("retains capability after an unrelated ledger commit at prepare"),
+    followerCase("retires persisted startup capabilities at prepare during delete admission"),
   ),
   edge(
     "version.resident-actions",
@@ -231,7 +275,7 @@ export const consumerEdges = [
   edge(
     "version.follower-publication",
     "G",
-    [followerEvidence, "writeReadDeliveryFacts(evidence.dataDir, publish);"],
+    [followerEvidence, "writeReadDeliveryFacts(dataDir, publish);"],
     "Relevant follower facts publish in the write order shared by the original read and its prepared ticket.",
     "A transition permanently retires earlier evidence even after the follower returns to an equal projection.",
     stableFollower("read"),
@@ -261,11 +305,91 @@ export const consumerEdges = [
   edge(
     "version.follower-handoff-order",
     "G",
-    [followerEvidence, "async function retryCommit(evidence: Evidence)"],
+    [followerEvidence, "const pending = (previous ? previous.then(retry) : retry())"],
     "An observed transition waits for the same guard already owned by an in-progress handoff.",
     "Only a handoff already ordered before publication may finish; a stale prepared ticket cannot resume after publication.",
     followerCase("lets the handoff holding the guard finish before publishing a disconnect"),
     followerCase("waits for the guard before publishing follower disconnect"),
+  ),
+  edge(
+    "version.follower-presence",
+    "G",
+    [follower, 'witness.observe("queue", present);'],
+    "The original capability observes whether its thread has an attached and connected follower, including the absence of a bridge.",
+    "An already published owner meeting the same thread invalidates a cold capability snapshot.",
+    stableExternalLease("read"),
+    followerCase(
+      "retires missing follower evidence at prepare on codex when the owner starts answering",
+    ),
+  ),
+  edge(
+    "version.follower-first-attachment",
+    "G",
+    [follower, "const attached = publishCodexReadFacts(this.dependencies.dataDir, sessionId"],
+    "First connection publication is ordered against a previously issued cold capability for the same thread.",
+    "An older cold result cannot survive observed follower attachment and later refresh.",
+    stableExternalLease("prepare"),
+    followerCase(
+      "retires missing follower evidence at read on managed when the owner starts answering",
+    ),
+  ),
+  edge(
+    "version.native-writer",
+    "G",
+    [
+      codex + "codex-writer-ownership.ts",
+      'witness.observe("queue", () => fact(this.#observed.get(id)));',
+    ],
+    "The cold result carries the actual sampled writer ownership and retains it independently of the standby cache.",
+    "A known acquisition or release retires a captured writer state even if the thread later returns to the same state.",
+    stableExternalLease("read"),
+    followerCase("retires writer evidence across an observed lease round trip at prepare"),
+  ),
+  edge(
+    "version.desktop-handoff-app",
+    "G",
+    [follower, 'else witness.observe("queue", () => this.#handoffAppRunning);'],
+    "The app-running observation controls handoff attachments when a waiting entry independently controls send.",
+    "An observed stop retires a cold handoff projection even while the original thread lease remains held.",
+    stableExternalLease("prepare"),
+    followerCase("retires owner handoff attachments when the app stops at prepare"),
+    "Before a new app-running observation, the external process can stop without providing a synchronously checkable transition.",
+  ),
+  edge(
+    "version.native-history-policy",
+    "G",
+    [policy, "generation === decision.generation"],
+    "Session-local effective history policy is bound to its original observed generation, including a denied result.",
+    "An observed policy change and restoration never authorizes the previous offer.",
+    diskPolicy("read", "codex"),
+    historyCase("retires a policy observed to change and then restore at prepare", "paired HTTP"),
+  ),
+  edge(
+    "version.follower-settings-readback",
+    "G",
+    [followerSettings, "await publishCodexReadFacts(readback.dataDir, readback.sessionId"],
+    "The result from the selected owner and bridge is ordered against prepared capabilities before the new result can be observed.",
+    "A contradictory model or effort report and a later restoration permanently retire the old settings capability.",
+    settingsRefresh("same"),
+    settingsReadback("prepare"),
+  ),
+  edge(
+    "version.follower-settings-catalog",
+    "G",
+    [followerSettings, "this.#catalog.peek(key)?.epoch === catalog.epoch"],
+    "The effective model catalog comes from the exact source key and its published nonempty or confirmed-empty epoch.",
+    "A successfully refreshed empty catalog invalidates the previously offered settings capability. An identical refresh keeps it current.",
+    settingsRefresh("same"),
+    settingsRefresh("empty"),
+  ),
+  edge(
+    "version.follower-settings-provider",
+    "G",
+    [followerSettings, "provider !== modelProvider"],
+    "The actual catalog program's config must agree with the selected native model provider separately from model count.",
+    "A confirmed provider contradiction withdraws the original offer even if every model identifier is unchanged.",
+    settingsRefresh("same"),
+    settingsRefresh("provider-change"),
   ),
   edge(
     "version.ledger-capabilities",
@@ -330,7 +454,7 @@ export const consumerEdges = [
   edge(
     "version.cli-preflight",
     "G",
-    [service, "evidence.executables?.current() === false"],
+    [service, "!readDeliveryObservationCurrent(evidence)"],
     "The capability read retains its own preflight evidence and rejects a retired result before any ticket is offered.",
     "Reject a changed CLI without substituting the result of a newer preflight into the original capability response.",
     executableCase("read", "cold"),
@@ -364,8 +488,8 @@ export const consumerEdges = [
     [target, "function codexQueueLocation("],
     "Original registered and ledger workspace entries, their resolved physical identity, and the chosen workspace scope.",
     "Refuse a moved target or an unresolvable workspace, even if the session ID is unchanged.",
-    indexCase("identical scan"),
-    indexCase("remove"),
+    fact("rechecks the registered workspace around a retained execution directory: same"),
+    fact("rechecks the registered workspace around a retained execution directory: replaced"),
   ),
   edge(
     "source.home",
@@ -397,11 +521,112 @@ export const consumerEdges = [
   edge(
     "source.cli-preflight-handoff",
     "S",
-    [source, "assertReadDeliveryExecutables(source.executables)"],
+    [source, "assertReadDeliveryExecutables(proof)"],
     "The private host observation accompanies the response to the last synchronous delivery check.",
     "Refuse an old response if the executable has changed at handoff, without running the CLI under the lock.",
     executableCase("handoff", "resident"),
     executableCase("handoff", "cold"),
+  ),
+  edge(
+    "source.native-writer-lease-handoff",
+    "S",
+    [source, "assertReadDeliveryLease(source.nativeLease);"],
+    "The actual lease used for the writer's free or held state accompanies the original lease entry and directory identity through the last check.",
+    "Refuse an old capability if the same lease changes before handoff, even if its file remains present.",
+    stableExternalLease("prepare"),
+    followerCase("retires writer evidence at handoff after an external lease release"),
+  ),
+  edge(
+    "source.native-writer-lease-observation",
+    "S",
+    [leaseProof, "const held = existingFileLeaseBusy(entry);"],
+    "An existing writer-lock file proves only its physical source. The observation must also test whether a real lease is held.",
+    "Reject both directions of a lease transition against the original capability, while a different thread's lease leaves it current.",
+    stableExternalLease("read"),
+    followerCase("retires writer evidence at handoff after an external lease acquire"),
+  ),
+  edge(
+    "source.owner-handoff-deadline",
+    "S",
+    [follower, "captureReadDeliveryDeadline(until, blocked);"],
+    "A negative handoff result also consumes the deadline for the last unsuccessful handoff.",
+    "The previous blocked verdict cannot survive its deadline when the same app, writer and waiting item become eligible.",
+    stableExternalLease("prepare"),
+    followerCase("retires owner handoff attachments when the cooldown ends at handoff"),
+  ),
+  edge(
+    "source.native-history-rollout",
+    "S",
+    [source, "assertReadDeliveryHistory(source.nativeHistory);"],
+    "The real selected rollout, verification anchors and relevant append suffix accompany the cold capability.",
+    "Withhold a retired policy after the ticket is spent. Ordinary assistant text does not alter the policy proof.",
+    diskPolicy("prepare", "codex"),
+    diskPolicy("handoff"),
+  ),
+  edge(
+    "source.native-history-index",
+    "S",
+    [historyProof, "observeReadDeliveryHistoryIndex("],
+    "The native index and related inputs select the original rollout even if the old rollout itself is still readable.",
+    "Refuse when a different native rollout replaces the selected source while the original file is intact.",
+    diskPolicy("read"),
+    historyCase(
+      "withholds a policy from the old selected rollout even while that file remains usable",
+    ),
+  ),
+  edge(
+    "source.native-history-writable-root",
+    "S",
+    [historyProof, "function assertReadDeliveryHistory("],
+    "The effective policy includes physical targets of the configured writable-root entries.",
+    "Refuse when a root alias changes while the rollout identity and its policy text are unchanged.",
+    diskPolicy("read"),
+    historyCase("rejects a retired native writable-root alias without requiring a transcript edit"),
+  ),
+  edge(
+    "source.native-history-absence",
+    "S",
+    [policy, "captureReadDeliveryHistory({"],
+    "A negative historical policy can be bound to proved missing or otherwise unconfirmed input.",
+    "An unavailable offer cannot survive the selected history becoming readable and sufficient.",
+    diskPolicy("read"),
+    historyCase("does not keep an unavailable policy after the missing rollout becomes readable"),
+  ),
+  edge(
+    "source.native-history-confirmed-version",
+    "S",
+    [policy, "observeExactReadDeliveryRollout(version.file)"],
+    "An explicit confirmed policy and workspace consent association require the exact version of the selected rollout.",
+    "Even a non-policy append retires a confirmation that belongs to an earlier exact rollout version.",
+    diskPolicy("read"),
+    historyCase("retires an exactly confirmed policy when its rollout version changes"),
+  ),
+  edge(
+    "source.follower-settings-executable",
+    "S",
+    [followerSettings, "captureReadDeliverySettings({ proof"],
+    "Settings evidence captures the actual catalog executable as selected by the follower, including a missing entry distinct from CLI preflight.",
+    "A replacement, removal or reappearance of the actual catalog program cancels the captured positive or negative projection.",
+    settingsExecutable("read", "codex"),
+    settingsExecutable("handoff"),
+  ),
+  edge(
+    "source.follower-settings-configuration",
+    "S",
+    [followerSettings, 'path.join(home, "config.toml")'],
+    "Actual config and relevant current project config accompany the catalog proof before PREPARE and at handoff.",
+    "Do not publish old model authority after replacing its configuration source.",
+    settingsExecutable("prepare"),
+    settingsCase("retires the catalog input when config.toml changes at handoff"),
+  ),
+  edge(
+    "source.follower-settings-credential",
+    "S",
+    [followerSettings, 'path.join(home, "auth.json")'],
+    "The catalog is bound to local credential-file identity and absence, without reading secret contents.",
+    "An account file appearing or changing prevents use of a response produced against the old observation.",
+    settingsExecutable("prepare", "codex"),
+    settingsCase("retires the catalog input when auth.json changes at handoff"),
   ),
   edge(
     "source.native-directory",

@@ -3,6 +3,7 @@ import { managedSessionHasUnknownCommands, readUnknownManagedCommands } from "..
 import { canonicalize, pathIdentity } from "../../paths";
 import type { LaneObserver } from "../../sessions/lane-observer";
 import type { QueueReadWitness } from "../../sessions/queue-read-world";
+import { captureReadDeliveryDeadline } from "../../sessions/read-delivery-observation";
 import type { BackendStore } from "../../store";
 import { CodexDesktopApp } from "./codex-desktop-app";
 import { CodexFollowerBridge } from "./codex-follower-bridge";
@@ -10,6 +11,7 @@ import { CodexDesktopConnectionError, CodexFollowerConnection } from "./codex-fo
 import {
   observeCodexFollowerCapabilityFacts,
   pendingCodexFollowerCapabilityFacts,
+  publishCodexReadFacts,
 } from "./codex-follower-read-evidence";
 import type { CodexFollowerState } from "./codex-follower-state";
 import { CodexFollowerStream } from "./codex-follower-stream";
@@ -73,6 +75,8 @@ export class CodexDesktopFollower {
   #ownerMissing = new Set<string>();
   /** When a send last asked the Codex app for a thread and the app did not take it. */
   #handoffFailures = new Map<string, number>();
+  #handoffAppRunning?: boolean;
+  #appProbe?: { observation: Promise<boolean>; publication: Promise<boolean> };
   readonly #desktopApp: CodexDesktopApp;
   readonly #handoffTimeoutMs: number;
   #handoffFlights = new Map<string, Promise<CodexDesktopHandoff>>();
@@ -104,12 +108,31 @@ export class CodexDesktopFollower {
 
   disconnect(sessionId: string): void {
     this.#followerMisses.delete(sessionId);
-    this.#ownerMissing.delete(sessionId);
+    void this.#markOwnerMissing(sessionId, false);
     const follower = this.#codexFollowers.get(sessionId);
     if (follower) {
       this.#codexFollowers.delete(sessionId);
       follower.bridge.close();
     }
+  }
+
+  #markOwnerMissing(id: string, missing: boolean): Promise<void> | undefined {
+    if (
+      this.#ownerMissing.has(id) === missing &&
+      !pendingCodexFollowerCapabilityFacts(this.dependencies.dataDir, id)
+    )
+      return;
+    return publishCodexReadFacts(this.dependencies.dataDir, id, () => {
+      if (missing) this.#ownerMissing.add(id);
+      else this.#ownerMissing.delete(id);
+    });
+  }
+
+  #observeAbsent(id: string, witness: QueueReadWitness | undefined): void {
+    if (!witness) return;
+    const present = () => this.#codexFollowers.get(id)?.bridge.connected === true;
+    if (present()) witness.close();
+    else witness.observe("queue", present);
   }
 
   /** Resident native overlays also seed subscriptions that have not received any events yet. */
@@ -254,7 +277,10 @@ export class CodexDesktopFollower {
         nativeId,
         lastUsed: Date.now(),
       };
-      this.#codexFollowers.set(sessionId, follower);
+      const attached = publishCodexReadFacts(this.dependencies.dataDir, sessionId, () => {
+        this.#codexFollowers.set(sessionId, follower);
+      });
+      if (attached) await attached;
       if (bridge.selectedState) publish(bridge.selectedState.streamSnapshot());
       return follower;
     } catch (error) {
@@ -378,7 +404,10 @@ export class CodexDesktopFollower {
         : undefined;
     if (!CodexFollowerConnection.supported()) return refused("platform-unsupported");
     const miss = this.#followerMisses.get(record.id);
-    if (!sending && miss !== undefined && Date.now() - miss < FOLLOWER_RETRY_MS) return undefined;
+    if (!sending && miss !== undefined && Date.now() - miss < FOLLOWER_RETRY_MS) {
+      this.#observeAbsent(record.id, witness);
+      return undefined;
+    }
     // Passive checks may follow a proven running turn. For an idle lock, only inspect
     // an already attached owner's active turn and leave the normal idle expiry alone.
     const cached =
@@ -402,7 +431,8 @@ export class CodexDesktopFollower {
         }
       }
       if (!cached) follower.lastUsed = Date.now();
-      this.#ownerMissing.delete(record.id);
+      const ownerFound = this.#markOwnerMissing(record.id, false);
+      if (ownerFound) await ownerFound;
       this.#followerMisses.delete(record.id);
       const live = this.#projectLive(
         record,
@@ -459,11 +489,15 @@ export class CodexDesktopFollower {
       const reason = codexDesktopFailure(error);
       this.#followerMisses.set(record.id, Date.now());
       if (reason === "codex-desktop-owner-missing") {
-        this.#ownerMissing.add(record.id);
+        const missing = this.#markOwnerMissing(record.id, true);
+        if (missing) await missing;
+        this.#observeAbsent(record.id, witness);
         const handoff = sending ? await this.handoffLive(record, inactive, controls) : undefined;
         return handoff ?? refused(reason);
       }
-      this.#ownerMissing.delete(record.id);
+      const missing = this.#markOwnerMissing(record.id, false);
+      if (missing) await missing;
+      this.#observeAbsent(record.id, witness);
       return refused(reason);
     }
   }
@@ -478,22 +512,58 @@ export class CodexDesktopFollower {
     record: ManagedRecord,
     inactive: Record<string, unknown>,
     controls: boolean,
+    witness?: QueueReadWitness,
   ): Promise<Record<string, unknown> | undefined> {
-    const failed = this.#handoffFailures.get(record.id);
     if (
       !controls ||
       inactive.reason !== "codex-owner-busy" ||
       inactive.ownershipReason !== "codex-owner-busy" ||
       !record.native_id ||
       record.snapshot?.settingsStaged === true ||
-      !this.#ownerMissing.has(record.id) ||
-      (failed !== undefined && Date.now() - failed < 60_000) ||
       !CodexFollowerConnection.supported() ||
       managedSessionHasUnknownCommands(this.dependencies.dataDir, record.id)
     )
       return undefined;
-    if (!(await this.#desktopApp.running())) return undefined;
+    const handoff = () =>
+      JSON.stringify([this.#ownerMissing.has(record.id), this.#handoffFailures.get(record.id)]);
+    witness?.observe("queue", handoff);
+    if (!this.#ownerMissing.has(record.id)) return undefined;
+    const failed = this.#handoffFailures.get(record.id);
+    if (failed !== undefined) {
+      const until = failed + 60_000;
+      const blocked = Date.now() < until;
+      if (witness) captureReadDeliveryDeadline(until, blocked);
+      if (blocked) return undefined;
+    }
+    if (!(await this.#runningDesktop(witness))) return undefined;
     return { ...inactive, sendEnabled: true, ownerHandoff: true };
+  }
+
+  async #runningDesktop(witness?: QueueReadWitness): Promise<boolean> {
+    const observation = this.#desktopApp.running();
+    if (this.#appProbe?.observation !== observation) {
+      const publication = observation.then(async (running) => {
+        if (this.#appProbe?.observation !== observation) return running;
+        if (
+          this.#handoffAppRunning !== running ||
+          pendingCodexFollowerCapabilityFacts(this.dependencies.dataDir, undefined)
+        ) {
+          const change = publishCodexReadFacts(this.dependencies.dataDir, undefined, () => {
+            this.#handoffAppRunning = running;
+          });
+          if (change) await change;
+        }
+        return running;
+      });
+      this.#appProbe = { observation, publication };
+    }
+    const running = await this.#appProbe.publication;
+    if (witness) {
+      if (this.#appProbe.observation !== observation || this.#handoffAppRunning !== running)
+        witness.close();
+      else witness.observe("queue", () => this.#handoffAppRunning);
+    }
+    return running;
   }
 
   /**
@@ -511,8 +581,14 @@ export class CodexDesktopFollower {
     this.#handoffFlights.set(record.id, flight);
     try {
       const handed = await flight;
-      if ("follower" in handed) this.#handoffFailures.delete(record.id);
-      else this.#handoffFailures.set(record.id, Date.now());
+      const failure = "follower" in handed ? undefined : Date.now();
+      if (this.#handoffFailures.get(record.id) !== failure) {
+        const changed = publishCodexReadFacts(this.dependencies.dataDir, record.id, () => {
+          if (failure === undefined) this.#handoffFailures.delete(record.id);
+          else this.#handoffFailures.set(record.id, failure);
+        });
+        if (changed) await changed;
+      }
       return handed;
     } finally {
       if (this.#handoffFlights.get(record.id) === flight) this.#handoffFlights.delete(record.id);
@@ -525,7 +601,8 @@ export class CodexDesktopFollower {
         const follower = await this.connect(record);
         const state = await follower.bridge.observeLive();
         follower.lastUsed = Date.now();
-        this.#ownerMissing.delete(record.id);
+        const ownerFound = this.#markOwnerMissing(record.id, false);
+        if (ownerFound) await ownerFound;
         this.#followerMisses.delete(record.id);
         return state.revision === null
           ? { reason: "codex-desktop-ipc-incompatible" }
@@ -542,7 +619,7 @@ export class CodexDesktopFollower {
     // A window may have opened the thread since the session was last looked at.
     const first = await attach();
     if (!("reason" in first) || first.reason !== "codex-desktop-owner-missing") return first;
-    if (!(await this.#desktopApp.running())) return first;
+    if (!(await this.#runningDesktop())) return first;
     if (!(await this.#desktopApp.openThread(nativeId)))
       return { reason: "codex-desktop-thread-open-failed" };
     const deadline = Date.now() + this.#handoffTimeoutMs;

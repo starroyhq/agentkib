@@ -5,6 +5,7 @@ import {
   CodexFollowerConnection,
 } from "./codex-follower-connection";
 import { publishCodexFollowerCapabilityFacts } from "./codex-follower-read-evidence";
+import { publishFollowerSettingsReadback } from "./codex-follower-settings-evidence";
 import {
   CodexFollowerState,
   parseFollowerModelSettings,
@@ -76,11 +77,27 @@ export class CodexFollowerBridge {
     return this.connection.supportsThreadSettings;
   }
 
-  async readModelSettings(): Promise<FollowerModelSettings | null> {
-    return this.#enqueue(() => this.#readModelSettings(this.#requireState()));
+  async readModelSettings(observed?: () => void): Promise<FollowerModelSettings | null> {
+    return this.#enqueue(async () => {
+      try {
+        return await this.#readModelSettings(this.#requireState());
+      } finally {
+        observed?.();
+      }
+    });
   }
 
   async #readModelSettings(state: CodexFollowerState): Promise<FollowerModelSettings | null> {
+    let value: FollowerModelSettings | null = null;
+    try {
+      value = await this.#requestModelSettings(state);
+      return value;
+    } finally {
+      await publishFollowerSettingsReadback(this, state, value);
+    }
+  }
+
+  async #requestModelSettings(state: CodexFollowerState): Promise<FollowerModelSettings | null> {
     if (!this.supportsThreadSettings) return null;
     let resubscribe = false;
     const response = await this.connection.request(

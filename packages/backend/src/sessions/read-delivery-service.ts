@@ -29,6 +29,7 @@ import {
 } from "./read-delivery-ipc";
 import {
   readDeliveryObservation,
+  readDeliveryObservationCurrent,
   readDeliverySource,
   type ReadDeliveryObservation,
 } from "./read-delivery-observation";
@@ -205,8 +206,7 @@ export class ReadDeliveryService {
       const authorize = () => requireCurrent(() => admitted() && (outbox.current?.() ?? true));
       authorize();
       if (!reply.error && protectedRead) {
-        const observed = () =>
-          Boolean(evidence.witness?.current() && (evidence.executables?.current() ?? true));
+        const observed = () => readDeliveryObservationCurrent(evidence);
         requireCurrent(observed);
         const source = readDeliverySource(evidence);
         assertReadDeliverySource(source);
@@ -289,8 +289,7 @@ export class ReadDeliveryService {
           !admitted() ||
           now() >= expire ||
           !originalAuthority() ||
-          !evidence.witness?.current() ||
-          evidence.executables?.current() === false
+          !readDeliveryObservationCurrent(evidence)
         )
           return false;
         try {

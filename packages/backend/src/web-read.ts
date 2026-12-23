@@ -916,6 +916,7 @@ export class WebReadRequests {
         controlSessions: this.#controlSessions,
         isSessionObserved: (id) => this.isSessionObserved?.(id),
         runnerForSession: (id) => this.#codex.runnerObservation(id),
+        publishPresence: this.#codex.publishControlPresence,
       },
       value,
       schema,

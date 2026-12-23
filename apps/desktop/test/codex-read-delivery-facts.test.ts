@@ -197,6 +197,99 @@ describe.each(["paired HTTP", "paired WebSocket", "desktop direct"] as const)(
       );
     });
 
+    it.each(["same", "native binding", "released binding"] as const)(
+      "checks the managed binding at prepare: %s",
+      async (change) => {
+        const f = fixture();
+        expect(await f.send()).toMatchObject({ accepted: true });
+        const original = readManagedRecord(f.root, f.summary.id)!;
+        let armed = false;
+        await withDestination(
+          f,
+          transport,
+          (stage) => {
+            if (stage !== "prepare" || !armed) return;
+            armed = false;
+            if (change === "native binding")
+              saveManagedRecord(f.root, { ...original, native_id: randomUUID() });
+            if (change === "released binding")
+              saveManagedRecord(f.root, { ...original, released: true });
+            saveManagedRecord(f.root, original);
+          },
+          async (read) => {
+            const path = "/managed/capabilities?sessionId=" + f.summary.id;
+            const healthy = { status: 200, body: { features: { stop: { available: true } } } };
+            expect(await read(path)).toMatchObject(healthy);
+            armed = true;
+            const result = await read(path);
+            if (change === "same") expect(result).toMatchObject(healthy);
+            else expect(result).toEqual({ status: 409, body: { error: "session-unavailable" } });
+            expect(armed).toBe(false);
+            expect(await read(path)).toMatchObject(healthy);
+          },
+        );
+      },
+    );
+
+    it.each(["same", "replaced"] as const)(
+      "rechecks the registered workspace around a retained execution directory: %s",
+      async (change) => {
+        const f = fixture();
+        const cwd = join(f.workspace, "execution");
+        const displaced = join(f.root, "displaced-workspace");
+        mkdirSync(cwd);
+        f.setCwd(cwd);
+        expect(await f.send()).toMatchObject({ accepted: true });
+        let displacedWorkspace = false;
+        let armed = false;
+        function restore() {
+          if (!displacedWorkspace) return;
+          renameSync(cwd, join(displaced, "execution"));
+          rmSync(f.workspace, { recursive: true });
+          renameSync(displaced, f.workspace);
+          displacedWorkspace = false;
+        }
+        try {
+          await withDestination(
+            f,
+            transport,
+            (stage) => {
+              if (stage !== "handoff" || !armed) return;
+              armed = false;
+              if (change === "same") return;
+              renameSync(f.workspace, displaced);
+              mkdirSync(f.workspace);
+              renameSync(join(displaced, "execution"), cwd);
+              displacedWorkspace = true;
+            },
+            async (read) => {
+              const path = "/managed/capabilities?sessionId=" + f.summary.id;
+              const healthy = { status: 200, body: { features: { stop: { available: true } } } };
+              expect(await read(path)).toMatchObject(healthy);
+              armed = true;
+              const result = await read(path);
+              if (change === "same") expect(result).toMatchObject(healthy);
+              else {
+                expect(displacedWorkspace).toBe(true);
+                expect(result).toEqual({
+                  status: 403,
+                  body: {
+                    error: "session_workspace_mismatch",
+                    reason: "session-workspace-mismatch",
+                  },
+                });
+              }
+              expect(armed).toBe(false);
+              restore();
+              expect(await read(path)).toMatchObject(healthy);
+            },
+          );
+        } finally {
+          restore();
+        }
+      },
+    );
+
     it("invalidates a goal grant when the persisted goal changes after prepare", async () => {
       const f = fixture();
       expect(await f.send()).toMatchObject({ accepted: true });

@@ -122,7 +122,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `apps/desktop/test/claude-bridge-runtime.test.ts` | `legacyBytes` | 验证未协商的桥接租约仍限制输入。 | 旧 Claude 桥接插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/backend/src/agents/claude/claude-bridge.ts` | `legacyBytes` | 旧桥接租约只接受原来的字符和字节预算。 | 未协商长消息的 Claude 插件 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/backend/src/agents/codex/session-provider.ts` | `legacyBytes` | 跟随 Codex App 的原生 IPC 保留原有文本和帧预算。 | 使用 Codex App IPC 的会话 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
-| `packages/backend/src/agents/codex/codex-native-policy.ts` | `Compatibility: Keep the original refusal for older clients.` | 只为可核实的原生 Auto 策略提供桌面单次确认。证据不足时保留原来的拒绝码。 | 无权限细节的 Codex 转录、旧端和配对端 | 当受支持的 Codex 能稳定证明原写入根和原生互斥，再评估简化。 |
+| `packages/backend/src/sessions/native-history-fields.ts` | `and use the larger budget only for policy, leaving display fallbacks alone.` | 受管续接可读取更大的压缩历史以核策略；普通状态栏保留现有展示预算和索引值回退。 | 已压缩的 Codex 历史和仅有索引展示字段的版本 | 压缩历史能从有界读取接口给出独立的生效策略，不再依靠历史末尾解析。 |
+| `packages/backend/src/sessions/native-history-policy.ts` | `Compatibility: Keep the original refusal for older clients.` | 只为可核实的原生 Auto 策略提供桌面单次确认。证据不足时保留原来的拒绝码。 | 无权限细节的 Codex 转录、旧端和配对端 | 当受支持的 Codex 能稳定证明原写入根和原生互斥，再评估简化。 |
 | `packages/backend/src/agents/dsh/session-provider.ts` | `legacyBytes` | 新会话首条消息沿用 DSH 插件提供的较小预算。 | 使用现有 DSH 桥接插件的会话 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |
 | `packages/backend/src/agents/dsh/dsh-bridge.ts` | `Legacy plugin releases cached side conversations as roots. An absent row may just be offline.` | 插件 0.8.9 起报告原生明确标为侧边对话的会话 ID 与工作目录，宿主据此剔除旧目录缓存中的匹配条目。旧插件报告省略该字段。 | 从插件 0.8.8 或更早升级的目录缓存，以及同一宿主同时连接的新旧插件。 | 最低支持插件版本达到 0.8.9，并且受支持的升级来源都已核实清理旧缓存后移除。 |
 | `packages/web-client/src/message-text.ts` | `REMOTE_LEGACY_CODEX` | 在使用旧 Codex 写路由时仍按已确认的主机预算校验请求。 | 使用旧 Codex 写入口的客户端 | 核对受支持的主机、客户端和原生通道已支持扩展预算后移除。 |

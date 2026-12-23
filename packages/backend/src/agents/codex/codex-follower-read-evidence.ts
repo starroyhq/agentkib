@@ -16,15 +16,44 @@ type Evidence = {
 const evidenceByBridge = new WeakMap<CodexFollowerBridge, Evidence>();
 const pendingBySession = new Map<string, Promise<void>>();
 
-function sessionKey(dataDir: string, sessionId: string): string {
+function sessionKey(dataDir: string, sessionId: string | undefined): string {
   return JSON.stringify([dataDir, sessionId]);
 }
 
 export function pendingCodexFollowerCapabilityFacts(
   dataDir: string,
-  sessionId: string,
+  sessionId: string | undefined,
 ): Promise<void> | undefined {
   return pendingBySession.get(sessionKey(dataDir, sessionId));
+}
+
+/** Order host-observed facts against prepared reads before they are exposed to callers. */
+export function publishCodexReadFacts(
+  dataDir: string,
+  sessionId: string | undefined,
+  update: () => void,
+): Promise<void> | undefined {
+  const key = sessionKey(dataDir, sessionId);
+  const previous = pendingBySession.get(key);
+  const commit = () => commitReadFacts(dataDir, sessionId, update);
+  if (!previous && commit()) return;
+  const retry = async () => {
+    do {
+      await delay(10, undefined, { ref: false });
+    } while (!commit());
+  };
+  const pending = (previous ? previous.then(retry) : retry()).finally(() => {
+    if (pendingBySession.get(key) === pending) pendingBySession.delete(key);
+  });
+  pendingBySession.set(key, pending);
+  return pending;
+}
+
+export function codexControlPresencePublisher(dataDir: string, hasReads: (id: string) => boolean) {
+  return (id: string, update: () => void): Promise<void> | undefined => {
+    if (hasReads(id)) return publishCodexReadFacts(dataDir, id, update);
+    update();
+  };
 }
 
 /** Register in the same synchronous call that reads the selected state for capabilities. */
@@ -68,28 +97,30 @@ export function publishCodexFollowerCapabilityFacts(
   const projection = capabilityProjection(bridge);
   if (evidence.projection === projection) return evidence.pending;
   evidence.projection = projection;
-  if (evidence.pending || commit(evidence)) return evidence.pending;
-
   // A synchronous handoff may already hold the guard in another process.
   // Keep each observed transition retired when the pending publication commits,
   // even if a later notification restores its original projection in the meantime.
-  const key = sessionKey(evidence.dataDir, evidence.sessionId);
-  const pending = retryCommit(evidence).finally(() => {
-    if (pendingBySession.get(key) === pending) pendingBySession.delete(key);
+  if (evidence.pending) return evidence.pending;
+  const pending = publishCodexReadFacts(evidence.dataDir, evidence.sessionId, () => {
+    evidence.epoch++;
+  })?.finally(() => {
     evidence.pending = undefined;
   });
   evidence.pending = pending;
-  pendingBySession.set(key, pending);
   return pending;
 }
 
-function commit(evidence: Evidence): boolean {
+function commitReadFacts(
+  dataDir: string,
+  sessionId: string | undefined,
+  update: () => void,
+): boolean {
   const publish = () => {
-    evidence.epoch++;
-    queueReadFactsChanged(evidence.dataDir, "queue", [evidence.sessionId]);
+    update();
+    queueReadFactsChanged(dataDir, "queue", sessionId === undefined ? undefined : [sessionId]);
   };
   try {
-    writeReadDeliveryFacts(evidence.dataDir, publish);
+    writeReadDeliveryFacts(dataDir, publish);
   } catch (error) {
     if (!(error instanceof ReadDeliveryError)) throw error;
     if (error.reason === "busy") return false;
@@ -99,12 +130,6 @@ function commit(evidence: Evidence): boolean {
     publish();
   }
   return true;
-}
-
-async function retryCommit(evidence: Evidence): Promise<void> {
-  do {
-    await delay(10, undefined, { ref: false });
-  } while (!commit(evidence));
 }
 
 function capabilityProjection(bridge: CodexFollowerBridge): string | null {

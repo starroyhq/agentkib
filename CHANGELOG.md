@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.40.6
+
+### English
+
+- Fixed a queue refresh issue on desktop and paired web. If the session or its read access changes during a read, AgentKib asks you to refresh the outgoing queue.
+- Adding an image while a session is running no longer turns the queue button into Stop while the upload is pending or has failed. Retry the upload or remove the failed attachment to queue the message again. Removing an attachment no longer shows a misleading session read error.
+
+See the [upgrade guide](docs/UPGRADING.md#updating-to-0406).
+
+### 简体中文
+
+- 修复桌面和配对 Web 的待发队列刷新。读取期间如果会话或读取权限发生变化，会提示重新读取队列。
+- 修复运行中插入图片时，上传中或上传失败会把排队按钮变为停止的问题。重试成功或移除失败的附件后可以继续排队。移除附件时不再误报会话读取失败。
+
+详见[升级指南](docs/UPGRADING.md#更新至-0406)。
+
+### 繁體中文
+
+- 修正桌面與配對 Web 的待傳佇列重新整理。讀取期間若對話或讀取權限變更，會提示重新讀取佇列。
+- 修正對話執行期間插入圖片時，正在上傳或上傳失敗會讓排入佇列的按鈕變成停止按鈕的問題。重試成功或移除上傳失敗的附件後，可以繼續排入佇列。移除附件時不再誤報對話讀取失敗。
+
+詳見[升級指南](docs/UPGRADING.md#更新至-0406)。
+
+### 日本語
+
+- デスクトップとペアリング済み Web の送信待ちキューの更新を修正しました。読み取り中にセッションや読み取り権限が変わった場合は、キューの再読み込みを案内します。
+- セッションの実行中に画像を追加しても、アップロード中や失敗時にキューへ追加するボタンが停止ボタンに変わらなくなりました。アップロードをやり直すか、失敗した添付ファイルを削除すれば、再びキューに追加できます。添付ファイルを削除した際に、セッションを読み取れないという誤った通知も表示されなくなりました。
+
+詳しくは[アップグレードガイド](docs/UPGRADING.md#updating-to-0406)をご覧ください。
+
 ## 0.40.5
 
 ### English

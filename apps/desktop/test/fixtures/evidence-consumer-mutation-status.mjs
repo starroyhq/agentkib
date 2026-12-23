@@ -231,17 +231,17 @@ export const currentMutationWitnesses = {
     message: "AssertionError: expected [] to have a length of 1 but got +0",
   },
   "queue.reopen": {
-    measuredHead: "8a6d9c55d919ed12b5ad18704cb09735585fa798",
+    measuredHead: "5c43f4f712b07c2826fbd7947621cdc6cb841afa",
     probe: "no-legacy-rotation-on-activation",
     source: "packages/backend/src/sessions/provider-policy-work.ts",
-    log: "ak1190-sink-mutations-zmgn_end/queue.reopen.json",
+    log: "ak1190-sink-mutations-65zz_okt/queue.reopen.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "queue.legacy-envelope": {
-    measuredHead: "8a6d9c55d919ed12b5ad18704cb09735585fa798",
+    measuredHead: "5c43f4f712b07c2826fbd7947621cdc6cb841afa",
     probe: "no-legacy-rotation-on-activation",
     source: "packages/backend/src/sessions/provider-policy-work.ts",
-    log: "ak1190-sink-mutations-zmgn_end/queue.legacy-envelope.json",
+    log: "ak1190-sink-mutations-65zz_okt/queue.legacy-envelope.json",
     message: "AssertionError: expected true to be false // Object.is equality",
   },
   "migration.cut": {
@@ -381,10 +381,10 @@ export const currentMutationWitnesses = {
     message: 'Error: promise resolved "true" instead of rejecting',
   },
   "report.legacy-reopen": {
-    measuredHead: "8a6d9c55d919ed12b5ad18704cb09735585fa798",
+    measuredHead: "5c43f4f712b07c2826fbd7947621cdc6cb841afa",
     probe: "report-legacy-degenerate",
     source: "packages/backend/src/sessions/provider-policy-work.ts",
-    log: "ak1190-sink-mutations-zmgn_end/report.legacy-reopen.json",
+    log: "ak1190-sink-mutations-65zz_okt/report.legacy-reopen.json",
     message: "AssertionError: expected [] to deeply equal [ { …(4) } ]",
   },
   "report.transfer-check": {

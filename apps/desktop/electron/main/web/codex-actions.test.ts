@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { WebClient, type SessionQueue } from "@agentkib/web-client";
 import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
@@ -2110,3 +2111,33 @@ it.each([
     ).toBe(false);
   },
 );
+
+it("keeps paused evidence through the actual Codex queue client route", async () => {
+  await pair({ advancedControl: true });
+  runtime.mockImplementation(async (input) => {
+    if ((input as { operation?: string }).operation === "queue-list")
+      return {
+        paused: true,
+        requiresResume: true,
+        data: [{ id: "q", input: [{ type: "text", text: "Still waiting" }] }],
+      };
+    return runtimeHandler(input);
+  });
+  const client = new WebClient();
+  vi.spyOn(client, "request").mockImplementation(async (path) => {
+    const result = await http(`/${path}`);
+    expect(result.status).toBe(200);
+    return result.data;
+  });
+  const expected: SessionQueue = {
+    sessionId: "session",
+    paused: true,
+    requiresResume: true,
+    data: [{ id: "q", text: "Still waiting", hasAttachments: false }],
+  };
+  expect(await client.sessionQueue("session", "codex")).toEqual(expected);
+  expect(await service.localRequest("/codex/queue?sessionId=session")).toMatchObject({
+    status: 200,
+    body: expected,
+  });
+});

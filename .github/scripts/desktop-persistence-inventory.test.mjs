@@ -180,3 +180,23 @@ test("rejects symbolic and hard links at the registered coordination paths", asy
     message: 'Unregistered persistence entry runtime/"read-delivery"',
   });
 });
+
+test("registers an AGY library lock only for an unsigned decimal device and inode", async (t) => {
+  const roots = await fixture(t);
+  const lock = "codex-managed/agy-library-16777234-9007199254740993.lock";
+  await file(roots.dataDir, lock);
+  assert.equal((await verifyDesktopPersistenceInventory(roots)).runtime.files, 1);
+  for (const basename of ["-1-2", "1--2", "1-2e3", "0x1-2", "1-"]) {
+    const name = `codex-managed/agy-library-${basename}.lock`;
+    await file(roots.dataDir, name);
+    await assert.rejects(verifyDesktopPersistenceInventory(roots), {
+      message: `Unregistered persistence entry runtime/${JSON.stringify(name)}`,
+    });
+    await rm(path.join(roots.dataDir, name));
+  }
+  await rm(path.join(roots.dataDir, lock));
+  await symlink(path.join(roots.dataDir, "missing"), path.join(roots.dataDir, lock));
+  await assert.rejects(verifyDesktopPersistenceInventory(roots), {
+    message: `Unregistered persistence entry runtime/${JSON.stringify(lock)}`,
+  });
+});

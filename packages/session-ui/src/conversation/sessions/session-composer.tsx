@@ -34,7 +34,7 @@ import {
   queueAccessGranted,
   queueActionGranted,
   registeredRunningSteer,
-  registeredSessionQueue,
+  sessionQueuePlacement,
 } from "../../agents/session-queue";
 import {
   hostAdmitsManagedSend,
@@ -745,14 +745,7 @@ export function SessionComposer({
     ready &&
     !occupiedDraft &&
     validHistoryMessage(draft, historyReferences, attachmentIds.length > 0, limit);
-  const queuePanel =
-    current?.id === selected
-      ? registeredSessionQueue(
-          current.agent,
-          provider,
-          live?.sessionId === selected ? live.executionMode : undefined,
-        )
-      : undefined;
+  const queuePanel = sessionQueuePlacement(session, provider, true);
   const turnNotice = sessionTurnNotice({
     current,
     selected,

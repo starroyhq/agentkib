@@ -1624,98 +1624,111 @@ describe("desktop embedded conversation", () => {
       await waitFor(() => expect(screen.queryByText("结果未确认")).not.toBeInTheDocument());
     });
 
-    it("retries only the refused queue-delete action without submitting an unrelated composer draft", async () => {
-      const initial: Live = {
-        ...live(),
-        revision: 7,
-        status: "running",
-        turnId: "turn-1",
-        sendEnabled: true,
-      };
-      const actions: Array<{ operation: string; body: Record<string, unknown> }> = [];
-      let deleteAttempts = 0;
-      await open(
-        initial,
-        "zh-CN",
-        false,
-        ({ bridge }) => {
-          const original = vi.mocked(bridge.request).getMockImplementation()!;
-          vi.mocked(bridge.request).mockImplementation(async (path, body) => {
-            if (path.startsWith("managed/capabilities?")) {
-              return {
-                status: 200,
-                body: {
-                  sessionId: initial.sessionId,
-                  executionMode: initial.executionMode,
-                  status: initial.status,
-                  features: {
-                    send: { available: true },
-                    steer: { available: true },
-                    queue: { available: true },
-                    "queue-list": { available: true },
-                    "queue-delete": { available: true },
-                  },
-                },
-              };
-            }
-            if (path.startsWith("managed/queue?")) {
-              return {
-                status: 200,
-                body: {
-                  paused: false,
-                  requiresResume: false,
-                  data: [
-                    {
-                      id: "q-42",
-                      text: "Queued follow-up to remove",
-                      status: "pending",
-                      actions: { delete: { available: true } },
-                    },
-                  ],
-                },
-              };
-            }
-            if (path === "managed/action") {
-              const payload = body as Record<string, unknown>;
-              actions.push({ operation: String(payload.operation), body: payload });
-              if (payload.operation === "queue-delete" && deleteAttempts === 0) {
-                deleteAttempts++;
+    it.each([false, true])(
+      "keeps the refused removal tied to its queue read after the dialog closes (invalidated: %s)",
+      async (invalidated) => {
+        const initial: Live = {
+          ...live(),
+          revision: 7,
+          status: "running",
+          turnId: "turn-1",
+          sendEnabled: true,
+        };
+        const actions: Array<{ operation: string; body: Record<string, unknown> }> = [];
+        let deleteAttempts = 0;
+        const fixture = await open(
+          initial,
+          "zh-CN",
+          false,
+          ({ bridge }) => {
+            const original = vi.mocked(bridge.request).getMockImplementation()!;
+            vi.mocked(bridge.request).mockImplementation(async (path, body) => {
+              if (path.startsWith("managed/capabilities?")) {
                 return {
-                  status: 409,
-                  body: { error: "stale_state", controlOutcome: "not-dispatched" },
+                  status: 200,
+                  body: {
+                    sessionId: initial.sessionId,
+                    executionMode: initial.executionMode,
+                    status: initial.status,
+                    features: {
+                      send: { available: true },
+                      steer: { available: true },
+                      queue: { available: true },
+                      "queue-list": { available: true },
+                      "queue-delete": { available: true },
+                    },
+                  },
                 };
               }
-              return { status: 200, body: { accepted: true } };
-            }
-            return original(path, body);
-          });
-        },
-        "actions",
-      );
+              if (path.startsWith("managed/queue?")) {
+                return {
+                  status: 200,
+                  body: {
+                    paused: false,
+                    requiresResume: false,
+                    data: [
+                      {
+                        id: "q-42",
+                        text: "Queued follow-up to remove",
+                        status: "pending",
+                        actions: { delete: { available: true } },
+                      },
+                    ],
+                  },
+                };
+              }
+              if (path === "managed/action") {
+                const payload = body as Record<string, unknown>;
+                actions.push({ operation: String(payload.operation), body: payload });
+                if (payload.operation === "queue-delete" && deleteAttempts === 0) {
+                  deleteAttempts++;
+                  return {
+                    status: 409,
+                    body: { error: "stale_state", controlOutcome: "not-dispatched" },
+                  };
+                }
+                return { status: 200, body: { accepted: true } };
+              }
+              return original(path, body);
+            });
+          },
+          "actions",
+        );
 
-      // Keep an unrelated draft in the composer while Session operations is open.
-      const input = document.querySelector("textarea") as HTMLTextAreaElement;
-      expect(input).not.toBeNull();
-      fireEvent.change(input, { target: { value: "Unrelated composer draft" } });
+        // Keep an unrelated draft in the composer while Session operations is open.
+        const input = document.querySelector("textarea") as HTMLTextAreaElement;
+        expect(input).not.toBeNull();
+        fireEvent.change(input, { target: { value: "Unrelated composer draft" } });
 
-      // Delete queue item q-42 from the Session operations dialog.
-      fireEvent.click(await screen.findByRole("button", { name: "移除" }));
-      fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
+        // Delete queue item q-42 from the Session operations dialog.
+        fireEvent.click(await screen.findByRole("button", { name: "移除" }));
+        fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
 
-      // Slot B must show 未执行 + 重试 (never 未发送), and keep the unrelated draft intact.
-      expect(await screen.findByText("未执行")).toBeVisible();
-      expect(screen.queryByText("未发送")).not.toBeInTheDocument();
-      expect(input.value).toBe("Unrelated composer draft");
+        // Slot B must show 未执行 + 重试 (never 未发送), and keep the unrelated draft intact.
+        expect(await screen.findByText("未执行")).toBeVisible();
+        expect(screen.queryByText("未发送")).not.toBeInTheDocument();
+        expect(input.value).toBe("Unrelated composer draft");
 
-      fireEvent.click(screen.getByRole("button", { name: "重试" }));
-      await waitFor(() => expect(actions).toHaveLength(2));
-      expect(actions.map((entry) => entry.operation)).toEqual(["queue-delete", "queue-delete"]);
-      expect(actions[1].body).toMatchObject({
-        operation: "queue-delete",
-        queuedSubmissionId: "q-42",
-      });
-      expect(input.value).toBe("Unrelated composer draft");
-    });
+        const retry = screen.getByRole("button", { name: "重试" });
+        await act(async () => {
+          if (invalidated) fixture.controlChanged();
+          fireEvent.click(retry);
+        });
+        if (invalidated) {
+          expect(actions.map(({ operation }) => operation)).toEqual(["queue-delete"]);
+          expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
+          expect(input.value).toBe("Unrelated composer draft");
+          return;
+        }
+        expect(actions).toHaveLength(2);
+        expect(actions.map((entry) => entry.operation)).toEqual(["queue-delete", "queue-delete"]);
+        expect(actions[1].body).toMatchObject({
+          operation: "queue-delete",
+          queuedSubmissionId: "q-42",
+        });
+        expect(input.value).toBe("Unrelated composer draft");
+      },
+    );
 
     it("labels the submitted message only after checking for 300ms and keeps Slot B empty", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });

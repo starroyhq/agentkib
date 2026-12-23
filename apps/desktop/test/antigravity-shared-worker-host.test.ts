@@ -11244,13 +11244,15 @@ it.each(
       ? 0
       : source.endsWith("foreign refusal")
         ? 4
-        : hasCompetitor ||
-            source === "wrong edit device" ||
-            source === "wrong edit scope" ||
-            source === "historical fork foreign role" ||
-            source === "historical fork referenced by another item"
-          ? 2
-          : 1;
+        : editedBeforeReplacement
+          ? 3
+          : hasCompetitor ||
+              source === "wrong edit device" ||
+              source === "wrong edit scope" ||
+              source === "historical fork foreign role" ||
+              source === "historical fork referenced by another item"
+            ? 2
+            : 1;
     expect.soft(before.blockers).toHaveLength(blockerCount);
     // A poisoned admission can be hidden from this device, but its refusal still applies.
     if (source !== "wrong device" && source !== "wrong edit device" && source !== "missing edit")

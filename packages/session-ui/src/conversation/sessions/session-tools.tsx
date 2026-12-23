@@ -1,5 +1,12 @@
-import { permanentDeleteButtonClassName, SessionDeleteImpact } from "./session-delete-impact";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
+import { nextQueueObservationOrder } from "./queue-read-order";
+import {
+  bindQueueAction,
+  matchesQueueRead,
+  queueWriteAllowed,
+  queueWriteGrant,
+} from "./queue-write-grant";
+import { permanentDeleteButtonClassName, SessionDeleteImpact } from "./session-delete-impact";
 import {
   ApiError,
   sessionMessageFits,
@@ -18,17 +25,19 @@ import {
   type SessionSettings,
   type WebClient,
 } from "@agentkib/web-client";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   canReadSessionQueue,
   moveQueuedItemUp,
   queueActionGranted,
+  queueAccessGranted,
   queueItemPending,
   queueItemPreview,
-  registeredSessionQueue,
+  sessionQueuePlacement,
   reorderableQueueItems,
 } from "../../agents/session-queue";
 import { ComposerModelPicker } from "../../composer-model-picker";
+import { sessionComposerSurface } from "../../session-composer-access";
 import { sessionTurnStatus } from "../../session-turn-status";
 import { activeSettingsEvidence, settingsTurnLocked } from "../../session-settings-access";
 import type { InteractionLocale } from "../../interaction-model";
@@ -44,6 +53,7 @@ import { CLAUDE_MISSING_HISTORY_REASON } from "../../reason-code-presentation";
 import { sessionDeleteDetail } from "../../agents/session-delete-copy";
 import { sessionCopyForSurface, sessionReason } from "./session-copy";
 import { webLayoutCopy } from "./web-layout-copy";
+import { useQueueReadAccess } from "./queue-read-access";
 
 type ActionFields = Omit<
   Partial<SessionActionBody>,
@@ -129,38 +139,43 @@ export function SessionTools({
   const agentCopy = sessionAgentCopy[locale];
   const provider = resolveSessionProvider(current, capabilities);
   const stopPausesQueue = sessionStopPausesQueue(capabilities, selected);
-  const registeredQueue =
-    current?.id === selected
-      ? registeredSessionQueue(
-          current.agent,
-          provider,
-          stopPausesQueue && live?.sessionId === selected ? live.executionMode : undefined,
-        )
-      : undefined;
+  const lan = client?.connection?.type === "lan-http";
+  const registeredQueue = sessionQueuePlacement(
+    session,
+    provider,
+    !!access && sessionComposerSurface(current, access) === "managed",
+    stopPausesQueue,
+  );
   const operationsQueue =
     provider?.operations.execution && registeredQueue?.surface === "operations"
       ? registeredQueue
       : undefined;
   const queueAgent = operationsQueue?.agent;
   // LAN Codex capabilities only grant queue actions for this device's own waiting item.
-  const lanWaitQueue =
-    client?.connection?.type === "lan-http" && operationsQueue?.connection === "native-app";
+  const lanWaitQueue = lan && operationsQueue?.connection === "native-app";
   const queueReadable = lanWaitQueue
     ? access?.status === "approved" &&
       access.device?.send === true &&
       capabilities?.sessionId === selected &&
       capabilities.features["queue-list"]?.available === true
     : canReadSessionQueue(operationsQueue, selected, capabilities, access);
-  const queueScope = JSON.stringify([
-    selected,
-    queueAgent,
-    current?.workspace_id,
-    access?.bootId,
-    access?.device?.id,
-  ]);
+  const queuePermitted =
+    !!operationsQueue &&
+    (lanWaitQueue
+      ? access?.status === "approved" && access.device?.send === true
+      : queueAccessGranted(access));
+  const {
+    scope: queueScope,
+    generation: queueGeneration,
+    released: queueReleased,
+    blocked: queueBlocked,
+    reason: queueRefusal,
+    canRetainReleased,
+  } = useQueueReadAccess(session, queuePermitted, operationsQueue?.readBindingRefusals);
+  const mayDisplayQueue = queueBlocked ? canRetainReleased : queueReadable;
   const queueAuthority = useMemo(
-    () => ({ client, scope: queueScope, readable: queueReadable }),
-    [client, queueScope, queueReadable],
+    () => ({ scope: queueScope, mayDisplayQueue }),
+    [queueScope, mayDisplayQueue],
   );
   const isClaude = current?.agent === "claude-code";
   const modelsInOperations = restrictedModelControls === "operation-panel";
@@ -180,24 +195,29 @@ export function SessionTools({
     onOpenChange?.(value);
   }
   const layout = webLayoutCopy[locale];
+  const [revision, setRevision] = useState(0);
+  const activeRead = useRef<AbortController>(undefined);
   const [queueSnapshot, setQueueSnapshot] = useState<{
     authority: typeof queueAuthority;
     queue?: SessionQueue;
+    grant?: ReturnType<typeof queueWriteGrant>;
     error?: string;
   }>();
   const currentQueue = queueSnapshot?.authority === queueAuthority ? queueSnapshot : undefined;
-  const queue = currentQueue?.queue;
-  const queueError = currentQueue?.error;
+  const queue = mayDisplayQueue ? currentQueue?.queue : undefined;
+  const queueError = !queueBlocked ? currentQueue?.error : undefined;
   const [options, setOptions] = useState<ManagedOptions>();
   const [name, setName] = useState("");
   const [queueEdit, setQueueEdit] = useState<{
-    authority: typeof queueAuthority;
+    grant: NonNullable<typeof currentQueue>["grant"];
     id: string;
     text: string;
   }>();
-  const editing = queueEdit?.authority === queueAuthority ? queueEdit.id : undefined;
-  const text = queueEdit?.authority === queueAuthority ? queueEdit.text : "";
-  const [revision, setRevision] = useState(0);
+  const editing =
+    queueEdit?.grant?.isCurrent() && queueEdit.grant === currentQueue?.grant
+      ? queueEdit.id
+      : undefined;
+  const text = editing ? (queueEdit?.text ?? "") : "";
   const [operation, setOperation] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   useEffect(() => {
@@ -209,26 +229,67 @@ export function SessionTools({
     setName(current?.title ?? "");
   }, [selected, current?.title]);
   useEffect(() => {
+    if (queueBlocked) setQueueEdit(undefined);
+  }, [queueBlocked]);
+  useLayoutEffect(() => {
     if (!open || !selected || access?.status !== "approved") return;
     const abort = new AbortController();
     let flight = false;
     let dirty = false;
     const load = async () => {
-      if (!queueAgent || !queueReadable) return;
+      if (!queueAgent || !queueReadable || queueBlocked || !queueScope.readCurrent(queueGeneration))
+        return;
+      activeRead.current?.abort();
       if (flight) {
         dirty = true;
         return;
       }
       flight = true;
+      setQueueSnapshot((prior) =>
+        prior?.authority === queueAuthority ? { ...prior, grant: undefined } : prior,
+      );
       try {
         do {
           dirty = false;
+          const read = (activeRead.current = new AbortController());
+          const started = nextQueueObservationOrder();
           try {
             const result = await client.sessionQueue(selected, queueAgent, abort.signal);
-            if (!abort.signal.aborted && (!result.sessionId || result.sessionId === selected))
-              setQueueSnapshot({ authority: queueAuthority, queue: result });
+            if (
+              !abort.signal.aborted &&
+              !read.signal.aborted &&
+              queueScope.readCurrent(queueGeneration, started)
+            ) {
+              if (matchesQueueRead(result, selected))
+                setQueueSnapshot({
+                  authority: queueAuthority,
+                  queue: result,
+                  grant: queueWriteGrant(
+                    queueScope,
+                    selected,
+                    queueGeneration,
+                    started,
+                    read.signal,
+                    result,
+                  ),
+                });
+              else {
+                queueScope.invalidateQueue();
+                setQueueSnapshot((prior) => ({
+                  authority: queueAuthority,
+                  queue: prior?.authority === queueAuthority ? prior.queue : undefined,
+                  error: copy.unavailableQueue,
+                }));
+              }
+            }
           } catch (error) {
-            if (!abort.signal.aborted) {
+            if (
+              !abort.signal.aborted &&
+              !read.signal.aborted &&
+              queueScope.readCurrent(queueGeneration)
+            ) {
+              if (queueScope.rejectQueueRead(error, started, operationsQueue?.readBindingRefusals))
+                return;
               setQueueSnapshot({
                 authority: queueAuthority,
                 error:
@@ -238,7 +299,7 @@ export function SessionTools({
               });
             }
           }
-        } while (dirty && !abort.signal.aborted);
+        } while (dirty && !abort.signal.aborted && queueScope.readCurrent(queueGeneration));
       } finally {
         flight = false;
       }
@@ -254,10 +315,7 @@ export function SessionTools({
           if (!abort.signal.aborted) setOptions(undefined);
         });
     const unsubscribe = subscribeSessionInvalidation(client, (id, domains) => {
-      if (
-        (!id || id === selected) &&
-        domains.some((domain) => ["queue", "ownership"].includes(domain))
-      )
+      if ((!id || id === selected) && (domains.includes("queue") || domains.includes("receipts")))
         void load();
     });
     return () => {
@@ -277,6 +335,10 @@ export function SessionTools({
     limitedSettings,
     queueAgent,
     queueReadable,
+    queueBlocked,
+    operationsQueue?.readBindingRefusals,
+    queueScope,
+    queueGeneration,
     queueAuthority,
   ]);
   if (!current || !provider?.operations.execution) return null;
@@ -326,10 +388,12 @@ export function SessionTools({
     attachments: copy.attachment,
   };
   async function run(action: SessionAction, fields: ActionFields = {}): Promise<boolean> {
-    if (!enabled(action, fields)) return false;
+    const bound = bindQueueAction(action, currentQueue?.grant, fields) ?? fields;
+    if (!queueWriteAllowed(action, bound, selected, client) || !enabled(action, fields))
+      return false;
     setOperation(true);
     try {
-      const result = await runSessionAction(action, fields);
+      const result = await runSessionAction(action, bound);
       if (result) {
         if (action === "archive" && removesMissingHistory && result.accepted !== true) return false;
         if (action === "inspect") setContext(result.context);
@@ -385,8 +449,9 @@ export function SessionTools({
   const reorderable = operationsQueue ? reorderableQueueItems(queue?.data, operationsQueue) : [];
   const offeredQueueAction = (action: SessionQueueAction) =>
     operationsQueue?.actions.includes(action) === true;
+  const queueFresh = queueReadable && !queueBlocked && currentQueue?.grant?.isCurrent() === true;
   const queueActionAllowed = (action: SessionQueueAction) =>
-    queueReadable &&
+    queueFresh &&
     (lanWaitQueue
       ? action === "delete" && offeredQueueAction(action)
       : queueActionGranted(operationsQueue, action, access));
@@ -594,11 +659,33 @@ export function SessionTools({
           )}
           {operationsQueue && (
             <OperationGroup title={operationsQueue.title?.(locale) ?? copy.queue}>
-              {!queueReadable && (
+              {queueReleased ? (
                 <OperationRow>
-                  <Button type="button" variant="outline" size="sm" disabled>
-                    {copy.queue}
-                  </Button>
+                  <p role="status" className="text-xs text-muted-foreground">
+                    {copy.queueReleased}
+                    {!!queue?.data.length && <> {copy.queueLastKnown}</>}
+                  </p>
+                </OperationRow>
+              ) : queueBlocked ? (
+                <OperationRow>
+                  <p role="status">
+                    {queueRefusal ? explainReason(queueRefusal).text : copy.queueReadFailed}
+                  </p>
+                </OperationRow>
+              ) : (
+                !queueReadable && (
+                  <OperationRow>
+                    <Button type="button" variant="outline" size="sm" disabled>
+                      {copy.queue}
+                    </Button>
+                  </OperationRow>
+                )
+              )}
+              {!queueReleased && !queueFresh && !!queue?.data.length && (
+                <OperationRow>
+                  <p role="status" className="text-xs text-muted-foreground">
+                    {copy.queueLastKnown}
+                  </p>
                 </OperationRow>
               )}
               {(queuePaused || !stopPausesQueue) && (
@@ -611,7 +698,8 @@ export function SessionTools({
                       {agentCopy.queuePaused}
                     </span>
                   )}
-                  {!stopPausesQueue &&
+                  {!queueReleased &&
+                    !stopPausesQueue &&
                     actionButton(
                       `queue-${queuePauseAction}`,
                       queuePauseAction === "resume" ? agentCopy.resumeQueue : agentCopy.pauseQueue,
@@ -630,9 +718,11 @@ export function SessionTools({
                   <p role="status">{queueError}</p>
                 </OperationRow>
               )}
-              {queue?.data?.length === 0 && (
+              {!lanWaitQueue && queueFresh && queue?.data.length === 0 && (
                 <OperationRow>
-                  <p className="text-muted-foreground">{copy.queueEmpty}</p>
+                  <p className="text-muted-foreground">
+                    {operationsQueue.partialReads ? copy.queueCompletenessUnknown : copy.queueEmpty}
+                  </p>
                 </OperationRow>
               )}
               {queue?.data?.map((item) => {
@@ -673,7 +763,7 @@ export function SessionTools({
                         value={text}
                         onChange={(e) =>
                           setQueueEdit({
-                            authority: queueAuthority,
+                            grant: currentQueue?.grant,
                             id: item.id,
                             text: e.target.value,
                           })
@@ -693,7 +783,7 @@ export function SessionTools({
                             void run("queue-update", { queuedSubmissionId: item.id, text });
                           else
                             setQueueEdit({
-                              authority: queueAuthority,
+                              grant: currentQueue?.grant,
                               id: item.id,
                               text: item.text ?? "",
                             });

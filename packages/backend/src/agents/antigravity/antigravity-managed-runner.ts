@@ -93,8 +93,10 @@ function acpIdText(value: AcpId): string {
 
 export type AntigravityAttachOptions = {
   launchRevision?(): number | undefined;
+  beforeNativeStart?(): void;
   beforeAttach?(): Promise<void>;
   beforeConfigure?(sessionId: string): Promise<void>;
+  deferAttachmentEvents?: boolean;
   verifyManagedWrite?(operation: "attach" | "settings"): void;
   lease?: { transfer(): void; release(): void };
   shared?: { owner: AntigravitySharedProcess; slotId?: string };
@@ -209,7 +211,12 @@ export class AntigravityManagedRunner {
     const deadline = performance.now() + ATTACH_TIMEOUT_MS;
     let retire: (() => (() => void) | undefined) | undefined;
     const ticket = await prepareAntigravityControlLaunch(executable, options.launchRevision, env);
-    const authorize = options.verifyManagedWrite && (() => options.verifyManagedWrite?.("attach"));
+    const authorize =
+      (options.beforeNativeStart || options.verifyManagedWrite) &&
+      (() => {
+        options.beforeNativeStart?.();
+        options.verifyManagedWrite?.("attach");
+      });
     authorize?.();
     const client = AcpClient.spawn(ticket, antigravityAcpArgs(executable), workspace, env, {
       timeout: ATTACH_TIMEOUT_MS,
@@ -275,7 +282,7 @@ export class AntigravityManagedRunner {
           deadline,
         ),
       );
-      void runner.#consume();
+      if (!options.deferAttachmentEvents) void runner.#consume();
       retire = () =>
         options.canRetireForLogin?.(runner) &&
         runner.#idleForWrite() &&
@@ -438,11 +445,17 @@ export class AntigravityManagedRunner {
     this.#legacyMessageIndex = 0;
     this.#status = "idle";
     this.#settingsRevisionFloor = this.#revision = initialRevision;
-    this.#publishSnapshot();
+    if (!options.deferAttachmentEvents) this.#publishSnapshot();
   }
 
   observeSharedTurn(observer: AntigravityTurnObserver) {
     this.observeTurn = observer;
+  }
+
+  /** Start publishing once the standalone provider has verified and registered the attachment. */
+  publishDeferredAttachment(): void {
+    this.#publishSnapshot();
+    void this.#consume();
   }
 
   observeActivity(record: AntigravityActivityWriter) {

@@ -13,6 +13,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { homeSessionGroups, workStoppedByQuit, type HomeSession } from "@agentkib/session-catalog";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
+import { AntigravityAttachmentLifecycle } from "../../../packages/backend/src/agents/antigravity/attachment-lifecycle";
 import { Commands } from "../../../packages/backend/src/commands";
 import {
   claimManagedCommand,
@@ -83,6 +84,8 @@ function fixture() {
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue("/synthetic/acp");
   const state = { status: "idle", reason: null as string | null, revision: 0, connected: false };
   let onIdle: (() => void) | undefined;
+  const register = vi.spyOn(AntigravityAttachmentLifecycle.prototype, "register");
+  const publishDeferredAttachment = vi.fn();
   const runner = {
     client: {
       get transportOpen() {
@@ -103,6 +106,7 @@ function fixture() {
       reason: state.reason,
     }),
     confirmedSettings: {},
+    publishDeferredAttachment,
     send: vi.fn(async (_text: string, revision: number, beforeDispatch?: () => void) => {
       if (revision !== state.revision) throw new Error("stale Antigravity revision");
       beforeDispatch?.();
@@ -153,7 +157,19 @@ function fixture() {
       sessionId: id,
       experimentalEnabled: true,
     })) as { runtimeBootId: string; revision: number };
-  return { web, id, state, row, connect, live, root, database, sendNative: runner.send };
+  return {
+    web,
+    id,
+    state,
+    row,
+    connect,
+    live,
+    root,
+    database,
+    publishDeferredAttachment,
+    register,
+    sendNative: runner.send,
+  };
 }
 
 describe("Antigravity sessions run by AgentKib", () => {
@@ -193,6 +209,13 @@ describe("Antigravity sessions run by AgentKib", () => {
     expect(f.connect).toHaveBeenCalledOnce();
     await expect(send(inactive.revision)).resolves.toMatchObject({ accepted: true });
     expect(f.connect).toHaveBeenCalledTimes(2);
+    expect(f.publishDeferredAttachment).toHaveBeenCalledTimes(2);
+    for (const [index, order] of f.publishDeferredAttachment.mock.invocationCallOrder.entries()) {
+      expect(f.connect.mock.calls[index]?.[8]).toMatchObject({ deferAttachmentEvents: true });
+      expect(f.register.mock.calls[index]?.[0]).toBe(f.id);
+      expect(f.register.mock.invocationCallOrder[index]).toBeLessThan(order);
+      expect(order).toBeLessThan(f.sendNative.mock.invocationCallOrder[index]!);
+    }
     expect((await f.live()).revision).toBeGreaterThan(inactive.revision);
   });
 

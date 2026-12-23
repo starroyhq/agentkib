@@ -133,7 +133,7 @@ export class AntigravityHistory {
   async list(
     workspace: string,
     matches?: (nativeRef: string) => boolean,
-    resolve?: { hint: string | undefined },
+    resolve?: { hint: string | undefined; requireCompleteSource?: boolean },
   ): Promise<NativeListing & { retainUnlisted?: true; noExecutable?: true; localOnly?: true }> {
     const hint = resolve?.hint;
     const listing = await this.#history.read("records", [workspace]);
@@ -206,7 +206,9 @@ export class AntigravityHistory {
       );
     }
     try {
-      const acp = await this.#acp.list(workspace);
+      const acp = await (resolve?.requireCompleteSource
+        ? this.#acp.list(workspace, undefined, undefined, matches)
+        : this.#acp.list(workspace));
       if (matches)
         traceAntigravityAdmission(
           {
@@ -264,6 +266,10 @@ export class AntigravityHistory {
       [record.id, current, antigravityLocalRef(previousSurface, record.id)].find(matches) ?? current
     );
   }
+  cliTrajectorySnapshot() {
+    return this.#local.cliTrajectorySnapshot();
+  }
+
   isAppIdeReference(ref: string): boolean {
     return (
       ref.startsWith(PREFIX) ||

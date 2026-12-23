@@ -1,5 +1,4 @@
 // @vitest-environment node
-import { AntigravityLocalStore } from "../../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { createHash, randomUUID } from "node:crypto";
@@ -26,7 +25,7 @@ import { BackendStore } from "../../../../packages/backend/src/store";
 import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
 import { startBackend, startHost } from "./harness";
 
-const nativeId = "baseline-antigravity-acp";
+const nativeId = "eba1a000-0000-4000-8000-000000000000";
 const localId = "antigravity-local-v1-app-baseline";
 const allowed = { available: true };
 
@@ -162,16 +161,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   beforeEach(async () => {
     vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
-    vi.spyOn(AntigravityLocalStore.prototype, "trajectoryVersion").mockReturnValue({
-      cli: "fixture",
-      cliDatabaseIdentity: "fixture-cli-db",
-      appIde: null,
-    });
     root = await realpath(await mkdtemp(join(tmpdir(), "ak-baseline-acp-")));
     workspace = join(root, "workspace");
     const data = join(root, "backend");
     const home = join(root, "home");
     await Promise.all([mkdir(workspace), mkdir(home)]);
+    const trajectory = join(home, ".gemini", "antigravity-cli", "conversations");
+    await mkdir(trajectory, { recursive: true });
+    await writeFile(join(trajectory, nativeId + ".db"), "fixture trajectory identity");
     nativeSessions = [nativeId, localId].map((native_ref) => ({
       native_ref,
       agent: "antigravity",
@@ -240,9 +237,17 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   it("starts a ninth resumed session while the earlier turns are still running", async () => {
     const others = Array.from({ length: 8 }, (_, index) => ({
       ...nativeSessions[0]!,
-      native_ref: `antigravity-concurrency-${index}`,
+      native_ref: `eba1a000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
     }));
     nativeSessions.push(...others);
+    await Promise.all(
+      others.map(({ native_ref }) =>
+        writeFile(
+          join(root, "home", ".gemini", "antigravity-cli", "conversations", native_ref + ".db"),
+          "fixture trajectory identity",
+        ),
+      ),
+    );
     const store = new BackendStore(join(root, "backend", "agentkib.db"));
     let sessionIds: string[];
     try {
@@ -1138,6 +1143,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         timeout: 15_000,
         version: "0.15.1",
         beforeLoginRetirement: expect.any(Function),
+        afterExit: expect.any(Function),
         traceRequest: expect.any(Function),
       },
     );

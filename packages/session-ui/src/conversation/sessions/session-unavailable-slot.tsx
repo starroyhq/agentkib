@@ -26,6 +26,7 @@ import {
   queueResumeWriteBlocked,
   type InlineQueueSnapshot,
 } from "./inline-queue-state";
+import { bindQueueAction, type queueWriteGrant } from "./queue-write-grant";
 import { useQueuePauseGeneration, useQueueResumeGrant } from "./queue-pause-generation";
 
 const slotCopy = {
@@ -127,6 +128,7 @@ export function SessionUnavailableSlot({
   hasPendingQueue,
   queue,
   queueSnapshot,
+  queueGrant,
   queueWriteAllowed = true,
   queueReadError = false,
   inlineQueueRecovery = false,
@@ -157,6 +159,7 @@ export function SessionUnavailableSlot({
   queue?: SessionQueue;
   /** Snapshot owned by the mounted composer, when Slot B is rendered beside it. */
   queueSnapshot?: InlineQueueSnapshot;
+  queueGrant?: ReturnType<typeof queueWriteGrant> | null;
   queueWriteAllowed?: boolean;
   queueReadError?: boolean;
   inlineQueueRecovery?: boolean;
@@ -173,7 +176,10 @@ export function SessionUnavailableSlot({
   revision?: number;
   fork?: () => Promise<unknown>;
   refresh: () => Promise<void>;
-  runSessionAction?: (action: SessionAction) => Promise<unknown>;
+  runSessionAction?: (
+    action: SessionAction,
+    fields?: ReturnType<typeof bindQueueAction>,
+  ) => Promise<unknown>;
 }) {
   const copy = slotCopy[locale];
   const selectedLive = live?.sessionId === sessionId ? live : undefined;
@@ -209,6 +215,8 @@ export function SessionUnavailableSlot({
     queueSnapshot.runtimeBootId === selectedLive?.runtimeBootId;
   // Slot B consumes the mounted composer read while it is in scope.
   const slotQueueSnapshot = queueSnapshotMatches ? queueSnapshot : undefined;
+  const writeGrant = slotQueueSnapshot ? slotQueueSnapshot.writeGrant : (queueGrant ?? undefined);
+  const waitingForQueue = queueGrant !== undefined && !writeGrant?.isCurrent();
   const slotQueue =
     slotQueueSnapshot && slotQueueSnapshot.fresh && !slotQueueSnapshot.error
       ? slotQueueSnapshot.queue
@@ -247,6 +255,7 @@ export function SessionUnavailableSlot({
   const queuePaused = !inlineQueueRecovery && queueResumable;
   const canResume = !!(
     queuePaused &&
+    !waitingForQueue &&
     runSessionAction &&
     online &&
     controlReady &&
@@ -315,17 +324,28 @@ export function SessionUnavailableSlot({
   if (writerCleanupRestartRequired(sessionId, access, selectedLive, capabilities))
     return writerRecovery();
 
-  if (canResume || (queuePaused && resuming)) {
+  if (canResume || (queuePaused && (resuming || waitingForQueue))) {
     const resumeFailed = canResume && resumeFailedRevision === scheduleScope;
     const resumeQueue = async () => {
-      if (resumeGrant.current !== pauseGeneration || pendingResume.current || !runSessionAction)
+      if (
+        resumeGrant.current !== pauseGeneration ||
+        pendingResume.current ||
+        writeGrant?.isCurrent() === false ||
+        slotQueueSnapshot?.isCurrent?.() === false ||
+        !runSessionAction
+      )
         return;
       pendingResume.current = true;
       setResumingScope(scheduleScope);
       setResumeFailedRevision(undefined);
       let ok = false;
       try {
-        ok = Boolean(await runSessionAction("queue-resume"));
+        const fields = bindQueueAction("queue-resume", writeGrant);
+        ok = Boolean(
+          await (fields
+            ? runSessionAction("queue-resume", fields)
+            : runSessionAction("queue-resume")),
+        );
       } catch {
         ok = false;
       } finally {
@@ -351,7 +371,7 @@ export function SessionUnavailableSlot({
         tone={resuming ? "blue" : resumeFailed ? "red" : "amber"}
         label={resumeFailed ? copy.resumeFailed : copy.queuePaused}
         busy={resuming}
-        actions={[resume]}
+        actions={canResume || resuming ? [resume] : []}
       />
     );
   }

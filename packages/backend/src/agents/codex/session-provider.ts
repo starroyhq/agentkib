@@ -602,7 +602,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     this.#queueWorld = openQueueReadWorld(host.dataDir);
     retirePreviousCodexFollowerRenames(host.dataDir, host.runtimeBootId);
     this.#codex = new CodexAppServerReader(host.environment);
-    this.#preflight = new CodexRuntimePreflight(host.environment);
+    this.#preflight = new CodexRuntimePreflight(host.environment, undefined, host.dataDir);
     this.#hostQueue = new CodexHostQueue(
       host.dataDir,
       host.runtimeBootId,
@@ -3323,7 +3323,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       witness.observe("queue", () =>
         codexQueueCapabilityRunnerFacts(this.#managedRunners.get(sessionId), observedRunner),
       );
-      const result = await this.#query(request);
+      const result = await this.#query(request, witness);
       if (!witness.current())
         throw new HostReadRefusal(REMOTE_ERROR_CODES.sessionUnavailable, "ineligible");
       return result;
@@ -3332,7 +3332,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
   }
 
-  async #query(request: SessionQuery) {
+  async #query(request: SessionQuery, witness?: QueueReadWitness) {
     const record = readManagedRecords(this.host.dataDir, this.host.store).find(
       (item) => item.id === request.sessionId,
     );
@@ -3354,9 +3354,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         const controls = request.experimentalEnabled === true;
         const live = await this.#inactiveLive(source, controls);
         const checked = await this.#preflight.check();
-        const followed = await this.#desktopFollower.live(source, live, controls);
-        if (followed) {
-          const f = followed;
+        const f = await this.#desktopFollower.live(source, live, controls, undefined, witness);
+        if (f) {
           const unknown = managedSessionHasUnknownCommands(this.host.dataDir, source.id);
           const forkable =
             controls &&

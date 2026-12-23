@@ -4,6 +4,7 @@ import {
   CodexDesktopConnectionError,
   CodexFollowerConnection,
 } from "./codex-follower-connection";
+import { publishCodexFollowerCapabilityFacts } from "./codex-follower-read-evidence";
 import {
   CodexFollowerState,
   parseFollowerModelSettings,
@@ -34,6 +35,7 @@ export class CodexFollowerBridge {
   #operations: Promise<void> = Promise.resolve();
   #stopObserving?: () => void;
   #drainScheduled = false;
+  #snapshotDeferred = false;
   #drainTimer?: ReturnType<typeof setImmediate>;
 
   private constructor(
@@ -50,6 +52,7 @@ export class CodexFollowerBridge {
   ): Promise<CodexFollowerBridge> {
     const connection = await CodexFollowerConnection.connectInstalled(endpoint);
     const bridge = new CodexFollowerBridge(connection, onSnapshot);
+    connection.onDisconnected?.(() => publishCodexFollowerCapabilityFacts(bridge));
     try {
       await bridge.select(conversationId);
       bridge.#stopObserving = connection.onReadable(() => bridge.#scheduleDrain());
@@ -142,6 +145,7 @@ export class CodexFollowerBridge {
         throw new Error("unrecognized owner settings acknowledgement");
       if (!result.applied) {
         state.markSettingsRejected(expectedRevision, previousStatus);
+        publishCodexFollowerCapabilityFacts(this);
         return false;
       }
       input.onApplied();
@@ -210,7 +214,7 @@ export class CodexFollowerBridge {
       this.#resyncAfterMutation = false;
       this.#publishSnapshot(state);
     } catch (error) {
-      if (state.revision !== null) state.invalidate("unsupported");
+      if (state.revision !== null) this.#invalidate(state);
       throw error;
     }
   }
@@ -273,7 +277,7 @@ export class CodexFollowerBridge {
       if (state.snapshotCount > before) this.#lastFullRefresh = Date.now();
       return state;
     } catch (error) {
-      if (state.revision !== null) state.invalidate("unsupported");
+      if (state.revision !== null) this.#invalidate(state);
       throw error;
     }
   }
@@ -309,7 +313,7 @@ export class CodexFollowerBridge {
       this.#publishSnapshot(state);
       return state;
     } catch (error) {
-      if (state.revision !== null) state.invalidate("unsupported");
+      if (state.revision !== null) this.#invalidate(state);
       throw error;
     }
   }
@@ -349,7 +353,7 @@ export class CodexFollowerBridge {
           state.assertMutationAllowed(method, params, expectedRevision);
           onDispatch();
           dispatched = true;
-          state.markMutationDispatched();
+          this.#markMutationDispatched(state);
         },
       );
       if (!isRecord(response) || response.method !== method || !Object.hasOwn(response, "result"))
@@ -365,7 +369,7 @@ export class CodexFollowerBridge {
     } catch (error) {
       if (dispatched) {
         this.#resyncAfterMutation = true;
-        state.markMutationDispatched();
+        this.#markMutationDispatched(state);
       }
       throw error;
     }
@@ -422,12 +426,39 @@ export class CodexFollowerBridge {
     return this.#state;
   }
 
+  #invalidate(state: CodexFollowerState): void {
+    state.invalidate("unsupported");
+    publishCodexFollowerCapabilityFacts(this);
+  }
+
+  #markMutationDispatched(state: CodexFollowerState): void {
+    state.markMutationDispatched();
+    publishCodexFollowerCapabilityFacts(this);
+  }
+
   #publishSnapshot(state: CodexFollowerState): void {
     const { revision, status } = state;
-    if (!this.onSnapshot || revision === null) return;
     const previous = this.#lastPublished;
     if (previous?.state === state && previous.revision === revision && previous.status === status)
       return;
+    const pending = publishCodexFollowerCapabilityFacts(this);
+    if (pending) {
+      if (!this.#snapshotDeferred) {
+        this.#snapshotDeferred = true;
+        void pending.then(
+          () => {
+            this.#snapshotDeferred = false;
+            if (this.#state) this.#publishSnapshot(this.#state);
+          },
+          () => {
+            this.#snapshotDeferred = false;
+            this.close();
+          },
+        );
+      }
+      return;
+    }
+    if (!this.onSnapshot || revision === null) return;
     this.#lastPublished = { state, revision, status };
     this.onSnapshot(state.streamSnapshot());
   }
@@ -472,6 +503,7 @@ export class CodexFollowerBridge {
     this.#resyncAfterMutation = false;
     const state = this.#state;
     this.#state = null;
+    publishCodexFollowerCapabilityFacts(this);
     if (state && this.connection.connected)
       void this.connection.broadcast(
         "thread-stream-following-changed",

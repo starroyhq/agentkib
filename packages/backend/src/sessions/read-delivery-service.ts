@@ -205,8 +205,9 @@ export class ReadDeliveryService {
       const authorize = () => requireCurrent(() => admitted() && (outbox.current?.() ?? true));
       authorize();
       if (!reply.error && protectedRead) {
-        const witness = evidence.witness;
-        requireCurrent(() => Boolean(witness?.current()));
+        const observed = () =>
+          Boolean(evidence.witness?.current() && (evidence.executables?.current() ?? true));
+        requireCurrent(observed);
         const source = readDeliverySource(evidence);
         assertReadDeliverySource(source);
         const id = randomUUID();
@@ -214,7 +215,7 @@ export class ReadDeliveryService {
           [id, source.sessionId, source.workspaceId],
           outbox.bytes,
         );
-        const current = () => originalAuthority() && admitted() && Boolean(witness?.current());
+        const current = () => originalAuthority() && admitted() && observed();
         const ticket = this.authority.register(binding, current);
         return handoffReadDelivery(
           this.dataDir,
@@ -284,7 +285,13 @@ export class ReadDeliveryService {
       const source = readDeliverySource(evidence);
       assertReadDeliverySource(source, target);
       const current = () => {
-        if (!admitted() || now() >= expire || !originalAuthority() || !evidence.witness?.current())
+        if (
+          !admitted() ||
+          now() >= expire ||
+          !originalAuthority() ||
+          !evidence.witness?.current() ||
+          evidence.executables?.current() === false
+        )
           return false;
         try {
           assertReadDeliverySource(source);

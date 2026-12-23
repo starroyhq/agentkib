@@ -3,6 +3,10 @@ import path from "node:path";
 import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { canonicalize, lexicalPathIdentity } from "../paths";
 import { assertReadDeliveryDatabase, type ReadDeliveryDatabase } from "./read-delivery-database";
+import {
+  assertReadDeliveryExecutables,
+  type ReadDeliveryExecutables,
+} from "./read-delivery-executable";
 
 const directoryRoles = [
   "home",
@@ -46,6 +50,7 @@ export type ReadDeliverySource = {
   readonly kind: ReadDeliverySourceKind;
   readonly directories: readonly ReadDeliveryDirectory[];
   readonly storage: readonly ReadDeliveryDatabase[];
+  readonly executables?: ReadDeliveryExecutables;
 };
 
 function unavailable() {
@@ -179,6 +184,10 @@ export function assertReadDeliverySource(
   )
     throw unavailable();
   for (const database of storage) assertReadDeliveryDatabase(database);
+  if (source.executables !== undefined) {
+    if (target && target.role !== "capabilities") throw unavailable();
+    assertReadDeliveryExecutables(source.executables);
+  }
   if (source.directories.length > directoryRoles.length) throw unavailable();
   const observed = new Map<DirectoryRole, ReadDeliveryDirectory>();
   for (const directory of source.directories) {

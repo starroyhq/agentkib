@@ -2,10 +2,15 @@ import path from "node:path";
 import { managedSessionHasUnknownCommands, readUnknownManagedCommands } from "../../managed-ledger";
 import { canonicalize, pathIdentity } from "../../paths";
 import type { LaneObserver } from "../../sessions/lane-observer";
+import type { QueueReadWitness } from "../../sessions/queue-read-world";
 import type { BackendStore } from "../../store";
 import { CodexDesktopApp } from "./codex-desktop-app";
 import { CodexFollowerBridge } from "./codex-follower-bridge";
 import { CodexDesktopConnectionError, CodexFollowerConnection } from "./codex-follower-connection";
+import {
+  observeCodexFollowerCapabilityFacts,
+  pendingCodexFollowerCapabilityFacts,
+} from "./codex-follower-read-evidence";
 import type { CodexFollowerState } from "./codex-follower-state";
 import { CodexFollowerStream } from "./codex-follower-stream";
 import { readManagedRecords, type ManagedRecord } from "./managed-records";
@@ -352,7 +357,10 @@ export class CodexDesktopFollower {
     inactive: Record<string, unknown>,
     controls: boolean,
     worker?: WorkerLiveRead,
+    witness?: QueueReadWitness,
   ): Promise<Record<string, unknown> | undefined> {
+    const pending = pendingCodexFollowerCapabilityFacts(this.dependencies.dataDir, record.id);
+    if (pending) await pending;
     if (
       inactive.ownershipReason !== "codex-owner-busy" ||
       (inactive.reason !== "codex-owner-busy" &&
@@ -385,6 +393,14 @@ export class CodexDesktopFollower {
     try {
       const follower = cached ?? (await this.connect(record));
       const state = cached?.bridge.selectedState ?? (await follower.bridge.observeLive());
+      const pending = pendingCodexFollowerCapabilityFacts(this.dependencies.dataDir, record.id);
+      if (pending) {
+        await pending;
+        if (!follower.bridge.connected || follower.bridge.selectedState !== state) {
+          witness?.close();
+          return refused("codex-desktop-owner-unavailable");
+        }
+      }
       if (!cached) follower.lastUsed = Date.now();
       this.#ownerMissing.delete(record.id);
       this.#followerMisses.delete(record.id);
@@ -394,6 +410,17 @@ export class CodexDesktopFollower {
         controls,
         follower.bridge.connection?.desktopVersion,
       );
+      if (witness) {
+        if (this.#codexFollowers.get(record.id) !== follower) witness.close();
+        else
+          observeCodexFollowerCapabilityFacts(
+            this.dependencies.dataDir,
+            record.id,
+            follower.bridge,
+            state,
+            witness,
+          );
+      }
       if (!worker) return live;
       const active = typeof live.turnId === "string" ? live.turnId : null;
       const nativeTurn = isObject(inactive.externalTurn) ? inactive.externalTurn.turnId : null;

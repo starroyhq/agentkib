@@ -10,6 +10,8 @@ const source = backend + "sessions/read-delivery-source.ts";
 const target = codex + "codex-queue-read-binding.ts";
 const native = codex + "codex-native-queue-control.ts";
 const capabilities = codex + "codex-cold-capabilities.ts";
+const followerEvidence = codex + "codex-follower-read-evidence.ts";
+const followerBridge = codex + "codex-follower-bridge.ts";
 
 const routeCase = (title) => ["test/codex-queue-read-route.test.ts", title];
 const endToEnd = (title) => ["test/queue-read-egress-regressions.test.ts", title];
@@ -33,10 +35,22 @@ const nativeCase = (scenario) => [
   "test/codex-auto-continue.test.ts",
   `Codex automatic CLI continuation > observes the original native source when reading a hosted queue: ${scenario}`,
 ];
-const limitCase = (title) => [
-  "test/codex-auto-continue.test.ts",
-  `a managed Codex turn that meets the usage limit > ${title}`,
+const limitCase = (stage, action) =>
+  fact(`settles quota action ${action} after ${stage} evidence while the queue remains paused`);
+const executableCase = (stage, runner) => [
+  "test/codex-read-delivery-executable.test.ts",
+  `protected Codex CLI evidence via paired HTTP > managed routes > rejects a replaced preflight at ${stage} (${runner}) and accepts a fresh read`,
 ];
+const executableRoundTrip = (stage) => [
+  "test/codex-read-delivery-executable.test.ts",
+  `retires a published CLI version round trip with the same file at ${stage}`,
+];
+const followerCase = (title) => [
+  "test/codex-read-delivery-follower.test.ts",
+  `protected follower capabilities via paired HTTP > ${title}`,
+];
+const stableFollower = (stage) =>
+  followerCase(`keeps capabilities for an unchanged or unrelated follower update at ${stage}`);
 const sizeCase = (scenario) => [
   "test/codex-mixed-queue-size.test.ts",
   `Codex hosted queue size over paired HTTP > preserves native oversize with ${scenario} hosted queue`,
@@ -206,6 +220,54 @@ export const consumerEdges = [
     fact("rejects an old running capability after the resident round completes at prepare"),
   ),
   edge(
+    "version.follower-state",
+    "G",
+    [followerEvidence, 'witness.observe("queue", () =>'],
+    "The current follow bridge and the selected thread's published state and action predicates.",
+    "Reject capabilities from the previous running or idle state while allowing same-value updates.",
+    stableFollower("read"),
+    followerCase("retires capabilities when the followed state changes at read on managed"),
+  ),
+  edge(
+    "version.follower-publication",
+    "G",
+    [followerEvidence, "writeReadDeliveryFacts(evidence.dataDir, publish);"],
+    "Relevant follower facts publish in the write order shared by the original read and its prepared ticket.",
+    "A transition permanently retires earlier evidence even after the follower returns to an equal projection.",
+    stableFollower("read"),
+    followerCase("retires read capabilities after follower round trip"),
+  ),
+  edge(
+    "version.follower-bridge",
+    "G",
+    [followerBridge, "publishCodexFollowerCapabilityFacts(this);"],
+    "The bridge invalidates capability evidence when it publishes new state for the selected thread.",
+    "Do not deliver the earlier idle offer after the followed thread starts running.",
+    stableFollower("prepare"),
+    followerCase("retires capabilities when the followed state changes at prepare on codex"),
+  ),
+  edge(
+    "version.follower-connection",
+    "G",
+    [
+      followerBridge,
+      "connection.onDisconnected?.(() => publishCodexFollowerCapabilityFacts(bridge));",
+    ],
+    "The originally observed follower connection remains live even when a successor would report the same state.",
+    "Reject the ticket on disconnect before a following connection can publish a replacement view.",
+    stableFollower("prepare"),
+    followerCase("retires prepare capabilities after follower disconnect"),
+  ),
+  edge(
+    "version.follower-handoff-order",
+    "G",
+    [followerEvidence, "async function retryCommit(evidence: Evidence)"],
+    "An observed transition waits for the same guard already owned by an in-progress handoff.",
+    "Only a handoff already ordered before publication may finish; a stale prepared ticket cannot resume after publication.",
+    followerCase("lets the handoff holding the guard finish before publishing a disconnect"),
+    followerCase("waits for the guard before publishing follower disconnect"),
+  ),
+  edge(
     "version.ledger-capabilities",
     "G",
     [target, "row?.snapshot?.settingsStaged === true"],
@@ -220,8 +282,32 @@ export const consumerEdges = [
     [codex + "usage-limits.ts", "observeContinueCapabilities("],
     "Capability-only cancel/continue predicates derived from the current hold and runtime boot. List reads use the hold independently for pause.",
     "A changed arm/cancel predicate invalidates the old capability, even if a quota hold still exists.",
-    limitCase("stays usable, says when the limit resets, and continues on its own after it"),
-    limitCase("gives way to the person's message, and can be turned off"),
+    limitCase("read", "stable"),
+    limitCase("read", "cancel"),
+  ),
+  edge(
+    "version.limit-projection",
+    "G",
+    [
+      codex + "session-provider.ts",
+      "capabilities ? this.#usageLimits.observeContinueCapabilities(id)",
+    ],
+    "The capability witness reads both actions separately from the held-quota predicate used by queue lists.",
+    "A prepared capability cannot survive rearming the limit, although the queue is still paused.",
+    limitCase("prepare", "stable"),
+    limitCase("prepare", "continue"),
+  ),
+  edge(
+    "version.limit-publication",
+    "G",
+    [
+      codex + "usage-limits.ts",
+      'queueReadFactsChanged(this.dependencies.dataDir, "queue", [sessionId])',
+    ],
+    "The committed limit update publishes before delivery, even when the queue's pause flag stays unchanged.",
+    "Once a published action changes, returning to the same action values cannot revive the original read.",
+    limitCase("read", "stable"),
+    limitCase("read", "round trip"),
   ),
   edge(
     "version.host-queue",
@@ -240,6 +326,24 @@ export const consumerEdges = [
     "Do not reveal a stale personal row or reinterpret an unverifiable empty observation as proof of absence.",
     healthyOwner,
     staleOwner,
+  ),
+  edge(
+    "version.cli-preflight",
+    "G",
+    [service, "evidence.executables?.current() === false"],
+    "The capability read retains its own preflight evidence and rejects a retired result before any ticket is offered.",
+    "Reject a changed CLI without substituting the result of a newer preflight into the original capability response.",
+    executableCase("read", "cold"),
+    executableRoundTrip("read"),
+  ),
+  edge(
+    "version.cli-preflight-publication",
+    "G",
+    [codex + "codex-runtime-preflight.ts", "this.#settled = { fingerprint, check, evidence };"],
+    "The checked version and its observations publish together in the same order as prepared reads.",
+    "Do not revive the previous capability after the CLI changes and then returns to the original version.",
+    executableCase("prepare", "cold"),
+    executableRoundTrip("prepare"),
   ),
   edge(
     "version.commit-order",
@@ -280,6 +384,24 @@ export const consumerEdges = [
     "Discard the page, preserving the witnessed unverified reason when the original path refers to a new entity.",
     finalPage("HOME", "stable"),
     fact("keeps the execution directory refusal when a cold connection closes"),
+  ),
+  edge(
+    "source.cli-preflight-input",
+    "S",
+    [codex + "codex-runtime-preflight.ts", "captureReadDeliveryExecutables(result.evidence)"],
+    "The path and physical CLI evidence that determined the version check, including lookups that did not yield a CLI.",
+    "Cancel the original response after lookup identity or content changes and let a fresh read report its own result.",
+    executableCase("handoff", "resident"),
+    executableCase("read", "cold"),
+  ),
+  edge(
+    "source.cli-preflight-handoff",
+    "S",
+    [source, "assertReadDeliveryExecutables(source.executables)"],
+    "The private host observation accompanies the response to the last synchronous delivery check.",
+    "Refuse an old response if the executable has changed at handoff, without running the CLI under the lock.",
+    executableCase("handoff", "resident"),
+    executableCase("handoff", "cold"),
   ),
   edge(
     "source.native-directory",

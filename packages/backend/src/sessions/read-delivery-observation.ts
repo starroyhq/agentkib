@@ -1,6 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { QueueReadWitness } from "./queue-read-world";
 import type { ReadDeliveryDatabase } from "./read-delivery-database";
+import {
+  executableEvidenceUnavailable,
+  type ReadDeliveryExecutables,
+} from "./read-delivery-executable";
 import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import {
   sameReadDeliveryDirectory,
@@ -16,6 +20,7 @@ export type ReadDeliveryObservation = {
   directories?: Map<ReadDeliveryDirectory["role"], ReadDeliveryDirectory>;
   storage?: readonly ReadDeliveryDatabase[];
   kind?: ReadDeliverySourceKind;
+  executables?: { proof: ReadDeliveryExecutables; current: () => boolean };
 };
 
 export const readDeliveryObservation = new AsyncLocalStorage<ReadDeliveryObservation>();
@@ -58,6 +63,19 @@ export function captureReadDeliveryStorage(storage: readonly ReadDeliveryDatabas
   if (observation) observation.storage = storage;
 }
 
+export function captureReadDeliveryExecutables(
+  executables: NonNullable<ReadDeliveryObservation["executables"]>,
+): void {
+  const observation = readDeliveryObservation.getStore();
+  if (!observation) return;
+  if (
+    !executables.current() ||
+    (observation.executables && observation.executables !== executables)
+  )
+    throw executableEvidenceUnavailable();
+  observation.executables = executables;
+}
+
 export function setReadDeliverySourceKind(kind: ReadDeliverySourceKind): void {
   const observation = readDeliveryObservation.getStore();
   if (observation) observation.kind = kind;
@@ -70,6 +88,7 @@ export function readDeliverySource(
     return Object.freeze({
       ...observation.scope,
       kind: observation.kind,
+      ...(observation.executables && { executables: observation.executables.proof }),
       storage: Object.freeze(observation.storage.map((database) => Object.freeze({ ...database }))),
       directories: Object.freeze(
         [...(observation.directories?.values() ?? [])].map((directory) =>

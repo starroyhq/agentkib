@@ -1,111 +1,18 @@
 // @vitest-environment node
+import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
-  READ_DELIVERY_CANCEL,
-  READ_DELIVERY_PREPARE,
-  READ_DELIVERY_READ,
-} from "@agentkib/backend/read-delivery-ipc";
-import { openReadDeliveryService } from "@agentkib/backend/read-delivery-service";
-import { RuntimeRequestError } from "../electron/main/runtime-host";
-import type { HostSessionRequest } from "../electron/main/web/service";
-import {
   openManagedLedger,
   readManagedRecord,
   saveManagedRecord,
 } from "../../../packages/backend/src/managed-ledger";
-import { ReadDeliveryStorage } from "../../../packages/backend/src/sessions/read-delivery-storage";
-import { fixture } from "./fixtures/codex-auto-continue";
-import { startHost } from "./session-baseline/harness";
+import { fixture, nativeId } from "./fixtures/codex-auto-continue";
+import { withDestination } from "./fixtures/codex-read-delivery-destination";
 
 type Fixture = ReturnType<typeof fixture>;
-type Stage = "read" | "prepare" | "handoff";
-
-async function withDestination(
-  f: Fixture,
-  transport: "paired HTTP" | "paired WebSocket" | "desktop direct",
-  change: (stage: Stage) => Promise<void> | void,
-  exercise: (read: (path: string) => Promise<{ status: number; body: unknown }>) => Promise<void>,
-) {
-  const authority = openReadDeliveryService(f.root);
-  const client = {};
-  let prepared = false;
-  const writeTable = ReadDeliveryStorage.prototype.writeTable;
-  const observeHandoff = vi.spyOn(ReadDeliveryStorage.prototype, "writeTable");
-  observeHandoff.mockImplementation(function (this: ReadDeliveryStorage, table) {
-    const result = writeTable.call(this, table);
-    if (prepared && table.slots.every((slot) => slot === null)) {
-      prepared = false;
-      const completion = change("handoff");
-      expect(completion).toBeUndefined();
-    }
-    return result;
-  });
-  try {
-    const host = await startHost({
-      root: f.root,
-      workspace: f.workspace,
-      rpc: async (_method, input) => {
-        const { request } = (input as HostSessionRequest).host;
-        if (request.operation === "catalog") return { sessions: [f.summary] };
-        throw new Error("Protected reads must use their private observation");
-      },
-      readDelivery: {
-        dataDir: f.root,
-        connect: () => ({
-          current: () => true,
-          async request<T>(method: string, input: unknown): Promise<T> {
-            if (
-              method !== READ_DELIVERY_READ &&
-              method !== READ_DELIVERY_PREPARE &&
-              method !== READ_DELIVERY_CANCEL
-            )
-              throw new Error("Unexpected private operation");
-            const reply = await authority.request(
-              client,
-              method,
-              input,
-              () => true,
-              async () => {
-                const { request } = (input as HostSessionRequest).host;
-                return {
-                  result:
-                    request.operation === "capabilities"
-                      ? await f.web.managedQuery(request)
-                      : await f.web.managedQueueList(request),
-                };
-              },
-            );
-            if (reply.error)
-              throw new RuntimeRequestError(
-                reply.error as ConstructorParameters<typeof RuntimeRequestError>[0],
-              );
-            if (method === READ_DELIVERY_READ) await change("read");
-            if (method === READ_DELIVERY_PREPARE) {
-              await change("prepare");
-              prepared = true;
-            }
-            return reply.result as T;
-          },
-        }),
-      },
-    });
-    const socket = transport === "paired WebSocket" ? await host.socket() : undefined;
-    try {
-      await exercise(
-        socket?.request ?? (transport === "desktop direct" ? host.desktop : host.http),
-      );
-    } finally {
-      socket?.close();
-      await host.dispose();
-    }
-  } finally {
-    observeHandoff.mockRestore();
-    authority.close();
-  }
-}
 
 function changeUnrelatedRecord(f: Fixture) {
   const original = readManagedRecord(f.root, f.summary.id)!;
@@ -161,6 +68,107 @@ describe.each(["paired HTTP", "paired WebSocket", "desktop direct"] as const)(
                 },
               },
             });
+          },
+        );
+      },
+    );
+
+    it.each(
+      (["read", "prepare"] as const).flatMap((stage) =>
+        (["stable", "cancel", "continue", "round trip"] as const).map((action) => ({
+          stage,
+          action,
+        })),
+      ),
+    )(
+      "settles quota action $action after $stage evidence while the queue remains paused",
+      async ({ stage, action }) => {
+        const armed = Promise.withResolvers<void>();
+        const f = fixture(false, undefined, {}, (_id, _type, _data, live) => {
+          const view = live.usageLimit;
+          if (
+            view &&
+            typeof view === "object" &&
+            "continueAt" in view &&
+            typeof view.continueAt === "number"
+          )
+            armed.resolve();
+        });
+        f.setServerUserAgent("agentkib/0.167.0");
+        const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+        f.setRateLimits({
+          rateLimits: {
+            primary: { usedPercent: 100, windowDurationMins: 300, resetsAt },
+            secondary: { usedPercent: 41, windowDurationMins: 10080, resetsAt: resetsAt + 86_400 },
+            planType: "plus",
+          },
+        });
+        expect(await f.send()).toMatchObject({ accepted: true });
+        const server = f.servers.at(-1)!;
+        const error = {
+          message: "You've hit your usage limit. Try again at 3:05 PM.",
+          codexErrorInfo: "usageLimitExceeded",
+        };
+        server.emit("notification", {
+          method: "error",
+          params: { threadId: nativeId, turnId: "new-turn", willRetry: false, error },
+        });
+        server.complete({ status: "failed", error });
+        await armed.promise;
+
+        const choose = async (choice: "cancel" | "continue") => {
+          const { runtimeBootId, revision: expectedRevision } = await f.live();
+          expect(
+            await f.web.managedControl({
+              operation: `usage-limit-${choice}`,
+              sessionId: f.summary.id,
+              requestId: randomUUID(),
+              deviceId: "fixture",
+              runtimeBootId,
+              expectedRevision,
+              experimentalEnabled: true,
+            }),
+          ).toMatchObject({ accepted: true, completed: true });
+        };
+        if (action === "continue") await choose("cancel");
+        const turnStarts = () => f.requests.filter(({ method }) => method === "turn/start").length;
+        expect(turnStarts()).toBe(1);
+        const runnerStarts = f.start.mock.calls.length;
+        let changePending = false;
+        let observed = 0;
+        await withDestination(
+          f,
+          transport,
+          (when) => {
+            if (!changePending || when !== stage) return;
+            changePending = false;
+            observed++;
+            if (action === "round trip") return choose("cancel").then(() => choose("continue"));
+            if (action !== "stable") return choose(action);
+          },
+          async (read) => {
+            const capabilities = () => read("/managed/capabilities?sessionId=" + f.summary.id);
+            const expectedActions = (canCancel: boolean) => ({
+              status: 200,
+              body: {
+                features: {
+                  "usage-limit-cancel": { available: canCancel },
+                  "usage-limit-continue": { available: !canCancel },
+                },
+              },
+            });
+            const pausedQueue = { status: 200, body: { paused: true } };
+            expect(await read(queuePath(f))).toMatchObject(pausedQueue);
+            expect(await capabilities()).toMatchObject(expectedActions(action !== "continue"));
+            changePending = true;
+            const old = await capabilities();
+            expect(observed).toBe(1);
+            expect(await capabilities()).toMatchObject(expectedActions(action !== "cancel"));
+            expect(await read(queuePath(f))).toMatchObject(pausedQueue);
+            expect(turnStarts()).toBe(1);
+            expect(f.start).toHaveBeenCalledTimes(runnerStarts);
+            if (action === "stable") expect(old).toMatchObject(expectedActions(true));
+            else expect(old).toEqual({ status: 409, body: { error: "session-unavailable" } });
           },
         );
       },

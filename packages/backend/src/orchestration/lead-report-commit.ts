@@ -16,13 +16,14 @@ export type ReportDraftEvidence = {
   objectId: string;
   writes: readonly string[];
 };
-type ProvenDraftAction = "settle" | "return" | "transfer" | "briefing" | "clear";
+type ProvenDraftAction = "settle" | "return" | "transfer" | "briefing" | "clear" | "park";
 const requiresReportEvidence: ReadonlySet<ReportDraftAction> = new Set<ProvenDraftAction>([
   "settle",
   "return",
   "transfer",
   "briefing",
   "clear",
+  "park",
 ]);
 
 function reportState(lead: Readonly<StoredLead> | null) {
@@ -141,6 +142,15 @@ function applyLeadReportEffect<T>(lead: Lead, action: ReportDraftAction, apply: 
   if (!draft) return apply();
   if (!draft.database.isTransaction) throw new Error("managed-report-effect-required");
   assertDraft(draft.database, lead);
+  const removedLanes =
+    action === "prune" && draft.original
+      ? new Set(
+          (JSON.parse(draft.original) as Lead).lanes
+            .filter(({ id }) => !lead.lanes.some((lane) => lane.id === id))
+            .map(({ id }) => id),
+        )
+      : undefined;
+  if (action === "prune" && !removedLanes?.size) throw new Error("managed-report-effect-required");
   const previous = draft.reports;
   const result = apply();
   const next = reportState(lead);
@@ -160,6 +170,7 @@ function applyLeadReportEffect<T>(lead: Lead, action: ReportDraftAction, apply: 
       subject,
       before: previous,
       after: next,
+      removedLanes,
     });
     if (decision.effect !== "allow-report-draft-effect")
       throw new Error("managed-report-effect-required");

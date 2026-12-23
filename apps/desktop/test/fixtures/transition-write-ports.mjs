@@ -722,7 +722,7 @@ const groups = [
   ],
   [
     "sessions/provider-policy-work.ts",
-    "parkProviderWork",
+    "buildParkedReportProposal",
     "pure",
     "Assemble parked report entries and retained text on a detached copy. The SQL write consumes the provider park permit below.",
     [
@@ -1140,7 +1140,7 @@ const groups = [
     "sessions/provider-policy-work.ts",
     "parkProviderWork",
     "permit",
-    permit('consumeTransitionPermit(authority.permit, "park"'),
+    permit("commitLeadReportEffect("),
     ["saveLeadWithReportCommit(db, lead.sessionId, storedRows[index]!.record, lead, lead)"],
   ],
   [

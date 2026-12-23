@@ -2,12 +2,12 @@ import { commitQueueStoreChange } from "./queue-store-commit";
 import { readQueuePrivateEvidence } from "./queue-private-evidence";
 import { randomUUID } from "node:crypto";
 import {
-  mutateLeadReport,
+  commitLeadReportEffect,
   openLeadReportDraft,
   saveLeadWithReportCommit,
 } from "../orchestration/lead-report-commit";
 import { observeAttempt, permits } from "./evidence-adjudication";
-import { consumeTransitionPermit, transitionAuthority } from "./transition-authority";
+import { transitionAuthority } from "./transition-authority";
 import { stableJson } from "./control-fingerprint";
 import { queueIdsAvailable } from "./queue-evidence-snapshot";
 import { requeueUnwrittenAttempt } from "./queue-dispatch-attempt";
@@ -477,6 +477,125 @@ function retireActivationQueue(
   }
 }
 
+function buildParkedReportProposal(
+  db: DatabaseSync,
+  lead: Lead,
+  agent: SwitchableProvider,
+  session: SessionSummary,
+  activation: boolean,
+  assigned: Set<string>,
+  reportConflicts: ReadonlySet<string>,
+): boolean {
+  const unconfirmedPending = lead.reason === "report-undelivered" && !lead.reportRetryable;
+  const owner = session(lead.sessionId)?.agent === agent;
+  const lanes = new Set(
+    lead.lanes
+      .filter((lane) => lane.agent === agent)
+      .map((lane) => {
+        assigned.add(lane.sessionId);
+        return lane.id;
+      }),
+  );
+  if (owner) assigned.add(lead.sessionId);
+  const parkLead =
+    owner && (!activation || !knowsActivationWork(db, "lead", lead.sessionId, lead.createdAt));
+  if (parkLead && activation) recordActivationWork(db, "lead", lead.sessionId, lead.createdAt);
+  const deliveryBelongs = (report: ReportDelivery) =>
+    (belongsToProvider(report, lanes, agent) || (activation && owner)) &&
+    (!activation ||
+      !knowsActivationWork(db, "report", lead.sessionId, activationReportKey(report)));
+  let retiredQuitReport = false;
+  if (activation && lead.pendingQuitReports?.length) {
+    lead.pendingQuitReports = lead.pendingQuitReports.filter((report) => {
+      const delivery = { reportId: randomUUID(), quitLaneId: report.laneId, text: report.text };
+      if (!deliveryBelongs(delivery)) return true;
+      if (report.attempted) {
+        retainReportTexts(lead, [report.text]);
+        retiredQuitReport = true;
+      } else (lead.reportDeliveries ??= []).push(delivery);
+      return false;
+    });
+  }
+  const pending = takeHeldReports(lead);
+  if (activation && unconfirmedPending)
+    for (const report of pending)
+      if (deliveryBelongs(report))
+        report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
+  const parked = [...(lead.reportDeliveries ?? []), ...pending].filter(deliveryBelongs);
+  let settledParked = false;
+  let needsReportResume = false;
+  let recordedRetained = false;
+  const retainedIds = new Set(
+    lead.records
+      ?.filter(({ kind, outcome }) => kind === "report-delivery" && outcome === "retained")
+      .map(({ requestId }) => requestId),
+  );
+  const settle = (report: ReportDelivery) => {
+    const keep = settleActivationReport(db, lead, report, reportConflicts, session);
+    if (!keep) return false;
+    if (awaitsProviderResume(report)) needsReportResume = true;
+    else if (!retainedIds.has(report.reportId)) {
+      lead.records ??= [];
+      addLeadRecord(lead, "report-delivery", null, report.reportId, "retained", report.failure);
+      retainedIds.add(report.reportId);
+      recordedRetained = true;
+    }
+    return keep;
+  };
+  if (activation && lead.providerParkedReports?.length) {
+    lead.providerParkedReports = lead.providerParkedReports.filter((report) => {
+      if (!deliveryBelongs(report)) return true;
+      const before = report.failure?.code;
+      const keep = settle(report);
+      settledParked ||= !keep || before !== report.failure?.code;
+      return keep;
+    });
+  }
+  const keep = activation ? parked.filter(settle) : parked;
+  const pauseChanged =
+    (parkLead || needsReportResume) &&
+    lead.reason !== "authorization-changed" &&
+    (!lead.paused || lead.reason !== "user-paused" || lead.resumeOnMessage === true);
+  if (
+    !(activation && parkLead) &&
+    !parked.length &&
+    !retiredQuitReport &&
+    !settledParked &&
+    !pauseChanged &&
+    !recordedRetained
+  )
+    return false;
+  if (pauseChanged) {
+    lead.paused = true;
+    lead.reason = "user-paused";
+    delete lead.resumeOnMessage;
+  }
+  if (keep.length) (lead.providerParkedReports ??= []).push(...keep);
+  lead.reportDeliveries = (lead.reportDeliveries ?? []).filter(
+    (report) => !deliveryBelongs(report),
+  );
+  let retainedPending = false;
+  for (const report of pending) {
+    if (deliveryBelongs(report)) continue;
+    // Changing an old pause reason must not bypass the registry's unconfirmed-report migration.
+    if (unconfirmedPending && pauseChanged) {
+      retainReportTexts(lead, [report.text]);
+      retainedPending = true;
+      continue;
+    }
+    lead.pendingReports.push(report.text);
+    (lead.pendingReportParts ??= []).push(report.parts ?? null);
+  }
+  if (retiredQuitReport || retainedPending) {
+    lead.records ??= [];
+    addLeadRecord(lead, "report-delivery", null, null, "retained", {
+      phase: "confirmation",
+      code: "legacy-outcome-unknown",
+    });
+  }
+  return true;
+}
+
 /** Called under the policy write lock. Changes only owned state, never the native session. */
 export function parkProviderWork(
   db: DatabaseSync,
@@ -494,119 +613,17 @@ export function parkProviderWork(
   const reportConflicts = activation ? activationReportConflicts(storedLeads) : new Set<string>();
   for (const [index, previous] of storedLeads.entries()) {
     const lead = structuredClone(previous);
-    openLeadReportDraft(db, lead);
-    const changed = mutateLeadReport(lead, "park", () => {
-      const unconfirmedPending = lead.reason === "report-undelivered" && !lead.reportRetryable;
-      const owner = session(lead.sessionId)?.agent === agent;
-      const lanes = new Set(
-        lead.lanes
-          .filter((lane) => lane.agent === agent)
-          .map((lane) => {
-            assigned.add(lane.sessionId);
-            return lane.id;
-          }),
-      );
-      if (owner) assigned.add(lead.sessionId);
-      const parkLead =
-        owner && (!activation || !knowsActivationWork(db, "lead", lead.sessionId, lead.createdAt));
-      if (parkLead && activation) recordActivationWork(db, "lead", lead.sessionId, lead.createdAt);
-      const deliveryBelongs = (report: ReportDelivery) =>
-        (belongsToProvider(report, lanes, agent) || (activation && owner)) &&
-        (!activation ||
-          !knowsActivationWork(db, "report", lead.sessionId, activationReportKey(report)));
-      let retiredQuitReport = false;
-      if (activation && lead.pendingQuitReports?.length) {
-        lead.pendingQuitReports = lead.pendingQuitReports.filter((report) => {
-          const delivery = { reportId: randomUUID(), quitLaneId: report.laneId, text: report.text };
-          if (!deliveryBelongs(delivery)) return true;
-          if (report.attempted) {
-            retainReportTexts(lead, [report.text]);
-            retiredQuitReport = true;
-          } else (lead.reportDeliveries ??= []).push(delivery);
-          return false;
-        });
-      }
-      const pending = takeHeldReports(lead);
-      if (activation && unconfirmedPending)
-        for (const report of pending)
-          if (deliveryBelongs(report))
-            report.failure = { phase: "confirmation", code: "legacy-outcome-unknown" };
-      const parked = [...(lead.reportDeliveries ?? []), ...pending].filter(deliveryBelongs);
-      let settledParked = false;
-      let needsReportResume = false;
-      let recordedRetained = false;
-      const retainedIds = new Set(
-        lead.records
-          ?.filter(({ kind, outcome }) => kind === "report-delivery" && outcome === "retained")
-          .map(({ requestId }) => requestId),
-      );
-      const settle = (report: ReportDelivery) => {
-        const keep = settleActivationReport(db, lead, report, reportConflicts, session);
-        if (!keep) return false;
-        if (awaitsProviderResume(report)) needsReportResume = true;
-        else if (!retainedIds.has(report.reportId)) {
-          lead.records ??= [];
-          addLeadRecord(lead, "report-delivery", null, report.reportId, "retained", report.failure);
-          retainedIds.add(report.reportId);
-          recordedRetained = true;
-        }
-        return keep;
-      };
-      if (activation && lead.providerParkedReports?.length) {
-        lead.providerParkedReports = lead.providerParkedReports.filter((report) => {
-          if (!deliveryBelongs(report)) return true;
-          const before = report.failure?.code;
-          const keep = settle(report);
-          settledParked ||= !keep || before !== report.failure?.code;
-          return keep;
-        });
-      }
-      const keep = activation ? parked.filter(settle) : parked;
-      const pauseChanged =
-        (parkLead || needsReportResume) &&
-        lead.reason !== "authorization-changed" &&
-        (!lead.paused || lead.reason !== "user-paused" || lead.resumeOnMessage === true);
-      if (
-        !(activation && parkLead) &&
-        !parked.length &&
-        !retiredQuitReport &&
-        !settledParked &&
-        !pauseChanged &&
-        !recordedRetained
-      )
-        return false;
-      if (pauseChanged) {
-        lead.paused = true;
-        lead.reason = "user-paused";
-        delete lead.resumeOnMessage;
-      }
-      if (keep.length) (lead.providerParkedReports ??= []).push(...keep);
-      lead.reportDeliveries = (lead.reportDeliveries ?? []).filter(
-        (report) => !deliveryBelongs(report),
-      );
-      let retainedPending = false;
-      for (const report of pending) {
-        if (deliveryBelongs(report)) continue;
-        // Changing an old pause reason must not bypass the registry's unconfirmed-report migration.
-        if (unconfirmedPending && pauseChanged) {
-          retainReportTexts(lead, [report.text]);
-          retainedPending = true;
-          continue;
-        }
-        lead.pendingReports.push(report.text);
-        (lead.pendingReportParts ??= []).push(report.parts ?? null);
-      }
-      if (retiredQuitReport || retainedPending) {
-        lead.records ??= [];
-        addLeadRecord(lead, "report-delivery", null, null, "retained", {
-          phase: "confirmation",
-          code: "legacy-outcome-unknown",
-        });
-      }
-      return true;
-    });
+    const proposal = structuredClone(previous);
+    const changed = buildParkedReportProposal(
+      db,
+      proposal,
+      agent,
+      session,
+      activation,
+      assigned,
+      reportConflicts,
+    );
     if (!changed) continue;
-    lead.revision++;
     const writes = ["report:provider:park-or-retain"];
     const objectId = stableJson([
       previous.sessionId,
@@ -618,10 +635,10 @@ export function parkProviderWork(
       previous.providerParkedReports,
       previous.pendingReports,
       previous.pendingReportParts,
-      lead.reportDeliveries,
-      lead.providerParkedReports,
-      lead.pendingReports,
-      lead.pendingReportParts,
+      proposal.reportDeliveries,
+      proposal.providerParkedReports,
+      proposal.pendingReports,
+      proposal.pendingReportParts,
     ]);
     const authority = transitionAuthority({
       kind: "report",
@@ -634,7 +651,11 @@ export function parkProviderWork(
       writeSet: writes,
     });
     if (authority.effect !== "allow-park") throw new Error("control-outcome-unconfirmed");
-    consumeTransitionPermit(authority.permit, "park", objectId, writes);
+    openLeadReportDraft(db, lead);
+    commitLeadReportEffect(lead, "park", { permit: authority.permit, objectId, writes }, () =>
+      Object.assign(lead, proposal, { resumeOnMessage: proposal.resumeOnMessage }),
+    );
+    lead.revision++;
     saveLeadWithReportCommit(db, lead.sessionId, storedRows[index]!.record, lead, lead);
   }
   const matches = (id: string) => assigned.has(id) || session(id)?.agent === agent;

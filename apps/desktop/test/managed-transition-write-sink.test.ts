@@ -82,20 +82,23 @@ it("rejects an indirect SQL write through the managed callback even when an ordi
   });
 });
 
-it("rejects a settlement label without an independent report permit", () => {
-  const { registry, sessionId, reread } = reportFixture();
-  const original = reread();
-  expect(() =>
-    registry.update(sessionId, (lead) => {
-      Reflect.apply(mutateLeadReport, undefined, [
-        lead,
-        "settle",
-        () => lead.reportDeliveries!.splice(0, 1),
-      ]);
-    }),
-  ).toThrow("managed-report-effect-required");
-  expect(reread()).toEqual(original);
-});
+it.each(["settle", "park", "upgrade", "prune"])(
+  "rejects clear through an unproved %s action",
+  (action) => {
+    const { registry, sessionId, reread } = reportFixture();
+    const original = reread();
+    expect(() =>
+      registry.update(sessionId, (lead) => {
+        Reflect.apply(mutateLeadReport, undefined, [
+          lead,
+          action,
+          () => lead.reportDeliveries!.splice(0, 1),
+        ]);
+      }),
+    ).toThrow("managed-report-effect-required");
+    expect(reread()).toEqual(original);
+  },
+);
 
 it("rejects a second table owner and raw writes while allowing unrelated Claude work", () => {
   const database = new DatabaseSync(":memory:");

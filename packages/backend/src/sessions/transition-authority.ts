@@ -27,6 +27,7 @@ export type TransitionIntent =
       subject: string;
       before: ReportDraftState;
       after: ReportDraftState;
+      removedLanes?: ReadonlySet<string>;
     }
   | {
       kind: "queue-evidence-write";
@@ -376,6 +377,7 @@ function reportDraftDeltaAllowed(
   action: ReportDraftAction,
   before: ReportDraftState,
   after: ReportDraftState,
+  removedLanes?: ReadonlySet<string>,
 ) {
   const { reportDeliveries: old } = before;
   const { reportDeliveries: next } = after;
@@ -446,6 +448,22 @@ function reportDraftDeltaAllowed(
           (nextReports.has(item.reportId) ||
             next.some((merged) => merged.parts?.some(({ text }) => text === item.text))),
       );
+    case "prune":
+      return (
+        !!removedLanes?.size &&
+        changed.every(
+          (item) =>
+            !item.attempted &&
+            !item.quitLaneId &&
+            (item.sourceLaneIds?.some((id) => removedLanes.has(id)) ||
+              item.parts?.some(({ sourceLaneIds }) =>
+                sourceLaneIds?.some((id) => removedLanes.has(id)),
+              )),
+        )
+      );
+    case "upgrade":
+      // The old-format migration only appends to the active queue. It never settles existing drafts.
+      return old.every((item, index) => same(item, next[index]));
     default:
       return true;
   }
@@ -518,7 +536,7 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
     if (
       !writes.length ||
       !writes.every((field) => allowed.includes(field)) ||
-      !reportDraftDeltaAllowed(intent.action, intent.before, intent.after)
+      !reportDraftDeltaAllowed(intent.action, intent.before, intent.after, intent.removedLanes)
     )
       return { effect: "reject" };
     return {

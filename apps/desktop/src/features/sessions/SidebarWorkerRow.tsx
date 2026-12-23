@@ -1,5 +1,5 @@
 import { useState, type DragEvent } from "react";
-import { Square } from "lucide-react";
+import { LoaderCircle, Square } from "lucide-react";
 import {
   ProjectAgentWorkerRecovery,
   projectAgentCopy,
@@ -11,6 +11,7 @@ import {
   type ProjectAgentWorkerRecoveryAction,
   type SessionManagementRowMenuProps,
   workerModelSummary,
+  useDelayedBusy,
 } from "@agentkib/session-ui";
 import type { ProjectAgentState } from "@agentkib/web-client";
 import { Button } from "@agentkib/ui/button";
@@ -58,6 +59,9 @@ export function SidebarWorkerRow({
   exiting = false,
   access,
   busy,
+  removing = false,
+  removeDisabled = false,
+  onRetryRemove,
   onSelect,
   onStop,
   onEditRole,
@@ -76,6 +80,9 @@ export function SidebarWorkerRow({
   exiting?: boolean;
   access?: DrawerProviderAccess;
   busy: boolean;
+  removing?: boolean;
+  removeDisabled?: boolean;
+  onRetryRemove?: () => void;
   onSelect: () => void;
   onStop: () => void;
   onEditRole: () => void;
@@ -88,6 +95,8 @@ export function SidebarWorkerRow({
   const management = projectAgentCopy(locale);
   const continuationCopy = sessionContinuationCopy(locale);
   const [menuOpen, setMenuOpen] = useState(false);
+  const showRemoval = useDelayedBusy(removing);
+  const showRemovalText = useDelayedBusy(removing, 3_000);
 
   const title = displaySessionTitle(worker.title, tr);
   const statusKind = resolveWorkerDisplayStatus(worker, detail);
@@ -160,6 +169,7 @@ export function SidebarWorkerRow({
       data-has-actions={readOnly || exiting ? undefined : "true"}
       data-menu-open={!exiting && menuOpen ? "true" : undefined}
       data-session-menu-row
+      data-worker-removing={removing ? "true" : undefined}
       className={cn(
         "worker-drawer-row relative flex h-[34px] min-h-[34px] items-center gap-1 rounded-lg px-1.5 transition-colors",
       )}
@@ -174,13 +184,13 @@ export function SidebarWorkerRow({
           variant="bare"
           size="content"
           tabIndex={exiting ? -1 : undefined}
-          draggable={!readOnly && !busy && !exiting}
+          draggable={!readOnly && !busy && !removeDisabled && !exiting}
           aria-current={selected ? "page" : undefined}
           onDragStart={readOnly || exiting ? undefined : onDragStart}
           onDragEnd={readOnly || exiting ? undefined : onDragEnd}
           onClick={exiting ? undefined : onSelect}
           className={cn(
-            "flex h-full min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1 text-left text-[12.5px] leading-tight",
+            "@container/worker-title flex h-full min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md px-1 text-left text-[12.5px] leading-tight",
             !readOnly && !exiting && "cursor-grab active:cursor-grabbing",
           )}
         >
@@ -189,7 +199,10 @@ export function SidebarWorkerRow({
           {detail?.role?.label && (
             <span
               data-worker-role-chip=""
-              className="worker-drawer-role-chip max-w-[54px] shrink-0 truncate rounded px-1.5 py-0.5 text-[10.5px] font-medium leading-3.5"
+              className={cn(
+                "worker-drawer-role-chip max-w-[54px] shrink-0 truncate rounded px-1.5 py-0.5 text-[10.5px] font-medium leading-3.5",
+                showRemoval && "@max-[116px]/worker-title:hidden",
+              )}
             >
               {detail.role.label}
             </span>
@@ -197,13 +210,30 @@ export function SidebarWorkerRow({
         </Button>
       </SessionDirectoryHoverCard>
 
+      {showRemoval && (
+        <span
+          role="status"
+          aria-label={copy.removingWorker}
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-muted-foreground"
+        >
+          <LoaderCircle
+            className="size-3 shrink-0 animate-spin motion-reduce:animate-none"
+            aria-hidden="true"
+          />
+          {showRemovalText && <span>{copy.removingWorker}</span>}
+        </span>
+      )}
       <span
-        className="worker-drawer-row-indicator flex size-6 shrink-0 items-center justify-center"
+        className={cn(
+          "worker-drawer-row-indicator flex h-6 shrink-0 items-center justify-center",
+          !showRemoval ? "w-6" : showStop ? "w-14" : "w-7",
+        )}
         data-worker-status={
           showIndicator ? (statusKind === "idle" ? "unread" : statusKind) : undefined
         }
       >
-        {showIndicator &&
+        {!showRemoval &&
+          showIndicator &&
           (statusKind === "unavailable" ? (
             <span
               role="img"
@@ -273,9 +303,14 @@ export function SidebarWorkerRow({
                       </DropdownMenuItem>
                     )}
                     <DropdownMenuSeparator />
+                    {onRetryRemove && (
+                      <DropdownMenuItem onClick={onRetryRemove}>
+                        {tr("common.retry")}
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem
                       variant="destructive"
-                      disabled={busy}
+                      disabled={busy || removeDisabled}
                       className="data-disabled:opacity-100 data-disabled:text-muted-foreground"
                       onClick={onRemove}
                     >

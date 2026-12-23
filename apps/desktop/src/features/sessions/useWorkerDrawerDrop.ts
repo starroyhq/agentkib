@@ -22,6 +22,13 @@ import { createWorkspaceResumeConfirmation } from "./confirm-workspace-resume";
 import { workerAssignmentCopy } from "./worker-assignment-copy";
 import { workerDrawerCopy } from "./worker-drawer-copy";
 import {
+  assignedRemovalLead,
+  drawerRemovalTarget,
+  getDesktopWorkerRemoval,
+  workerRemovalBlocked,
+  type workerRemovalAliases,
+} from "./worker-removal";
+import {
   canLocallyAssignToDrawer,
   WORKER_ASSIGN_MIME,
   WORKER_REMOVE_MIME,
@@ -109,6 +116,7 @@ function evaluateOptions(
 
 export function useWorkerDrawerDrop({
   model,
+  removalAliases,
   sessions,
   workspaces,
   access,
@@ -120,6 +128,7 @@ export function useWorkerDrawerDrop({
   onStatusChanged,
 }: {
   model: WorkerDrawerModel;
+  removalAliases: ReturnType<typeof workerRemovalAliases>;
   sessions: readonly ConversationSessionSummary[];
   workspaces: readonly WorkspaceSummary[];
   access?: DrawerProviderAccess;
@@ -144,14 +153,38 @@ export function useWorkerDrawerDrop({
   const [drawerDropState, setDrawerDropState] = useState<"idle" | "valid" | "invalid">("idle");
   const [dropRefusal, setDropRefusal] = useState<string>();
   const [upperRemoveActive, setUpperRemoveActive] = useState(false);
-  const [inFlightWorkerId, setInFlightWorkerId] = useState<string>();
 
-  const lockRef = useRef(false);
-  const [operationBusy, setOperationBusy] = useState(false);
+  const assignmentLockRef = useRef(false);
+  const [assignmentBusy, setAssignmentBusy] = useState(false);
   const dragSeqRef = useRef(0);
   const assignCheckRef = useRef<CachedAssignCheck | null>(null);
   const hoverExpandTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mountedRef = useRef(true);
+  const workerRemoval = getDesktopWorkerRemoval();
+  const removalModelRef = useRef({ model, removalAliases });
+  useLayoutEffect(() => {
+    removalModelRef.current = { model, removalAliases };
+  }, [model, removalAliases]);
+  const resolveRemoval = useCallback(
+    (displayLeadId: string, worker: ConversationSessionSummary) => {
+      const { model: current, removalAliases: aliases } = removalModelRef.current;
+      if (
+        current.kind === "hidden" ||
+        current.kind === "disabled" ||
+        current.readOnly ||
+        current.providerDisabled ||
+        current.ownerLead.id !== displayLeadId
+      )
+        return;
+      const row = current.workers.find((item) => item.id === worker.id);
+      const leadId = assignedRemovalLead(current.ownerLead, current.workers, aliases);
+      if (!row || !leadId) return;
+      const lead = workerRemoval.getLead(leadId);
+      const target = drawerRemovalTarget(lead, leadId, row, aliases);
+      return target && { lead, leadId, ...target };
+    },
+    [workerRemoval],
+  );
   const modelKindRef = useRef(model.kind);
   const drawerOpenRef = useRef(drawerOpen);
   const ownerLeadId =
@@ -323,7 +356,7 @@ export function useWorkerDrawerDrop({
         // Synthetic tests may supply a partial dataTransfer object.
       }
       if (
-        !lockRef.current &&
+        !assignmentLockRef.current &&
         canLocallyAssignToDrawer({
           dragged: session,
           draggedGroupId: groupId,
@@ -346,7 +379,8 @@ export function useWorkerDrawerDrop({
 
   const startRemoveDrag = useCallback(
     (event: DragEvent, leadId: string, worker: ConversationSessionSummary) => {
-      if (lockRef.current || inFlightWorkerId === worker.id) {
+      const target = resolveRemoval(leadId, worker);
+      if (!target || workerRemovalBlocked(target.lead, target.workerId, target.revision)) {
         event.preventDefault();
         return;
       }
@@ -363,11 +397,11 @@ export function useWorkerDrawerDrop({
         // Synthetic tests may supply a partial dataTransfer object.
       }
     },
-    [inFlightWorkerId],
+    [resolveRemoval],
   );
 
   const canAcceptCurrentAssign = useCallback((): boolean => {
-    if (lockRef.current) return false;
+    if (assignmentLockRef.current) return false;
     const drag = activeDragRef.current;
     if (!drag || drag.kind !== "assign") return false;
     if (model.kind === "hidden" || model.kind === "disabled") return false;
@@ -471,9 +505,9 @@ export function useWorkerDrawerDrop({
       finishWorkerDrag();
 
       // Acquire single-flight lock synchronously (D-1).
-      if (lockRef.current) return;
-      lockRef.current = true;
-      setOperationBusy(true);
+      if (assignmentLockRef.current) return;
+      assignmentLockRef.current = true;
+      setAssignmentBusy(true);
       const stillCurrent = () => mountedRef.current;
       try {
         const candidateIds = [draggedSession.id, ...(draggedSession.indexedSessionIds ?? [])];
@@ -555,8 +589,8 @@ export function useWorkerDrawerDrop({
           void dialogs.notify({ description: parsed.phrase });
         }
       } finally {
-        lockRef.current = false;
-        if (mountedRef.current) setOperationBusy(false);
+        assignmentLockRef.current = false;
+        if (mountedRef.current) setAssignmentBusy(false);
       }
     },
     [
@@ -581,15 +615,17 @@ export function useWorkerDrawerDrop({
       worker: ConversationSessionSummary,
       detail?: ProjectAgentState["workers"][number],
     ): Promise<void> => {
-      if (lockRef.current || !dialogs) return;
-      if (!hasProjectAgentControl()) return;
-
-      lockRef.current = true;
-      setOperationBusy(true);
-      setInFlightWorkerId(worker.id);
+      if (!dialogs || !hasProjectAgentControl()) return;
+      const target = resolveRemoval(leadId, worker);
+      if (!target) {
+        onStatusChanged?.();
+        return;
+      }
       try {
         const title = displaySessionTitle(worker.title, tr);
-        const liveDetail = detail ?? getWorkerDetail?.(leadId, worker.id);
+        const liveDetail =
+          getWorkerDetail?.(leadId, target.workerId) ??
+          (detail?.sessionId === target.workerId ? detail : undefined);
         const liveStatus = liveDetail?.status;
         const catalogStatus = worker.continuation?.status;
         const isActiveStatus = (value: string | undefined) =>
@@ -606,32 +642,42 @@ export function useWorkerDrawerDrop({
         const description = `${baseDescription} ${
           hasRunningTurn ? copy.removeRunningNote : copy.removePendingNote
         }`;
-        const accepted = await dialogs.confirm({
-          title: management.removeWorker,
-          description,
-          tone: "destructive",
-          confirmLabel: management.removeWorker,
-          cancelLabel: management.cancel,
+        await workerRemoval.run({
+          leadId: target.leadId,
+          workerId: target.workerId,
+          candidateRevision: target.revision,
+          confirm: () =>
+            dialogs.confirm({
+              title: management.removeWorker,
+              description,
+              tone: "destructive",
+              confirmLabel: management.removeWorker,
+              cancelLabel: management.cancel,
+            }),
+          canSubmit: () => {
+            if (!mountedRef.current) return false;
+            const current = resolveRemoval(leadId, worker);
+            const valid =
+              current?.leadId === target.leadId &&
+              current.workerId === target.workerId &&
+              current.revision >= (current.lead.invalidatedAt.get(target.workerId) ?? 0);
+            if (!valid) onStatusChanged?.();
+            return valid;
+          },
+          submit: async () => {
+            // This operation releases the assignment ledger entry. The session and its runner stay.
+            await requestProjectAgentControl({
+              operation: "lead-worker-remove",
+              sessionId: target.leadId,
+              worker: target.workerId,
+            });
+            await onChanged();
+          },
         });
-        if (!accepted || !mountedRef.current) return;
-
-        await requestProjectAgentControl({
-          operation: "lead-worker-remove",
-          sessionId: leadId,
-          worker: worker.id,
-        });
-        await onChanged();
-        onStatusChanged?.();
       } catch (error) {
         if (mountedRef.current) {
           const parsed = extractProjectAgentFailure(error, locale);
           void dialogs.notify({ description: parsed.phrase });
-        }
-      } finally {
-        lockRef.current = false;
-        if (mountedRef.current) {
-          setOperationBusy(false);
-          setInFlightWorkerId(undefined);
         }
       }
     },
@@ -645,6 +691,8 @@ export function useWorkerDrawerDrop({
       onChanged,
       onStatusChanged,
       tr,
+      resolveRemoval,
+      workerRemoval,
     ],
   );
 
@@ -667,7 +715,8 @@ export function useWorkerDrawerDrop({
         finishWorkerDrag();
         return;
       }
-      if (lockRef.current) {
+      const target = resolveRemoval(drag.leadId, drag.worker);
+      if (!target || workerRemovalBlocked(target.lead, target.workerId, target.revision)) {
         event.dataTransfer.dropEffect = "none";
         setUpperRemoveActive(false);
         return;
@@ -676,7 +725,7 @@ export function useWorkerDrawerDrop({
       event.dataTransfer.dropEffect = "move";
       setUpperRemoveActive(true);
     },
-    [finishWorkerDrag, isRemoveDragStillLive],
+    [finishWorkerDrag, isRemoveDragStillLive, resolveRemoval],
   );
 
   const handleUpperDragLeave = useCallback((event: DragEvent) => {
@@ -709,8 +758,7 @@ export function useWorkerDrawerDrop({
         ? projectAgentReasonPhrase(locale, dropRefusal)
         : undefined,
     upperRemoveActive,
-    operationBusy,
-    inFlightWorkerId,
+    assignmentBusy,
     startAssignDrag,
     startRemoveDrag,
     finishWorkerDrag,

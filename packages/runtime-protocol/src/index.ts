@@ -14,6 +14,7 @@ export * from "./provider-policy";
 export * from "./session-catalog";
 export * from "./session-state-negotiation";
 export * from "./session-message";
+export * from "./send-acknowledgement";
 export * from "./antigravity-permission-mode";
 export * from "./session-plan-progress";
 export * from "./session-interactions";

@@ -525,7 +525,7 @@ describe("active control receipt ownership", () => {
       const request = client.request.bind(client);
       const sending = vi.spyOn(client, "request").mockImplementation(async (path, body, signal) => {
         if (path !== "send") return request(path, body, signal);
-        if (delivered) return { status: "running" };
+        if (delivered) return { accepted: true, status: "running" };
         delivered = true;
         throw new ApiError(504, "outcome_unknown", "unknown");
       });
@@ -1040,83 +1040,249 @@ describe("direct send draft", () => {
     expect(view.result.current.message).toBe("");
   });
 
-  it("takes registered attachments at host acceptance before history refresh", async () => {
-    const { client, send, perform, view } = await openIdleSession(
-      undefined,
-      undefined,
-      "codex",
-      "codex-managed",
-    );
-    const response = deferred<{ accepted: boolean }>();
-    const history = deferred<Awaited<ReturnType<WebClient["events"]>>>();
-    const take = vi.fn(() => ({
-      attachmentNames: ["staged.png"],
-      attachmentFiles: [new File(["image"], "staged.png", { type: "image/png" })],
-      resources: [],
-      restore: () => true,
-    }));
-    send.mockReturnValueOnce(response.promise);
-    vi.spyOn(client, "events").mockReturnValue(history.promise);
-    act(() =>
-      view.result.current.registerSendDraft({
-        hasContext: true,
-        take,
-        restore: vi.fn(),
-        focus: vi.fn(),
-      }),
-    );
-
-    let operation: ReturnType<typeof perform>;
-    act(() => {
-      operation = perform();
+  async function openImageDraft(text = "Send both images") {
+    const { client, sessions, bridge } = fixture(false, {
+      executionMode: "codex-managed",
+      executionLocation: "agentkib",
+      workspaceId: "workspace",
+      runtimeBootId: "runtime",
     });
-    await waitFor(() => expect(view.result.current.pendingSend).toBeDefined());
-    await act(async () => response.resolve({ accepted: true }));
-
-    await waitFor(() => expect(take).toHaveBeenCalledOnce());
-    expect(view.result.current.message).toBe("");
-
+    sessions[0]!.agent = "codex";
+    vi.mocked(bridge.uploadAttachment).mockImplementation(async (_id, file) => ({
+      id: file.name,
+      name: file.name,
+      mime: file.type,
+      size: file.size,
+      version: "v1",
+    }));
+    const access = client.access.bind(client);
+    vi.spyOn(client, "access").mockImplementation(async (...args) => {
+      const current = await access(...args);
+      return { ...current, device: { ...current.device!, attachments: true, accessMode: "full" } };
+    });
+    vi.spyOn(client, "sessionCapabilities").mockResolvedValue({
+      sessionId: "first",
+      executionMode: "codex-managed",
+      status: "idle",
+      features: { send: { available: true }, attachments: { available: true } },
+    });
+    const request = client.request.bind(client);
+    const posted = deferred<void>();
+    const reply = deferred<unknown>();
+    const writes: { requestId: string; text: string; attachmentIds: string[] }[] = [];
+    vi.spyOn(client, "request").mockImplementation(
+      async <T,>(path: string, body?: unknown, signal?: AbortSignal) => {
+        if (path !== "send") return request<T>(path, body, signal);
+        writes.push(body as (typeof writes)[number]);
+        posted.resolve();
+        return (writes.length === 1 ? await reply.promise : { accepted: true }) as T;
+      },
+    );
+    const scope = pendingScope(client.origin, "local");
+    const receipts = vi.spyOn(client, "receipt").mockImplementation(async (requestId) => ({
+      found: false,
+      requestId,
+    }));
     await act(async () => {
-      history.resolve({ events: [], warnings: [] });
-      await operation!;
+      render(
+        <EmbeddedConversation
+          client={client}
+          sessionId="first"
+          locale="en-US"
+          onSessionChange={vi.fn()}
+        />,
+      );
+    });
+    const input = screen.getByRole("textbox", { name: dictionaries["en-US"].message });
+    const ids = ["first.png", "second.png"];
+    const chip = (name: string) => screen.queryByLabelText(name, { selector: "li" });
+    const sendButton = () => screen.getByRole("button", { name: "Send" });
+    await act(async () => {
+      fireEvent.change(input, { target: { value: text } });
+      fireEvent.paste(input, {
+        clipboardData: { files: ids.map((name) => new File([name], name, { type: "image/png" })) },
+      });
+    });
+    await act(async () => {
+      expect(sendButton()).toBeEnabled();
+      fireEvent.click(sendButton());
+      await posted.promise;
+    });
+    const requestId = writes[0]!.requestId;
+    expect(writes).toEqual([expect.objectContaining({ text, attachmentIds: ids })]);
+    expect(readPending(scope)).toMatchObject([{ requestId, kind: "send" }]);
+    expect(input).toHaveValue(text);
+    for (const name of ids) expect(chip(name)).toBeVisible();
+
+    return {
+      client,
+      bridge,
+      scope,
+      receipts,
+      reply,
+      input,
+      text,
+      ids,
+      chip,
+      sendButton,
+      requestId,
+      writes,
+      async confirmNotDispatched(reason?: "attachment-unavailable") {
+        receipts.mockResolvedValue({
+          found: true,
+          requestId,
+          sessionId: "first",
+          operation: "send",
+          status: "not-dispatched",
+          completionObserved: false,
+          ack: { accepted: false, requestId, sessionId: "first", reason },
+        });
+        await act(async () => publishSessionInvalidation(client, "first", ["receipts"]));
+      },
+    };
+  }
+
+  it.each(["direct", "host-queued"])(
+    "clears the actual image chips at %s acceptance before history returns",
+    async (mode) => {
+      const f = await openImageDraft();
+      const reading = deferred<void>();
+      const history = deferred<Awaited<ReturnType<WebClient["events"]>>>();
+      vi.spyOn(f.client, "events").mockImplementation(() => {
+        reading.resolve();
+        return history.promise;
+      });
+      try {
+        await act(async () => {
+          f.reply.resolve(
+            mode === "direct"
+              ? { accepted: true }
+              : {
+                  accepted: true,
+                  requestId: f.requestId,
+                  sessionId: "first",
+                  operation: "send",
+                  completed: false,
+                  status: "queued",
+                  queuedSubmission: {
+                    id: "queued",
+                    clientUserMessageId: "user-message",
+                    status: "pending",
+                  },
+                },
+          );
+          await reading.promise;
+        });
+        expect(f.input).toHaveValue("");
+        for (const name of f.ids) expect(f.chip(name)).toBeNull();
+        expect(readPending(f.scope)).toEqual([]);
+        expect(f.writes).toHaveLength(1);
+      } finally {
+        await act(async () => history.resolve({ events: [], warnings: [] }));
+      }
+    },
+  );
+
+  it.each([
+    ["direct refusal", "Send both images"],
+    ["disconnected", "Send both images"],
+    ["unknown response", ""],
+    ["missing outcome field", "Send both images"],
+  ])("retries the complete draft by hand after %s", async (failure, text) => {
+    const f = await openImageDraft(text);
+    await act(async () => {
+      f.reply.reject(
+        failure === "direct refusal"
+          ? new ApiError(409, "operation_unavailable", "not-dispatched")
+          : failure === "unknown response"
+            ? new ApiError(504, "outcome_unknown", "unknown")
+            : failure === "missing outcome field"
+              ? new ApiError(500, "request_failed")
+              : new TypeError("connection closed"),
+      );
+    });
+    if (failure !== "direct refusal") {
+      expect(readPending(f.scope)).toMatchObject([{ requestId: f.requestId }]);
+      expect(f.writes).toHaveLength(1);
+      await f.confirmNotDispatched();
+    }
+    expect(readPending(f.scope)).toEqual([]);
+    expect(f.writes).toHaveLength(1);
+    expect(f.input).toHaveValue(text);
+    for (const name of f.ids) expect(f.chip(name)).toBeVisible();
+    await act(async () => {
+      expect(f.sendButton()).toBeEnabled();
+      fireEvent.click(f.sendButton());
+    });
+    expect(f.writes).toHaveLength(2);
+    expect(f.writes[1]).toMatchObject({ text, attachmentIds: f.ids });
+    expect(f.writes[1]?.requestId).not.toBe(f.requestId);
+    expect(f.bridge.uploadAttachment).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers recovery without replacing a newer draft", async () => {
+    const f = await openImageDraft();
+    await act(async () => f.reply.reject(new TypeError("connection closed")));
+    fireEvent.change(f.input, { target: { value: "Next draft" } });
+    await f.confirmNotDispatched();
+    expect(f.input).toHaveValue("Next draft");
+    const recover = screen.getByRole("button", { name: "Retry" });
+    fireEvent.click(recover);
+    expect(f.input).toHaveValue("Next draft");
+    fireEvent.change(f.input, { target: { value: "" } });
+    fireEvent.click(recover);
+    expect(f.input).toHaveValue(f.text);
+    for (const name of f.ids) expect(f.chip(name)).toBeVisible();
+    expect(f.writes).toHaveLength(1);
+  });
+
+  it("keeps original files available to upload again after the host loses their references", async () => {
+    const f = await openImageDraft();
+    await act(async () => f.reply.reject(new TypeError("connection closed")));
+    await f.confirmNotDispatched("attachment-unavailable");
+    expect(f.input).toHaveValue(f.text);
+    expect(f.sendButton()).toBeDisabled();
+    const failed = f.ids.map((name) =>
+      screen.getByLabelText(new RegExp(name + ".*upload failed", "i"), { selector: "li" }),
+    );
+    vi.mocked(f.bridge.uploadAttachment).mockImplementation(async (_id, file) => ({
+      id: "new-" + file.name,
+      name: file.name,
+      mime: file.type,
+      size: file.size,
+      version: "v2",
+    }));
+    await act(async () => {
+      for (const item of failed)
+        fireEvent.click(within(item).getByRole("button", { name: "Retry" }));
+    });
+    await act(async () => {
+      expect(f.sendButton()).toBeEnabled();
+      fireEvent.click(f.sendButton());
+    });
+    expect(f.writes).toHaveLength(2);
+    expect(f.writes[1]).toMatchObject({
+      text: f.text,
+      attachmentIds: f.ids.map((name) => "new-" + name),
     });
   });
 
-  it("keeps registered attachments when the host refuses the send", async () => {
-    const { send, perform, view } = await openIdleSession(
-      undefined,
-      undefined,
-      "codex",
-      "codex-managed",
-    );
-    const response = deferred<{ accepted: boolean }>();
-    const take = vi.fn(() => ({
-      attachmentNames: ["staged.png"],
-      attachmentFiles: [],
-      resources: [],
-      restore: () => true,
-    }));
-    send.mockReturnValueOnce(response.promise);
-    act(() =>
-      view.result.current.registerSendDraft({
-        hasContext: true,
-        take,
-        restore: vi.fn(),
-        focus: vi.fn(),
-      }),
-    );
-
-    let operation: ReturnType<typeof perform>;
-    act(() => {
-      operation = perform();
-    });
-    await waitFor(() => expect(view.result.current.pendingSend).toBeDefined());
-    await act(async () => {
-      response.reject(new ApiError(500, "request_failed"));
-      await operation!;
-    });
-
-    expect(take).not.toHaveBeenCalled();
+  it.each([
+    { requestId: "other" },
+    { sessionId: "second" },
+    { operation: "stop" },
+    { controlOutcome: "not-dispatched" },
+    { runtimeBootId: "old-runtime" },
+    { workspaceId: "other-workspace" },
+  ])("keeps the original receipt pending when acceptance conflicts with %o", async (patch) => {
+    const f = await openImageDraft();
+    await act(async () => f.reply.resolve({ accepted: true, ...patch }));
+    expect(readPending(f.scope)).toMatchObject([{ requestId: f.requestId }]);
+    expect(f.writes).toHaveLength(1);
+    await f.confirmNotDispatched();
+    expect(f.input).toHaveValue(f.text);
+    for (const name of f.ids) expect(f.chip(name)).toBeVisible();
+    expect(f.writes).toHaveLength(1);
   });
 
   it("keeps the send preflight when only access advertises admission", async () => {

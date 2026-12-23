@@ -1,3 +1,5 @@
+import type { SessionStopAdmission } from "./conversation/sessions/session-stop-admission";
+import type { OutcomeDraftRecord } from "./conversation/sessions/outcome-drafts";
 import { sessionDegradationMemory } from "./conversation/sessions/session-control-notice";
 import {
   ApiError,
@@ -389,6 +391,7 @@ export function sessionInputReceiptPresentation(
   result: Extract<ControlReceipt, { found: true }>,
   draft: { onRefused?: () => void; text: string } | undefined,
   currentText: string,
+  refusalHandled = !!draft?.onRefused,
 ) {
   const notice: ControlNotice | undefined =
     result.status === "unknown"
@@ -401,7 +404,7 @@ export function sessionInputReceiptPresentation(
     source: entry.kind !== "create" ? entry.kind : undefined,
     clearDraft: result.status === "accepted" && !!draft?.text && currentText === draft.text,
     restored:
-      result.status === REMOTE_CONTROL_OUTCOMES.notDispatched && !currentText && !draft?.onRefused
+      result.status === REMOTE_CONTROL_OUTCOMES.notDispatched && !currentText && !refusalHandled
         ? draft?.text
         : undefined,
     // A receipt confirms admission, never resolves native approvals.
@@ -416,6 +419,22 @@ export function sessionInputReceiptPresentation(
           }
         : undefined,
   };
+}
+
+export function settleRefusedControl(
+  entry: PendingControl,
+  receipt: Extract<ControlReceipt, { found: true }>,
+  draft: OutcomeDraftRecord | undefined,
+  catalog: readonly ConversationSessionSummary[],
+  stop: SessionStopAdmission,
+) {
+  const reason = receiptRefusalReason(
+    receipt,
+    catalog.find((session) => session.id === entry.sessionId)?.agent,
+  );
+  if (receipt.status !== REMOTE_CONTROL_OUTCOMES.notDispatched) return { reason };
+  if (entry.kind === "stop" && entry.sessionId) stop.refuse(entry.sessionId, entry.requestId);
+  return { reason, refusalHandled: !!draft?.onRefused && draft.onRefused(reason) !== false };
 }
 
 export function receiptRefusalReason(

@@ -14,7 +14,7 @@ type ComposerAttachment = {
   previewUrl?: string;
 };
 
-type RetainedAttachment = Omit<ComposerAttachment, "previewUrl">;
+export type RetainedAttachment = Omit<ComposerAttachment, "previewUrl">;
 
 export function composerAttachmentDraftKey(
   sessionId: string,
@@ -401,14 +401,23 @@ export function useComposerAttachments({
   }
 
   const preview = uploads.find((item) => item.key === previewKey && item.previewUrl);
-  function restoreSubmitted() {
-    const restored = uploads.map((item) => {
-      const previewUrl = item.file && item.previewUrl ? URL.createObjectURL(item.file) : undefined;
+  function restoreSubmitted(attachments: readonly RetainedAttachment[]) {
+    const restored = attachments.map((item) => {
+      const previewUrl = granted && !item.failed ? attachmentPreview(item.file) : undefined;
       if (previewUrl) previewUrls.current.set(item.key, previewUrl);
       return { ...item, previewUrl };
     });
     count.current = restored.length;
     setUploads(restored);
+  }
+  function invalidateUploads(ids: readonly string[]) {
+    setUploads((items) =>
+      items.map((item) =>
+        item.result && ids.includes(item.result.id)
+          ? { ...item, result: undefined, failed: true }
+          : item,
+      ),
+    );
   }
   return {
     uploads,
@@ -419,6 +428,7 @@ export function useComposerAttachments({
     keepUnavailable,
     clear,
     restoreSubmitted,
+    invalidateUploads,
     moveToFork,
     preview,
     setPreviewKey,

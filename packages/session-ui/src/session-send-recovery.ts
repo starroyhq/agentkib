@@ -1,4 +1,17 @@
+import type {
+  createSessionControl,
+  NotDispatchedReason,
+  OutcomeDraftItems,
+} from "./session-control";
+import type { SendDraftContext } from "./session-send-drafts";
+import type { SourceSessionInputClaim } from "./session-continuation-drafts";
 import {
+  ApiError,
+  matchesAcceptedSend,
+  REMOTE_CONTROL_OUTCOMES,
+  REMOTE_ERROR_CODES,
+  type Approval,
+  type SessionActionResult,
   type ControlReceipt,
   sessionTurnInProgress,
   type Access,
@@ -117,4 +130,68 @@ export async function explainRefusedStructuredSend({
     : queue?.structuredInput;
   if (input.attachmentIds?.length && !acceptsAttachments && !queue?.structuredInput)
     return textOnly;
+}
+
+export function matchesManagedClaudeApproval(previous: Live, next: Live, approval: Approval) {
+  return (
+    next.sessionId === previous.sessionId &&
+    next.executionMode === "claude-managed" &&
+    next.executionLocation === "agentkib" &&
+    next.runtimeBootId === previous.runtimeBootId &&
+    next.turnId === approval.turnId &&
+    (next.status === "waiting-approval" || next.status === "waiting-input") &&
+    (next.execution == null || next.execution.owner === "agentkib") &&
+    !next.ownershipReason &&
+    !next.reconciliation &&
+    !next.cancelling &&
+    next.approvals?.some((item) => JSON.stringify(item) === JSON.stringify(approval))
+  );
+}
+
+/** Keep the observed revision from the click and anchor the preview at handoff. */
+export async function sendAfterSteerTurn(
+  control: ReturnType<typeof createSessionControl>,
+  fields: Partial<SessionActionBody>,
+  draftItems: OutcomeDraftItems | undefined,
+  message: string,
+  presentation: {
+    take?: () => SendDraftContext;
+    afterEventId?: string;
+    continuationInput?: SourceSessionInputClaim;
+  },
+): Promise<(SessionActionResult & { sentAfterSteer: true }) | undefined> {
+  const sent = await control("send", undefined, undefined, undefined, undefined, {
+    continuationInput: presentation.continuationInput,
+    attachmentIds: fields.attachmentIds,
+    resourceIds: fields.resourceIds,
+    resourceSelections: draftItems?.resourceSelections,
+    draft: {
+      message: message.trim() === fields.text ? message : (fields.text ?? ""),
+      references: [...(draftItems?.historyReferences ?? [])],
+      take: presentation.take,
+      previewAnchor: { afterEventId: presentation.afterEventId },
+      preserveText: false,
+    },
+  });
+  return sent ? { accepted: true, sentAfterSteer: true } : undefined;
+}
+
+export function needsAttachmentUpload(reason: NotDispatchedReason | undefined) {
+  return (
+    reason === "attachment-unavailable" ||
+    reason === "attachment-invalid" ||
+    reason === "attachment-changed" ||
+    reason === "invalid_attachment_image"
+  );
+}
+
+export function assertAcceptedSend(
+  result: unknown,
+  requestId: string,
+  sessionId: string,
+  workspaceId: string | undefined,
+  runtimeBootId: Live["runtimeBootId"],
+) {
+  if (!matchesAcceptedSend(result, { requestId, sessionId, workspaceId, runtimeBootId }))
+    throw new ApiError(502, REMOTE_ERROR_CODES.outcomeUnknown, REMOTE_CONTROL_OUTCOMES.unknown);
 }

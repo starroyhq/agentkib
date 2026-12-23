@@ -10,6 +10,7 @@ import {
   REMOTE_ROUTE,
   REMOTE_ROUTE_PREFIXES,
   managedAgentOf,
+  matchesAcceptedSend,
   sessionMessageFits,
   type ClaudeSendPhase,
   type RemoteErrorCode,
@@ -931,7 +932,14 @@ export async function handleControlPost(
       typeof result !== "object" ||
       result === null ||
       !("accepted" in result) ||
-      result.accepted !== true
+      result.accepted !== true ||
+      (operation === "send" &&
+        !matchesAcceptedSend(result, {
+          requestId,
+          sessionId,
+          runtimeBootId: snapshot.runtimeBootId,
+          workspaceId: snapshotField(snapshot, "workspaceId"),
+        }))
     )
       throw new HttpError(
         REMOTE_ERROR_CONTRACT.outcomeUnknown.http.overrides.runtimeResponseUnconfirmed,

@@ -2216,6 +2216,44 @@ describe("WebAccessService loopback security boundary", () => {
     expect(runtime).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "send" }));
     expect((await service.localRequest("/catalog")).status).toBe(200);
   });
+  it.each(["local", "paired"] as const)(
+    "leaves a conflicting send acknowledgement unsettled for a %s request",
+    async (surface) => {
+      await bootstrap();
+      await pair(true);
+      const requestId = crypto.randomUUID();
+      const body = { sessionId: "s", text: "Image draft", requestId, bootId, expectedRevision: 4 };
+      runtime.mockImplementation(async (params) => {
+        const { operation } = params as { operation: string };
+        if (operation === "catalog")
+          return {
+            workspaces: [{ id: "workspace", name: "Workspace", path: dir }],
+            sessions: [{ id: "s", workspace_id: "workspace", agent: "codex" }],
+          };
+        if (operation === "send")
+          return { accepted: true, requestId, sessionId: "different", operation };
+        return { runtimeBootId: "runtime-one", revision: 4, sendEnabled: true };
+      });
+      const response =
+        surface === "local"
+          ? await service.localRequest("/send", body)
+          : await http("/api/web/v1/send", { method: "POST", body }).then((result) => ({
+              status: result.status,
+              body: result.json(),
+            }));
+      expect(response.status).toBe(502);
+      expect(response.body).toMatchObject({
+        controlOutcome: "unknown",
+      });
+      expect(control.receiptObservation.get(requestId)).toBeDefined();
+      expect(
+        runtime.mock.calls.filter(
+          ([params]) => (params as { operation: string }).operation === "send",
+        ),
+      ).toEqual([[expect.objectContaining({ requestId, sessionId: "s" })]]);
+    },
+  );
+
   it("says a control the per-device limit turned away was never dispatched", async () => {
     await bootstrap();
     await pair();

@@ -7,17 +7,20 @@ import type {
   WebClient,
 } from "@agentkib/web-client";
 import type { PendingSendPreview } from "./session-control";
+import type { RetainedAttachment } from "./use-composer-attachments";
 
 export type SendDraftContext = {
+  attachments?: readonly RetainedAttachment[];
   attachmentNames: string[];
   attachmentFiles: File[];
   resources: SessionResource[];
-  restore: () => boolean;
+  restore?: () => boolean;
 };
 type ComposerSendDraft = {
   hasContext: boolean;
   peekFiles?: () => File[];
   snapshot?: () => SendDraftContext;
+  invalidateUploads?: (ids: readonly string[]) => void;
   take: () => SendDraftContext;
   restore: (context: SendDraftContext) => void;
   focus: () => void;
@@ -81,6 +84,7 @@ export function useRefusedSends(
       sessionId: string;
       scope: string;
       workspaceId?: string;
+      stillAuthorized?: () => boolean;
       preview: PendingSendPreview;
     }[]
   >([]);
@@ -107,14 +111,21 @@ export function useRefusedSends(
     references: ResolvedHistoryReference[],
     context?: SendDraftContext,
     workspaceId?: string,
+    stillAuthorized?: () => boolean,
   ) => {
-    if (!scope || (durableScope.current && durableScope.current !== scope)) return;
+    if (
+      !scope ||
+      (durableScope.current && durableScope.current !== scope) ||
+      stillAuthorized?.() === false
+    )
+      return;
     const restore = (focus: boolean) => {
       if (
         selection.current !== sessionId ||
         excludedIds.current.has(sessionId) ||
         durableScope.current !== scope ||
-        !matchesWorkspace(sessionId, workspaceId)
+        !matchesWorkspace(sessionId, workspaceId) ||
+        stillAuthorized?.() === false
       )
         return false;
       const composer = sendDraftVersion.current?.draft;
@@ -146,6 +157,7 @@ export function useRefusedSends(
               sessionId,
               scope,
               workspaceId,
+              stillAuthorized,
               preview: {
                 ...preview,
                 attachmentNames: context?.attachmentNames,
@@ -163,6 +175,7 @@ export function useRefusedSends(
     entry.client === client &&
     entry.sessionId === selected &&
     entry.scope === scope &&
+    entry.stillAuthorized?.() !== false &&
     (entry.workspaceId === undefined ||
       (selectedWorkspaceId === entry.workspaceId &&
         (selectedLiveWorkspaceId === undefined || selectedLiveWorkspaceId === entry.workspaceId)))

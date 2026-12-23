@@ -79,7 +79,14 @@ export type TransitionEffect =
   | "activation-hold"
   | "receipt-accepted"
   | "receipt-hold"
-  | "receipt-reject";
+  | "receipt-reject"
+  | "allow-admit"
+  | "allow-edit"
+  | "allow-prepare"
+  | "allow-claim"
+  | "allow-handoff"
+  | "allow-withdraw"
+  | "allow-recover";
 
 export function assertManagedReceipt(
   result: Readonly<Record<string, unknown>>,
@@ -151,8 +158,7 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
     if (intent.durable === "successor") return { effect: "reserve-successor" };
     if (intent.requireConfirmation || intent.durable === "unknown")
       return { effect: "activation-hold" };
-    if (intent.status === "dispatched") return { effect: "activation-hold" };
-    return { effect: "allow" };
+    return { effect: "activation-hold" };
   }
 
   if (intent.kind === "managed-receipt") {
@@ -182,7 +188,11 @@ export function transitionAuthority(intent: TransitionIntent): TransitionDecisio
       intent.proposal ?? (intent.action === "renumber" ? "replace" : "ordinary"),
       intent.proposalValid,
     );
-    return { effect: effectForEvidence[verdict], verdict };
+    const effect = effectForEvidence[verdict];
+    return {
+      effect: effect === "allow" ? (`allow-${intent.action}` as TransitionEffect) : effect,
+      verdict,
+    };
   }
   const verdict = adjudicateAttempt(intent.observations, intent.facts, intent.proposalValid);
   if (intent.stage !== undefined) {

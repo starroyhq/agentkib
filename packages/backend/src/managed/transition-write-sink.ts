@@ -3,15 +3,12 @@ import { beginSqliteWrite } from "../sqlite-lock-timing";
 import { installManagedWriteEpoch } from "./managed-write-epoch";
 
 export function beginManagedLedgerWrite(database: DatabaseSync): void {
-  installManagedWriteEpoch(database);
+  guardLedgerWrites(database);
   beginSqliteWrite(database, "managed-ledger");
-  // A second connection may have created a protected table since this one opened.
-  try {
-    registerManagedRecordGuard(database);
-  } catch (error) {
-    if (database.isTransaction) database.exec("ROLLBACK");
-    throw error;
-  }
+}
+
+export function guardLedgerWrites(database: DatabaseSync): void {
+  installManagedWriteEpoch(database, () => registerManagedRecordGuard(database));
 }
 
 type ManagedRecordTable = "orchestration_leads" | "claude_host_states";
@@ -63,7 +60,7 @@ export function registerManagedCommitter(table: ManagedRecordTable, consume: Con
 }
 
 /** Connection-local guards keep the on-disk schema readable by older versions. */
-export function registerManagedRecordGuard(database: DatabaseSync): void {
+export function registerManagedRecordGuard(database: DatabaseSync): boolean {
   let guard = guards.get(database);
   if (!guard) {
     const installed: WriteGuard = { tables: new Set() };
@@ -117,9 +114,11 @@ export function registerManagedRecordGuard(database: DatabaseSync): void {
         END
       `);
     }
-    // Creation inside a rolled-back transaction does not survive that transaction.
+    // Temporary DDL rolls back together with the main write. Promote it to the
+    // connection's fast path only after observing it outside a transaction.
     if (!database.isTransaction) guard.tables.add(table);
   }
+  return guard.tables.size === guardedTables.length;
 }
 
 /** Consume at the actual SQLite row transition, with one exact image on either side. */

@@ -8873,7 +8873,8 @@ describe("Worker completion report identities", () => {
     // Seed the released database shape directly, before starting the new registry.
     delete lead.reportKeysImported;
     const root = directory();
-    const database = openManagedLedger(root, true)!;
+    openManagedLedger(root, true)!.close();
+    const database = new DatabaseSync(managedLedgerPath(root));
     try {
       database.exec(
         "CREATE TABLE IF NOT EXISTS orchestration_leads(session_id TEXT PRIMARY KEY, record TEXT NOT NULL)",

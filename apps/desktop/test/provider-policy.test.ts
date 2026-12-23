@@ -85,6 +85,11 @@ function createLeadWithStoredReports(
   return registry.observeLead(sessionId)!;
 }
 
+function openPolicyFixture(root: string): DatabaseSync {
+  openManagedLedger(root, true)!.close();
+  return new DatabaseSync(managedLedgerPath(root));
+}
+
 afterEach(() => {
   if (dir) rmSync(dir, { recursive: true, force: true });
   dir = undefined;
@@ -382,7 +387,7 @@ describe("local Provider policy settings", () => {
       ["other", { agent: "antigravity", title: "Other", workspace_id: "ws" }],
     ]);
     const session = (id: string) => visited.get(id);
-    const database = openManagedLedger(root, true)!;
+    const database = openPolicyFixture(root);
     database.exec(
       "CREATE TABLE orchestration_leads (session_id TEXT PRIMARY KEY, record TEXT); CREATE TABLE claude_host_states (session_id TEXT PRIMARY KEY, record TEXT); CREATE TABLE managed_usage_limits (session_id TEXT PRIMARY KEY, record TEXT);",
     );
@@ -516,7 +521,7 @@ describe("local Provider policy settings", () => {
       pendingReports: [],
       reportDeliveries: reports,
     };
-    const db = openManagedLedger(root, true)!;
+    const db = openPolicyFixture(root);
     try {
       db.exec("CREATE TABLE orchestration_leads (session_id TEXT PRIMARY KEY, record TEXT)");
       db.prepare("INSERT INTO orchestration_leads VALUES (?,?)").run(
@@ -641,7 +646,7 @@ it.each(["a-ok", "z-ok", "a-denied", "a-unknown", "z-completed", "a-wrong-id"])(
       pendingReports: [],
       reportDeliveries: reports,
     };
-    const db = openManagedLedger(root, true)!;
+    const db = openPolicyFixture(root);
     try {
       db.exec("CREATE TABLE orchestration_leads (session_id TEXT PRIMARY KEY, record TEXT)");
       db.prepare("INSERT INTO orchestration_leads VALUES (?,?)").run(

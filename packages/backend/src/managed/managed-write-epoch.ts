@@ -11,6 +11,22 @@ const connections = new WeakMap<DatabaseSync, Connection>();
 
 const sqlToken =
   /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|;|[\w$]+|[^\s]/giu;
+const trailingSql = /^(?:\s|;|--[^\n]*|\/\*[\s\S]*?\*\/)*$/u;
+const statementPrefix = /^\s*(?:(?:--[^\n]*|\/\*[\s\S]*?\*\/|;)\s*)*/u;
+
+function statementKind(sql: string) {
+  return /^\w+/u.exec(sql.replace(statementPrefix, ""))?.[0].toUpperCase();
+}
+
+function canMutateRows(kind: string | undefined) {
+  return (
+    kind === "INSERT" ||
+    kind === "UPDATE" ||
+    kind === "DELETE" ||
+    kind === "REPLACE" ||
+    kind === "WITH"
+  );
+}
 
 function endsEpoch(sql: string): boolean {
   let first = true;
@@ -61,7 +77,10 @@ function endsEpoch(sql: string): boolean {
 }
 
 /** Observe transaction control on this connection, including prepared statements. */
-export function installManagedWriteEpoch(database: DatabaseSync): void {
+export function installManagedWriteEpoch(
+  database: DatabaseSync,
+  refreshGuards: () => boolean,
+): void {
   if (connections.has(database)) return;
   if (database.isTransaction) throw new Error("transition-permit-mismatch");
   const exec = database.exec.bind(database);
@@ -73,7 +92,25 @@ export function installManagedWriteEpoch(database: DatabaseSync): void {
     insert: prepare("INSERT INTO temp.managed_write_markers(id) VALUES(?)"),
     exists: prepare("SELECT 1 FROM temp.managed_write_markers WHERE id=?"),
   };
-  function tracked<T>(run: () => T, boundary: boolean) {
+  let refreshing = false;
+  let guardsComplete = false;
+  function ensureGuards() {
+    if (guardsComplete || refreshing) return;
+    refreshing = true;
+    try {
+      guardsComplete = refreshGuards();
+    } catch (error) {
+      if (database.isTransaction) {
+        state.epoch++;
+        exec("ROLLBACK");
+        exec("DELETE FROM temp.managed_write_markers");
+      }
+      throw error;
+    } finally {
+      refreshing = false;
+    }
+  }
+  function tracked<T>(run: () => T, boundary: boolean, opensWrite = false) {
     // Check before running. Even a failed multi-statement exec may have committed
     // its first statement and begun another transaction before reporting failure.
     const previous = database.isTransaction;
@@ -84,34 +121,99 @@ export function installManagedWriteEpoch(database: DatabaseSync): void {
       const current = database.isTransaction;
       if (!boundary && previous !== current) state.epoch++;
       if (!current && (boundary || previous)) exec("DELETE FROM temp.managed_write_markers");
+      if (!previous && current && opensWrite) ensureGuards();
     }
   }
-  database.exec = (sql) => tracked(() => exec(sql), endsEpoch(sql));
+  function couldOpenWrite(sql: string, kind: string | undefined) {
+    if (kind !== "BEGIN") return false;
+    const words = sql.matchAll(sqlToken);
+    for (const [word] of words) {
+      if (/^BEGIN$/iu.test(word)) break;
+    }
+    for (const [word] of words) {
+      if (!word.startsWith("--") && !word.startsWith("/*"))
+        return /^(?:IMMEDIATE|EXCLUSIVE)$/iu.test(word);
+    }
+    return false;
+  }
+  function execute<T>(run: () => T, sql: string, boundary: boolean, kind = statementKind(sql)): T {
+    if (refreshing || !canMutateRows(kind) || guardsComplete)
+      return tracked(run, boundary, couldOpenWrite(sql, kind));
+    // An implicit write must use the same schema snapshot as guard refresh.
+    // A deferred reader that lost its snapshot will fail SQLite's promotion
+    // to writer instead of using the new schema without its triggers.
+    const implicit = !database.isTransaction;
+    if (implicit) exec("SAVEPOINT managed_guarded_statement");
+    try {
+      ensureGuards();
+      const result = tracked(run, boundary);
+      if (implicit) exec("RELEASE managed_guarded_statement");
+      return result;
+    } catch (error) {
+      if (implicit && database.isTransaction) exec("ROLLBACK");
+      throw error;
+    }
+  }
+  database.exec = (sql) => {
+    if (!database.isTransaction) ensureGuards();
+    if (guardsComplete || refreshing) {
+      tracked(() => exec(sql), endsEpoch(sql));
+      return;
+    }
+    // With a table still absent, a single batch could create it, start a new
+    // transaction or reach a changed schema before the next statement. Let
+    // SQLite delimit whole statements (including trigger bodies).
+    let remaining = sql;
+    while (!trailingSql.test(remaining)) {
+      const source = sql.includes(";") ? prepare(remaining).sourceSQL : remaining;
+      // Preserve the original batch's epoch semantics, including a new outer
+      // savepoint opened after an earlier statement.
+      const kind = statementKind(source);
+      const boundary = endsEpoch(source) || (kind === "SAVEPOINT" && remaining !== sql);
+      execute(() => exec(source), source, boundary, kind);
+      remaining = remaining.slice(source.length);
+      if (!database.isTransaction) ensureGuards();
+    }
+  };
   database.prepare = (sql) => {
+    if (!database.isTransaction) ensureGuards();
     const statement = prepare(sql);
-    if (
-      /^\s*(?:--[^\n]*\s*|\/\*[\s\S]*?\*\/\s*|;\s*)*(?:BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/iu.test(
-        statement.sourceSQL,
-      )
-    ) {
-      const boundary = endsEpoch(statement.sourceSQL);
+    const { sourceSQL } = statement;
+    const kind = statementKind(sourceSQL);
+    const observesTransaction =
+      kind === "BEGIN" ||
+      kind === "COMMIT" ||
+      kind === "END" ||
+      kind === "ROLLBACK" ||
+      kind === "SAVEPOINT" ||
+      kind === "RELEASE";
+    if (!refreshing && (!guardsComplete || observesTransaction)) {
+      const boundary = observesTransaction && endsEpoch(sourceSQL);
+      const step = <T>(run: () => T): T => execute(run, sourceSQL, boundary, kind);
       const all = statement.all.bind(statement);
       const get = statement.get.bind(statement);
       const run = statement.run.bind(statement);
-      statement.all = ((...args: Parameters<typeof all>) =>
-        tracked(() => all(...args), boundary)) as typeof all;
-      statement.get = ((...args: Parameters<typeof get>) =>
-        tracked(() => get(...args), boundary)) as typeof get;
-      statement.run = ((...args: Parameters<typeof run>) =>
-        tracked(() => run(...args), boundary)) as typeof run;
+      statement.all = ((...args: Parameters<typeof all>) => step(() => all(...args))) as typeof all;
+      statement.get = ((...args: Parameters<typeof get>) => step(() => get(...args))) as typeof get;
+      statement.run = ((...args: Parameters<typeof run>) => step(() => run(...args))) as typeof run;
       const iterate = statement.iterate.bind(statement);
       statement.iterate = ((...args: Parameters<typeof iterate>) => {
         // Iteration executes lazily, so it needs the fence when first advanced.
         return (function* () {
+          // Finish SQLite's RETURNING statement inside its implicit savepoint.
+          // A partially consumed iterator must not leave a writer open.
+          if (!guardsComplete && canMutateRows(kind) && !database.isTransaction) {
+            yield* step(() => all(...args));
+            return;
+          }
           const iterator = iterate(...args);
-          const first = tracked(() => iterator.next(), boundary);
-          if (!first.done) yield first.value;
-          yield* iterator;
+          try {
+            const first = step(() => iterator.next());
+            if (!first.done) yield first.value;
+            yield* iterator;
+          } finally {
+            iterator.return?.();
+          }
         })();
       }) as typeof iterate;
     }

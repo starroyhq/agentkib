@@ -185,7 +185,12 @@ it("persists the conclusion and the next outbox message in a single revision acr
 
   const database = openManagedLedger(directory, true)!;
   try {
-    registerLeads(database);
+    const leadFixture = new DatabaseSync(managedLedgerPath(directory));
+    try {
+      registerLeads(leadFixture);
+    } finally {
+      leadFixture.close();
+    }
     const ledger = new WorkerReviewLedger(database);
     expect(ledger.create(initial)).toBe(true);
     expect(ledger.replace(initial, { ...stepped, revision: 3 })).toBe(false);

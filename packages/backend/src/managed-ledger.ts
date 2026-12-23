@@ -31,8 +31,7 @@ import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { notifyManagedCommandResolution } from "./sessions/managed-command-resolutions";
 import { commitReadDeliveryFacts, writeReadDeliveryFacts } from "./sessions/read-delivery-write";
 import { registerWriteGuards } from "./sessions/queued-upload-write";
-import { installManagedWriteEpoch } from "./managed/managed-write-epoch";
-import { beginManagedLedgerWrite } from "./managed/transition-write-sink";
+import { beginManagedLedgerWrite, guardLedgerWrites } from "./managed/transition-write-sink";
 export { beginManagedLedgerWrite };
 import { managedLedgerPath } from "./sessions/read-delivery-database";
 import { sqliteLockFailure } from "./sqlite-lock-timing";
@@ -100,7 +99,7 @@ export function openManagedLedger(
 
   const database = new DatabaseSync(file);
   try {
-    installManagedWriteEpoch(database);
+    guardLedgerWrites(database);
     database.exec(`PRAGMA busy_timeout = ${busyTimeout}`);
     const journal = database.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
     if (journal.journal_mode !== "wal") database.exec("PRAGMA journal_mode = WAL");

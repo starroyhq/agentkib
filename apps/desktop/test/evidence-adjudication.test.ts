@@ -16,7 +16,9 @@ const ranks: EvidenceAxis[] = ["P", "F", "M", "X"];
 describe("evidence adjudication", () => {
   it("routes every protected effect through the closed transition vocabulary", () => {
     const facts = { R: "P", W: "P", C: "P", H: "P", B: "P", G: "P" } as const;
-    expect(transitionAuthority({ kind: "facts", facts, action: "ordinary" })).toEqual({
+    expect(
+      transitionAuthority({ kind: "facts", facts, action: "admit", proposal: "ordinary" }),
+    ).toEqual({
       effect: "allow",
       verdict: "allow",
     });
@@ -24,7 +26,8 @@ describe("evidence adjudication", () => {
       transitionAuthority({
         kind: "facts",
         facts,
-        action: "replace",
+        action: "renumber",
+        proposal: "replace",
         proposalValid: true,
       }),
     ).toEqual({ effect: "reserve-successor", verdict: "replace" });
@@ -32,7 +35,8 @@ describe("evidence adjudication", () => {
       transitionAuthority({
         kind: "facts",
         facts: { ...facts, H: "M" },
-        action: "ordinary",
+        action: "recover",
+        proposal: "ordinary",
       }),
     ).toEqual({ effect: "hold", verdict: "retain" });
   });
@@ -43,10 +47,31 @@ describe("evidence adjudication", () => {
     ["dispatched", "accepted", false, "settle-delivery"],
     ["dispatched", "replace", true, "wait-for-resume"],
   ] as const)("keeps delivery effects explicit for %s/%s", (stage, verdict, revoked, effect) => {
-    expect(
-      transitionAuthority({ kind: "delivery", stage, verdict, revoked }),
-    ).toMatchObject({ effect, transition: effect });
+    expect(transitionAuthority({ kind: "delivery", stage, verdict, revoked })).toMatchObject({
+      effect,
+      transition: effect,
+    });
   });
+
+  it.each([
+    ["claimed", "unknown", true, "activation-hold"],
+    ["dispatched", "none", false, "activation-hold"],
+    ["claimed", "settled", true, "settle-delivery"],
+    ["claimed", "successor", true, "reserve-successor"],
+    ["claimed", "none", false, "allow"],
+  ] as const)(
+    "uses the same activation decision for online and restart observations (%s/%s)",
+    (status, durable, requireConfirmation, effect) => {
+      expect(
+        transitionAuthority({
+          kind: "activation",
+          status,
+          durable,
+          requireConfirmation,
+        }),
+      ).toEqual({ effect });
+    },
+  );
 
   it("partitions all 16384 vectors and proposal choices exactly once", () => {
     const totals = { retain: 0, reject: 0, replace: 0, allow: 0 };

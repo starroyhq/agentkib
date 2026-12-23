@@ -82,7 +82,11 @@ export function adjudicateAttempt(
 }
 
 export type DeliveryStage = "not-started" | "preflight-closed" | "dispatched" | "uncertain";
-export type DeliveryTransition = "preserve" | "wait-for-resume" | "retire-attempt" | "settle-delivery";
+export type DeliveryTransition =
+  | "preserve"
+  | "wait-for-resume"
+  | "retire-attempt"
+  | "settle-delivery";
 
 /** A positive outcome opens only the transition supported by the attempt's stage. */
 const deliveryTransitions: Record<

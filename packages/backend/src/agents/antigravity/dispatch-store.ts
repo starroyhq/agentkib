@@ -5,7 +5,11 @@ import {
   type AntigravityAdmissionCheck,
 } from "./admission-trace";
 import { AcpUndispatchedError } from "./antigravity-acp";
-import type { AntigravityLocalStore } from "./antigravity-local-store";
+import {
+  AntigravityTrajectoryScanLimit,
+  type AntigravityLocalStore,
+  type AntigravityTrajectoryVersion,
+} from "./antigravity-local-store";
 
 export class AntigravityDispatchStore {
   constructor(
@@ -19,20 +23,27 @@ export class AntigravityDispatchStore {
     creating = false,
     binding?: ManagedBinding,
     check?: AntigravityAdmissionCheck,
+    requireUniqueCli = false,
   ) {
-    const unavailable = () => {
+    const unavailable = (error?: unknown) => {
       if (check)
         traceAntigravityAdmission(
           { stage: "store-evidence", result: "unverified", check },
           performance.now(),
         );
-      return new AcpUndispatchedError("session-unavailable");
+      return new AcpUndispatchedError(
+        error instanceof AntigravityTrajectoryScanLimit ? error.message : "session-unavailable",
+      );
     };
     let version;
     try {
-      version = (this.shared(binding) ?? this.local).trajectoryVersion(nativeId);
-    } catch {
-      throw unavailable();
+      version = (this.shared(binding) ?? this.local).trajectoryVersion(
+        nativeId,
+        true,
+        requireUniqueCli,
+      );
+    } catch (error) {
+      throw unavailable(error);
     }
     if (version.appIde !== null) {
       if (check)
@@ -52,11 +63,15 @@ export class AntigravityDispatchStore {
 
   async admitPrompt(nativeId: string, creating = false, binding?: ManagedBinding) {
     await this.checkWritable(binding?.storageScope === "shared-slot");
-    const version = this.version(nativeId, creating, binding, "dispatch-check");
+    // A published attachment does not prove ownership of the next default-library write.
+    const requireUniqueCli = !creating && !binding;
+    const sample = () =>
+      this.version(nativeId, creating, binding, "dispatch-check", requireUniqueCli);
+    const version = sample();
     return {
       version,
       verify: () => {
-        const current = this.version(nativeId, creating, binding, "dispatch-check");
+        const current = sample();
         if (
           current.cli !== version.cli ||
           current.cliDatabaseIdentity !== version.cliDatabaseIdentity
@@ -66,6 +81,40 @@ export class AntigravityDispatchStore {
         }
       },
     };
+  }
+
+  canRememberSettings(
+    nativeId: string,
+    binding: ManagedBinding | undefined,
+    baseline: AntigravityTrajectoryVersion,
+  ): boolean {
+    if (binding) return true;
+    try {
+      this.verifyAttachmentSource(nativeId, binding, baseline, "attached");
+      return true;
+    } catch (error) {
+      if (error instanceof AcpUndispatchedError) return false;
+      throw error;
+    }
+  }
+
+  verifyAttachmentSource(
+    nativeId: string,
+    binding: ManagedBinding | undefined,
+    baseline: AntigravityTrajectoryVersion,
+    phase: "attach" | "attached",
+  ) {
+    // ACP may update the verified database once it attaches. At every action, the
+    // default library must still have one physical owner for this native ID.
+    const current = this.version(nativeId, false, binding, "dispatch-check", !binding);
+    if (
+      current.cliDatabaseIdentity !== baseline.cliDatabaseIdentity ||
+      (phase === "attach" && current.cli !== baseline.cli)
+    ) {
+      traceAntigravityStoreCheck(baseline, current, "dispatch-check");
+      throw new AcpUndispatchedError("session-open-elsewhere");
+    }
+    return current;
   }
 
   appIdePresent(nativeId: string) {

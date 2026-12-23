@@ -1,9 +1,12 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
+import { prepareAntigravityControlLaunch } from "../../../packages/backend/src/agents/acp/native-launch";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { copyFileSync, lstatSync, opendirSync, renameSync, writeFileSync } from "node:fs";
+import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -11,6 +14,7 @@ import {
   type SessionActionSnapshot,
 } from "../electron/main/web/session-control-reasons";
 import { readRuntimeDiagnostics } from "../electron/main/runtime-diagnostics-report";
+import { projectSettings } from "../electron/main/web/session-projection";
 import {
   AcpUndispatchedError,
   AntigravityAcp,
@@ -18,6 +22,7 @@ import {
 import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
 import { AntigravityManagedRunner } from "../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
+import { AntigravitySessionSettings } from "../../../packages/backend/src/agents/antigravity/session-settings-store";
 import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 import { AntigravityTargets } from "../../../packages/backend/src/agents/antigravity/session-target";
 import { projectAgentRoleAdapters } from "../../../packages/backend/src/agents/project-agent-role-adapters";
@@ -72,6 +77,11 @@ vi.mock(import("../../../packages/backend/src/agents/acp/native-launch"), async 
   prepareAntigravityLaunch: vi.fn(async () => ({})),
 }));
 
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, lstatSync: vi.fn(fs.lstatSync), opendirSync: vi.fn(fs.opendirSync) };
+});
+
 type Frame = {
   method?: string;
   id?: number;
@@ -103,8 +113,14 @@ function acpPeer(
   nativeConfig: Record<string, string>,
   afterConfigure?: (id: string, config: Record<string, string>) => (() => void) | void,
   loadHistory = false,
-  listSessions?: (cwd: unknown) => View[],
+  listSessions?: (
+    cwd: unknown,
+    cursor: unknown,
+  ) => View[] | { result: View } | { error: NonNullable<Frame["error"]> },
   resumeError?: () => Frame["error"],
+  capabilities?: { loadSession: boolean; resume: boolean },
+  onFrame?: (frame: Frame) => void,
+  reply?: (request: Frame, sendResponse: () => void) => void,
 ) {
   const config = { ...nativeConfig };
   const configOptions = () =>
@@ -126,6 +142,10 @@ function acpPeer(
   const events = new EventEmitter();
   const send = (frame: Frame) =>
     incoming.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  const respond = (request: Frame, response: Frame) => {
+    if (reply) reply(request, () => send(response));
+    else send(response);
+  };
   let buffered = "";
   outgoing.on("data", (data: string) => {
     buffered += data;
@@ -134,24 +154,30 @@ function acpPeer(
       const frame = JSON.parse(buffered.slice(0, end)) as Frame;
       buffered = buffered.slice(end + 1);
       frames.push(frame);
+      onFrame?.(frame);
       events.emit("message", frame);
       if (frame.method === "initialize")
-        send({
+        respond(frame, {
           id: frame.id,
           result: {
             protocolVersion: 1,
             agentInfo: { name: "Antigravity ACP Server", version: "1.5.14" },
             agentCapabilities: {
-              sessionCapabilities: { resume: {}, ...(listSessions && { list: {} }) },
-              loadSession: loadHistory || !!listSessions,
+              sessionCapabilities: {
+                ...(capabilities?.resume !== false && { resume: {} }),
+                ...(listSessions && { list: {} }),
+              },
+              loadSession: capabilities?.loadSession ?? (loadHistory || !!listSessions),
             },
           },
         });
-      if (frame.method === "session/list" && listSessions)
-        send({ id: frame.id, result: { sessions: listSessions(frame.params?.cwd) } });
-      if (frame.method === "session/resume") {
+      if (frame.method === "session/list" && listSessions) {
+        const reply = listSessions(frame.params?.cwd, frame.params?.cursor);
+        send({ id: frame.id, ...(Array.isArray(reply) ? { result: { sessions: reply } } : reply) });
+      }
+      if (frame.method === "session/resume" || frame.method === "session/load") {
         const error = resumeError?.();
-        send({
+        respond(frame, {
           id: frame.id,
           ...(error
             ? { error }
@@ -164,14 +190,17 @@ function acpPeer(
         const id = String(frame.params?.configId);
         config[id] = String(frame.params?.value);
         const afterReply = afterConfigure?.(id, config);
-        send({ id: frame.id, result: { configOptions: configOptions() } });
+        respond(frame, { id: frame.id, result: { configOptions: configOptions() } });
         afterReply?.();
       }
     }
   });
   const prompts = () => frames.filter(({ method }) => method === "session/prompt");
   const sessionId = () =>
-    String(frames.find(({ method }) => method === "session/resume")?.params?.sessionId);
+    String(
+      frames.find(({ method }) => method === "session/resume" || method === "session/load")?.params
+        ?.sessionId,
+    );
   const update = (update: View) =>
     send({ method: "session/update", params: { sessionId: sessionId(), update } });
   return {
@@ -295,31 +324,40 @@ async function fixture(
   );
   cleanups.push(() => readers.close());
   const outsideWriter = vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
+  const defaultVersion = (id: string) => ({
+    cli: "fixture-v1",
+    cliDatabaseIdentity: id === "test-lead" ? "1:3" : "1:1",
+    appIde: null,
+  });
   const trajectory = vi
     .spyOn(AntigravityLocalStore.prototype, "trajectoryVersion")
-    .mockReturnValue({
-      cli: "fixture-v1",
-      cliDatabaseIdentity: "fixture-cli-db",
-      appIde: null,
-    });
+    .mockImplementation(defaultVersion);
   vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(
     join(root, "unexecutable-fake-agy"),
   );
   let useNativeResolution = false;
-  let listSessions: ((cwd: unknown) => View[]) | undefined;
+  let listSessions: Parameters<typeof acpPeer>[4];
   const resolveNative = readers.resolve.bind(readers);
-  vi.spyOn(readers, "resolve").mockImplementation(async (id) => {
-    if (useNativeResolution) return resolveNative(id);
+  vi.spyOn(readers, "resolve").mockImplementation(async (id, completeSource) => {
+    if (useNativeResolution) return resolveNative(id, completeSource);
     const native = natives[ids.indexOf(id)];
     const summary = store.sessions.get(id);
     if (!native || !summary) throw new Error("unknown fixture session");
     return { summary, native, workspace };
   });
   const peers: Peer[] = [];
+  const wire: string[] = [];
+  let directoryCapabilities: Parameters<typeof acpPeer>[6];
+  let controlCapabilities: Parameters<typeof acpPeer>[6];
   const nativeConfig: Record<string, string> = { model: "native-model", mode: "request-review" };
   let afterConfigure: Parameters<typeof acpPeer>[2];
+  let holdTargetResponse: Parameters<typeof acpPeer>[8];
   let resumeFailure: Frame["error"];
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
+    const role = options?.deadline === undefined ? "target" : "directory";
+    const reply = role === "target" ? holdTargetResponse : undefined;
+    if (reply) holdTargetResponse = undefined;
+    wire.push(`start:${role}`);
     const peer = acpPeer(
       options,
       nativeConfig,
@@ -327,13 +365,18 @@ async function fixture(
       loadHistory,
       options?.deadline === undefined ? undefined : listSessions,
       () => resumeFailure,
+      role === "directory" ? directoryCapabilities : controlCapabilities,
+      ({ method }) => {
+        if (method) wire.push(`${role}:${method}`);
+      },
+      reply,
     );
     peers.push(peer);
     return peer.client;
   });
 
   const makeRuntime = (boot: string, beforeWorkerControl?: (request: View) => Promise<void>) => {
-    const views: Array<{ id: string; live: View }> = [];
+    const views: Array<{ id: string; type: string; live: View }> = [];
     const events = new EventEmitter();
     const invalidations: Array<{ id: string; domains: unknown }> = [];
     const web = new WebReadRequests(
@@ -345,7 +388,7 @@ async function fixture(
       (id, type, payload, live) => {
         if (type === "invalidate") invalidations.push({ id, domains: payload.domains });
         if (!live) return;
-        const item = { id, live };
+        const item = { id, type, live };
         views.push(item);
         events.emit("message", item);
       },
@@ -423,6 +466,7 @@ async function fixture(
       orchestration,
       invalidations,
       close,
+      snapshots: (id: string) => views.filter((item) => item.id === id && item.type === "snapshot"),
       waitLive: (id: string, predicate: (live: View) => boolean) =>
         matching(views, events, (item) => item.id === id && predicate(item.live)).then(
           (item) => item.live,
@@ -458,6 +502,17 @@ async function fixture(
     };
   };
   return {
+    holdTargetReply(match: (frame: Frame) => boolean) {
+      const held = Promise.withResolvers<() => void>();
+      let captured = false;
+      holdTargetResponse = (frame, send) => {
+        if (!captured && match(frame)) {
+          captured = true;
+          held.resolve(send);
+        } else send();
+      };
+      return held.promise;
+    },
     setNativeConfig: (config: Record<string, string>) => {
       Object.assign(nativeConfig, config);
     },
@@ -489,8 +544,15 @@ async function fixture(
         executable,
         args: ["acp"],
       });
-      listSessions = (cwd) => (cwd === workspace ? [{ sessionId: "test-worker", cwd }] : []);
+      listSessions = (cwd) => (cwd === workspace ? [{ sessionId: workerRef, cwd }] : []);
       return {
+        setCapabilities: (
+          list: typeof directoryCapabilities,
+          target?: typeof controlCapabilities,
+        ) => {
+          directoryCapabilities = list;
+          controlCapabilities = target;
+        },
         setListing: (list: typeof listSessions) => {
           listSessions = list;
         },
@@ -498,8 +560,10 @@ async function fixture(
           peers.flatMap((peer) => peer.frames.filter(({ method }) => method === "session/list")),
       };
     },
-    updateCliVersion: (cli: string, cliDatabaseIdentity = "fixture-cli-db") =>
-      trajectory.mockReturnValue({ cli, cliDatabaseIdentity, appIde: null }),
+    updateCliVersion: (cli: string, cliDatabaseIdentity = "1:1") =>
+      trajectory.mockImplementation((id) =>
+        id === "test-lead" ? defaultVersion(id) : { cli, cliDatabaseIdentity, appIde: null },
+      ),
     setConfigureBehavior: (behavior: Parameters<typeof acpPeer>[2]) => {
       afterConfigure = behavior;
     },
@@ -507,6 +571,7 @@ async function fixture(
       resumeFailure = error;
     },
     root,
+    environment,
     store,
     natives,
     trajectory,
@@ -515,6 +580,7 @@ async function fixture(
     workerId,
     makeRuntime,
     peers,
+    wire,
     outsideWriter,
     peer: (native: string) => peers.findLast((item) => item.sessionId() === native)!,
   };
@@ -2031,7 +2097,7 @@ it.each([
     const resident = f.peer("test-worker");
     list.mockClear().mockResolvedValue({ sessions: [], incomplete: false });
 
-    if (change === "CLI database identity") f.updateCliVersion("fixture-v1", "replacement");
+    if (change === "CLI database identity") f.updateCliVersion("fixture-v1", "1:2");
     if (change === "CLI database version") f.updateCliVersion("fixture-v2");
     if (change === "launch policy") revision++;
     if (change === "native hint")
@@ -2064,7 +2130,7 @@ it.each(["missing", "present"] as const)(
       let reads = 0;
       f.trajectory.mockImplementation(() => ({
         cli: ++reads <= 3 ? "fixture-v1" : "fixture-replaced",
-        cliDatabaseIdentity: "fixture-cli-db",
+        cliDatabaseIdentity: "1:1",
         appIde: null,
       }));
     });
@@ -2160,11 +2226,11 @@ it.each([
           f.store.sql.run("UPDATE conversation_sessions SET cwd=? WHERE id=?", f.root, f.workerId);
         if (change === "catalog classification")
           f.store.sql.run("UPDATE conversation_sessions SET sidechain=1 WHERE id=?", f.workerId);
-        if (change === "CLI database identity") f.updateCliVersion("fixture-v2", "replacement");
+        if (change === "CLI database identity") f.updateCliVersion("fixture-v2", "1:2");
         if (change === "App trajectory")
           f.trajectory.mockReturnValue({
             cli: "fixture-v1",
-            cliDatabaseIdentity: "fixture-cli-db",
+            cliDatabaseIdentity: "1:1",
             appIde: "fixture-pb",
           });
       });
@@ -2581,7 +2647,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     else
       f.trajectory.mockReturnValue({
         cli: change === "missing CLI database" ? null : "fixture-v1",
-        cliDatabaseIdentity: change === "missing CLI database" ? null : "fixture-cli-db",
+        cliDatabaseIdentity: change === "missing CLI database" ? null : "1:1",
         appIde: change === "App or IDE trajectory" ? "fixture-pb" : null,
       });
     list.mockClear();
@@ -2702,7 +2768,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     const read = run.web.projectAgentWorkerSendLive(f.workerId);
     try {
       try {
-        f.updateCliVersion("replacement", "replacement-database");
+        f.updateCliVersion("replacement", "1:2");
         const second = await settings();
         expect(second.settingsScope).not.toBe(first.settingsScope);
         expect(oldClient.transportOpen).toBe(true);
@@ -2741,13 +2807,1170 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(list).toHaveBeenCalledOnce();
     expect(f.peers).toHaveLength(1);
     list.mockClear();
-    f.updateCliVersion("new-file-stat", "different-database");
+    f.updateCliVersion("new-file-stat", "1:2");
     const second = await settings();
     expect(second.available).toBe(true);
     expect(second.settingsScope).not.toBe(first.settingsScope);
     expect(f.peers).toHaveLength(2);
     expect(list).toHaveBeenCalledOnce();
   });
+
+  const queryFrames = ["start:directory", "directory:initialize", "directory:session/list"];
+  const attachFrames = [
+    "start:target",
+    "target:initialize",
+    "target:session/resume",
+    "target:session/set_config_option",
+    "target:session/set_config_option",
+  ];
+
+  async function settingsSourceFixture(
+    mount = true,
+    nativeId = randomUUID(),
+    fileStem = nativeId.toLowerCase(),
+  ) {
+    const f = await fixture({ offlineLead: true, workerRef: nativeId });
+    f.trajectory.mockRestore();
+    const directory = await f.useDirectoryPeer();
+    const root = join(f.root, ".gemini", "antigravity-cli", "conversations");
+    const file = join(root, fileStem + ".db");
+    await mkdir(root, { recursive: true });
+    let replacements = 0;
+    const replace = async () => {
+      if (replacements) await rename(file, join(root, `previous-${replacements}.db`));
+      replacements++;
+      const db = new DatabaseSync(file);
+      try {
+        db.exec("CREATE TABLE fixture(id INTEGER)");
+      } finally {
+        db.close();
+      }
+      return new AntigravityLocalStore({ HOME: f.root }).trajectoryVersion(nativeId);
+    };
+    const firstSource = await replace();
+    const sibling = async (source: "app" | "ide") => {
+      const folder = join(
+        f.root,
+        ".gemini",
+        source === "app" ? "antigravity" : "antigravity-ide",
+        "conversations",
+      );
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, nativeId + ".pb"), "fixture read-only trajectory");
+    };
+    const run = f.makeRuntime("settings-database-source");
+    const settings = (runtime = run) =>
+      runtime.web.sessionProviderSettingsState({
+        operation: "settings-state",
+        sessionId: f.workerId,
+      });
+    const first = mount ? await settings() : undefined;
+    if (first) {
+      expect(first.available).toBe(true);
+      expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      f.wire.length = 0;
+      expect(await settings()).toEqual(first);
+      expect(f.wire).toEqual([]);
+    }
+    return {
+      f,
+      run,
+      settings,
+      first,
+      directory,
+      nativeId,
+      firstSource,
+      replace,
+      sibling,
+      root,
+      file,
+    };
+  }
+
+  it.each(["inaccessible root", "inaccessible directory", "non-directory"] as const)(
+    "projects a stable cold settings refusal with %s",
+    async (failure) => {
+      const { f, settings, root } = await settingsSourceFixture(false);
+      vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+      const denied = (file: string) =>
+        Object.assign(new Error(`EACCES: fixture path '${file}'`), { code: "EACCES" });
+      const stat = vi.mocked(lstatSync);
+      const open = vi.mocked(opendirSync);
+      if (failure === "non-directory") {
+        await rename(root, `${root}-saved`);
+        await writeFile(root, "fixture");
+      } else if (failure === "inaccessible root") {
+        stat.mockImplementation(((file, options) => {
+          if (file === join(root, "..")) throw denied(file);
+          return actual.lstatSync(file, options);
+        }) as typeof lstatSync);
+      } else {
+        open.mockImplementation((file, options) => {
+          if (file === root) throw denied(file);
+          return actual.opendirSync(file, options);
+        });
+      }
+      try {
+        const result = await settings();
+        expect(f.peers).toHaveLength(0);
+        expect(f.wire).toEqual([]);
+        expect.soft(result).toMatchObject({ available: false, reason: "session-unavailable" });
+        expect(JSON.stringify(result)).not.toContain(f.root);
+        for (const fullAccess of [false, true]) {
+          const projection = projectSettings(result, undefined, fullAccess);
+          expect
+            .soft(projection)
+            .toMatchObject({ available: false, reason: "session-unavailable" });
+          expect(JSON.stringify(projection)).not.toContain(f.root);
+        }
+      } finally {
+        stat.mockImplementation(actual.lstatSync);
+        open.mockImplementation(actual.opendirSync);
+      }
+    },
+  );
+
+  it.each(["complete", "partial", "metadata"] as const)(
+    "reuses verified resident settings with no catalog hint when the directory becomes %s",
+    async (coverage) => {
+      const { f, directory, nativeId } = await settingsSourceFixture(false);
+      const reopened = new BackendStore(join(f.root, "test.sqlite"));
+      cleanups.push(() => reopened.close());
+      const commands = new Commands();
+      cleanups.push(() => commands.close());
+      const readers = new SessionReaders(
+        reopened.sessions,
+        commands,
+        f.environment,
+        { profiles: () => [] },
+        undefined,
+        undefined,
+        new ProviderPolicy(f.root, f.environment),
+      );
+      vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
+      vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(
+        join(f.root, "unexecutable-fake-agy"),
+      );
+      cleanups.push(() => readers.close());
+      const web = new WebReadRequests(reopened, readers, f.root, () => 0n, f.environment);
+      cleanups.push(() => web.closeAsync());
+      const settings = () =>
+        web.sessionProviderSettingsState({ operation: "settings-state", sessionId: f.workerId });
+      expect(reopened.sessions.get(f.workerId)?.availability).toBe("readable");
+      expect(reopened.sessions.nativeRefHint(f.workerId)).toBeUndefined();
+      const first = await settings();
+      expect(first, JSON.stringify({ first, wire: f.wire })).toMatchObject({ available: true });
+      expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      if (coverage === "partial")
+        directory.setListing((cwd) => [{ sessionId: nativeId, cwd }, { cwd }]);
+      if (coverage === "metadata") directory.setCapabilities({ loadSession: false, resume: true });
+      f.wire.length = 0;
+      for (let repeat = 0; repeat < 3; repeat++) {
+        expect.soft(await settings()).toEqual(first);
+        expect(await web.workerSettingsObservation(f.workerId, "antigravity")).toMatchObject({
+          available: true,
+        });
+        expect.soft(f.wire).toEqual([]);
+        f.wire.length = 0;
+      }
+      expect(f.peers).toHaveLength(2);
+    },
+  );
+
+  function reopenSettingsRuntime(f: Awaited<ReturnType<typeof fixture>>) {
+    const store = new BackendStore(join(f.root, "test.sqlite"));
+    const commands = new Commands();
+    const readers = new SessionReaders(
+      store.sessions,
+      commands,
+      f.environment,
+      { profiles: () => [] },
+      undefined,
+      undefined,
+      new ProviderPolicy(f.root, f.environment),
+    );
+    vi.spyOn(readers.antigravityWriter, "refusal").mockResolvedValue(null);
+    vi.spyOn(readers, "antigravityControlExecutable").mockReturnValue(
+      join(f.root, "unexecutable-fake-agy"),
+    );
+    const web = new WebReadRequests(store, readers, f.root, () => 0n, f.environment);
+    cleanups.push(
+      () => {
+        readers.close();
+        commands.close();
+        store.close();
+      },
+      () => web.closeAsync(),
+    );
+    return {
+      store,
+      readers,
+      web,
+      settings: (sessionId: string) =>
+        web.sessionProviderSettingsState({ operation: "settings-state", sessionId }),
+    };
+  }
+
+  const lowercaseId = "a6d1b011-b14e-4ac2-8fcb-fa09bdaaf110";
+  const uppercaseId = lowercaseId.toUpperCase();
+  const mixedId = "A6D1b011-b14e-4ac2-8fcb-fa09bdaaf110";
+
+  async function sameIdConflict(root: string, file: string, stem: string) {
+    const conflictingName = stem + ".db";
+    const conflictPath = join(root, conflictingName);
+    let fixturePath = conflictPath;
+    if (lstatSync(conflictPath, { throwIfNoEntry: false })) {
+      // On a folding filesystem, expose the second inode under the colliding name via fs mocks.
+      fixturePath = join(root, "other-library-fixture");
+      const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+      vi.mocked(lstatSync).mockImplementation(((name, options) =>
+        fs.lstatSync(name === conflictPath ? fixturePath : name, options)) as typeof lstatSync);
+      vi.mocked(opendirSync).mockImplementation((name, options) => {
+        const dir = fs.opendirSync(name, options);
+        if (name === root) {
+          const read = dir.readSync.bind(dir);
+          vi.spyOn(dir, "readSync").mockImplementation(() => {
+            const entry = read();
+            if (entry?.name === "other-library-fixture") entry.name = conflictingName;
+            return entry;
+          });
+        }
+        return dir;
+      });
+      cleanups.push(() => {
+        vi.mocked(lstatSync).mockImplementation(fs.lstatSync);
+        vi.mocked(opendirSync).mockImplementation(fs.opendirSync);
+      });
+    }
+    return {
+      fixturePath,
+      addConflict: () => {
+        writeFileSync(fixturePath, "independent fixture trajectory", { flag: "wx" });
+        expect(lstatSync(conflictPath).ino).not.toBe(lstatSync(file).ino);
+      },
+    };
+  }
+
+  it.each(
+    (["resume", "load"] as const).flatMap((method) =>
+      (["send", "settings"] as const).flatMap((operation) =>
+        (["writer check", "ACP queue", "unrelated library", "same inode"] as const).map(
+          (stage) => ({
+            method,
+            operation,
+            stage,
+          }),
+        ),
+      ),
+    ),
+  )(
+    "checks $method $operation at the $stage after publishing",
+    async ({ method, operation, stage }) => {
+      const { f, run, root, directory, nativeId, file } = await settingsSourceFixture(
+        false,
+        lowercaseId,
+      );
+      directory.setCapabilities(
+        { loadSession: true, resume: true },
+        { loadSession: true, resume: method === "resume" },
+      );
+      f.setNativeConfig({ thought_level: "high" });
+      const { addConflict, fixturePath } = await sameIdConflict(root, file, mixedId);
+      const conflict = stage === "writer check" || stage === "ACP queue";
+      // Adding a hard link changes ctime even though the physical library is the same.
+      // Establish its baseline before the request so this case does not waive the version fence.
+      if (stage === "same inode") {
+        await link(file, fixturePath);
+        expect(lstatSync(join(root, mixedId + ".db")).ino).toBe(lstatSync(file).ino);
+      }
+      const source = new AntigravityLocalStore(f.environment);
+      const original = source.trajectoryVersion(nativeId);
+      const reached = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const wait = async () => {
+        reached.resolve();
+        await release.promise;
+      };
+      if (stage === "writer check") {
+        f.outsideWriter.mockImplementation(async (fresh) => {
+          if (fresh && run.snapshots(f.workerId).length === 1) await wait();
+          return null;
+        });
+      } else if (operation === "send") {
+        const prompt = AntigravityAcp.prototype.prompt;
+        vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementationOnce(async function (
+          this: AntigravityAcp,
+          ...args
+        ) {
+          await wait();
+          return prompt.apply(this, args);
+        });
+      } else {
+        const configure = AntigravityAcp.prototype.setConfigOption;
+        vi.spyOn(AntigravityAcp.prototype, "setConfigOption").mockImplementationOnce(
+          async function (this: AntigravityAcp, ...args) {
+            await wait();
+            return configure.apply(this, args);
+          },
+        );
+      }
+      const requestId = randomUUID();
+      const changes = { model: "fresh", effort: "low", permissionMode: "plan" };
+      const live = await run.live(f.workerId);
+      f.wire.length = 0;
+      const pending = run.control({
+        operation,
+        sessionId: f.workerId,
+        deviceId,
+        requestId,
+        experimentalEnabled: true,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        ...(operation === "send" ? { text: "Fixture prompt" } : changes),
+      });
+      const safePrefix = [
+        ...queryFrames,
+        "start:target",
+        "target:initialize",
+        `target:session/${method}`,
+      ];
+      const settingsPath = join(f.root, "antigravity-session-settings.json");
+      let saved: string;
+      try {
+        await Promise.race([
+          reached.promise,
+          pending.then(() => {
+            throw new Error("Fixture never reached the explicit write");
+          }),
+        ]);
+        expect(f.wire).toEqual(safePrefix);
+        expect(run.snapshots(f.workerId).length).toBeGreaterThan(0);
+        saved = await readFile(settingsPath, "utf8");
+        if (stage === "unrelated library")
+          writeFileSync(join(root, `${randomUUID()}.db`), "fixture");
+        else if (conflict) {
+          addConflict();
+          expect(() => source.trajectoryVersion(nativeId, true, true)).toThrow(
+            "session-unavailable",
+          );
+        }
+        expect(source.trajectoryVersion(nativeId)).toEqual(original);
+      } finally {
+        release.resolve();
+      }
+      const result = await pending;
+      const expectedFrames =
+        operation === "send"
+          ? ["target:session/prompt"]
+          : Array<string>(3).fill("target:session/set_config_option");
+      const targetFrames = () =>
+        f.wire.slice(safePrefix.length).filter((frame) => frame.startsWith("target:"));
+      if (!conflict) {
+        expect(result).toMatchObject({ accepted: true, requestId });
+        expect(targetFrames()).toEqual(expectedFrames);
+      } else {
+        expect
+          .soft(result)
+          .toMatchObject({ accepted: false, controlOutcome: "not-dispatched", requestId });
+        expect.soft(receipt(f.root, requestId)).toMatchObject({ status: "not-dispatched" });
+        expect.soft(f.wire).toEqual(safePrefix);
+        expect.soft(await readFile(settingsPath, "utf8")).toBe(saved);
+        if (result.accepted) return;
+        await rm(fixturePath);
+        const retry = await run.direct(
+          f.workerId,
+          operation,
+          operation === "send" ? { text: "Independent prompt" } : changes,
+        );
+        expect(retry).toMatchObject({ accepted: true });
+        expect(targetFrames()).toEqual(expectedFrames);
+      }
+      const target = f.peers.find((peer) => peer.sessionId() === nativeId)!;
+      const writes = target.frames.filter(
+        ({ method }) => method === "session/prompt" || method === "session/set_config_option",
+      );
+      expect(writes).toHaveLength(expectedFrames.length);
+      for (const frame of writes) expect(frame.params?.sessionId).toBe(nativeId);
+      for (const frame of target.prompts()) target.finish(frame.id);
+    },
+  );
+
+  it.each(
+    (["resume", "load"] as const).flatMap((method) =>
+      (["scoped mode", "model", "thought_level", "mode", "same-file append"] as const).map(
+        (stage) => ({ method, stage }),
+      ),
+    ),
+  )("keeps the verified settings baseline for $method at $stage", async ({ method, stage }) => {
+    const { f, run, settings, root, directory, file, nativeId } = await settingsSourceFixture(
+      false,
+      lowercaseId,
+    );
+    directory.setCapabilities(
+      { loadSession: true, resume: true },
+      { loadSession: true, resume: method === "resume" },
+    );
+    f.setNativeConfig({ thought_level: "high" });
+    const { addConflict } = await sameIdConflict(root, file, mixedId);
+    const held =
+      stage === "scoped mode"
+        ? null
+        : f.holdTargetReply(
+            (frame) =>
+              frame.method === "session/set_config_option" &&
+              frame.params?.configId === (stage === "same-file append" ? "mode" : stage),
+          );
+    const current = await settings();
+    expect(current).toMatchObject({ available: true, settingsScope: expect.any(String) });
+    const offset = f.wire.length;
+    const target = f.peers.at(-1)!;
+    const settingsPath = join(f.root, "antigravity-session-settings.json");
+    const saved = await readFile(settingsPath, "utf8");
+    const requestId = randomUUID();
+    const reached = Promise.withResolvers<() => void>();
+    if (!held) {
+      const release = Promise.withResolvers<void>();
+      f.outsideWriter.mockImplementation(async (fresh) => {
+        if (fresh) {
+          reached.resolve(release.resolve);
+          await release.promise;
+        }
+        return null;
+      });
+    }
+    const pending = run.direct(f.workerId, "settings", {
+      requestId,
+      ...(stage === "scoped mode"
+        ? { permissionMode: "plan", expectedSettingsScope: current.settingsScope }
+        : { model: "fresh", effort: "low", permissionMode: "plan" }),
+    });
+    const release = await Promise.race([
+      held ?? reached.promise,
+      pending.then(() => {
+        throw new Error(`Fixture never reached ${stage}`);
+      }),
+    ]);
+    try {
+      if (stage === "same-file append") {
+        const db = new DatabaseSync(file);
+        try {
+          db.exec("INSERT INTO fixture VALUES (1)");
+        } finally {
+          db.close();
+        }
+      } else addConflict();
+    } finally {
+      release();
+    }
+    const result = await pending;
+    const prefix =
+      stage === "scoped mode" ? 0 : stage === "model" ? 1 : stage === "thought_level" ? 2 : 3;
+    const remaining = target.frames.filter(({ method }) => method === "session/set_config_option");
+    expect
+      .soft(f.wire.slice(offset).filter((frame) => frame.startsWith("target:")))
+      .toEqual(Array<string>(prefix).fill("target:session/set_config_option"));
+    expect
+      .soft(remaining.map(({ params }) => params?.configId))
+      .toEqual(["model", "thought_level", "mode"].slice(0, prefix));
+    expect.soft(receipt(f.root, requestId)).toMatchObject({
+      status: prefix === 0 ? "not-dispatched" : prefix === 3 ? "accepted" : "unknown",
+    });
+    expect.soft(result).toMatchObject(
+      prefix === 3
+        ? { accepted: true, completed: true, requestId }
+        : {
+            accepted: false,
+            controlOutcome: prefix === 0 ? "not-dispatched" : "unknown",
+            requestId,
+          },
+    );
+    const after = await readFile(settingsPath, "utf8");
+    if (stage === "same-file append")
+      expect(JSON.parse(after)[nativeId]).toEqual({
+        model: "fresh",
+        thought_level: "low",
+        mode: "plan",
+      });
+    else expect.soft(after).toBe(saved);
+  });
+
+  it.each([
+    ["lowercase exact", lowercaseId, lowercaseId],
+    ["uppercase alias", uppercaseId, lowercaseId],
+    ["uppercase exact", uppercaseId, uppercaseId],
+    ["mixed exact", mixedId, mixedId],
+    ["mixed alias", mixedId, lowercaseId],
+    ["lowercase alias for uppercase file", lowercaseId, uppercaseId],
+  ])(
+    "cold settings keep the exact native identifier with a %s filename",
+    async (kind, nativeId, stem) => {
+      const { f, firstSource, file } = await settingsSourceFixture(false, nativeId, stem);
+      const { store, settings } = reopenSettingsRuntime(f);
+      const source = lstatSync(file, { bigint: true });
+      expect(store.sessions.nativeRefHint(f.workerId)).toBeUndefined();
+      const accessible =
+        kind !== "lowercase alias for uppercase file" ||
+        lstatSync(
+          join(f.root, ".gemini", "antigravity-cli", "conversations", lowercaseId + ".db"),
+          { bigint: true, throwIfNoEntry: false },
+        )?.ino === source.ino;
+      const result = await settings(f.workerId);
+      expect(result).toMatchObject({ available: accessible });
+      if (!accessible) {
+        expect(f.wire).toEqual(queryFrames);
+        return;
+      }
+      expect(firstSource.cliDatabaseIdentity).toBe(`${source.dev}:${source.ino}`);
+      expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      expect(
+        f.peer(nativeId).frames.find(({ method }) => method === "session/resume")?.params,
+      ).toMatchObject({ sessionId: nativeId, cwd: join(f.root, "workspace") });
+      const frames = f.wire.length;
+      expect(await settings(f.workerId)).toEqual(result);
+      expect(f.wire).toHaveLength(frames);
+    },
+  );
+
+  it.each([
+    ["indexed hint", uppercaseId],
+    ["during native listing", mixedId],
+    ["during launch preparation", uppercaseId],
+    ["after target spawn", uppercaseId],
+    ["after target handshake", mixedId],
+  ] as const)(
+    "refuses a same-ID physical conflict %s even with one native directory row",
+    async (stage, conflictingStem) => {
+      const { f, nativeId, root, directory, file } = await settingsSourceFixture(
+        false,
+        lowercaseId,
+      );
+      const { addConflict, fixturePath } = await sameIdConflict(root, file, conflictingStem);
+      const run = reopenSettingsRuntime(f);
+      if (stage === "indexed hint") {
+        run.store.sessions.sync(workspaceId, "antigravity", [f.natives[1]!]);
+        expect(run.store.sessions.nativeRefHint(f.workerId)).toBe(nativeId);
+        addConflict();
+      } else {
+        expect(run.store.sessions.nativeRefHint(f.workerId)).toBeUndefined();
+      }
+      if (stage === "during native listing")
+        directory.setListing((cwd) => {
+          addConflict();
+          return [{ sessionId: nativeId, cwd }];
+        });
+      if (stage === "during launch preparation")
+        vi.mocked(prepareAntigravityControlLaunch).mockImplementationOnce(async () => {
+          addConflict();
+          return {} as Awaited<ReturnType<typeof prepareAntigravityControlLaunch>>;
+        });
+      if (stage === "after target spawn" || stage === "after target handshake") {
+        const spawn = vi.mocked(AntigravityAcp.spawn);
+        const original = spawn.getMockImplementation()!;
+        spawn.mockImplementation((...args) => {
+          const client = original(...args);
+          if (args[4]?.deadline === undefined && stage === "after target spawn") addConflict();
+          if (args[4]?.deadline === undefined && stage === "after target handshake") {
+            const initialize = client.initialize.bind(client);
+            vi.spyOn(client, "initialize").mockImplementationOnce(async (...input) => {
+              const reply = await initialize(...input);
+              addConflict();
+              return reply;
+            });
+          }
+          return client;
+        });
+      }
+
+      const prepare = vi.mocked(prepareAntigravityControlLaunch);
+      const preparationsBefore = prepare.mock.calls.length;
+      const result = await run.settings(f.workerId);
+      expect.soft(result).toMatchObject({ available: false, reason: "session-unavailable" });
+      if (stage === "indexed hint" || stage === "during native listing")
+        expect.soft(prepare).toHaveBeenCalledTimes(preparationsBefore);
+      const lastSafeFrames =
+        stage === "after target handshake"
+          ? ["start:target", "target:initialize"]
+          : stage === "after target spawn"
+            ? ["start:target"]
+            : [];
+      expect(f.wire).toEqual([...queryFrames, ...lastSafeFrames]);
+      if (stage === "indexed hint") {
+        await rm(fixturePath);
+        f.wire.length = 0;
+        expect(await run.settings(f.workerId)).toMatchObject({ available: true });
+        expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      }
+    },
+  );
+
+  it.each([
+    "same page",
+    "reverse rows",
+    "reverse targets",
+    "indexed hints",
+    "later page",
+    "distinct libraries",
+    "scoped only",
+    "concurrent scoped runtimes",
+    "scoped hard-linked files",
+    "distinct case files",
+  ] as const)("isolates default CLI database ownership with %s", async (kind) => {
+    const { f, directory, root } = await settingsSourceFixture(false, lowercaseId);
+    const firstWorkspace = join(f.root, "workspace");
+    const secondWorkspace = join(f.root, "second");
+    await mkdir(secondWorkspace);
+    const distinct = kind === "distinct libraries";
+    const hardLink = kind === "scoped hard-linked files";
+    const distinctCase = kind === "distinct case files";
+    const secondNative = distinct || hardLink ? randomUUID() : uppercaseId;
+    if (hardLink) await link(join(root, lowercaseId + ".db"), join(root, secondNative + ".db"));
+    if (distinctCase) {
+      const alias = lstatSync(join(root, uppercaseId + ".db"), { throwIfNoEntry: false });
+      if (alias) {
+        expect(alias.ino).toBe(lstatSync(join(root, lowercaseId + ".db")).ino);
+        return;
+      }
+    }
+    if (distinct || distinctCase) {
+      const db = new DatabaseSync(join(root, secondNative + ".db"));
+      try {
+        db.exec("CREATE TABLE fixture(id INTEGER)");
+      } finally {
+        db.close();
+      }
+    }
+    const physical = new AntigravityLocalStore(f.environment);
+    if (distinctCase) {
+      expect(lstatSync(join(root, lowercaseId + ".db")).ino).not.toBe(
+        lstatSync(join(root, uppercaseId + ".db")).ino,
+      );
+    } else {
+      expect(
+        physical.trajectoryVersion(lowercaseId).cliDatabaseIdentity ===
+          physical.trajectoryVersion(secondNative).cliDatabaseIdentity,
+      ).toBe(!distinct);
+    }
+    const first = { sessionId: lowercaseId, cwd: firstWorkspace };
+    const second = { sessionId: secondNative, cwd: secondWorkspace };
+    const scoped = kind === "scoped only" || kind === "concurrent scoped runtimes" || hardLink;
+    directory.setListing((cwd, cursor) => {
+      if (scoped) return [cwd === firstWorkspace ? first : second];
+      if (kind === "later page")
+        return {
+          result: { sessions: [cursor ? second : first], nextCursor: cursor ? null : "two" },
+        };
+      return kind === "reverse rows" ? [second, first] : [first, second];
+    });
+    const secondWorkspaceId = "fixture-second";
+    f.store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      secondWorkspaceId,
+      secondWorkspace,
+      "Second workspace",
+      "healthy",
+      "2026-12-02T00:00:00Z",
+    );
+    const aListing = await f.readers.list("antigravity", firstWorkspace);
+    const bListing = await f.readers.list("antigravity", secondWorkspace);
+    expect(aListing.sessions.map((row) => row.native_ref)).toEqual([lowercaseId]);
+    expect(bListing.sessions.map((row) => row.native_ref)).toEqual([secondNative]);
+    f.store.sessions.sync(workspaceId, "antigravity", aListing.sessions);
+    f.store.sessions.sync(secondWorkspaceId, "antigravity", bListing.sessions);
+    const run = reopenSettingsRuntime(f);
+    const other = run.store.sessions.id("antigravity", secondNative);
+    expect(other).not.toBe(f.workerId);
+    if (kind === "indexed hints") {
+      run.store.sessions.sync(workspaceId, "antigravity", aListing.sessions);
+      run.store.sessions.sync(secondWorkspaceId, "antigravity", bListing.sessions);
+      expect(run.store.sessions.nativeRefHint(other)).toBe(secondNative);
+    }
+    f.wire.length = 0;
+    const query = kind === "later page" ? [...queryFrames, "directory:session/list"] : queryFrames;
+    if (kind === "concurrent scoped runtimes") {
+      const otherRun = reopenSettingsRuntime(f);
+      const [left, right] = await Promise.all([run.settings(f.workerId), otherRun.settings(other)]);
+      expect([left.available, right.available].filter(Boolean)).toHaveLength(1);
+      expect(left.available ? right.reason : left.reason).toBe("session-open-elsewhere");
+      const winner = left.available ? run : otherRun;
+      const loser = left.available ? otherRun : run;
+      const before = f.wire.length;
+      expect(f.wire.filter((frame) => frame === "target:session/resume")).toHaveLength(1);
+      await winner.web.closeAsync();
+      expect(await loser.settings(left.available ? other : f.workerId)).toMatchObject({
+        available: true,
+      });
+      expect(f.wire.slice(before)).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      return;
+    }
+    const order = kind === "reverse targets" ? [other, f.workerId] : [f.workerId, other];
+    for (const [index, sessionId] of order.entries()) {
+      const offset = f.wire.length;
+      const result = await run.settings(sessionId);
+      const available = distinct || (scoped && index === 0);
+      expect.soft(result).toMatchObject(
+        available
+          ? { available }
+          : {
+              available,
+              reason: scoped ? "session-open-elsewhere" : "antigravity-acp-list",
+            },
+      );
+      expect
+        .soft(f.wire.slice(offset))
+        .toEqual(available ? [...query, ...attachFrames.slice(0, 3)] : query);
+    }
+    expect(f.peers.flatMap((peer) => peer.prompts())).toEqual([]);
+  });
+
+  it.each([
+    "legacy uppercase",
+    "modern lowercase",
+    "ambiguous case",
+    "replaced during lookup",
+  ] as const)(
+    "verifies canonical trajectory filenames independently of ACP identifiers: %s",
+    async (scenario) => {
+      const nativeId = "a6d1b011-b14e-4ac2-8fcb-fa09bdaaf110";
+      const id =
+        scenario === "modern lowercase" || scenario === "ambiguous case"
+          ? nativeId
+          : nativeId.toUpperCase();
+      const { f, settings, directory, replace } = await settingsSourceFixture(false, id);
+      vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      if (scenario === "ambiguous case")
+        directory.setListing((cwd) => [
+          { sessionId: nativeId.toUpperCase(), cwd },
+          { sessionId: nativeId, cwd },
+        ]);
+      if (scenario === "replaced during lookup") {
+        const list = AntigravitySessions.prototype.list;
+        vi.spyOn(AntigravitySessions.prototype, "list").mockImplementationOnce(async function (
+          ...args
+        ) {
+          const response = await list.apply(this, args);
+          await replace();
+          return response;
+        });
+      }
+      const result = await settings();
+      if (scenario === "ambiguous case" || scenario === "replaced during lookup") {
+        expect(result).toMatchObject({ available: false });
+        expect(f.wire).toEqual(queryFrames);
+        return;
+      }
+      expect(result).toMatchObject({ available: true });
+      expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      expect(
+        f.peer(id).frames.find(({ method }) => method === "session/resume")?.params,
+      ).toMatchObject({ sessionId: id, cwd: join(f.root, "workspace") });
+    },
+  );
+
+  it.each(["late target", "candidate limit", "entry limit", "absent target"] as const)(
+    "distinguishes physical candidates, directory noise and exhausted scans: %s",
+    async (scenario) => {
+      const { f, settings, root, nativeId, file } = await settingsSourceFixture(false);
+      vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      if (scenario === "absent target") await rm(file);
+      const open = (await vi.importActual<typeof import("node:fs")>("node:fs")).opendirSync;
+      let returned = 0;
+      const limit = scenario === "entry limit" ? 40_001 : 10_001;
+      const mock = vi.mocked(opendirSync).mockImplementation((...args) => {
+        const dir = open(...args);
+        if (args[0] === root) {
+          const read = dir.readSync.bind(dir);
+          vi.spyOn(dir, "readSync").mockImplementation(() => {
+            if (returned === limit) return read();
+            const stem = `10000000-0000-0000-0000-${(++returned).toString(16).padStart(12, "0")}`;
+            const name = scenario === "candidate limit" ? `${stem}.db` : `${stem}.db-wal`;
+            return { name, isFile: () => true } as ReturnType<typeof dir.readSync>;
+          });
+        }
+        return dir;
+      });
+      try {
+        const result = await settings();
+        if (scenario === "candidate limit" || scenario === "entry limit") {
+          expect(returned).toBe(scenario === "candidate limit" ? 10_001 : 40_001);
+          expect.soft(result).toMatchObject({ available: false, reason: "antigravity-acp-list" });
+          expect(f.wire).toEqual([]);
+          expect(f.peers).toHaveLength(0);
+        } else if (scenario === "late target") {
+          expect(returned).toBe(limit);
+          expect(result).toMatchObject({ available: true });
+          expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+          expect(f.peer(nativeId).frames.some(({ method }) => method === "session/resume")).toBe(
+            true,
+          );
+        } else {
+          expect(returned).toBe(limit);
+          expect(result).toMatchObject({ available: false, reason: "session-unavailable" });
+          expect(f.wire).toEqual(queryFrames);
+        }
+      } finally {
+        mock.mockImplementation(open);
+      }
+    },
+  );
+
+  it.each([
+    "empty",
+    "partial with target",
+    "neighbor",
+    "error",
+    "App",
+    "IDE",
+    "metadata",
+    "metadata without resume",
+  ] as const)(
+    "refuses unbound reattachment before target startup with %s directory evidence",
+    async (scenario) => {
+      const { f, settings, directory, nativeId, firstSource, replace, sibling } =
+        await settingsSourceFixture();
+      const replacement = await replace();
+      expect(replacement.cliDatabaseIdentity).not.toBe(firstSource.cliDatabaseIdentity);
+      if (scenario === "App" || scenario === "IDE")
+        await sibling(scenario === "App" ? "app" : "ide");
+      if (scenario.startsWith("metadata"))
+        directory.setCapabilities(
+          { loadSession: false, resume: true },
+          { loadSession: false, resume: scenario === "metadata" },
+        );
+      const listed = vi.spyOn(AntigravitySessions.prototype, "list");
+      directory.setListing((cwd) => {
+        if (scenario === "error") return { error: { code: -32603, message: "Fixture error" } };
+        if (scenario === "partial with target") return [{ sessionId: nativeId, cwd }, { cwd }];
+        if (scenario === "neighbor") return [{ sessionId: randomUUID(), cwd }];
+        if (scenario.startsWith("metadata")) return [{ sessionId: nativeId, cwd }];
+        return [];
+      });
+
+      const starts = f.peers.length;
+      const result = await settings();
+      if (scenario === "partial with target")
+        await expect(listed.mock.results[0]?.value).resolves.toMatchObject({
+          incomplete: true,
+          sessions: [{ native_ref: nativeId, availability: "readable" }],
+          issues: [{ scope: "workspace" }],
+        });
+      if (scenario.startsWith("metadata"))
+        await expect(listed.mock.results[0]?.value).resolves.toMatchObject({
+          incomplete: false,
+          sessions: [{ native_ref: nativeId, availability: "metadata-only" }],
+        });
+      expect.soft(result.available).toBe(false);
+      if (scenario === "App" || scenario === "IDE") {
+        expect(result.reason).toBe("session-read-only");
+        expect(f.wire).toEqual([]);
+        expect(f.peers).toHaveLength(starts);
+      } else {
+        expect.soft(f.wire).toEqual(queryFrames);
+        expect(f.peers).toHaveLength(starts + 1);
+      }
+    },
+  );
+
+  it.each(["healthy", "swapped", "swapped without hint", "App appeared"] as const)(
+    "holds startup until the original unbound directory proof is delivered: %s",
+    async (scenario) => {
+      const { f, settings, directory, nativeId, first, firstSource, replace, sibling } =
+        await settingsSourceFixture();
+      const replacement = await replace();
+      expect(replacement.cliDatabaseIdentity).not.toBe(firstSource.cliDatabaseIdentity);
+      if (scenario.endsWith("without hint"))
+        vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      const probeStarted = Promise.withResolvers<void>();
+      const writable = Promise.withResolvers<null>();
+      f.outsideWriter.mockImplementationOnce(() => {
+        probeStarted.resolve();
+        return writable.promise;
+      });
+      const listed = Promise.withResolvers<void>();
+      const deliver = Promise.withResolvers<void>();
+      const list = AntigravitySessions.prototype.list;
+      vi.spyOn(AntigravitySessions.prototype, "list").mockImplementationOnce(async function (
+        ...args
+      ) {
+        const response = await list.apply(this, args);
+        expect(response).toMatchObject({ incomplete: false, sessions: [{ native_ref: nativeId }] });
+        listed.resolve();
+        await deliver.promise;
+        return response;
+      });
+      const starts = f.peers.length;
+      const pending = settings();
+      try {
+        await probeStarted.promise;
+        expect(f.wire).toEqual([]);
+        expect(f.peers).toHaveLength(starts);
+        writable.resolve(null);
+        await listed.promise;
+        expect(f.wire).toEqual(queryFrames);
+        expect(f.peers).toHaveLength(starts + 1);
+        if (scenario.startsWith("swapped")) {
+          const latest = await replace();
+          expect(latest.cliDatabaseIdentity).not.toBe(replacement.cliDatabaseIdentity);
+          directory.setListing(() => []);
+        } else if (scenario === "App appeared") await sibling("app");
+      } finally {
+        writable.resolve(null);
+        deliver.resolve();
+      }
+      const result = await pending;
+      if (scenario === "healthy") {
+        expect(result.available).toBe(true);
+        expect(result.settingsScope).not.toBe(first!.settingsScope);
+        expect(f.wire).toEqual([...queryFrames, ...attachFrames]);
+        expect(f.peers).toHaveLength(starts + 2);
+      } else {
+        expect.soft(result.available).toBe(false);
+        expect.soft(f.wire).toEqual(queryFrames);
+        expect(f.peers).toHaveLength(starts + 1);
+      }
+    },
+  );
+
+  it.each(["same file", "replaced while listing"] as const)(
+    "verifies the cold physical store without a resident or catalog hint: %s",
+    async (scenario) => {
+      const { f, settings, nativeId, replace } = await settingsSourceFixture(false);
+      vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      const list = AntigravitySessions.prototype.list;
+      vi.spyOn(AntigravitySessions.prototype, "list").mockImplementationOnce(async function (
+        ...args
+      ) {
+        const response = await list.apply(this, args);
+        expect(response.sessions).toMatchObject([
+          { native_ref: nativeId, availability: "readable" },
+        ]);
+        if (scenario === "replaced while listing") await replace();
+        return response;
+      });
+      const result = await settings();
+      if (scenario === "same file") {
+        expect(result.available).toBe(true);
+        expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 3)]);
+      } else {
+        expect(result).toMatchObject({ available: false, reason: "session-open-elsewhere" });
+        expect(f.wire).toEqual(queryFrames);
+      }
+    },
+  );
+
+  it("checks the proven source again after preparing the target executable", async () => {
+    const { f, settings, replace } = await settingsSourceFixture();
+    await replace();
+    const preparing = Promise.withResolvers<void>();
+    const launch =
+      Promise.withResolvers<Awaited<ReturnType<typeof prepareAntigravityControlLaunch>>>();
+    const prepare = vi.mocked(prepareAntigravityControlLaunch);
+    prepare.mockImplementationOnce(() => {
+      preparing.resolve();
+      return launch.promise;
+    });
+    const pending = settings();
+    try {
+      await Promise.race([
+        preparing.promise,
+        pending.then(() => {
+          throw new Error("fixture never reached target launch preparation");
+        }),
+      ]);
+      expect(f.wire).toEqual(queryFrames);
+      await replace();
+    } finally {
+      launch.resolve({} as Awaited<ReturnType<typeof prepareAntigravityControlLaunch>>);
+    }
+    expect(await pending).toMatchObject({ available: false, reason: "session-open-elsewhere" });
+    expect(f.wire).toEqual(queryFrames);
+  });
+
+  it("rechecks the physical source before each restored setting on an unbound target", async () => {
+    const { f, settings, nativeId, replace } = await settingsSourceFixture();
+    await replace();
+    // Use real file identities for the directory and replace the file synchronously between frames.
+    const file = join(f.root, ".gemini", "antigravity-cli", "conversations", nativeId + ".db");
+    f.setConfigureBehavior((id) => {
+      if (id !== "model") return;
+      return () => {
+        renameSync(file, file + ".old");
+        copyFileSync(file + ".old", file);
+      };
+    });
+    const result = await settings();
+    expect(result).toMatchObject({ available: false, reason: "session-open-elsewhere" });
+    expect(f.wire).toEqual([...queryFrames, ...attachFrames.slice(0, 4)]);
+  });
+
+  it.each(
+    (["resume", "load"] as const).flatMap((method) =>
+      (
+        [
+          "handshake",
+          "attachment",
+          "model",
+          "mode",
+          "first attachment",
+          "publication",
+          "same-file append",
+        ] as const
+      ).flatMap((stage) =>
+        (stage === "same-file append" ? [false] : [true, false]).map((conflict) => ({
+          method,
+          stage,
+          conflict,
+        })),
+      ),
+    ),
+  )(
+    "rechecks a held $method reply at $stage (same ID: $conflict)",
+    async ({ method, stage, conflict }) => {
+      const cold = stage === "first attachment";
+      const { f, run, settings, directory, replace, root, file } = await settingsSourceFixture(
+        !cold,
+        lowercaseId,
+      );
+      if (!cold) await replace();
+      directory.setCapabilities(
+        { loadSession: true, resume: true },
+        { loadSession: true, resume: method === "resume" },
+      );
+      f.setNativeConfig({ model: "replacement-default", mode: "plan" });
+      const { addConflict, fixturePath } = await sameIdConflict(root, file, mixedId);
+      const source = new AntigravityLocalStore(f.environment);
+      const previous = source.trajectoryVersion(lowercaseId);
+      const priorSnapshots = run.snapshots(f.workerId).length;
+      const settingsPath = join(f.root, "antigravity-session-settings.json");
+      const readSettingsFile = () =>
+        readFile(settingsPath, "utf8").catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return null;
+        });
+      const previousSettings = await readSettingsFile();
+      const save = vi.spyOn(AntigravitySessionSettings.prototype, "save");
+      const attachMethod = `session/${method}`;
+      const held =
+        stage === "publication"
+          ? (() => {
+              const ready = Promise.withResolvers<() => void>();
+              const proceed = Promise.withResolvers<void>();
+              f.afterNextAttachment(() => {
+                ready.resolve(proceed.resolve);
+                return proceed.promise;
+              });
+              return ready.promise;
+            })()
+          : f.holdTargetReply((frame) => {
+              if (stage === "handshake") return frame.method === "initialize";
+              if (stage === "attachment" || cold || stage === "same-file append")
+                return frame.method === attachMethod;
+              return (
+                frame.method === "session/set_config_option" && frame.params?.configId === stage
+              );
+            });
+      const pending = settings();
+      const sendReply = await Promise.race([
+        held,
+        pending.then(() => {
+          throw new Error(`Fixture never reached ${stage}`);
+        }),
+      ]);
+      const startFrames = [...queryFrames, "start:target", "target:initialize"];
+      const afterAttach = [...startFrames, `target:${attachMethod}`];
+      const configurationFrame = "target:session/set_config_option";
+      const expectedSettings = ["model", "mode"];
+      const writtenSettings = () =>
+        f.peers
+          .at(-1)!
+          .frames.filter(({ method }) => method === "session/set_config_option")
+          .map(({ params }) => params?.configId);
+      const acknowledgedSettings =
+        stage === "model" ? 1 : stage === "mode" || stage === "publication" ? 2 : 0;
+      const beforeReply =
+        stage === "handshake"
+          ? startFrames
+          : [
+              ...afterAttach,
+              ...expectedSettings.slice(0, acknowledgedSettings).map(() => configurationFrame),
+            ];
+      try {
+        expect(f.wire).toEqual(beforeReply);
+        expect.soft(run.snapshots(f.workerId)).toHaveLength(priorSnapshots);
+        if (conflict) addConflict();
+        else if (stage === "same-file append") {
+          const db = new DatabaseSync(file);
+          try {
+            db.exec("INSERT INTO fixture VALUES (1)");
+          } finally {
+            db.close();
+          }
+        } else writeFileSync(join(root, `${randomUUID()}.db`), "unrelated fixture");
+        const current = source.trajectoryVersion(lowercaseId);
+        if (stage === "same-file append") {
+          expect(current.cliDatabaseIdentity).toBe(previous.cliDatabaseIdentity);
+          expect(current.cli).not.toBe(previous.cli);
+        } else expect(current).toEqual(previous);
+      } finally {
+        sendReply();
+      }
+      const result = await pending;
+      if (conflict) {
+        expect.soft(f.wire).toEqual(beforeReply);
+        expect.soft(writtenSettings()).toEqual(expectedSettings.slice(0, acknowledgedSettings));
+        expect.soft(result).toMatchObject({ available: false, reason: "session-unavailable" });
+        expect.soft(run.snapshots(f.workerId)).toHaveLength(priorSnapshots);
+        expect.soft(save).not.toHaveBeenCalled();
+        expect.soft(await readSettingsFile()).toEqual(previousSettings);
+        expect(await run.web.workerSettingsObservation(f.workerId, "antigravity")).toMatchObject({
+          available: false,
+        });
+        expect(f.wire).toEqual(beforeReply);
+        expect(f.peers.at(-1)?.client.transportOpen).toBe(false);
+        if (stage === "mode") {
+          await rm(fixturePath);
+          f.wire.length = 0;
+          expect(await settings()).toMatchObject({ available: true });
+          expect(f.wire).toEqual([...afterAttach, configurationFrame, configurationFrame]);
+        }
+      } else {
+        expect(result).toMatchObject({ available: true });
+        expect(writtenSettings()).toEqual(cold ? [] : expectedSettings);
+        expect(save).toHaveBeenCalledOnce();
+        expect(run.snapshots(f.workerId).slice(priorSnapshots)).toHaveLength(1);
+        expect(f.wire).toEqual(
+          cold ? afterAttach : [...afterAttach, configurationFrame, configurationFrame],
+        );
+        const finalFrames = [...f.wire];
+        expect(await settings()).toEqual(result);
+        expect(f.wire).toEqual(finalFrames);
+      }
+    },
+  );
+
+  it.each(["warm", "cold with target", "cold with empty directory", "cold without hint"] as const)(
+    "observes worker settings without starting ACP: %s",
+    async (scenario) => {
+      const { f, run, nativeId, directory, replace } = await settingsSourceFixture();
+      let runtime = run;
+      if (scenario.startsWith("cold")) {
+        await run.close();
+        await replace();
+        runtime = f.makeRuntime("cold-settings-observation");
+      }
+      if (scenario.endsWith("without hint"))
+        vi.spyOn(f.store.sessions, "nativeRefHint").mockReturnValue(undefined);
+      directory.setListing((cwd) =>
+        scenario.endsWith("empty directory") ? [] : [{ sessionId: nativeId, cwd }],
+      );
+      const starts = f.peers.length;
+      const result = await runtime.web.workerSettingsObservation(f.workerId, "antigravity");
+      if (scenario === "warm") expect(result).toMatchObject({ current: { model: "native-model" } });
+      else expect(result).toMatchObject({ available: false });
+      expect(f.wire).toEqual([]);
+      expect(f.peers).toHaveLength(starts);
+    },
+  );
 
   it("skips lists on a resident send and keeps settings and active-runner controls", async () => {
     const f = await fixture();
@@ -2761,7 +3984,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(await run.direct(f.workerId, "settings", { permissionMode: "plan" })).toMatchObject({
       accepted: true,
     });
-    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledOnce();
     list.mockClear();
     expect(await run.direct(f.workerId, "send", { text: "proven write" })).toMatchObject({
       accepted: true,
@@ -3210,7 +4433,9 @@ describe("Antigravity A3 over isolated ACP", () => {
       });
       expect(receipt(f.root, requestId)).toMatchObject({ status: "unknown", ack: result });
     }
-    expect(checkGrant).toHaveBeenCalledTimes(writes.length + Number(revoked));
+    // This authority check runs before the final source check and can pass without a frame.
+    const rejectedAtTheWriteGate = revoked || scenario === "native trajectory change";
+    expect(checkGrant).toHaveBeenCalledTimes(writes.length + Number(rejectedAtTheWriteGate));
     expect(peer.prompts()).toEqual([]);
   });
 
@@ -3410,7 +4635,7 @@ describe("Antigravity A3 over isolated ACP", () => {
       await update({ sessionUpdate: "current_mode_update", currentModeId: "plan" });
       await update({ sessionUpdate: "current_mode_update", currentModeId: "request-review" });
     } else if (change.startsWith("target replacement")) {
-      f.updateCliVersion("target-replaced", "replacement-cli-db");
+      f.updateCliVersion("target-replaced", "1:2");
       expect((await readSettings()).settingsScope).not.toBe(settings.settingsScope);
     } else if (change === "Worker assignment") {
       expect(await run.assign()).toMatchObject({ designated: true });
@@ -3506,15 +4731,15 @@ describe("Antigravity A3 over isolated ACP", () => {
       }
       const before = await run.live(f.workerId);
       const advanced = Number(before.revision) + (warm ? 5 : 4);
-      f.afterNextAttachment(async () => {
-        const updated = run.waitLive(f.workerId, (live) => live.revision === advanced);
+      const updated = run.waitLive(f.workerId, (live) => live.revision === advanced);
+      f.afterNextAttachment(() => {
         const attached = f.peer("test-worker");
         for (let index = 0; index < 4; index++)
           attached.update({ sessionUpdate: "available_commands_update", availableCommands: [] });
-        await updated;
       });
       const result = await run.invoke("worker_send", { ...worker, text: "Run after loading" });
       expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      await updated;
       expect(receipt(f.root, result.requestId)).toMatchObject({
         status: "accepted",
         expectedRevision: before.revision,
@@ -3547,18 +4772,13 @@ describe("Antigravity A3 over isolated ACP", () => {
       const waiting = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       if (phase === "attaching") {
-        f.afterNextAttachment(async () => {
-          const advanced = run.waitLive(
-            f.workerId,
-            (view) => view.revision === Number(live.revision) + 1,
-          );
+        f.afterNextAttachment(() => {
           f.peer("test-worker").update({
             sessionUpdate: "available_commands_update",
             availableCommands: [],
           });
-          await advanced;
           waiting.resolve();
-          await release.promise;
+          return release.promise;
         });
       } else {
         const nativePrompt = AntigravityAcp.prototype.prompt;

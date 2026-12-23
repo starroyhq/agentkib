@@ -52,12 +52,19 @@ export class AntigravityAttachmentLifecycle {
       verifyRepair?: RepairCheck,
     ) => Promise<AntigravityRunnerRecord>,
     verifyClose: (record: AntigravityRunnerRecord) => void,
+    nextDatabase?: string | null,
   ) {
     const initialRevision = this.inactiveRevision(sessionId, cached);
-    const flight = replaceAntigravityResident(this.dataDir, cached, verifyClose, (verifyRepair) => {
-      if (cached) this.retire(sessionId, cached);
-      return connect(initialRevision, verifyRepair);
-    });
+    const flight = replaceAntigravityResident(
+      this.dataDir,
+      cached,
+      verifyClose,
+      (verifyRepair) => {
+        if (cached) this.retire(sessionId, cached);
+        return connect(initialRevision, verifyRepair);
+      },
+      nextDatabase,
+    );
     this.#flights.set(sessionId, flight);
     return flight;
   }

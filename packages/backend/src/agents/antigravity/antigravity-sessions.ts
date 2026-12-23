@@ -101,7 +101,22 @@ export function antigravityAcpArgs(executable: string): string[] {
   return /^agy(?:\.exe)?$/i.test(path.basename(executable)) ? ["acp"] : [];
 }
 
+const UUID_REF = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const HISTORY_TIMEOUT_MS = 15_000;
+
+function catalogueOwnershipKey(ref: string) {
+  return UUID_REF.test(ref) ? ref.toLowerCase() : ref;
+}
+
+function catalogueOwnershipCandidate(value: unknown, session: AntigravitySession | null) {
+  if (session) return { id: session.id, cwd: lexicalPathIdentity(session.workspace) };
+  // Older ACP can omit cwd on unrelated rows. Retain a usable identity if a path was supplied.
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return;
+  const { sessionId: id, cwd } = value as Record<string, unknown>;
+  if (typeof id !== "string" || !UUID_REF.test(id)) return;
+  if (typeof cwd === "string" && path.isAbsolute(cwd) && !cwd.includes("\0"))
+    return { id, cwd: lexicalPathIdentity(cwd) };
+}
 
 export async function boundAntigravityHistoryRecovery<T>(read: () => Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -228,6 +243,7 @@ export class AntigravitySessions {
     workspace: string,
     deadline = performance.now() + 30_000,
     canStart: () => boolean = () => true,
+    verifyTarget?: (ref: string) => boolean,
   ): Promise<NativeListing & { noExecutable?: true }> {
     const started = performance.now();
     let command: AntigravityReadCommand | null;
@@ -254,6 +270,7 @@ export class AntigravitySessions {
       deadline,
       () => (canStart() ? permit() : undefined),
       true,
+      verifyTarget,
     );
     return {
       incomplete: collected.issues.some((issue) => issue.scope === "workspace"),
@@ -349,6 +366,7 @@ export class AntigravitySessions {
     deadline: number,
     permit: () => number | undefined,
     traceList = false,
+    verifyTarget?: (ref: string) => boolean,
   ) {
     const filter = workspace === null ? null : canonicalize(workspace),
       filterIdentity = filter === null ? null : lexicalPathIdentity(filter),
@@ -371,6 +389,9 @@ export class AntigravitySessions {
         issues: SessionListingIssue[] = [],
         seen = new Set<string>(),
         listDeadline = Math.min(deadline, performance.now() + 10_000);
+      // A workspace filter scopes the returned rows, not the evidence about their native IDs.
+      const ownership =
+        verifyTarget && new Map<string, ReturnType<typeof catalogueOwnershipCandidate> | null>();
       if (traceList) traceAntigravityListState("handshake", sourceGeneration);
       let cursor: string | null = null;
       for (let page = 0; page < 100; page++) {
@@ -389,6 +410,19 @@ export class AntigravitySessions {
             // Keep malformed list metadata separate from failures of the ACP transport.
             session = null;
           }
+          if (ownership) {
+            const candidate = catalogueOwnershipCandidate(value, session);
+            if (candidate) {
+              const key = catalogueOwnershipKey(candidate.id);
+              const previous = ownership.get(key);
+              if (previous === undefined) ownership.set(key, candidate);
+              else if (
+                previous !== null &&
+                (previous.id !== candidate.id || previous.cwd !== candidate.cwd)
+              )
+                ownership.set(key, null);
+            }
+          }
           if (session === null) {
             const issue = listRecordIssue(value, filterIdentity, workspaceUnavailable);
             if (issue) issues.push(issue);
@@ -398,13 +432,18 @@ export class AntigravitySessions {
           ) {
             sessions.push(session);
           }
-          if (sessions.length + issues.length > 10_000)
+          if (Math.max(ownership?.size ?? 0, sessions.length + issues.length) > 10_000)
             throw new Error("Antigravity ACP session/list exceeds the session limit");
         }
         const next = response.nextCursor;
         if (next === null || next === undefined || next === "") {
           const unique = new Map<string, AntigravitySession>();
           for (const session of sessions) {
+            if (
+              verifyTarget?.(session.id) &&
+              ownership?.get(catalogueOwnershipKey(session.id)) === null
+            )
+              throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
             const previous = unique.get(session.id);
             if (
               previous &&

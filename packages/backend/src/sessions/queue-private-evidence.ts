@@ -74,8 +74,8 @@ type Verified = {
   latestAttempt?: string;
   migration?: z.infer<typeof migrationShape>;
   /** The released writer did not store the first reservation commitment. */
-  unsealedLegacyRoot?: QueueEvidenceRow;
-  legacyRoot?: true;
+  unsealedPriorRoot?: QueueEvidenceRow;
+  priorFormatRoot?: true;
 };
 type Rejected = { status: "legacy" | "invalid" };
 export type QueuePrivateEvidence = Verified | Rejected;
@@ -424,23 +424,30 @@ export function readQueuePrivateEvidence(
       e &&
       Object.keys(e).some((key) => key.startsWith("queueProofV") || key.startsWith("queueTailV")),
   );
-  const legacyRow = decoded.find(
+  const priorFormatRow = decoded.find(
     ({ row, e }) => row.request_id === item.originRequestId && e?.queueProofV1 === undefined,
   );
-  const legacy = legacyRow && provenPriorAdmission(db, decoded, item, scope);
+  const prior = priorFormatRow && provenPriorAdmission(db, decoded, item, scope);
   const historicalMigration =
     scope.executionMode === "dsh-follower" && item.dshQueueMigration !== undefined;
-  if (!versioned.length && !legacy) return historicalMigration ? preProof : invalid;
-  const unrecordedLegacyAttempt =
-    legacy && decoded.some(({ row }) => row.request_id === actualAttempt && row !== legacy.row);
-  if (
-    !versioned.length &&
-    legacy &&
-    (actualAttempt !== legacy.first || (unrecordedLegacyAttempt && scope.historicalSettlement))
-  ) {
+  if (!versioned.length && !prior) {
+    const hasNewReservation = decoded.some(({ row, result }) => {
+      const first = privateQueueFirstAttempt(itemId, row.request_id);
+      return queueFact(result?.queuedSubmission)?.requestId === first || actualAttempt === first;
+    });
+    return historicalMigration && !hasNewReservation && actualAttempt[14] === "4"
+      ? preProof
+      : invalid;
+  }
+  const unsealedPriorAttempt =
+    prior && decoded.some(({ row }) => row.request_id === actualAttempt && row !== prior.row);
+  if (!versioned.length && prior && (actualAttempt !== prior.first || unsealedPriorAttempt)) {
     // Pre-existing random v4 reservations can only consume their own ID under
     // the old lineage check. A derived v8 requires the committed new chain.
-    return actualAttempt[14] === "4" ? preProof : invalid;
+    return actualAttempt[14] === "4" &&
+      (actualAttempt !== prior.first || scope.historicalSettlement)
+      ? preProof
+      : invalid;
   }
   if (
     versioned.some(({ e }) =>
@@ -465,7 +472,7 @@ export function readQueuePrivateEvidence(
   for (const { row, e, result } of decoded) {
     const parsed = proofShape.safeParse(e?.queueProofV1);
     if (!parsed.success) {
-      if (row === legacy?.row) continue;
+      if (row === prior?.row) continue;
       if (
         e?.queueProofV1 !== undefined ||
         e?.queueTailV1 !== undefined ||
@@ -495,21 +502,21 @@ export function readQueuePrivateEvidence(
       events.push({ envelope, row, proof });
     }
   }
-  if (foundRoot && legacy) return invalid;
-  const root = foundRoot?.envelope ?? legacy?.envelope;
+  if (foundRoot && prior) return invalid;
+  const root = foundRoot?.envelope ?? prior?.envelope;
   if (!root) return invalid;
   const origin = root.requestId;
   const proof = foundRoot?.proof;
   const migration = proof?.migration;
-  const legacyTail = legacy && root.evidence.queueTailV1;
-  const startTail = legacy && { requestId: origin, digest: legacy.seal };
-  const initializedLegacy =
-    legacyTail === undefined ? startTail : tailShape.safeParse(legacyTail).data;
-  const tail = foundRoot?.tail ?? initializedLegacy;
-  let attempt = legacy?.first ?? privateQueueFirstAttempt(itemId, origin);
+  const priorFormatTail = prior && root.evidence.queueTailV1;
+  const startTail = prior && { requestId: origin, digest: prior.seal };
+  const priorFormatStart =
+    priorFormatTail === undefined ? startTail : tailShape.safeParse(priorFormatTail).data;
+  const tail = foundRoot?.tail ?? priorFormatStart;
+  let attempt = prior?.first ?? privateQueueFirstAttempt(itemId, origin);
   let editionRequestId = origin;
-  let content = proof?.inputDigest ?? migration?.signature ?? legacy?.content;
-  let latestDigest = proof?.digest ?? legacy?.seal;
+  let content = proof?.inputDigest ?? migration?.signature ?? prior?.content;
+  let latestDigest = proof?.digest ?? prior?.seal;
   let latestRequestId = origin;
   let latestAttempt: string | undefined;
   let lastDispatch: { row: QueueEvidenceRow; envelope: Envelope } | undefined;
@@ -518,8 +525,8 @@ export function readQueuePrivateEvidence(
     !tail ||
     !content ||
     !latestDigest ||
-    (legacy && legacyTail === undefined && events.length > 0) ||
-    (legacy && legacyTail !== undefined && events.length === 0)
+    (prior && priorFormatTail === undefined && events.length > 0) ||
+    (prior && priorFormatTail !== undefined && events.length === 0)
   )
     return invalid;
   if (proof && foundRoot) {
@@ -616,15 +623,15 @@ export function readQueuePrivateEvidence(
     latestAttempt,
     migration,
     inputDigest: content,
-    ...(legacy && { legacyRoot: true as const }),
-    ...(legacy && legacyTail === undefined && { unsealedLegacyRoot: legacy.row }),
+    ...(prior && { priorFormatRoot: true as const }),
+    ...(prior && priorFormatTail === undefined && { unsealedPriorRoot: prior.row }),
   };
 }
 
 function advance(db: DatabaseSync, chain: Verified, requestId: string, nextDigest: string) {
-  if (chain.unsealedLegacyRoot) {
+  if (chain.unsealedPriorRoot) {
     // Install the first tail with the first event, without inventing an old proof.
-    const row = chain.unsealedLegacyRoot;
+    const row = chain.unsealedPriorRoot;
     const changed = db
       .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.queueTailV1',json(?))
       WHERE request_id=? AND session_id=? AND device_id=?
@@ -857,7 +864,7 @@ export function localQueueProofWriter(
       return queueRootEvidence(envelope, item, submission.requestId);
     }
     if (!frozen || (operation !== "queue-update" && operation !== "queue-delete")) return {};
-    if (chain?.status !== "verified" || (chain.legacyRoot && operation === "queue-update"))
+    if (chain?.status !== "verified" || (chain.priorFormatRoot && operation === "queue-update"))
       throw new Error("control-outcome-unconfirmed");
     const item =
       operation === "queue-update" ? work.find((entry) => entry.id === frozen.id) : frozen;

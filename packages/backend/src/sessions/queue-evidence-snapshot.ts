@@ -52,6 +52,27 @@ type LineageAnchor = {
 type Withdrawal = { requestId: string };
 const jsonObject = (name: "result" | "evidence" | "record") =>
   `CASE WHEN json_valid(${name}) THEN ${name} ELSE '{}' END`;
+const privateProofFields = [
+  "itemId",
+  "previousRequestId",
+  "editionRequestId",
+  "originRequestId",
+  "attemptRequestId",
+] as const;
+const withdrawalFields = [
+  "originRequestId",
+  "itemId",
+  "initialRequestId",
+  "attemptRequestId",
+] as const;
+// Even an incomplete edge retains its number. Recognizing an exact reference
+// reserves that number but does not prove the referenced command's authority.
+const privateNumberPaths = [
+  "$.queueTailV1.requestId",
+  ...privateProofFields.map((field) => `$.queueProofV1.${field}`),
+  ...withdrawalFields.map((field) => `$.queuedWithdrawal.${field}`),
+  "$.queuedSubmission.withdrawalRequestId",
+];
 const hasQueueMigrationJournal = (db: DatabaseSync) =>
   db.prepare("SELECT 1 FROM sqlite_schema WHERE name='dsh_queue_migrations'").get() !== undefined;
 
@@ -70,13 +91,15 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
         'workspaceId',json_extract(evidence,'$.workspaceId'),
         'executionMode',json_extract(evidence,'$.executionMode'),
         'operation',json_extract(evidence,'$.operation'),
-         'nativeId',json_extract(evidence,'$.nativeId'),
-        'queueProofV1',json_extract(evidence,'$.queueProofV1')) END AS evidence
+        'nativeId',json_extract(evidence,'$.nativeId'),
+        'queueProofV1',json_extract(evidence,'$.queueProofV1'),
+        'queueTailV1',json_extract(evidence,'$.queueTailV1')) END AS evidence
       FROM managed_commands
       WHERE json_type(${jsonObject("result")},'$.queuedSubmission')='object'
          OR json_type(${jsonObject("evidence")},'$.queuedWithdrawal')='object'
          OR json_type(${jsonObject("evidence")},'$.queuedSubmission')='object'
-         OR json_type(${jsonObject("evidence")},'$.queueProofV1')='object'`)
+         OR json_type(${jsonObject("evidence")},'$.queueProofV1')='object'
+         OR json_type(${jsonObject("evidence")},'$.queueTailV1')='object'`)
     .iterate() as Iterable<QueueEvidenceRow & { result_flag: string; evidence_flag: string }>;
   const readClaim = db.prepare(
     "SELECT session_id,evidence FROM managed_commands WHERE request_id=?",
@@ -213,25 +236,21 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
     const evidence = readQueueFact(row.evidence);
     const result = readQueueFact(row.result);
     const proof = queueFact(evidence?.queueProofV1);
-    if (proof && asId(proof.itemId)) {
+    const tail = asId(queueFact(evidence?.queueTailV1)?.requestId);
+    if (proof || tail) {
       connect(
-        proof.itemId,
-        [row.request_id, proof.previousRequestId, proof.editionRequestId, proof.originRequestId],
-        proof.kind === "root" ? row.request_id : undefined,
-        proof.kind === "dispatch" ? row.request_id : proof.attemptRequestId,
-        "P",
+        proof?.itemId,
+        [row.request_id, tail, ...privateProofFields.map((field) => proof?.[field])],
+        proof?.kind === "root" ? row.request_id : undefined,
+        proof?.kind === "dispatch" ? row.request_id : proof?.attemptRequestId,
+        (proof !== undefined && !asId(proof.itemId)) || (tail && !readClaim.get(tail)) ? "M" : "P",
         row.session_id,
       );
     }
     const withdrawal = queueFact(evidence?.queuedWithdrawal);
 
     if (withdrawal) {
-      const references = [
-        withdrawal.originRequestId,
-        withdrawal.itemId,
-        withdrawal.initialRequestId,
-        withdrawal.attemptRequestId,
-      ];
+      const references = withdrawalFields.map((field) => withdrawal[field]);
       const binding =
         references.every(asId) && row.claim_version === 1 && row.phase === "resolved" ? "P" : "M";
       connect(
@@ -298,7 +317,12 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
           : "P";
     connect(
       submission?.id ?? custody?.id,
-      [row.request_id, submission?.clientUserMessageId, custody?.requestId],
+      [
+        row.request_id,
+        submission?.clientUserMessageId,
+        custody?.requestId,
+        custody?.withdrawalRequestId,
+      ],
       origin,
       attempt ?? custody?.requestId,
       identity,
@@ -468,10 +492,12 @@ export function queueAttemptReserved(db: DatabaseSync, requestId: string): boole
   return !!db
     .prepare(`SELECT 1 FROM claude_host_states,
     json_each(${jsonObject("record")}, '$.work') AS work
-    WHERE session_id >= 'serial-session-queue:' AND session_id < 'serial-session-queue:\uffff'
-      AND CASE WHEN work.type='object' THEN json_extract(work.value,'$.requestId') END=?
+    WHERE session_id >= ? AND session_id < ?
+      AND CASE WHEN work.type='object' THEN json_extract(work.value,'$.requestId')=$id OR
+        (json_extract(work.value,'$.kind')='queue' AND
+          $id IN (json_extract(work.value,'$.id'), json_extract(work.value,'$.originRequestId'))) END
     LIMIT 1`)
-    .get(requestId);
+    .get({ id: requestId }, serialQueuePrefix, `${serialQueuePrefix}\uffff`);
 }
 
 type QueueReferenceRow = Pick<QueueEvidenceRow, "result" | "evidence">;
@@ -489,22 +515,29 @@ function isHostQueueReceipt(evidence: Fact | undefined, result: Fact | undefined
 }
 
 function queueCommandNumberReferenced(db: DatabaseSync, id: string) {
+  if (
+    db
+      .prepare(`SELECT 1 FROM managed_commands WHERE
+        CASE WHEN json_valid(evidence) THEN ?1 IN (
+          ${privateNumberPaths.map((path) => `json_extract(evidence,'${path}')`).join(", ")}
+        ) END LIMIT 1`)
+      .get(id)
+  )
+    return true;
   const candidates = db
     .prepare(`SELECT result,evidence FROM managed_commands
-    WHERE json_extract(${jsonObject("result")},'$.queuedSubmission.id')=?
-      OR json_extract(${jsonObject("result")},'$.queuedSubmission.requestId')=?
-      OR json_extract(${jsonObject("evidence")},'$.queuedSubmission.requestId')=?
-      OR json_extract(${jsonObject("evidence")},'$.queuedWithdrawal.attemptRequestId')=?
-      OR json_extract(${jsonObject("evidence")},'$.queuedWithdrawal.initialRequestId')=?
+    WHERE CASE WHEN json_valid(result) THEN ?1 IN (
+        json_extract(result,'$.queuedSubmission.id'),
+        json_extract(result,'$.queuedSubmission.requestId'),
+        json_extract(result,'$.queuedSubmission.clientUserMessageId')
+      ) END OR CASE WHEN json_valid(evidence) THEN ?1 IN (
+        json_extract(evidence,'$.queuedSubmission.id'),
+        json_extract(evidence,'$.queuedSubmission.requestId')
+      ) END
     `)
-    .iterate(id, id, id, id, id) as Iterable<QueueReferenceRow>;
+    .iterate(id) as Iterable<QueueReferenceRow>;
   for (const row of candidates) {
-    const evidence = readQueueFact(row.evidence);
-    if (
-      evidence?.queuedWithdrawal !== undefined ||
-      isHostQueueReceipt(evidence, readQueueFact(row.result))
-    )
-      return true;
+    if (isHostQueueReceipt(readQueueFact(row.evidence), readQueueFact(row.result))) return true;
   }
   return false;
 }
@@ -517,9 +550,11 @@ function queueMigrationNumberReserved(
   if (!hasQueueMigrationJournal(db)) return false;
   return !!db
     .prepare(`SELECT 1 FROM dsh_queue_migrations
-      WHERE json_extract(${jsonObject("record")}, '$.queueId')=?
-        AND (? IS NULL OR NOT (scope=? AND request_id=?)) LIMIT 1`)
-    .get(id, excluding?.scope ?? null, excluding?.scope ?? null, excluding?.requestId ?? null);
+      WHERE (?1=request_id OR CASE WHEN json_valid(record) THEN ?1 IN (
+        json_extract(record,'$.queueId'),json_extract(record,'$.requestId')
+      ) END)
+        AND (?2 IS NULL OR NOT (scope=?2 AND request_id=?3)) LIMIT 1`)
+    .get(id, excluding?.scope ?? null, excluding?.requestId ?? null);
 }
 
 /** A removed serial item can still own a number. Claude's native schedule has its own claim path. */

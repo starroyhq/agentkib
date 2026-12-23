@@ -6,11 +6,7 @@ import {
   queueDeliveryTransition,
   permits,
 } from "./evidence-adjudication";
-import {
-  queueIdsAvailable,
-  queueAttemptOwned,
-  queueEvidenceSnapshot,
-} from "./queue-evidence-snapshot";
+import { queueIdsAvailable, queueEvidenceSnapshot } from "./queue-evidence-snapshot";
 import { scheduleRejection, scheduleRejectionReason } from "../schedule-rejection";
 import { withManagedLedgerReader } from "../managed-ledger";
 import type { DatabaseSync } from "node:sqlite";
@@ -339,25 +335,6 @@ function scheduledSettlement(
         (serialQueueReplacementIsVerifiable(database, state.work, item, target) &&
           queueIdsAvailable(database, [replacement])),
     ),
-  };
-}
-
-/** No local refusal receipt can turn a reservation for a send into another command. */
-export function reservedQueueCommandRefusal(
-  database: DatabaseSync,
-  requestId: string,
-  sessionId: string,
-  runtimeBootId: string,
-) {
-  if (!queueAttemptOwned(database, requestId)) return;
-  return {
-    accepted: false,
-    completed: false,
-    requestId,
-    sessionId,
-    runtimeBootId,
-    controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
-    reason: REMOTE_ERROR_CODES.invalidInput,
   };
 }
 

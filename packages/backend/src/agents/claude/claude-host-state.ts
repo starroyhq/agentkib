@@ -3,7 +3,6 @@ export { validClaudeDeviceId } from "../../sessions/managed-control-device";
 import {
   assertSerialQueueCandidate,
   serialCandidateAvailable,
-  reservedQueueCommandRefusal,
 } from "../../sessions/serial-queue-dispatch";
 import {
   localQueueEvidenceEnvelope,
@@ -56,6 +55,7 @@ import {
 } from "../../orchestration/worker-dispatch-ledger";
 import {
   admitControlReceipt,
+  bindLocalControlReceiptInTransaction,
   controlReceiptFingerprint,
   finishControlReceiptInTransaction,
   replayControlReceiptInTransaction,
@@ -665,13 +665,12 @@ export class ClaudeHostStateStore {
         resolveDispatched,
       );
       if (previous !== undefined) return previous;
-      const reserved = reservedQueueCommandRefusal(
+      const receiptWrite = bindLocalControlReceiptInTransaction(
         database,
-        requestId,
-        receiptSessionId,
+        storedCommand,
         runtimeBootId,
       );
-      if (reserved) return reserved;
+      if (receiptWrite.refusal) return receiptWrite.refusal;
       const deleting =
         value.operation === "queue-delete"
           ? state.work.find(
@@ -713,8 +712,7 @@ export class ClaudeHostStateStore {
       const evidence = localQueueEvidenceEnvelope(value, workspaceId, runtimeBootId, receipt, {
         ...recordDshQueueEdit(state.work, value, fingerprint, result, receipt?.executionMode),
       });
-      finishControlReceiptInTransaction(database, {
-        ...storedCommand,
+      receiptWrite.finish({
         result,
         evidence: { ...evidence, ...queueProof(state.work, result, fingerprint, evidence) },
       });

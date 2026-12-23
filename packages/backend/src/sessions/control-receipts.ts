@@ -55,21 +55,15 @@ export function replayControlReceiptInTransaction(
   if (!resolveDispatched) throw new Error("control-outcome-unconfirmed");
 }
 
-/** Commit the receipt with the caller's state writes, keeping any existing claim's evidence. */
-export function finishControlReceiptInTransaction(
-  database: DatabaseSync,
-  receipt: {
-    requestId: string;
-    sessionId: string;
-    fingerprint: string;
-    deviceId: string;
-    evidence: Record<string, unknown>;
-    result: Record<string, unknown>;
-  },
-  source: "command" | "scheduled-refusal" = "command",
-): void {
-  if (source === "command" && queueAttemptOwned(database, receipt.requestId))
-    throw new Error("request-id-reused-with-different-input");
+type ReceiptOwner = {
+  requestId: string;
+  sessionId: string;
+  fingerprint: string;
+  deviceId: string;
+};
+type ReceiptFacts = { evidence: Record<string, unknown>; result: Record<string, unknown> };
+
+function writeControlReceipt(database: DatabaseSync, receipt: ReceiptOwner & ReceiptFacts): void {
   database
     .prepare(
       "INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version) VALUES(?,?,?,'resolved',?,?,?,1) ON CONFLICT(request_id) DO UPDATE SET phase='resolved',result=excluded.result",
@@ -82,6 +76,38 @@ export function finishControlReceiptInTransaction(
       receipt.deviceId,
       JSON.stringify(receipt.evidence),
     );
+}
+
+/** Commit the receipt with the caller's state writes, keeping any existing claim's evidence. */
+export function finishControlReceiptInTransaction(
+  database: DatabaseSync,
+  receipt: ReceiptOwner & ReceiptFacts,
+  source: "command" | "scheduled-refusal" = "command",
+): void {
+  if (source === "command" && queueAttemptOwned(database, receipt.requestId))
+    throw new Error("request-id-reused-with-different-input");
+  writeControlReceipt(database, receipt);
+}
+
+/** Check the pre-state before local edit/withdrawal writes its self-reference in this transaction. */
+export function bindLocalControlReceiptInTransaction(
+  database: DatabaseSync,
+  owner: ReceiptOwner,
+  runtimeBootId: string,
+) {
+  if (queueAttemptOwned(database, owner.requestId))
+    return {
+      refusal: {
+        accepted: false,
+        completed: false,
+        requestId: owner.requestId,
+        sessionId: owner.sessionId,
+        runtimeBootId,
+        controlOutcome: REMOTE_CONTROL_OUTCOMES.notDispatched,
+        reason: REMOTE_ERROR_CODES.invalidInput,
+      },
+    };
+  return { finish: (facts: ReceiptFacts) => writeControlReceipt(database, { ...owner, ...facts }) };
 }
 
 /** A settled deletion receipt can outlive the catalog row. */

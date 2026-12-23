@@ -37,6 +37,7 @@ import {
   bindWorkerDispatchQueueItem,
   notifyWorkerDispatchHistory,
 } from "../orchestration/worker-dispatch-ledger";
+import { privateQueueFirstAttempt } from "./queue-private-evidence";
 import { recordActivationQueueItem } from "./provider-activation-work";
 import { registeredClaudeTaskAllowed } from "../agents/claude/claude-worker-delegation";
 import { serialQueuePrefix as SERIAL_QUEUE_PREFIX } from "../orchestration/worker-queue-receipt-evidence";
@@ -72,7 +73,7 @@ import { queueEvidenceSnapshot, queueIdsAvailable } from "./queue-evidence-snaps
 import {
   beforeScheduledControlWrite,
   observeControlClaim,
-  type ScheduledSourceProof,
+  type ObservedClaim,
 } from "./control-claim-observation";
 import { resetQueuedDispatchAttempt } from "./queue-dispatch-attempt";
 import {
@@ -120,6 +121,7 @@ type Permit = {
   item: ClaudeHostWork;
   revision: number;
   expiresAt: number;
+  frozenProof?: import("./queue-private-evidence").FrozenQueueProof;
   workerTaskRequestId?: string;
   sending?: boolean;
   revoked?: boolean;
@@ -376,8 +378,6 @@ export class SerialSessionQueue {
   }
 
   withdrawProviderPermits(agent: SerialQueueTarget["agent"]): void {
-    // The policy transaction already parked the items. Retry eligibility must end
-    // here too, even when there was no checked-out permit or intervening schedule read.
     if (executionModes[agent] === executionModes.devin) this.#quotaRetries.clear();
     for (const [id, permit] of this.#permits)
       if (permit.scope.agent === agent) {
@@ -610,9 +610,9 @@ export class SerialSessionQueue {
     if (request.operation !== "queue-add" && request.operation !== "queue-update")
       report = undefined;
     const scope = this.#requireScope(request.sessionId);
+    const codex = this.codex !== undefined;
     if (request.runtimeBootId !== (scope.runtimeBootId ?? this.bootId))
       throw new Error("stale-or-disabled-control");
-    const codex = this.codex !== undefined;
     const antigravity = executionModes[scope.agent] === executionModes.antigravity;
     if (antigravity && (beforeQueueWithdrawal || (report && request.operation === "queue-update")))
       return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
@@ -646,7 +646,7 @@ export class SerialSessionQueue {
       sessionId: scope.sessionId,
       executionMode: executionModes[scope.agent],
       runtimeBootId: request.runtimeBootId,
-      expectedRevision: report?.canQueueReport ? request.expectedRevision : undefined,
+      expectedRevision: codex ? undefined : request.expectedRevision,
     };
     let mutated = false;
     let addedItemId: string | undefined;
@@ -708,7 +708,8 @@ export class SerialSessionQueue {
               ? acpQueueInput(request.input, request.text)
               : serialQueueInput(request.input, request.text, structured);
           this.#admitEnqueue(scope.sessionId, request, input, acpAdd, assertEnqueue);
-          const ids = [randomUUID(), randomUUID()];
+          const id = randomUUID();
+          const ids = [id, codex ? randomUUID() : privateQueueFirstAttempt(id, request.requestId)];
           if (!codex && !queueIdsAvailable(database, [request.requestId, ...ids]))
             return refusal(REMOTE_ERROR_CODES.invalidInput);
           const item: ClaudeHostWork = {
@@ -794,7 +795,6 @@ export class SerialSessionQueue {
             )
               return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
           }
-          // Only pending rows can move. A permit's claimed row stays fenced in place.
           let index = 0;
           state.work = state.work.map((work) =>
             work.status === "pending" ? pendingById.get(orderedIds[index++]!)! : work,
@@ -809,7 +809,6 @@ export class SerialSessionQueue {
         )
           return refusal(REMOTE_ERROR_CODES.queueItemUnavailableDetail);
         const access = serialQueueItemAccess(item, structured, codex);
-        // Unconfirmed attempts still need the host row for native or upload settlement.
         if (access.unconfirmed || !verified(item))
           return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
         if (beforeQueueWithdrawal) {
@@ -884,7 +883,6 @@ export class SerialSessionQueue {
           item.requiresAttachments =
             Array.isArray(item.input) && item.input.some(({ type }) => type !== "text");
         }
-        // The accepted merge promotes the update receipt to the queue item's origin.
         if (report && !structured && item.originRequestId && typeof item.input === "string")
           copyWorkerReportRequestProofInTransaction(
             database,
@@ -1029,7 +1027,6 @@ export class SerialSessionQueue {
             : null,
         });
       } catch {
-        // A stale or unavailable provider cannot authorize dispatch.
         onSkipped?.();
       }
     }
@@ -1126,6 +1123,7 @@ export class SerialSessionQueue {
       };
     }
     if (request.operation === "schedule-prepare") {
+      let frozenProof: Permit["frozenProof"];
       this.#assertNoSerialPreflight(scope);
       if (!nativeQueueEmpty(scope, live)) return refusal(REMOTE_ERROR_CODES.workerBusy);
       const item = this.#store.claim(
@@ -1133,6 +1131,7 @@ export class SerialSessionQueue {
         request.itemId,
         request.deviceId,
         this.codex ? undefined : serialQueueReceiptScope(scope),
+        (proof) => (frozenProof = proof),
       );
       if (item.requestId !== request.requestId) {
         this.#store.releaseClaim(scope.key, item.id);
@@ -1145,6 +1144,7 @@ export class SerialSessionQueue {
         item,
         revision: request.expectedRevision,
         expiresAt,
+        frozenProof,
         workerTaskRequestId: this.#workerTaskRequestId(scope, item),
       });
       return {
@@ -1233,15 +1233,12 @@ export class SerialSessionQueue {
     };
     let attachment: ReturnType<typeof queuedUploadDispatch> | undefined;
     let localUnwritten = true;
-    const claimed: { registered: boolean; source?: ScheduledSourceProof } = { registered: false };
-    const recordLocalRefusal = () => {
-      localUnwritten = dispatchedAt === undefined;
-    };
+    const claimed: ObservedClaim = { registered: false };
+    const recordLocalRefusal = () => (localUnwritten = dispatchedAt === undefined);
     const beforeNativeDispatch = () => {
       try {
         markDispatch();
       } catch (error) {
-        // A synchronous host refusal before the mark cannot have authorized the native write.
         localUnwritten = dispatchedAt === undefined;
         throw error;
       }
@@ -1256,6 +1253,8 @@ export class SerialSessionQueue {
           permit.item.id,
           (database, item, state) => {
             assertQueuedDispatchAttempt(item, permit.item);
+            checkWorkerTask(database);
+            const originRequestId = checkReport(database, item);
             if (!codex)
               assertSerialQueueWrite(
                 database,
@@ -1265,8 +1264,6 @@ export class SerialSessionQueue {
                 state,
                 item,
               );
-            checkWorkerTask(database);
-            const originRequestId = checkReport(database, item);
             // ACP anchors the native echo to this attempt's request ID.
             if (!codex && originRequestId && typeof item.input === "string")
               copyWorkerReportRequestProofInTransaction(
@@ -1292,7 +1289,6 @@ export class SerialSessionQueue {
       if (!codex && permit.item.dispatchedAt !== undefined)
         throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
       if (!codex) assertCurrent();
-      // Never downgrade a damaged attachment item to a text-only attempt.
       const prompt = serialQueueMode(mode)
         ? assertQueuedAcpAttachments(permit.item.input, permit.item.requiresAttachments)
         : undefined;
@@ -1313,7 +1309,6 @@ export class SerialSessionQueue {
           this.send(
             sendRequest,
             beforeNativeDispatch,
-            // An edit by a different device cannot inherit the queue owner's full access.
             request.restrictNativePolicy !== false ||
               queueEditIsCrossDevice(permit.item.editedByDeviceId, request.deviceId),
             permit.item,
@@ -1327,6 +1322,7 @@ export class SerialSessionQueue {
               ...sendRequest,
               key: scope.key,
               itemId: permit.item.id,
+              frozenProof: permit.frozenProof,
               fingerprint: scheduledSendFingerprint(sendRequest, mode),
               workspaceId: scope.workspaceId,
               nativeId: scope.nativeId,
@@ -1386,7 +1382,10 @@ export class SerialSessionQueue {
       dispatchedAt,
       registrationObserved: claimed.registered,
       revoked,
-      noRegistrationProof: adapterReturned || localUnwritten,
+      noRegistrationProof:
+        localUnwritten ||
+        claimed.refusedBeforeClaim === true ||
+        (!permit.frozenProof && adapterReturned),
       source: claimed.source,
     };
     if (refusedDuringWork) {

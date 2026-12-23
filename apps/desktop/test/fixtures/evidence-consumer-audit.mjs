@@ -30,6 +30,126 @@ function edge(id, effect, consumer, binding, onUncertain, file, allow, withhold,
 // transactional entry, but apply to different evidence or observable effects.
 export const consumerEdges = [
   edge(
+    "private.admit",
+    "admit",
+    "enqueuePersonalSend / host queue-add",
+    "O、I、D₀、实际规范化输入、设备、范围、修订和生产编码",
+    "根尾与队项同事务。失败撤销入队和回执。",
+    queue,
+    "reconstructs the current send edition: current",
+    "rolls back the send root write and reopens on the prior edition",
+  ),
+  edge(
+    "private.edit",
+    "edit",
+    "localQueueProofWriter / appendQueueProof",
+    "E 的原动作、操作者、前驱摘要、真实输入和已验证的 D",
+    "尾不推进，保留现稿。",
+    queue,
+    "reconstructs the current queue-add edition: current",
+    "rolls back the queue-add edit write and reopens on the prior edition",
+  ),
+  edge(
+    "private.reopen",
+    "publish",
+    "readQueuePrivateEvidence / serialQueueItemMayAdvance",
+    "全部相关事实、唯一末版与链尾，普通正文或 DSH 签名及附件要求位",
+    "回滚、缺尾或叉链均不发布候选，不准编辑、移项、重排或恢复。",
+    queue,
+    "reconstructs the current send edition: current",
+    "reconstructs the current send edition: same text rollback",
+  ),
+  edge(
+    "private.migration",
+    "admit",
+    "DshQueueMigration.finishCut / recordMigratedQueueRoot",
+    "原生 O、签名、原生项号、已确认剪除及真实宿主 I",
+    "不发布、回滚仅本次事务。",
+    migration,
+    "keeps a migration root when the original native admission receipt arrives late",
+    "rolls back the migration root and custody when the tail write fails",
+  ),
+  edge(
+    "private.migration-reopen",
+    "publish",
+    "reclaimedDshQueueOrigin / readQueuePrivateEvidence",
+    "独立迁移签名及有序 E 与末尾见证",
+    "缺剪除或任一 E 缺失保原稿，不再派。",
+    migration,
+    "binds migrated custody to the current edit (2, none)",
+    "binds migrated custody to the current edit (2, remove predecessor)",
+  ),
+  edge(
+    "private.prepare",
+    "prepare",
+    "ClaudeHostStateStore.claim / freezeQueuedProof",
+    "冻结 I、D、V 和持久尾为单次票的原态",
+    "失证不发票，不用当前稿补前版。",
+    queue,
+    "checks send dispatch hop 0: none reopen",
+    "checks send dispatch hop 0: edition reopen",
+  ),
+  edge(
+    "private.dispatch-claim",
+    "dispatch",
+    "assertScheduledControlClaim / scheduledQueueProof",
+    "持票 V 与生产编码、作用域、实际修订、运行代、尾与原子认领",
+    "写失败不交权，保持原 D。",
+    queue,
+    "checks queue-add dispatch hop 0: none reopen",
+    "withholds native handoff when the queue-add dispatch tail cannot commit",
+  ),
+  edge(
+    "private.dispatch-handoff",
+    "dispatch",
+    "assertSerialQueueWrite",
+    "已登记当次 D、实际编码与重导历史，校验现票",
+    "历史证据变更时不交权，已有的外部状态不反推拒绝。",
+    queue,
+    "checks send dispatch hop 0: none reopen",
+    "checks send dispatch hop 2: revision after ticket",
+  ),
+  edge(
+    "private.settle",
+    "settle",
+    "scheduledSettlement / settleSerialQueue",
+    "完整逐跳 D，当前项 V、原回执、运行代和物理来源",
+    "交权后失证保原版、原 D 和待核。零重发、零清稿。",
+    queue,
+    "checks queue-add dispatch hop 0: none reopen",
+    "checks queue-add dispatch hop 2: fingerprint after write",
+  ),
+  edge(
+    "private.renumber",
+    "renumber",
+    "synchronousQueueRefusalProof / settleCurrentSerialAttempt",
+    "原作用域和实际请求的预检见证 + 无认领无交权 + 不相斥 + 全域确认",
+    "只有回包形状、缺认领或失联保号。",
+    queue,
+    "replaces a pre-claim refusal only when the provider attests the actual attempt",
+    "does not replace a queue attempt on an unwritten-shaped adapter reply alone",
+  ),
+  edge(
+    "private.withdraw",
+    "withdraw",
+    "localQueueProofWriter / withdrawQueuedUploads",
+    "W、O、I、V、当前 D 与原有附件所有权",
+    "原稿原归属仍在，迟到事实只结自己的原意图。",
+    queue,
+    "does not resurrect a withdrawn attachment across reboot or settle a different intention",
+    "rolls back the queue-add withdrawal write and reopens on the prior edition",
+  ),
+  edge(
+    "private.retain",
+    "replay",
+    "updateCommandEvidencePreservingQueue / managed-receipt-retention",
+    "延迟原回执和裁剪保持私证、只追加真实回执",
+    "不替换私证；证不齐不重新发布。",
+    queue,
+    "keeps version and withdrawal evidence after pruning large receipt fields",
+    "reconstructs the current queue-add edition: missing last edit",
+  ),
+  edge(
     "queue.admit",
     "admit",
     "SerialSessionQueue.control / enqueuePersonalSend",
@@ -589,6 +709,64 @@ export const auditAnchors = [
   ...reportGraphAnchors,
 ];
 export const auditFiles = [...new Set(auditAnchors.map(({ file }) => `test/${file}`))];
-export const auditTitlePattern = `(?:${[...new Set(auditAnchors.map(({ title }) => title))]
-  .map((title) => title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-  .join("|")})$`;
+export const privateEvidenceFamilies = [
+  { id: "personal-versions", file: queue, prefix: "reconstructs the current ", edges: 24 },
+  { id: "dispatch-hops", file: queue, prefix: "checks ", contains: " dispatch hop ", edges: 18 },
+  {
+    id: "attachment-order",
+    file: queue,
+    prefix: "guards ",
+    contains: " attachment edition: ",
+    edges: 8,
+  },
+  {
+    id: "local-rollback",
+    file: queue,
+    prefix: "rolls back the ",
+    contains: "prior edition",
+    edges: 10,
+  },
+  { id: "claim-rollback", file: queue, prefix: "withholds native handoff when the ", edges: 4 },
+  { id: "withdraw-reopen", file: queue, prefix: "does not resurrect a withdrawn ", edges: 2 },
+  {
+    id: "migration-editions",
+    file: migration,
+    prefix: "binds migrated custody to the current edit ",
+    edges: 32,
+  },
+  {
+    id: "migration-rollback",
+    file: migration,
+    prefix: "rolls back the migration root and custody ",
+    edges: 3,
+  },
+];
+
+export function verifyPrivateEvidenceTransitions(report) {
+  return privateEvidenceFamilies.map(({ id, file, prefix, contains, edges }) => {
+    const outcomes = report.testResults
+      .filter(({ name }) => name.replaceAll("\\", "/").endsWith(`/test/${file}`))
+      .flatMap(({ assertionResults }) =>
+        assertionResults.filter(
+          ({ title }) => title.startsWith(prefix) && (!contains || title.includes(contains)),
+        ),
+      )
+      .map(({ title, status }) => ({ case: title, status }));
+    if (
+      outcomes.length !== edges ||
+      new Set(outcomes.map(({ case: name }) => name)).size !== edges ||
+      outcomes.some(({ status }) => status !== "passed")
+    )
+      throw new Error(`Incomplete private evidence family ${id}: ${JSON.stringify(outcomes)}`);
+    return { id, outcomes };
+  });
+}
+
+const escapePattern = (title) => title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export const auditTitlePattern = `(?:${[
+  ...new Set(auditAnchors.map(({ title }) => escapePattern(title))),
+  ...privateEvidenceFamilies.map(
+    ({ prefix, contains }) =>
+      escapePattern(prefix) + (contains ? `.*${escapePattern(contains)}` : "") + ".*",
+  ),
+].join("|")})$`;

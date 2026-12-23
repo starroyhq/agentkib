@@ -70,11 +70,13 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
         'workspaceId',json_extract(evidence,'$.workspaceId'),
         'executionMode',json_extract(evidence,'$.executionMode'),
         'operation',json_extract(evidence,'$.operation'),
-        'nativeId',json_extract(evidence,'$.nativeId')) END AS evidence
+         'nativeId',json_extract(evidence,'$.nativeId'),
+        'queueProofV1',json_extract(evidence,'$.queueProofV1')) END AS evidence
       FROM managed_commands
       WHERE json_type(${jsonObject("result")},'$.queuedSubmission')='object'
          OR json_type(${jsonObject("evidence")},'$.queuedWithdrawal')='object'
-         OR json_type(${jsonObject("evidence")},'$.queuedSubmission')='object'`)
+         OR json_type(${jsonObject("evidence")},'$.queuedSubmission')='object'
+         OR json_type(${jsonObject("evidence")},'$.queueProofV1')='object'`)
     .iterate() as Iterable<QueueEvidenceRow & { result_flag: string; evidence_flag: string }>;
   const readClaim = db.prepare(
     "SELECT session_id,evidence FROM managed_commands WHERE request_id=?",
@@ -210,7 +212,19 @@ export function queueEvidenceSnapshot(db: DatabaseSync, work: readonly Fact[], s
   for (const row of rows) {
     const evidence = readQueueFact(row.evidence);
     const result = readQueueFact(row.result);
+    const proof = queueFact(evidence?.queueProofV1);
+    if (proof && asId(proof.itemId)) {
+      connect(
+        proof.itemId,
+        [row.request_id, proof.previousRequestId, proof.editionRequestId, proof.originRequestId],
+        proof.kind === "root" ? row.request_id : undefined,
+        proof.kind === "dispatch" ? row.request_id : proof.attemptRequestId,
+        "P",
+        row.session_id,
+      );
+    }
     const withdrawal = queueFact(evidence?.queuedWithdrawal);
+
     if (withdrawal) {
       const references = [
         withdrawal.originRequestId,

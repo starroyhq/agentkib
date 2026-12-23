@@ -239,7 +239,9 @@ describe("DSH queue migration journal", () => {
     for (const root of fixtures.splice(0)) rmSync(root, { recursive: true, force: true });
   });
 
-  function journal() {
+  function journal(
+    content: DshQueueMigrationCopy["content"] = [{ type: "text", text: "queued work" }],
+  ) {
     const root = mkdtempSync(path.join(tmpdir(), "agentkib-dsh-queue-migration-"));
     fixtures.push(root);
     const target = {
@@ -257,7 +259,7 @@ describe("DSH queue migration journal", () => {
       requestId: randomUUID(),
       cursor: 3,
       position: 0,
-      content: [{ type: "text" as const, text: "queued work" }],
+      content,
     });
     let now = 1_000;
     const clock = () => now;
@@ -334,6 +336,134 @@ describe("DSH queue migration journal", () => {
     expect(next.read(f.target, f.copy.requestId)).toMatchObject({ phase: "reclaimed", copy: null });
     expect(next.prepare(f.target, f.copy)).toBe("recut");
   });
+
+  it.each(["root", "tail", "state"] as const)(
+    "rolls back the migration root and custody when the %s write fails",
+    (write) => {
+      const f = journal();
+      f.admit();
+      expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+      const finish = finishCut(f.migration, f.target, f.copy, 4);
+      const readOrigin = () => {
+        const db = openManagedLedger(f.root)!;
+        try {
+          return db
+            .prepare("SELECT * FROM managed_commands WHERE request_id=?")
+            .get(f.copy.requestId);
+        } finally {
+          db.close();
+        }
+      };
+      const original = readOrigin();
+      const db = openManagedLedger(f.root)!;
+      try {
+        // Install a persistent test trigger so the real migration transaction sees the failure.
+        const target = write === "state" ? "claude_host_states" : "managed_commands";
+        const condition =
+          write === "state"
+            ? "json_array_length(NEW.record,'$.work') > 0"
+            : `json_type(NEW.evidence,'$.queue${write === "root" ? "Proof" : "Tail"}V1') IS NOT NULL`;
+        db.exec(`CREATE TRIGGER deny_migration_update BEFORE UPDATE ON ${target}
+          WHEN ${condition} BEGIN SELECT RAISE(ABORT,'fixture write blocked'); END;`);
+      } finally {
+        db.close();
+      }
+      expect(() => finish()).toThrow("fixture write blocked");
+      expect(readOrigin()).toEqual(original);
+      const first = f.restart();
+      expect(first.reopened.peek(f.target.key)?.work ?? []).toEqual([]);
+      expect(first.journal.read(f.target, f.copy.requestId)).toMatchObject({
+        phase: "cutting",
+        cutCursor: null,
+        copy: f.copy,
+      });
+      const retry = openManagedLedger(f.root)!;
+      try {
+        retry.exec("DROP TRIGGER deny_migration_update");
+      } finally {
+        retry.close();
+      }
+      expect(finish()).toBe(true);
+      const next = f.restart();
+      expect(next.reopened.peek(f.target.key)?.work).toMatchObject([{ input: f.copy.content }]);
+      const settled = readOrigin();
+      expect(settled).toMatchObject({ phase: original?.phase, result: original?.result });
+      expect(JSON.parse(String(settled?.evidence))).toMatchObject({
+        queueProofV1: expect.any(Object),
+        queueTailV1: expect.any(Object),
+      });
+    },
+  );
+
+  it("keeps a migration root when the original native admission receipt arrives late", () => {
+    const f = journal();
+    const requestId = f.copy.requestId;
+    claimManagedCommand(f.root, requestId, f.target.sessionId, "fingerprint", "device-a", {
+      operation: "queue-add",
+      executionMode: "dsh-follower",
+      nativeId: f.target.nativeId,
+      workspaceId: f.target.workspaceId,
+    });
+    dispatchManagedCommand(f.root, requestId);
+    expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+    expect(finishCut(f.migration, f.target, f.copy, 4)()).toBe(true);
+    const db = openManagedLedger(f.root)!;
+    const original = () =>
+      db
+        .prepare("SELECT phase,result,evidence FROM managed_commands WHERE request_id=?")
+        .get(requestId);
+    try {
+      const before = original();
+      expect(before).toMatchObject({ phase: "dispatched", result: null });
+      expect(JSON.parse(String(before?.evidence))).toMatchObject({
+        queueProofV1: expect.any(Object),
+        queueTailV1: expect.any(Object),
+      });
+      finishManagedCommand(f.root, requestId, {
+        accepted: true,
+        controlOutcome: "accepted",
+        queuedSubmission: { id: f.copy.id },
+      });
+      expect(original()).toMatchObject({ phase: "resolved", evidence: before?.evidence });
+      expect(f.restart().journal.reclaimed(f.target)).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each([false, true])(
+    "requires independent legacy DSH proof even when the old item has been restored (%s)",
+    (replayed) => {
+      const f = journal();
+      f.admit();
+      expect(f.migration.prepare(f.target, f.copy)).toBe("copied");
+      expect(finishCut(f.migration, f.target, f.copy, 4)()).toBe(true);
+      // Shape emitted by the released v4 writer, before the constructive proof applies.
+      f.store.update(f.target.key, (state, db) => {
+        const item = state.work[0]!;
+        item.requestId = randomUUID();
+        db.prepare(`UPDATE managed_commands SET evidence=json_remove(evidence,'$.queueProofV1','$.queueTailV1')
+          WHERE request_id=?`).run(f.copy.requestId);
+        if (replayed) {
+          const requestId = randomUUID();
+          db.prepare(`INSERT INTO managed_commands
+            (request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version)
+            VALUES (?,?,?,'resolved',?,'device-a',json_object('operation','queue-update'),1)`).run(
+            requestId,
+            f.target.sessionId,
+            "historical",
+            JSON.stringify({
+              accepted: true,
+              queuedSubmission: { id: item.id, requestId: item.requestId },
+            }),
+          );
+        }
+      });
+      const next = f.restart();
+      expect(next.journal.reclaimed(f.target)).toBe(!replayed);
+      expect(next.reopened.peek(f.target.key)?.work).toMatchObject([{ input: f.copy.content }]);
+    },
+  );
 
   it("does not reserve a migration item under the original command number", () => {
     const f = journal();
@@ -888,8 +1018,40 @@ describe("DSH queue migration journal", () => {
     { edits: 2, change: "remove receipt input proof" },
     { edits: 2, change: "remove current edit identity" },
     { edits: 2, change: "downgrade to past input proof" },
+    { edits: 2, change: "restore unedited item" },
+    { edits: 2, change: "restore first edition" },
+    { edits: 2, change: "restore first edition of identical text" },
+    { edits: 2, change: "restore first edition and remove tail row" },
+    { edits: 2, change: "remove predecessor" },
+    { edits: 2, change: "fork the edition chain" },
+    { edits: 2, change: "disconnect an extra committed edition" },
+    { edits: 0, change: "lose migration root private proof" },
+    { edits: 0, change: "lose migration root and tail proof" },
+    { edits: 0, change: "replace signed journal and input" },
+    { edits: 0, change: "ordered attachments" },
+    { edits: 1, change: "ordered attachments" },
+    { edits: 0, change: "reorder attachments" },
+    { edits: 1, change: "reorder attachments" },
+    { edits: 0, change: "flip attachment requirement" },
+    { edits: 1, change: "flip attachment requirement" },
   ])("binds migrated custody to the current edit ($edits, $change)", async ({ edits, change }) => {
-    const f = journal();
+    const nativeAttachments =
+      change.includes("attachments") || change === "flip attachment requirement";
+    const f = journal(
+      nativeAttachments
+        ? [
+            { type: "text", text: "queued work" },
+            {
+              type: "image",
+              attachment: { mediaType: "image/png", attachmentId: "sha256:" + "1".repeat(64) },
+            },
+            {
+              type: "file",
+              attachment: { mediaType: "text/plain", attachmentId: "sha256:" + "2".repeat(64) },
+            },
+          ]
+        : undefined,
+    );
     const target = f.target;
     const origin = f.copy.requestId;
     const write = vi.fn();
@@ -968,11 +1130,13 @@ describe("DSH queue migration journal", () => {
         ...fields,
       });
     expect((await control("queue-resume")).accepted).toBe(true);
-    let editId: string | undefined;
+    const editIds: string[] = [];
+    let firstEdition = structuredClone(stored().work[0]!);
     for (let index = 0; index < edits; index++) {
-      editId = randomUUID();
+      const editId = randomUUID();
+      editIds.push(editId);
       const deviceId = index > 0 && change === "new editor" ? "device-b" : "device-a";
-      const text = index === 0 || change === "lose identical latest edit" ? "First" : "Second";
+      const text = index === 0 || change.includes("identical") ? "First" : "Second";
       const content =
         index > 0 && change === "structured input"
           ? {
@@ -994,9 +1158,11 @@ describe("DSH queue migration journal", () => {
         ...content,
       };
       expect((await control(edit.operation, edit)).accepted).toBe(true);
+      if (index === 0 && change !== "restore unedited item")
+        firstEdition = structuredClone(stored().work[0]!);
       first.stateStore.update(target.key, (_state, db) => {
         expect(
-          db.prepare("SELECT fingerprint FROM managed_commands WHERE request_id=?").get(editId!),
+          db.prepare("SELECT fingerprint FROM managed_commands WHERE request_id=?").get(editId),
         ).toMatchObject({
           fingerprint: controlReceiptFingerprint(
             claudeCommandFingerprintInput({ ...edit, serialQueueTarget: target.key }),
@@ -1004,12 +1170,13 @@ describe("DSH queue migration journal", () => {
         });
       });
     }
-    const dropEdit = () => {
+    const editId = editIds.at(-1);
+    const dropEdit = (targetId = editId!) => {
       const db = openManagedLedger(f.root, true);
       if (!db) throw new Error("Expected the fixture ledger");
       try {
         expect(
-          db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(editId!).changes,
+          db.prepare("DELETE FROM managed_commands WHERE request_id=?").run(targetId).changes,
         ).toBe(1);
       } finally {
         db.close();
@@ -1026,11 +1193,94 @@ describe("DSH queue migration journal", () => {
       "remove receipt input proof",
       "remove current edit identity",
       "downgrade to past input proof",
+      "restore unedited item",
+      "restore first edition",
+      "restore first edition of identical text",
+      "restore first edition and remove tail row",
+      "remove predecessor",
+      "fork the edition chain",
+      "disconnect an extra committed edition",
+      "lose migration root private proof",
+      "lose migration root and tail proof",
+      "replace signed journal and input",
+      "reorder attachments",
+      "flip attachment requirement",
     ].includes(change);
-    if (change.startsWith("lose") && blockedBeforeListing) dropEdit();
+    if (
+      (change.startsWith("lose") && blockedBeforeListing && editId) ||
+      change === "restore first edition and remove tail row"
+    )
+      dropEdit();
+    if (change === "remove predecessor") dropEdit(editIds[0]);
+    if (change.startsWith("restore"))
+      first.stateStore.update(target.key, (state) => {
+        state.work[0] = firstEdition;
+      });
+    if (change.startsWith("lose migration root"))
+      first.stateStore.update(target.key, (_state, db) => {
+        const paths =
+          change === "lose migration root and tail proof"
+            ? "'$.queueProofV1','$.queueTailV1'"
+            : "'$.queueProofV1'";
+        expect(
+          db
+            .prepare(
+              `UPDATE managed_commands SET evidence=json_remove(evidence,${paths}) WHERE request_id=?`,
+            )
+            .run(origin).changes,
+        ).toBe(1);
+      });
+    if (change === "replace signed journal and input")
+      first.stateStore.update(target.key, (state, db) => {
+        const replaced = signCopy({
+          ...f.copy,
+          content: [{ type: "text", text: "Alternative signed body" }],
+        });
+        state.work[0]!.input = replaced.content;
+        expect(
+          db
+            .prepare(
+              `UPDATE dsh_queue_migrations SET record=json_set(record,'$.signature',?) WHERE scope=? AND request_id=?`,
+            )
+            .run(replaced.signature, target.key, origin).changes,
+        ).toBe(1);
+      });
     if (change === "substitute body")
       f.store.update(target.key, (state) => {
         state.work[0]!.input = "Replacement";
+      });
+    if (change === "reorder attachments" || change === "flip attachment requirement")
+      first.stateStore.update(target.key, (state) => {
+        const current = state.work[0]!;
+        expect(current.requiresAttachments).toBe(true);
+        if (change === "flip attachment requirement") {
+          current.requiresAttachments = false;
+        } else {
+          expect(Array.isArray(current.input) && current.input.length).toBe(3);
+          const [body, first, second] = current.input as Exclude<typeof current.input, string>;
+          current.input = [body!, second!, first!];
+        }
+      });
+    if (change === "fork the edition chain")
+      first.stateStore.update(target.key, (_state, db) => {
+        expect(
+          db
+            .prepare(`UPDATE managed_commands SET
+              evidence=json_set(evidence,'$.queueProofV1.previousRequestId',?) WHERE request_id=?`)
+            .run(origin, editId!).changes,
+        ).toBe(1);
+      });
+    if (change === "disconnect an extra committed edition")
+      first.stateStore.update(target.key, (_state, db) => {
+        expect(
+          db
+            .prepare(`INSERT INTO managed_commands
+              (request_id,session_id,fingerprint,phase,result,device_id,evidence,claim_version)
+              SELECT ?,session_id,fingerprint,phase,result,device_id,
+                json_set(evidence,'$.queueProofV1.previousRequestId',?),claim_version
+              FROM managed_commands WHERE request_id=?`)
+            .run(randomUUID(), randomUUID(), editIds[0]!).changes,
+        ).toBe(1);
       });
     const editReceiptChanges = new Map([
       ["contradict edit scope", "evidence=json_set(evidence,'$.operation','queue-add')"],
@@ -1052,20 +1302,33 @@ describe("DSH queue migration journal", () => {
         if (change === "remove current edit identity") delete current.dshQueueMigration!.edit;
         else current.input = "First";
       });
-    const expectedInput = stored().work[0]!.input;
+    const { input: expectedInput, requiresAttachments } = stored().work[0]!;
     const reopened = queue("reopened-boot");
     const migration = new DshQueueMigration(reopened.stateStore);
     expect.soft(migration.reclaimed(target)).toBe(!blockedBeforeListing);
-    const resume = await reopened.control({
-      operation: "queue-resume",
-      sessionId: target.sessionId,
-      deviceId: "device-a",
-      runtimeBootId: reopened.bootId,
-      expectedRevision: 4,
-      requestId: randomUUID(),
-      experimentalEnabled: true,
-    });
+    const reopenedControl = (operation: string, fields = {}) =>
+      reopened.control({
+        operation,
+        sessionId: target.sessionId,
+        deviceId: "device-a",
+        runtimeBootId: reopened.bootId,
+        expectedRevision: 4,
+        requestId: randomUUID(),
+        experimentalEnabled: true,
+        ...fields,
+      });
+    const resume = await reopenedControl("queue-resume");
     expect.soft(resume.accepted).toBe(!blockedBeforeListing);
+    if (blockedBeforeListing) {
+      const snapshot = stored();
+      for (const [operation, fields] of [
+        ["queue-update", { queuedSubmissionId: item.id, text: "Third" }],
+        ["queue-reorder", { queuedSubmissionIds: [item.id] }],
+        ["queue-delete", { queuedSubmissionId: item.id }],
+      ] as const)
+        expect.soft(await reopenedControl(operation, fields)).toMatchObject({ accepted: false });
+      expect.soft(stored()).toEqual(snapshot);
+    }
     expect
       .soft((await reopened.scheduleList()).some((row) => row.next?.itemId === item.id))
       .toBe(!blockedBeforeListing);
@@ -1094,7 +1357,9 @@ describe("DSH queue migration journal", () => {
         })
         .catch(() => null);
     }
-    const clean = ["none", "new editor", "structured input"].includes(change);
+    const clean = ["none", "new editor", "structured input", "ordered attachments"].includes(
+      change,
+    );
     expect
       .soft(write.mock.calls)
       .toEqual(
@@ -1104,12 +1369,21 @@ describe("DSH queue migration journal", () => {
       );
     expect.soft(stored().settledRequests.includes(origin)).toBe(clean);
     expect.soft(stored().work[0]).toMatchObject({
-      input: clean ? "" : expectedInput,
+      input: clean ? (requiresAttachments ? [] : "") : expectedInput,
       originRequestId: origin,
       requestId: item.requestId,
+      requiresAttachments,
       status: clean ? "succeeded" : change.endsWith("write") ? "unknown" : "pending",
     });
-    expect(migration.read(target, origin)).toEqual(journalBefore);
+    if (change === "replace signed journal and input")
+      expect(migration.read(target, origin)).toEqual({
+        ...journalBefore,
+        signature: signCopy({
+          ...f.copy,
+          content: [{ type: "text", text: "Alternative signed body" }],
+        }).signature,
+      });
+    else expect(migration.read(target, origin)).toEqual(journalBefore);
   });
 
   it.each(["same", "same-cursor body change", "new-cursor admission change"] as const)(

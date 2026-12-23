@@ -1,4 +1,9 @@
 import { queueAttemptOwned, queueIdsAvailable } from "./queue-evidence-snapshot";
+import {
+  privateQueueFirstAttempt,
+  queueRootEvidence,
+  usesQueuePrivateEvidence,
+} from "./queue-private-evidence";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
@@ -178,13 +183,15 @@ export function enqueuePersonalSend(
     throw new Error(REMOTE_ERROR_CODES.invalidInput);
   if (state.work.filter(active).length >= 100) throw new Error(REMOTE_ERROR_CODES.queueLimit);
 
-  const attemptId = randomUUID();
+  const prove = usesQueuePrivateEvidence(receiptEvidence.executionMode);
+  const attemptId = prove ? privateQueueFirstAttempt(requestId, requestId) : randomUUID();
   if (!queueIdsAvailable(database, [requestId, attemptId]))
     throw new Error(REMOTE_ERROR_CODES.invalidInput);
   // Queue edits can replace originRequestId. The item ID keeps its admission binding.
+  const item = { ...readInput(), id: requestId, originRequestId: requestId, deviceId };
   const queuedSubmission = appendSessionQueueInput(
     state,
-    { ...readInput(), id: requestId, originRequestId: requestId, deviceId },
+    item,
     policy.storageLimitReason,
     attemptId,
   );
@@ -201,18 +208,25 @@ export function enqueuePersonalSend(
     runtimeBootId,
     queuedSubmission,
   };
-  finishControlReceiptInTransaction(database, {
+  const evidence = {
+    ...receiptEvidence,
+    workspaceId,
+    expectedRevision,
+    runtimeBootId,
+    operation: "send",
+  };
+  const envelope = {
     sessionId,
     requestId,
     deviceId,
     fingerprint,
-    evidence: {
-      ...receiptEvidence,
-      workspaceId,
-      expectedRevision,
-      runtimeBootId,
-      operation: "send",
-    },
+    workspaceId,
+    executionMode: receiptEvidence.executionMode,
+    evidence,
+  };
+  finishControlReceiptInTransaction(database, {
+    ...envelope,
+    evidence: prove ? { ...evidence, ...queueRootEvidence(envelope, item, attemptId) } : evidence,
     result: ack,
   });
   return { ack, appended: true, itemId: queuedSubmission.id };

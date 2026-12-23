@@ -8,6 +8,7 @@ import { unconfirmedQueuePause } from "../claude/claude-schedule-recovery";
 import { queueEvidenceSnapshot, queueIdsAvailable } from "../../sessions/queue-evidence-snapshot";
 import { notifyManagedCommandResolution, withManagedLedgerReader } from "../../managed-ledger";
 import { serialPersonalQueueIsVerified } from "../../sessions/personal-queue-attempt-facts";
+import { recordMigratedQueueRoot } from "../../sessions/queue-private-evidence";
 import {
   migrationSignature,
   dshQueueMigrationCopy,
@@ -64,6 +65,17 @@ function verifiedJournalCopy(row: JournalRow) {
   return copy && sameNativeCopy(row, copy) && copyMatchesSignature(copy) ? copy : null;
 }
 
+function recordMigrationRoot(db: DatabaseSync, target: DshQueueMigrationScope, row: JournalRow) {
+  return recordMigratedQueueRoot(db, {
+    ...target,
+    itemId: row.queueId,
+    nativeItemId: row.nativeItemId,
+    originRequestId: row.requestId,
+    attemptRequestId: dshQueueDispatchAnchor(row.queueId, row.requestId),
+    signature: row.signature,
+  });
+}
+
 function hasReclaimedCopy(
   db: DatabaseSync,
   state: ClaudeHostState,
@@ -73,7 +85,16 @@ function hasReclaimedCopy(
 ) {
   const items = state.work.filter(({ id }) => id === row.queueId);
   const item = items[0];
+  const scope = { ...target, executionMode: "dsh-follower" };
+  const alreadyCommitted =
+    row.cutCursor === null &&
+    db
+      .prepare(`SELECT 1 FROM managed_commands WHERE request_id=? AND CASE
+      WHEN json_valid(evidence) THEN json_type(evidence,'$.queueProofV1') IS NOT NULL
+        OR json_type(evidence,'$.queueTailV1') IS NOT NULL END`)
+      .get(row.requestId);
   return (
+    !alreadyCommitted &&
     items.length === 1 &&
     item?.status === "pending" &&
     item.editedByDeviceId === undefined &&
@@ -82,10 +103,13 @@ function hasReclaimedCopy(
     item.dshQueueMigration?.requestId === row.requestId &&
     item.dshQueueMigration.cursor === row.cutCursor &&
     isDeepStrictEqual(item.input, copy.content) &&
-    serialPersonalQueueIsVerified(db, state.work, item, {
-      ...target,
-      executionMode: "dsh-follower",
-    })
+    (row.cutCursor === null
+      ? reclaimedDshQueueOriginVerified(db, state.work, item, scope) &&
+        queueEvidenceSnapshot(db, state.work, scope).ownership(
+          [item.id, item.originRequestId, item.requestId],
+          { requireOrigin: true },
+        ) === "P"
+      : serialPersonalQueueIsVerified(db, state.work, item, scope))
   );
 }
 
@@ -364,12 +388,17 @@ export class DshQueueMigration {
           return "blocked";
         if (row.cutCursor !== null && cutCursor < row.cutCursor) return "blocked";
         if (row.cutCursor !== cutCursor) {
+          const current = state.work.find(({ id }) => id === row.queueId)!;
           if (row.cutCursor === null) {
+            const attempt = dshQueueDispatchAnchor(row.queueId, row.requestId);
+            // An old paused v4 keeps its original admission rules. A new deterministic
+            // attempt becomes writable only if its root commits with the confirmed cut.
+            if (current.requestId === attempt && !recordMigrationRoot(db, target, row))
+              return "blocked";
             if (!state.paused) state.reason = unconfirmedQueuePause;
             state.paused = true;
             state.queueResumeRequired = true;
           }
-          const current = state.work.find(({ id }) => id === row.queueId)!;
           current.dshQueueMigration = { requestId: row.requestId, cursor: cutCursor };
           save(db, target.key, { ...row, cutCursor });
         }
@@ -472,6 +501,7 @@ export class DshQueueMigration {
     }
     const attemptId = dshQueueDispatchAnchor(row.queueId, row.requestId);
     if (!queueIdsAvailable(db, [row.queueId, attemptId], owner)) return "blocked";
+    if (cutCursor !== null && !recordMigrationRoot(db, target, row)) return "blocked";
     state.work.unshift({
       id: row.queueId,
       requestId: attemptId,

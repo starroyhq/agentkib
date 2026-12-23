@@ -43,7 +43,7 @@ import {
   replayManagedCommand,
 } from "../../managed-ledger";
 import { canonicalize } from "../../paths";
-import { activityBlocks, assertActivityAllows } from "../../session-activity";
+import { assertActivityAllows } from "../../session-activity";
 import {
   sessionResultProjectors,
   type SessionProviderRequest,
@@ -82,7 +82,12 @@ import { AntigravityOptions, projectAntigravitySettings } from "./session-option
 import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./admission-trace";
 import { AntigravitySharedBindings } from "./shared-binding";
 import { reconcileAntigravityReceipt } from "./recovery-ledger";
-import { claimAntigravityControl, settleAntigravityControlRefusal } from "./control-command";
+import {
+  claimAntigravityControl,
+  refuseAntigravityCompactingControl,
+  refuseAntigravityControlPreflight,
+  settleAntigravityControlRefusal,
+} from "./control-command";
 import {
   assertAntigravityControlAttachment,
   assertAntigravityIdleControl,
@@ -1211,19 +1216,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         error,
       );
       if (settled) return settled;
-      return {
-        accepted: false,
-        completed: false,
-        sessionId: request.sessionId,
-        controlOutcome: "not-dispatched",
-        ...antigravityControlFailure(error, request.operation, true, started),
-        requestId: request.requestId,
-        runtimeBootId,
-      };
+      return refuseAntigravityControlPreflight(this.host, request, error, started);
     }
     const { record, live, opened, revision } = prepared;
-    if (activityBlocks(live, request.operation))
-      return this.host.compactingRejection(request, runtimeBootId);
+    const blocked = refuseAntigravityCompactingControl(this.host, request, live);
+    if (blocked) return blocked;
     const { previous, identity } = claimAntigravityControl(this.host, request, fingerprint, record);
     if (previous) return previous;
     let finishReport!: (accepted: boolean) => void;

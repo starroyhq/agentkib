@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { readQueuePrivateEvidence } from "./queue-private-evidence";
 import { z } from "zod";
 import {
   dshQueueReplacementIsVerifiable,
@@ -427,12 +428,13 @@ export function personalQueueAttemptFacts(
       adjudicateEvidence({ ...permits, H, W }, "ordinary") !== "allow" ||
       (verifiesAcpLineage(scope) && submission && !localQueueAdmission(row, scope)) ||
       (current &&
-        !serialQueueLineageVerified(
-          db,
-          current,
-          scope,
-          history.submissionsFor(String(current.id)),
-        )) ||
+        (readQueuePrivateEvidence(db, current, scope).status === "invalid" ||
+          !serialQueueLineageVerified(
+            db,
+            current,
+            scope,
+            history.submissionsFor(String(current.id)),
+          ))) ||
       (((submission && verifiesAcpLineage(scope) && evidence.operation === "queue-add") ||
         evidence.queuedSubmission !== undefined) &&
         (submission?.clientUserMessageId !== row.request_id ||
@@ -469,7 +471,8 @@ export function personalQueueAttemptFacts(
 
   if (
     current &&
-    !serialQueueLineageVerified(db, current, scope, history.submissionsFor(String(current.id)))
+    (readQueuePrivateEvidence(db, current, scope).status === "invalid" ||
+      !serialQueueLineageVerified(db, current, scope, history.submissionsFor(String(current.id))))
   )
     return "unverified";
 
@@ -504,6 +507,7 @@ export function serialPersonalQueueIsVerified(
   history = queueEvidenceSnapshot(db, work, scope),
 ) {
   if (typeof item.id !== "string") return false;
+  if (readQueuePrivateEvidence(db, item, scope).status === "invalid") return false;
   if (!reclaimedDshQueueOriginVerified(db, work, item, scope)) return false;
   // A current item by itself cannot replace its original local admission.
   // Reclaimed DSH items are instead anchored by the native migration journal.

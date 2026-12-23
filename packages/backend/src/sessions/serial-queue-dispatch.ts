@@ -1,3 +1,4 @@
+import { readQueuePrivateEvidence, synchronousQueueRefusalProof } from "./queue-private-evidence";
 import {
   adjudicateAttempt,
   adjudicateEvidence,
@@ -241,14 +242,23 @@ export function assertSerialQueueWrite(
   const { operation, deviceId, expectedRevision } = request;
   const scope = { operation, deviceId, expectedRevision, workspaceId, executionMode };
   const evidence = row && parseObject(row.evidence);
+  const versioned = readQueuePrivateEvidence(database, item, {
+    key,
+    workspaceId,
+    executionMode,
+    sessionId: request.sessionId,
+    nativeId,
+  });
   const G = row
     ? row.phase === "prepared" &&
+      (versioned.status === "legacy" ||
+        (versioned.status === "verified" && versioned.latestAttempt === request.requestId)) &&
       row.result === null &&
       belongsToScheduledSend(row, evidence, request, scope) &&
       !hasControlRefusalCounterevidence(evidence, scope)
       ? "P"
       : "X"
-    : registrationObserved
+    : registrationObserved || versioned.status !== "legacy"
       ? "M"
       : "P";
   if (adjudicateEvidence({ ...permits, H, G }, "ordinary") !== "allow")
@@ -504,21 +514,29 @@ function settleCurrentSerialAttempt(
   if (!row) {
     // Keep each retired attempt's proof in the same transaction as the replacement.
     const { operation, requestId, sessionId, runtimeBootId, deviceId, expectedRevision } = request;
+    const fingerprint = scheduledSendFingerprint(request, target.executionMode);
+    const evidence = {
+      operation,
+      deviceId,
+      expectedRevision,
+      workspaceId: target.workspaceId,
+      executionMode: target.executionMode,
+      runtimeBootId,
+    };
     finishControlReceiptInTransaction(
       database,
       {
         requestId,
         sessionId,
         deviceId,
-        fingerprint: scheduledSendFingerprint(request, target.executionMode),
-        evidence: {
-          operation,
+        fingerprint,
+        evidence: synchronousQueueRefusalProof(database, item, {
+          ...target,
+          requestId,
           deviceId,
-          expectedRevision,
-          workspaceId: target.workspaceId,
-          executionMode: target.executionMode,
-          runtimeBootId,
-        },
+          fingerprint,
+          evidence,
+        }),
         result: { ...result, requestId, sessionId, runtimeBootId, completed: false },
       },
       "scheduled-refusal",

@@ -5,6 +5,12 @@ import {
   serialCandidateAvailable,
   reservedQueueCommandRefusal,
 } from "../../sessions/serial-queue-dispatch";
+import {
+  localQueueEvidenceEnvelope,
+  localQueueProofWriter,
+  freezeQueuedProof,
+  type FrozenQueueProof,
+} from "../../sessions/queue-private-evidence";
 import { claudeSessionTitle, isClaudeCatalogRow } from "./claude-host-title";
 import { queueReadFactsChanged } from "../../sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
@@ -641,6 +647,12 @@ export class ClaudeHostStateStore {
     const fingerprint = controlReceiptFingerprint(claudeCommandFingerprintInput(value));
     const receiptSessionId = receipt?.sessionId ?? sessionId;
     const runtimeBootId = receipt?.runtimeBootId ?? this.bootId;
+    const storedCommand = {
+      requestId,
+      sessionId: receiptSessionId,
+      fingerprint,
+      deviceId: value.deviceId as string,
+    };
     const apply = (
       state: ClaudeHostState,
       database: DatabaseSync,
@@ -669,6 +681,14 @@ export class ClaudeHostStateStore {
                 item.status === "pending",
             )
           : undefined;
+      const queueProof = localQueueProofWriter(
+        database,
+        state.work,
+        receiptSessionId,
+        workspaceId,
+        receipt?.executionMode,
+        value,
+      );
       const payload = mutate(state, database);
       if (payload.controlOutcome !== REMOTE_CONTROL_OUTCOMES.notDispatched) state.revision++;
       const result = {
@@ -690,37 +710,16 @@ export class ClaudeHostStateStore {
         (deleting.status === "cancelled" || !state.work.includes(deleting))
       )
         settle(deleting.id, "not-dispatched", receiptSessionId);
+      const evidence = localQueueEvidenceEnvelope(value, workspaceId, runtimeBootId, receipt, {
+        ...recordDshQueueEdit(state.work, value, fingerprint, result, receipt?.executionMode),
+      });
       finishControlReceiptInTransaction(database, {
-        requestId,
-        sessionId: receiptSessionId,
-        fingerprint,
+        ...storedCommand,
         result,
-        deviceId: value.deviceId as string,
-        evidence: {
-          operation: value.operation,
-          workspaceId,
-          executionMode: receipt?.executionMode ?? "claude-managed",
-          runtimeBootId,
-          ...(receipt?.expectedRevision !== undefined && {
-            expectedRevision: receipt.expectedRevision,
-          }),
-          ...recordDshQueueEdit(state.work, value, fingerprint, result, receipt?.executionMode),
-          ...(receipt?.queuedWithdrawal && { queuedWithdrawal: receipt.queuedWithdrawal }),
-          ...(receipt?.projectAgentLeadCreatedAt !== undefined && {
-            projectAgentLeadCreatedAt: receipt.projectAgentLeadCreatedAt,
-            projectAgentReportRouting: receipt.projectAgentReportRouting,
-          }),
-          ...(typeof value.publicInputHash === "string"
-            ? { publicInputHash: value.publicInputHash }
-            : {}),
-          ...(typeof value.historyInputHash === "string"
-            ? { historyInputHash: value.historyInputHash }
-            : {}),
-        },
+        evidence: { ...evidence, ...queueProof(state.work, result, fingerprint, evidence) },
       });
       return result;
     };
-    // A pre-dispatch refusal commits only the device-bound receipt.
     const result = this.#transaction(
       sessionId,
       apply,
@@ -1022,7 +1021,13 @@ export class ClaudeHostStateStore {
     );
   }
 
-  claim(sessionId: string, itemId: string, deviceId: string, scope?: PersonalQueueScope) {
+  claim(
+    sessionId: string,
+    itemId: string,
+    deviceId: string,
+    scope?: PersonalQueueScope,
+    capture?: (proof: FrozenQueueProof | undefined) => void,
+  ) {
     return this.update(sessionId, (state, database) => {
       if (state.work.some(unsettledWork)) throw new Error("schedule-paused");
       const item = state.work.find((work) => work.id === itemId);
@@ -1050,6 +1055,7 @@ export class ClaudeHostStateStore {
       )
         throw new Error("stale-queue-order");
       assertSerialQueueCandidate(database, state, item, scope);
+      if (capture && scope) capture(freezeQueuedProof(database, item, scope));
       item.status = "claimed";
       return structuredClone(item);
     });

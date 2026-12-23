@@ -9,6 +9,7 @@ import {
   auditTitlePattern,
   reportGraphAnchors,
   verifyConsumerAnchors,
+  verifyPrivateEvidenceTransitions,
 } from "../test/fixtures/evidence-consumer-audit.mjs";
 
 const require = createRequire(import.meta.url);
@@ -62,6 +63,7 @@ try {
     throw new Error("Vitest did not complete successfully");
   if (JSON.stringify(sourceIdentity()) !== JSON.stringify(identity))
     throw new Error("Source identity changed while the consumer audit was running");
+  const privateEvidence = verifyPrivateEvidenceTransitions(report);
   const traversal = JSON.parse(readFileSync(graph, "utf-8"));
   const frozenReportEdges = reportGraphAnchors.flatMap(({ title }) => {
     const state = title.match(/^AGY report scope reads (.+) without withdrawing or waking$/)?.[1];
@@ -105,11 +107,12 @@ try {
     edges,
     traversal,
     frozenReportEdges,
+    privateEvidence,
   };
   if (output)
     writeFileSync(resolve(output), `${JSON.stringify(record, null, 2)}\n`, { flag: "wx" });
   console.log(
-    `${record.actionCount} consumer boundaries, ${record.anchorReferences} anchor references, ${record.distinctCaseCount} distinct anchors and ${traversal.edges.length} queue transitions and ${frozenReportEdges.length} frozen report transitions passed`,
+    `${record.actionCount} consumer boundaries, ${record.anchorReferences} anchor references, ${record.distinctCaseCount} distinct anchors and ${traversal.edges.length} queue transitions and ${frozenReportEdges.length} frozen report transitions and ${privateEvidence.reduce((total, { outcomes }) => total + outcomes.length, 0)} private transition cases passed`,
   );
 } finally {
   rmSync(temporary, { recursive: true, force: true });

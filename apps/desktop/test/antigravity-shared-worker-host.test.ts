@@ -80,6 +80,9 @@ import { LeadRegistry } from "../../../packages/backend/src/orchestration-regist
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { workerCatalogSession } from "../../../packages/backend/src/orchestration/lane-host";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { observeScheduledPreflightRefusal } from "../../../packages/backend/src/sessions/control-claim-observation";
+import { claudeCommandFingerprintInput } from "../../../packages/backend/src/sessions/control-fingerprint";
+
 import {
   controlReceiptFingerprint as scheduledRequestFingerprint,
   stableJson,
@@ -6436,6 +6439,34 @@ it.each(["preflight", "claimed"] as const)(
   },
 );
 
+function expectOnlyQueueTailAdvanced(
+  before: Record<string, unknown> | undefined,
+  after: Record<string, unknown> | undefined,
+  requestId?: unknown,
+) {
+  const initial = JSON.parse(String(before?.evidence));
+  const current = JSON.parse(String(after?.evidence));
+  expect(current.queueTailV1).toMatchObject({
+    requestId: requestId ?? expect.any(String),
+    digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+  });
+  expect(current.queueTailV1).not.toEqual(initial.queueTailV1);
+  expect({ ...after, evidence: { ...current, queueTailV1: initial.queueTailV1 } }).toEqual({
+    ...before,
+    evidence: initial,
+  });
+}
+
+const knownUnwrittenBeforeRegistration = async (request: Record<string, unknown>) => {
+  observeScheduledPreflightRefusal(String(request.requestId));
+  return {
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    reason: "operation-busy",
+  };
+};
+
 it.each(
   (["send", "queue-add"] as const).flatMap((operation) =>
     (["running", "prior-claimed", "paused"] as const).flatMap((sequence) =>
@@ -6544,8 +6575,9 @@ it.each(
     expect(queued.queuedSubmission).toMatchObject({ requestId: next.requestId });
     expect(await next.submit()).toMatchObject({ accepted: true });
     expect(read(next.requestId)).toMatchObject({ phase: "resolved" });
-    expect(read(original)).toEqual(stored);
-    if (firstOrigin) expect(read(firstOrigin)).toEqual(savedFirst);
+    expectOnlyQueueTailAdvanced(stored, read(original), next.requestId);
+    if (firstOrigin && earlier)
+      expectOnlyQueueTailAdvanced(savedFirst, read(firstOrigin), earlier.requestId);
     expect(f.launches()).toBe(starts);
     const expected = earlier ? ["First", "Next"] : ["Next"];
     expect(f.writes.slice(offset).map(({ method }) => method)).toEqual(
@@ -6970,7 +7002,7 @@ it.each(["edited and retried", "withdrawn and reopened", "refused before registr
       expect(f.writes.slice(writes).filter(({ method }) => method === "session/prompt")).toEqual(
         [],
       );
-      expect(read(origin)).toEqual(saved);
+      expectOnlyQueueTailAdvanced(saved, read(origin));
       return;
     }
     const edit = await control({
@@ -7006,12 +7038,7 @@ it.each(["edited and retried", "withdrawn and reopened", "refused before registr
       scenario === "refused before registration"
         ? vi
             .spyOn(f.web.antigravitySessionProvider(), "control")
-            .mockImplementationOnce(async () => ({
-              accepted: false,
-              completed: false,
-              controlOutcome: "not-dispatched",
-              reason: "operation-busy",
-            }))
+            .mockImplementationOnce(knownUnwrittenBeforeRegistration)
         : vi
             .spyOn(AntigravityManagedRunner.prototype, "send")
             .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
@@ -7029,7 +7056,7 @@ it.each(["edited and retried", "withdrawn and reopened", "refused before registr
       { method: "session/prompt", params: { prompt: [{ type: "text", text: "Edited" }] } },
     ]);
     expect(read(refused.requestId)).toEqual(firstReceipt);
-    expect(read(origin)).toEqual(saved);
+    expectOnlyQueueTailAdvanced(saved, read(origin), sent.requestId);
     await f.finishTurn(sessionId);
   },
 );
@@ -7206,12 +7233,7 @@ it.each(
       terminal === "withdraw after early refusal"
         ? vi
             .spyOn(f.web.antigravitySessionProvider(), "control")
-            .mockImplementationOnce(async () => ({
-              accepted: false,
-              completed: false,
-              controlOutcome: "not-dispatched",
-              reason: "operation-busy",
-            }))
+            .mockImplementationOnce(knownUnwrittenBeforeRegistration)
         : vi
             .spyOn(AntigravityManagedRunner.prototype, "send")
             .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
@@ -9951,12 +9973,7 @@ it.each(
       refusal === "preflight"
         ? vi
             .spyOn(f.web.antigravitySessionProvider(), "control")
-            .mockImplementationOnce(async () => ({
-              accepted: false,
-              completed: false,
-              controlOutcome: "not-dispatched",
-              reason: "operation-busy",
-            }))
+            .mockImplementationOnce(knownUnwrittenBeforeRegistration)
         : vi
             .spyOn(AntigravityManagedRunner.prototype, "send")
             .mockRejectedValueOnce(new AcpUndispatchedError("operation-busy"));
@@ -10951,19 +10968,25 @@ it.each(
   const base = { sessionId, deviceId, runtimeBootId };
   const command = (id: string) =>
     db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(id);
+  const controlRequest = async (
+    op: string,
+    requestId: string,
+    extras: Record<string, unknown>,
+  ) => ({
+    ...base,
+    operation: op,
+    requestId,
+    ...extras,
+    experimentalEnabled: true,
+    expectedRevision: (await f.live(sessionId)).revision,
+  });
   const control = async (op: string, requestId: string, extras: Record<string, unknown>) =>
-    f.web.managedControl({
-      ...base,
-      operation: op,
-      requestId,
-      ...extras,
-      experimentalEnabled: true,
-      expectedRevision: (await f.live(sessionId)).revision,
-    });
-  const enrolled = await control(operation, origin, {
+    f.web.managedControl(await controlRequest(op, requestId, extras));
+  const originalRequest = await controlRequest(operation, origin, {
     text: "Original",
     ...(operation === "send" && { allowQueue: true }),
   });
+  const enrolled = await f.web.managedControl(originalRequest);
   expect(enrolled.accepted).toBe(true);
   const entry = enrolled.queuedSubmission as { id: string; requestId: string };
   const read = () =>
@@ -10999,6 +11022,25 @@ it.each(
   const frames = f.writes.length;
   const starts = f.launches();
   expect((await offer())?.next?.requestId).toBe(entry.requestId);
+  if (source === "historical v4") {
+    const initialAttempt = randomUUID();
+    const queueKey = db
+      .prepare(
+        "SELECT session_id FROM claude_host_states WHERE json_extract(record,'$.work[0].id')=?",
+      )
+      .get(entry.id)!.session_id;
+    const encoded =
+      operation === "queue-add"
+        ? claudeCommandFingerprintInput({ ...originalRequest, serialQueueTarget: queueKey })
+        : stableJson(originalRequest);
+    db.prepare(
+      "UPDATE managed_commands SET evidence=json_remove(evidence,'$.queueProofV1','$.queueTailV1'),result=json_set(result,'$.queuedSubmission.requestId',?),fingerprint=? WHERE request_id=?",
+    ).run(initialAttempt, scheduledRequestFingerprint(encoded), origin);
+    db.prepare(
+      "UPDATE claude_host_states SET record=json_set(record,'$.work[0].requestId',?) WHERE session_id=?",
+    ).run(initialAttempt, queueKey);
+    entry.requestId = initialAttempt;
+  }
   const starting = read();
   const rejectedIds: string[] = [];
   const editedBeforeReplacement = source.includes("with earlier");
@@ -11037,12 +11079,9 @@ it.each(
     for (let index = 0; index < runs; index++) {
       const retired = String(read().work[0].requestId);
       rejectedIds.push(retired);
-      const refusal = vi.spyOn(provider, "control").mockResolvedValueOnce({
-        accepted: false,
-        completed: false,
-        controlOutcome: "not-dispatched",
-        reason: "operation-busy",
-      });
+      const refusal = vi
+        .spyOn(provider, "control")
+        .mockImplementationOnce(knownUnwrittenBeforeRegistration);
       try {
         expect((await prepareAndSend()).controlOutcome).toBe("not-dispatched");
       } finally {
@@ -11191,7 +11230,7 @@ it.each(
     source === "healthy" ||
     source === "historical v4" ||
     source === "user v7" ||
-    (editedBeforeReplacement && !source.endsWith("foreign refusal"));
+    source === "current v8 with earlier peer edit";
   if (!process.env.NO_DIAG) {
     const diagnosis = (requestId?: string) =>
       readAntigravityUpgradeBlockers(
@@ -11257,7 +11296,10 @@ it.each(
     expect.soft(read()).toEqual(next);
     expect.soft(command(current.requestId)).toBeUndefined();
   }
-  expect(previouslyObservedIds.map(command)).toEqual(receipts);
+  if (healthy && source !== "historical v4") {
+    expectOnlyQueueTailAdvanced(receipts[0], command(origin), current.requestId);
+    expect(previouslyObservedIds.slice(1).map(command)).toEqual(receipts.slice(1));
+  } else expect(previouslyObservedIds.map(command)).toEqual(receipts);
   expect(f.writes.slice(frames).map(({ method }) => method)).toEqual(
     healthy ? ["session/prompt"] : [],
   );

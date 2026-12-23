@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { queueAttemptOwned } from "./queue-evidence-snapshot";
+import { scheduledQueueProof, type FrozenQueueProof } from "./queue-private-evidence";
 import { queueClaimOwnership } from "./personal-queue-attempt-facts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { EvidenceAxis } from "./evidence-adjudication";
@@ -9,9 +10,15 @@ export type ScheduledSourceProof = (
   declarations: unknown[],
 ) => EvidenceAxis;
 
+export type ObservedClaim = {
+  registered: boolean;
+  refusedBeforeClaim?: boolean;
+  source?: ScheduledSourceProof;
+};
+
 const claimObservation = new AsyncLocalStorage<{
   requestId: string;
-  prepared: { registered: boolean; source?: ScheduledSourceProof };
+  prepared: ObservedClaim;
   authorize?: () => void;
   dispatch?: ScheduledClaimIdentity;
 }>();
@@ -28,12 +35,13 @@ type ScheduledClaimIdentity = {
   fingerprint: string;
   executionMode: string;
   assertPermit: () => void;
+  frozenProof?: FrozenQueueProof;
 };
 
 /** A removed or rolled-back claim must never look like a refusal before registration. */
 export function observeControlClaim<T>(
   requestId: string,
-  prepared: { registered: boolean; source?: ScheduledSourceProof },
+  prepared: ObservedClaim,
   run: () => T,
   authorize?: () => void,
   dispatch?: ScheduledClaimIdentity,
@@ -45,6 +53,13 @@ export function observeControlClaim<T>(
 export function observeScheduledControlSource(requestId: string, proof: ScheduledSourceProof) {
   const current = claimObservation.getStore();
   if (current?.requestId === requestId && current.dispatch) current.prepared.source = proof;
+}
+
+// Only a provider that has ended its preflight without delegating work can attest this.
+export function observeScheduledPreflightRefusal(requestId: string): void {
+  const current = claimObservation.getStore();
+  if (current?.requestId === requestId && current.dispatch && !current.prepared.registered)
+    current.prepared.refusedBeforeClaim = true;
 }
 
 export function observeControlClaimPreparation(requestId: string): void {
@@ -100,6 +115,15 @@ export function assertScheduledControlClaim(
     !ownsScheduledControlClaim(database, requestId, sessionId, deviceId, fingerprint, evidence)
   )
     throw new Error("request-id-reused-with-different-input");
+  const dispatch = current?.requestId === requestId ? current.dispatch : undefined;
+  if (dispatch)
+    scheduledQueueProof(database, dispatch, {
+      requestId,
+      sessionId,
+      deviceId,
+      fingerprint,
+      evidence,
+    });
 }
 
 export function beforeScheduledControlWrite(authorize: () => void, onRefused: () => void) {

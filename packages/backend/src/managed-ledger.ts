@@ -1,3 +1,4 @@
+import { updateCommandEvidencePreservingQueue } from "./sessions/queue-private-evidence";
 import {
   observeControlClaimPreparation,
   assertScheduledControlClaim,
@@ -827,9 +828,7 @@ export function annotateManagedCommand(
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
-    const changed = database
-      .prepare("UPDATE managed_commands SET evidence=? WHERE request_id=? AND phase='prepared'")
-      .run(JSON.stringify(evidence), requestId).changes;
+    const changed = updateCommandEvidencePreservingQueue(database, requestId, evidence, "prepared");
     if (changed !== 1) throw new Error("control-ledger-not-prepared");
   } finally {
     database.close();
@@ -844,9 +843,12 @@ export function acknowledgeDispatchedManagedCommand(
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
-    const changed = database
-      .prepare("UPDATE managed_commands SET evidence=? WHERE request_id=? AND phase='dispatched'")
-      .run(JSON.stringify(evidence), requestId).changes;
+    const changed = updateCommandEvidencePreservingQueue(
+      database,
+      requestId,
+      evidence,
+      "dispatched",
+    );
     if (changed !== 1) throw new Error("control-ledger-not-dispatched");
   } finally {
     database.close();

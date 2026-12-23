@@ -7,6 +7,7 @@ import { serialQueueKey } from "./serial-queue-requests";
 import { replacementDispatchId } from "./scheduled-send-proof";
 import { dispatchLineageVerified, unwrittenQueueClaim } from "./queue-dispatch-lineage";
 import { queueFact, readQueueFact } from "./queue-evidence-row";
+import { readQueuePrivateEvidence } from "./queue-private-evidence";
 import { controlReceiptFingerprint, stableJson } from "./control-fingerprint";
 import {
   controlAttemptResult,
@@ -304,6 +305,16 @@ export function dshQueueDispatchAnchor(itemId: string, originRequestId: string):
   return replacementDispatchId(itemId, originRequestId);
 }
 
+/** A released writer could leave an edition without recording its predecessor. */
+function hasUnorderedDshEdit(db: DatabaseSync, itemId: string) {
+  return !!db
+    .prepare(`SELECT 1 FROM managed_commands WHERE
+    CASE WHEN json_valid(result) THEN json_extract(result,'$.queuedSubmission.id')=? END
+    AND (CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.operation') END IS NOT 'queue-add')
+    AND (phase IS NOT 'resolved' OR json_extract(result,'$.accepted') IS TRUE) LIMIT 1`)
+    .get(itemId);
+}
+
 type ReclaimedOrigin = { canReplace: boolean };
 
 function reclaimedDshQueueOrigin(
@@ -350,20 +361,47 @@ function reclaimedDshQueueOrigin(
   )
     return;
   const latestEdit = migration.data.edit;
+  // A signed copy with no removal receipt may be recovered into a paused local draft.
+  // It has neither a migration root nor write eligibility until the cut is confirmed.
+  const privateEvidence =
+    row.cutCursor === null
+      ? { status: "legacy" as const }
+      : readQueuePrivateEvidence(db, item, scope);
+  const current = attempt.data;
+  if (privateEvidence.status === "invalid") return;
+  if (privateEvidence.status === "verified") {
+    if (
+      privateEvidence.editionRequestId !== (latestEdit?.requestId ?? row.requestId) ||
+      privateEvidence.migration?.nativeItemId !== row.nativeItemId ||
+      privateEvidence.migration.signature !== row.signature
+    )
+      return;
+  } else if (
+    latestEdit ||
+    hasUnorderedDshEdit(db, row.queueId) ||
+    (row.cutCursor !== null && current[14] !== "4")
+  ) {
+    // The released writer allocated v4 for the first migrated attempt and left no
+    // ordered edit proof. A confirmed deterministic migrant must carry its root.
+    return;
+  }
   const editedAnchor =
     item.editedByDeviceId === undefined
       ? undefined
       : currentDshEditAnchor(db, item, row, target, latestEdit);
   if (item.editedByDeviceId !== undefined) {
     if (!editedAnchor) return;
-  } else if (
-    latestEdit !== undefined ||
-    !dshNativeQueueContent.safeParse(item.input).success ||
-    migrationSignature(row.nativeItemId, row.requestId, item.input as unknown[]) !== row.signature
-  )
-    return;
+  } else {
+    const native = dshNativeQueueContent.safeParse(item.input);
+    if (
+      latestEdit !== undefined ||
+      !native.success ||
+      native.data.some(({ type }) => type !== "text") !== item.requiresAttachments ||
+      migrationSignature(row.nativeItemId, row.requestId, item.input as unknown[]) !== row.signature
+    )
+      return;
+  }
 
-  const current = attempt.data;
   const initial = dshQueueDispatchAnchor(row.queueId, row.requestId);
   if (current === initial || unwrittenQueueClaim(db, initial, scope, row.deviceId))
     return dispatchLineageVerified(

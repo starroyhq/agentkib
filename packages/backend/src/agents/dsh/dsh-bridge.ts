@@ -1,3 +1,4 @@
+import { observeScheduledPreflightRefusal } from "../../sessions/control-claim-observation";
 import { QUIT_ADMISSION_TIMEOUT_MS } from "../../local-runtime-ipc";
 import { REMOTE_ERROR_CODES as roleCodes } from "@agentkib/runtime-protocol";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -4071,6 +4072,7 @@ export class DshBridge {
       try {
         await this.#ensureManaged();
       } catch (error) {
+        if (beforeDispatch) observeScheduledPreflightRefusal(requestId);
         return this.#result(id, requestId, "not-dispatched", preflightReason(error));
       }
       started = true;
@@ -4418,6 +4420,7 @@ export class DshBridge {
     } catch (error) {
       // Refused before anything reached DSH. Saying so keeps the client's draft and does not
       // fence the session as if the outcome were unknown.
+      if (beforeDispatch) observeScheduledPreflightRefusal(requestId);
       return this.#result(id, requestId, "not-dispatched", preflightReason(error));
     }
     const { live, runtime, command, commandId, then } = prepared;

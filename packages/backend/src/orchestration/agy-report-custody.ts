@@ -37,8 +37,12 @@ export function agyReportHasWithdrawal(
            json_type(evidence,'$.queuedSubmission.withdrawalRequestId') IS NOT NULL
          )) OR
          (json_extract(evidence,'$.operation')='queue-delete' AND (
-           json_extract(evidence,'$.queuedWithdrawal.originRequestId')=? OR
-           (length(?)>0 AND json_extract(evidence,'$.queuedWithdrawal.itemId')=?)
+           (json_extract(evidence,'$.queuedWithdrawal.originRequestId')=? OR
+            json_extract(evidence,'$.queueProofV1.originRequestId')=?) OR
+           (length(?)>0 AND (
+             json_extract(evidence,'$.queuedWithdrawal.itemId')=? OR
+             json_extract(evidence,'$.queueProofV1.itemId')=?
+           ))
          )) ELSE 0 END)
        LIMIT 1`,
     )
@@ -47,6 +51,8 @@ export function agyReportHasWithdrawal(
       sessionId,
       originRequestId,
       originRequestId,
+      originRequestId,
+      itemId ?? "",
       itemId ?? "",
       itemId ?? "",
     );

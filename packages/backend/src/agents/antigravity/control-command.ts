@@ -1,3 +1,5 @@
+import { activityBlocks } from "../../session-activity";
+import { antigravityControlFailure } from "./dispatch-refusal";
 import {
   claimManagedCommand,
   notifyManagedCommandResolution,
@@ -7,7 +9,11 @@ import {
 import { traceAntigravityCommandClaim } from "./admission-trace";
 import { isRecord } from "./antigravity-frame-value";
 import { antigravityRecoveryEvidence } from "./recovery-ledger";
-import { observeScheduledControlSource } from "../../sessions/control-claim-observation";
+import {
+  observeScheduledControlSource,
+  observeScheduledPreflightRefusal,
+  scheduledControlAuthority,
+} from "../../sessions/control-claim-observation";
 import { readManagedBindingFrom } from "../../sessions/managed-bindings";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import { isDeepStrictEqual } from "node:util";
@@ -51,6 +57,35 @@ export function observeAntigravityPromptSource(
   });
 }
 
+export function refuseAntigravityControlPreflight(
+  host: AntigravitySessionHost,
+  request: AntigravityControl,
+  error: unknown,
+  started: number,
+) {
+  observeScheduledPreflightRefusal(request.requestId);
+  return {
+    accepted: false,
+    completed: false,
+    sessionId: request.sessionId,
+    controlOutcome: "not-dispatched",
+    ...antigravityControlFailure(error, request.operation, true, started),
+    requestId: request.requestId,
+    runtimeBootId: host.runtimeBootId,
+  };
+}
+
+export function refuseAntigravityCompactingControl(
+  host: AntigravitySessionHost,
+  request: AntigravityControl,
+  live: Parameters<typeof activityBlocks>[0],
+) {
+  if (activityBlocks(live, request.operation)) {
+    observeScheduledPreflightRefusal(request.requestId);
+    return host.compactingRejection(request, host.runtimeBootId);
+  }
+}
+
 export function claimAntigravityControl(
   host: AntigravitySessionHost,
   request: AntigravityControl,
@@ -68,6 +103,9 @@ export function claimAntigravityControl(
     nativeRequestId: request.approvalId ?? null,
     executionMode: "antigravity-acp-managed",
     ...antigravityRecoveryEvidence(record),
+    ...(scheduledControlAuthority(requestId) && {
+      cliDatabaseIdentity: record.idleCliVersion.cliDatabaseIdentity,
+    }),
     ...(request.historyInputHash ? { historyInputHash: request.historyInputHash } : {}),
   };
   const previous = traceAntigravityCommandClaim(() =>

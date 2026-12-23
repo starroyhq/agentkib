@@ -23,6 +23,7 @@ import {
   type DshQueueMigrationCopy,
   type DshQueueMigrationScope,
 } from "../../sessions/dsh-queue-origin";
+import { assertActionEffect } from "../../sessions/transition-authority";
 export { dshQueueMigrationCopy } from "../../sessions/dsh-queue-origin";
 export type {
   DshQueueMigrationScope,
@@ -268,6 +269,7 @@ export class DshQueueMigration {
 
   /** Return an instruction to cut only after its exact copy and intent have both committed. */
   prepare(target: DshQueueMigrationScope, value: unknown) {
+    assertActionEffect("prepare");
     const copy = dshQueueMigrationCopy.parse(value);
     if (!copyMatchesSignature(copy)) return null;
     return this.store.update(target.key, (_state, db) => {
@@ -312,6 +314,7 @@ export class DshQueueMigration {
   }
 
   claimCut(target: DshQueueMigrationScope, copy: DshQueueMigrationCopy): CutClaim | false {
+    assertActionEffect("claim");
     return this.store.update(target.key, (state, db) => {
       const row = hasJournal(db) ? journalRow(db, target.key, copy.requestId) : null;
       if (
@@ -344,6 +347,7 @@ export class DshQueueMigration {
   }
 
   finishCut(target: DshQueueMigrationScope, claim: CutClaim, cutCursor: number) {
+    assertActionEffect("handoff");
     const { row: claimed, copy } = claim;
     if (claim.key !== target.key) return false;
     const outcome = this.store.update(target.key, (state, db) => {
@@ -429,6 +433,7 @@ export class DshQueueMigration {
     presence: "queued" | "consumed" | "unknown" | "absent",
     observedCopy?: DshQueueMigrationCopy,
   ) {
+    assertActionEffect("recover");
     return this.store.update(target.key, (state, db) => {
       const row = hasJournal(db) ? journalRow(db, target.key, requestId) : null;
       // Presence cannot resolve why a confirmed cut could not be published.

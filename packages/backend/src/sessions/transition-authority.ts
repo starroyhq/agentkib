@@ -65,7 +65,8 @@ export type TransitionAction =
   | "renumber"
   | "withdraw"
   | "retain"
-  | "recover";
+  | "recover"
+  | "native-write";
 
 export type TransitionEffect =
   | "allow"
@@ -86,7 +87,8 @@ export type TransitionEffect =
   | "allow-claim"
   | "allow-handoff"
   | "allow-withdraw"
-  | "allow-recover";
+  | "allow-recover"
+  | "allow-native-write";
 
 export function assertManagedReceipt(
   result: Readonly<Record<string, unknown>>,
@@ -102,6 +104,25 @@ export function assertManagedReceipt(
     result,
   });
   if (decision.effect === "receipt-reject") throw new Error("invalid-managed-transition-receipt");
+}
+
+export function assertNativeFrameWrite(): void {
+  const decision = transitionAuthority({
+    kind: "facts",
+    facts: { R: "P", W: "P", C: "P", H: "P", B: "P", G: "P" },
+    action: "native-write",
+  });
+  if (decision.effect !== "allow-native-write") throw new Error("native-write-not-authorized");
+}
+
+export function assertActionEffect(action: TransitionAction): void {
+  const decision = transitionAuthority({
+    kind: "facts",
+    facts: { R: "P", W: "P", C: "P", H: "P", B: "P", G: "P" },
+    action,
+  });
+  if (decision.effect !== `allow-${action}`)
+    throw new Error(`transition-action-not-authorized:${action}`);
 }
 
 export type TransitionDecision<T extends AttemptTransition | EvidenceVerdict = AttemptTransition> =

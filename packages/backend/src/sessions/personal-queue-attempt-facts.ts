@@ -16,7 +16,8 @@ import {
   unwrittenQueueClaim,
 } from "./queue-dispatch-lineage";
 
-import { adjudicateEvidence, permits, type EvidenceAxis } from "./evidence-adjudication";
+import { permits, type EvidenceAxis } from "./evidence-adjudication";
+import { transitionAuthority } from "./transition-authority";
 import {
   queueEvidenceSnapshot,
   queueFact as record,
@@ -440,7 +441,8 @@ export function personalQueueAttemptFacts(
     });
     const W = withdrawalFact(db, row, scope, submission, custody, !!current, history);
     if (
-      adjudicateEvidence({ ...permits, H, W }, "ordinary") !== "allow" ||
+      transitionAuthority({ kind: "facts", facts: { ...permits, H, W }, action: "ordinary" })
+        .effect !== "allow" ||
       (verifiesAcpLineage(scope) && submission && !localQueueAdmission(row, scope)) ||
       (current &&
         (contradictsActiveQueueProof(db, current, scope) ||
@@ -497,7 +499,11 @@ export function personalQueueAttemptFacts(
     { checkClaimRoles: false },
   );
   const W = withdrawalFact(db, row, scope, submission, custody, !!current, history);
-  if (adjudicateEvidence({ ...permits, H, W }, "ordinary") !== "allow") return "unverified";
+  if (
+    transitionAuthority({ kind: "facts", facts: { ...permits, H, W }, action: "ordinary" })
+      .effect !== "allow"
+  )
+    return "unverified";
 
   // Edits preserve the stable item ID. A retry may change the dispatch ID only
   // when the admission's original dispatch has its own unwritten receipt.
@@ -529,7 +535,11 @@ export function serialPersonalQueueIsVerified(
   const H = history.ownership([item.id, item.requestId, item.originRequestId], {
     requireOrigin: true,
   });
-  if (adjudicateEvidence({ ...permits, H }, "ordinary") !== "allow") return false;
+  if (
+    transitionAuthority({ kind: "facts", facts: { ...permits, H }, action: "ordinary" }).effect !==
+    "allow"
+  )
+    return false;
   if (!serialQueueLineageVerified(db, item, scope, history.submissionsFor(item.id))) return false;
   for (const id of new Set([item.id, item.originRequestId])) {
     if (typeof id !== "string") continue;

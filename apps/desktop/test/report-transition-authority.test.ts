@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { reportTransitionAuthority } from "../../../packages/backend/src/orchestration/report-transition-authority";
+import {
+  reportTransitionFacts,
+  transitionAuthority,
+} from "../../../packages/backend/src/orchestration/report-transition-authority";
 
 const base = {
   reportId: "r1",
@@ -14,17 +17,19 @@ describe("report transition authority", () => {
     "accepts a complete %s identity",
     (action) => {
       expect(
-        reportTransitionAuthority({
-          action,
-          currentGeneration: "g1",
-          report: base,
-          expectedReportId: "r1",
-          expectedText: "first",
-          expectedReportIds: ["r1"],
-          expectedGeneration: "g1",
-          hasIndependentSource: true,
-          outcome: "accepted",
-        }),
+        transitionAuthority(
+          reportTransitionFacts({
+            action,
+            currentGeneration: "g1",
+            report: base,
+            expectedReportId: "r1",
+            expectedText: "first",
+            expectedReportIds: ["r1"],
+            expectedGeneration: "g1",
+            hasIndependentSource: true,
+            outcome: "accepted",
+          }),
+        ),
       ).toEqual({ effect: "allow" });
     },
   );
@@ -40,35 +45,60 @@ describe("report transition authority", () => {
         ? { ...base, verifyTarget: { sessionId: "s", requestId: "q", reportIds: ["r1"] } }
         : base;
     expect(
-      reportTransitionAuthority({
-        action: "settle",
-        currentGeneration: "g1",
-        report,
-        expectedReportId: "r1",
-        expectedText: "first",
-        expectedReportIds: ["r1"],
-        expectedGeneration: "g1",
-        hasIndependentSource: true,
-        ...patch,
-      }),
+      transitionAuthority(
+        reportTransitionFacts({
+          action: "settle",
+          currentGeneration: "g1",
+          report,
+          expectedReportId: "r1",
+          expectedText: "first",
+          expectedReportIds: ["r1"],
+          expectedGeneration: "g1",
+          hasIndependentSource: true,
+          ...patch,
+        }),
+      ),
     ).toMatchObject({ effect: expect.stringMatching(/hold|reject/) });
   });
 
   it("does not make a previous attempt retryable from an unknown outcome", () => {
     expect(
-      reportTransitionAuthority({
-        action: "recover",
-        currentGeneration: "g1",
-        report: { ...base, verifyTarget: { sessionId: "s", requestId: "q", reportIds: ["r1"] } },
-        expectedReportId: "r1",
-        expectedText: "first",
-        expectedReportIds: ["r1"],
-        expectedRequestId: "q",
-        expectedSessionId: "s",
-        expectedGeneration: "g1",
-        hasIndependentSource: false,
-        outcome: "unknown",
-      }),
+      transitionAuthority(
+        reportTransitionFacts({
+          action: "recover",
+          currentGeneration: "g1",
+          report: { ...base, verifyTarget: { sessionId: "s", requestId: "q", reportIds: ["r1"] } },
+          expectedReportId: "r1",
+          expectedText: "first",
+          expectedReportIds: ["r1"],
+          expectedRequestId: "q",
+          expectedSessionId: "s",
+          expectedGeneration: "g1",
+          hasIndependentSource: false,
+          outcome: "unknown",
+        }),
+      ),
     ).toEqual({ effect: "hold", reason: "missing-evidence" });
+  });
+
+  it("keeps fact adaptation separate from the permit issuer", () => {
+    const facts = reportTransitionFacts({
+      action: "take",
+      currentGeneration: "g1",
+      report: base,
+      expectedReportId: "r1",
+      expectedText: "first",
+      expectedReportIds: ["r1"],
+      expectedGeneration: "g1",
+      hasIndependentSource: true,
+    });
+    expect(facts).toEqual({
+      action: "take",
+      identity: "match",
+      source: "independent",
+      attempted: false,
+      hasTarget: false,
+    });
+    expect(transitionAuthority(facts)).toEqual({ effect: "allow" });
   });
 });
